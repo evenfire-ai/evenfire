@@ -446,6 +446,11 @@ type CardBase = {
   logLen: number
   /** The step the card turned dirty in. */
   step: number
+  /**
+   * A switch run's own rule and its log disagree on whether it created the
+   * block (after a lost answer): S2card does not hold a write to existence.
+   */
+  existenceUncertain?: boolean
 }
 
 /**
@@ -2223,7 +2228,7 @@ function cardSwitchEvent(w: World, view: View, record: SwitchRecord): void {
   if (!outcome || outcome.kind === 'failed') return
   const host = loggedAnswer(w, { kind: 'switch', id: record.id }, outcome.stored as HostObject)
   if (!host) return
-  const created = outcome.kind === 'saved' && outcome.created
+  const created = switchCreatedByLog(w, record)
   checkCreatedFlag(w, record)
   if (cardSaving(w, view)) {
     if (created) view.card.held.push({ kind: 'creation', host })
@@ -2243,16 +2248,22 @@ function applyCardSwitch(w: World, view: View, record: SwitchRecord, host: HostO
   if (dirty && base) {
     const block: Record<string, unknown> = { ...(base.block ?? {}) }
     const stored = blockOf(host)
-    const created = outcome.kind === 'saved' && outcome.created
+    const created = switchCreatedByLog(w, record)
     for (const key of created ? ['modeCeiling', 'defaultPolicy'] : ['modeCeiling']) {
       if (stored && Object.hasOwn(stored, key)) block[key] = stored[key]
       else delete block[key]
     }
+    // After a lost answer the run decides `created` by its own rule (B1
+    // Ruling 38: the re-read block is exactly the one its PUT writes); where
+    // that rule and the log part, the card's base existence is the product's
+    // call, and S2card does not hold the write to it.
+    const productCreated = outcome.kind === 'saved' && outcome.created
     view.card.base = {
       ...base,
       block,
       exists: created ? true : base.exists,
       generation: generationOfHost(host),
+      ...(created !== productCreated ? { existenceUncertain: true } : {}),
     }
     view.card.applied.push({ kind: 'switch', generation: generationOfHost(host), step: w.step })
     count(w.stats, 'checks', 'cardBaseSwitch')
@@ -2283,11 +2294,26 @@ function checkL7(w: World, record: SwitchRecord): void {
 }
 
 /**
+ * The run created the block, by its log: a PUT of it was applied, before it
+ * settled, that was built on a read with no block (a removal sends no block).
+ */
+function switchCreatedByLog(w: World, record: SwitchRecord): boolean {
+  const owner: Owner = { kind: 'switch', id: record.id }
+  return writesOf(w, owner).some(put => {
+    const event = applyEvent(w, put)
+    if (!event || event.step > (record.settleStep ?? Infinity)) return false
+    if (!isRecord(sentSpec(put).approval)) return false
+    const read = freshReadOf(w, owner, put)
+    return read !== undefined && blockOf(hostOfRead(read)) === undefined
+  })
+}
+
+/**
  * The run's `created` against its log where the log decides it: a run whose
  * PUT answered with the Host it reports created the block exactly when that
- * PUT was built on a read with no block (§6.3 B1). After a lost answer only
- * the run's own rule decides (`OffSwitchOutcome.created`), and the oracle
- * takes the flag as reported; the base it moves is then the outcome's.
+ * PUT was built on a read with no block (§6.3 B1). After a lost answer the
+ * run decides by its own rule (B1 Ruling 38), which the log cannot check;
+ * the card's base still follows the log (`switchCreatedByLog`).
  */
 function checkCreatedFlag(w: World, record: SwitchRecord): void {
   const outcome = record.outcome
@@ -3726,7 +3752,7 @@ function checkS2card(w: World): void {
       if (!event) continue
       count(w.stats, 'checks', 'S2card')
       const before = blockOf(event.before)
-      if ((before !== undefined) !== base.exists) {
+      if (!base.existenceUncertain && (before !== undefined) !== base.exists) {
         flag(
           w,
           'S2',
