@@ -57,6 +57,16 @@ has_npm_script() {
     "$package_dir/package.json" "$script_name"
 }
 
+run_package_build() {
+  local package="$1"
+  if has_npm_script "$PROJECT_DIR/$package" build; then
+    printf '[minikube-t0] affected package: %s build/typecheck\n' "$package"
+    (cd "$PROJECT_DIR/$package" && npm run build)
+  else
+    printf '[minikube-t0] affected package: %s build/typecheck skipped (no build script)\n' "$package"
+  fi
+}
+
 # Tracked files that `next build` regenerates (#733). dev tracks the `next dev`
 # form; the build below rewrites only the two distDir imports
 # (next/dist/lib/typescript/writeAppTypeDeclarations.js:52-56). T0 restores
@@ -138,18 +148,21 @@ if [ -n "$package_list" ]; then
         continue
         ;;
     esac
+    if [ "$package" = mcp-host ] && [ "${T0_RECORD_MCP_UNITS:-}" = true ]; then
+      # Freeze the build output before the test so the same inputs can be
+      # verified after bootstrap. The test still runs before cluster changes.
+      run_package_build "$package"
+      printf '[minikube-t0] affected package: %s test\n' "$package"
+      node "$SCRIPT_ROOT/scripts/minikube/mcp-unit-inputs.mjs" test "$PROJECT_DIR"
+      continue
+    fi
     if has_npm_script "$PROJECT_DIR/$package" test; then
       printf '[minikube-t0] affected package: %s test\n' "$package"
       (cd "$PROJECT_DIR/$package" && npm test)
     else
       printf '[minikube-t0] affected package: %s test skipped (no test script)\n' "$package"
     fi
-    if has_npm_script "$PROJECT_DIR/$package" build; then
-      printf '[minikube-t0] affected package: %s build/typecheck\n' "$package"
-      (cd "$PROJECT_DIR/$package" && npm run build)
-    else
-      printf '[minikube-t0] affected package: %s build/typecheck skipped (no build script)\n' "$package"
-    fi
+    run_package_build "$package"
   done
 fi
 

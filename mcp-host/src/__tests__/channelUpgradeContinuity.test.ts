@@ -40,7 +40,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import {
   PRE020_CAPTURED_AT,
@@ -248,17 +248,15 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
     await fs.rm(tmpDir, { recursive: true, force: true })
   })
 
-  it('S100: pre-020 session survives the first message', async () => {
+  it('S100: pre-020 session survives the migration untouched; the first message starts a per-CommunicationChannel session', async () => {
     buildPre020Db(dbPath, PRE020_IDLE_ROWS)
     const preSessionId = fixtureSessionId(PRE020_IDLE_ROWS)
     const preTurnCount = PRE020_IDLE_ROWS.sessions![0]!.turn_count as number
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: SENDER,
-      channelType: 'telegram',
-      channelId: CHAT,
-    })
-    // The key derivation did not change across the upgrade (owner decision D5).
-    expect(sessionKey).toBe(PRE020_SESSION_KEY)
+    // By owner ruling, the turn's CommunicationChannel (channels/telegram-bot)
+    // is part of the key, so the first message after the deploy starts a new session
+    // instead of continuing the base-key session the fixture captured.
+    const sessionKey = '700100:telegram:700100|cc=channels/telegram-bot:default'
+    expect(PRE020_SESSION_KEY).toBe('700100:telegram:700100:default')
 
     config.serverPort = 0
     const storeHandle = makeSqliteStore({ dbPath })
@@ -351,26 +349,32 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
       expect(gateResolver).toHaveBeenCalledTimes(1)
       expect(llm).toHaveBeenCalledTimes(1)
 
-      const live = sessionRows(storeHandle.worker.db, sessionKey).filter(r => r.state !== 'ended')
-      expect(live).toEqual([
+      // The pre-020 session is kept as the migration left it (not migrated, by owner ruling).
+      expect(sessionRows(storeHandle.worker.db, PRE020_SESSION_KEY)).toEqual([
         {
           id: preSessionId,
           state: 'idle',
-          turn_count: preTurnCount + 1,
+          turn_count: preTurnCount,
           linked_user_id: null,
           end_reason: null,
         },
       ])
-      // startTurn persisted the user message on the pre-upgrade session.
-      const userMessages = storeHandle.worker.db
-        .prepare(
-          "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY ordinal"
-        )
-        .all(preSessionId) as Array<{ content: string }>
-      expect(userMessages.map(m => m.content)).toEqual([
-        PRE020_SOURCE_MESSAGE.content,
-        'First message after the upgrade',
+      // The turn ran in a new per-CC session.
+      const live = sessionRows(storeHandle.worker.db, sessionKey).filter(r => r.state !== 'ended')
+      expect(live.map(r => ({ state: r.state, turn_count: r.turn_count }))).toEqual([
+        { state: 'idle', turn_count: 1 },
       ])
+      expect(live[0]!.id).not.toBe(preSessionId)
+      const userMessages = (sessionId: string) =>
+        (
+          storeHandle.worker.db
+            .prepare(
+              "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY ordinal"
+            )
+            .all(sessionId) as Array<{ content: string }>
+        ).map(m => m.content)
+      expect(userMessages(preSessionId)).toEqual([PRE020_SOURCE_MESSAGE.content])
+      expect(userMessages(live[0]!.id)).toEqual(['First message after the upgrade'])
     } finally {
       await rpcServer.stop()
       await agent.stop()
@@ -381,11 +385,8 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
   it('S108: relink keeps the session, sends its earlier turns to the model and hides bound data', async () => {
     const liveUser = { current: 'linked-a' }
     const rt = buildRuntime({ dbPath, kind: 'sqlite', liveUser })
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: SENDER,
-      channelType: 'telegram',
-      channelId: CHAT,
-    })
+    // The session of the turn's CommunicationChannel (channels/telegram-bot).
+    const sessionKey = '700100:telegram:700100|cc=channels/telegram-bot:default'
     const listing = vi.spyOn(rt.storeHandle.store, 'listActiveChannelAttachments')
     try {
       const t1 = await rt.send(

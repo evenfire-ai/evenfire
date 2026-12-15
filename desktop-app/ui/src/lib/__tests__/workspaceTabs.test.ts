@@ -45,9 +45,17 @@ const agentForChat = (chatId: string) => `agent:${chatId}`
 describe('workspaceTabs — construction and empty state', () => {
   it('boots with a single active blank chat tab (§5 boot seed)', () => {
     const state = createWorkspaceTabsState('boot', 'alpha')
+    const draftOwnerId = state.tabs[0]?.draftOwnerId
+    expect(draftOwnerId).toEqual(expect.any(String))
     expect(state).toEqual({
       tabs: [
-        { id: 'boot', kind: 'chat', title: 'New chat', chat: { agentRef: 'alpha', chatId: null } },
+        {
+          id: 'boot',
+          draftOwnerId,
+          kind: 'chat',
+          title: 'New chat',
+          chat: { agentRef: 'alpha', chatId: null },
+        },
       ],
       activeTabId: 'boot',
     })
@@ -976,10 +984,12 @@ describe('workspaceTabs — preview multi-instance by gfsUri (spec 18 §3.B.1)',
 describe('workspaceTabs — new chat (blank) with kind guard', () => {
   it('reuses the active blank chat tab (aligns the agent)', () => {
     let state = createWorkspaceTabsState('boot', null)
+    const originalDraftOwnerId = state.tabs[0]?.draftOwnerId
     state = newChatTab(state, 'unused', 'alpha')
     expect(state.tabs).toHaveLength(1)
     expect(state.tabs[0]).toEqual({
       id: 'boot',
+      draftOwnerId: originalDraftOwnerId,
       kind: 'chat',
       title: 'New chat',
       chat: { agentRef: 'alpha', chatId: null },
@@ -1370,17 +1380,29 @@ describe('workspaceTabs — reconcile (chat sub-slice, §3)', () => {
     title: titleArb,
   })
 
-  it('the active tab always reflects the displayed chat; no duplicate persisted tabs', () => {
+  it('preserves an addressed mismatched blank and otherwise reflects the displayed chat', () => {
     fc.assert(
       fc.property(fc.array(activeArb, { maxLength: 40 }), events => {
         let state = createWorkspaceTabsState('seed', 'alpha')
         let counter = 0
         for (const event of events) {
+          const previous = state
+          const previousActive = activeWorkspaceTab(previous)
+          const mismatchedBlank =
+            event.chatId === null &&
+            previousActive?.kind === 'chat' &&
+            previousActive.chat?.chatId === null &&
+            previousActive.chat.agentRef != null &&
+            previousActive.chat.agentRef !== event.agentRef &&
+            Boolean(previousActive.draftOwnerId)
           state = reconcileWorkspaceChatTab(state, event, `gen-${counter++}`)
           const active = activeWorkspaceTab(state)
           expect(active?.kind).toBe('chat')
-          expect(active?.chat?.agentRef).toBe(event.agentRef)
-          expect(active?.chat?.chatId).toBe(event.chatId)
+          if (mismatchedBlank) expect(state).toBe(previous)
+          else {
+            expect(active?.chat?.agentRef).toBe(event.agentRef)
+            expect(active?.chat?.chatId).toBe(event.chatId)
+          }
           const seen = new Set<string>()
           for (const tab of state.tabs) {
             if (tab.kind !== 'chat' || tab.chat?.chatId == null) continue
@@ -1446,12 +1468,23 @@ describe('workspaceTabs — reconcile (chat sub-slice, §3)', () => {
 
           let counter = 0
           for (const event of events) {
+            const previous = state
+            const previousActive = activeWorkspaceTab(previous)
+            const mismatchedBlank =
+              event.chatId === null &&
+              previousActive?.kind === 'chat' &&
+              previousActive.chat?.chatId === null &&
+              previousActive.chat.agentRef != null &&
+              previousActive.chat.agentRef !== event.agentRef &&
+              Boolean(previousActive.draftOwnerId)
             state = reconcileWorkspaceChatTab(state, event, `n-${counter++}`)
             const active = activeWorkspaceTab(state)
-            // Documented contract: focus re-homes onto the chat tab.
             expect(active?.kind).toBe('chat')
-            expect(active?.chat?.agentRef).toBe(event.agentRef)
-            expect(active?.chat?.chatId).toBe(event.chatId)
+            if (mismatchedBlank) expect(state).toBe(previous)
+            else {
+              expect(active?.chat?.agentRef).toBe(event.agentRef)
+              expect(active?.chat?.chatId).toBe(event.chatId)
+            }
             // The non-chat seed is never dropped by chat reconciliation.
             expect(state.tabs.some(t => t.id === seedTab.id && t.kind === seedTab.kind)).toBe(true)
           }

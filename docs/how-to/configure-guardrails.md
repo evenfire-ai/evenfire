@@ -85,6 +85,47 @@ reads, and the stricter decision applies:
 
 As for `json_transform`, hooks receive the real call, named `git_read`.
 
+### Rules for the GFS workspace upload tools
+
+Two tools write a workspace file to a GFS drive.
+`clerum__gfs_write_from_workspace` has the effect of `clerum__gfs_write`, and
+`clerum__gfs_create_file_from_workspace` that of `clerum__gfs_create_file`.
+Rules are matched against the name of the tool that was called, so a rule on
+the inline tool does **not** cover its upload tool. Use a wildcard to cover
+both:
+
+| `name` in the rule         | Covers                                                                 |
+| -------------------------- | ---------------------------------------------------------------------- |
+| `clerum__gfs_write*`       | `clerum__gfs_write` and `clerum__gfs_write_from_workspace`             |
+| `clerum__gfs_create_file*` | `clerum__gfs_create_file` and `clerum__gfs_create_file_from_workspace` |
+
+Each upload also gets the decision your rules give `file_read {path}` on the
+workspace file it sends, and the stricter decision applies. A `deny` on
+`file_read` under `secrets` therefore also blocks uploading
+`secrets/key.txt`. As for `json_transform`, hooks are not called for that
+extra check: they receive the real call, named as the upload tool, so a
+`preToolUse` hook that polices `file_read` must handle the two upload tools
+too.
+
+**Check rules that deny only the exact inline name.** With
+`deny clerum__gfs_write` and `allow clerum__gfs_*`, the inline tool is blocked
+but that `deny` does not reach the upload tool. Unless something stricter
+applies to the upload, such as an `ask` on `file_read` under `secrets` or a
+`preToolUse` hook that denies the upload tool, the result depends on your
+`file_read` rules:
+
+- If no rule matches `file_read` on that path, the upload gets `ask`
+  (`unmatched_ask`), with the results described in the next section: a card, or
+  a refusal where nobody can approve.
+- If a rule allows `file_read` on that path, including a catch-all native
+  `allow` like the one in the example below, the upload is allowed. It then
+  runs with no card, unless the session is below allow-all and a `true` in
+  `spec.approval.tools` or an earlier denial of the upload tool makes it ask.
+  In a scheduled (cron) task, neither of those applies: approval overrides and
+  denials do not stop the upload there, and only a guardrail does.
+
+To block overwrites through both tools, deny `clerum__gfs_write*`.
+
 ### How `ask` interacts with approvals
 
 - In an **interactive** run, a guardrail `ask` creates a pending approval

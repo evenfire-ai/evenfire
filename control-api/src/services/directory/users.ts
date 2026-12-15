@@ -4,11 +4,14 @@ import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
 import {
+  type SlackIdentityKey,
+  disableSlackIdentityKey,
+} from '../externalChannelIdentityService.js'
+import {
   type GfsDesktopOperatorLifecycleActor,
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
-import type { AdminDeleteUserResult } from './types.js'
 import { normalizeChannels } from './types.js'
 
 export type DesktopUserRetirementActor = GfsDesktopOperatorLifecycleActor
@@ -341,6 +344,7 @@ export async function updateAdminUserContext(
     const userResult = await db.query(
       `UPDATE users
           SET email = $2,
+              email_set_at = CASE WHEN email IS DISTINCT FROM $2 THEN now() ELSE email_set_at END,
               name = CASE WHEN $3 THEN $4 ELSE name END,
               updated_at = NOW()
         WHERE id = $1
@@ -407,6 +411,19 @@ function memberSignInConfigured(): boolean {
  * state, so both the hard-delete and the tombstone paths have to disable it.
  */
 async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Promise<void> {
+  // The user's active Slack identities go first, with every row of their keys
+  // (`retire`), so no later email match resolves to the retired user.
+  const identities = await db.query(
+    `SELECT provider_scope_id AS "providerScopeId",
+            provider_account_id AS "providerAccountId"
+       FROM external_channel_identities
+      WHERE user_id = $1::uuid AND medium = 'slack' AND disabled_at IS NULL
+      FOR UPDATE`,
+    [userId]
+  )
+  for (const key of identities.rows as SlackIdentityKey[]) {
+    await disableSlackIdentityKey(db, key, 'retire')
+  }
   await db.query(
     `UPDATE workflow_approval_medium_accounts
         SET disabled_at = COALESCE(disabled_at, NOW()),
@@ -746,72 +763,4 @@ export async function retireDesktopUserInTransaction(
     input.requestId,
     { db, retainWithoutLinkHistory: input.retainWithoutLinkHistory === true }
   )
-}
-
-/**
- * Retire a user account through the existing account-management contract.
- * Teams are retained even when this leaves them with zero active members.
- * Accounts with retained operator-link or OIDC-link history are intentionally
- * not purged.
- */
-export async function adminDeleteUser(userId: string): Promise<AdminDeleteUserResult> {
-  return withTransaction(async db => {
-    const exists = await db.query(`SELECT 1 FROM users WHERE id = $1 LIMIT 1`, [userId])
-    if ((exists.rowCount ?? 0) === 0) {
-      return { error: 'not_found' }
-    }
-
-    // Operator-link generations are retained for audit and are protected by
-    // ON DELETE RESTRICT. Refuse the legacy hard-delete operation explicitly
-    // rather than relying on a late FK error or silently erasing the lifecycle
-    // history. A future actor-aware account-retirement flow must revoke the
-    // active generation and use the governed retention process before purge.
-    const operatorLinkHistory = await db.query(
-      `SELECT 1
-         FROM gfs_desktop_operator_links
-        WHERE user_id = $1
-        LIMIT 1`,
-      [userId]
-    )
-    if ((operatorLinkHistory.rowCount ?? 0) > 0) {
-      return { error: 'gfs_operator_link_history_retained' }
-    }
-
-    // An OIDC link is identity history: user_oidc_links.user_id is ON DELETE
-    // RESTRICT. Refuse the hard delete; a linked member can only be retired
-    // through retireDesktopUser, which keeps the row.
-    const oidcLink = await db.query(
-      `SELECT 1
-         FROM user_oidc_links
-        WHERE user_id = $1
-        LIMIT 1`,
-      [userId]
-    )
-    if ((oidcLink.rowCount ?? 0) > 0) {
-      return { error: 'linked_identity' }
-    }
-
-    await db.query(
-      `UPDATE workflow_approval_medium_accounts
-          SET disabled_at = COALESCE(disabled_at, NOW()),
-              updated_at = NOW()
-        WHERE user_id = $1
-          AND disabled_at IS NULL`,
-      [userId]
-    )
-    await db.query(
-      `UPDATE workflow_approval_medium_challenges
-          SET consumed_at = COALESCE(consumed_at, NOW()),
-              expires_at = LEAST(expires_at, NOW())
-        WHERE user_id = $1
-          AND consumed_at IS NULL`,
-      [userId]
-    )
-
-    const del = await db.query(`DELETE FROM users WHERE id = $1 RETURNING id`, [userId])
-    if ((del.rowCount ?? 0) === 0) {
-      return { error: 'not_found' }
-    }
-    return { ok: true, id: userId }
-  })
 }
