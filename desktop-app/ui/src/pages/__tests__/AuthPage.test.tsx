@@ -2,6 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium } from 'playwright'
 import googleLogo from '@components/BrowserSignInPanel/brand/google.png'
 import microsoftLogo from '@components/BrowserSignInPanel/brand/microsoft.svg'
 import oktaLogo from '@components/BrowserSignInPanel/brand/okta.svg'
@@ -15,6 +19,8 @@ import { LOCALHOST_RUNTIME_CONFIG_OPTION_ID } from '../../constants/runtimeConfi
 import { AuthContext } from '../../contexts/AuthContext'
 import type { AuthContextValue } from '../../contexts/AuthContext'
 import { AuthPage } from '../AuthPage'
+
+const RENDERER_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
 afterEach(() => {
   cleanup()
@@ -563,6 +569,96 @@ describe('AuthPage: the login screen from main’s model (design §10.1)', () =>
     const logo = requiredProviderButton(label).querySelector('img')
     expect(logo?.getAttribute('src')).toBe(expectedLogo)
     expect(logo?.getAttribute('alt')).toBe('')
+    expect(logo?.classList.contains('auth-provider-logo')).toBe(true)
+    expect(logo?.getAttribute('width')).toBe('18')
+    expect(logo?.getAttribute('height')).toBe('18')
+    expect(logo?.parentElement?.classList.contains('auth-provider-logo-frame')).toBe(true)
+  })
+
+  it('renders every provider logo at the shared size and keeps password buttons aligned in Chromium', async () => {
+    const labels = ['Google Workspace', 'Microsoft Entra ID', 'Microsoft Teams', 'Okta']
+    const renderedPages: string[] = []
+    for (const label of labels) {
+      const answer = deriveEdgeRecord(
+        'GET /api/v1/auth/methods password-and-oidc',
+        'password-and-oidc:branded-label',
+        recorded => {
+          const body = recorded as { oidc: Record<string, unknown> }
+          return { ...body, oidc: { ...body.oidc, label } }
+        }
+      )
+      renderAuthPage({
+        loginScreen: buildLoginMethodsModel(
+          { status: 200, body: answer.body },
+          { linksAvailable: true }
+        ),
+      })
+      renderedPages.push(screen.getByRole('main').outerHTML)
+      cleanup()
+    }
+
+    const browser = await chromium.launch()
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+      await page.setContent(
+        `<!doctype html><html data-theme="light"><body>${renderedPages.join('')}</body></html>`
+      )
+      await page.addStyleTag({
+        content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
+      })
+      await page.addStyleTag({
+        content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
+      })
+
+      const providers = await page.locator('.auth-page').evaluateAll(roots =>
+        roots.map(root => {
+          const buttons = Array.from(root.querySelectorAll('button'))
+          const provider = buttons.find(button => button.textContent?.startsWith('Continue with'))
+          const password = buttons.find(button =>
+            button.textContent?.startsWith('Sign in with a password')
+          )
+          const logo = provider?.querySelector('img')
+          const frame = logo?.parentElement
+          if (!provider || !password || !logo || !frame) {
+            throw new Error('AuthPage is missing a provider logo or password button')
+          }
+          const providerBox = provider.getBoundingClientRect()
+          const passwordBox = password.getBoundingClientRect()
+          const frameStyle = getComputedStyle(frame)
+          const logoStyle = getComputedStyle(logo)
+          return {
+            providerHeight: providerBox.height,
+            providerWidth: providerBox.width,
+            passwordHeight: passwordBox.height,
+            passwordWidth: passwordBox.width,
+            frameWidth: frameStyle.width,
+            frameHeight: frameStyle.height,
+            frameColor: frameStyle.backgroundColor,
+            frameRadius: frameStyle.borderRadius,
+            logoWidth: logoStyle.width,
+            logoHeight: logoStyle.height,
+            logoFit: logoStyle.objectFit,
+          }
+        })
+      )
+
+      expect(providers).toHaveLength(labels.length)
+      for (const provider of providers) {
+        expect(provider.frameWidth).toBe('24px')
+        expect(provider.frameHeight).toBe('24px')
+        expect(provider.frameColor).toBe('rgb(255, 255, 255)')
+        expect(provider.frameRadius).toBe('50%')
+        expect(provider.logoWidth).toBe('18px')
+        expect(provider.logoHeight).toBe('18px')
+        expect(provider.logoFit).toBe('contain')
+        expect(provider.providerHeight).toBe(provider.passwordHeight)
+        expect(provider.providerWidth).toBe(provider.passwordWidth)
+      }
+      expect(new Set(providers.map(provider => provider.providerHeight)).size).toBe(1)
+      expect(new Set(providers.map(provider => provider.providerWidth)).size).toBe(1)
+    } finally {
+      await browser.close()
+    }
   })
 
   it('opens a dedicated password form and returns to the provider selection', async () => {

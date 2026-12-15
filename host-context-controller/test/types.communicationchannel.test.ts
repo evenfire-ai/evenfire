@@ -11,8 +11,8 @@ describe('CommunicationChannelCRD type', () => {
     expect(cc.spec.hostRef).toBe('development')
   })
 
-  it('CommunicationChannelSpec intentionally models only hostRef', () => {
-    // HCC only inspects hostRef; the full CC schema (telegram/email/slack) is
+  it('CommunicationChannelSpec intentionally models only hostRef and credentialsSecretRef', () => {
+    // HCC only inspects hostRef and credentialsSecretRef; the full CC schema (telegram/email/slack) is
     // owned by the per-Host channel-reader pod's own watch — we deliberately
     // model only what HCC needs here.
     const spec: CommunicationChannelSpec = { hostRef: 'marketing' }

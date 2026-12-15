@@ -6,9 +6,16 @@ import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type ApprovalDecisionResult, type MessageResponse, RPCClient } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
+  CommunicationChannelCRD,
   Message,
+  ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
 } from '../types'
@@ -171,6 +178,15 @@ function botUser(bot: TelegramBot): TelegramUser {
   return { id: bot.botId, is_bot: true, first_name: 'Fixture bot', username: bot.username }
 }
 
+/**
+ * The CommunicationChannels the messages of this file name in their provider
+ * target: one per Telegram bot, plus the Slack and Teams channels.
+ */
+const TELEGRAM_A_CHANNEL = adapterTestChannel('telegram', BOT_A.channelName)
+const TELEGRAM_B_CHANNEL = adapterTestChannel('telegram', BOT_B.channelName)
+const SLACK_A_CHANNEL = adapterTestChannel('slack', 'slack-a')
+const TEAMS_A_CHANNEL = adapterTestChannel('teams', 'teams-a')
+
 function providerTarget(bot: TelegramBot) {
   return {
     hostRef: 'test-host',
@@ -312,7 +328,8 @@ let streamControllers: ReadableStreamDefaultController<Uint8Array>[]
  * with HTTP 200 and the handler's result as JSON (mcp-host/src/server/routes.ts:919-920);
  * an Error stands for a fetch that throws.
  */
-let approveRouteAnswers: Array<ApprovalDecisionResult | Error>
+type ApproveRouteBody = { success: boolean; error?: string; code?: string }
+let approveRouteAnswers: Array<ApproveRouteBody | Error>
 
 const APPROVE_ROUTE_URL = 'http://mcp-host.test/v1/runtime/approvals/approve'
 
@@ -389,8 +406,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
         },
       } as MessageResponse
     }),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async (): Promise<ApprovalDecisionResult> => ({ success: true })),
+    sendDenial: vi.fn(async (): Promise<ApprovalDecisionResult> => ({ success: true })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => ({
       approvalRequestId: '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50',
@@ -415,6 +432,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1
@@ -442,7 +460,10 @@ type ReaderInternals = {
  * boundaries; replies are recorded through a call-through wrapper of
  * sendReply.
  */
-function harness() {
+async function harness(
+  options: { telegramUnderMediumKey?: boolean; extraChannels?: CommunicationChannelCRD[] } = {}
+) {
+  const extraChannels = options.extraChannels ?? []
   const rpc = rpcClient()
   const adapters = {
     telegram: fakeAdapter('telegram'),
@@ -453,8 +474,42 @@ function harness() {
   const reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map<string, ChannelAdapter>(Object.entries(adapters)),
+    adapters: new Map<string, ChannelAdapter>([
+      // Both Telegram bots' channels share one token, so they share the
+      // adapter of the first of them by name.
+      [channelAdapterKey('telegram', TELEGRAM_A_CHANNEL), adapters.telegram],
+      [channelAdapterKey('slack', SLACK_A_CHANNEL), adapters.slack],
+      [channelAdapterKey('teams', TEAMS_A_CHANNEL), adapters.teams],
+      // Email messages carry no provider target: they get the adapter stored
+      // under the medium key.
+      ['email', adapters.email],
+      // Each extra channel has its own token, and its replies go to the fake
+      // adapter of its medium.
+      ...extraChannels.map((channel): [string, ChannelAdapter] => {
+        const medium = channel.spec.slackSettings ? 'slack' : 'telegram'
+        return [channelAdapterKey(medium, channel), adapters[medium]]
+      }),
+      // A message whose provider target is absent or names no channel gets the
+      // adapter stored under its medium key; only hand-built messages are so.
+      ...(options.telegramUnderMediumKey
+        ? [['telegram', adapters.telegram] as [string, ChannelAdapter]]
+        : []),
+    ]),
+    channels: [
+      TELEGRAM_A_CHANNEL,
+      TELEGRAM_B_CHANNEL,
+      SLACK_A_CHANNEL,
+      TEAMS_A_CHANNEL,
+      ...extraChannels,
+    ],
   })
+  // Bind the channels to the injected adapters, as the production adapter pass does.
+  await reader.initializeAdapters(
+    new Map([
+      ...channelCredentials([TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL], { sharedToken: true }),
+      ...channelCredentials([SLACK_A_CHANNEL, TEAMS_A_CHANNEL, ...extraChannels]),
+    ])
+  )
   awaitQueuedHandoffs(reader)
   const internals = reader as unknown as ReaderInternals
   const replies: Reply[] = []
@@ -472,7 +527,7 @@ function harness() {
   }
   return { reader, rpc, adapters, replies }
 }
-type Harness = ReturnType<typeof harness>
+type Harness = Awaited<ReturnType<typeof harness>>
 
 /** Every decision RPC, approve and deny, as [kind, requestId]. */
 function decisions(h: Harness): Array<[string, unknown]> {
@@ -730,13 +785,8 @@ const SESSION_CASES: SessionCase[] = [
     { first: BOT_A, second: BOT_A },
     '/approve@bot_a'
   ),
-  telegramSessionCase(
-    'two bots in one Telegram group, no thread',
-    BASIC_GROUP,
-    {},
-    { first: BOT_A, second: BOT_B },
-    '/approve@bot_b'
-  ),
+  // Two bots in one Telegram group are two CommunicationChannels and so two
+  // mcp-host sessions; the storePendingApproval describe below pins that B's prompt keeps A's entry.
   {
     name: 'Slack thread',
     trigger: (h, n) =>
@@ -786,7 +836,7 @@ describe('S11: a second prompt of another task in the same session', () => {
   it.each(SESSION_CASES.map(c => [c.name, c] as const))(
     '%s: a typed command decides request 2, and the button of prompt 1 gets the miss reply',
     async (_name, sessionCase) => {
-      const h = harness()
+      const h = await harness()
       const prompt1 = await sessionCase.trigger(h, 1)
       await sessionCase.trigger(h, 2)
 
@@ -819,7 +869,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
     })
 
   it('Telegram: each button decides its own request', async () => {
-    const h = harness()
+    const h = await harness()
     const first = firstTrigger()
     const second = secondTrigger()
     const prompt1 = await triggerTelegram(h, BOT_A, first, 'task-1', 'approval-1')
@@ -838,7 +888,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
   })
 
   it('Telegram: a typed command that replies to no prompt decides nothing, and both entries stay', async () => {
-    const h = harness()
+    const h = await harness()
     const first = firstTrigger()
     const prompt1 = await triggerTelegram(h, BOT_A, first, 'task-1', 'approval-1')
     await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
@@ -854,7 +904,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
   })
 
   it('Telegram: a typed command sent as a reply to the older prompt decides that prompt', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt1 = await triggerTelegram(h, BOT_A, firstTrigger(), 'task-1', 'approval-1')
     const prompt2 = await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
     expect(prompt1.messageId).toBeDefined()
@@ -874,7 +924,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
   })
 
   it('Telegram: a reply to the prompt the synchronous fallback posted decides that prompt', async () => {
-    const h = harness()
+    const h = await harness()
     const first = buildThrough(BOT_A, firstTrigger())
     if (!first) throw new Error('the trigger was dropped by the producer')
     // The asynchronous send fails, so the reader falls back to the
@@ -908,7 +958,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
 
 describe('S14: email, two prompts in one slot', () => {
   it('the first typed command decides the later request; the second gets the miss reply', async () => {
-    const h = harness()
+    const h = await harness()
     // Two email threads: two mcp-host sessions, one slot.
     await triggerWaiting(
       h,
@@ -940,7 +990,7 @@ describe('S14: email, two prompts in one slot', () => {
 
 describe('S33: one chat message through bots A and B, one task id', () => {
   it("the prompt of B does not replace the entry of A; A's button decides and B's is refused", async () => {
-    const h = harness()
+    const h = await harness()
     // mcp-host answers the second delivery of one chat message with the task
     // id of the first (mcp-host/src/messageHandler.ts:414-421); both progress
     // streams suspend on the same request.
@@ -963,6 +1013,7 @@ describe('S33: one chat message through bots A and B, one task id', () => {
       success: false,
       error: 'No pending approval for request approval-shared',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
     expect(decisions(h)).toEqual([
@@ -981,7 +1032,7 @@ describe('S33: one chat message through bots A and B, one task id', () => {
   })
 
   it("B's prompt teaches /approve@bot_b although mcp-host wrote the sentence for bot_a (R4-L1)", async () => {
-    const h = harness()
+    const h = await harness()
     // mcp-host writes the prompt once, for the bot whose copy started the task
     // (stateMachine.ts:1135-1140), and returns the same text to B
     // (mcp-host/src/main.ts:2464-2478).
@@ -1062,7 +1113,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
   ])(
     'refused as %s, with the code: the failure reply once, then the next command decides the live request',
     async (_name, error) => {
-      const h = harness()
+      const h = await harness()
       const stalePrompt = await staleNewerEntry(h)
       approveRouteAnswers.push({ success: false, error, code: 'approval_not_pending' })
       approveRouteAnswers.push({ success: true })
@@ -1080,12 +1131,13 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
   )
 
   it('a denial refused with the code removes the stale entry the same way', async () => {
-    const h = harness()
+    const h = await harness()
     const stalePrompt = await staleNewerEntry(h)
     vi.mocked(h.rpc.sendDenial).mockResolvedValueOnce({
       success: false,
       error: 'No pending approval for request approval-2',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     approveRouteAnswers.push({ success: true })
 
@@ -1121,7 +1173,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       'Failed to send approval: connect ECONNREFUSED',
     ],
   ])('control, %s: the entry stays', async (_name, answer, reply) => {
-    const h = harness()
+    const h = await harness()
     const stalePrompt = await staleNewerEntry(h)
     approveRouteAnswers.push(answer, answer)
 
@@ -1138,7 +1190,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
   })
 
   it('late refusal: the entry of request 2 stays, and its button decides', async () => {
-    const h = harness()
+    const h = await harness()
     tasks.set('task-1', {
       requestId: 'approval-1',
       userId: String(SENDER.id),
@@ -1184,6 +1236,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       success: false,
       error: 'No pending approval for request approval-1',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     await press2
     expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
@@ -1217,7 +1270,7 @@ function storedEntries(h: Harness): number {
 
 describe('S13: a decision RPC in flight while the same task asks again', () => {
   it('the delete after the RPC keeps the newer request, and its button decides it', async () => {
-    const h = harness()
+    const h = await harness()
     tasks.set('task-1', {
       requestId: 'approval-1',
       userId: String(SENDER.id),
@@ -1226,7 +1279,7 @@ describe('S13: a decision RPC in flight while the same task asks again', () => {
     const trigger = update(PRIVATE_CHAT, 'run the tool')
     const prompt1 = await triggerTelegramThroughStream(h, BOT_A, trigger, 'task-1')
 
-    let resolveFirstDecision: (result: { success: boolean }) => void = () => undefined
+    let resolveFirstDecision: (result: ApprovalDecisionResult) => void = () => undefined
     vi.mocked(h.rpc.sendApproval).mockImplementationOnce(
       () =>
         new Promise(resolve => {
@@ -1283,7 +1336,7 @@ describe('S15: a typed command with no entry in its slot', () => {
   ]
 
   it.each(rows)('%s: the miss reply and no decision RPC', async (_name, typeCommand) => {
-    const h = harness()
+    const h = await harness()
     const replies = await deliverAndCollect(h, () => typeCommand(h))
     // Liveness witness: the command reached the approval handler, which answered it.
     expect(replies.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
@@ -1413,7 +1466,7 @@ describe('S17: after the task asks again, ends or is cancelled, a prompt of anot
   it.each(events.map(event => [event.name, event] as const))(
     '%s: a typed command that replies to the prompt of the other session decides it',
     async (_name, event) => {
-      const h = harness()
+      const h = await harness()
       tasks.set('task-1', {
         requestId: 'approval-1',
         userId: String(SENDER.id),
@@ -1526,7 +1579,7 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
   it.each(rows.map(row => [row.name, row] as const))(
     '%s: the mode text and an ordinary message are forwarded',
     async (_name, row) => {
-      const h = harness()
+      const h = await harness()
       await row.primeTwoEntries(h)
       expect(storedEntries(h)).toBe(2)
       const forwardedBefore = vi.mocked(h.rpc.sendMessage).mock.calls.length
@@ -1584,7 +1637,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
     })
 
   it('a reply to prompt 1 decides request 1, and a reply to prompt 2 decides request 2', async () => {
-    const h = harness()
+    const h = await harness()
     const { prompt1, prompt2 } = await twoStreamedPrompts(h)
 
     const first = await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
@@ -1614,7 +1667,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   ])(
     '%s decides nothing and points to the buttons; each button then decides its own request',
     async (_name, command) => {
-      const h = harness()
+      const h = await harness()
       const { trigger1, trigger2, prompt1, prompt2 } = await twoStreamedPrompts(h)
 
       const typed = await telegramText(h, BOT_A, command())
@@ -1634,7 +1687,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   )
 
   it('with one entry, a new message decides it and the confirmation names the tool', async () => {
-    const h = harness()
+    const h = await harness()
     tasks.set('task-1', {
       requestId: 'approval-1',
       userId: String(SENDER.id),
@@ -1648,7 +1701,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   })
 
   it('a reply to a prompt already decided decides nothing while another entry waits, and says so', async () => {
-    const h = harness()
+    const h = await harness()
     const { prompt1, prompt2 } = await twoStreamedPrompts(h)
     await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
@@ -1673,7 +1726,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   })
 
   it('with two entries, a reply to a message of the bot that is no prompt decides nothing and says so', async () => {
-    const h = harness()
+    const h = await harness()
     const { trigger1, trigger2, prompt1, prompt2 } = await twoStreamedPrompts(h)
 
     // The replied message is the bot's, and not one of its prompts.
@@ -1696,7 +1749,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   })
 
   it('in a forum, a reply to a message of the bot in another topic than the waiting entry says so and decides nothing', async () => {
-    const h = harness()
+    const h = await harness()
     tasks.set('task-1', {
       requestId: 'approval-1',
       userId: String(SENDER.id),
@@ -1727,7 +1780,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   })
 
   it('with one entry, a reply to a message of a user follows the count rule and decides it', async () => {
-    const h = harness()
+    const h = await harness()
     tasks.set('task-1', {
       requestId: 'approval-1',
       userId: String(SENDER.id),
@@ -1745,7 +1798,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   })
 
   it('with one entry, a command whose reply is the forum topic root follows the count rule and decides it', async () => {
-    const h = harness()
+    const h = await harness()
     tasks.set('task-1', {
       requestId: 'approval-1',
       userId: String(SENDER.id),
@@ -1831,12 +1884,17 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
 
 // ── The mcp-host session grouping, against the shared vectors ────────────────
 
-/** The four Message fields channel-reader sends to mcp-host for one message. */
+/**
+ * The Message fields that place one message in an mcp-host session: sender,
+ * channel type, channel id, thread id and, for slack, teams and telegram, the
+ * receiving CommunicationChannel's providerTarget.
+ */
 type SessionFields = {
   sender: string
   channelType: Message['channelType']
   channelId: string
   threadId?: string
+  providerTarget?: ProviderTargetIdentity
 }
 
 type SessionKeyVectors = {
@@ -1860,10 +1918,27 @@ const SESSION_KEY_VECTORS = JSON.parse(
 /**
  * A message built by hand from the vector's fields. The thread id is set
  * exactly as the vector gives it (an omitted key stays absent), which no
- * adapter does for an empty string; that row is contract-only.
+ * adapter does for an empty string; that row is contract-only. A vector's
+ * providerTarget is carried where the adapters put it, in providerIdentity.
  */
 function vectorMessage(fields: SessionFields, content: string, messageId: string): Message {
+  const target = fields.providerTarget
+  let providerIdentity: Message['providerIdentity']
+  if (target) {
+    const medium = fields.channelType
+    if (medium !== 'slack' && medium !== 'teams' && medium !== 'telegram') {
+      throw new Error(`a vector with a providerTarget has channel type ${medium}`)
+    }
+    providerIdentity = {
+      medium,
+      providerUserId: fields.sender,
+      providerChannelId: fields.channelId,
+      providerEventId: messageId,
+      providerTarget: target,
+    }
+  }
   return {
+    ...(providerIdentity ? { providerIdentity } : {}),
     channelType: fields.channelType,
     channelId: fields.channelId,
     sender: fields.sender,
@@ -1873,6 +1948,20 @@ function vectorMessage(fields: SessionFields, content: string, messageId: string
     ...('threadId' in fields ? { threadId: fields.threadId } : {}),
     rawData: {},
   }
+}
+
+/** The CommunicationChannels the two messages of a vector pair name, each once. */
+function vectorChannels(pair: SessionKeyVectors['pairs'][number]): CommunicationChannelCRD[] {
+  const channels = new Map<string, CommunicationChannelCRD>()
+  for (const fields of [pair.a, pair.b]) {
+    const name = fields.providerTarget?.communicationChannelName
+    if (!name) continue
+    if (fields.channelType !== 'slack' && fields.channelType !== 'telegram') {
+      throw new Error(`no fake channel for a vector of type ${fields.channelType}`)
+    }
+    channels.set(name, adapterTestChannel(fields.channelType, name))
+  }
+  return [...channels.values()]
 }
 
 describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
@@ -1885,7 +1974,10 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
   it.each(SESSION_KEY_VECTORS.pairs.map(pair => [pair.label, pair] as const))(
     '%s: the first button is refused as not found exactly when the two share a session',
     async (_label, pair) => {
-      const h = harness()
+      const h = await harness({
+        telegramUnderMediumKey: true,
+        extraChannels: vectorChannels(pair),
+      })
       const promptA = await triggerWaiting(
         h,
         () => h.reader.handleMessages([vectorMessage(pair.a, 'run tool 1', 'vector-trigger-a')]),
@@ -1923,6 +2015,144 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
               ['approve', 'approval-2'],
             ]
       )
+    }
+  )
+})
+
+// ── One mcp-host session per CommunicationChannel ──────────
+
+/** A Telegram trigger through `bot` whose providerTarget name is replaced by `name`. */
+async function triggerTelegramWithTargetName(
+  h: Harness,
+  bot: TelegramBot,
+  message: TelegramUpdateMessage,
+  name: string,
+  taskId: string,
+  requestId: string
+): Promise<Prompt> {
+  const built = buildThrough(bot, message)
+  const identity = built?.providerIdentity
+  if (!built || !identity?.providerTarget) throw new Error('the producer set no target')
+  const msg: Message = {
+    ...built,
+    providerIdentity: {
+      ...identity,
+      providerTarget: { ...identity.providerTarget, communicationChannelName: name },
+    },
+  }
+  return triggerWaiting(h, () => h.reader.handleMessages([msg]), taskId, requestId, msg.sender)
+}
+
+describe('storePendingApproval retires only the entries of the same CommunicationChannel', () => {
+  it("bot B's prompt keeps bot A's entry; A's second prompt retires only A's first", async () => {
+    const h = await harness()
+    const triggerA1 = update(BASIC_GROUP, 'run tool 1')
+    const promptA1 = await triggerTelegram(h, BOT_A, triggerA1, 'task-a1', 'approval-a1')
+    expect(storedEntries(h)).toBe(1)
+
+    const triggerB1 = update(BASIC_GROUP, 'run tool 2')
+    const promptB1 = await triggerTelegram(h, BOT_B, triggerB1, 'task-b1', 'approval-b1')
+    // Same sender, chat and thread, another CommunicationChannel: A's entry stays.
+    expect(storedEntries(h)).toBe(2)
+
+    const triggerA2 = update(BASIC_GROUP, 'run tool 3')
+    const promptA2 = await triggerTelegram(h, BOT_A, triggerA2, 'task-a2', 'approval-a2')
+    expect(storedEntries(h)).toBe(2)
+
+    // A's first entry is gone: its button reaches the handler and gets the miss reply.
+    const pressA1 = await telegramPress(h, BOT_A, triggerA1, approveButton(promptA1))
+    expect(pressA1.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    // B's entry was kept, and A's second is present.
+    await telegramPress(h, BOT_B, triggerB1, approveButton(promptB1))
+    expect(decisions(h)).toEqual([['approve', 'approval-b1']])
+    await telegramPress(h, BOT_A, triggerA2, approveButton(promptA2))
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-b1'],
+      ['approve', 'approval-a2'],
+    ])
+  })
+
+  it.each([
+    ['one CommunicationChannel twice', 'telegram-a', 'telegram-a', true],
+    ['two CommunicationChannels', 'telegram-a', 'telegram-b', false],
+    ['two targets with a blank name (no CommunicationChannel part)', ' ', '', true],
+  ] as const)(
+    '%s: the second prompt retires the first exactly when both share a session',
+    async (_label, firstName, secondName, sameSession) => {
+      const h = await harness({
+        telegramUnderMediumKey: true,
+        extraChannels: [adapterTestChannel('telegram', ' ')],
+      })
+      const trigger1 = update(BASIC_GROUP, 'run tool 1')
+      const prompt1 = await triggerTelegramWithTargetName(
+        h,
+        BOT_A,
+        trigger1,
+        firstName,
+        'task-1',
+        'approval-1'
+      )
+      await triggerTelegramWithTargetName(
+        h,
+        BOT_A,
+        update(BASIC_GROUP, 'run tool 2'),
+        secondName,
+        'task-2',
+        'approval-2'
+      )
+      expect(storedEntries(h)).toBe(sameSession ? 1 : 2)
+
+      const press = await telegramPress(h, BOT_A, trigger1, approveButton(prompt1))
+      if (sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(press.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
+    }
+  )
+
+  it.each([
+    ['one Slack CommunicationChannel twice', 'slack-a', true],
+    ['two Slack CommunicationChannels', 'slack-b', false],
+  ] as const)(
+    '%s in one thread: the second prompt retires the first exactly when both share a session',
+    async (_label, secondName, sameSession) => {
+      const h = await harness({ extraChannels: [adapterTestChannel('slack', 'slack-b')] })
+      const prompt1 = await triggerWaiting(
+        h,
+        () => h.reader.handleSlackHandoff(slackThreadHandoff('trigger-1', 'run tool 1', true)),
+        'task-1',
+        'approval-1',
+        'U0FIXTUREUSER'
+      )
+      const second = slackThreadHandoff('trigger-2', 'run tool 2', true)
+      await triggerWaiting(
+        h,
+        () =>
+          h.reader.handleSlackHandoff({
+            ...second,
+            providerTarget: { ...second.providerTarget, communicationChannelName: secondName },
+          }),
+        'task-2',
+        'approval-2',
+        'U0FIXTUREUSER'
+      )
+      expect(storedEntries(h)).toBe(sameSession ? 1 : 2)
+
+      const press = await deliverAndCollect(h, () =>
+        h.reader.handleSlackHandoff(slackThreadHandoff('press-1', approveButton(prompt1), false))
+      )
+      if (sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(press.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
     }
   )
 })

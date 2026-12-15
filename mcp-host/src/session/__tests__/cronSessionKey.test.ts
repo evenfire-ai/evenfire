@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { CronScheduler } from '../../agent/cronScheduler'
+import { resolveTaskSessionKey } from '../../agent/taskExecutor'
+import { CronManageTool } from '../../core/tools/cronManage'
+import { MessageQueue } from '../../queue/messageQueue'
 import type { Task } from '../../queue/types'
+import type { IncomingMessage } from '../../server/types'
 import {
   resolveCanonicalSessionKey,
   resolveCronTaskSessionKey,
@@ -139,6 +144,112 @@ describe('resolveCronTaskSessionKey', () => {
 
     expect(serializeSessionKey(resolveCronTaskSessionKey(task))).toBe(
       'user-7:teams:19:abc@thread.tacv2:default'
+    )
+  })
+})
+
+describe('a cron job runs in the session of the CommunicationChannel that created it', () => {
+  const CC_A = {
+    hostRef: 'ns/host-a',
+    communicationChannelNamespace: 'channels',
+    communicationChannelName: 'cc-a',
+  }
+  const CC_B = { ...CC_A, communicationChannelName: 'cc-b' }
+  const queue = new MessageQueue()
+  const scheduler = new CronScheduler(queue)
+  afterEach(() => scheduler.stop())
+
+  function creatingMessage(
+    providerTarget: typeof CC_A | undefined,
+    messageId: string
+  ): IncomingMessage {
+    return {
+      content: 'schedule the report',
+      channelType: 'slack',
+      channelId: 'C1',
+      sender: 'U1',
+      timestamp: '2026-12-05T10:00:00.000Z',
+      messageId,
+      hostRef: 'ns/host-a',
+      ...(providerTarget
+        ? {
+            providerIdentity: {
+              medium: 'slack' as const,
+              providerUserId: 'U1',
+              providerWorkspaceId: 'W1',
+              providerChannelId: 'C1',
+              providerTarget,
+            },
+          }
+        : {}),
+    }
+  }
+
+  async function createAndFire(sourceMessage: IncomingMessage | undefined): Promise<Task> {
+    const tool = new CronManageTool(scheduler, sourceMessage)
+    const result = await tool.execute({
+      action: 'create',
+      name: `job-${sourceMessage?.messageId ?? 'originless'}`,
+      schedule: '*/5 * * * *',
+      task: 'Run the report',
+    })
+    expect(result.is_error).toBe(false)
+    const job = scheduler.getJob(JSON.parse(result.content).id)!
+    return queue.createTaskFromCron(job.id, job.task, job.origin)
+  }
+
+  it('carries the target from cronManage through the job origin onto the cron task key', async () => {
+    const taskA = await createAndFire(creatingMessage(CC_A, 'm-cron-a'))
+    const taskB = await createAndFire(creatingMessage(CC_B, 'm-cron-b'))
+    expect(resolveTaskSessionKey(taskA)).toBe('U1:slack:C1|cc=channels/cc-a:default')
+    expect(resolveTaskSessionKey(taskB)).toBe('U1:slack:C1|cc=channels/cc-b:default')
+    // The cron message carries the target alone: no providerIdentity, so the
+    // identity gates stay off for cron turns, as at the base.
+    expect(taskA.sourceMessage?.providerTarget).toEqual(CC_A)
+    expect(taskA.sourceMessage?.providerIdentity).toBeUndefined()
+  })
+
+  it('a job created without a target runs in the base-key session; an origin-less job keeps system:cron:<id>', async () => {
+    const baseTask = await createAndFire(creatingMessage(undefined, 'm-cron-base'))
+    expect(resolveTaskSessionKey(baseTask)).toBe('U1:slack:C1:default')
+    const originless = await createAndFire(undefined)
+    expect(originless.sourceMessage).toBeUndefined()
+    expect(resolveTaskSessionKey(originless)).toBe(`system:cron:${originless.cronJobId}:default`)
+  })
+
+  it("a job created during a cron turn of A's job keeps A's target and runs in A's session", async () => {
+    const parent = await createAndFire(creatingMessage(CC_A, 'm-cron-parent'))
+    // The cron turn's own message: top-level providerTarget, no providerIdentity.
+    expect(parent.sourceMessage?.providerIdentity).toBeUndefined()
+    expect(parent.sourceMessage?.providerTarget).toEqual(CC_A)
+    const child = await createAndFire(parent.sourceMessage)
+    expect(scheduler.getJob(child.cronJobId!)!.origin?.providerTarget).toEqual(CC_A)
+    expect(resolveTaskSessionKey(child)).toBe(resolveTaskSessionKey(parent))
+    expect(resolveTaskSessionKey(child)).toBe('U1:slack:C1|cc=channels/cc-a:default')
+  })
+
+  it('resolveCronTaskSessionKey strips the Teams messageid before the CC suffix', () => {
+    const task: Task = {
+      id: 'f',
+      source: 'cron',
+      cronJobId: 'job-f',
+      sourceMessage: {
+        sender: 'user-7',
+        channelType: 'teams',
+        channelId: '19:abc@thread.tacv2;messageid=1700',
+        content: '',
+        timestamp: '2026-12-05T10:00:00.000Z',
+        messageId: 'm-4',
+        hostRef: '',
+        providerTarget: CC_A,
+      },
+      priority: 'normal',
+      status: 'pending',
+      conversationHistory: [],
+      createdAt: new Date('2026-12-05T10:00:00.000Z'),
+    }
+    expect(serializeSessionKey(resolveCronTaskSessionKey(task))).toBe(
+      'user-7:teams:19:abc@thread.tacv2|cc=channels/cc-a:default'
     )
   })
 })
