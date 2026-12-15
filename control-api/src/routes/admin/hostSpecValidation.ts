@@ -1335,6 +1335,24 @@ function channelSwitchOff(
  * field instead. A write carries the active-channel warnings or the unchecked
  * ones, never both.
  */
+/**
+ * Whether `hostApprovalCappingWarnings` will read the channel list for this
+ * pair. The Host update route uses it to run that list before the model lock,
+ * then compares again under the lock against the fresh spec.
+ */
+export function hostApprovalCappingNeedsLookup(
+  incoming: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined
+): boolean {
+  const incomingBlock = approvalBlock(incoming)
+  const storedBlock = approvalBlock(stored)
+  if (ceilingRank(incomingBlock) < ceilingRank(storedBlock)) return true
+  if (approverPolicyRank(incomingBlock) > approverPolicyRank(storedBlock)) return true
+  return FIXED_MODE_CHANNEL_KEYS.some(
+    channel => channelSwitchOff(incomingBlock, channel) && !channelSwitchOff(storedBlock, channel)
+  )
+}
+
 export async function hostApprovalCappingWarnings(
   input: HostApprovalCappingInput
 ): Promise<ApprovalCappingWarning[]> {

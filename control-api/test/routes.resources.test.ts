@@ -1193,6 +1193,53 @@ describe('routes/resources', () => {
       })
     })
 
+    it('a version-less PUT does not report a capping warning another writer already stored', async () => {
+      // The ratchet read still has no ceiling, so the list runs. By the read
+      // under the lock the stored ceiling is already manual, which is this
+      // body, so this caller changes nothing. The warning belongs to the
+      // writer who stored it.
+      class SnapshotRacingGateway extends MockGateway {
+        private hostReads = 0
+        override async getResource(
+          plural: Parameters<MockGateway['getResource']>[0],
+          name: Parameters<MockGateway['getResource']>[1],
+          namespace?: string
+        ) {
+          const resource = (await super.getResource(plural, name, namespace)) as {
+            spec?: Record<string, unknown>
+          }
+          if (plural !== 'hosts' || name !== 'agent-snapshot') return resource
+          this.hostReads += 1
+          if (this.hostReads !== 1) return resource
+          // The ratchet read keeps the spec it saw. The store, which later
+          // reads return, already holds the other writer's ceiling.
+          const seen = { ...resource, spec: { ...resource.spec } }
+          resource.spec = { ...resource.spec, approval: { modeCeiling: 'manual' } }
+          return seen
+        }
+      }
+      const gateway = new SnapshotRacingGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-snapshot' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-snapshot')
+      const list = vi.spyOn(gateway, 'listResource')
+
+      const res = await request(app)
+        .put('/admin/hosts/agent-snapshot')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(200)
+      expect(res.body.warnings).toBeUndefined()
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect((await storedHost(gateway, 'agent-snapshot')).spec.approval).toEqual({
+        modeCeiling: 'manual',
+      })
+    })
+
     async function confirmTelegramChannel(
       app: express.Express,
       gateway: MockGateway,
