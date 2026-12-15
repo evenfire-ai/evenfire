@@ -7,6 +7,35 @@
  * on the fake's log, on the stored Host as it changed, and on the rendered
  * page.
  *
+ * **PR B1, the Modes and channels card** (spec §7 PR B, plan Task 20). The
+ * model also runs the card's commands (Edit, each field, Save, Cancel, and the
+ * confirmation dialog's confirm and back) and the events F1–F10, F12, F13,
+ * F15 and F17–F24, reached through the PR A commands, `ExternalSpec` (F21),
+ * `PerToolFirstSave` (F19), a card PUT held or hung before its apply (F23)
+ * and a per-tool save between the card's Edit and its Save (F24). The CRD
+ * choice includes a v0.12.1 cluster whose apiserver ignores strict field
+ * validation (`ignoresStrict`), where the switch's PUT on an agent with no
+ * block stores `{}` and the run removes it again (§6.3 B1, D6c). F11 (a
+ * channel connected during a write), F14 (a PR A tab) and F16 (two browser
+ * tabs) stay out; U11, U20 and U16 cover them, and S9 is U11's and the
+ * contract test's. Its checks, each counted by name: S2card, S3card,
+ * S4cardAfterSwitch and S4unfenced (S4 over outcomes), S7card, S10, S11,
+ * S12, S13, L6 and L7.
+ *
+ * **The card's base in the oracle** (spec A6). When the card turns dirty the
+ * suite reads what the edit view showed and takes, as the base, the logged
+ * read or write response of the agent that shows those values, of the highest
+ * generation (`captureCardBase`); hidden lists come from that answer. Four
+ * things of the same instance then replace parts of it, each taken from a
+ * logged answer: a switch outcome (its ceiling and generation, and block
+ * existence when its run created the block), a block-creating write (its
+ * existence, generation and `defaultPolicy`), this instance's own per-tool
+ * write answered by its PUT whose fresh read had the base generation (its
+ * answer's generation), and a raise-guard stop (its read's generation). A
+ * block-creating write and a switch outcome that settle while a card save of
+ * the instance runs are held until that save settles, then applied in that
+ * order (B1 Ruling 39). Nothing else moves the base; a load never does.
+ *
  * **Scheduling.** The fake's `schedule` hook hands each Host-route point that
  * decides an ordering to `fc.scheduler()`: a read's arrival (it takes its
  * answer from the store then), a write's apply, and every delivery. A `Step`
@@ -15,8 +44,8 @@
  * at once. The protocols run on the virtual clock (test/fixtures/approvalClock),
  * which only `AdvanceClock` and the drain at the end move.
  *
- * **Who sent each request.** `saveTools` and `setManualNow` are wrapped,
- * unchanged, so that each call runs inside an `AsyncLocalStorage` context;
+ * **Who sent each request.** `saveTools`, `saveSettings` and `setManualNow`
+ * are wrapped, unchanged, so that each call runs inside an `AsyncLocalStorage` context;
  * `fetch` reads the context and tags the fake's log entry. A request with no
  * tag is a load, or one of the page's older saves (Overview, Model,
  * guardrails); the pre-PR A tab's PUT (E23) is the suite's own, with its own
@@ -39,9 +68,17 @@
  *   no `saved` save behind it breaks S3; with no `saved` or `already` switch,
  *   S4. So does a success toast in other words, unless it is one of the
  *   page's own save toasts.
+ * - Also after every step, for the card: S11 (after a write of this instance
+ *   created the block, the tab never shows the agent inheriting unless a
+ *   later load says so); and as a write settles, L6 (each approval warning of
+ *   its answer is shown: in the card's notice, the switch's result, the
+ *   per-tool section, or the root toast) and L7 (after a switch outcome of
+ *   this instance, a card in Edit has Manual as its draft's highest mode).
  * - At rest, once the scheduler is drained and the clock has run out: S1, S2,
  *   S3, S4, S7 and S8 on the history, L1 and L2 again, L3, and L4 (every
- *   switch run was shown, in its tab or by its toast).
+ *   switch run was shown, in its tab or by its toast); and for the card
+ *   S2card, S3card, S4 over outcomes (S4cardAfterSwitch, S4unfenced), S7card,
+ *   S10, S12 and S13.
  * - After a fixed example: that it reached the case it pins (`PINS`), as a
  *   harness check.
  * The properties a step breaks are thrown together, so a counterexample names
@@ -55,11 +92,15 @@
  * all five. The block, the
  * tools (true, false or absent), the policy, the approvers and the judge come
  * from readers in this file, not from the product's helpers. The one product
- * helper left is `looseningItems`, for S7 (see its import). The section's
+ * helper left is `looseningItems`, for S7 (see its import). The card's
+ * outcomes (S4 over outcomes, S7card's lines, the notice's lowering sentences)
+ * compose mcp-host's `requestedApprovalMode`, `readModeCeiling`,
+ * `readChannelCap` and `effectiveApprovalMode`, as the A6 outcome fixture
+ * does (`reachOf`), never `lib/approvalEffective`. The section's
  * "Unsaved changes" decides nothing: the suite keeps its own dirty flag from
  * the rows it set.
  *
- * **Runs (Ruling 53).** `APPROVAL_MODEL_RUNS` generated runs (default 75, see
+ * **Runs (Ruling 53).** `APPROVAL_MODEL_RUNS` generated runs (default 50, see
  * Budget) follow the fixed `EXAMPLES`. `APPROVAL_MODEL_SEED` sets the seed, which is
  * logged; `APPROVAL_MODEL_PATH` with `APPROVAL_MODEL_REPLAY` replays a reported
  * failure (its `path` and its commands' `replayPath`);
@@ -80,7 +121,10 @@
  *   v0.12.1 CRD the switch writes a `modeCeiling` the CRD lacks: control-api
  *   sends it with strict field validation and answers 422
  *   `approval_field_unsupported` (§6.9), nothing is stored, and the switch
- *   fails with the older-CRD message and no kubectl command (§6.3).
+ *   fails with the older-CRD message and no kubectl command (§6.3). With
+ *   `ignoresStrict` the apiserver prunes it instead: the switch's PUT stores
+ *   no ceiling (and `{}` on an agent with no block), and a card PUT that
+ *   writes a field the CRD lacks stores without it (`not_stored`).
  *
  * The agents are `alpha` and `beta`, names no other test file uses: the
  * Host-changed notice also crosses threads on its BroadcastChannel.
@@ -92,8 +136,11 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
+  effectiveApprovalMode,
+  readChannelCap,
   readChannelSwitch,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../../../mcp-host/src/core/approval/approvalMode'
 import type { ApprovalConfig } from '../../../mcp-host/src/core/extensions/approvalTypes'
 import {
@@ -104,20 +151,41 @@ import {
   LOOSENING_DIALOG_TITLE,
 } from '../../components/HostApprovalSection/constants'
 import type { FirstSavePolicy, RowState } from '../../components/HostApprovalSection/types'
-import { CREATED_BLOCK_TEXT } from '../../components/HostApprovalsTab/constants'
+import {
+  CANCEL_LABEL,
+  CHANNEL_LABELS,
+  CREATED_BLOCK_TEXT,
+  EDIT_LABEL,
+  HIGHEST_MODE_LABEL,
+  INHERITED_POLICY_TEXT,
+  MODES_CARD_TITLE,
+  MODES_SAVED_TOAST,
+  RESULT_CHANNEL_LABELS,
+  UNBLOCKED_TEXT,
+  UNBLOCK_LABEL,
+  WHO_CAN_RAISE_LABEL,
+} from '../../components/HostApprovalsTab/constants'
 import { apiSend } from '../../lib/api'
+import type { HighestMode, MessagingChannel } from '../../lib/approvalEffective'
 // S7 only: spec A6 makes the loosening oracle (approvalLoosening.oracle.test.ts,
 // checked against mcp-host's asks fixture) the check of the item list itself;
 // this suite checks that every item a write loosens was in a confirmed dialog.
 import { looseningItems } from '../../lib/approvalLoosening'
+import { notifyHostChanged } from '../../lib/hostApprovalDisplay'
 import {
   type ApprovalWarningCode,
+  type CardPolicyChoice,
   IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
+  RAISE_GUARD_LINE,
+  type SettingsSaveInput,
+  type SettingsSaveOutcome,
   type ToolsSaveInput,
   type ToolsSaveOutcome,
   __setApprovalClockForTests,
+  emptySettingsMessage,
   isSettingManual,
+  setManualNow,
 } from '../../lib/hostApprovalSave'
 import {
   type VirtualClock,
@@ -157,6 +225,12 @@ const tracking = vi.hoisted(() => ({
   manual: null as
     | null
     | ((host: string, run: () => Promise<OffSwitchOutcome>) => Promise<OffSwitchOutcome>),
+  card: null as
+    | null
+    | ((
+        input: SettingsSaveInput,
+        run: () => Promise<SettingsSaveOutcome>
+      ) => Promise<SettingsSaveOutcome>),
 }))
 
 vi.mock('../../lib/hostApprovalSave', async importOriginal => {
@@ -165,6 +239,10 @@ vi.mock('../../lib/hostApprovalSave', async importOriginal => {
     ...actual,
     saveTools: (input: ToolsSaveInput) =>
       tracking.save ? tracking.save(input, () => actual.saveTools(input)) : actual.saveTools(input),
+    saveSettings: (input: SettingsSaveInput) =>
+      tracking.card
+        ? tracking.card(input, () => actual.saveSettings(input))
+        : actual.saveSettings(input),
     setManualNow: (host: string, options?: { namespace?: string }) =>
       tracking.manual
         ? tracking.manual(host, () => actual.setManualNow(host, options))
@@ -174,17 +252,21 @@ vi.mock('../../lib/hostApprovalSave', async importOriginal => {
 
 // ── Budget (Ruling 53) ──────────────────────────────────────────────────────
 
-// N = 75, below the spec's 100 (Ruling 53: the largest N under 60 s inside the
-// whole control-ui run). On an Apple M4 with Node 24 (9 workers), N = 100 took
-// 54-78 s there, over 60 s in 7 of 9 runs, and 17-23 s alone; N = 75 took
-// 41-48 s there in 4 runs. APPROVAL_MODEL_RUNS=100 runs the spec's N.
-const NUM_RUNS = Number(process.env.APPROVAL_MODEL_RUNS ?? 75)
+// N = 50, below the spec's 100 (Ruling 53: the largest N under 60 s inside the
+// whole control-ui run). For PR A, on an Apple M4 with Node 24 (9 workers),
+// N = 100 took 54-78 s there and N = 75 took 41-48 s. With the Modes and
+// channels card (plan Task 20: its commands and 36 fixed examples, seed 101,
+// 10 cores), N = 75 took 64.7-65.6 s there, N = 60 61.7-64.0 s, N = 55
+// 57.4-58.1 s (within 2 s of the limit) and N = 50 51.8-52.5 s; N = 75 takes
+// 23-27 s alone. APPROVAL_MODEL_RUNS=100 runs the spec's N.
+const NUM_RUNS = Number(process.env.APPROVAL_MODEL_RUNS ?? 50)
 const MAX_COMMANDS = 60
 /**
  * The per-test timeout, per run: about twice the slowest mean time per run
- * measured inside the whole control-ui run (0.68 s: 78.4 s over 116 runs;
- * single runs there took up to 2.5 s). About 126 s at N = 75, and it grows
- * with APPROVAL_MODEL_RUNS.
+ * measured inside the whole control-ui run (0.67 s with the card: 64.0 s over
+ * 96 runs at N = 60; PR A's was 0.68 s, 78.4 s over 116 runs; single runs
+ * there took up to 2.5 s). About 116 s at N = 50, and it grows with
+ * APPROVAL_MODEL_RUNS.
  */
 const TIMEOUT_MS_PER_RUN = 1_350
 
@@ -280,7 +362,7 @@ const INHERITING_TEXT = 'This agent has no approval settings of its own.'
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
-type Owner = { kind: 'save' | 'switch' | 'legacy'; id: number }
+type Owner = { kind: 'save' | 'switch' | 'legacy' | 'card'; id: number }
 type Tools = Record<string, boolean>
 type OlderKind = 'overview' | 'model' | 'guardrails'
 
@@ -328,6 +410,89 @@ type View = {
    * the oracle's reader, in the edit session the suite last opened.
    */
   dirty: boolean
+  /** The Modes and channels card of this view, as the oracle holds it. */
+  card: CardOracle
+  /**
+   * The block-creating writes of this instance that settled in this view: a
+   * switch run that created the block, a card first save and a per-tool first
+   * save (spec §6.9, "When a write of this instance creates the block"; S11, S12).
+   */
+  creations: Array<{ kind: 'switch' | 'card' | 'save'; settleLogLen: number; settleStep: number }>
+}
+
+/**
+ * The card's base (spec A6, "The card's base in the oracle"): the block, its
+ * existence and its generation, from the logged answer it was captured from,
+ * and since then the replacements of this instance's own writes.
+ */
+type CardBase = {
+  block: Record<string, unknown> | undefined
+  exists: boolean
+  generation: number | undefined
+  /** The logged answer the base was captured from (its seq), or the seed. */
+  source: number | 'seed'
+  logLen: number
+  /** The step the card turned dirty in. */
+  step: number
+}
+
+/**
+ * The card's draft as the oracle reads it: the edit view's highest mode,
+ * policy and switches, and the lists the suite typed and the channels it
+ * unblocked in this edit session. A list it did not type is the base's.
+ */
+type CardDraftOracle = {
+  mode: HighestMode
+  policy: CardPolicyChoice | null
+  switches: Record<MessagingChannel, boolean>
+  listed: Partial<Record<MessagingChannel, string[]>>
+  unblocked: MessagingChannel[]
+}
+
+/** What a card Save (or a dialog's confirm) hands the save it starts. */
+type CardPress = {
+  viewId: number
+  draft: CardDraftOracle
+  /** The oracle's base when Save was pressed; a raise-guard stop moves its generation. */
+  base: CardBase
+  /** The chat types of the dialog confirmed for this save; null when no dialog showed. */
+  labels: SessionChannel[] | null
+  /** The confirmed dialog showed the raise guard's line (spec §6.9 step 6). */
+  guardLine: boolean
+  /** The step Save was pressed in. */
+  pressStep: number
+}
+
+type CardOracle = {
+  /** The card shows its edit view (read from the page after each step). */
+  editing: boolean
+  dirty: boolean
+  base: CardBase | null
+  /** The lists typed and the channels unblocked in this edit session. */
+  listed: Partial<Record<MessagingChannel, string[]>>
+  unblocked: Set<MessagingChannel>
+  /** The press whose dialog is open, for the confirm that follows it. */
+  dialog: CardPress | null
+  /** Block-creating writes and switch outcomes held while a card save of this view runs. */
+  held: Array<{ kind: 'creation'; host: HostObject } | { kind: 'switch'; record: SwitchRecord }>
+}
+
+type CardSaveRecord = {
+  card: true
+  id: number
+  agent: Agent
+  input: SettingsSaveInput
+  press: CardPress
+  instanceId: number
+  viewId: number
+  startStep: number
+  outcome?: SettingsSaveOutcome
+  settleStep?: number
+  settleLogLen?: number
+  /** It settled in the view (the card) that ran it. */
+  settledInView?: boolean
+  /** afterCommand has applied its settle; until then the card's save still runs for the oracle. */
+  processed?: boolean
 }
 
 type GroupWrite = { stored: HostObject; settleLogLen: number; settleStep: number }
@@ -368,6 +533,11 @@ type SwitchRecord = {
   clockMoved: boolean
   /** Whether it settled in the instance and agent that ran it. */
   settledInInstance?: boolean
+  /**
+   * Run by a second Approvals tab of the agent in this browser tab
+   * (`SwitchElsewhere`), which shows its outcome itself: no toast of it here.
+   */
+  elsewhere?: boolean
 }
 
 type StoreEvent = {
@@ -393,6 +563,8 @@ type FaultKind =
   | '502'
   | '504'
   | '429'
+  /** Held before its apply until `ReleaseHold` (or `ApplyLate`) lets it go. */
+  | 'hold'
 type FaultTarget = 'put' | 'read' | 'load'
 
 type Fault = {
@@ -417,6 +589,8 @@ type World = {
   fake: FakeControlApi
   clock: VirtualClock
   crd: HostCrdApprovalVersion
+  /** The apiserver prunes a field the CRD lacks instead of refusing it (no strict field validation). */
+  ignoresStrict: boolean
   /** Agents with an active Telegram, Slack or Teams channel: control-api's capping check warns. */
   liveBot: Agent[]
   page: HostPageHandle
@@ -429,9 +603,17 @@ type World = {
   sentAt: Map<number, number>
   saves: SaveRecord[]
   switches: SwitchRecord[]
+  cardSaves: CardSaveRecord[]
   legacyCount: number
   press: Press | null
-  justSettled: Array<SaveRecord | SwitchRecord>
+  cardPress: CardPress | null
+  /** A switch run starting now is a second Approvals tab's (`SwitchElsewhere`). */
+  elsewhere: boolean
+  justSettled: Array<SaveRecord | SwitchRecord | CardSaveRecord>
+  /** The step each scheduled read arrived in: it took its answer from the store then. */
+  arrivedAt: Map<number, number>
+  /** The step each scheduled write reached its apply point (accepted or refused there). */
+  appliedAt: Map<number, number>
   seeds: Record<Agent, HostObject>
   observed: Record<Agent, HostObject>
   appliedSeen: Set<number>
@@ -566,6 +748,7 @@ function ceilingOfBlock(
 
 /** The session channels mcp-host reads a ceiling for; `rpc` is Desktop. */
 const SESSION_CHANNELS = ['rpc', 'email', 'telegram', 'slack', 'teams'] as const
+type SessionChannel = (typeof SESSION_CHANNELS)[number]
 
 /** Every session channel's ceiling, as one comparable value. */
 function ceilingKeyOfBlock(block: Record<string, unknown> | undefined): string {
@@ -714,6 +897,160 @@ function unstoredLeaves(
   return out
 }
 
+// ── The card's settings and outcomes, by the oracle's readers ──────────────
+
+const MODE_RANK: Readonly<Record<'manual' | 'auto' | 'allow_all', number>> = {
+  manual: 0,
+  auto: 1,
+  allow_all: 2,
+}
+/** Telegram, Slack and Teams: no approval step, so a first save's line is the cluster default's. */
+const FIXED_SESSION_CHANNELS: ReadonlySet<SessionChannel> = new Set(['telegram', 'slack', 'teams'])
+/** The channels whose settings the card owns. */
+const CARD_CHANNELS: readonly MessagingChannel[] = ['telegram', 'slack', 'teams', 'email']
+
+/**
+ * The highest mode a session of `owner` (undefined: anyone not listed) runs at
+ * on `type` under `block` (spec §6.9, the outcome function), composed from
+ * mcp-host's own readers as the A6 outcome fixture composes them:
+ * min(requested allow_all, ceiling, channel cap).
+ */
+function reachOf(
+  block: Record<string, unknown> | undefined,
+  type: SessionChannel,
+  owner: string | undefined
+): 'manual' | 'auto' | 'allow_all' {
+  const snapshot = snapshotOf(block)
+  return effectiveApprovalMode(
+    requestedApprovalMode(type, 'allow_all'),
+    readModeCeiling(snapshot, type),
+    readChannelCap(snapshot, type, owner)
+  )
+}
+
+/** The owners whose outcome can differ: anyone not listed, and each person listed in either block. */
+function ownersOf(
+  ...blocks: Array<Record<string, unknown> | undefined>
+): Array<string | undefined> {
+  const listed = new Set<string>()
+  for (const block of blocks) {
+    for (const type of CHANNEL_TYPES) {
+      for (const id of channelOf(block, type).approvers) if (id !== '') listed.add(id)
+    }
+  }
+  return [undefined, ...listed]
+}
+
+/**
+ * The chat types with a loosening line from `before` to `after` (spec §6.6,
+ * "Card changes"): some owner's outcome rises. On a first save (`before`
+ * undefined) Desktop and email are measured from the code defaults, and each
+ * of Telegram, Slack and Teams that ends above Manual is a line, whatever the
+ * cluster default was (spec A6's named exception).
+ */
+function risingChannels(
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown>
+): Set<SessionChannel> {
+  const firstSave = before === undefined
+  const out = new Set<SessionChannel>()
+  for (const type of SESSION_CHANNELS) {
+    for (const owner of ownersOf(before, after)) {
+      const now = reachOf(after, type, owner)
+      if (firstSave && FIXED_SESSION_CHANNELS.has(type)) {
+        if (now !== 'manual') out.add(type)
+        continue
+      }
+      if (MODE_RANK[now] > MODE_RANK[reachOf(before ?? {}, type, owner)]) out.add(type)
+    }
+  }
+  return out
+}
+
+/** A write raised an outcome above Manual: some chat type and owner end above Manual, and higher than before. */
+function raisedAboveManual(
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown> | undefined
+): boolean {
+  return SESSION_CHANNELS.some(type =>
+    ownersOf(before, after).some(owner => {
+      const now = reachOf(after, type, owner)
+      return now !== 'manual' && MODE_RANK[now] > MODE_RANK[reachOf(before, type, owner)]
+    })
+  )
+}
+
+/**
+ * The settings the card owns (spec §6.9), each on its effective value by the
+ * oracle's readers: the ceiling per session channel, the policy, and each
+ * channel's switch, `enabled` and listed people (a set).
+ */
+function cardSettingsOfBlock(block: Record<string, unknown> | undefined): Map<string, string> {
+  const out = new Map<string, string>([
+    ['modeCeiling', ceilingKeyOfBlock(block)],
+    ['defaultPolicy', policyOf(block)],
+  ])
+  for (const type of CARD_CHANNELS) {
+    const channel = channelOf(block, type)
+    out.set(`channels.${type}.switch`, channel.switch)
+    out.set(`channels.${type}.enabled`, JSON.stringify(channel.enabled))
+    out.set(`channels.${type}.approvers`, JSON.stringify(channel.approvers))
+  }
+  return out
+}
+
+/** The card settings whose effective values differ. */
+function cardDifferences(a: Map<string, string>, b: Map<string, string>): string[] {
+  return [...a.keys()].filter(key => a.get(key) !== b.get(key))
+}
+
+/**
+ * The settings a card draft stands for, over the base it was set on: the
+ * highest mode, the policy (the base's while none is chosen), each switch,
+ * `enabled` (true after "Unblock", else the base's) and the listed people
+ * (the list typed, else the base's).
+ */
+function draftCardSettings(draft: CardDraftOracle, base: CardBase): Map<string, string> {
+  const out = new Map<string, string>([
+    [
+      'modeCeiling',
+      ceilingKeyOfBlock(draft.mode === 'fixed_channels_only' ? {} : { modeCeiling: draft.mode }),
+    ],
+    [
+      'defaultPolicy',
+      draft.policy === null ? policyOf(base.block) : policyOf({ defaultPolicy: draft.policy }),
+    ],
+  ])
+  for (const type of CARD_CHANNELS) {
+    const was = channelOf(base.block, type)
+    const typed = draft.listed[type]
+    out.set(
+      `channels.${type}.switch`,
+      readChannelSwitch(
+        snapshotOf({ channels: { [type]: { allowModeChange: draft.switches[type] } } }),
+        type
+      )
+    )
+    out.set(
+      `channels.${type}.enabled`,
+      JSON.stringify(draft.unblocked.includes(type) ? true : was.enabled)
+    )
+    out.set(
+      `channels.${type}.approvers`,
+      JSON.stringify(typed ? [...new Set(typed)].sort() : was.approvers)
+    )
+  }
+  return out
+}
+
+/** The draft differs from its base (spec §6.9 States): on a setting, or a policy chosen with no block. */
+function cardDraftDirty(draft: CardDraftOracle, base: CardBase): boolean {
+  return (
+    cardDifferences(draftCardSettings(draft, base), cardSettingsOfBlock(base.block)).length > 0 ||
+    (draft.policy !== null && !base.exists)
+  )
+}
+
 /** The CRD prunes and defaults the block, as the apiserver does on write (Ruling 52). */
 function throughCrd(
   block: Record<string, unknown>,
@@ -796,6 +1133,149 @@ function rowValue(root: HTMLElement, label: string): string | null {
   )
 }
 
+/** Every open dialog of `role` titled `title`. */
+function dialogsNamed(role: 'dialog' | 'alertdialog', title: string): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(`[role="${role}"]`)).filter(node => {
+    const labelId = node.getAttribute('aria-labelledby')
+    const label = labelId ? document.getElementById(labelId)?.textContent : null
+    return (label ?? '').trim() === title
+  })
+}
+
+/** The card's confirmation dialog: it shares the per-tool dialog's title, and holds the card's table. */
+function cardDialog(): HTMLElement | null {
+  return (
+    dialogsNamed('alertdialog', LOOSENING_DIALOG_TITLE).find(
+      node => node.querySelector('.cu-host-approvals-tab__dialog') !== null
+    ) ?? null
+  )
+}
+
+/** The per-tool section's loosening dialog (not the card's). */
+function toolsDialog(): HTMLElement | null {
+  return (
+    dialogsNamed('alertdialog', LOOSENING_DIALOG_TITLE).find(
+      node => node.querySelector('.cu-host-approvals-tab__dialog') === null
+    ) ?? null
+  )
+}
+
+/** The Modes and channels card, by its heading. */
+function cardRoot(): HTMLElement | null {
+  const heading = Array.from(document.querySelectorAll<HTMLElement>('h3')).find(
+    node => node.textContent === MODES_CARD_TITLE
+  )
+  return heading?.closest<HTMLElement>('section') ?? null
+}
+
+function cardEditing(card: HTMLElement): boolean {
+  return card.querySelector('[data-card-action="save"]') !== null
+}
+
+function cardFieldset(card: HTMLElement, legend: string): HTMLFieldSetElement | null {
+  return (
+    Array.from(card.querySelectorAll<HTMLFieldSetElement>('fieldset')).find(
+      node => node.querySelector('legend')?.textContent === legend
+    ) ?? null
+  )
+}
+
+/** A channel's row of the card's channel table, by its row header. */
+function cardChannelRow(card: HTMLElement, channel: MessagingChannel): HTMLElement | null {
+  const header = Array.from(card.querySelectorAll<HTMLElement>('th[scope="row"]')).find(
+    node => node.textContent === CHANNEL_LABELS[channel]
+  )
+  return header?.closest<HTMLElement>('tr') ?? null
+}
+
+/** What the card's edit view shows, read with the oracle's own selectors. */
+type CardForm = {
+  mode: HighestMode | null
+  policy: CardPolicyChoice | null
+  /** The policy group says the agent has no settings of its own (`INHERITED_POLICY_TEXT`). */
+  inherited: boolean
+  switches: Record<MessagingChannel, boolean>
+  /** Each channel's listed people as typed, while the column shows them. */
+  listed: Partial<Record<MessagingChannel, string[]>>
+  /** Each channel the row says is blocked for listed people (with Unblock), while shown. */
+  blocked: Partial<Record<MessagingChannel, boolean>>
+}
+
+function checkedValue(fieldset: HTMLFieldSetElement | null): string | null {
+  return fieldset?.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.value ?? null
+}
+
+function listedEntries(text: string): string[] {
+  return text.split(/\r?\n/).filter(line => line.trim() !== '')
+}
+
+function cardForm(card: HTMLElement): CardForm {
+  const policyGroup = cardFieldset(card, WHO_CAN_RAISE_LABEL)
+  const switches = {} as Record<MessagingChannel, boolean>
+  const listed: CardForm['listed'] = {}
+  const blocked: CardForm['blocked'] = {}
+  for (const channel of CARD_CHANNELS) {
+    const row = cardChannelRow(card, channel)
+    switches[channel] =
+      row?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked ?? false
+    const area = row?.querySelector<HTMLTextAreaElement>('textarea')
+    if (area) listed[channel] = listedEntries(area.value)
+    if (row && area) {
+      blocked[channel] =
+        button(row, UNBLOCK_LABEL) !== null || (row.textContent ?? '').includes(UNBLOCKED_TEXT)
+    }
+  }
+  return {
+    mode: checkedValue(cardFieldset(card, HIGHEST_MODE_LABEL)) as HighestMode | null,
+    policy: checkedValue(policyGroup) as CardPolicyChoice | null,
+    inherited: (policyGroup?.textContent ?? '').includes(INHERITED_POLICY_TEXT),
+    switches,
+    listed,
+    blocked,
+  }
+}
+
+/** The highest-mode radio a block seeds, by the oracle's reader. */
+function highestModeOfBlock(block: Record<string, unknown> | undefined): HighestMode {
+  const ceiling = block?.modeCeiling
+  if (ceiling === undefined) return 'fixed_channels_only'
+  return ceiling === 'auto' || ceiling === 'allow_all' ? ceiling : 'manual'
+}
+
+/** The policy radio a block seeds: none with no block, or for a value that is none of the three. */
+function policyChoiceOfBlock(block: Record<string, unknown> | undefined): CardPolicyChoice | null {
+  if (block === undefined) return null
+  const policy = policyOf(block)
+  if (policy === 'open') return 'channel_users'
+  return policy === 'cli_only' || policy === 'designated_approvers' ? policy : null
+}
+
+/** Whether a clean edit view showing `form` shows the values of `block`. */
+function formShows(form: CardForm, block: Record<string, unknown> | undefined): boolean {
+  if (form.mode !== highestModeOfBlock(block)) return false
+  if (form.policy !== policyChoiceOfBlock(block)) return false
+  if (form.inherited !== (block === undefined)) return false
+  for (const channel of CARD_CHANNELS) {
+    const stored = channelOf(block, channel)
+    if (form.switches[channel] !== (stored.switch === 'allow_all')) return false
+    const listed = form.listed[channel]
+    if (listed && !sameJson([...new Set(listed)].sort(), stored.approvers)) return false
+    const blocked = form.blocked[channel]
+    if (blocked !== undefined && blocked !== (stored.enabled === false)) return false
+  }
+  return true
+}
+
+/** The chat types of the card dialog's table rows. */
+function cardDialogChannels(dialog: HTMLElement): SessionChannel[] {
+  const byLabel = new Map(
+    Object.entries(RESULT_CHANNEL_LABELS).map(([type, label]) => [label, type as SessionChannel])
+  )
+  return Array.from(dialog.querySelectorAll<HTMLElement>('tbody th[scope="row"]'))
+    .map(node => byLabel.get(node.textContent ?? ''))
+    .filter((type): type is SessionChannel => type !== undefined)
+}
+
 // ── The world of one run ────────────────────────────────────────────────────
 
 const requestOwner = new AsyncLocalStorage<Owner>()
@@ -806,10 +1286,18 @@ type BlockSeed = {
   tools: Array<[number, boolean]>
   approvers: number
   probe: boolean | null
+  /** Telegram stores `enabled: false`, set outside the card (spec §6.2, "Unblock"). */
+  blocked?: boolean
 }
 
 type Setup = {
   crd: HostCrdApprovalVersion
+  /**
+   * The apiserver ignores strict field validation (a control-api without B0,
+   * spec §6.3 B1): a field the CRD lacks is pruned, not refused. Only the
+   * v0.12.1 CRD lacks one, so it matters only there.
+   */
+  ignoresStrict?: boolean
   start: Agent
   blocks: Record<Agent, BlockSeed | null>
   /** Agents with an active Telegram, Slack or Teams channel (#1828 M2); none when absent. */
@@ -826,7 +1314,12 @@ function blockFrom(agent: Agent, seed: BlockSeed): Record<string, unknown> {
   return {
     ...(seed.ceiling ? { modeCeiling: seed.ceiling } : {}),
     ...(seed.policy ? { defaultPolicy: seed.policy } : {}),
-    channels: { telegram: { approvers: APPROVERS[agent].slice(0, 1 + (seed.approvers % 2)) } },
+    channels: {
+      telegram: {
+        approvers: APPROVERS[agent].slice(0, 1 + (seed.approvers % 2)),
+        ...(seed.blocked ? { enabled: false } : {}),
+      },
+    },
     tools,
   }
 }
@@ -878,6 +1371,14 @@ function scheduleHook(world: () => World): NonNullable<FakeControlApiOptions['sc
       Promise.resolve(),
       `${point} ${entry.method} ${entry.path.replace('/api/v1/admin/hosts/', '')} #${entry.seq}`
     )
+    if (point === 'apply') w.appliedAt.set(entry.seq, w.step)
+    if (point === 'arrival') {
+      w.arrivedAt.set(entry.seq, w.step)
+      // F23: a switch read arrives while a card PUT that raises is sent and not applied.
+      if (w.owners.get(entry.seq)?.kind === 'switch' && cardRaiseInFlight(w, agent)) {
+        count(w.stats, 'events', 'F23')
+      }
+    }
     if (point === 'delivery') {
       w.deliveries.push(entry.seq)
       w.delivered.add(entry.seq)
@@ -927,6 +1428,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     hosts: { alpha: seeds.alpha, beta: seeds.beta },
     crd: setup.crd,
     versionRule: true,
+    ignoresStrictFieldValidation: setup.ignoresStrict ?? false,
     activeFixedModeChannels: setup.liveBot ?? [],
     defaults: pageMountDefaults(),
     schedule: scheduleHook(() => world as World),
@@ -976,6 +1478,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     fake,
     clock,
     crd: setup.crd,
+    ignoresStrict: setup.ignoresStrict ?? false,
     liveBot: setup.liveBot ?? [],
     page: undefined as unknown as HostPageHandle,
     instance: { id: 1, agent: setup.start, tab: APPROVALS_SLUG, viewId: null, mountStep: 0 },
@@ -986,9 +1489,14 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     sentAt,
     saves: [],
     switches: [],
+    cardSaves: [],
     legacyCount: 0,
     press: null,
+    cardPress: null,
+    elsewhere: false,
     justSettled: [],
+    arrivedAt: new Map(),
+    appliedAt: new Map(),
     seeds: { alpha: clone(seeds.alpha), beta: clone(seeds.beta) },
     observed: { alpha: fake.stored('alpha'), beta: fake.stored('beta') },
     appliedSeen: new Set(),
@@ -1035,8 +1543,22 @@ function openView(w: World): void {
     firstLoadFailed: false,
     result: '',
     dirty: false,
+    card: newCardOracle(),
+    creations: [],
   })
   w.instance.viewId = w.viewSeq
+}
+
+function newCardOracle(): CardOracle {
+  return {
+    editing: false,
+    dirty: false,
+    base: null,
+    listed: {},
+    unblocked: new Set(),
+    dialog: null,
+    held: [],
+  }
 }
 
 function currentView(w: World): View | null {
@@ -1068,6 +1590,9 @@ function installTracking(w: World): void {
     if (w.switches.some(item => item.agent === record.agent && !item.outcome)) {
       count(w.stats, 'events', 'E12')
     }
+    if (w.cardSaves.some(save => save.agent === record.agent && !save.outcome)) {
+      count(w.stats, 'events', 'F7')
+    }
     return requestOwner.run({ kind: 'save', id: record.id }, run).then(outcome => {
       record.outcome = outcome
       record.settleStep = w.step
@@ -1081,20 +1606,62 @@ function installTracking(w: World): void {
     const record: SwitchRecord = {
       id: w.switches.length + 1,
       agent,
-      instanceId: w.instance.id,
+      instanceId: w.elsewhere ? -1 : w.instance.id,
       startClock: w.clock.now(),
       startStep: w.step,
-      shown: false,
+      // A second Approvals tab shows its own outcome (L4 is that tab's).
+      shown: w.elsewhere,
       clockMoved: false,
+      ...(w.elsewhere ? { elsewhere: true } : {}),
     }
     w.switches.push(record)
     count(w.stats, 'events', 'E2')
     if (w.saves.some(save => save.agent === agent && !save.outcome)) count(w.stats, 'events', 'E12')
+    if (w.cardSaves.some(save => save.agent === agent && !save.outcome)) {
+      count(w.stats, 'events', 'F20')
+    }
     return requestOwner.run({ kind: 'switch', id: record.id }, run).then(outcome => {
       record.outcome = outcome
       record.settleStep = w.step
       record.settleLogLen = w.fake.log.length
       record.settleClock = w.clock.now()
+      w.justSettled.push(record)
+      return outcome
+    })
+  }
+  tracking.card = (input, run) => {
+    const press = w.cardPress
+    const view = press ? w.views.get(press.viewId) : undefined
+    if (!press || !view) {
+      // Not thrown: the card turns a throw of saveSettings into an error
+      // outcome. Flagged, it fails the step this save starts in.
+      flag(w, 'harness', 'saveSettings ran outside a press of the card Save or its dialog confirm')
+      return run()
+    }
+    const record: CardSaveRecord = {
+      card: true,
+      id: w.cardSaves.length + 1,
+      agent: view.agent,
+      input: clone(input),
+      press,
+      instanceId: view.instanceId,
+      viewId: view.id,
+      startStep: w.step,
+    }
+    w.cardSaves.push(record)
+    count(w.stats, 'events', 'F1')
+    // F7: a per-tool save of the agent is in flight too. F20: a switch run of
+    // the agent goes on while this save runs (or starts while it does, below).
+    if (w.saves.some(save => save.agent === record.agent && !save.outcome)) {
+      count(w.stats, 'events', 'F7')
+    }
+    if (w.switches.some(item => item.agent === record.agent && !item.outcome)) {
+      count(w.stats, 'events', 'F20')
+    }
+    return requestOwner.run({ kind: 'card', id: record.id }, run).then(outcome => {
+      record.outcome = outcome
+      record.settleStep = w.step
+      record.settleLogLen = w.fake.log.length
       w.justSettled.push(record)
       return outcome
     })
@@ -1105,6 +1672,7 @@ async function stopWorld(w: World): Promise<void> {
   w.observer.disconnect()
   tracking.save = null
   tracking.manual = null
+  tracking.card = null
   cleanup()
   resetApprovalTestState()
   vi.unstubAllGlobals()
@@ -1203,19 +1771,25 @@ function afterCommand(w: World): void {
   observeStores(w, 'other')
   trackSection(w)
   trackView(w)
+  const view = currentView(w)
+  const card = cardRoot()
+  if (view) view.card.editing = onApprovals(w) && card !== null && cardEditing(card)
   const settled = w.justSettled.splice(0)
   // A save that settled in its tab in this same step explains the tab's toast
   // and the section's message; a continuation's checks leave those to it.
   const inViewSaves = settled.filter(
-    (record): record is SaveRecord => 'input' in record && saveInView(w, record)
+    (record): record is SaveRecord => isToolsSave(record) && saveInView(w, record)
   )
   for (const record of settled) {
-    if ('input' in record) settleSave(w, record, inViewSaves)
+    if (isCardSave(record)) settleCardSave(w, record)
+    else if (isToolsSave(record)) settleSave(w, record, inViewSaves)
     else settleSwitch(w, record)
   }
+  trackCard(w)
   checkApprovalToasts(w, settled)
   checkSwitchResult(w, settled)
   checkS5(w)
+  checkS11(w)
   checkGroups(w, false)
   const section = perToolSection()
   const message = section ? sectionMessage(section) : null
@@ -1223,11 +1797,25 @@ function afterCommand(w: World): void {
   raise(w)
 }
 
+type Settled = SaveRecord | SwitchRecord | CardSaveRecord
+
+function isCardSave(record: Settled): record is CardSaveRecord {
+  return 'card' in record
+}
+
+function isToolsSave(record: Settled): record is SaveRecord {
+  return 'input' in record && !('card' in record)
+}
+
+function isSwitch(record: Settled): record is SwitchRecord {
+  return !('input' in record)
+}
+
 /**
  * S4 on the page: a switch result the tab shows comes from a run of the
  * switch, for this agent, that settled in this step.
  */
-function checkSwitchResult(w: World, settled: Array<SaveRecord | SwitchRecord>): void {
+function checkSwitchResult(w: World, settled: readonly Settled[]): void {
   const view = currentView(w)
   const root = tabRoot()
   if (!view || !root || !onApprovals(w)) return
@@ -1235,7 +1823,7 @@ function checkSwitchResult(w: World, settled: Array<SaveRecord | SwitchRecord>):
   if (result !== '' && result !== view.result) {
     const ran = settled.some(
       record =>
-        !('input' in record) && record.agent === view.agent && record.instanceId === w.instance.id
+        isSwitch(record) && record.agent === view.agent && record.instanceId === w.instance.id
     )
     if (!ran)
       flag(
@@ -1303,10 +1891,7 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
   const inView = saveInView(w, save)
   const view = currentView(w)
   const section = perToolSection()
-  const reconfirmAsked =
-    outcome.kind === 'reconfirm' &&
-    inView &&
-    dialogNamed('alertdialog', LOOSENING_DIALOG_TITLE) !== null
+  const reconfirmAsked = outcome.kind === 'reconfirm' && inView && toolsDialog() !== null
   if (reconfirmAsked) {
     // Not settled: the dialog asks again in the same edit session.
     save.reported = false
@@ -1335,6 +1920,22 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
       view.lastWrite = write
       // A first save writes the policy too, so it seeds the settings group.
       if (save.press.firstSavePolicy !== undefined) seedSettings(view, write)
+      // The card of this instance: a first save created the block (held
+      // while a card save runs), then this save's own answer (D3g).
+      const host = loggedAnswer(w, { kind: 'save', id: save.id }, outcome.stored as HostObject)
+      if (save.press.firstSavePolicy !== undefined) {
+        view.creations.push({ kind: 'save', settleLogLen: write.settleLogLen, settleStep: w.step })
+        if (host) cardCreation(w, view, host)
+      }
+      cardOwnToolsWrite(w, view, save)
+      // L6: the section shows each approval warning's sentence (spec §6.9 B0).
+      for (const code of outcome.approvalWarnings ?? []) {
+        count(w.stats, 'checks', 'L6')
+        const text = section?.textContent ?? ''
+        if (!text.includes(APPROVAL_WARNING_TEXT[code])) {
+          flag(w, 'L6', `save #${save.id} answered ${code} and its section does not say so`)
+        }
+      }
     }
   } else {
     // L2: after an error, a message, and the draft while its edit session is open.
@@ -1366,7 +1967,7 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         ? 'Manual is saved.'
         : outcome.message === IN_FLIGHT_RAISE_MESSAGE
           ? IN_FLIGHT_RAISE_MESSAGE
-          : switchMayHaveSaved(w, record) && !switchSettledNotManual(w, record)
+          : switchShowsMayHaveSaved(w, record)
             ? 'Manual may have been saved. Reload to check.'
             : 'Manual was not saved.'
     // Shown in the tab that ran it; a continuation is shown by its toast.
@@ -1385,10 +1986,367 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         const write = groupWrite(w, outcome.stored as HostObject, record.settleLogLen)
         view.lastWrite = write
         seedSettings(view, write)
+        if (outcome.kind === 'saved' && outcome.created) {
+          view.creations.push({
+            kind: 'switch',
+            settleLogLen: write.settleLogLen,
+            settleStep: w.step,
+          })
+        }
+        cardSwitchEvent(w, view, record)
+      }
+      // L6: the result shows each approval warning's sentence (§6.3 B1, D11).
+      if (outcome.kind === 'saved') {
+        for (const code of outcome.warnings) {
+          count(w.stats, 'checks', 'L6')
+          if (!result.includes(APPROVAL_WARNING_TEXT[code])) {
+            flag(w, 'L6', `switch #${record.id} answered ${code} and its result does not say so`)
+          }
+        }
       }
     }
   }
   checkL5(w, record.agent, record.settleLogLen as number, `switch #${record.id} (${outcome.kind})`)
+}
+
+// ── The card in the oracle (spec A6, "The card's base in the oracle") ──────
+
+/** A card PUT of `agent` that raises an outcome is sent, not applied, and its save still runs. */
+function cardRaiseInFlight(w: World, agent: Agent): boolean {
+  return w.cardSaves.some(save => {
+    if (save.agent !== agent || save.outcome) return false
+    return cardPuts(w, save).some(put => {
+      if (put.applied || put.delivered) return false
+      const read = freshReadOf(w, { kind: 'card', id: save.id }, put)
+      const fresh = read ? blockOf(hostOfRead(read)) : undefined
+      return risingChannels(fresh, blockOf({ spec: sentSpec(put) }) ?? {}).size > 0
+    })
+  })
+}
+
+/** The card of `view` has a save running: one it started that afterCommand has not settled yet. */
+function cardSaving(w: World, view: View): boolean {
+  return w.cardSaves.some(save => save.viewId === view.id && !save.processed)
+}
+
+/**
+ * The logged answer, of a request `owner` sent, that holds `stored`: a
+ * delivered read, or a delivered 2xx write answer, with the same spec and
+ * generation. The oracle's base takes its values from it, never from the
+ * outcome. A harness error when none does.
+ */
+function loggedAnswer(w: World, owner: Owner, stored: HostObject): HostObject | undefined {
+  const found = [...w.fake.log].reverse().find(entry => {
+    const tag = w.owners.get(entry.seq)
+    if (tag?.kind !== owner.kind || tag.id !== owner.id || !entry.delivered) return false
+    const host =
+      entry.kind === 'read'
+        ? hostOfRead(entry)
+        : (entry.response?.status ?? 0) >= 200 && (entry.response?.status ?? 0) < 300
+          ? (entry.response?.body as HostObject)
+          : undefined
+    return (
+      isRecord(host) &&
+      sameJson(host.spec, stored.spec) &&
+      generationOfHost(host) === generationOfHost(stored)
+    )
+  })
+  if (!found) {
+    flag(w, 'harness', `no logged answer of ${owner.kind} #${owner.id} holds its outcome's Host`)
+    return undefined
+  }
+  return (found.kind === 'read' ? hostOfRead(found) : found.response?.body) as HostObject
+}
+
+/**
+ * A block-creating write of this instance (spec §6.9): a dirty card's base
+ * takes the write's block existence, generation and `defaultPolicy`. Held
+ * while a card save of the view runs (§6.9 step 3), and applied once it has
+ * settled; the latest held one is the one applied (B1 Ruling 39).
+ */
+function cardCreation(w: World, view: View, host: HostObject): void {
+  const card = view.card
+  // F22: the other section of this instance is dirty when a write creates the block.
+  if (view.dirty || card.dirty) count(w.stats, 'events', 'F22')
+  if (cardSaving(w, view)) {
+    card.held.push({ kind: 'creation', host })
+    return
+  }
+  applyCardCreation(w, view, host)
+}
+
+function applyCardCreation(w: World, view: View, host: HostObject): void {
+  const { base, dirty } = view.card
+  if (!dirty || !base) return
+  const block: Record<string, unknown> = { ...(base.block ?? {}) }
+  const stored = blockOf(host)
+  if (stored && Object.hasOwn(stored, 'defaultPolicy')) block.defaultPolicy = stored.defaultPolicy
+  else delete block.defaultPolicy
+  view.card.base = { ...base, block, exists: true, generation: generationOfHost(host) }
+  count(w.stats, 'events', 'cardBaseCreation')
+}
+
+/**
+ * A switch run of this instance that stored Manual or found it (§6.3 B1,
+ * D5): with the card in Edit and no card save running, a dirty card's base
+ * takes the outcome's ceiling and generation, and block existence and
+ * `defaultPolicy` when the run created the block; an open dialog closes; the
+ * draft's highest mode is Manual (L7). While a card save runs it is held,
+ * after any block creation, until that save settles.
+ */
+function cardSwitchEvent(w: World, view: View, record: SwitchRecord): void {
+  const outcome = record.outcome
+  if (!outcome || outcome.kind === 'failed') return
+  const host = loggedAnswer(w, { kind: 'switch', id: record.id }, outcome.stored as HostObject)
+  if (!host) return
+  const created = outcome.kind === 'saved' && outcome.created
+  checkCreatedFlag(w, record)
+  if (cardSaving(w, view)) {
+    if (created) view.card.held.push({ kind: 'creation', host })
+    view.card.held.push({ kind: 'switch', record })
+    return
+  }
+  if (view.card.editing) count(w.stats, 'events', 'F2')
+  if (created) applyCardCreation(w, view, host)
+  applyCardSwitch(w, view, record, host)
+}
+
+function applyCardSwitch(w: World, view: View, record: SwitchRecord, host: HostObject): void {
+  const outcome = record.outcome
+  if (!outcome || outcome.kind === 'failed' || !view.card.editing) return
+  view.card.dialog = null
+  const { base, dirty } = view.card
+  if (dirty && base) {
+    const block: Record<string, unknown> = { ...(base.block ?? {}) }
+    const stored = blockOf(host)
+    const created = outcome.kind === 'saved' && outcome.created
+    for (const key of created ? ['modeCeiling', 'defaultPolicy'] : ['modeCeiling']) {
+      if (stored && Object.hasOwn(stored, key)) block[key] = stored[key]
+      else delete block[key]
+    }
+    view.card.base = {
+      ...base,
+      block,
+      exists: created ? true : base.exists,
+      generation: generationOfHost(host),
+    }
+    count(w.stats, 'events', 'cardBaseSwitch')
+  }
+  checkL7(w, record)
+}
+
+/**
+ * L7: after a switch run of this instance that stored Manual or found it, a
+ * card in Edit has Manual as its draft's highest mode, and no confirmation
+ * dialog of the earlier draft is open (§6.3 B1, D5).
+ */
+function checkL7(w: World, record: SwitchRecord): void {
+  const card = cardRoot()
+  if (!card || !cardEditing(card)) return
+  count(w.stats, 'checks', 'L7')
+  const mode = cardForm(card).mode
+  if (mode !== 'manual') {
+    flag(
+      w,
+      'L7',
+      `switch #${record.id} ended ${record.outcome?.kind} and the card's draft shows ${mode}`
+    )
+  }
+  if (cardDialog() !== null) {
+    flag(w, 'L7', `switch #${record.id} ended and the card's confirmation dialog is still open`)
+  }
+}
+
+/**
+ * The run's `created` against its log where the log decides it: a run whose
+ * PUT answered with the Host it reports created the block exactly when that
+ * PUT was built on a read with no block (§6.3 B1). After a lost answer only
+ * the run's own rule decides (`OffSwitchOutcome.created`), and the oracle
+ * takes the flag as reported; the base it moves is then the outcome's.
+ */
+function checkCreatedFlag(w: World, record: SwitchRecord): void {
+  const outcome = record.outcome
+  if (outcome?.kind !== 'saved') return
+  const owner: Owner = { kind: 'switch', id: record.id }
+  const put = writesOf(w, owner)
+    .filter(
+      entry =>
+        entry.delivered &&
+        entry.response?.status === 200 &&
+        isRecord(entry.response.body) &&
+        sameJson((entry.response.body as HostObject).spec, outcome.stored.spec)
+    )
+    .at(-1)
+  if (!put) return
+  const read = ownedReads(w, owner).find(
+    entry => hostOfRead(entry)?.metadata.resourceVersion === put.versionSent
+  )
+  if (!read) return
+  count(w.stats, 'checks', 'S11')
+  const noBlock = blockOf(hostOfRead(read)) === undefined
+  if (outcome.created !== noBlock) {
+    flag(
+      w,
+      'S11',
+      `switch #${record.id} reported created ${outcome.created} for a PUT built on a read ${noBlock ? 'with no block' : 'with a block'}`
+    )
+  }
+}
+
+/**
+ * This instance's per-tool save answered by its PUT (spec §6.9, card state;
+ * D3g): when the generation of that PUT's own fresh read equals the card
+ * base's, the base generation becomes the answer's. Never held.
+ */
+function cardOwnToolsWrite(w: World, view: View, save: SaveRecord): void {
+  const outcome = save.outcome
+  const { base, dirty } = view.card
+  if (outcome?.kind !== 'saved' || !dirty || !base) return
+  const owner: Owner = { kind: 'save', id: save.id }
+  const put = savePuts(w, save).at(-1)
+  const answered =
+    put !== undefined &&
+    put.delivered &&
+    put.response?.status === 200 &&
+    isRecord(put.response.body) &&
+    sameJson((put.response.body as HostObject).spec, outcome.stored.spec)
+  if (!answered) return
+  const read = ownedReads(w, owner).find(
+    entry => hostOfRead(entry)?.metadata.resourceVersion === put.versionSent
+  )
+  const readGeneration = read ? generationOfHost(hostOfRead(read)) : undefined
+  count(w.stats, 'events', 'F24')
+  if (readGeneration === undefined || readGeneration !== base.generation) return
+  view.card.base = { ...base, generation: generationOfHost(put.response?.body) }
+  count(w.stats, 'events', 'cardBaseToolsWrite')
+}
+
+/**
+ * A card save settled. In its card (the view that ran it, still shown): a
+ * success seeds the settings group, closes the edit view and, on a first
+ * save, is a block-creating write; a raise-guard stop moves the base
+ * generation to its read's and asks again; a `reconfirm` asks again. Then the
+ * held block creation and switch outcomes apply, in that order. Elsewhere it
+ * is a continuation, which the root toast reports (checkApprovalToasts).
+ */
+function settleCardSave(w: World, save: CardSaveRecord): void {
+  save.processed = true
+  const outcome = save.outcome as SettingsSaveOutcome
+  const inView = onApprovals(w) && w.instance.viewId === save.viewId
+  save.settledInView = inView
+  const view = w.views.get(save.viewId)
+  count(w.stats, 'events', `card:${outcome.kind}`)
+  // F12: the cluster's Host CRD lacks a field the card sent (refused, or pruned).
+  if (outcome.kind === 'unsupported' || outcome.kind === 'not_stored') {
+    count(w.stats, 'events', 'F12')
+  }
+  // F8: on an agent with no approval settings, another writer created the block first.
+  if (outcome.kind === 'created_elsewhere' && !save.press.base.exists) {
+    count(w.stats, 'events', 'F8')
+  }
+  if (!inView || !view) {
+    count(w.stats, 'events', 'F15')
+    checkL5(w, save.agent, save.settleLogLen as number, `card save #${save.id} (${outcome.kind})`)
+    return
+  }
+  const card = view.card
+  if (outcome.kind === 'saved') {
+    if (view.groupWrites.tools) count(w.stats, 'events', 'F18')
+    const write = groupWrite(w, outcome.stored as HostObject, save.settleLogLen)
+    view.lastWrite = write
+    seedSettings(view, write)
+    if (!save.press.base.exists) {
+      view.creations.push({ kind: 'card', settleLogLen: write.settleLogLen, settleStep: w.step })
+    }
+    // L6: the card's notice shows each approval warning's sentence (§6.9 step 10).
+    const notice = Array.from(
+      cardRoot()?.querySelectorAll('.cu-host-approvals-tab__card-notice p') ?? []
+    ).map(node => node.textContent ?? '')
+    for (const code of outcome.warnings) {
+      count(w.stats, 'checks', 'L6')
+      if (!notice.includes(APPROVAL_WARNING_TEXT[code])) {
+        flag(
+          w,
+          'L6',
+          `card save #${save.id} answered ${code} and the card's notice does not say so`
+        )
+      }
+    }
+  } else if (outcome.kind === 'generation_moved') {
+    // §6.9 step 6: the base takes the stop's read generation, from that read.
+    const read = ownedReads(w, { kind: 'card', id: save.id })
+      .filter(
+        entry => entry.delivered && generationOfHost(hostOfRead(entry)) === outcome.generation
+      )
+      .at(-1)
+    if (!read)
+      flag(w, 'harness', `card save #${save.id} stopped on a generation no read of it gave`)
+    const generation = read ? generationOfHost(hostOfRead(read)) : outcome.generation
+    if (card.base) card.base = { ...card.base, generation }
+    card.dialog = { ...save.press, base: { ...save.press.base, generation }, labels: null }
+  } else if (outcome.kind === 'reconfirm') {
+    card.dialog = { ...save.press, labels: null }
+  }
+  // Held while the save ran: the latest block creation, then each switch outcome.
+  const held = card.held.splice(0)
+  const creation = held.filter(item => item.kind === 'creation').at(-1)
+  if (creation?.kind === 'creation') applyCardCreation(w, view, creation.host)
+  for (const item of held) {
+    if (item.kind !== 'switch') continue
+    const stored = item.record.outcome as OffSwitchOutcome
+    if (stored.kind === 'failed') continue
+    const host = loggedAnswer(
+      w,
+      { kind: 'switch', id: item.record.id },
+      stored.stored as HostObject
+    )
+    if (host) applyCardSwitch(w, view, item.record, host)
+  }
+  // A stop whose dialog asks again in its edit session has not ended (§6.9
+  // step 6): it fires no notice.
+  if (outcome.kind === 'generation_moved' || outcome.kind === 'reconfirm') return
+  checkL5(w, save.agent, save.settleLogLen as number, `card save #${save.id} (${outcome.kind})`)
+}
+
+/** The card's edit state after a step: out of Edit, the oracle's draft and base are gone. */
+function trackCard(w: World): void {
+  const view = currentView(w)
+  if (!view) return
+  const card = cardRoot()
+  view.card.editing = onApprovals(w) && card !== null && cardEditing(card)
+  if (!view.card.editing) {
+    view.card.dirty = false
+    view.card.base = null
+    view.card.listed = {}
+    view.card.unblocked = new Set()
+  }
+  recheckCardDirty(view)
+  if (cardDialog() === null) view.card.dialog = null
+}
+
+/**
+ * S11: after a write of this instance created `spec.approval`, the tab
+ * never shows the agent as inheriting, unless a load sent after that write
+ * settled says so (spec §7 PR B A4).
+ */
+function checkS11(w: World): void {
+  const view = currentView(w)
+  const root = tabRoot()
+  const last = view?.creations.at(-1)
+  if (!view || !root || !last || !onApprovals(w)) return
+  if (cardRoot() === null && rowValue(root, 'Highest mode') === null) return
+  count(w.stats, 'checks', 'S11')
+  if (!inheritingShown(root)) return
+  const saysSo = loads(w, view.agent, last.settleLogLen, true).some(
+    host => blockOf(host) === undefined
+  )
+  if (!saysSo) {
+    flag(
+      w,
+      'S11',
+      `the ${view.agent} tab shows it inheriting after this instance's ${last.kind} created the block at step ${last.settleStep}`
+    )
+  }
 }
 
 function switchInInstance(w: World, record: SwitchRecord): boolean {
@@ -1449,6 +2407,65 @@ function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
   })
 }
 
+/**
+ * The empty-block check of a switch run, as spec §6.3 B1 defines its inputs,
+ * read from the run's log: the read under the run's last PUT that was built on
+ * a read with no block and was answered 2xx or may have landed (no answer, a
+ * 5xx), and whether the run had evidence that the ceiling was pruned (a 2xx
+ * PUT answer without Manual, the older-CRD 422, or a read that found `{}` at
+ * or after that base read).
+ */
+function emptyBlockCheck(
+  w: World,
+  record: SwitchRecord
+): { baseRead: FakeLogEntry | undefined; evidence: boolean } {
+  const owner: Owner = { kind: 'switch', id: record.id }
+  const reads = ownedReads(w, owner)
+  const readOf = (put: FakeLogEntry) =>
+    reads.find(entry => hostOfRead(entry)?.metadata.resourceVersion === put.versionSent)
+  const puts = writesOf(w, owner).filter(put => isRecord(sentSpec(put).approval))
+  const landed = puts.filter(put => {
+    const status = put.response?.status ?? 0
+    return !put.delivered || status >= 500 || (status >= 200 && status < 300)
+  })
+  const noBlock = landed.filter(put => {
+    const read = readOf(put)
+    return read !== undefined && blockOf(hostOfRead(read)) === undefined
+  })
+  const last = noBlock.at(-1)
+  const baseRead = last ? readOf(last) : undefined
+  const prunedAnswer = puts.some(put => {
+    if (!put.delivered) return false
+    const body = put.response?.body
+    if (put.response?.status === 422) {
+      return isRecord(body) && body.error === 'approval_field_unsupported'
+    }
+    return put.response?.status === 200 && isRecord(body) && !manualEverywhere(body)
+  })
+  const emptyRead =
+    baseRead !== undefined &&
+    reads.some(read => {
+      const block = blockOf(hostOfRead(read))
+      return (
+        read.delivered && read.seq >= baseRead.seq && block !== undefined && sameJson(block, {})
+      )
+    })
+  return { baseRead, evidence: prunedAnswer || emptyRead }
+}
+
+/**
+ * Whether a failed run shows "Manual may have been saved": a PUT of it may
+ * have stored Manual and no later answer settled that it did not (PR A), and
+ * the empty-block check did not end the run in the older-CRD or the
+ * empty-settings failure, which it does whenever it ran with evidence of
+ * pruning (§6.3 B1, "Only with evidence of pruning").
+ */
+function switchShowsMayHaveSaved(w: World, record: SwitchRecord): boolean {
+  if (!switchMayHaveSaved(w, record) || switchSettledNotManual(w, record)) return false
+  const check = emptyBlockCheck(w, record)
+  return !(check.baseRead !== undefined && check.evidence)
+}
+
 /** A toast the step must show: who owes it, its text, its tone, and the property it proves. */
 type ToastDue = {
   owner: string
@@ -1475,15 +2492,87 @@ function isApprovalToast(text: string): boolean {
     text.startsWith('Per-tool overrides') ||
     text.startsWith('Manual ') ||
     text.startsWith(IN_FLIGHT_RAISE_MESSAGE) ||
-    text.startsWith('For agent ')
+    text.startsWith('For agent ') ||
+    text.startsWith('Modes and channels')
   )
 }
 
+/**
+ * The lowering sentences of a card save's notice (spec §6.9 step 10), by the
+ * oracle's readers, from the save's base to the stored block: "Approvals that
+ * chats already gave apply again at Manual." when a chat type and owner falls
+ * from above Manual to Manual, and "In Telegram, Slack and Teams, calls that
+ * Allow all refused now ask in the chat." when one of those three falls from
+ * Allow all. A first save claims neither (B1 Rulings 34, 35).
+ */
+function cardLoweringSentences(base: CardBase, stored: HostObject): string[] {
+  if (!base.exists) return []
+  const before = base.block ?? {}
+  const after = blockOf(stored) ?? {}
+  let toManual = false
+  let leftAllowAll = false
+  for (const type of SESSION_CHANNELS) {
+    for (const owner of ownersOf(before, after)) {
+      const was = reachOf(before, type, owner)
+      const now = reachOf(after, type, owner)
+      if (was !== 'manual' && now === 'manual') toManual = true
+      if (FIXED_SESSION_CHANNELS.has(type) && was === 'allow_all' && now !== 'allow_all') {
+        leftAllowAll = true
+      }
+    }
+  }
+  return [
+    ...(toManual ? ['Approvals that chats already gave apply again at Manual.'] : []),
+    ...(leftAllowAll
+      ? ['In Telegram, Slack and Teams, calls that Allow all refused now ask in the chat.']
+      : []),
+  ]
+}
+
+/** The toast a card save owes (spec §6.9 step 10, its three openings; §11). */
+function cardToastDue(record: CardSaveRecord): ToastDue | null {
+  const outcome = record.outcome as SettingsSaveOutcome
+  const owner = `card save #${record.id} of ${record.agent} (${outcome.kind})`
+  if (record.settledInView) {
+    // In its card only a success toasts; the card shows the rest, and asks
+    // again after a reconfirm or a raise-guard stop.
+    return outcome.kind === 'saved'
+      ? { owner, matches: text => text === MODES_SAVED_TOAST, tone: 'success', property: 'S3card' }
+      : null
+  }
+  const agent = record.agent
+  if (outcome.kind === 'saved') {
+    const sentences = [
+      ...new Set(outcome.warnings.map(code => APPROVAL_WARNING_TEXT[code])),
+      ...cardLoweringSentences(record.press.base, outcome.stored as HostObject),
+    ]
+    const text = [`Modes and channels saved for agent ${agent}.`, ...sentences].join(' ')
+    // L6: no card shows the answer's warnings, so the toast carries them.
+    return {
+      owner,
+      matches: shown => shown === text,
+      tone: sentences.length > 0 ? 'warning' : 'success',
+      property: outcome.warnings.length > 0 ? 'L6' : 'S5',
+    }
+  }
+  if (outcome.kind === 'maybe') {
+    const text = `Modes and channels for agent ${agent}: ${outcome.message}`
+    return { owner, matches: shown => shown === text, tone: 'warning', property: 'S5' }
+  }
+  const prefix = `Modes and channels for agent ${agent}`
+  return { owner, matches: shown => shown.startsWith(prefix), tone: 'error', property: 'S5' }
+}
+
 /** The toast each outcome that settled this step owes, by the copy of spec §6.3, §6.5 and Task 21c. */
-function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>): ToastDue[] {
+function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
   const due: ToastDue[] = []
   for (const record of settled) {
-    if ('input' in record) {
+    if (isCardSave(record)) {
+      const toast = cardToastDue(record)
+      if (toast) due.push(toast)
+      continue
+    }
+    if (isToolsSave(record)) {
       if (!record.reported) continue
       const outcome = record.outcome as ToolsSaveOutcome
       const owner = `save #${record.id} of ${record.agent} (${outcome.kind})`
@@ -1528,15 +2617,14 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       }
       continue
     }
+    // A second Approvals tab shows its own run's outcome (SwitchElsewhere).
+    if (record.elsewhere) continue
     const outcome = record.outcome as OffSwitchOutcome
     const owner = `switch #${record.id} of ${record.agent} (${outcome.kind})`
     const applied = 'Running chats apply it at their next tool call.'
     // A failure after a PUT that may have stored Manual never says it was not
     // saved, unless a later answer of the run settled the ceiling as not Manual.
-    const mayHaveSaved =
-      outcome.kind === 'failed' &&
-      switchMayHaveSaved(w, record) &&
-      !switchSettledNotManual(w, record)
+    const mayHaveSaved = outcome.kind === 'failed' && switchShowsMayHaveSaved(w, record)
     // §6.3 B1, D5w: the run waited for a raise of this page until its budget
     // ended. Its message is the whole text, with no lead.
     const inFlight = outcome.kind === 'failed' && outcome.message === IN_FLIGHT_RAISE_MESSAGE
@@ -1605,7 +2693,8 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
         owner,
         matches: shown => shown === text,
         tone: 'success',
-        property: 'L4',
+        // L6: the toast carries the answer's approval warnings.
+        property: outcome.kind === 'saved' && outcome.warnings.length > 0 ? 'L6' : 'L4',
         onShown,
       })
     }
@@ -1620,7 +2709,7 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
  * no `saved` or `already` switch (S4) behind it is a false success, and so is
  * a success toast in any other words but the page's own save toasts.
  */
-function checkApprovalToasts(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>): void {
+function checkApprovalToasts(w: World, settled: readonly Settled[]): void {
   const shown = toastsThisStep(w).filter(toast => isApprovalToast(toast.text))
   const unmatched = [...shown]
   for (const expected of toastsDue(w, settled)) {
@@ -1631,6 +2720,7 @@ function checkApprovalToasts(w: World, settled: ReadonlyArray<SaveRecord | Switc
       unmatched.splice(index, 1)
       expected.onShown?.()
       count(w.stats, 'checks', 'toasts')
+      if (expected.property === 'L6') count(w.stats, 'checks', 'L6')
       continue
     }
     const near = unmatched.find(toast => expected.matches(toast.text))
@@ -1644,7 +2734,9 @@ function checkApprovalToasts(w: World, settled: ReadonlyArray<SaveRecord | Switc
   }
   for (const toast of unmatched) {
     const manual = toast.text.startsWith('Manual ')
-    const property = toast.tone === 'success' ? (manual ? 'S4' : 'S3') : manual ? 'L4' : 'S5'
+    const card = toast.text.startsWith('Modes and channels')
+    const property =
+      toast.tone === 'success' ? (manual ? 'S4' : card ? 'S3card' : 'S3') : manual ? 'L4' : 'S5'
     flag(
       w,
       property,
@@ -1653,7 +2745,7 @@ function checkApprovalToasts(w: World, settled: ReadonlyArray<SaveRecord | Switc
   }
   // Ruling 67(2) holds every success toast to an outcome, whatever its words:
   // one in other words is a false success unless it is one of the page's own.
-  const switchOnly = settled.length > 0 && settled.every(record => !('input' in record))
+  const switchOnly = settled.length > 0 && settled.every(isSwitch)
   for (const toast of toastsThisStep(w)) {
     if (toast.tone !== 'success' || isApprovalToast(toast.text)) continue
     if (PAGE_SAVE_TOASTS.has(toast.text)) continue
@@ -1901,11 +2993,32 @@ function sentSpec(entry: FakeLogEntry): Record<string, unknown> {
   return (entry.body as { spec: Record<string, unknown> }).spec
 }
 
+/**
+ * The keys a card write owns (spec §6.9 step 5): each setting its draft
+ * changes from its base, a changed channel's whole entry (the CRD fills a
+ * new entry's `allowModeChange`), and on a first save the whole block.
+ */
+function cardOwnedKeys(save: CardSaveRecord): { has(key: string): boolean } {
+  const { base, draft } = save.press
+  if (!base.exists) return { has: key => key === 'approval' || key.startsWith('approval.') }
+  const changed = cardDifferences(draftCardSettings(draft, base), cardSettingsOfBlock(base.block))
+  const channels = CARD_CHANNELS.filter(type =>
+    changed.some(key => key.startsWith(`channels.${type}.`))
+  )
+  return {
+    has: key =>
+      (key === 'approval.modeCeiling' && changed.includes('modeCeiling')) ||
+      (key === 'approval.defaultPolicy' && changed.includes('defaultPolicy')) ||
+      channels.some(type => key.startsWith(`approval.channels.${type}`)),
+  }
+}
+
 /** The keys a Control UI approval write owns (spec §6.4 step 5, §6.3). */
-function ownedKeys(w: World, owner: Owner): Set<string> {
+function ownedKeys(w: World, owner: Owner): { has(key: string): boolean } {
   // The switch also owns the block's existence since PR B1: on an agent with
   // no approval block its write creates one (§6.3 B1, D6).
   if (owner.kind === 'switch') return new Set(['approval', 'approval.modeCeiling'])
+  if (owner.kind === 'card') return cardOwnedKeys(w.cardSaves[owner.id - 1])
   const save = w.saves[owner.id - 1]
   const base = save.press.base?.tools ?? {}
   const draft = save.press.draft
@@ -1934,7 +3047,10 @@ function checkS1(w: World): void {
       const after = leaves(event.after.spec)
       const changed = changedKeys(before, after)
       const cui =
-        event.kind === 'request' && (event.owner?.kind === 'save' || event.owner?.kind === 'switch')
+        event.kind === 'request' &&
+        (event.owner?.kind === 'save' ||
+          event.owner?.kind === 'switch' ||
+          event.owner?.kind === 'card')
       if (!cui) {
         for (const key of changed) setByOthers.add(key)
         continue
@@ -2122,9 +3238,15 @@ function checkS4(w: World): void {
         isRecord(event.before.spec.approval) &&
         Object.keys(event.before.spec.approval).length === 0 &&
         event.after.spec.approval === undefined
+      const owner = event.owner
+      const outcome = w.switches.find(record => record.id === owner.id)?.outcome
       if (removal) {
-        const owner = event.owner
-        const outcome = w.switches.find(record => record.id === owner.id)?.outcome
+        // S4 makes claims of a run that reports success or Already Manual;
+        // a removal is sent only by a run that stored no Manual, and it ends
+        // in a failure (§6.3 B1, "Removed"). By the oracle's readers `{}` and
+        // no block give every chat type the same outcome, so the removal
+        // raises nothing after any earlier switch either.
+        count(w.stats, 'checks', 'S4removal')
         if (outcome?.kind !== 'failed') {
           flag(
             w,
@@ -2132,16 +3254,36 @@ function checkS4(w: World): void {
             `switch PUT #${event.entry?.seq} removed an empty block, and its run reported ${outcome?.kind}`
           )
         }
+        if (raisedAboveManual(blockOf(event.before), blockOf(event.after))) {
+          flag(w, 'S4', `switch PUT #${event.entry?.seq} removed a block and raised an outcome`)
+        }
         continue
       }
-      // Every other switch PUT applied stores Manual. Under v0.12.1 none is
-      // applied: control-api refuses the modeCeiling the CRD lacks (422,
-      // §6.9), and a refused PUT makes no event here.
+      // Every other switch PUT applied stores Manual. Under v0.12.1 with
+      // strict field validation none is applied: control-api refuses the
+      // modeCeiling the CRD lacks (422, §6.9), and a refused PUT makes no
+      // event here. Without it the apiserver prunes the ceiling (S13): the
+      // PUT stores none, and its run must fail.
       if (!manualEverywhere(event.after)) {
-        flag(w, 'S4', `switch PUT #${event.entry?.seq} stored ${after}`)
+        const pruned =
+          w.ignoresStrict &&
+          w.crd === 'v0.12.1' &&
+          blockOf({ spec: sentSpec(event.entry as FakeLogEntry) })?.modeCeiling === 'manual' &&
+          blockOf(event.after)?.modeCeiling === undefined
+        if (pruned && outcome?.kind === 'failed') count(w.stats, 'checks', 'S13')
+        else
+          flag(
+            w,
+            'S4',
+            `switch PUT #${event.entry?.seq} stored ${after}, and its run reported ${outcome?.kind}`
+          )
       }
       continue
     }
+    // PR B1: the card writes the ceiling; its writes are held to S4 over
+    // outcomes (checkS4card). The clause "no Control UI write other than the
+    // switch sets the ceiling" holds for PR A's writers only (spec §7 PR B A4).
+    if (event.owner?.kind === 'card') continue
     const afterSwitch = w.switches.some(
       record =>
         record.agent === event.agent &&
@@ -2377,11 +3519,675 @@ function countHistoryEvents(w: World): void {
     // E16: an older save's PUT, with an approval write and a load landing between its read and it.
     count(w.stats, 'events', 'E16', olderSavesBetween(w, agent).length)
   }
+  countCardEvents(w)
   // E17: a protocol's read before its PUT failed (network, 5xx, 403, 429, or its timeout).
   for (const entry of w.fake.log) {
     const owner = w.owners.get(entry.seq)
-    if (entry.kind !== 'read' || (owner?.kind !== 'save' && owner?.kind !== 'switch')) continue
+    if (
+      entry.kind !== 'read' ||
+      (owner?.kind !== 'save' && owner?.kind !== 'switch' && owner?.kind !== 'card')
+    ) {
+      continue
+    }
     if (entry.response?.status !== 200 || !entry.delivered) count(w.stats, 'events', 'E17')
+  }
+}
+
+// ── The card's checks at rest (spec §7 PR B A4) ───────────────────────────
+
+function cardPuts(w: World, save: CardSaveRecord): FakeLogEntry[] {
+  return writesOf(w, { kind: 'card', id: save.id })
+}
+
+/** The read of `owner` a PUT was built on: the one whose version it sent. */
+function freshReadOf(w: World, owner: Owner, put: FakeLogEntry): FakeLogEntry | undefined {
+  return ownedReads(w, owner).find(
+    entry => hostOfRead(entry)?.metadata.resourceVersion === put.versionSent
+  )
+}
+
+/** A channel's entry of a block, when it is an object. */
+function channelEntry(
+  block: Record<string, unknown> | undefined,
+  type: MessagingChannel
+): Record<string, unknown> | undefined {
+  const channels = block?.channels
+  const entry = isRecord(channels) ? channels[type] : undefined
+  return isRecord(entry) ? entry : undefined
+}
+
+/**
+ * S2 for the card: a card PUT lands only where each setting the card owns
+ * holds its base's value or its draft's, on effective values, and the block
+ * exists as its base said (step 3).
+ */
+function checkS2card(w: World): void {
+  for (const save of w.cardSaves) {
+    const { base } = save.press
+    const was = cardSettingsOfBlock(base.block)
+    const draft = draftCardSettings(save.press.draft, base)
+    for (const put of cardPuts(w, save)) {
+      const event = applyEvent(w, put)
+      if (!event) continue
+      count(w.stats, 'checks', 'S2card')
+      const before = blockOf(event.before)
+      if ((before !== undefined) !== base.exists) {
+        flag(
+          w,
+          'S2',
+          `card save #${save.id}'s PUT #${put.seq} landed on ${before === undefined ? 'no block' : 'a block'}, and its base had ${base.exists ? 'one' : 'none'}`
+        )
+      }
+      const at = cardSettingsOfBlock(before)
+      const off = [...at.keys()].filter(
+        key => at.get(key) !== was.get(key) && at.get(key) !== draft.get(key)
+      )
+      if (off.length > 0) {
+        flag(
+          w,
+          'S2',
+          `card save #${save.id}'s PUT #${put.seq} landed where ${off.join(', ')} held neither its base's value nor its draft's`
+        )
+      }
+    }
+  }
+}
+
+/** S3 for the card: success only when every setting it owns holds the draft; no false failure. */
+function checkS3card(w: World): void {
+  for (const save of w.cardSaves) {
+    const outcome = save.outcome
+    if (!outcome) throw harnessError(`card save #${save.id} never ended`)
+    const draft = draftCardSettings(save.press.draft, save.press.base)
+    const applied = cardPuts(w, save)
+      .map(put => ({ put, event: applyEvent(w, put) }))
+      .filter((item): item is { put: FakeLogEntry; event: StoreEvent } => item.event !== undefined)
+    if (outcome.kind === 'saved') {
+      count(w.stats, 'checks', 'S3card')
+      const stored = blockOf(outcome.stored)
+      const off = cardDifferences(cardSettingsOfBlock(stored), draft)
+      if (stored === undefined || off.length > 0) {
+        flag(
+          w,
+          'S3',
+          `card save #${save.id} reported saved, and the stored ${stored === undefined ? 'Host has no block' : `block does not hold its draft's ${off.join(', ')}`}`
+        )
+      }
+      for (const { put, event } of applied) {
+        const lost = cardDifferences(
+          cardSettingsOfBlock(blockOf({ spec: sentSpec(put) })),
+          cardSettingsOfBlock(blockOf(event.after))
+        )
+        if (lost.length > 0) {
+          flag(
+            w,
+            'S3',
+            `card save #${save.id} reported saved, but PUT #${put.seq} did not store ${lost.join(', ')}`
+          )
+        }
+      }
+      const evidence = [...cardPuts(w, save), ...ownedReads(w, { kind: 'card', id: save.id })]
+        .filter(entry => entry.delivered)
+        .map(entry => entry.response?.body)
+      const answered = evidence.some(body => {
+        const host = isRecord(body) && isRecord(body.host) ? body.host : body
+        return isRecord(host) && sameJson(host.spec, outcome.stored.spec)
+      })
+      if (!answered) {
+        flag(w, 'S3', `card save #${save.id} reported saved from a Host no request of it answered`)
+      }
+    }
+    // No false failure: `not_stored` needs an applied PUT whose stored block
+    // does not hold the draft.
+    if (applied.length > 0) count(w.stats, 'checks', 'S3card')
+    if (outcome.kind === 'not_stored') {
+      const last = applied.at(-1)
+      if (
+        !last ||
+        cardDifferences(cardSettingsOfBlock(blockOf(last.event.after)), draft).length === 0
+      ) {
+        flag(w, 'S3', `card save #${save.id} reported not stored, and its write stored the draft`)
+      }
+    }
+  }
+}
+
+/**
+ * The point a switch run's report stands for (spec §7 PR B A4, S4): its own
+ * write that stored Manual, or the read whose answer it reports (after a lost
+ * answer, or for Already Manual), with that Host's generation and the step it
+ * happened in. Null for a failed run.
+ */
+function switchPoint(
+  w: World,
+  record: SwitchRecord
+): { step: number; generation: number | undefined; read?: FakeLogEntry } | null {
+  const outcome = record.outcome
+  if (!outcome || outcome.kind === 'failed') return null
+  if (outcome.kind === 'saved') {
+    const wrote = w.timeline
+      .filter(
+        event =>
+          event.owner?.kind === 'switch' &&
+          event.owner.id === record.id &&
+          manualEverywhere(event.after)
+      )
+      .at(-1)
+    if (wrote) return { step: wrote.step, generation: generationOfHost(wrote.after) }
+  }
+  const read = ownedReads(w, { kind: 'switch', id: record.id })
+    .filter(entry => {
+      const host = hostOfRead(entry)
+      return (
+        entry.delivered &&
+        host !== undefined &&
+        sameJson(host.spec, outcome.stored.spec) &&
+        generationOfHost(host) === generationOfHost(outcome.stored)
+      )
+    })
+    .at(-1)
+  if (!read) return null
+  return {
+    step: w.arrivedAt.get(read.seq) ?? sentStep(w, read),
+    generation: generationOfHost(hostOfRead(read)),
+    read,
+  }
+}
+
+/**
+ * S4 for PR B1, over outcomes (spec §7 PR B A4): after a switch run's
+ * success or Already Manual, no card write raises any chat type's outcome
+ * above Manual (`reachOf`, by mcp-host's readers over the stored block) when
+ * its read came before the run's write, or its base generation is older than
+ * the Host the run reported, or its PUT was in flight when the run read
+ * Manual. A write that raises nothing (a ceiling removed under "Nobody
+ * (Desktop only)", or a tightening after an outside raise, R20) is outside the
+ * invariant. Counted apart, as a characterization: B1c, a raise from a base
+ * that showed Manual at the generation an Already Manual run read, which
+ * nothing fences (`S4unfenced`, a PUT the browser abandoned).
+ */
+function checkS4card(w: World): void {
+  for (const event of w.timeline) {
+    if (event.kind !== 'request' || event.owner?.kind !== 'card') continue
+    const save = w.cardSaves[event.owner.id - 1]
+    const put = event.entry as FakeLogEntry
+    const raised = raisedAboveManual(blockOf(event.before), blockOf(event.after))
+    const read = freshReadOf(w, { kind: 'card', id: save.id }, put)
+    const readStep = read ? (w.arrivedAt.get(read.seq) ?? sentStep(w, read)) : undefined
+    const baseGeneration = save.press.base.generation
+    for (const record of w.switches) {
+      if (record.agent !== event.agent) continue
+      const point = switchPoint(w, record)
+      if (!point || point.step >= event.step) continue
+      count(w.stats, 'checks', 'S4cardAfterSwitch')
+      if (!raised) continue
+      const what = `card save #${save.id}'s PUT #${put.seq} raised an outcome above Manual after switch #${record.id} (${record.outcome?.kind})`
+      if (record.outcome?.kind === 'saved' && readStep !== undefined && readStep < point.step) {
+        flag(w, 'S4', `${what}, from a read before the switch's write`)
+      }
+      if (
+        baseGeneration === undefined ||
+        point.generation === undefined ||
+        baseGeneration < point.generation
+      ) {
+        flag(
+          w,
+          'S4',
+          `${what}, from a base of generation ${baseGeneration}, older than the switch's ${point.generation}`
+        )
+        continue
+      }
+      if (record.outcome?.kind === 'already' && point.read) {
+        const inFlight =
+          put.seq < point.read.seq && (save.settleLogLen ?? Infinity) >= point.read.seq
+        if (inFlight)
+          flag(w, 'S4', `${what}: its PUT was in flight when the switch read Manual (B1g)`)
+      }
+    }
+  }
+  count(w.stats, 'checks', 'S4unfenced', unfencedRaises(w).length)
+}
+
+/**
+ * B1c, which nothing fences (spec §7 PR B, A3 and A4): a card PUT that raised
+ * an outcome above Manual after an Already Manual run, from a base that showed
+ * Manual at the generation the run read, and not in flight when it read: in
+ * this suite, a PUT the browser abandoned and control-api applied later.
+ */
+function unfencedRaises(w: World): Array<{ save: CardSaveRecord; record: SwitchRecord }> {
+  const found: Array<{ save: CardSaveRecord; record: SwitchRecord }> = []
+  for (const event of w.timeline) {
+    if (event.kind !== 'request' || event.owner?.kind !== 'card') continue
+    if (!raisedAboveManual(blockOf(event.before), blockOf(event.after))) continue
+    const save = w.cardSaves[event.owner.id - 1]
+    const put = event.entry as FakeLogEntry
+    for (const record of w.switches) {
+      if (record.agent !== event.agent || record.outcome?.kind !== 'already') continue
+      const point = switchPoint(w, record)
+      if (!point?.read || point.step >= event.step) continue
+      const inFlight = put.seq < point.read.seq && (save.settleLogLen ?? Infinity) >= point.read.seq
+      if (
+        !inFlight &&
+        save.press.base.generation === point.generation &&
+        manualEverywhere({ spec: { approval: save.press.base.block } })
+      ) {
+        found.push({ save, record })
+      }
+    }
+  }
+  return found
+}
+
+/** The block the oracle's card draft stands for, over its base: each setting as the draft holds it. */
+function draftBlockOf(press: CardPress): Record<string, unknown> {
+  const { base, draft } = press
+  const block: Record<string, unknown> = { ...(base.block ?? {}) }
+  if (draft.mode === 'fixed_channels_only') delete block.modeCeiling
+  else block.modeCeiling = draft.mode
+  if (draft.policy !== null) block.defaultPolicy = draft.policy
+  const channels: Record<string, unknown> = isRecord(block.channels) ? { ...block.channels } : {}
+  for (const type of CARD_CHANNELS) {
+    const entry: Record<string, unknown> = { ...(channelEntry(base.block, type) ?? {}) }
+    entry.allowModeChange = draft.switches[type]
+    const typed = draft.listed[type]
+    if (typed) entry.approvers = typed
+    if (draft.unblocked.includes(type)) delete entry.enabled
+    channels[type] = entry
+  }
+  block.channels = channels
+  return block
+}
+
+/** The save's draft raises an outcome over its base (a loosening line, spec §6.6). */
+function raisesFrom(save: CardSaveRecord): boolean {
+  const { base } = save.press
+  return (
+    risingChannels(base.exists ? (base.block ?? {}) : undefined, draftBlockOf(save.press)).size > 0
+  )
+}
+
+/**
+ * S7 for the card: every chat type with a loosening line in a logged card
+ * PUT, from the fresh read it was built on to the block it sent
+ * (`risingChannels`), was a row of the dialog confirmed for that save, and
+ * every first save was confirmed.
+ */
+function checkS7card(w: World): void {
+  for (const save of w.cardSaves) {
+    const owner: Owner = { kind: 'card', id: save.id }
+    for (const put of cardPuts(w, save)) {
+      const read = freshReadOf(w, owner, put)
+      if (!read)
+        throw harnessError(`card save #${save.id}'s PUT #${put.seq} has no read of its version`)
+      const fresh = blockOf(hostOfRead(read))
+      const rising = risingChannels(fresh, blockOf({ spec: sentSpec(put) }) ?? {})
+      if (rising.size > 0 || fresh === undefined) count(w.stats, 'checks', 'S7card')
+      if (fresh === undefined && save.press.labels === null) {
+        flag(w, 'S7', `card save #${save.id} is a first save, and no dialog was confirmed for it`)
+      }
+      const listed = new Set(save.press.labels ?? [])
+      for (const type of rising) {
+        if (!listed.has(type)) {
+          flag(
+            w,
+            'S7',
+            `card save #${save.id}'s PUT #${put.seq} raises ${type}, which no dialog confirmed for it listed`
+          )
+        }
+      }
+    }
+  }
+}
+
+/** A spec without its approval block. */
+function withoutApproval(spec: Record<string, unknown>): Record<string, unknown> {
+  const { approval: _approval, ...rest } = spec
+  void _approval
+  return rest
+}
+
+/**
+ * S10: a card PUT changes only the settings the card owns, copies the rest of
+ * the spec from its fresh read, never writes `enabled: false` and never adds
+ * `enabled` ("Unblock" removes it). A per-tool PUT writes no card setting but
+ * a first save's `defaultPolicy`.
+ */
+function checkS10(w: World): void {
+  for (const save of w.cardSaves) {
+    const owner: Owner = { kind: 'card', id: save.id }
+    for (const put of cardPuts(w, save)) {
+      const host = hostOfRead(freshReadOf(w, owner, put) as FakeLogEntry)
+      if (!host)
+        throw harnessError(`card save #${save.id}'s PUT #${put.seq} has no read of its version`)
+      count(w.stats, 'checks', 'S10')
+      const fresh = blockOf(host)
+      const spec = sentSpec(put)
+      const sent = blockOf({ spec })
+      const what = `card save #${save.id}'s PUT #${put.seq}`
+      if (!sameJson(withoutApproval(spec), withoutApproval(host.spec))) {
+        flag(w, 'S10', `${what} changed the spec outside spec.approval`)
+      }
+      const keys = new Set([...Object.keys(fresh ?? {}), ...Object.keys(sent ?? {})])
+      for (const key of keys) {
+        if (['modeCeiling', 'defaultPolicy', 'channels'].includes(key)) continue
+        if (!sameJson(fresh?.[key], sent?.[key]))
+          flag(w, 'S10', `${what} wrote ${key}, which it does not own`)
+      }
+      for (const type of CARD_CHANNELS) {
+        const sentEnabled = channelEntry(sent, type)?.enabled
+        if (sentEnabled !== undefined && sentEnabled !== channelEntry(fresh, type)?.enabled) {
+          flag(w, 'S10', `${what} wrote channels.${type}.enabled: ${JSON.stringify(sentEnabled)}`)
+        }
+      }
+    }
+  }
+  for (const save of w.saves) {
+    const owner: Owner = { kind: 'save', id: save.id }
+    for (const put of savePuts(w, save)) {
+      const read = freshReadOf(w, owner, put)
+      if (!read) continue
+      count(w.stats, 'checks', 'S10')
+      const fresh = blockOf(hostOfRead(read))
+      const sent = blockOf({ spec: sentSpec(put) })
+      const owned =
+        fresh === undefined
+          ? ['modeCeiling', 'channels']
+          : ['modeCeiling', 'defaultPolicy', 'channels']
+      for (const key of owned) {
+        if (!sameJson(fresh?.[key], sent?.[key])) {
+          flag(w, 'S10', `per-tool save #${save.id}'s PUT #${put.seq} wrote the card's ${key}`)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * S12: a per-tool save whose base had no block sends no first-save policy
+ * once a write of this instance created the block. A save that starts after
+ * that write is no first save. A save already running when it lands stops at
+ * step 3 on its next fresh read (spec §6.9 steps 1 and 3), so no PUT of it
+ * built on a read taken after the creation writes the policy, and none that
+ * writes it is accepted.
+ *
+ * Read as the protocol gives it: an attempt whose fresh read arrived before
+ * the creation applied, and whose PUT leaves after the tab heard of the
+ * creation, still sends the policy it captured at Save. That PUT carries the
+ * pre-creation version, so control-api refuses it (409), and the retry's read
+ * stops at step 3. The suite counts it (`S12staleRead`, example
+ * `perToolStaleFirstSave`) and checks that it is refused; the spec's "never
+ * sends" claims more than §6.9's steps give here (Task 20 report).
+ */
+function checkS12(w: World): void {
+  for (const save of w.saves) {
+    const view = w.views.get(save.viewId)
+    const base = save.press.base
+    if (!view || !base?.inherited) continue
+    const created = view.creations.find(
+      item =>
+        item.settleLogLen >= base.logLen && item.settleLogLen <= (save.settleLogLen ?? Infinity)
+    )
+    if (!created) continue
+    count(w.stats, 'checks', 'S12')
+    if (save.startStep > created.settleStep && save.input.baseInherited) {
+      flag(
+        w,
+        'S12',
+        `per-tool save #${save.id} started as a first save after this instance's ${created.kind} created the block`
+      )
+    }
+    for (const put of savePuts(w, save)) {
+      if (put.seq <= created.settleLogLen) continue
+      const read = freshReadOf(w, { kind: 'save', id: save.id }, put)
+      const fresh = read ? blockOf(hostOfRead(read)) : undefined
+      const sent = blockOf({ spec: sentSpec(put) })
+      if (sameJson(fresh?.defaultPolicy, sent?.defaultPolicy)) continue
+      // Built on a read taken before the creation applied: a stale version.
+      const staleRead =
+        read !== undefined &&
+        fresh === undefined &&
+        (w.arrivedAt.get(read.seq) ?? Infinity) < created.settleStep &&
+        w.timeline.some(
+          event =>
+            event.agent === save.agent &&
+            event.step > (w.arrivedAt.get(read.seq) ?? Infinity) &&
+            event.step <= created.settleStep &&
+            blockOf(event.before) === undefined &&
+            blockOf(event.after) !== undefined
+        )
+      if (staleRead && !put.applied) {
+        count(w.stats, 'checks', 'S12staleRead')
+        continue
+      }
+      flag(
+        w,
+        'S12',
+        `per-tool save #${save.id}'s PUT #${put.seq} sent a first-save policy after this instance created the block (read #${read?.seq} ${fresh === undefined ? 'with no block' : 'with a block'}, answered ${put.response?.status}, applied ${put.applied})`
+      )
+    }
+  }
+}
+
+/**
+ * S13 (spec §7 PR B A4), all three sentences:
+ * - with strict field validation, no approval write stores a block that lacks
+ *   a field the request sent: on a CRD without that field it stores nothing;
+ * - without it, a switch run never removes a block that holds anything, and a
+ *   run whose own `{}` was the only change of spec since, with every later
+ *   request of it answered, removes it again;
+ * - a run that shows none of Manual, "Manual may have been saved" and the
+ *   empty-settings failure leaves the existence of `spec.approval` as it
+ *   found it, and a run that may have left `{}` shows the empty-settings
+ *   failure (or, with no evidence of pruning, "Manual may have been saved").
+ *
+ * The two known limits of §6.3 are excluded: a removal of a `{}` the run did
+ * not create (another writer's, which the generation rule cannot tell from
+ * the run's own) does not count as the run changing existence, and a PUT of
+ * the run that control-api applies after the run settled is not the run's.
+ * §6.3 "Never removed" is excluded too: a `{}` of the run that another writer
+ * filled before the run settled is kept, and the run ends in its ordinary
+ * failure.
+ */
+function checkS13(w: World): void {
+  const schema = loadHostCrdApprovalSchema(w.crd)
+  if (!w.ignoresStrict) {
+    for (const entry of w.fake.log) {
+      const owner = w.owners.get(entry.seq)
+      if (entry.kind !== 'write' || !owner || owner.kind === 'legacy') continue
+      const sent = blockOf({ spec: sentSpec(entry) })
+      if (!sent || sameJson(pruneApprovalBlock(sent, schema), sent)) continue
+      count(w.stats, 'checks', 'S13')
+      count(w.stats, 'checks', 'S13strict')
+      if (entry.applied) {
+        flag(
+          w,
+          'S13',
+          `${owner.kind} #${owner.id}'s PUT #${entry.seq} sent a field the CRD lacks and was stored`
+        )
+      }
+    }
+  }
+  const prefix = emptySettingsMessage('')
+  for (const record of w.switches) {
+    const outcome = record.outcome
+    if (!outcome || outcome.kind !== 'failed') continue
+    const settle = record.settleStep ?? w.step
+    const index = (event: StoreEvent) => w.timeline.indexOf(event)
+    // Known limit 2: a PUT applied after the run settled is not the run's.
+    const own = w.timeline.filter(
+      event =>
+        event.owner?.kind === 'switch' && event.owner.id === record.id && event.step <= settle
+    )
+    const changes = w.timeline.filter(event => event.agent === record.agent && event.step <= settle)
+    const creates = (event: StoreEvent) =>
+      blockOf(event.before) === undefined && blockOf(event.after) !== undefined
+    const removes = (event: StoreEvent) =>
+      blockOf(event.before) !== undefined && blockOf(event.after) === undefined
+    for (const event of own.filter(removes)) {
+      count(w.stats, 'checks', 'S13')
+      count(w.stats, 'checks', 'S13removal')
+      if (!sameJson(blockOf(event.before), {})) {
+        flag(
+          w,
+          'S13',
+          `switch #${record.id}'s PUT #${event.entry?.seq} removed a block that holds ${JSON.stringify(blockOf(event.before))}`
+        )
+      }
+    }
+    const empty = outcome.message.startsWith(prefix)
+    const mayHave = switchShowsMayHaveSaved(w, record)
+    const ownEmpty = own.filter(event => creates(event) && sameJson(blockOf(event.after), {}))
+    // §6.3 "Never removed": the run's `{}` that another writer filled.
+    const filled = (event: StoreEvent) =>
+      changes.some(
+        other =>
+          index(other) > index(event) &&
+          other.owner?.kind !== 'switch' &&
+          blockOf(other.after) !== undefined &&
+          !sameJson(blockOf(other.after), {})
+      )
+    // Without strict field validation: a run whose `{}` was the only change
+    // of spec since, and whose every later request was answered, removes it.
+    for (const event of ownEmpty) {
+      const later = w.fake.log.filter(
+        entry =>
+          w.owners.get(entry.seq)?.kind === 'switch' &&
+          w.owners.get(entry.seq)?.id === record.id &&
+          entry.seq > (event.entry?.seq ?? 0)
+      )
+      const quiet =
+        !record.clockMoved &&
+        later.every(entry => entry.delivered && (entry.response?.status ?? 0) < 300) &&
+        !changes.some(
+          other =>
+            index(other) > index(event) &&
+            other.owner?.kind !== 'switch' &&
+            !sameJson(other.before.spec, other.after.spec)
+        )
+      if (!quiet) continue
+      count(w.stats, 'checks', 'S13')
+      count(w.stats, 'checks', 'S13removal')
+      if (!own.some(other => index(other) > index(event) && removes(other))) {
+        flag(
+          w,
+          'S13',
+          `switch #${record.id} left its own {} with nothing else changing, and did not remove it`
+        )
+      }
+    }
+    // An ordinary failure leaves existence as the run found it.
+    if (!empty && !mayHave) {
+      let net = 0
+      for (const event of own) {
+        if (creates(event) && !filled(event)) net += 1
+        // Known limit 1: only a removal of the run's own creation counts.
+        if (removes(event) && own.some(other => index(other) < index(event) && creates(other))) {
+          net -= 1
+        }
+      }
+      count(w.stats, 'checks', 'S13')
+      count(w.stats, 'checks', 'S13existence')
+      if (net !== 0) {
+        flag(
+          w,
+          'S13',
+          `switch #${record.id} failed with "${outcome.message.slice(0, 60)}" and left spec.approval ${net > 0 ? 'created' : 'removed'}`
+        )
+      }
+    }
+    // A run that may have left `{}` says so.
+    const last = own.filter(event => creates(event) || removes(event)).at(-1)
+    if (last && ownEmpty.includes(last)) {
+      const changedSince = changes.some(
+        other =>
+          index(other) > index(last) &&
+          !sameJson(other.before.spec.approval, other.after.spec.approval)
+      )
+      if (!changedSince) {
+        count(w.stats, 'checks', 'S13')
+        count(w.stats, 'checks', 'S13emptyShown')
+        if (!empty && !mayHave) {
+          flag(
+            w,
+            'S13',
+            `switch #${record.id} left its own {} and failed with "${outcome.message.slice(0, 60)}"`
+          )
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The card's events read off the history (spec §7 PR B A2): F3 a switch write
+ * between a card save's read and its PUT; F4 a switch write between the
+ * card's base and its save's read, from a base other than Manual; F5a and F5b
+ * from a base of Manual, the ceiling raised and a switch bringing it back, or
+ * a switch run that found Manual; F6 another writer's change of a card
+ * setting since the base; F9 the same between Save and the save's read.
+ */
+function countCardEvents(w: World): void {
+  const cardChange = (event: StoreEvent) =>
+    cardDifferences(
+      cardSettingsOfBlock(blockOf(event.before)),
+      cardSettingsOfBlock(blockOf(event.after))
+    ).length > 0
+  for (const save of w.cardSaves) {
+    const first = ownedReads(w, { kind: 'card', id: save.id })[0]
+    const readStep = first ? (w.arrivedAt.get(first.seq) ?? save.startStep) : save.startStep
+    const since = w.timeline.filter(
+      event =>
+        event.agent === save.agent && event.step > save.press.base.step && event.step < readStep
+    )
+    const baseManual = manualEverywhere({ spec: { approval: save.press.base.block } })
+    const switchWrites = since.filter(event => event.owner?.kind === 'switch')
+    if (!baseManual && switchWrites.length > 0) count(w.stats, 'events', 'F4')
+    if (
+      baseManual &&
+      since.some(event => !manualEverywhere(event.after)) &&
+      switchWrites.some(event => manualEverywhere(event.after))
+    ) {
+      count(w.stats, 'events', 'F5a')
+    }
+    const foundManual = w.switches.some(record => {
+      if (record.agent !== save.agent || record.outcome?.kind !== 'already') return false
+      const point = switchPoint(w, record)
+      return (
+        point?.read !== undefined &&
+        point.read.seq > save.press.base.logLen &&
+        point.step < readStep
+      )
+    })
+    if (baseManual && foundManual) count(w.stats, 'events', 'F5b')
+    if (since.some(event => event.kind === 'external' && cardChange(event))) {
+      count(w.stats, 'events', 'F6')
+    }
+    if (
+      w.timeline.some(
+        event =>
+          event.agent === save.agent &&
+          event.kind === 'external' &&
+          event.step > save.press.pressStep &&
+          event.step < readStep &&
+          cardChange(event)
+      )
+    ) {
+      count(w.stats, 'events', 'F9')
+    }
+    for (const put of cardPuts(w, save)) {
+      const read = freshReadOf(w, { kind: 'card', id: save.id }, put)
+      const from = read ? w.arrivedAt.get(read.seq) : undefined
+      const to = w.appliedAt.get(put.seq)
+      if (from === undefined || to === undefined) continue
+      const between = w.timeline.some(
+        event =>
+          event.agent === save.agent &&
+          event.owner?.kind === 'switch' &&
+          event.step > from &&
+          event.step < to
+      )
+      if (between) count(w.stats, 'events', 'F3')
+    }
   }
 }
 
@@ -2394,11 +4200,18 @@ function checkAtRest(w: World): void {
   }
   checkS1(w)
   checkS2(w)
+  checkS2card(w)
   checkS3(w)
+  checkS3card(w)
   checkS4(w)
+  checkS4card(w)
   countLegacyRefusals(w)
   checkS7(w)
+  checkS7card(w)
   checkS8(w)
+  checkS10(w)
+  checkS12(w)
+  checkS13(w)
   checkGroups(w, true)
   checkL2(w)
   checkL3(w)
@@ -2587,7 +4400,7 @@ async function answerFirstSave(w: World, press: Press, policy: FirstSavePolicy):
 
 function rememberDialog(w: World, press: Press): void {
   const view = w.views.get(press.viewId)
-  if (view && dialogNamed('alertdialog', LOOSENING_DIALOG_TITLE)) {
+  if (view && toolsDialog()) {
     view.dialog = press
   }
 }
@@ -2624,7 +4437,7 @@ async function pressSave(w: World, policy: FirstSavePolicy, double: boolean): Pr
 /** The loosening dialog's Save: the labels it lists are the ones this save confirms (S7). */
 async function confirmDialog(w: World): Promise<void> {
   const view = currentView(w)
-  const dialog = dialogNamed('alertdialog', LOOSENING_DIALOG_TITLE)
+  const dialog = toolsDialog()
   if (!view || !dialog || !view.dialog) return
   const labels = Array.from(dialog.querySelectorAll<HTMLElement>('[data-loosening-item]')).map(
     node => node.dataset.looseningItem ?? ''
@@ -2711,7 +4524,7 @@ class ConfirmDialog extends Command {
 
 class BackOut extends Command {
   async perform(w: World) {
-    const loosening = dialogNamed('alertdialog', LOOSENING_DIALOG_TITLE)
+    const loosening = toolsDialog()
     const first = dialogNamed('dialog', FIRST_SAVE_DIALOG_TITLE)
     const back = loosening
       ? button(loosening, LOOSENING_CANCEL_LABEL)
@@ -2929,8 +4742,7 @@ class External extends Command {
     // E20: between a per-tool dialog (open, or confirmed and saving) and the write.
     if (
       ceilingKeyOf(before) !== ceilingKeyOf(after) &&
-      (dialogNamed('alertdialog', LOOSENING_DIALOG_TITLE) !== null ||
-        w.saves.some(save => save.agent === agent && !save.outcome))
+      (toolsDialog() !== null || w.saves.some(save => save.agent === agent && !save.outcome))
     ) {
       count(w.stats, 'events', 'E20')
     }
@@ -3029,7 +4841,7 @@ function strike(w: World, fault: Fault): void {
   const entry = w.fake.log.find(item => item.seq === fault.entrySeq)
   if (!entry) throw harnessError(`a hold on ${fault.method} ${fault.path} struck no logged request`)
   const owner = w.owners.get(entry.seq)
-  const protocol = owner?.kind === 'save' || owner?.kind === 'switch'
+  const protocol = owner?.kind === 'save' || owner?.kind === 'switch' || owner?.kind === 'card'
   const { hold } = fault
   switch (fault.kind) {
     case 'drop':
@@ -3073,11 +4885,19 @@ function strike(w: World, fault: Fault): void {
       // the status alone, with no body, as the client reads one.
       hold.respondWith(429, undefined)
       break
+    case 'hold':
+      // Waits before its apply until ReleaseHold delivers it, or ApplyLate
+      // applies it after the client gave up.
+      fault.applyHeld = entry.kind === 'write'
+      break
   }
   if (entry.kind === 'write') {
     // E13 is a PUT with no answer or a 5xx; a 403 or 422 is a refusal.
     const refusal = fault.kind === '403' || fault.kind === '422'
-    count(w.stats, 'events', refusal ? 'putRefusal' : 'E13')
+    const kind = fault.kind === 'hold' ? 'putHeld' : refusal ? 'putRefusal' : 'E13'
+    count(w.stats, 'events', kind)
+    // F10: the same for a card PUT.
+    if (owner?.kind === 'card' && kind === 'E13') count(w.stats, 'events', 'F10')
   } else if (isDetailPath(entry.path)) {
     count(w.stats, 'events', 'loadFault')
   }
@@ -3091,11 +4911,66 @@ class ApplyLate extends Command {
     fault.appliedLate = true
     const entry = w.fake.log.find(item => item.seq === fault.entrySeq)
     if (entry && !entry.applied) count(w.stats, 'events', 'E22')
+    // F13: a card PUT the browser abandoned.
+    if (entry && !entry.applied && w.owners.get(entry.seq)?.kind === 'card') {
+      count(w.stats, 'events', 'F13')
+    }
     fault.hold.applyNow()
     await interact(w, () => undefined)
   }
   toString() {
     return 'ApplyLate'
+  }
+}
+
+/** Lets a held PUT go: control-api applies it and answers (F23 when a switch read meanwhile). */
+class ReleaseHold extends Command {
+  async perform(w: World) {
+    const fault = w.faults.find(
+      item => item.kind === 'hold' && item.entrySeq !== undefined && !item.appliedLate
+    )
+    if (!fault) return
+    fault.appliedLate = true
+    fault.hold.deliverNow()
+    await interact(w, () => undefined)
+  }
+  toString() {
+    return 'ReleaseHold'
+  }
+}
+
+/**
+ * "Set to Manual now" in a second Approvals tab of the agent in this browser
+ * tab (spec U2's second instance): the same module-level run, and the
+ * Host-changed notice that tab fires when its run settles, which loads this
+ * tab again. That tab shows the outcome itself, so it owes no toast here, and
+ * its outcome is not this instance's: it moves no card base (F3, F4, F5a, F5b).
+ */
+class SwitchElsewhere extends Command {
+  constructor(readonly agent: Agent) {
+    super()
+  }
+  async perform(w: World) {
+    if (isSettingManual(this.agent)) return
+    const agent = this.agent
+    w.elsewhere = true
+    try {
+      await interact(w, () => {
+        void setManualNow(agent).then(
+          () => notifyHostChanged(agent),
+          (error: unknown) => {
+            // The run turns every failure into an outcome; a throw is a bug,
+            // which the next step's checks name.
+            flag(w, 'harness', `a switch elsewhere threw: ${String(error)}`)
+          }
+        )
+      })
+    } finally {
+      w.elsewhere = false
+    }
+  }
+  toString() {
+    return `SwitchElsewhere(${this.agent})`
   }
 }
 
@@ -3263,6 +5138,417 @@ class LegacyPut extends Command {
   }
 }
 
+// ── The card's commands (spec §6.2 edit view, §6.6 dialog, §6.9 save) ──────
+
+type CardChange =
+  | { kind: 'mode'; mode: HighestMode }
+  | { kind: 'switch'; channel: MessagingChannel; on: boolean }
+  | { kind: 'policy'; policy: CardPolicyChoice }
+  | { kind: 'listed'; channel: MessagingChannel; take: number }
+  | { kind: 'unblock'; channel: MessagingChannel }
+
+/** The listed people the suite types for an agent: its own IDs only (S5 reads the other's). */
+function listedPool(agent: Agent, take: number): string[] {
+  const pool = [...APPROVERS[agent], `${agent}-7003`]
+  return [[], [pool[0]], [pool[0], pool[1]], [pool[1], pool[2]]][take % 4]
+}
+
+/**
+ * The card's base when it turns dirty, by the oracle's reader (spec A6): the
+ * logged answer of the agent whose values the clean edit view showed, of the
+ * highest generation, the latest delivered among equals; the seed when no
+ * answer does. A clean card shows its base, and the display state never seeds
+ * the settings group from a lower generation, so the base the card took is
+ * never newer than this one.
+ */
+function captureCardBase(w: World, agent: Agent, form: CardForm, logLen: number): CardBase | null {
+  const candidates: Array<{ host: HostObject; source: number | 'seed'; order: number }> = []
+  if (formShows(form, blockOf(w.seeds[agent]))) {
+    candidates.push({ host: w.seeds[agent], source: 'seed', order: -1 })
+  }
+  for (const entry of w.fake.log) {
+    if (agentOfPath(entry.path) !== agent || !entry.delivered) continue
+    const status = entry.response?.status ?? 0
+    const host =
+      entry.kind === 'read'
+        ? hostOfRead(entry)
+        : status >= 200 && status < 300 && isRecord(entry.response?.body)
+          ? (entry.response?.body as HostObject)
+          : undefined
+    if (!host || !isRecord(host.spec) || !formShows(form, blockOf(host))) continue
+    candidates.push({ host, source: entry.seq, order: w.deliveries.indexOf(entry.seq) })
+  }
+  const best = candidates.sort(
+    (a, b) => (generationOfHost(b.host) ?? 0) - (generationOfHost(a.host) ?? 0) || b.order - a.order
+  )[0]
+  if (!best) {
+    flag(w, 'harness', `the ${agent} card's base ${JSON.stringify(form)} matches no logged answer`)
+    return null
+  }
+  const block = blockOf(best.host)
+  return {
+    block: clone(block),
+    exists: block !== undefined,
+    generation: generationOfHost(best.host),
+    source: best.source,
+    logLen,
+    step: w.step,
+  }
+}
+
+/** The card's draft now: the form, and the lists typed in this session while they are hidden. */
+function currentCardDraft(view: View, form: CardForm): CardDraftOracle {
+  return {
+    mode: form.mode ?? 'fixed_channels_only',
+    policy: form.policy,
+    switches: form.switches,
+    listed: { ...view.card.listed, ...form.listed },
+    unblocked: [...view.card.unblocked],
+  }
+}
+
+/**
+ * The oracle's dirty flag after the card's draft or base moved: a draft back
+ * on its base is clean, and the card then takes new data as its base again,
+ * so the oracle drops its base and takes it anew at the next change.
+ */
+function recheckCardDirty(view: View): void {
+  const card = cardRoot()
+  const { base, dirty } = view.card
+  if (!dirty || !base || !card || !cardEditing(card)) return
+  if (!cardDraftDirty(currentCardDraft(view, cardForm(card)), base)) {
+    view.card.dirty = false
+    view.card.base = null
+  }
+}
+
+/** One change of the card's draft, as the admin makes it; the base is taken when it turns dirty. */
+async function applyCardChange(w: World, change: CardChange): Promise<void> {
+  const view = currentView(w)
+  const card = cardRoot()
+  if (!view || !card || !cardEditing(card) || dialogOpen()) return
+  const before = cardForm(card)
+  const logLen = w.fake.log.length
+  let fire: (() => void) | null = null
+  if (change.kind === 'mode' || change.kind === 'policy') {
+    const fieldset = cardFieldset(
+      card,
+      change.kind === 'mode' ? HIGHEST_MODE_LABEL : WHO_CAN_RAISE_LABEL
+    )
+    const value = change.kind === 'mode' ? change.mode : change.policy
+    const radio = fieldset?.querySelector<HTMLInputElement>(`input[type="radio"][value="${value}"]`)
+    if (radio && !radio.disabled && !radio.checked) fire = () => fireEvent.click(radio)
+  } else {
+    const row = cardChannelRow(card, change.channel)
+    if (change.kind === 'switch') {
+      const box = row?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+      if (box && !box.disabled && box.checked !== change.on) fire = () => fireEvent.click(box)
+    } else if (change.kind === 'listed') {
+      const area = row?.querySelector<HTMLTextAreaElement>('textarea')
+      const ids = listedPool(view.agent, change.take)
+      if (area && !area.disabled) {
+        fire = () => fireEvent.change(area, { target: { value: ids.join('\n') } })
+      }
+    } else {
+      const unblock = row ? button(row, UNBLOCK_LABEL) : null
+      if (usable(unblock)) fire = () => fireEvent.click(unblock)
+    }
+  }
+  if (fire === null) return
+  if (cardSaving(w, view)) count(w.stats, 'events', 'F17')
+  // Clean before this change: the form showed the base. (The step's own
+  // recheck may clean the card before the code below runs.)
+  const wasClean = !view.card.dirty || view.card.base === null
+  await interact(w, fire)
+  const after = cardRoot()
+  if (!after || !cardEditing(after)) return
+  if (change.kind === 'listed')
+    view.card.listed[change.channel] = listedPool(view.agent, change.take)
+  if (change.kind === 'unblock') view.card.unblocked.add(change.channel)
+  const draft = currentCardDraft(view, cardForm(after))
+  if (wasClean) {
+    const base = captureCardBase(w, view.agent, before, logLen)
+    if (base && cardDraftDirty(draft, base)) {
+      view.card.base = base
+      view.card.dirty = true
+    }
+  } else {
+    recheckCardDirty(view)
+  }
+}
+
+/** The card's Edit: a new edit session, clean, with no base yet. */
+async function cardEdit(w: World): Promise<void> {
+  const view = currentView(w)
+  const card = cardRoot()
+  if (!view || !card || cardEditing(card) || dialogOpen()) return
+  const edit = button(card, EDIT_LABEL)
+  if (!usable(edit)) return
+  await interact(w, () => fireEvent.click(edit))
+  const held = view.card.held
+  view.card = { ...newCardOracle(), held, editing: cardEditing(cardRoot() ?? card) }
+}
+
+/** The card's Save: the save starts at once, or after its dialog's confirm (spec §6.6). */
+async function pressCardSave(w: World): Promise<void> {
+  const view = currentView(w)
+  const card = cardRoot()
+  if (!view || !card || !cardEditing(card) || dialogOpen()) return
+  const save = card.querySelector<HTMLButtonElement>('[data-card-action="save"]')
+  if (!usable(save)) return
+  const { base } = view.card
+  if (!view.card.dirty || !base) {
+    flag(w, 'harness', `the ${view.agent} card's Save is enabled, and the oracle's draft is clean`)
+    return
+  }
+  const press: CardPress = {
+    viewId: view.id,
+    draft: currentCardDraft(view, cardForm(card)),
+    base: clone(base),
+    labels: null,
+    guardLine: false,
+    pressStep: w.step + 1,
+  }
+  w.cardPress = press
+  try {
+    await interact(w, () => fireEvent.click(save))
+  } finally {
+    w.cardPress = null
+  }
+  if (cardDialog()) view.card.dialog = press
+}
+
+/** The card dialog's Save: the chat types it lists are the ones this save confirms (S7card). */
+async function confirmCardDialog(w: World): Promise<void> {
+  const view = currentView(w)
+  const dialog = cardDialog()
+  if (!view || !dialog || !view.card.dialog) return
+  const confirm = button(dialog, LOOSENING_CONFIRM_LABEL)
+  if (!confirm) throw harnessError('the card dialog has no confirm button')
+  w.cardPress = {
+    ...view.card.dialog,
+    labels: cardDialogChannels(dialog),
+    guardLine: (dialog.textContent ?? '').includes(RAISE_GUARD_LINE),
+  }
+  view.card.dialog = null
+  try {
+    await interact(w, () => fireEvent.click(confirm))
+  } finally {
+    w.cardPress = null
+  }
+}
+
+class CardEdit extends Command {
+  async perform(w: World) {
+    await ensureApprovals(w)
+    await cardEdit(w)
+  }
+  toString() {
+    return 'CardEdit'
+  }
+}
+
+class CardSetHighestMode extends Command {
+  constructor(readonly mode: HighestMode) {
+    super()
+  }
+  async perform(w: World) {
+    await applyCardChange(w, { kind: 'mode', mode: this.mode })
+  }
+  toString() {
+    return `CardSetHighestMode(${this.mode})`
+  }
+}
+
+class CardSetSwitch extends Command {
+  constructor(
+    readonly channel: MessagingChannel,
+    readonly on: boolean
+  ) {
+    super()
+  }
+  async perform(w: World) {
+    await applyCardChange(w, { kind: 'switch', channel: this.channel, on: this.on })
+  }
+  toString() {
+    return `CardSetSwitch(${this.channel}, ${this.on})`
+  }
+}
+
+class CardSetPolicy extends Command {
+  constructor(readonly policy: CardPolicyChoice) {
+    super()
+  }
+  async perform(w: World) {
+    await applyCardChange(w, { kind: 'policy', policy: this.policy })
+  }
+  toString() {
+    return `CardSetPolicy(${this.policy})`
+  }
+}
+
+class CardSetListed extends Command {
+  constructor(
+    readonly channel: MessagingChannel,
+    readonly take: number
+  ) {
+    super()
+  }
+  async perform(w: World) {
+    await applyCardChange(w, { kind: 'listed', channel: this.channel, take: this.take })
+  }
+  toString() {
+    return `CardSetListed(${this.channel}, ${this.take})`
+  }
+}
+
+class CardUnblock extends Command {
+  constructor(readonly channel: MessagingChannel) {
+    super()
+  }
+  async perform(w: World) {
+    await applyCardChange(w, { kind: 'unblock', channel: this.channel })
+  }
+  toString() {
+    return `CardUnblock(${this.channel})`
+  }
+}
+
+/** F1 (the edit before it): Save; a raced second press is F17. */
+class CardSave extends Command {
+  async perform(w: World) {
+    const view = currentView(w)
+    if (view && cardSaving(w, view)) count(w.stats, 'events', 'F17')
+    await pressCardSave(w)
+  }
+  toString() {
+    return 'CardSave'
+  }
+}
+
+class CardConfirm extends Command {
+  async perform(w: World) {
+    await confirmCardDialog(w)
+  }
+  toString() {
+    return 'CardConfirm'
+  }
+}
+
+/** "Back to editing" in the card's dialog. */
+class CardBack extends Command {
+  async perform(w: World) {
+    const view = currentView(w)
+    const dialog = cardDialog()
+    const back = dialog ? button(dialog, LOOSENING_CANCEL_LABEL) : null
+    if (!view || !back) return
+    await interact(w, () => fireEvent.click(back))
+    view.card.dialog = null
+  }
+  toString() {
+    return 'CardBack'
+  }
+}
+
+/** The card's Cancel (F17 while its save runs: the button is disabled then). */
+class CardCancel extends Command {
+  async perform(w: World) {
+    const view = currentView(w)
+    const card = cardRoot()
+    if (!view || !card || !cardEditing(card) || dialogOpen()) return
+    const cancel = Array.from(
+      card.querySelectorAll<HTMLButtonElement>('.cu-host-approvals-tab__card-actions button')
+    ).find(node => (node.textContent ?? '').trim() === CANCEL_LABEL)
+    if (cardSaving(w, view)) count(w.stats, 'events', 'F17')
+    if (!usable(cancel ?? null)) return
+    await interact(w, () => fireEvent.click(cancel as HTMLButtonElement))
+  }
+  toString() {
+    return 'CardCancel'
+  }
+}
+
+/**
+ * F1 whole: to the Approvals tab, wait for the card, Edit, the changes, wait
+ * for Save, press it, and confirm the dialog now or leave it open for a later
+ * `CardConfirm` (F9, F2 with the dialog open).
+ */
+class CardSaveDraft extends Command {
+  constructor(
+    readonly changes: CardChange[],
+    readonly confirmNow: boolean
+  ) {
+    super()
+  }
+  async perform(w: World) {
+    await ensureApprovals(w)
+    const ready = () => {
+      const card = cardRoot()
+      return (
+        card !== null && !dialogOpen() && (cardEditing(card) || usable(button(card, EDIT_LABEL)))
+      )
+    }
+    if (!(await stepUntil(w, ready, 12))) return
+    await cardEdit(w)
+    for (const change of this.changes) await applyCardChange(w, change)
+    const saveReady = () => {
+      const card = cardRoot()
+      return (
+        card !== null &&
+        !dialogOpen() &&
+        usable(card.querySelector<HTMLElement>('[data-card-action="save"]'))
+      )
+    }
+    if (!(await stepUntil(w, saveReady, 8))) return
+    await pressCardSave(w)
+    if (this.confirmNow) await confirmCardDialog(w)
+  }
+  toString() {
+    return `CardSaveDraft(${JSON.stringify(this.changes)}, ${this.confirmNow})`
+  }
+}
+
+/** F21: a change of spec outside the card's settings (spec §7 PR B, B2g). */
+class ExternalSpec extends Command {
+  constructor(readonly agent: Agent) {
+    super()
+  }
+  async perform(w: World) {
+    const view = currentView(w)
+    if (view?.agent === this.agent && view.card.dirty) count(w.stats, 'events', 'F21')
+    await new External(this.agent, { kind: 'spec' }).perform(w)
+  }
+  toString() {
+    return `ExternalSpec(${this.agent})`
+  }
+}
+
+/** F19: a per-tool first save that chooses its policy, on an agent with no approval settings. */
+class PerToolFirstSave extends Command {
+  constructor(
+    readonly policy: FirstSavePolicy,
+    readonly slot: number
+  ) {
+    super()
+  }
+  async perform(w: World) {
+    await ensureApprovals(w)
+    const root = tabRoot()
+    if (
+      root !== null &&
+      inheritingShown(root) &&
+      this.policy === 'cli_only' &&
+      w.liveBot.includes(w.instance.agent)
+    ) {
+      count(w.stats, 'events', 'F19')
+    }
+    await new SaveDraft([[this.slot, 'required']], this.policy, true, false).perform(w)
+  }
+  toString() {
+    return `PerToolFirstSave(${this.policy}, ${this.slot})`
+  }
+}
+
 // ── Arbitraries ─────────────────────────────────────────────────────────────
 
 const agentArb = fc.constantFrom<Agent>('alpha', 'beta')
@@ -3309,6 +5595,7 @@ const faultArb = fc.oneof(
       'applied-502',
       'unapplied-504',
       'hang',
+      'hold',
       '403',
       '422'
     )
@@ -3342,8 +5629,75 @@ const externalArb = fc
   .map(([agent, change]) => new External(agent, change))
 const faultCommandArb = faultArb.map(([agent, target, kind]) => new ArmFault(agent, target, kind))
 
+const cardChannelArb = fc.constantFrom<MessagingChannel>('telegram', 'slack', 'teams', 'email')
+const highestModeArb = fc.constantFrom<HighestMode>(
+  'manual',
+  'auto',
+  'allow_all',
+  'fixed_channels_only'
+)
+const cardPolicyArb = fc.constantFrom<CardPolicyChoice>(
+  'channel_users',
+  'designated_approvers',
+  'cli_only'
+)
+const cardChangeArb: fc.Arbitrary<CardChange> = fc.oneof(
+  { weight: 3, arbitrary: highestModeArb.map(mode => ({ kind: 'mode' as const, mode })) },
+  {
+    weight: 2,
+    arbitrary: fc
+      .tuple(cardChannelArb, fc.boolean())
+      .map(([channel, on]) => ({ kind: 'switch' as const, channel, on })),
+  },
+  { weight: 2, arbitrary: cardPolicyArb.map(policy => ({ kind: 'policy' as const, policy })) },
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(cardChannelArb, fc.nat(3))
+      .map(([channel, take]) => ({ kind: 'listed' as const, channel, take })),
+  },
+  { weight: 1, arbitrary: cardChannelArb.map(channel => ({ kind: 'unblock' as const, channel })) }
+)
+const cardSaveDraftArb = fc
+  .tuple(
+    fc.array(cardChangeArb, { minLength: 1, maxLength: 3 }),
+    fc.constantFrom(true, true, false)
+  )
+  .map(([changes, confirmNow]) => new CardSaveDraft(changes, confirmNow))
+/** One change of the card's draft, as its own command. */
+const cardChangeCommandArb: fc.Arbitrary<Command> = cardChangeArb.map(change => {
+  switch (change.kind) {
+    case 'mode':
+      return new CardSetHighestMode(change.mode)
+    case 'switch':
+      return new CardSetSwitch(change.channel, change.on)
+    case 'policy':
+      return new CardSetPolicy(change.policy)
+    case 'listed':
+      return new CardSetListed(change.channel, change.take)
+    case 'unblock':
+      return new CardUnblock(change.channel)
+  }
+})
+
 /** Weighted by repetition (fc.commands picks each entry alike). */
 const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, World>>> = [
+  // The Modes and channels card (PR B1).
+  cardSaveDraftArb,
+  cardSaveDraftArb,
+  cardSaveDraftArb,
+  fc.constant(new CardEdit()),
+  cardChangeCommandArb,
+  cardChangeCommandArb,
+  fc.constant(new CardSave()),
+  fc.constant(new CardConfirm()),
+  fc.constant(new CardBack()),
+  fc.constant(new CardCancel()),
+  agentArb.map(agent => new ExternalSpec(agent)),
+  fc.tuple(policyArb, fc.nat(3)).map(([policy, slot]) => new PerToolFirstSave(policy, slot)),
+  agentArb.map(agent => new SwitchElsewhere(agent)),
+  fc.constant(new ReleaseHold()),
+  // PR A.
   stepArb,
   stepArb,
   stepArb,
@@ -3413,18 +5767,33 @@ const blockSeedArb: fc.Arbitrary<BlockSeed> = fc.record({
   tools: fc.array(fc.tuple(fc.nat(3), fc.boolean()), { maxLength: 3 }),
   approvers: fc.nat(1),
   probe: fc.constantFrom(true, false, null),
+  blocked: fc.constantFrom(false, false, false, true),
 })
 
-const setupArb: fc.Arbitrary<Setup> = fc.record({
-  crd: fc.constantFrom<HostCrdApprovalVersion>('current', 'current', 'current', 'v0.12.1'),
-  start: agentArb,
-  blocks: fc.record({
-    alpha: fc.option(blockSeedArb, { freq: 4, nil: null }),
-    beta: fc.option(blockSeedArb, { freq: 2, nil: null }),
-  }),
-  liveBot: fc.subarray<Agent>(['alpha', 'beta']),
-  random: fc.nat(),
-})
+/**
+ * The cluster: the current Host CRD, or the v0.12.1 one with strict field
+ * validation (B0) or without it (a control-api without B0, spec §6.3 B1).
+ */
+const clusterArb = fc.constantFrom(
+  { crd: 'current' as const, ignoresStrict: false },
+  { crd: 'current' as const, ignoresStrict: false },
+  { crd: 'current' as const, ignoresStrict: false },
+  { crd: 'v0.12.1' as const, ignoresStrict: false },
+  { crd: 'v0.12.1' as const, ignoresStrict: true }
+)
+
+const setupArb: fc.Arbitrary<Setup> = fc
+  .record({
+    cluster: clusterArb,
+    start: agentArb,
+    blocks: fc.record({
+      alpha: fc.option(blockSeedArb, { freq: 4, nil: null }),
+      beta: fc.option(blockSeedArb, { freq: 2, nil: null }),
+    }),
+    liveBot: fc.subarray<Agent>(['alpha', 'beta']),
+    random: fc.nat(),
+  })
+  .map(({ cluster, ...rest }) => ({ ...rest, ...cluster }))
 
 // ── The property ────────────────────────────────────────────────────────────
 
@@ -3663,6 +6032,269 @@ const PINS = {
       switchMayHaveSaved(w, record)
       ? null
       : 'the switch did not fail in its tab after a PUT that may have stored Manual'
+  },
+  // ── The Modes and channels card (PR B1, Task 20) ──────────────────────────
+  cardB1a: (w: World) => {
+    const save = w.cardSaves.find(
+      item =>
+        item.outcome?.kind === 'conflict' &&
+        raisesFrom(item) &&
+        cardPuts(w, item).some(put => put.response?.status === 409)
+    )
+    const outside = w.timeline.some(
+      event => event.kind === 'external' && manualEverywhere(event.after)
+    )
+    return save && outside && blockOf(w.fake.stored('alpha'))?.modeCeiling === 'manual'
+      ? null
+      : 'no raising card PUT met a 409 after an outside Manual write and ended in a conflict'
+  },
+  cardB1b: (w: World) => {
+    const elsewhere = w.switches.find(item => item.elsewhere && item.outcome?.kind === 'saved')
+    const save = w.cardSaves.find(
+      item =>
+        item.outcome?.kind === 'conflict' &&
+        cardPuts(w, item).length === 0 &&
+        item.press.base.block?.modeCeiling === 'auto'
+    )
+    // Its notice load reached the dirty card before Save.
+    const noticeLoad =
+      elsewhere?.settleLogLen !== undefined &&
+      save !== undefined &&
+      loadDeliveries(w, 'alpha').some(
+        entry =>
+          entry.seq > (elsewhere.settleLogLen as number) &&
+          w.deliveries.indexOf(entry.seq) >= 0 &&
+          sentStep(w, entry) < save.startStep
+      )
+    return elsewhere && save && noticeLoad
+      ? null
+      : "no dirty card from Auto saw another tab's switch write Manual, then stopped at its base check with no PUT"
+  },
+  cardB1c: (w: World) =>
+    unfencedRaises(w).some(({ save }) => save.press.labels !== null)
+      ? null
+      : 'no raise from a Manual base landed after an Already Manual run, from a confirmed dialog',
+  cardB1d: (w: World) => {
+    const record = w.switches.find(
+      item => item.outcome?.kind === 'saved' && item.settledInInstance === true
+    )
+    const next = w.cardSaves.find(
+      item => record?.settleStep !== undefined && item.startStep > record.settleStep
+    )
+    const put = next ? cardPuts(w, next).at(-1) : undefined
+    return record &&
+      (w.stats.checks.L7 ?? 0) > 0 &&
+      put !== undefined &&
+      blockOf({ spec: sentSpec(put) })?.modeCeiling === 'manual'
+      ? null
+      : 'the switch did not move an open card to Manual before its next PUT, which holds Manual'
+  },
+  cardB1e: (w: World) => {
+    const stop = w.cardSaves.find(
+      item => item.outcome?.kind === 'generation_moved' && cardPuts(w, item).length === 0
+    )
+    const landed = w.cardSaves.find(
+      item =>
+        stop !== undefined &&
+        item.id > stop.id &&
+        item.press.guardLine &&
+        item.outcome?.kind === 'saved' &&
+        raisesFrom(item)
+    )
+    return stop && landed
+      ? null
+      : 'no raise stopped at the raise guard with no PUT, then landed from the dialog with its line'
+  },
+  cardB1g: (w: World) => {
+    const record = w.switches.find(item => item.settledInInstance === true)
+    const owner: Owner = { kind: 'switch', id: record?.id ?? 0 }
+    // A read of the run found Manual while a card PUT that raises was held.
+    const readWhileHeld = ownedReads(w, owner).some(read => {
+      const arrived = w.arrivedAt.get(read.seq)
+      return (
+        read.delivered &&
+        arrived !== undefined &&
+        manualEverywhere(hostOfRead(read)) &&
+        w.cardSaves.some(save =>
+          cardPuts(w, save).some(put => {
+            const event = applyEvent(w, put)
+            return put.seq < read.seq && event !== undefined && event.step > arrived
+          })
+        )
+      )
+    })
+    return record?.outcome?.kind === 'saved' &&
+      readWhileHeld &&
+      blockOf(w.fake.stored('alpha'))?.modeCeiling === 'manual'
+      ? null
+      : 'the switch did not read Manual during a held raise of this tab, then store Manual over it'
+  },
+  cardNobodyRemovesCeiling: (w: World) => {
+    const record = w.switches.find(item => item.outcome?.kind === 'saved')
+    const raised = w.cardSaves.some(
+      item => item.outcome?.kind === 'saved' && raisesFrom(item) && item.id === 1
+    )
+    const removing = w.cardSaves.find(
+      item =>
+        record?.settleStep !== undefined &&
+        item.startStep > record.settleStep &&
+        item.outcome?.kind === 'saved' &&
+        cardPuts(w, item).some(put => {
+          const sent = blockOf({ spec: sentSpec(put) })
+          return (
+            put.applied && sent?.modeCeiling === undefined && sent?.defaultPolicy === 'cli_only'
+          )
+        })
+    )
+    const stored = blockOf(w.fake.stored('alpha'))
+    const allManual = SESSION_CHANNELS.every(type =>
+      ownersOf(stored).every(owner => reachOf(stored, type, owner) === 'manual')
+    )
+    return raised && removing && allManual && stored?.modeCeiling === undefined
+      ? null
+      : 'no draft removed the ceiling under "Nobody (Desktop only)" after a raise and a switch, leaving every outcome Manual'
+  },
+  cardB4s: (w: World) => {
+    const view = currentView(w)
+    const creation = view?.creations.find(item => item.kind === 'switch' || item.kind === 'save')
+    const save = w.saves.find(
+      item =>
+        creation !== undefined &&
+        item.press.base?.inherited === true &&
+        item.startStep > creation.settleStep &&
+        item.input.baseInherited === false &&
+        item.outcome?.kind === 'saved' &&
+        savePuts(w, item).every(put => {
+          const read = freshReadOf(w, { kind: 'save', id: item.id }, put)
+          const fresh = read ? blockOf(hostOfRead(read)) : undefined
+          return sameJson(fresh?.defaultPolicy, blockOf({ spec: sentSpec(put) })?.defaultPolicy)
+        })
+    )
+    const root = tabRoot()
+    return save && root !== null && !inheritingShown(root)
+      ? null
+      : "no block creation of this tab ended the per-tool edit's inheriting state before its save"
+  },
+  cardB15: (w: World) => {
+    const save = w.cardSaves.find(
+      item =>
+        item.outcome?.kind === 'saved' &&
+        item.outcome.warnings.length > 0 &&
+        item.settledInView === true
+    )
+    const notice = Array.from(
+      cardRoot()?.querySelectorAll('.cu-host-approvals-tab__card-notice p') ?? []
+    ).map(node => node.textContent ?? '')
+    return save && notice.includes(APPROVAL_LOWERED_TEXT)
+      ? null
+      : 'no capping card save on a Host with an active channel showed its warning in the card'
+  },
+  cardB16: (w: World) => {
+    const record = w.switches[0]
+    const outcome = record?.outcome
+    const puts = record ? writesOf(w, { kind: 'switch', id: record.id }) : []
+    const result =
+      tabRoot()?.querySelector('.cu-host-approvals-tab__switch-result')?.textContent ?? ''
+    return outcome?.kind === 'saved' &&
+      outcome.created &&
+      puts.length === 1 &&
+      sameJson(w.fake.stored('alpha').spec.approval, { modeCeiling: 'manual' }) &&
+      result.includes(CREATED_BLOCK_TEXT)
+      ? null
+      : 'the switch did not create { modeCeiling: manual } with the created-block result'
+  },
+  // S12 as the protocol gives it: a per-tool first save whose read came
+  // before this tab's card first save created the block sends its policy
+  // after the creation settled; control-api refuses it (409), and the retry
+  // stops at step 3.
+  perToolStaleFirstSave: (w: World) => {
+    const card = w.cardSaves.find(item => item.outcome?.kind === 'saved' && !item.press.base.exists)
+    const save = w.saves.find(
+      item =>
+        item.press.firstSavePolicy !== undefined &&
+        item.outcome?.kind === 'created_elsewhere' &&
+        savePuts(w, item).some(
+          put =>
+            card?.settleLogLen !== undefined &&
+            put.seq > card.settleLogLen &&
+            put.response?.status === 409 &&
+            !put.applied &&
+            blockOf({ spec: sentSpec(put) })?.defaultPolicy === 'channel_users'
+        )
+    )
+    return card && save
+      ? null
+      : 'no per-tool first save sent its policy on a read from before this tab created the block'
+  },
+  // B8 (U12i), S3card's no false success: an apiserver that ignores strict
+  // field validation prunes the card's ceiling, and the save is not stored.
+  cardPrunedNotStored: (w: World) => {
+    const save = w.cardSaves.find(item => item.outcome?.kind === 'not_stored')
+    const pruned = save
+      ? cardPuts(w, save).some(put => {
+          const event = applyEvent(w, put)
+          return (
+            event !== undefined &&
+            blockOf({ spec: sentSpec(put) })?.modeCeiling === 'manual' &&
+            blockOf(event.after)?.modeCeiling === undefined
+          )
+        })
+      : false
+    return pruned ? null : 'no card PUT was stored without its ceiling and reported not stored'
+  },
+  // S4's exception and S13's removal: the run's own `{}`, removed again.
+  switchRemovesOwnEmpty: (w: World) => {
+    const record = w.switches[0]
+    const own = w.timeline.filter(
+      event => event.owner?.kind === 'switch' && event.owner.id === record?.id
+    )
+    const created = own.findIndex(
+      event => blockOf(event.before) === undefined && sameJson(blockOf(event.after), {})
+    )
+    const removal = own.find(
+      (event, index) =>
+        index > created && sameJson(blockOf(event.before), {}) && blockOf(event.after) === undefined
+    )
+    // Versioned, at the version of a read that found the run's `{}`.
+    const read = removal?.entry
+      ? freshReadOf(w, { kind: 'switch', id: record.id }, removal.entry)
+      : undefined
+    return created >= 0 &&
+      removal !== undefined &&
+      read !== undefined &&
+      sameJson(blockOf(hostOfRead(read)), {}) &&
+      record?.outcome?.kind === 'failed' &&
+      record.outcome.fallback === null &&
+      w.fake.stored('alpha').spec.approval === undefined
+      ? null
+      : 'the switch did not remove its own {} with a versioned PUT and end in the older-CRD failure'
+  },
+  switchLeavesEmptyShown: (w: World) => {
+    const record = w.switches[0]
+    const outcome = record?.outcome
+    return outcome?.kind === 'failed' &&
+      outcome.message.startsWith(emptySettingsMessage('')) &&
+      sameJson(w.fake.stored('alpha').spec.approval, {})
+      ? null
+      : 'the switch did not leave {} and show the empty-settings failure'
+  },
+  switchStrictRefused: (w: World) => {
+    const record = w.switches[0]
+    const puts = record ? writesOf(w, { kind: 'switch', id: record.id }) : []
+    const refused = puts.some(put => {
+      const body = put.response?.body
+      return (
+        put.response?.status === 422 &&
+        !put.applied &&
+        isRecord(body) &&
+        body.error === 'approval_field_unsupported'
+      )
+    })
+    return refused &&
+      record?.outcome?.kind === 'failed' &&
+      w.fake.stored('alpha').spec.approval === undefined
+      ? null
+      : 'the switch was not refused by strict field validation on the older CRD'
   },
 } satisfies Record<string, (w: World) => string | null>
 
@@ -4210,6 +6842,345 @@ const EXAMPLES: Example[] = [
       new ArmFault('alpha', 'put', '403'),
     ],
   ],
+  // ── The Modes and channels card (PR B1, Task 20) ──────────────────────────
+  // B1a (U1): a raising card PUT is sent; before it applies another writer
+  // stores Manual, so it meets a 409, and the retry's base check stops it.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'auto' }, beta: null },
+      random: 31,
+      pin: 'cardB1a',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'mode', mode: 'allow_all' }], true),
+      new Step(2),
+      new External('alpha', { kind: 'ceiling', value: 'manual' }),
+      new UntilSettled(16),
+    ],
+  ],
+  // B1b (U2): the dirty card's base shows Auto; a second Approvals tab of
+  // this browser runs the switch, whose notice load reaches the dirty card;
+  // Save stops at its base check with no PUT.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'auto' }, beta: null },
+      random: 32,
+      pin: 'cardB1b',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new CardSetPolicy('cli_only'),
+      new SwitchElsewhere('alpha'),
+      new Step(12),
+      new CardSave(),
+      new UntilSettled(8),
+    ],
+  ],
+  // B1c (U3), S4unfenced: the base shows Manual; the card's raise PUT hangs
+  // and the browser gives it up; the switch then finds Manual and writes
+  // nothing; control-api applies the abandoned raise afterwards.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 33,
+      pin: 'cardB1c',
+    },
+    [
+      new Step(4),
+      new ArmFault('alpha', 'put', 'hang'),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new Step(2),
+      new AdvanceClock(10_000),
+      new UntilSettled(8),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new ApplyLate(),
+      new Step(4),
+    ],
+  ],
+  // B1d (U4), L7: this tab's switch saves Manual while the card is in Edit
+  // with a raise; the draft's highest mode becomes Manual, and the next Save
+  // sends Manual.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'auto' }, beta: null },
+      random: 34,
+      pin: 'cardB1d',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new CardSetHighestMode('allow_all'),
+      new CardSetPolicy('cli_only'),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new Step(4),
+      new CardSave(),
+      new UntilSettled(16),
+    ],
+  ],
+  // B1e (U3g): since Edit another writer raised the ceiling and a second
+  // tab's switch brought it back; the raise stops at the raise guard with no
+  // PUT, the dialog asks again with its line, and confirming lands it.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 35,
+      pin: 'cardB1e',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new CardSetHighestMode('auto'),
+      new External('alpha', { kind: 'ceiling', value: 'allow_all' }),
+      new SwitchElsewhere('alpha'),
+      new Step(12),
+      new CardSave(),
+      new CardConfirm(),
+      new UntilSettled(8),
+      new CardConfirm(),
+      new UntilSettled(16),
+    ],
+  ],
+  // B1g (U24w), F23: the card's raise PUT is held before its apply; this
+  // tab's switch reads Manual meanwhile and waits; the raise lands, and the
+  // switch reads it and writes Manual.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 36,
+      pin: 'cardB1g',
+    },
+    [
+      new Step(4),
+      new ArmFault('alpha', 'put', 'hold'),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new Step(2),
+      new SetToManual(false),
+      new Step(2),
+      new ReleaseHold(),
+      new UntilSettled(16),
+      new UntilSettled(16),
+    ],
+  ],
+  // S4 over outcomes: a raise, then the switch, then a draft that removes
+  // modeCeiling under "Nobody (Desktop only)": it lands, and every outcome
+  // stays Manual.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 37,
+      pin: 'cardNobodyRemovesCeiling',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new UntilSettled(16),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new Step(4),
+      new CardSaveDraft(
+        [
+          { kind: 'policy', policy: 'cli_only' },
+          { kind: 'mode', mode: 'fixed_channels_only' },
+        ],
+        true
+      ),
+      new UntilSettled(16),
+    ],
+  ],
+  // B4s (U23), S11, S12: on an agent with no approval settings the per-tool
+  // section is dirty; this tab's switch creates the block; the section's
+  // next Save is no first save and sends no policy.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 38,
+      pin: 'cardB4s',
+    },
+    [
+      new Step(4),
+      new EditTools([[2, 'required']]),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new Step(4),
+      new PressSave('cli_only', false),
+      new UntilSettled(16),
+    ],
+  ],
+  // B15 (U18), L6: a card save that lowers the ceiling on an agent with an
+  // active Telegram, Slack or Teams channel; its warning shows in the card.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'allow_all' }, beta: null },
+      liveBot: ['alpha'],
+      random: 39,
+      pin: 'cardB15',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'mode', mode: 'manual' }], true),
+      new UntilSettled(16),
+      new Step(4),
+    ],
+  ],
+  // B16 (U19): the switch on an agent with no approval settings creates
+  // `{ modeCeiling: 'manual' }`, and the result says so.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 40,
+      pin: 'cardB16',
+    },
+    [new Step(4), new SetToManual(false), new UntilSettled(16)],
+  ],
+  // S12 as the protocol gives it (see checkS12): this tab's card first save
+  // and per-tool first save run together on an agent with no approval
+  // settings; the per-tool read arrives before the card's PUT creates the
+  // block and is answered after the card save settled.
+  [
+    scriptedScheduler([
+      'arrival GET alpha #5',
+      'arrival GET alpha #4',
+      'delivery GET alpha #4',
+      'apply PUT alpha #6',
+      'delivery PUT alpha #6',
+      'delivery GET alpha #5',
+    ]),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 45,
+      pin: 'perToolStaleFirstSave',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'policy', policy: 'cli_only' }], true),
+      new PerToolFirstSave('channel_users', 1),
+      new UntilSettled(16),
+      new UntilSettled(16),
+    ],
+  ],
+  // B8 (U12i): no strict field validation on the older CRD; the card's Manual
+  // is pruned, and the save reports it not stored, with what is live.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: OPEN_BLOCK, beta: null },
+      random: 44,
+      pin: 'cardPrunedNotStored',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'mode', mode: 'manual' }], true),
+      new UntilSettled(16),
+    ],
+  ],
+  // S4's exception and S13's removal (B16i, U38): no strict field
+  // validation, an agent with no block; the switch's PUT stores `{}`, and the
+  // run removes it with a PUT at the version of the read that found it.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 41,
+      pin: 'switchRemovesOwnEmpty',
+    },
+    [new Step(4), new SetToManual(false), new UntilSettled(24)],
+  ],
+  // S13's last clause (U38f): as above, with the removal refused (403); the
+  // run shows the empty-settings failure, and `{}` stays.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 42,
+      pin: 'switchLeavesEmptyShown',
+    },
+    [
+      new Step(4),
+      new SetToManual(false),
+      new Step(2),
+      new ArmFault('alpha', 'put', '403'),
+      new UntilSettled(24),
+    ],
+  ],
+  // S13's first clause (U29): with strict field validation, the switch's PUT
+  // on the older CRD is refused, and nothing is stored.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 43,
+      pin: 'switchStrictRefused',
+    },
+    [new Step(4), new SetToManual(false), new UntilSettled(16)],
+  ],
+]
+
+/** PR B1's checks, each counted by name at least once per suite run (plan Task 20). */
+const CARD_CHECKS: readonly string[] = [
+  'S2card',
+  'S3card',
+  'S4cardAfterSwitch',
+  'S4unfenced',
+  'S4removal',
+  'S7card',
+  'S10',
+  'S11',
+  'S12',
+  'S12staleRead',
+  'S13',
+  'S13strict',
+  'S13removal',
+  'S13existence',
+  'S13emptyShown',
+  'L6',
+  'L7',
 ]
 
 const SEED = Number(process.env.APPROVAL_MODEL_SEED ?? Date.now() % 2_147_483_647)
@@ -4229,6 +7200,7 @@ describe('approval settings — property suite (spec §7 A4, A6)', () => {
   afterEach(() => {
     tracking.save = null
     tracking.manual = null
+    tracking.card = null
     resetApprovalTestState()
     vi.unstubAllGlobals()
   })
@@ -4243,7 +7215,7 @@ describe('approval settings — property suite (spec §7 A4, A6)', () => {
   })
 
   it(
-    'keeps S1–S8 and L1–L5 for generated interleavings of E1–E23',
+    'keeps S1–S8, S10–S13 and L1–L7 for generated interleavings of E1–E23 and the card F-events',
     async () => {
       console.info(`approval property suite: seed=${SEED} numRuns=${NUM_RUNS}`)
       const shrinkUntil = Date.now() + TEST_TIMEOUT_MS - REPORT_MARGIN_MS
@@ -4306,6 +7278,9 @@ describe('approval settings — property suite (spec §7 A4, A6)', () => {
         const properties = [1, 2, 3, 4, 5, 6, 7, 8]
           .map(n => `S${n}`)
           .concat([1, 2, 3, 4, 5].map(n => `L${n}`))
+          // PR B1's card (spec §7 PR B A4); S13 also by each of its clauses,
+          // and S4's removal exception.
+          .concat(CARD_CHECKS)
         expect(
           properties.filter(property => (totals.stats.checks[property] ?? 0) < 1),
           `properties never checked (checks ${JSON.stringify(totals.stats.checks)})`
