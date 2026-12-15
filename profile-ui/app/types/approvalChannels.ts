@@ -29,9 +29,10 @@ export type WorkflowApprovalMediumAccount = {
 }
 
 /**
- * A linked Slack or Teams identity of the signed-in person that has no active
+ * A linked Slack identity of the signed-in person that has no active
  * conversation (account row) of its key. The list endpoint returns these next
- * to the accounts, and the person can remove them by id.
+ * to the accounts, and the person can remove them by id. Teams identities are
+ * not listed; `medium` keeps both values as a superset of what arrives.
  */
 export type WorkflowApprovalMediumIdentity = {
   id: string
