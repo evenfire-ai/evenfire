@@ -4501,9 +4501,10 @@ export class ChannelReader {
    * through that channel's adapter; any other result through the adapter of its
    * runtime channel or the medium's default. One that fails is logged and tried
    * again by a later poll; the results behind it are delivered in this one. A
-   * Slack result of which nothing could be posted is tried again without a
-   * word for CRON_RESULT_SILENT_RETRY_MS after mcp-host stored it, and then
-   * told with the error text. A result whose delivery returned and whose
+   * Slack result of which nothing could be posted, with a failure a later
+   * attempt can clear, is tried again without a word for
+   * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored it, and then told with
+   * the error text. A result whose delivery returned and whose
    * acknowledge failed is acknowledged again a minute later, and not posted
    * again.
    */
@@ -4544,7 +4545,8 @@ export class ChannelReader {
    * this poll makes no attempt, and true without posting when an earlier
    * attempt's delivery returned and only its acknowledge failed. Throws when
    * nothing was posted; the result is then tried again, CRON_RESULT_RETRY_MS
-   * later at the earliest. On Slack, nothing posted includes no error text for
+   * later at the earliest. On Slack, after a failure a later attempt can
+   * clear, nothing posted includes no error text for
    * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored the result.
    */
   private async deliverCronResult(result: CronResult): Promise<boolean> {
@@ -4596,10 +4598,10 @@ export class ChannelReader {
 
   /**
    * Post a scheduled result on Slack: its pieces, then the attachments in one
-   * send. Throws when no piece reached the channel and, from
-   * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored the result, when the
-   * error text did not either: a younger result of which nothing was posted
-   * gets no error text and is tried again.
+   * send. Throws when neither a piece nor the error text reached the channel.
+   * A result younger than CRON_RESULT_SILENT_RETRY_MS (from the time mcp-host
+   * stored it) of which no piece was posted, after a failure a later attempt
+   * can clear, gets no error text and throws, so it is tried again.
    */
   private async postSlackCronResult(
     adapter: ChannelAdapter,

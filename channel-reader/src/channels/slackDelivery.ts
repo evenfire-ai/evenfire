@@ -35,8 +35,9 @@ export interface SlackAnswerOutcome {
   /**
    * True when the conversation shows something of this delivery: at least one
    * piece was written, or the error text was. An `'error'` result can have
-   * either value. With `retryWhenNothingPosted`, no error text is written when
-   * no piece was, unless the failure code is permanent.
+   * either value. With `retryWhenNothingPosted`, no error text is written
+   * when no piece was, the status message was not edited and the failure code
+   * is not permanent.
    */
   posted: boolean
 }
