@@ -134,6 +134,7 @@ export function EditorWorkspacePage({
   }
   const textarea = useRef<HTMLTextAreaElement | null>(null)
   const previewEditButton = useRef<HTMLButtonElement | null>(null)
+  const observationStatus = useRef<HTMLParagraphElement | null>(null)
   const conflictDialog = useRef<HTMLElement | null>(null)
   const acceptedNativeInput = useRef<{
     text: string
@@ -613,14 +614,22 @@ export function EditorWorkspacePage({
   const requestContextualObservation = (needed: () => boolean) => {
     const eligible = () => canRequestObservation() && !reader.hasConflictDecisionOpen() && needed()
     if (!eligible()) return
-    const focusTarget = textarea.current ?? previewEditButton.current
+    const source = textarea.current
+    const focusTarget =
+      source && !source.disabled ? source : (previewEditButton.current ?? observationStatus.current)
     focusTarget?.focus()
     if (!eligible()) return
     setRequestedObservation(true)
     retry()
   }
   const observationAnnouncement = (
-    <p className="visually-hidden" role="status">
+    <p
+      className="visually-hidden"
+      role="status"
+      aria-label="File observation status"
+      ref={observationStatus}
+      tabIndex={-1}
+    >
       {requestedObservation && readStatus === 'loading' ? 'Checking the current file version…' : ''}
     </p>
   )

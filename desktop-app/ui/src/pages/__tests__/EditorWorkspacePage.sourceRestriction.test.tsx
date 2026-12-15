@@ -256,44 +256,51 @@ it.each(['note.md', 'note.txt'])('removes only the standalone header Reload for 
   expect(header.queryByRole('button', { name: /^Reload$/ })).toBeNull()
 })
 
-it('offers contextual Retry only after a failed retained observation', async () => {
-  const { reader, editor, observe, composition, read } = await openEditor('a\nb')
-  const fetch = composition.fetcher.getMockImplementation()!
-  let failContent = true
-  let release!: () => void
-  const heldContent = new Promise<void>(resolve => (release = resolve))
-  composition.fetcher.mockImplementation(async (input, init) => {
-    const url = String(input)
-    if (failContent && !new URL(url).pathname.endsWith('/gfs/resolve')) {
-      failContent = false
-      const response = new Response(null, { status: 503 })
-      Object.defineProperty(response, 'url', { value: url })
-      return response
+it.each([false, true])(
+  'offers contextual Retry only after a failed retained observation (write restricted=%s)',
+  async writeRestricted => {
+    const { reader, editor, observe, composition, read } = await openEditor('a\nb')
+    const fetch = composition.fetcher.getMockImplementation()!
+    let failContent = true
+    let release!: () => void
+    const heldContent = new Promise<void>(resolve => (release = resolve))
+    composition.fetcher.mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (failContent && !new URL(url).pathname.endsWith('/gfs/resolve')) {
+        failContent = false
+        const response = new Response(null, { status: 503 })
+        Object.defineProperty(response, 'url', { value: url })
+        return response
+      }
+      if (!new URL(url).pathname.endsWith('/gfs/resolve')) await heldContent
+      return fetch(input, init)
+    })
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    if (writeRestricted) {
+      act(() => expect(reader.restrictWrite()).toBe(true))
+      await waitFor(() => expect(editor.disabled).toBe(true))
     }
-    if (!new URL(url).pathname.endsWith('/gfs/resolve')) await heldContent
-    return fetch(input, init)
-  })
-  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-  fireEvent.change(editor, { target: { value: 'accepted draft' } })
-  await observe('a\nb')
-  expect(reader.status()).toBe('retryable')
-  expect(editor.value).toBe('accepted draft')
-  const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry' })
-  expect(retry.disabled).toBe(false)
-  expect(within(screen.getByRole('banner')).queryByRole('button', { name: 'Retry' })).toBeNull()
-  retry.focus()
-  try {
-    fireEvent.click(retry)
-    expect(document.activeElement).toBe(editor)
-    expect(screen.getByText('Checking the current file version…')).toBeTruthy()
-  } finally {
-    release()
+    await observe('a\nb')
+    expect(reader.status()).toBe('retryable')
+    expect(editor.value).toBe('accepted draft')
+    const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry' })
+    expect(retry.disabled).toBe(false)
+    expect(within(screen.getByRole('banner')).queryByRole('button', { name: 'Retry' })).toBeNull()
+    retry.focus()
+    try {
+      fireEvent.click(retry)
+      const status = screen.getByText('Checking the current file version…')
+      expect(document.activeElement).toBe(writeRestricted ? status : editor)
+    } finally {
+      release()
+    }
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(editor.value).toBe('accepted draft')
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
   }
-  await waitFor(() => expect(reader.status()).toBe('ready'))
-  expect(read).toHaveBeenCalledTimes(3)
-  expect(editor.value).toBe('accepted draft')
-  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-})
+)
 
 it.each([
   {
