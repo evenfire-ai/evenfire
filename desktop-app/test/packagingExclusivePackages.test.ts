@@ -146,6 +146,18 @@ describe('computeExclusivePackagePaths resolution', () => {
     expect(result).toEqual(['node_modules/opt', 'node_modules/renderer'])
   })
 
+  it('includes peer-only dependencies in the excluded renderer closure', () => {
+    const result = computeExclusivePackagePaths(
+      lock({
+        '': { name: 'app', dependencies: { renderer: '1' } },
+        'node_modules/renderer': { peerDependencies: { peer: '1' } },
+        'node_modules/peer': {},
+      }),
+      ['renderer']
+    )
+    expect(result).toEqual(['node_modules/peer', 'node_modules/renderer'])
+  })
+
   it('refuses a root that is not a production dependency, and a lockfile without packages', () => {
     expect(() =>
       computeExclusivePackagePaths(
