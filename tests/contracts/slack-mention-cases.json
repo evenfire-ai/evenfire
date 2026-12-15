@@ -1,0 +1,332 @@
+[
+  {
+    "name": "mention at the start",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001> please summarise the report",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": " please summarise the report"
+  },
+  {
+    "name": "mention in the middle",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "could <@U0BOTA00001> summarise the report",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "could <@U0BOTA00001> summarise the report"
+  },
+  {
+    "name": "mention followed by punctuation",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "thanks <@U0BOTA00001>, and the totals?",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "thanks <@U0BOTA00001>, and the totals?"
+  },
+  {
+    "name": "mention with a label",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "ask <@U0BOTA00001|fixture-bot> about it",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "ask <@U0BOTA00001|fixture-bot> about it"
+  },
+  {
+    "name": "mention at the end",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "what do you think <@U0BOTA00001>",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "what do you think <@U0BOTA00001>"
+  },
+  {
+    "name": "a longer id that begins with the bot id, after a word, is another user",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "hello <@U0BOTA000011>",
+    "mentionedUserIds": ["U0BOTA000011"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "hello <@U0BOTA000011>"
+  },
+  {
+    "name": "an unclosed label is no mention",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "hello <@U0BOTA00001|fixture-bot",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "hello <@U0BOTA00001|fixture-bot"
+  },
+  {
+    "name": "forward: the forwarded mention is in attachments, the own text is a comment",
+    "rows": ["R8"],
+    "botUserId": "U0BOTA00001",
+    "text": "see this",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "see this"
+  },
+  {
+    "name": "forward without a comment: empty own text",
+    "rows": ["R8"],
+    "botUserId": "U0BOTA00001",
+    "text": "",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": ""
+  },
+  {
+    "name": "the bot name as plain text is no mention",
+    "rows": ["R8"],
+    "botUserId": "U0BOTA00001",
+    "text": "fixture-bot said the totals were wrong",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "fixture-bot said the totals were wrong"
+  },
+  {
+    "name": "a person named",
+    "rows": ["R14"],
+    "botUserId": "U0BOTA00001",
+    "text": "what does <@U0PERSON001> think",
+    "mentionedUserIds": ["U0PERSON001"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "what does <@U0PERSON001> think"
+  },
+  {
+    "name": "@here is not a user mention",
+    "rows": ["R14"],
+    "botUserId": "U0BOTA00001",
+    "text": "<!here> the totals are in",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<!here> the totals are in"
+  },
+  {
+    "name": "@channel is not a user mention",
+    "rows": ["R14"],
+    "botUserId": "U0BOTA00001",
+    "text": "<!channel> the totals are in",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<!channel> the totals are in"
+  },
+  {
+    "name": "a user group is not a user mention",
+    "rows": ["R14"],
+    "botUserId": "U0BOTA00001",
+    "text": "<!subteam^S0GROUP0001> please review",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<!subteam^S0GROUP0001> please review"
+  },
+  {
+    "name": "another bot named",
+    "rows": ["R26"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> can you check this",
+    "mentionedUserIds": ["U0BOTB00002"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> can you check this"
+  },
+  {
+    "name": "both bots named, the other one first",
+    "rows": ["R26"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> and <@U0BOTA00001> compare notes",
+    "mentionedUserIds": ["U0BOTB00002", "U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> and <@U0BOTA00001> compare notes"
+  },
+  {
+    "name": "the same id twice is one id",
+    "rows": ["R26"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> and again <@U0BOTB00002|other-bot>",
+    "mentionedUserIds": ["U0BOTB00002"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> and again <@U0BOTB00002|other-bot>"
+  },
+  {
+    "name": "a person and another bot",
+    "rows": ["R26"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0PERSON001> asked <@U0BOTB00002> already",
+    "mentionedUserIds": ["U0PERSON001", "U0BOTB00002"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0PERSON001> asked <@U0BOTB00002> already"
+  },
+  {
+    "name": "no mention",
+    "rows": ["R8"],
+    "botUserId": "U0BOTA00001",
+    "text": "status please",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "status please"
+  },
+  {
+    "name": "leading bot mention",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001> status please",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": " status please"
+  },
+  {
+    "name": "leading labelled bot mention",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001|fixture-bot> status please",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": " status please"
+  },
+  {
+    "name": "the bot mention alone",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001>",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": ""
+  },
+  {
+    "name": "leading bot mention glued to a word",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001>status",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "status"
+  },
+  {
+    "name": "bot mention in the middle",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "status <@U0BOTA00001> please",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "status <@U0BOTA00001> please"
+  },
+  {
+    "name": "bot mention at the end",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "status please <@U0BOTA00001>",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "status please <@U0BOTA00001>"
+  },
+  {
+    "name": "a person first, then the bot",
+    "rows": ["R5", "R14"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0PERSON001> <@U0BOTA00001> hi",
+    "mentionedUserIds": ["U0PERSON001", "U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0PERSON001> <@U0BOTA00001> hi"
+  },
+  {
+    "name": "two bots, this bot second",
+    "rows": ["R26"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> <@U0BOTA00001> status",
+    "mentionedUserIds": ["U0BOTB00002", "U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> <@U0BOTA00001> status"
+  },
+  {
+    "name": "only another bot",
+    "rows": ["R26"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> status",
+    "mentionedUserIds": ["U0BOTB00002"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> status"
+  },
+  {
+    "name": "a longer id that begins with the bot id is another user",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA000019> status",
+    "mentionedUserIds": ["U0BOTA000019"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTA000019> status"
+  },
+  {
+    "name": "the same bot twice is listed once",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001> and <@U0BOTA00001|fixture-bot>",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": " and <@U0BOTA00001|fixture-bot>"
+  },
+  {
+    "name": "here, channel and a user group are not user mentions",
+    "rows": ["R14"],
+    "botUserId": "U0BOTA00001",
+    "text": "<!here> <!channel> <!subteam^S0GROUP0001|fixture-group> status",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<!here> <!channel> <!subteam^S0GROUP0001|fixture-group> status"
+  },
+  {
+    "name": "an unclosed labelled mention is not a mention",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001|fixture-bot status",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTA00001|fixture-bot status"
+  },
+  {
+    "name": "a verify command after the bot mention",
+    "rows": ["R5"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001> verify 123456",
+    "mentionedUserIds": ["U0BOTA00001"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": " verify 123456"
+  }
+]

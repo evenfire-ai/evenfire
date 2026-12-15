@@ -1,19 +1,38 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { slackPersonMessage } from '../src/services/slackEventFields.js'
 import { slackMentionedUserIds, slackTextMentionsUser } from '../src/services/slackMentionParser.js'
-import { SLACK_MENTION_PARITY_CASES } from './helpers/slackMentionParityCases.js'
 
 // C6 S15 (control-api half) for X7, and the control-api edit accessor (X12).
 
+/**
+ * The one table of Slack mention cases (C6 S15). The reader's
+ * `test/slackMention.table.test.ts` runs the same file against its parser, so
+ * both parsers give the same verdict per case: the mentioned ids and whether
+ * the bot is mentioned. The leading-mention columns are the reader's only.
+ */
+type SlackMentionCase = {
+  name: string
+  rows: string[]
+  botUserId: string
+  text: string
+  mentionedUserIds: string[]
+  mentionsBot: boolean
+}
+
+const SLACK_MENTION_CASES = JSON.parse(
+  readFileSync(new URL('../../tests/contracts/slack-mention-cases.json', import.meta.url), 'utf8')
+) as SlackMentionCase[]
+
 describe('control-api Slack mention parser (X7, S15 table)', () => {
   it('runs a non-empty table', () => {
-    expect(SLACK_MENTION_PARITY_CASES.length).toBeGreaterThan(0)
+    expect(SLACK_MENTION_CASES.length).toBeGreaterThan(0)
   })
 
-  it.each(SLACK_MENTION_PARITY_CASES.map(c => [`${c.rows.join(',')} ${c.name}`, c] as const))(
+  it.each(SLACK_MENTION_CASES.map(c => [`${c.rows.join(',')} ${c.name}`, c] as const))(
     '%s',
     (_title, testCase) => {
-      expect(slackMentionedUserIds(testCase.text)).toEqual(testCase.mentionedIds)
+      expect(slackMentionedUserIds(testCase.text)).toEqual(testCase.mentionedUserIds)
       expect(slackTextMentionsUser(testCase.text, testCase.botUserId)).toBe(testCase.mentionsBot)
     }
   )
