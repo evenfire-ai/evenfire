@@ -853,9 +853,16 @@ describe('buildHelperLoop over the parent executor', () => {
       ],
     }
     await port.completeWithTools({ messages: [text], tools: [] })
-    await port.completeWithTools({ messages: [text, image], tools: [] }).catch(() => undefined)
-    await port.complete({ messages: [text] }).catch(() => undefined)
-    await port.complete({ messages: [image] }).catch(() => undefined)
+    // The test model has no verified image support, so the adapter denies an
+    // image request after the gate has already seen it; the denial is the
+    // expected outcome and is asserted, not dropped.
+    await expect(port.completeWithTools({ messages: [text, image], tools: [] })).rejects.toThrow(
+      /Image input support .* is not verified/
+    )
+    await port.complete({ messages: [text] })
+    await expect(port.complete({ messages: [image] })).rejects.toThrow(
+      /Image input support .* is not verified/
+    )
     expect(run.mock.calls.map(call => call[1])).toEqual([
       { signal, carriesImage: false, oauthBroker: false },
       { signal, carriesImage: true, oauthBroker: false },
