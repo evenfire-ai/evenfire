@@ -447,8 +447,10 @@ conversation is listed apart. The person sees it in the Profile UI, page
 **Social channels**, tab **Slack**, under **Linked identities without a
 conversation**, and removes it with **Remove**. An administrator sees it in the
 Control UI, on the user's page, tab **Approval DMs**, under **Identities without
-a conversation**, and removes it with **Remove**. Retiring the user ends it as
-well.
+a conversation**, and removes it with **Remove**. If the link gained a
+conversation after the list was loaded, **Remove** is refused and the list
+reloads; the link is then removed with the connection, as above. Retiring the
+user ends it as well.
 
 For each Slack app:
 
