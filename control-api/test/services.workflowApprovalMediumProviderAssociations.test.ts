@@ -126,7 +126,7 @@ describe('workflow approval provider associations', () => {
     expect(ran).toBeGreaterThan(0)
   })
 
-  it('persists Teams conversation metadata captured during confirmation', async () => {
+  it('persists Teams conversation metadata captured during confirmation and replies in the thread in a new conversation', async () => {
     const { gateway, state } = mutationGateway({ spec: { teams: [] } })
 
     await addTeamsTargetAssociation(
@@ -154,7 +154,6 @@ describe('workflow approval provider associations', () => {
         providerTeamId: 'team-1',
         providerTeamsChannelId: '19:channel@thread.tacv2',
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
-        replyInThreads: false,
       }
     )
 
@@ -171,14 +170,14 @@ describe('workflow approval provider associations', () => {
             teamsChannelId: '19:channel@thread.tacv2',
             userIds: ['29:user'],
             confirmedByUserId: 'user-a',
-            replyInThreads: false,
+            replyInThreads: true,
           },
         ],
       },
     })
   })
 
-  it('preserves an existing Teams thread reply preference when confirmation omits it', async () => {
+  it('preserves an existing Teams conversation thread reply preference', async () => {
     const { gateway, state } = mutationGateway({
       spec: {
         teams: [
