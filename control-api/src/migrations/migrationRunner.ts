@@ -2,12 +2,15 @@ import type { DbClient } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
 import { OIDC_DESKTOP_SIGN_IN_MIGRATION } from '../oidc/desktopSignInSchema.js'
 import { OIDC_MEMBER_LINK_MIGRATION } from '../oidc/memberLinkSchema.js'
+import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from './deliveryClaimedMedium.js'
+import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from './externalChannelRememberedSenders.js'
 import { GOVERNED_TRACE_RETENTION_MIGRATION } from './governedTraceRetention.js'
 import { GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION } from './governedTraceRetentionHardening.js'
 import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
 import { NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION } from './notificationChannelFallbackDefaultOff.js'
 import { NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION } from './notificationPreferredMediumAllowsTeams.js'
 import { hasPostSchemaWork, preparePr1Migration } from './pr1OnlineIndexPlan.js'
+import { WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION } from './workflowApprovalLinkCodeUnique.js'
 
 export const PR1_MIGRATION_VERSIONS = Object.freeze([
   '0137_user_access_foundation',
@@ -76,6 +79,8 @@ export const PR2_MIGRATION_VERSIONS = Object.freeze([
   '0156_workflow_authorization_pause',
 ])
 
+export const EXTERNAL_CHANNEL_IDENTITIES_MIGRATION = '0163_external_channel_identities'
+
 export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   ...PR1_MIGRATION_VERSIONS,
   ...PR2_MIGRATION_VERSIONS,
@@ -85,6 +90,10 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
   NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
   NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+  DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+  EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+  WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

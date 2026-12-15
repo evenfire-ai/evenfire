@@ -64,10 +64,15 @@ const SANDBOX_CALLER_RECIPE = 'caller-recipe'
 const SANDBOX_CALLER = `${SANDBOX_NS}/${SANDBOX_CALLER_RECIPE}`
 const CHANNEL_READ = ['communicationchannels', 'agent-a-telegram', 'channels'] as const
 
+// The resolve route answers only for a target Host the caller owns, so the
+// token also names 'agent-a', the Host the resolve bodies below target.
 function resolveToken(): string {
-  return mcpHostJwt.issueMcpHostControlJwt(SANDBOX_NS, SANDBOX_CALLER_RECIPE, [SANDBOX_CALLER], {
-    scopes: ['workflow:approval:resolve'],
-  }).token
+  return mcpHostJwt.issueMcpHostControlJwt(
+    SANDBOX_NS,
+    SANDBOX_CALLER_RECIPE,
+    [SANDBOX_CALLER, 'agent-a'],
+    { scopes: ['workflow:approval:resolve'] }
+  ).token
 }
 
 function unavailable(): Error {
