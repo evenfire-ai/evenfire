@@ -27,7 +27,7 @@ import {
   deliverSlackAnswerOutcome,
 } from './channels/slackDelivery'
 import { statusTextForSteps } from './channels/slackStatusText'
-import { runErrorText } from './channels/slackText'
+import { escapeSlackText, runErrorText } from './channels/slackText'
 import { config } from './config'
 import {
   CredentialsResolver,
@@ -3829,7 +3829,8 @@ export class ChannelReader {
           try {
             const promptMessageId = await adapter.sendMessage(
               responseChannelId,
-              notification,
+              // Slack reads mention markup in plain text; its blocks keep the notification as it is.
+              msg.channelType === 'slack' ? escapeSlackText(notification) : notification,
               replyTarget,
               undefined,
               { ...promptOptions, runId: taskId }

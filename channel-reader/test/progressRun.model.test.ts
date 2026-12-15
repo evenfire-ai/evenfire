@@ -1927,7 +1927,15 @@ const nativeWitness = {
   deadlineStops: 0,
   restarts: 0,
   endedWithText: 0,
+  /** Prompt posts whose notification carried mention markup, checked for R184. */
+  mentionPrompts: 0,
 }
+
+/** The model's approval notification carries Slack mention markup (R184), built from synthetic ids. */
+const MODEL_MENTION_NOTIFICATION = `Approve? ${['!channel', '!here', '@U0FIXTURE2']
+  .map(inner => `<${inner}>`)
+  .join(' ')}`
+const RAW_MENTION = /<[!@]/
 
 type NativeHostState =
   | { kind: 'pending' | 'completed' | 'cancelled' | 'error' }
@@ -1997,6 +2005,14 @@ function nativeAdapter(r: NativeReal, run: () => NativeRunState): ChannelAdapter
       if (!options?.runId) return Promise.resolve('1710000000.900000')
       const n = run()
       if (options.runId !== n.taskId) r.problems.push(`${n.taskId}: post of ${options.runId}`)
+      if (hasButtons(options)) {
+        // R184: the blocks carry the notification as it is; the plain text is escaped.
+        if (RAW_MENTION.test(JSON.stringify(options.slackBlocks ?? []))) {
+          nativeWitness.mentionPrompts += 1
+        }
+        if (RAW_MENTION.test(content))
+          r.problems.push(`R184 ${n.taskId}: a raw mention in a prompt`)
+      }
       const prompt = hasButtons(options)
         ? n.prompts.get(n.host.kind === 'waiting' ? n.host.requestId : '')
         : undefined
@@ -2106,7 +2122,10 @@ function nativeAnswer(n: NativeRunState): HostAnswer {
       return {
         success: true,
         status: 'waiting_approval',
-        approval: approvalPayload(n.host.requestId, { taskId: n.taskId }),
+        approval: approvalPayload(n.host.requestId, {
+          taskId: n.taskId,
+          notification: MODEL_MENTION_NOTIFICATION,
+        }),
       }
   }
 }
@@ -2382,7 +2401,7 @@ describe('progress run model in native mode', () => {
   })
 
   it.each(SEEDS)(
-    'keeps L1, L3, L6, N3, K3 and K5 at rest with one and two runs in a thread (seed %i)',
+    'keeps L1, L3, L6, N3, K3, K5 and R184 at rest with one and two runs in a thread (seed %i)',
     async seed => {
       let checked = 0
       const act = (index: number) =>

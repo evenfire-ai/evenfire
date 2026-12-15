@@ -75,6 +75,24 @@ const promptFailures = (): number =>
 const prompted = (run: Run): string[] => run.fake.promptPosts().map(post => post.content)
 const tick = () => vi.advanceTimersByTimeAsync(POLL)
 
+// Slack mention markup, built at runtime from synthetic ids.
+const MENTIONS = ['!channel', '!here', '@U0FIXTURE1', '#C0FIXTURE1'].map(inner => `<${inner}>`)
+const MENTION_NOTIFICATION = `Tool \`shell_exec\` requires approval for ${A}: ${MENTIONS.join(' ')} & co.`
+/** Slack's escapes of message text, written out so the test does not use the code under test. */
+const slackEscaped = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+/** R184: the prompt's plain text is escaped; its blocks carry the notification as it is. */
+function expectEscapedSlackPrompt(post: { content: string; options?: unknown } | undefined): void {
+  expect(post?.content).toBe(slackEscaped(MENTION_NOTIFICATION))
+  for (const mention of MENTIONS) expect(post?.content).not.toContain(mention)
+  const blocks = (post?.options as { slackBlocks?: unknown[] } | undefined)?.slackBlocks
+  expect(blocks?.[0]).toEqual({
+    type: 'section',
+    text: { type: 'plain_text', text: MENTION_NOTIFICATION, emoji: false },
+  })
+}
+
 /** A native run whose approval request A is prompted, with the Host waiting on it. */
 async function promptedRun(): Promise<Run> {
   const run = await startRun(ChannelReader, NATIVE_RUN)
@@ -96,6 +114,16 @@ describe('approval prompt of a native run', () => {
     expect(run.entry()).toMatchObject({ requestId: A, promptMessageId: 'slack-bot-1' })
     expect(run.fake.callLines()).toEqual(['thinking', 'prompt', 'clear'])
     expect(run.fake.edits).toEqual([])
+  })
+
+  it('escapes the mention markup of its plain text and keeps its blocks (R184)', async () => {
+    const run = await startRun(ChannelReader, NATIVE_RUN)
+    run.host.answer = () => waitingAnswer(A, { notification: MENTION_NOTIFICATION })
+    await run.suspended(A)
+    await settle()
+
+    expect(prompted(run)).toHaveLength(1)
+    expectEscapedSlackPrompt(run.fake.promptPosts()[0])
   })
 
   it('is posted once when the event and the poll both report the request', async () => {
