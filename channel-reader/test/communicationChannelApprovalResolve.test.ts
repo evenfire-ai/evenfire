@@ -260,6 +260,23 @@ describe('CommunicationChannel approval resolution path', () => {
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(2)
     await reader.handleMessages([makeMessage('/approve due-diligence')])
 
+    // Both deliveries were sent and acked, and no send failure diverted a
+    // delivery to fail. That tracking runs is pinned by the /approve
+    // <workflow-name> test above; here the ambiguity answer is the witness.
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(2)
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenNthCalledWith(
+      1,
+      'delivery-1',
+      expect.objectContaining({ medium: 'telegram' })
+    )
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenNthCalledWith(
+      2,
+      'delivery-2',
+      expect.objectContaining({ medium: 'telegram' })
+    )
+    expect(notificationDeliveryClient.fail).not.toHaveBeenCalled()
+    expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledTimes(1)
     expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledWith({
       recipeName: 'due-diligence',
       providerIdentity: {

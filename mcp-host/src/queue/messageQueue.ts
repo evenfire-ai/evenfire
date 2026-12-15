@@ -149,6 +149,9 @@ export class MessageQueue extends EventEmitter {
             timestamp: new Date().toISOString(),
             messageId: `cron-${cronJobId}-${Date.now()}`,
             hostRef: '',
+            // The origin's provider target alone (no `providerIdentity`, so the
+            // identity gates stay off): `resolveCronTaskSessionKey` reads it.
+            ...(origin.providerTarget ? { providerTarget: origin.providerTarget } : {}),
           }
         : undefined,
       priority,

@@ -225,6 +225,7 @@ export class SlackAdapter implements ChannelAdapter {
   /** Bounded client for `files.info` only (R2-L1); set and cleared with `client`. */
   private fileInfoClient: WebClient | null = null
   private botToken: string | null = null
+  private teamId: string | null = null
   private userCache: Map<string, string> = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
 
@@ -232,6 +233,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.client = null
     this.fileInfoClient = null
     this.botToken = null
+    this.teamId = null
     this.userCache.clear()
     this.channelIdByNameCache.clear()
   }
@@ -273,17 +275,29 @@ export class SlackAdapter implements ChannelAdapter {
 
     try {
       const response = await this.client.auth.test()
+      this.teamId = typeof response.team_id === 'string' ? response.team_id : null
       console.log(`[Slack] Connected as @${response.user}`)
     } catch (error) {
       logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
       this.fileInfoClient = null
       this.botToken = null
+      this.teamId = null
     }
   }
 
   async disconnect(): Promise<void> {
     this.resetConnectionState()
+  }
+
+  /**
+   * The workspace (`team_id`) the bot token's `auth.test` returned at connect,
+   * or null when the adapter is not connected or `auth.test` failed. The
+   * workflow approval claim polls this workspace for the adapter's
+   * CommunicationChannel.
+   */
+  connectedTeamId(): string | null {
+    return this.teamId
   }
 
   /**

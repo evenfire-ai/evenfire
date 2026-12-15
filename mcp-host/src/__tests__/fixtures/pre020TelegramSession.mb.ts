@@ -3,7 +3,9 @@
  *
  * Source: mcp-host at MB `2c6e524097d9f8041fff04535bdf943c39740bea`, whose
  * migrations stop at `019-sessions-approval-mode`. One Telegram conversation
- * (sender `700100`; its session key is the same at MB and at this head) was
+ * (sender `700100`; its base session key is the same at MB and at this head,
+ * and since this change a turn through a CommunicationChannel runs in a separate
+ * per-CC session, by owner ruling) was
  * driven through MB's `ConversationManager` over the SQLite store:
  * - `idle`: `getOrCreate` with the options of MB's `TaskExecutor.run`,
  *   `startTurn` (MB auto-title), `completeTurn`;
