@@ -23,12 +23,11 @@ let mermaidLoader: Promise<Mermaid> | null = null
 let renderSeq = 0
 
 /**
- * True when a fence carries its own Mermaid settings: a `%%{…}%%` directive or
- * front matter (first line `---`). The preview never loads or renders such a
+ * True when a fence carries its own Mermaid settings: a `%%{…}%%` directive or its closing `}%%` marker, or front matter (first line `---`). The preview never loads or renders such a
  * fence (spec 140 R12), so a diagram cannot change labels, theme CSS or fonts.
  */
 export function usesUnsupportedMermaidSettings(source: string): boolean {
-  return source.trimStart().startsWith('---') || source.includes('%%{')
+  return source.trimStart().startsWith('---') || source.includes('%%{') || source.includes('}%%')
 }
 
 /**
