@@ -64,7 +64,7 @@ require_job_installs control-api-shards control-api \
 assert_packages rpc-proxy control-api
 assert_packages workflow-recipes control-api rpc-proxy
 assert_packages external-rest-api control-api profile-ui
-assert_packages mcp-host control-api rpc-proxy
+assert_packages mcp-host channel-reader control-api rpc-proxy
 assert_packages control-api profile-ui workflow-recipes
 assert_packages workflow-approval-request-reader channel-reader control-api
 assert_packages channel-reader
