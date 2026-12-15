@@ -15,6 +15,8 @@ import type { ImageInputCapability } from '@clerum/llm-providers'
 import { initDb } from '../src/db.js'
 import { listEnabledGroupedByProvider } from '../src/services/llmAllowedModels.js'
 import {
+  type AllowedModelsConfigMapPublisher,
+  type AllowedModelsPublishOutcome,
   CONTENT_HASH_ANNOTATION,
   LlmAllowedModelsConfigMapWriter,
   buildConfigMapData,
@@ -106,8 +108,12 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
     return rows[0]?.pid ?? null
   }
 
-  async function waitFor(predicate: () => Promise<boolean>, what: string): Promise<void> {
-    const deadline = Date.now() + 5_000
+  async function waitFor(
+    predicate: () => Promise<boolean>,
+    what: string,
+    timeoutMs = 5_000
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs
     while (!(await predicate())) {
       if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
       await new Promise(r => setTimeout(r, 20))
@@ -179,18 +185,40 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
   })
 
   afterAll(async () => {
+    // Drop the database whatever a test body left behind: a database that
+    // survives keeps grants to the shared runtime role, and every later file
+    // that drops that role then fails in its beforeAll. Every teardown error
+    // is still reported. Terminating a backend whose client is still checked
+    // out (a run a hung test left parked) makes pg emit 57P01 on a client with
+    // no listener; that unhandled error is reported by the run and is not
+    // silenced here (see endPoolAndWaitForClients).
+    const errors: unknown[] = []
     try {
       await endPoolAndWaitForClients(dbPool)
-      if (adminPool) {
+    } catch (err) {
+      errors.push(err)
+    }
+    if (adminPool) {
+      try {
         await adminPool.query(
           `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
             WHERE datname = $1 AND pid <> pg_backend_pid()`,
           [database]
         )
         await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+      } catch (err) {
+        errors.push(err)
       }
-    } finally {
+    }
+    try {
       await adminPool?.end()
+    } catch (err) {
+      errors.push(err)
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) {
+      const messages = errors.map(err => (err instanceof Error ? err.message : String(err)))
+      throw new AggregateError(errors, `teardown failed: ${messages.join('; ')}`)
     }
   })
 
@@ -239,31 +267,72 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
   })
 
   it('a retry that publishes while a sync is still uncommitted does not settle that sync', async () => {
-    const retry = new AllowlistPublishRetry({ baseDelayMs: 400, maxDelayMs: 400 })
-    const syncWith = (catalog: typeof CATALOG, connector: SyncConnector = dbPool) =>
+    const baseDelayMs = 400
+    const retry = new AllowlistPublishRetry({ baseDelayMs, maxDelayMs: baseDelayMs })
+    const syncWith = (
+      catalog: typeof CATALOG,
+      materializer: AllowedModelsConfigMapPublisher,
+      connector: SyncConnector = dbPool
+    ) =>
       syncDiscoveredModels(
         {
-          materializer: writer(),
+          materializer,
           publishRetry: retry,
           loadCatalog: loadStub(catalog, 'live', CAPTURED_AT),
           minPlausibleLiveTotal: 1,
         },
         connector
       )
+    // The ordering below comes from gates, never from the retry's timer: on a
+    // starved host the timer can fire before run A reaches its COMMIT. The
+    // first sync's publisher counts its calls. Call 1 is that sync's own
+    // publication; call 2 is the owed retry (`failed()` stored this publisher),
+    // parked here before it takes the publish lock or a pool client.
+    const firstPublisher = writer()
+    const retryReached = deferred()
+    const releaseRetry = deferred()
+    let publisherCalls = 0
+    let inFlight: Promise<AllowedModelsPublishOutcome> | undefined
+    const gatedPublisher: AllowedModelsConfigMapPublisher = {
+      materialize: () => firstPublisher.materialize(),
+      materializeIfChanged: () => {
+        publisherCalls += 1
+        const call = publisherCalls
+        const run = (async () => {
+          if (call === 2) {
+            retryReached.resolve()
+            await releaseRetry.promise
+          }
+          return firstPublisher.materializeIfChanged()
+        })()
+        inFlight = run
+        return run
+      },
+    }
+    const atCommit = deferred()
+    const releaseCommit = deferred()
+    let runA: Promise<unknown> | undefined
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined
     try {
       // An earlier run committed and failed to publish: a retry is owed.
       cluster.failNextWrites(3)
-      await expect(syncWith(TEXT_ONLY_CATALOG)).rejects.toBeInstanceOf(
+      await expect(syncWith(TEXT_ONLY_CATALOG, gatedPublisher)).rejects.toBeInstanceOf(
         CatalogPublishAfterCommitError
       )
       expect(retry.isPending()).toBe(true)
       const writesBefore = cluster.writes
 
-      // Run A changes what is served and is held right before its COMMIT.
-      const atCommit = deferred()
-      const releaseCommit = deferred()
+      // Run A changes what is served and is held right before its COMMIT. Its
+      // first connect waits two retry delays, so the retry is always parked
+      // first; the wait sits inside connect() so A's sync starts (and would
+      // take an early ticket) before the retry's timer fires.
+      let delayedConnect = false
       const parkedAtCommit: SyncConnector = {
         connect: async () => {
+          if (!delayedConnect) {
+            delayedConnect = true
+            await new Promise(r => setTimeout(r, 2 * baseDelayMs))
+          }
           const client = await dbPool.connect()
           return {
             query: async (sql: string, params?: unknown[]) => {
@@ -277,13 +346,34 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
           }
         },
       }
-      const runA = syncWith(CATALOG, parkedAtCommit).catch(err => err)
-      await atCommit.promise
-      // Setup witness: the retry had not fired yet when A reached its COMMIT.
+      runA = syncWith(CATALOG, writer(), parkedAtCommit).catch(err => err)
+      const settledA = runA
+      // A hang bound, not an ordering threshold: the finally must still run
+      // inside the test timeout.
+      await Promise.race([
+        Promise.all([atCommit.promise, retryReached.promise]),
+        settledA.then(outcome => {
+          throw new Error(`run A settled before reaching its COMMIT: ${String(outcome)}`)
+        }),
+        new Promise<never>((_resolve, reject) => {
+          deadlineTimer = setTimeout(
+            () =>
+              reject(
+                new Error('timed out waiting for run A at its COMMIT and the retry at its gate')
+              ),
+            25_000
+          )
+        }),
+      ])
+      // Setup witness: the retry is parked before its first write while A is held at its COMMIT.
       expect(cluster.writes).toBe(writesBefore)
 
-      // The retry fires, reads Postgres without A's rows, and succeeds.
-      await waitFor(async () => !retry.isPending(), 'the owed retry to publish')
+      // The released retry fails every attempt and re-arms; its second run
+      // takes a ticket while A is still uncommitted, reads Postgres without
+      // A's rows, and succeeds.
+      cluster.failNextWrites(3)
+      releaseRetry.resolve()
+      await waitFor(async () => !retry.isPending(), 'the owed retry to publish', 15_000)
       expect(cluster.writes).toBe(writesBefore + 1)
 
       // A commits and its own publication fails.
@@ -304,9 +394,21 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
       }>
       expect(served.find(e => e.model === 'claude-opus-4-6')?.imageInput?.state).toBe('supported')
     } finally {
+      // Leave no parked transaction or publication for the next test. Stop
+      // first so a failure path cannot re-arm a publication nobody awaits.
       retry.stop()
+      releaseRetry.resolve()
+      releaseCommit.resolve()
+      await runA
+      // The retry records its own outcome; this only waits for its client and
+      // lock to be released.
+      await inFlight?.then(
+        () => undefined,
+        () => undefined
+      )
+      clearTimeout(deadlineTimer)
     }
-  })
+  }, 60_000)
 
   it('T-H3: two concurrent publications serialize on the lock', async () => {
     const parkA = parkNext('read')
