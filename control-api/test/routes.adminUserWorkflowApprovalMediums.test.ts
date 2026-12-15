@@ -55,6 +55,9 @@ vi.mock('../src/services/workflowApprovalMediumPreferenceService.js', () => ({
   preferVerifiedMediumAccount: mediumSvc.preferVerifiedMediumAccount,
 }))
 
+const USER_1 = '55555555-5555-4555-8555-555555555501'
+const USER_2 = '55555555-5555-4555-8555-555555555502'
+
 describe('routes/admin user workflow approval media', () => {
   const gatewayStub = {
     listResource: vi.fn(async () => []),
@@ -85,7 +88,7 @@ describe('routes/admin user workflow approval media', () => {
 
   it('lists identities without an account row next to the account rows', async () => {
     const identityId = '22222222-2222-4222-8222-222222222222'
-    directorySvc.getAdminUserContext.mockResolvedValue({ id: 'u1' })
+    directorySvc.getAdminUserContext.mockResolvedValue({ id: USER_1 })
     mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([])
     const identity = {
       id: identityId,
@@ -95,10 +98,12 @@ describe('routes/admin user workflow approval media', () => {
     }
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([identity])
 
-    const listed = await request(app()).get('/admin/users/u1/workflow-approval-mediums').expect(200)
+    const listed = await request(app())
+      .get(`/admin/users/${USER_1}/workflow-approval-mediums`)
+      .expect(200)
 
     expect(listed.body).toEqual({ items: [], identities: [identity] })
-    expect(revocationSvc.listActiveIdentitiesWithoutAccount).toHaveBeenCalledWith('u1')
+    expect(revocationSvc.listActiveIdentitiesWithoutAccount).toHaveBeenCalledWith(USER_1)
   })
 
   it('ends an identity of the user in the path by its id as an administrator removal', async () => {
@@ -106,10 +111,10 @@ describe('routes/admin user workflow approval media', () => {
     revocationSvc.disableIdentityByIdForUser.mockResolvedValueOnce(true)
 
     await request(app())
-      .delete(`/admin/users/u1/workflow-approval-mediums/identities/${identityId}`)
+      .delete(`/admin/users/${USER_1}/workflow-approval-mediums/identities/${identityId}`)
       .expect(204)
     expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenCalledWith({
-      userId: 'u1',
+      userId: USER_1,
       identityId,
       reason: 'admin_removal',
     })
@@ -118,10 +123,10 @@ describe('routes/admin user workflow approval media', () => {
 
     revocationSvc.disableIdentityByIdForUser.mockResolvedValueOnce(false)
     await request(app())
-      .delete(`/admin/users/u2/workflow-approval-mediums/identities/${identityId}`)
+      .delete(`/admin/users/${USER_2}/workflow-approval-mediums/identities/${identityId}`)
       .expect(404)
     expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenLastCalledWith({
-      userId: 'u2',
+      userId: USER_2,
       identityId,
       reason: 'admin_removal',
     })
@@ -129,7 +134,7 @@ describe('routes/admin user workflow approval media', () => {
 
   it('answers 409 identity_has_account when an active account row of the key refuses the delete', async () => {
     const identityId = '22222222-2222-4222-8222-222222222222'
-    const userId = '44444444-4444-4444-8444-444444444444'
+    const userId = USER_1
     revocationSvc.disableIdentityByIdForUser.mockRejectedValueOnce(
       new Error('identity_has_account')
     )
@@ -149,31 +154,55 @@ describe('routes/admin user workflow approval media', () => {
 
   it('refuses an identity id that is not a UUID before reaching the service', async () => {
     await request(app())
-      .delete('/admin/users/u1/workflow-approval-mediums/identities/not-a-uuid')
-      .expect(400)
+      .delete(`/admin/users/${USER_1}/workflow-approval-mediums/identities/not-a-uuid`)
+      .expect(400, { error: 'Invalid identity id format' })
     expect(revocationSvc.disableIdentityByIdForUser).not.toHaveBeenCalled()
 
     // Witness: the same route with a UUID reaches the service.
     revocationSvc.disableIdentityByIdForUser.mockResolvedValueOnce(true)
     await request(app())
       .delete(
-        '/admin/users/u1/workflow-approval-mediums/identities/33333333-3333-4333-8333-333333333333'
+        `/admin/users/${USER_1}/workflow-approval-mediums/identities/33333333-3333-4333-8333-333333333333`
       )
       .expect(204)
     expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
   })
 
+  it('refuses a user id that is not a UUID before reaching the service', async () => {
+    const identityId = '33333333-3333-4333-8333-333333333333'
+    await request(app())
+      .delete(`/admin/users/not-a-uuid/workflow-approval-mediums/identities/${identityId}`)
+      .expect(400, { error: 'Invalid user id format' })
+    // The user id is checked first, also when the identity id is malformed too.
+    await request(app())
+      .delete('/admin/users/not-a-uuid/workflow-approval-mediums/identities/not-a-uuid')
+      .expect(400, { error: 'Invalid user id format' })
+    expect(revocationSvc.disableIdentityByIdForUser).not.toHaveBeenCalled()
+
+    // Witness: the same request with a UUID user id reaches the service once.
+    revocationSvc.disableIdentityByIdForUser.mockResolvedValueOnce(true)
+    await request(app())
+      .delete(`/admin/users/${USER_1}/workflow-approval-mediums/identities/${identityId}`)
+      .expect(204)
+    expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
+    expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenCalledWith({
+      userId: USER_1,
+      identityId,
+      reason: 'admin_removal',
+    })
+  })
+
   it('manages verified media without mutating profile contact channels', async () => {
     const accountId = '11111111-1111-4111-8111-111111111111'
     directorySvc.getAdminUserContext.mockResolvedValue({
-      id: 'u1',
+      id: USER_1,
       email: 'user@example.com',
       channels: { emails: [], slackUserNames: [], telegramIds: [] },
     })
     mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([
       {
         id: accountId,
-        userId: 'u1',
+        userId: USER_1,
         medium: 'telegram',
         providerUserId: '9001',
         providerWorkspaceId: null,
@@ -183,7 +212,7 @@ describe('routes/admin user workflow approval media', () => {
     ])
     mediumSvc.preferVerifiedMediumAccount.mockResolvedValue({
       id: accountId,
-      userId: 'u1',
+      userId: USER_1,
       medium: 'telegram',
       providerUserId: '9001',
       providerWorkspaceId: null,
@@ -192,39 +221,44 @@ describe('routes/admin user workflow approval media', () => {
     })
     mediumSvc.disableVerifiedMediumAccount.mockResolvedValue(true)
 
-    const listed = await request(app()).get('/admin/users/u1/workflow-approval-mediums').expect(200)
+    const listed = await request(app())
+      .get(`/admin/users/${USER_1}/workflow-approval-mediums`)
+      .expect(200)
     expect(listed.body.items).toHaveLength(1)
-    expect(mediumSvc.listVerifiedMediumAccountsWithPreference).toHaveBeenCalledWith('u1')
+    expect(mediumSvc.listVerifiedMediumAccountsWithPreference).toHaveBeenCalledWith(USER_1)
 
     await request(app())
-      .put(`/admin/users/u1/workflow-approval-mediums/${accountId}/preference`)
+      .put(`/admin/users/${USER_1}/workflow-approval-mediums/${accountId}/preference`)
       .expect(200)
     expect(mediumSvc.preferVerifiedMediumAccount).toHaveBeenCalledWith({
-      userId: 'u1',
+      userId: USER_1,
       accountId,
     })
 
     await request(app())
-      .delete(`/admin/users/u1/workflow-approval-mediums/${accountId}`)
+      .delete(`/admin/users/${USER_1}/workflow-approval-mediums/${accountId}`)
       .expect(204)
-    expect(mediumSvc.disableVerifiedMediumAccount).toHaveBeenCalledWith({ userId: 'u1', accountId })
+    expect(mediumSvc.disableVerifiedMediumAccount).toHaveBeenCalledWith({
+      userId: USER_1,
+      accountId,
+    })
     expect(directorySvc.updateAdminUserContext).not.toHaveBeenCalled()
   })
 
   it('no longer creates link sessions', async () => {
-    directorySvc.getAdminUserContext.mockResolvedValue({ id: 'u1' })
+    directorySvc.getAdminUserContext.mockResolvedValue({ id: USER_1 })
     mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([])
     const instance = app()
 
     await request(instance)
-      .post('/admin/users/u1/workflow-approval-mediums/link-sessions')
+      .post(`/admin/users/${USER_1}/workflow-approval-mediums/link-sessions`)
       .send({ medium: 'slack', providerWorkspaceId: 'T123' })
       .expect(404)
     expect(directorySvc.getAdminUserContext).not.toHaveBeenCalled()
 
     // Witness: the same router looks the user up and answers on the list route.
-    await request(instance).get('/admin/users/u1/workflow-approval-mediums').expect(200)
-    expect(directorySvc.getAdminUserContext).toHaveBeenCalledWith('u1')
+    await request(instance).get(`/admin/users/${USER_1}/workflow-approval-mediums`).expect(200)
+    expect(directorySvc.getAdminUserContext).toHaveBeenCalledWith(USER_1)
     expect(mediumSvc.listVerifiedMediumAccountsWithPreference).toHaveBeenCalledTimes(1)
   })
 })
