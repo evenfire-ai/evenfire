@@ -29,6 +29,7 @@ import { resolve } from 'node:path'
 import {
   BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
+  FIRST_SAVE_DIALOG_TITLE,
   LOOSENING_CANCEL_LABEL,
   LOOSENING_CONFIRM_LABEL,
   LOOSENING_DIALOG_TITLE,
@@ -4054,6 +4055,312 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
             true,
             { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+          ])
+          tab.unmount()
+        })
+      })
+
+      describe('the per-tool section after a block this tab created (§6.9, B4s, D12, S12)', () => {
+        /** The per-tool section; throws when the tab does not show it. */
+        function toolsSection(): HTMLElement {
+          const node = perToolSection()
+          if (!node) throw new Error('The tab shows no per-tool section')
+          return node
+        }
+
+        /** The per-tool first-save dialog (it renders outside the section), or null. */
+        function firstSaveDialog(): HTMLElement | null {
+          return screen.queryByRole('dialog', { name: FIRST_SAVE_DIALOG_TITLE })
+        }
+
+        /** The per-tool section's save message, or null. */
+        function toolsMessage(): HTMLElement | null {
+          return toolsSection().querySelector<HTMLElement>('.cu-host-approval-section__message')
+        }
+
+        /** The state a per-tool row shows, in either view. */
+        function toolState(name: string): string | undefined {
+          return toolsSection().querySelector<HTMLElement>(`[data-tool-row="${name}"]`)?.dataset
+            .toolState
+        }
+
+        /** The per-tool section's Edit, or null in its edit view. */
+        function toolsEditButton(): HTMLElement | null {
+          return within(toolsSection()).queryByRole('button', { name: 'Edit' })
+        }
+
+        /** Opens the per-tool edit view and sets http_request to Required, which loosens nothing. */
+        async function toolsDraft(): Promise<void> {
+          const driver = await approvalSettingsDriver()
+          await driver.edit()
+          await driver.editTool('http_request', 'required')
+        }
+
+        /** Presses the per-tool Save, inside act. A first-save dialog that opens stays open. */
+        async function clickToolsSave(): Promise<void> {
+          const save = within(toolsSection()).getByRole('button', { name: 'Save' })
+          await act(async () => {
+            fireEvent.click(save)
+          })
+        }
+
+        /** Waits for the per-tool read view, then for the loads its save started. */
+        async function toolsSaved(): Promise<void> {
+          await waitFor(() => expect(toolsEditButton()).not.toBeNull())
+          await settle()
+        }
+
+        /** This tab's card saves Auto with "Everyone" on an inheriting agent: a first save, confirmed. */
+        async function cardFirstSave(): Promise<void> {
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(radio('Everyone'))
+          await clickSave()
+          await confirmDialog()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+        }
+
+        it("U23 (B4s, D12, S12) this tab's switch creates the block while the per-tool first-save dialog is open: the dialog closes with the notice, the draft stays, and the next Save sends no policy", async () => {
+          const { fake, tab } = await showTab(undefined)
+          expect(screen.getByText(INHERITING_BANNER_TEXT)).toBeVisible()
+          await toolsDraft()
+          // The switch's read waits while the admin opens the first-save dialog.
+          const switchRead = fake.hold({ method: 'GET', path: FOO })
+          await clickSetToManual()
+          await act(async () => {
+            await switchRead.arrived
+          })
+          await clickToolsSave()
+          expect(firstSaveDialog(), 'the first save asks for a policy').not.toBeNull()
+
+          // The load the switch's notice starts is held, so the shown load is
+          // still the Host with no block when the dialog closes.
+          const noticeLoad = fake.hold({ method: 'GET', path: FOO_DETAIL })
+          await act(async () => {
+            switchRead.deliverNow()
+          })
+          await switchEnded()
+          expect(
+            writes(fake).map(entry => [entry.applied, sent(entry)]),
+            'the block the switch created'
+          ).toEqual([[true, { modeCeiling: 'manual' }]])
+          expect(
+            detailLoads(fake).map(entry => entry.delivered),
+            'the first load, and the held notice load'
+          ).toEqual([true, false])
+
+          expect(firstSaveDialog(), 'the first-save dialog closed').toBeNull()
+          expect(toolsMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          expect(toolsMessage()).toHaveFocus()
+          expect(toolsEditButton(), 'the section is still in Edit').toBeNull()
+          expect(toolState('http_request'), 'its draft is kept').toBe('required')
+          // Task 13 carry: the inheriting banner and the per-tool section read
+          // block existence from one source, this tab's own write, while the
+          // shown load still has no block.
+          expect(screen.queryByText(INHERITING_BANNER_TEXT)).toBeNull()
+
+          await act(async () => {
+            noticeLoad.deliverNow()
+          })
+          await settle()
+          await clickToolsSave()
+          expect(firstSaveDialog(), 'no longer a first save').toBeNull()
+          await toolsSaved()
+          expect(toolsMessage()).toBeNull()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+            [true, { modeCeiling: 'manual', tools: { http_request: true } }],
+          ])
+          tab.unmount()
+        })
+
+        it("U26 (B4s, D12, S12) this tab's card first save creates the block while the per-tool section is dirty: the section stays in Edit with its draft, and its Save sends no policy of its own", async () => {
+          const { fake, tab } = await showTab(undefined)
+          expect(screen.getByText(INHERITING_BANNER_TEXT)).toBeVisible()
+          await toolsDraft()
+          // The load the card's notice starts is held, so the shown load is
+          // still the Host with no block.
+          const noticeLoad = fake.hold({ method: 'GET', path: FOO_DETAIL })
+          await cardFirstSave()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+          ])
+          expect(
+            detailLoads(fake).map(entry => entry.delivered),
+            'the first load, and the held notice load'
+          ).toEqual([true, false])
+
+          expect(toolsEditButton(), 'the section is still in Edit').toBeNull()
+          expect(toolState('http_request'), 'its draft is kept').toBe('required')
+          expect(toolsMessage(), 'no first-save dialog was open: no notice').toBeNull()
+          // Task 13 carry: the banner and the section agree, from this tab's own write.
+          expect(screen.queryByText(INHERITING_BANNER_TEXT)).toBeNull()
+
+          await act(async () => {
+            noticeLoad.deliverNow()
+          })
+          await settle()
+          await clickToolsSave()
+          expect(firstSaveDialog(), 'no longer a first save').toBeNull()
+          await toolsSaved()
+          expect(toolsMessage()).toBeNull()
+          // The card's policy stays; the section sends none of its own.
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+            [
+              true,
+              {
+                defaultPolicy: 'channel_users',
+                modeCeiling: 'auto',
+                tools: { http_request: true },
+              },
+            ],
+          ])
+          tab.unmount()
+        })
+
+        it("U37 (B4s, D12) the per-tool first save runs, its PUT held at arrival, while this tab's card first save creates the block: the PUT meets a 409, the section says to save again with its draft kept, and its next Save lands with no policy of its own", async () => {
+          const { fake, tab } = await showTab(undefined)
+          await toolsDraft()
+          const toolsPut = fake.hold({ method: 'PUT', path: FOO })
+          // The driver answers the first-save dialog with "Nobody (Desktop only)".
+          const driver = await approvalSettingsDriver()
+          await driver.save()
+          await act(async () => {
+            await toolsPut.arrived
+          })
+          await cardFirstSave()
+          expect(
+            writes(fake).map(entry => [entry.applied, sent(entry)]),
+            "the per-tool PUT waits; the card's landed"
+          ).toEqual([
+            [false, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+            [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+          ])
+          expect(toolsMessage(), 'the per-tool save still runs').toBeNull()
+
+          await act(async () => {
+            toolsPut.deliverNow()
+          })
+          await waitFor(() => expect(toolsMessage()).not.toBeNull())
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            "the per-tool PUT carried the version of a read before the card's write"
+          ).toEqual([
+            [false, 409],
+            [true, 200],
+          ])
+          expect(toolsMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          expect(toolsMessage()).toHaveFocus()
+          expect(toolsEditButton(), 'the section is still in Edit').toBeNull()
+          expect(toolState('http_request'), 'its draft is kept').toBe('required')
+
+          await settle()
+          await clickToolsSave()
+          expect(firstSaveDialog(), 'no longer a first save').toBeNull()
+          await toolsSaved()
+          expect(toolsMessage()).toBeNull()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
+            true,
+            { defaultPolicy: 'channel_users', modeCeiling: 'auto', tools: { http_request: true } },
+          ])
+          expect(storedApproval(fake)).toEqual({
+            defaultPolicy: 'channel_users',
+            modeCeiling: 'auto',
+            tools: { http_request: true },
+          })
+          tab.unmount()
+        })
+
+        it('U37 partner: a block another writer creates while the per-tool first save runs stops it as created elsewhere, and its next Save is still a first save', async () => {
+          const { fake, tab } = await showTab(undefined)
+          await toolsDraft()
+          const toolsPut = fake.hold({ method: 'PUT', path: FOO })
+          const driver = await approvalSettingsDriver()
+          await driver.save()
+          await act(async () => {
+            await toolsPut.arrived
+          })
+          fake.writeExternal('foo', spec => {
+            spec.approval = { defaultPolicy: 'channel_users', modeCeiling: 'auto' }
+          })
+          // The tab loads the other writer's block; a dirty section's base
+          // does not move on a load.
+          await act(async () => {
+            notifyHostChanged('foo')
+          })
+          await settle()
+
+          await act(async () => {
+            toolsPut.deliverNow()
+          })
+          await waitFor(() => expect(toolsMessage()).not.toBeNull())
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            'the per-tool PUT, refused: the version had moved'
+          ).toEqual([[false, 409]])
+          expect(toolsMessage()?.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+          expect(toolState('http_request'), 'its draft is kept').toBe('required')
+
+          await settle()
+          await clickToolsSave()
+          expect(
+            firstSaveDialog(),
+            "another writer's block does not end this section's first save"
+          ).not.toBeNull()
+          tab.unmount()
+        })
+
+        it("the per-tool stop's text follows this tab's own creation when that write's answer comes after the stop (Ruling 41 for the section)", async () => {
+          const { fake, tab } = await showTab(undefined)
+          await toolsDraft()
+          const toolsPut = fake.hold({ method: 'PUT', path: FOO })
+          const driver = await approvalSettingsDriver()
+          await driver.save()
+          await act(async () => {
+            await toolsPut.arrived
+          })
+          // The card's first save: its PUT applies, and its answer waits.
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(radio('Everyone'))
+          await clickSave()
+          const cardPut = fake.hold({ method: 'PUT', path: FOO })
+          await confirmDialog()
+          await act(async () => {
+            await cardPut.arrived
+          })
+          act(() => cardPut.applyNow())
+          await waitFor(() => expect(writes(fake)[1]?.applied).toBe(true))
+
+          // The per-tool save ends first: the tab does not know of its own write yet.
+          await act(async () => {
+            toolsPut.deliverNow()
+          })
+          await waitFor(() => expect(toolsMessage()).not.toBeNull())
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.delivered, entry.response?.status]),
+            "the per-tool PUT refused, then the card's (applied, its answer not delivered)"
+          ).toEqual([
+            [false, true, 409],
+            [true, false, 200],
+          ])
+          expect(toolsMessage()?.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+
+          // The card's answer reaches the tab: the stop was this tab's own block.
+          await act(async () => {
+            cardPut.deliverNow()
+          })
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          await settle()
+          expect(toolsMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          expect(toolState('http_request'), 'its draft is kept').toBe('required')
+          await clickToolsSave()
+          expect(firstSaveDialog(), 'no longer a first save').toBeNull()
+          await toolsSaved()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
+            true,
+            { defaultPolicy: 'channel_users', modeCeiling: 'auto', tools: { http_request: true } },
           ])
           tab.unmount()
         })

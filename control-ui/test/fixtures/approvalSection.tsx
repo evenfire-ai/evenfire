@@ -103,7 +103,13 @@ export function renderSection(
   overrides: Partial<HostApprovalSectionProps> = {}
 ) {
   const onSettled = vi.fn<HostApprovalSectionProps['onSettled']>()
-  const props: HostApprovalSectionProps = { ...propsFromStore(fake), onSettled, ...overrides }
+  // No write of a tab created the block: the section alone counts none.
+  const props: HostApprovalSectionProps = {
+    ...propsFromStore(fake),
+    ownBlockCreations: 0,
+    onSettled,
+    ...overrides,
+  }
   const view = render(<HostApprovalSection {...props} />)
   return {
     ...view,

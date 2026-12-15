@@ -17,6 +17,7 @@ import {
 import { FirstSaveDialog } from './FirstSaveDialog'
 import { LooseningDialog } from './LooseningDialog'
 import {
+  BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   CUSTOM_TOOL_HINT,
   EXPLICIT_REQUIRED_NOTES,
@@ -128,20 +129,50 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * so the sentences are announced as they appear: a polite region inserted
  * with its text already in it is not reliably announced. Its box takes the
  * warning style only while it shows them.
+ *
+ * A write of this tab that creates the block (`ownBlockCreations` moves up;
+ * spec section 6.9, "When a write of this instance creates the block") ends
+ * the inheriting state of an edit still dirty, with its draft kept, so its
+ * next Save writes no policy. An open first-save dialog closes with
+ * `BLOCK_CREATED_SAVE_AGAIN_TEXT`, shown as the stop its save would meet.
+ * A save that stops at the inheritance check after such a write since Save
+ * says to save again too (step 3); the rule then applies once it has settled.
  */
 export function HostApprovalSection({
   host,
   stored,
   inherited,
   ceiling,
+  ownBlockCreations,
   onSettled,
   loadPending = false,
 }: HostApprovalSectionProps) {
-  const section = useApprovalToolsSection(stored, inherited)
-  const { state, isDirty } = section
   const [saving, setSaving] = useState(false)
+  const section = useApprovalToolsSection(stored, inherited, ownBlockCreations, saving)
+  const { state, isDirty } = section
   const [message, setMessage] = useState<ShownMessage | null>(null)
   const [dialog, setDialog] = useState<SectionDialog | null>(null)
+  // The block-creating writes of this tab the section has seen. One that
+  // comes while the first-save dialog is open closes it, in the render where
+  // the hook ends the edit's inheriting state: the agent has settings of its
+  // own now, and the dialog's policy would replace none. Its message takes
+  // the focus, as a stop does.
+  const [creationsSeen, setCreationsSeen] = useState(ownBlockCreations)
+  if (creationsSeen !== ownBlockCreations) {
+    setCreationsSeen(ownBlockCreations)
+    if (
+      ownBlockCreations > creationsSeen &&
+      dialog?.kind === 'first_save' &&
+      state.editing &&
+      state.editSession === dialog.editSession
+    ) {
+      setDialog(null)
+      setMessage({
+        outcome: { kind: 'created_elsewhere' },
+        creationsAtSave: dialog.creationsAtSave,
+      })
+    }
+  }
   // Step 10's sentences for the approval warnings of the last save's answer.
   const [approvalNotice, setApprovalNotice] = useState<string[] | null>(null)
   const [shownHost, setShownHost] = useState(host)
@@ -213,17 +244,19 @@ export function HostApprovalSection({
         // known: close it rather than let Save retry from it. The next Edit
         // starts from what the tab loads.
         section.close(run.editSession)
-        setMessage({ outcome })
+        setMessage({ outcome, creationsAtSave: run.creationsAtSave })
         return
       case 'error':
         // Nothing was written. Retry, offered while this edit session is the
         // open one, is Save: it saves the draft as it is when pressed.
-        setMessage({ outcome, retry: sameSession })
+        setMessage({ outcome, retry: sameSession, creationsAtSave: run.creationsAtSave })
         return
       default:
         // Every other stop, and a reconfirm whose edit session is no longer
         // the open one: its draft is gone, so the dialog has nothing to ask.
-        setMessage({ outcome })
+        // A `created_elsewhere` after a block-creating write of this tab
+        // since Save says to save again (step 3; `OutcomeMessage`).
+        setMessage({ outcome, creationsAtSave: run.creationsAtSave })
     }
   }
 
@@ -248,7 +281,11 @@ export function HostApprovalSection({
   }
 
   /** Builds the save from the edit session and sends it, after the loosening dialog when it has items. */
-  function proceed(policy: FirstSavePolicy | undefined, report: SaveRun['report']): void {
+  function proceed(
+    policy: FirstSavePolicy | undefined,
+    report: SaveRun['report'],
+    creationsAtSave: SaveRun['creationsAtSave']
+  ): void {
     const { base, draft, editSession } = state
     const draftTools = { ...draft }
     const items = looseningItems({
@@ -268,6 +305,7 @@ export function HostApprovalSection({
       },
       editSession,
       report,
+      creationsAtSave,
     }
     if (items.length > 0) {
       setDialog({ kind: 'loosening', items, run })
@@ -280,10 +318,15 @@ export function HostApprovalSection({
     if (savingRef.current || !state.editing || !isDirty || loadPending) return
     // The callback of this render names this save's agent (types.ts).
     if (state.base.inherited) {
-      setDialog({ kind: 'first_save', editSession: state.editSession, report: onSettled })
+      setDialog({
+        kind: 'first_save',
+        editSession: state.editSession,
+        report: onSettled,
+        creationsAtSave: ownBlockCreations,
+      })
       return
     }
-    proceed(undefined, onSettled)
+    proceed(undefined, onSettled, ownBlockCreations)
   }
 
   function handleEdit(): void {
@@ -326,6 +369,7 @@ export function HostApprovalSection({
         <OutcomeMessage
           message={message}
           messageRef={messageRef}
+          ownBlockCreations={ownBlockCreations}
           retryDisabled={saving || saveDisabled}
           onRetry={handleSave}
         />
@@ -377,7 +421,7 @@ export function HostApprovalSection({
           onCancel={() => setDialog(null)}
           onSave={policy => {
             setDialog(null)
-            proceed(policy, dialog.report)
+            proceed(policy, dialog.report, dialog.creationsAtSave)
           }}
         />
       ) : null}
@@ -615,15 +659,27 @@ function AddCustomTool({ customNames, disabled, onAdd }: AddCustomToolProps) {
   )
 }
 
-function OutcomeMessage({ message, messageRef, retryDisabled, onRetry }: OutcomeMessageProps) {
-  const { outcome, retry } = message
+function OutcomeMessage({
+  message,
+  ownBlockCreations,
+  messageRef,
+  retryDisabled,
+  onRetry,
+}: OutcomeMessageProps) {
+  const { outcome, retry, creationsAtSave } = message
   let body: React.ReactNode
   switch (outcome.kind) {
     case 'conflict':
       body = TOOLS_CHANGED_MESSAGE
       break
     case 'created_elsewhere':
-      body = APPROVAL_CREATED_ELSEWHERE_MESSAGE
+      // Step 3: a block a write of this tab created since Save is not from
+      // elsewhere. Read now, so a creating write whose answer reached the tab
+      // after the stop still counts.
+      body =
+        ownBlockCreations > creationsAtSave
+          ? BLOCK_CREATED_SAVE_AGAIN_TEXT
+          : APPROVAL_CREATED_ELSEWHERE_MESSAGE
       break
     case 'reconfirm':
       body = RECONFIRM_NOT_SENT_MESSAGE

@@ -163,8 +163,9 @@ describe('HostApprovalSection — constants', () => {
 describe('HostApprovalSection — useApprovalToolsSection', () => {
   function renderSectionHook(stored: HostResource | null, inherited: boolean) {
     return renderHook(
+      // No block-creating write of the tab, and no save running.
       (props: { stored: HostResource | null; inherited: boolean }) =>
-        useApprovalToolsSection(props.stored, props.inherited),
+        useApprovalToolsSection(props.stored, props.inherited, 0, false),
       { initialProps: { stored, inherited } }
     )
   }
@@ -1147,7 +1148,7 @@ describe('HostApprovalSection — a render React does not commit (review R41(1))
       const props = useMemo(() => propsFromStore(fake, name), [name])
       return (
         <Suspense fallback={null}>
-          <HostApprovalSection {...props} onSettled={onSettled} />
+          <HostApprovalSection {...props} ownBlockCreations={0} onSettled={onSettled} />
           <SuspendedUnlessFoo name={name} />
         </Suspense>
       )
@@ -1244,6 +1245,7 @@ describe('HostApprovalSection — no data', () => {
         stored={null}
         inherited={false}
         ceiling="manual"
+        ownBlockCreations={0}
         onSettled={vi.fn()}
       />
     )

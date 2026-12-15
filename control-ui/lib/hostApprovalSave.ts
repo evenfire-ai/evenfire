@@ -227,7 +227,10 @@ export type ToolsSaveInput = {
   /**
    * Whether that same read had no `spec.approval` (absent or null): the save
    * is the first save on an inheriting Host, which also writes the policy
-   * chosen in the first-save dialog.
+   * chosen in the first-save dialog. False also after a write of the same
+   * Approvals tab created the block since that read (spec section 6.9, "When
+   * a write of this instance creates the block"): the save is then an
+   * ordinary one, and writes no policy.
    */
   baseInherited: boolean
   /** Every override the admin wants: true is Required, false is Skip, absent is Default. */

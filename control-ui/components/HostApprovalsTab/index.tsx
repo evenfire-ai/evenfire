@@ -137,7 +137,9 @@ function ModesCardSkeleton() {
  * now, and the settings group too for a first save, which writes the policy;
  * it reaches the Modes and channels card as `ownToolsWrite`, in the render of
  * that seed, and a first save counts as this tab's block-creating write
- * (`ownBlockCreations`); the tab shows the success toast; the section shows
+ * (`ownBlockCreations`, which the card and the per-tool section both take:
+ * a block-creating write of the card or the switch ends the per-tool edit's
+ * inheriting state); the tab shows the success toast; the section shows
  * the answer's approval warnings, and every other outcome. Otherwise the save writes
  * nothing to the tab and reports through the root toast, naming the agent,
  * with those warnings' sentences. That includes
@@ -181,7 +183,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   const [shownOnce, setShownOnce] = useState(false)
   // Block-creating writes of this tab instance: the card's first saves, the
   // per-tool first saves and the switch runs that created the block. The card
-  // counts from the value it mounts with, so the count never resets.
+  // and the per-tool section each count from the value they mount with, so
+  // the count never resets.
   const [ownBlockCreations, setOwnBlockCreations] = useState(0)
   // The number of the last switch event (`ApprovalsTabView.switchEvent`): one
   // count for the instance, so no two events of it share a number.
@@ -542,6 +545,11 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   }
 
   const block = approvalBlockOf(view.snapshot)
+  // One value for the inheriting banner and the per-tool section, so the two
+  // never disagree. A write of this tab that created the block shows in the
+  // composed Host until a load that started after it lands, the shown load
+  // still lacking the block meanwhile (lib/hostApprovalDisplay).
+  const inheriting = block === undefined
   const manifest =
     view.snapshot === null ? { managed: false as const } : manifestSignal(view.snapshot)
   return (
@@ -559,7 +567,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       ) : null}
       {view.snapshot !== null ? (
         <>
-          {block === undefined ? <InheritingBanner /> : null}
+          {inheriting ? <InheritingBanner /> : null}
           {manifest.managed ? <ManifestBanner values={manifest.values} /> : null}
         </>
       ) : null}
@@ -587,11 +595,14 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       ) : null}
       {showSection ? (
         <div id={PER_TOOL_SECTION_ID}>
+          {/* The section ends an edit's inheriting state when a write of this
+              tab creates the block (spec section 6.9). */}
           <HostApprovalSection
             ceiling={effectiveApproval(block).modeCeiling}
             host={host}
-            inherited={block === undefined}
+            inherited={inheriting}
             loadPending={view.loadPending}
+            ownBlockCreations={ownBlockCreations}
             stored={view.snapshot}
             onSettled={handleSettled}
           />
