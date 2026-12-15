@@ -244,7 +244,10 @@ const CREATE_REFUSED_TEXT =
   "I couldn't process this message. If it keeps happening, contact your admin."
 const STILL_SYNCING_TEXT = 'Final response is still syncing.'
 const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
-const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
+// Sent after a failed attachment send, which may have delivered some of them
+// already (Telegram sends each photo and document on its own), and may carry
+// photos as well as documents.
+const ATTACHMENTS_FAILED_TEXT = 'One or more attachments could not be delivered.'
 /** Shortest time between two delivery attempts of one scheduled result. */
 const CRON_RESULT_RETRY_MS = 60 * 1000
 /** How long mcp-host keeps a scheduled result that nobody acknowledged. */
