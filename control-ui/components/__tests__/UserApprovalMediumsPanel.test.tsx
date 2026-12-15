@@ -162,19 +162,72 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     expect(screen.getByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
   })
 
-  it('shows the error of a refused delete and keeps the identity listed', async () => {
+  it('shows the error of a failed delete that is not a 404 or 409 and keeps the identity listed', async () => {
     mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity] })
-    mocks.apiSend.mockRejectedValue(new Error('Identity removal refused'))
+    mocks.apiSend.mockRejectedValue(
+      Object.assign(new Error('500 Internal Server Error - Identity removal failed'), {
+        status: 500,
+      })
+    )
     mocks.confirm.mockResolvedValue(true)
 
     renderPanel()
     await chooseRemove(slackIdentity)
 
-    expect(await screen.findByText('Identity removal refused')).toBeInTheDocument()
+    expect(
+      await screen.findByText('500 Internal Server Error - Identity removal failed')
+    ).toBeInTheDocument()
     expect(mocks.apiSend).toHaveBeenCalledTimes(1)
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
     expect(mocks.showToast).not.toHaveBeenCalled()
     expect(screen.getByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+  })
+
+  it.each([
+    [404, '404 Not Found - identity_not_found'],
+    [409, '409 Conflict - identity_has_account'],
+  ])('reloads the list and shows the error when the delete answers %i', async (status, message) => {
+    mocks.apiGet
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, otherWorkspaceIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [otherWorkspaceIdentity] })
+    mocks.apiSend.mockRejectedValue(Object.assign(new Error(message), { status }))
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+    await chooseRemove(slackIdentity)
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    expect(mocks.apiGet).toHaveBeenNthCalledWith(2, LIST_PATH)
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: actionsLabel(otherWorkspaceIdentity) })
+      ).toBeEnabled()
+    )
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(mocks.apiSend).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(slackIdentity.providerWorkspaceId)).not.toBeInTheDocument()
+    expect(mocks.showToast).not.toHaveBeenCalled()
+  })
+
+  it('keeps the reload error when the reload after a 409 delete fails', async () => {
+    const removeMessage = '409 Conflict - identity_has_account'
+    mocks.apiGet
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity] })
+      .mockRejectedValueOnce(new Error('Approval DM list reload failed'))
+    mocks.apiSend.mockRejectedValue(Object.assign(new Error(removeMessage), { status: 409 }))
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+    await chooseRemove(slackIdentity)
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    expect(mocks.apiGet).toHaveBeenNthCalledWith(2, LIST_PATH)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeEnabled()
+    )
+    expect(screen.getByText('Approval DM list reload failed')).toBeInTheDocument()
+    expect(screen.queryByText(removeMessage)).not.toBeInTheDocument()
+    expect(mocks.apiSend).toHaveBeenCalledTimes(1)
   })
 
   it('renders no identities section when the list has none', async () => {

@@ -37,15 +37,18 @@ export function UserApprovalMediumsPanel({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  const load = useCallback(async () => {
+  /** Reads the list; resolves false after it has shown its own load error. */
+  const load = useCallback(async (): Promise<boolean> => {
     setLoading(true)
     setError('')
     try {
       const media = await getAdminUserWorkflowApprovalMediums(userId)
       setItems(media.items)
       setIdentities(media.identities)
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
+      return false
     } finally {
       setLoading(false)
     }
@@ -117,6 +120,10 @@ export function UserApprovalMediumsPanel({
       await load()
       showToast('Identity removed.', { tone: 'success' })
     } catch (e) {
+      // 404 and 409 mean the listed row is stale: reload the list before showing the delete
+      // error. A failed reload has already shown its own error, which is kept.
+      const status = (e as { status?: unknown } | null | undefined)?.status
+      if ((status === 404 || status === 409) && !(await load())) return
       setError(e instanceof Error ? e.message : 'Failed to remove identity')
     } finally {
       setBusy(false)
