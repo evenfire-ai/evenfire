@@ -6095,11 +6095,13 @@ export class HostReconciler {
     // funnels through this same method, so a watch event dropped on disconnect
     // is recovered here.
     const forceFreshForWake = (await this.lifecycle.handleWakeFastPath(host)) === true
+    // Revalidated first: a Host replaced during the wake (same name, new uid)
+    // must not have the old object's request annotation registered for it.
+    revalidateHostMutationBoundary()
     // Session catalog rebuild registration runs off this chain (no await): a
     // control-api slowed by a fleet-wide rebuild must not hold back the next
     // wake of this Host.
     this.sessionCatalogRebuildObserver?.observe(host)
-    revalidateHostMutationBoundary()
     await this.refreshCodexSnapshot()
     revalidateHostMutationBoundary()
 
