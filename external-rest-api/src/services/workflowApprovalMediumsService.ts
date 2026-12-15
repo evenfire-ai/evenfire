@@ -74,7 +74,7 @@ export async function listApprovalChannelTargets(
 
 export async function createWorkflowApprovalMediumLinkSession(
   sessionToken: string,
-  input: { medium: string; providerWorkspaceId?: string | null; targetId?: string | null }
+  input: { medium: string; targetId?: string | null }
 ): Promise<{
   linkSessionId: string
   nonce: string

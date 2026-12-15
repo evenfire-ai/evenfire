@@ -20,6 +20,8 @@ import {
   challengeExpirationLabel,
   challengeRemainingSeconds,
   channelTableRows,
+  listApprovalChannelTargets,
+  listWorkflowApprovalMediums,
   listWorkflowApprovalMediumsAndIdentities,
   preferredAccountOptionLabel,
   removeWorkflowApprovalMediumIdentity,
@@ -403,9 +405,9 @@ test('lifecycle: preferredAccountOptionLabel handles telegram with and without a
 })
 
 const linkedIdentity: WorkflowApprovalMediumIdentity = {
-  id: 'identity-teams-1',
-  medium: 'teams',
-  providerWorkspaceId: 'tenant-fixture-1',
+  id: '6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c',
+  medium: 'slack',
+  providerWorkspaceId: 'workspace-fixture-1',
   createdAt: '2026-12-01T10:00:00.000Z',
 }
 
@@ -447,6 +449,40 @@ test('listWorkflowApprovalMediumsAndIdentities refuses a list without identities
   }
 })
 
+test('listWorkflowApprovalMediumsAndIdentities refuses a list without accounts', async () => {
+  const previousFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response(JSON.stringify({ identities: [] }), { status: 200 })
+  }) as typeof fetch
+  try {
+    await assert.rejects(listWorkflowApprovalMediumsAndIdentities(), {
+      message: 'Approval channel accounts were not returned',
+    })
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('listWorkflowApprovalMediumsAndIdentities refuses an empty answer', async () => {
+  const previousFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response('', { status: 200 })
+  }) as typeof fetch
+  try {
+    await assert.rejects(listWorkflowApprovalMediumsAndIdentities(), {
+      message: 'Approval channel accounts were not returned',
+    })
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
 test('removeWorkflowApprovalMediumIdentity deletes the identity by its encoded id', async () => {
   const previousFetch = globalThis.fetch
   const requests: Array<{ url: string; init?: RequestInit }> = []
@@ -466,3 +502,54 @@ test('removeWorkflowApprovalMediumIdentity deletes the identity by its encoded i
     globalThis.fetch = previousFetch
   }
 })
+
+async function withListAnswer(body: string, run: () => Promise<void>): Promise<{ calls: number }> {
+  const previousFetch = globalThis.fetch
+  const seen = { calls: 0 }
+  globalThis.fetch = (async () => {
+    seen.calls += 1
+    return new Response(body, { status: 200 })
+  }) as typeof fetch
+  try {
+    await run()
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+  return seen
+}
+
+const listsWithItems = [
+  {
+    name: 'listApprovalChannelTargets',
+    read: () => listApprovalChannelTargets(),
+    message: 'Approval channel targets were not returned',
+  },
+  {
+    name: 'listWorkflowApprovalMediums',
+    read: () => listWorkflowApprovalMediums(),
+    message: 'Approval channel accounts were not returned',
+  },
+] as const
+
+for (const list of listsWithItems) {
+  test(`${list.name} refuses an answer without items`, async () => {
+    const seen = await withListAnswer(JSON.stringify({}), async () => {
+      await assert.rejects(list.read(), { message: list.message })
+    })
+    assert.equal(seen.calls, 1)
+  })
+
+  test(`${list.name} refuses an empty answer`, async () => {
+    const seen = await withListAnswer('', async () => {
+      await assert.rejects(list.read(), { message: list.message })
+    })
+    assert.equal(seen.calls, 1)
+  })
+
+  test(`${list.name} returns an empty items array as an empty list`, async () => {
+    const seen = await withListAnswer(JSON.stringify({ items: [] }), async () => {
+      assert.deepEqual(await list.read(), [])
+    })
+    assert.equal(seen.calls, 1)
+  })
+}

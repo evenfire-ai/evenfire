@@ -158,6 +158,9 @@ describe('Social channel loading and targetless records', () => {
       expect(screen.queryByText('Demo connection')).not.toBeInTheDocument()
       expect(screen.queryByText('Disconnected')).not.toBeInTheDocument()
       // The list read takes no options, so it never asks for disabled records.
+      // Witness for the check below: the load, the reload after the disconnect and the refresh
+      // each read the list once.
+      expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(3)
       expect(
         mocks.listWorkflowApprovalMediumsAndIdentities.mock.calls.every(args => args.length === 0)
       ).toBe(true)

@@ -90,7 +90,7 @@ describe('workflowApprovalMediumsService', () => {
     await expect(
       createWorkflowApprovalMediumLinkSession('session-token', {
         medium: 'slack',
-        providerWorkspaceId: 'T123',
+        targetId: 'target-fixture-1',
       })
     ).resolves.toMatchObject({ linkSessionId: 'session-1' })
 
@@ -101,7 +101,7 @@ describe('workflowApprovalMediumsService', () => {
         userSessionToken: 'session-token',
         body: {
           medium: 'slack',
-          providerWorkspaceId: 'T123',
+          targetId: 'target-fixture-1',
         },
       }
     )

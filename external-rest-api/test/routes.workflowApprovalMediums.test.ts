@@ -54,21 +54,22 @@ describe('routes/workflowApprovalMediums', () => {
     const res = await request(makeApp())
       .post('/workflow-approval-mediums/link-sessions')
       .set('Authorization', 'Bearer session-token')
-      .send({ medium: 'telegram' })
+      .send({ medium: 'telegram', providerWorkspaceId: 'workspace-fixture-1' })
       .expect(202)
 
     expect(res.body).toMatchObject({
       linkSessionId: 'session-1',
       deepLinkUrl: 'https://t.me/clerum_approval_bot?start=nonce-123',
     })
-    expect(serviceMock.createWorkflowApprovalMediumLinkSession).toHaveBeenCalledWith(
+    // control-api takes the workspace from the target, so a sent workspace id is not forwarded.
+    expect(serviceMock.createWorkflowApprovalMediumLinkSession).toHaveBeenCalledTimes(1)
+    expect(serviceMock.createWorkflowApprovalMediumLinkSession.mock.calls[0]).toStrictEqual([
       'session-token',
       {
         medium: 'telegram',
-        providerWorkspaceId: null,
         targetId: null,
-      }
-    )
+      },
+    ])
   })
 
   it('creates a first-party delivered challenge for a third-party medium identity', async () => {
@@ -334,6 +335,21 @@ describe('routes/workflowApprovalMediums', () => {
       .expect(404)
 
     expect(response.body).toEqual({ error: 'identity_not_found' })
+    expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1)
+  })
+
+  it("relays control-api's 409 for an identity whose key has an active account row", async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ userId: 'user-1', exp: 9999999999 })
+    serviceMock.disableWorkflowApprovalMediumIdentity.mockRejectedValueOnce(
+      new ControlApiError('private upstream detail', 409, { error: 'identity_has_account' })
+    )
+
+    const response = await request(makeApp())
+      .delete('/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .set('Authorization', 'Bearer session-token')
+      .expect(409)
+
+    expect(response.body).toEqual({ error: 'identity_has_account' })
     expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1)
   })
 

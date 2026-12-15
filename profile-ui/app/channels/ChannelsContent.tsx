@@ -177,7 +177,18 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     setBusy(true)
     setError('')
     try {
-      await removeWorkflowApprovalMediumIdentity(identity.id)
+      try {
+        await removeWorkflowApprovalMediumIdentity(identity.id)
+      } catch (err) {
+        // 404 (already ended elsewhere) and 409 (the identity has a conversation again) mean
+        // the listed row is stale: reload the list, then show the removal error below. A
+        // failed reload shows its own error instead.
+        const status = (err as { status?: unknown } | null | undefined)?.status
+        if (status === 404 || status === 409) {
+          applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
+        }
+        throw err
+      }
       applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
       showToast(`${label} identity removed.`, { tone: 'success' })
     } catch (err) {
