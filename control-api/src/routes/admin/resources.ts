@@ -32,6 +32,10 @@ import {
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
+  type SlackAppPerChannelVerdict,
+  checkSlackAppPerChannel,
+} from '../../services/slackSharedWorkspaceCheck.js'
+import {
   ClerumResourceType,
   type ResourcePreconditions,
   type SecretPreconditions,
@@ -143,6 +147,48 @@ function sendPrunedProviderSettingError(res: Response, field: string): void {
       `CommunicationChannel ${field} was not persisted by Kubernetes. ` +
       'Apply the latest clerum-crds before creating or updating this provider.',
   })
+}
+
+/**
+ * Answers a save that the one-Slack-app-per-channel check refuses, before
+ * anything is written. Returns false when the check lets the save go on.
+ */
+function sendSlackAppCheckRefusal(
+  res: Response,
+  namespace: string,
+  verdict: SlackAppPerChannelVerdict
+): boolean {
+  if (verdict.kind === 'notChecked' || verdict.kind === 'unique') return false
+  if (verdict.kind === 'shared') {
+    const names = verdict.conflictingChannels
+      .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
+      .map(name => `"${name}"`)
+      .join(', ')
+    res.status(409).json({
+      code: 'slack_app_shared',
+      error:
+        `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
+        'Each External channel needs its own Slack app. Update the bot token of one of these ' +
+        "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again.",
+      conflictingChannels: verdict.conflictingChannels,
+    })
+    return true
+  }
+  if (verdict.kind === 'ownTokenRejected') {
+    res.status(400).json({
+      code: 'slack_bot_token_rejected',
+      error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
+      providerError: verdict.providerError,
+    })
+    return true
+  }
+  res.status(503).json({
+    code: 'slack_app_check_unavailable',
+    error:
+      'Slack did not answer while this save checked that no other External channel uses the ' +
+      'same Slack app. Nothing was saved. Try again.',
+  })
+  return true
 }
 
 async function rollbackPrunedCommunicationChannelCreate(
@@ -737,6 +783,14 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: 'metadata.name is required' })
           return
         }
+        // One Slack app per External channel, before anything is written: a
+        // refused create leaves no Secret behind.
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name: ccName, spec: body.spec ?? {} },
+          { source: 'request', value: credentialValidation.values['slack-bot-token'] ?? null }
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
         const createdCredential = await gateway.createSecret({
@@ -1210,6 +1264,16 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
+        // One Slack app per External channel, on the state this PUT leaves: the
+        // resulting spec and the token of the Secret its (preserved) ref names. A
+        // PUT that ends a sharing passes; one that keeps it is refused until the
+        // credentials route gives one of the channels another app's token.
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name: req.params.name, spec: updateBody.spec },
+          { source: 'storedSecret' }
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
       }
       try {
         // Only the ratchet path (hosts/contexts) has a pre-read to hand off; the
