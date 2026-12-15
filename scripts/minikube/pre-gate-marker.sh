@@ -14,22 +14,17 @@ pre_gate_marker_fingerprint_dir() {
 
   # Agent state and generated dev credentials are not deployed inputs. Image
   # contexts exclude .dev-keys, so local key creation/rotation must not stale
-  # the marker for an otherwise identical source and image acquisition.
+  # the marker for an otherwise identical source and image acquisition. Prune
+  # the same excluded paths so find never walks their generated descendants.
   local digest
   if ! digest="$(
     set -o pipefail
     find "${project_dir}/${dir}" \
-      -type f \
-      ! -path '*/.claude/*' \
-      ! -path '*/.dev-keys' \
-      ! -path '*/.dev-keys/*' \
-      ! -path '*/node_modules/*' \
-      ! -path '*/dist/*' \
-      ! -path '*/.next/*' \
-      ! -path '*/playwright-report/*' \
-      ! -path '*/test-results/*' \
-      ! -path '*/coverage/*' \
-      -exec shasum {} + 2>/dev/null | sort | shasum | awk '{print $1}'
+      \( -path '*/.claude/*' -o -path '*/.dev-keys' -o -path '*/.dev-keys/*' \
+        -o -path '*/node_modules/*' -o -path '*/dist/*' -o -path '*/.next/*' \
+        -o -path '*/playwright-report/*' -o -path '*/test-results/*' \
+        -o -path '*/coverage/*' \) -prune -o \
+      -type f -exec shasum {} + 2>/dev/null | sort | shasum | awk '{print $1}'
   )"; then
     return 1
   fi

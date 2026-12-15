@@ -1419,7 +1419,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       // A genuinely lost task has NO durable per-task result either (the Fix B
       // durable-result fallback must not recover it): make getTaskResult 404.
       clerum.rpc.getTaskResult.mockRejectedValue(new Error('404 not found'))
-      const { result, spies } = renderController()
+      const { result, spies, draftOwnerId } = renderController()
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
@@ -1436,8 +1436,38 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await waitFor(() =>
         expect(spies.pushToast).toHaveBeenCalledWith(expect.stringContaining('failed'), 'error')
       )
-      expect(result.current.failedAgentSend).not.toBeNull()
+      expect(result.current.failedAgentSend).toMatchObject({
+        agentRef: 'agent-x',
+        chatId: result.current.activeChatId,
+        workspaceTabId: draftOwnerId,
+        userMessageId: expect.any(String),
+      })
       await sendPromise
+
+      const staleRetry = result.current.handleRetryFailedAgentSend
+      clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId: 'task-retry' })
+      let retryPromise!: Promise<void>
+      await act(async () => {
+        retryPromise = result.current.handleRetryFailedAgentSend()
+        await Promise.resolve()
+      })
+      await waitForProgressHandler('task-retry')
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
+      expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]).toMatchObject({
+        content: 'hola',
+      })
+      await act(async () => {
+        clerum.emitTaskProgress('task-retry', {
+          type: 'terminal',
+          data: { taskId: 'task-retry', status: 'cancelled', reason: 'test cleanup' },
+        })
+      })
+      await retryPromise
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'another-chat')
+      })
+      await act(async () => staleRetry())
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
     })
 
     it('SR-5 does not flash a Progress stream error before the reconcile lands', async () => {
