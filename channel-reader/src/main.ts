@@ -4531,7 +4531,7 @@ export class ChannelReader {
         await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
       } catch (err) {
         // The delivery returned: a later poll acknowledges it again and posts nothing.
-        logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
+        logCaughtError('error', 'cron_result_ack_failed', err, { cronResultId: result.id })
         continue
       }
       this.cronResultAttempts.delete(result.id)

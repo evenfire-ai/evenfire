@@ -1821,7 +1821,7 @@ describe('ChannelReader cron result delivery', () => {
       'cron-result-2',
     ])
     const lines = jsonErrorLines(error)
-    expect(lines.filter(line => line.msg === 'cron_poll_failed')).toEqual([
+    expect(lines.filter(line => line.msg === 'cron_result_ack_failed')).toEqual([
       expect.objectContaining({ cronResultId: 'cron-result-1' }),
     ])
     expect(lines.filter(line => line.msg === 'cron_result_deliver_failed')).toEqual([])

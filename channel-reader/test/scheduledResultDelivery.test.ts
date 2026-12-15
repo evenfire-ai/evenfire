@@ -829,7 +829,9 @@ describe('spacing of the attempts', () => {
       h.rpc.acknowledgeCronResult.mockRejectedValueOnce(new Error('acknowledge failed'))
       await h.poll()
       expect(posts()).toEqual(['All good.'])
-      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+      // R1-L11: a failed acknowledge has its own code; the read did not fail.
+      expect(logged('cron_result_ack_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+      expect(logged('cron_poll_failed')).toEqual([])
 
       vi.advanceTimersByTime(POLL)
       await h.poll()
