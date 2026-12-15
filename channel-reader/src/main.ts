@@ -1087,9 +1087,9 @@ export class ChannelReader {
   private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
   /**
    * Time of the last delivery attempt of each scheduled result, by result id. A
-   * result missing from one poll answer keeps its entry, because a failed poll
-   * answers an empty list. An acknowledge deletes it, and cleanupStaleApprovals
-   * after CRON_RESULT_ATTEMPT_TTL_MS.
+   * result missing from one poll answer keeps its entry: only an acknowledge
+   * deletes it, and cleanupStaleApprovals after CRON_RESULT_ATTEMPT_TTL_MS. A
+   * failed poll returns before any entry is read.
    */
   private cronResultAttempts: Map<string, number> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */

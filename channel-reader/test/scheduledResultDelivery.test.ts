@@ -81,6 +81,8 @@ let TeamsAdapter: typeof import('../src/channels/teams').TeamsAdapter
 let TelegramAdapter: typeof import('../src/channels/telegram').TelegramAdapter
 let EmailAdapter: typeof import('../src/channels/email').EmailAdapter
 let runErrorText: typeof import('../src/channels/slackText').runErrorText
+// Loaded after CLERUM_DEV_MODE is set: the client reads the config when it loads.
+let RPCClient: typeof import('../src/rpcClient').RPCClient
 
 beforeAll(async () => {
   process.env.CLERUM_DEV_MODE = 'true'
@@ -91,6 +93,7 @@ beforeAll(async () => {
   ;({ TelegramAdapter } = await import('../src/channels/telegram'))
   ;({ EmailAdapter } = await import('../src/channels/email'))
   ;({ runErrorText } = await import('../src/channels/slackText'))
+  ;({ RPCClient } = await import('../src/rpcClient'))
 })
 
 /** Every text posted to Teams, in order. One that `teamsRefuses` accepts gets an HTTP 500. */
@@ -444,6 +447,52 @@ describe('what counts as posted', () => {
     expect(h.sendMessage.mock.calls).toEqual([[CHANNEL.email, 'All good.', undefined, [DOCUMENT]]])
     await expect(h.sendMessage.mock.results[0]!.value).resolves.toBeUndefined()
     expect(h.acknowledged()).toEqual(['result-1'])
+  })
+})
+
+// P03: the reader reads its scheduled results through the real RPCClient over
+// a mocked fetch. A failed read is logged and the poll returns; the next good
+// read delivers.
+describe('a failed read of the scheduled results', () => {
+  it('is logged once per poll with no post and no acknowledge, and the next good read delivers (T-P03-3)', async () => {
+    const h = await setup([scheduled('slack', 'All good.')])
+    let reads = 0
+    const cronFetch = vi.fn(async (url: unknown): Promise<Response> => {
+      expect(String(url)).toBe('http://mcp-host.test/v1/runtime/cron/results')
+      reads += 1
+      if (reads === 1) return Response.json({ error: 'unavailable' }, { status: 503 })
+      if (reads === 2) throw new Error('connect ECONNREFUSED')
+      return Response.json({ results: [scheduled('slack', 'All good.')] })
+    })
+    vi.stubGlobal('fetch', cronFetch)
+    const client = new RPCClient('http://mcp-host.test')
+    h.rpc.getCronResults.mockImplementation(async () => (await client.getCronResults()) as never)
+
+    await h.poll()
+    // Witness: poll 1 read the results.
+    expect(cronFetch).toHaveBeenCalledTimes(1)
+    expect(logged('cron_poll_failed')).toMatchObject([
+      { message: 'cron results read failed: HTTP 503' },
+    ])
+    expect(slackPosts()).toEqual([])
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+
+    await h.poll()
+    // Witness: poll 2 read the results.
+    expect(cronFetch).toHaveBeenCalledTimes(2)
+    expect(logged('cron_poll_failed')).toMatchObject([
+      { message: 'cron results read failed: HTTP 503' },
+      { message: 'connect ECONNREFUSED' },
+    ])
+    expect(slackPosts()).toEqual([])
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+
+    await h.poll()
+    expect(cronFetch).toHaveBeenCalledTimes(3)
+    expect(slackPosts()).toEqual(['All good.'])
+    expect(h.acknowledged()).toEqual(['result-1'])
+    expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    expect(logged('cron_poll_failed')).toHaveLength(2)
   })
 })
 
