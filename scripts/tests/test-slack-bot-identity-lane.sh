@@ -35,10 +35,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S40 S41 S43 S44
-# S45 S46 S47 S49 S50 S53 S54 S55); the other checks always run. An unknown name
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43
+# S44 S45 S46 S47 S49 S50 S53 S54 S55); the other checks always run. An unknown name
 # is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -631,7 +631,8 @@ unset_done_before_root_read() {
 
 # stub_direct <name> <state json> <stdin file> <kubectl args...>
 # Runs the stateful stub once, without the lane, so the stub's own answers can
-# be checked against kubectl's, in mode DIRECT_MODE (default A). Sets CASE,
+# be checked against kubectl's, in mode DIRECT_MODE (default A), with the action
+# lines in DIRECT_ACTIONS (default none). Sets CASE,
 # CASE_RC, CASE_LABEL and CALLS; the stub's stderr is "$CASE/err.txt".
 stub_direct() {
   local name="$1" state="$2" input="$3"
@@ -639,7 +640,7 @@ stub_direct() {
   CASE="$WORK/cases/stub-$name"
   mkdir "$CASE" "$CASE/stub"
   printf '%s\n' "$state" >"$CASE/stub/state.json"
-  : >"$CASE/stub/actions"
+  printf '%s' "${DIRECT_ACTIONS:-}" >"$CASE/stub/actions"
   CASE_RC=0
   env -i HOME="$HOME" PATH="$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" SLACK_LANE_STUB_TABLE="$PROBE_TABLE" \
     SLACK_LANE_STUB_MODE="${DIRECT_MODE:-A}" SLACK_LANE_STUB_IMAGE="$fake_image" "$WORK/sbin/kubectl" --context "$CONTEXT" "$@" \
@@ -703,6 +704,33 @@ check 'NotFound names the CRD resource' has "$CASE/err.txt" \
   'Error from server (NotFound): communicationchannels.clerum.io "lane-slack-a" not found'
 check 'witness: the call ran to its end' count_is 1 "$CALLS" 'done -n channels get communicationchannel lane-slack-a'
 stub_direct_end
+
+# S39i: a malformed `stall=` line (its seconds are not <digits>[.<digits>]) is an
+# unknown action, as every `stall=` line was at f70c3e3dfb: the call that reaches
+# its occurrence logs `start`, does not stall, and ends with exit 98 and the
+# stub's error. A well-formed line on the same read stalls, then answers.
+if want_case S39i; then
+  for stall in abc 30s; do
+    DIRECT_ACTIONS="stall=$stall 1 $REV_READ_SUB" stub_direct "S39i-stall-$stall" "$EMPTY_STATE" /dev/null \
+      -n channels get deployment channel-reader-chatllm \
+      -o 'jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
+    check "S39i stall=$stall: exit 98" exit_is 98
+    check "S39i stall=$stall: unknown action error" has "$CASE/err.txt" \
+      "kubectl stub: unknown action 'stall=$stall' on line 1"
+    check "S39i stall=$stall: no stall" test ! -e "$CASE/stub/marker-1"
+    check "S39i stall=$stall: no answer" count_is 0 "$CALLS" "done $L_REV_READ"
+    check "S39i stall=$stall witness: the read reached the action pass" count_is 1 "$CALLS" "start $L_REV_READ"
+    stub_direct_end
+  done
+  DIRECT_ACTIONS="stall=0.2 1 $REV_READ_SUB" stub_direct S39i-stall-0.2 "$EMPTY_STATE" /dev/null \
+    -n channels get deployment channel-reader-chatllm \
+    -o 'jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
+  check 'S39i stall=0.2: exit 0' exit_is 0
+  check 'S39i stall=0.2: the stall ran' test -s "$CASE/stub/marker-1"
+  check 'S39i stall=0.2: the read answered' has "$CASE/out.txt" rev-before
+  check 'S39i stall=0.2 witness: the read ran to its end' count_is 1 "$CALLS" "done $L_REV_READ"
+  stub_direct_end
+fi
 
 for shell in $shells; do
   # S20: mode A, no signal. cleanup undoes every change, in order, once each.

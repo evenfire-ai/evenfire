@@ -260,7 +260,7 @@ my @fired = with_lock(sub {
     next if $row =~ /^\s*$/;
     my ($action, $occurrence, $substring) = $row =~ /^(\S+) (\d+) (.+)$/
       or fatal("malformed action line $n: $row");
-    next if $action =~ /^stall=/;
+    next if $action =~ /^stall=\d+(?:\.\d+)?$/;
     next unless index($line, $substring) >= 0;
     my $seen = ++$state->{counters}{$n};
     push @hits, [$n, $action] if $seen == $occurrence;
