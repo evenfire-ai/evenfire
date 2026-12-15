@@ -59,7 +59,13 @@ import {
   extractConnectRequiredMarker,
 } from '../core/extensions/mcpApprovalGateController'
 import { type GuardrailsConfig, buildToolLaneGuardrail } from '../core/guardrails'
-import type { AgentEventEmitter, LlmPort, LoopController, ToolRegistry } from '../core/interfaces'
+import type {
+  AgentEventEmitter,
+  ContextManager,
+  LlmPort,
+  LoopController,
+  ToolRegistry,
+} from '../core/interfaces'
 import { DeferrableToolController } from '../core/orchestration/deferrableToolController'
 import type { SimpleEventEmitter } from '../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../core/orchestration/loopConfig'
@@ -156,6 +162,7 @@ import type { GfsDownloadStore } from '../internalTools/gfsDownloadStore'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../llm'
 import type { ImageInputResolver } from '../llm/imageInput'
+import { chainUsesOauthBroker } from '../llm/oauthBroker'
 import type { PromptCache } from '../llm/promptCache'
 import { stampStableHashGauge } from '../llm/promptCacheMetrics'
 import { descriptorFor, isLlmProvider, resolveContextWindow } from '../llm/registryCore'
@@ -186,6 +193,7 @@ import { sessionChannelIdFor } from '../session/types'
 import type { HelperCapacity } from '../subAgents/capacity'
 import type { SubAgentsConfig } from '../subAgents/config'
 import type { HelperModelGate } from '../subAgents/modelGate'
+import { HelperFileWriteGuard, HelperGeneratorNaming } from '../subAgents/toolPolicy'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
@@ -210,6 +218,11 @@ import {
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
+import type {
+  HelperLoopContext,
+  HelperRegistryOptions,
+  SharedLoopSettings,
+} from './helperLoopBuilder'
 import {
   type ProviderWorkflowAccessDenialReason,
   isProviderWorkflowChannel,
@@ -298,6 +311,77 @@ export function generatedOutputsRoot(
 ): string | undefined {
   if (sourceMessage && !(sourceMessage.sender ?? '').trim()) return undefined
   return callerRoot
+}
+
+const GENERATOR_TOOL_PREFIX = 'clerum__generate_'
+
+/**
+ * A helper registry's copies of the native tools that write files: `file_write`
+ * behind the memory guard, bound to the root the tool writes under, and each
+ * generator with the helper's file-name prefix, so siblings writing to the
+ * shared output folder never replace each other's files. Registering under
+ * the same name replaces the tool.
+ */
+function wrapHelperNativeTools(registry: NativeToolRegistry, fileNamePrefix: string): void {
+  const fileWrite = registry.get('file_write')
+  if (fileWrite) {
+    const root = registry.fileToolsRoot
+    // file_write is registered only with a root, so this cannot happen; a
+    // guard with no root to check against must not fall back to no guard.
+    if (root === undefined) throw new Error('helper file_write guard has no file tools root')
+    registry.register(new HelperFileWriteGuard(fileWrite, root))
+  }
+  for (const definition of registry.listDefinitions()) {
+    if (!definition.name.startsWith(GENERATOR_TOOL_PREFIX)) continue
+    const generator = registry.get(definition.name)
+    if (generator) registry.register(new HelperGeneratorNaming(generator, fileNamePrefix))
+  }
+}
+
+/** True when any message of a model request carries an image part. */
+function requestCarriesImage(messages: readonly ChatMessage[]): boolean {
+  return messages.some(message => message.contentParts?.some(part => part.type === 'image'))
+}
+
+/**
+ * The governed payload of a helper event: the typed fields the parent's own
+ * event of that kind carries, with the model on `llm_call` as the parent's
+ * `llm_call` has it. The helper marker stays in the source event id
+ * (`task:<id>:helper:<key>:…`): control-api rejects a payload key outside its
+ * allowlist (`assertSafeEventPayload`, SAFE_METADATA_KEYS), so the emitter's
+ * `helper` field is not forwarded.
+ */
+function helperGovernedPayload(
+  kind: 'llm_call' | 'tool_call',
+  payload: Record<string, unknown>,
+  model: string
+): {
+  status?: string
+  tool_name?: string
+  tool_kind?: 'internal_tool' | 'mcp_server_tool' | 'workflow'
+  tool_source_ref?: string
+  model?: string
+  attempt?: number
+} {
+  const status = typeof payload.status === 'string' ? { status: payload.status } : {}
+  if (kind === 'llm_call') {
+    return {
+      ...status,
+      model,
+      ...(typeof payload.attempt === 'number' ? { attempt: payload.attempt } : {}),
+    }
+  }
+  const toolKind = payload.tool_kind
+  return {
+    ...status,
+    ...(typeof payload.tool_name === 'string' ? { tool_name: payload.tool_name } : {}),
+    ...(toolKind === 'internal_tool' || toolKind === 'mcp_server_tool' || toolKind === 'workflow'
+      ? { tool_kind: toolKind }
+      : {}),
+    ...(typeof payload.tool_source_ref === 'string'
+      ? { tool_source_ref: payload.tool_source_ref }
+      : {}),
+  }
 }
 
 export interface TaskExecutorDeps {
@@ -426,7 +510,7 @@ export interface TaskExecutorDeps {
   onFail: (task: Task, error: TaskError, attachments?: Attachment[]) => void
 }
 
-interface TaskToolRegistry {
+export interface TaskToolRegistry {
   registry: ToolRegistry
   nativeRegistry: NativeToolRegistry
   loopController: LoopController
@@ -519,6 +603,12 @@ export class TaskExecutor {
    * Purely observational — never affects control flow (fail-safe recorder).
    */
   private turnTiming: TurnTimingRecorder | null = null
+  /**
+   * Settings of the last loop config this executor built, for helper loops.
+   * A helper is spawned from inside the parent's loop, so it is always set by
+   * then; `helperLoopContext()` refuses to run before it.
+   */
+  private sharedLoopSettings?: SharedLoopSettings
 
   // Completion tracking for graceful shutdown
   private resolveCompletion: (() => void) | null = null
@@ -2332,29 +2422,33 @@ export class TaskExecutor {
       toolProgressInterval: appConfig.nativeTool.toolProgressInterval,
     })
     loopConfig.abortSignal = this.abortController.signal
-    loopConfig.providerName = this.deps.llmProvider.getProviderType()
+    const providerName = this.deps.llmProvider.getProviderType()
+    loopConfig.providerName = providerName
     // Only a wrapped port reports the served pair's model, so only then may the
     // provider come from the engine.
     if (effectiveLlmPort !== llmPort) {
       loopConfig.servedProviderName = () => this.deps.failover?.engine.servedBy()?.provider
     }
+    const resolveCapability: SharedLoopSettings['resolveCapability'] = signal =>
+      effectiveLlmPort.getImageInputCapability?.(signal) ??
+      Promise.resolve({ status: 'unknown' as const })
     loopConfig.visualInput = {
       budget: this.executionBudget.visualInputs,
-      resolveCapability: signal =>
-        effectiveLlmPort.getImageInputCapability?.(signal) ??
-        Promise.resolve({ status: 'unknown' as const }),
+      resolveCapability,
     }
     loopConfig.systemPromptFor = systemPromptFor
-    loopConfig.imageSourceIdentity = this.providerChainRequiresImageSourceIdentity()
+    const imageSourceIdentity = this.providerChainRequiresImageSourceIdentity()
+    loopConfig.imageSourceIdentity = imageSourceIdentity
     loopConfig.onAttachments = attachments =>
       mergeCollectedAttachments(this.completedAttachments, attachments)
     // Guardrails (spec §6) — build the tool-lane guardrail from the Host block.
     // Undefined when no rules are configured (no-config compatibility, §5); a
     // malformed set throws here (fail-closed admission, §3/§5).
-    loopConfig.guardrails = buildToolLaneGuardrail(this.deps.guardrailsConfig)
+    const guardrails = buildToolLaneGuardrail(this.deps.guardrailsConfig)
+    loopConfig.guardrails = guardrails
     // §6.3: a run with no human to answer an approval must fail safe to deny.
     loopConfig.executionMode = executionModeForSource(this.task.source)
-    if (appConfig.enableApproval && this.task.source !== 'cron') {
+    if (this.approvalModeApplies()) {
       loopConfig.approvalMode = this.approvalModeInputs(conversation)
     }
     loopConfig.skipContextManager =
@@ -2371,15 +2465,169 @@ export class TaskExecutor {
     // Page limits are enforced even when compaction is in tokenizer dry-run.
     // Use the largest applicable synchronous estimate for every destination;
     // emitted pages can survive a provider change in a later reasoning round.
-    loopConfig.measureToolMessage = message =>
+    const measureToolMessage = (message: ChatMessage): number =>
       Math.max(...toolCounters.map(counter => toolMessageBudgetTokens(message, counter, false)))
+    loopConfig.measureToolMessage = measureToolMessage
     // F3 (dynamic-tool-loading): context the `clerum__tool_call` bridge intercept
     // needs in `executeToolCalls`. Undefined when the registry registered no
     // bridge tools (no MCP discovery with an McpManager, and native `direct`).
     loopConfig.bridge = bridge
     const taskBrake = this.taskBrakeConfig()
     if (taskBrake) loopConfig.taskBrake = taskBrake
+    // Helper loops reuse these as they are. Recorded on every build, so the
+    // helpers of a resumed turn read the settings of the loop they run inside.
+    this.sharedLoopSettings = {
+      servedProviderName: loopConfig.servedProviderName,
+      resolveCapability,
+      measureToolMessage,
+      guardrails,
+      imageSourceIdentity,
+      providerName,
+      parentContextManagerOptions: contextManagerOptions,
+      contextMaxTokens: this.contextMaxTokens(),
+      oauthBroker: chainUsesOauthBroker(
+        providerName,
+        (this.deps.failover?.policy.fallbacks ?? []).map(entry => entry.provider)
+      ),
+    }
     return loopConfig
+  }
+
+  /** The interactive approval mode applies: approval on and not a cron run. */
+  private approvalModeApplies(): boolean {
+    return appConfig.enableApproval && this.task.source !== 'cron'
+  }
+
+  /**
+   * The parent's construction code for a helper loop (`buildHelperLoop`). It
+   * reads the settings of the parent's last loop config, so it runs only after
+   * that config was built: the spawn tool calls it from inside the parent loop.
+   */
+  helperLoopContext(): HelperLoopContext {
+    const shared = this.sharedLoopSettings
+    const parentConversation = this.conversation
+    if (!shared || !parentConversation) {
+      throw new Error('helperLoopContext() needs the parent loop config; build it first')
+    }
+    const modelGate = this.deps.helperModelGate
+    if (!modelGate) {
+      // A per-executor gate would drop the Host-wide bound on helper model calls.
+      throw new Error('helperLoopContext() needs the Host helper model gate')
+    }
+    const authorityBinding = this.task.sourceMessage?.authorityV2
+    const checkpoint = this.deps.actionAuthorityCheckpoint ?? (async () => 'unavailable' as const)
+    return {
+      taskId: this.taskId,
+      parentConversation,
+      workspace: this.deps.workspaceService,
+      coreEvents: this.deps.coreEvents,
+      createToolRegistry: opts => this.createToolRegistry(opts),
+      createLlmPort: opts => this.createHelperLlmPort(opts, modelGate, shared.oauthBroker),
+      createReasoning: (llmPort, identity, discoverableNatives, breakdownConversation) => {
+        const metadata = this.reasoningMetadata()
+        const reasoning = this.createReasoningFactory(
+          llmPort,
+          llmPort.getTokenCounter?.() ?? this.createHelperTokenCounter(),
+          discoverableNatives,
+          metadata,
+          breakdownConversation
+        ).create(identity)
+        return {
+          reasoning: authorityBinding
+            ? withRuntimeActionAuthority(reasoning, authorityBinding, checkpoint)
+            : reasoning,
+          systemPromptFor: this.legacySystemPromptFor(discoverableNatives, identity, metadata),
+        }
+      },
+      approvalModeInputs: signal =>
+        this.approvalModeApplies()
+          ? this.approvalModeInputs(parentConversation, signal)
+          : undefined,
+      safety: new BasicSafety(this.deps.secretEntriesProvider),
+      shared,
+      ...(authorityBinding
+        ? {
+            wrapAuthority: {
+              toolRegistry: (registry: ToolRegistry) =>
+                withRuntimeActionAuthorityForToolRegistry(registry, authorityBinding, checkpoint),
+              contextManager: (contextManager: ContextManager) =>
+                withRuntimeActionAuthorityForContextManager(
+                  contextManager,
+                  authorityBinding,
+                  checkpoint
+                ),
+            },
+          }
+        : {}),
+      visualInput: {
+        budget: this.executionBudget.visualInputs,
+        resolveCapability: shared.resolveCapability,
+      },
+      spillover: { storage: this.deps.spilloverStorage, scope: this.spilloverScope() },
+      taskBrake: this.taskBrakeConfig(),
+      toolTimeout: appConfig.nativeTool.toolTimeout,
+      createTokenCounter: () => this.createHelperTokenCounter(),
+      consumeParentIteration: () => this.executionBudget.consumeIteration(),
+      governed: {
+        record: (kind, key, payload, at) =>
+          this.enqueueGovernedRunEvent(
+            kind,
+            key,
+            helperGovernedPayload(kind, payload, this.deps.modelName),
+            at
+          ),
+      },
+      modelGate,
+    }
+  }
+
+  /**
+   * A helper's LLM port: the parent's adapter, failover wrap and LLM-lane
+   * hooks over a fresh token counter, bound to the helper's signal, with every
+   * request run through the Host's helper model gate.
+   */
+  private createHelperLlmPort(
+    opts: {
+      signal: AbortSignal
+      usageConversation: Conversation
+      breakdownConversation: Conversation
+    },
+    modelGate: HelperModelGate,
+    oauthBroker: boolean
+  ): LlmPort {
+    const { hookedLlmPort: bound } = this.buildLlmPorts({
+      tokenCounter: this.createHelperTokenCounter(),
+      usageConversation: opts.usageConversation,
+      breakdownConversation: opts.breakdownConversation,
+      signal: opts.signal,
+    })
+    const gated = <T>(messages: readonly ChatMessage[], call: () => Promise<T>): Promise<T> =>
+      modelGate.run(call, {
+        signal: opts.signal,
+        carriesImage: requestCarriesImage(messages),
+        oauthBroker,
+      })
+    return {
+      modelName: () => bound.modelName(),
+      ...(bound.getTokenCounter ? { getTokenCounter: () => bound.getTokenCounter!() } : {}),
+      complete: request => gated(request.messages, () => bound.complete(request)),
+      completeWithTools: request => gated(request.messages, () => bound.completeWithTools(request)),
+    }
+  }
+
+  /**
+   * One helper's own token counter. The adapter records each response's input
+   * tokens on it, so sharing the parent's would replace the parent's last
+   * observed count with a helper's.
+   */
+  private createHelperTokenCounter(): TokenCounter {
+    const counter = createTokenCounter(this.deps.llmProvider, this.deps.modelName, {
+      offline: appConfig.tokenizerOffline,
+    })
+    void counter.warmup().catch(err => {
+      logger.warn({ taskId: this.taskId, err }, 'Helper token counter warmup failed')
+    })
+    return counter
   }
 
   /**
@@ -3050,7 +3298,15 @@ export class TaskExecutor {
     }
   }
 
-  private async createToolRegistry(): Promise<TaskToolRegistry> {
+  /**
+   * Without `opts`, the parent's registry (memoised by `buildToolRegistry`).
+   * With `opts`, a fresh, unmemoised helper registry from the same inputs: the
+   * name filter and a per-helper read ledger on the native registry, no MCP
+   * catalog bootstrap (the parent's already ran), `file_write` behind the
+   * memory guard, generator outputs prefixed per helper, and the approval
+   * chain and presentation over `opts.conversation`.
+   */
+  private async createToolRegistry(opts?: HelperRegistryOptions): Promise<TaskToolRegistry> {
     const workflowCallerContext =
       this.workflowCallerContextOverride === undefined
         ? await this.prepareChannelWorkflowCallerContext()
@@ -3114,7 +3370,7 @@ export class TaskExecutor {
         maxBytes: appConfig.attachmentMaxBytes,
         secretEntriesProvider: this.deps.secretEntriesProvider,
         // Keep the ledger and bound pages for every model this task may serve.
-        ledger: this.attachmentReadLedger,
+        ledger: opts?.attachmentLedger ?? this.attachmentReadLedger,
         contextWindowTokens: attachmentContextWindow(
           this.contextMaxTokens(),
           this.deps.llmProvider.getProviderType(),
@@ -3145,14 +3401,19 @@ export class TaskExecutor {
       // only one that survives into shell_exec's child env.
       this.deps.llmProvider.getProviderType(),
       gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable: gfsDeliveryEligible } : undefined,
-      generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath)
+      generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath),
+      opts?.toolNameFilter
     )
     await registerDesktopTools(nativeRegistry)
-    // Eagerly open this caller's remote OAuth partitions before the catalog is
-    // read, so grant-backed tools exist in the very first turn instead of after a
-    // failed lazy call. Best-effort: a failure here must never invalidate the
-    // registry promise or the task.
-    await this.bootstrapMcpCatalog()
+    if (opts) {
+      wrapHelperNativeTools(nativeRegistry, opts.fileNamePrefix)
+    } else {
+      // Eagerly open this caller's remote OAuth partitions before the catalog is
+      // read, so grant-backed tools exist in the very first turn instead of after a
+      // failed lazy call. Best-effort: a failure here must never invalidate the
+      // registry promise or the task.
+      await this.bootstrapMcpCatalog()
+    }
     const mcpRegistry = this.deps.mcpManager
       ? // Thread the authenticated caller identity so oauth grantScope='user'
         // tools dispatch to the caller's per-user partition (fail-closed when
@@ -3215,7 +3476,7 @@ export class TaskExecutor {
         ? new Set(['clerum__gfs_download'])
         : undefined
     const innerController = approvalGate
-      ? new ApprovalController(this.conversation!, approvalGate, {
+      ? new ApprovalController(opts?.conversation ?? this.conversation!, approvalGate, {
           honorDenials: !cronManageGateApplies,
           toolRegistry: compositeRegistry,
           liveApprovalTools,
@@ -3285,7 +3546,8 @@ export class TaskExecutor {
     // per-task controller, so a server connecting/disconnecting BETWEEN turns
     // cannot flip `tools[]` and re-introduce cache invalidation. Ephemeral RAM
     // (not a DB column), recomputed on cold-load — consistent with #3.
-    const conversation = this.conversation!
+    // A helper's latch is its own conversation view's.
+    const conversation = opts?.conversation ?? this.conversation!
     const loopController: LoopController = new DeferrableToolController(
       innerController,
       nativeNames,

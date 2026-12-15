@@ -244,6 +244,11 @@ class InternalToolAdapter implements Tool {
 export class NativeToolRegistry implements ToolRegistry {
   private readonly tools = new Map<string, Tool>()
   private readonly toolNameFilter: ((name: string) => boolean) | undefined
+  /**
+   * The root `file_read` and `file_write` are bound to, or undefined when no
+   * file tools are registered. A helper's write guard is bound to the same root.
+   */
+  readonly fileToolsRoot: string | undefined
 
   constructor(
     config: NativeToolConfig,
@@ -331,6 +336,7 @@ export class NativeToolRegistry implements ToolRegistry {
         : workspace instanceof ScopedWorkspace
           ? workspace.userRootPath
           : config.workspacePath
+    this.fileToolsRoot = fileToolsRoot
     if (fileToolsRoot !== undefined) this.register(new FileReadTool(fileToolsRoot))
     // NOTE (residual): FileWriteTool writes via raw fs and bypasses
     // WorkspaceService.write → scanWriteContent. So a `file_write` to
