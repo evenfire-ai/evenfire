@@ -1946,12 +1946,21 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
         if (host) cardCreation(w, view, host)
       }
       cardOwnToolsWrite(w, view, save)
-      // L6: the section shows each approval warning's sentence (spec §6.9 B0).
-      for (const code of outcome.approvalWarnings ?? []) {
-        count(w.stats, 'checks', 'L6')
-        const text = section?.textContent ?? ''
-        if (!text.includes(APPROVAL_WARNING_TEXT[code])) {
-          flag(w, 'L6', `save #${save.id} answered ${code} and its section does not say so`)
+      // L6: the section shows the sentence of each approval warning of its
+      // answer (spec §6.9 B0), read from the logged answer.
+      const codes = loggedWarnings(
+        w,
+        { kind: 'save', id: save.id },
+        outcome.stored as HostObject,
+        outcome.approvalWarnings ?? []
+      )
+      for (const sentence of warningSentences(codes)) {
+        if (!(section?.textContent ?? '').includes(sentence)) {
+          flag(
+            w,
+            'L6',
+            `save #${save.id}'s answer warned, and its section does not say "${sentence}"`
+          )
         }
       }
     }
@@ -2013,12 +2022,22 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         }
         cardSwitchEvent(w, view, record)
       }
-      // L6: the result shows each approval warning's sentence (§6.3 B1, D11).
+      // L6: the result shows the sentence of each approval warning of its
+      // answer (§6.3 B1, D11), read from the logged answer.
       if (outcome.kind === 'saved') {
-        for (const code of outcome.warnings) {
-          count(w.stats, 'checks', 'L6')
-          if (!result.includes(APPROVAL_WARNING_TEXT[code])) {
-            flag(w, 'L6', `switch #${record.id} answered ${code} and its result does not say so`)
+        const codes = loggedWarnings(
+          w,
+          { kind: 'switch', id: record.id },
+          outcome.stored as HostObject,
+          outcome.warnings
+        )
+        for (const sentence of warningSentences(codes)) {
+          if (!result.includes(sentence)) {
+            flag(
+              w,
+              'L6',
+              `switch #${record.id}'s answer warned, and its result does not say "${sentence}"`
+            )
           }
         }
       }
@@ -2054,26 +2073,78 @@ function cardSaving(w: World, view: View): boolean {
  * outcome. A harness error when none does.
  */
 function loggedAnswer(w: World, owner: Owner, stored: HostObject): HostObject | undefined {
-  const found = [...w.fake.log].reverse().find(entry => {
-    const tag = w.owners.get(entry.seq)
-    if (tag?.kind !== owner.kind || tag.id !== owner.id || !entry.delivered) return false
-    const host =
-      entry.kind === 'read'
-        ? hostOfRead(entry)
-        : (entry.response?.status ?? 0) >= 200 && (entry.response?.status ?? 0) < 300
-          ? (entry.response?.body as HostObject)
-          : undefined
-    return (
-      isRecord(host) &&
-      sameJson(host.spec, stored.spec) &&
-      generationOfHost(host) === generationOfHost(stored)
-    )
-  })
+  const found = decidingAnswer(w, owner, stored)
   if (!found) {
     flag(w, 'harness', `no logged answer of ${owner.kind} #${owner.id} holds its outcome's Host`)
     return undefined
   }
   return (found.kind === 'read' ? hostOfRead(found) : found.response?.body) as HostObject
+}
+
+/**
+ * The logged answer that decided an outcome holding `stored`: the last
+ * delivered 2xx PUT answer of `owner` with that spec and generation, else the
+ * last delivered read of it that held them.
+ */
+function decidingAnswer(w: World, owner: Owner, stored: HostObject): FakeLogEntry | undefined {
+  const holds = (host: unknown) =>
+    isRecord(host) &&
+    sameJson(host.spec, stored.spec) &&
+    generationOfHost(host) === generationOfHost(stored)
+  const own = w.fake.log.filter(entry => {
+    const tag = w.owners.get(entry.seq)
+    return tag?.kind === owner.kind && tag.id === owner.id && entry.delivered
+  })
+  const write = own
+    .filter(entry => {
+      const status = entry.response?.status ?? 0
+      return entry.kind === 'write' && status >= 200 && status < 300 && holds(entry.response?.body)
+    })
+    .at(-1)
+  return write ?? own.filter(entry => entry.kind === 'read' && holds(hostOfRead(entry))).at(-1)
+}
+
+/** The approval warning codes of an answer's `warnings`, in answer order, by the oracle's reader. */
+function approvalCodesOf(body: unknown): ApprovalWarningCode[] {
+  const warnings = isRecord(body) ? body.warnings : undefined
+  if (!Array.isArray(warnings)) return []
+  return warnings.flatMap(entry =>
+    isRecord(entry) &&
+    typeof entry.code === 'string' &&
+    Object.hasOwn(APPROVAL_WARNING_TEXT, entry.code)
+      ? [entry.code as ApprovalWarningCode]
+      : []
+  )
+}
+
+/**
+ * L6's expected warnings (spec §6.9 step 10, §6.3 B1): the codes of the PUT
+ * answer that decided a saved outcome, none when a read decided it, read from
+ * the fake's log. The outcome must report the same codes; what is shown is
+ * held to these, never to the outcome's own.
+ */
+function loggedWarnings(
+  w: World,
+  owner: Owner,
+  stored: HostObject,
+  reported: readonly ApprovalWarningCode[]
+): ApprovalWarningCode[] {
+  const entry = decidingAnswer(w, owner, stored)
+  const codes = entry?.kind === 'write' ? approvalCodesOf(entry.response?.body) : []
+  count(w.stats, 'checks', 'L6')
+  if (!sameJson([...reported], codes)) {
+    flag(
+      w,
+      'L6',
+      `${owner.kind} #${owner.id} reported warnings ${JSON.stringify(reported)}, and its answer carried ${JSON.stringify(codes)}`
+    )
+  }
+  return codes
+}
+
+/** Each code's sentence, once, in order of first appearance. */
+function warningSentences(codes: readonly ApprovalWarningCode[]): string[] {
+  return [...new Set(codes.map(code => APPROVAL_WARNING_TEXT[code]))]
 }
 
 /**
@@ -2280,13 +2351,18 @@ function settleCardSave(w: World, save: CardSaveRecord): void {
     const notice = Array.from(
       cardRoot()?.querySelectorAll('.cu-host-approvals-tab__card-notice p') ?? []
     ).map(node => node.textContent ?? '')
-    for (const code of outcome.warnings) {
-      count(w.stats, 'checks', 'L6')
-      if (!notice.includes(APPROVAL_WARNING_TEXT[code])) {
+    const codes = loggedWarnings(
+      w,
+      { kind: 'card', id: save.id },
+      outcome.stored as HostObject,
+      outcome.warnings
+    )
+    for (const sentence of warningSentences(codes)) {
+      if (!notice.includes(sentence)) {
         flag(
           w,
           'L6',
-          `card save #${save.id} answered ${code} and the card's notice does not say so`
+          `card save #${save.id}'s answer warned, and the card's notice does not say "${sentence}"`
         )
       }
     }
@@ -2548,7 +2624,7 @@ function cardLoweringSentences(base: CardBase, stored: HostObject): string[] {
 }
 
 /** The toast a card save owes (spec §6.9 step 10, its three openings; §11). */
-function cardToastDue(record: CardSaveRecord): ToastDue | null {
+function cardToastDue(w: World, record: CardSaveRecord): ToastDue | null {
   const outcome = record.outcome as SettingsSaveOutcome
   const owner = `card save #${record.id} of ${record.agent} (${outcome.kind})`
   if (record.settledInView) {
@@ -2560,8 +2636,14 @@ function cardToastDue(record: CardSaveRecord): ToastDue | null {
   }
   const agent = record.agent
   if (outcome.kind === 'saved') {
+    const codes = loggedWarnings(
+      w,
+      { kind: 'card', id: record.id },
+      outcome.stored as HostObject,
+      outcome.warnings
+    )
     const sentences = [
-      ...new Set(outcome.warnings.map(code => APPROVAL_WARNING_TEXT[code])),
+      ...warningSentences(codes),
       ...cardLoweringSentences(record.press.base, outcome.stored as HostObject),
     ]
     const text = [`Modes and channels saved for agent ${agent}.`, ...sentences].join(' ')
@@ -2570,7 +2652,7 @@ function cardToastDue(record: CardSaveRecord): ToastDue | null {
       owner,
       matches: shown => shown === text,
       tone: sentences.length > 0 ? 'warning' : 'success',
-      property: outcome.warnings.length > 0 ? 'L6' : 'S5',
+      property: codes.length > 0 ? 'L6' : 'S5',
     }
   }
   if (outcome.kind === 'maybe') {
@@ -2586,7 +2668,7 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
   const due: ToastDue[] = []
   for (const record of settled) {
     if (isCardSave(record)) {
-      const toast = cardToastDue(record)
+      const toast = cardToastDue(w, record)
       if (toast) due.push(toast)
       continue
     }
@@ -2612,7 +2694,14 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
         // L6: no section shows the answer's approval warnings, so the toast
         // carries each one's sentence, once, as a warning.
         const sentences = [
-          ...new Set((outcome.approvalWarnings ?? []).map(code => APPROVAL_WARNING_TEXT[code])),
+          ...warningSentences(
+            loggedWarnings(
+              w,
+              { kind: 'save', id: record.id },
+              outcome.stored as HostObject,
+              outcome.approvalWarnings ?? []
+            )
+          ),
         ]
         if (sentences.length > 0) {
           const text = [saved, ...sentences].join(' ')
@@ -2697,12 +2786,18 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
       // §6.3 B1: the created-block text when the run's write created the
       // block (D6), then the page's sentence for each approval warning code
       // of the answer, once each (#1828 M2, D11).
+      const codes =
+        outcome.kind === 'saved'
+          ? loggedWarnings(
+              w,
+              { kind: 'switch', id: record.id },
+              outcome.stored as HostObject,
+              outcome.warnings
+            )
+          : []
       const added =
         outcome.kind === 'saved'
-          ? [
-              ...(outcome.created ? [CREATED_BLOCK_TEXT] : []),
-              ...new Set(outcome.warnings.map(code => APPROVAL_WARNING_TEXT[code])),
-            ]
+          ? [...(outcome.created ? [CREATED_BLOCK_TEXT] : []), ...warningSentences(codes)]
               .map(sentence => ` ${sentence}`)
               .join('')
           : ''
@@ -2712,7 +2807,7 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
         matches: shown => shown === text,
         tone: 'success',
         // L6: the toast carries the answer's approval warnings.
-        property: outcome.kind === 'saved' && outcome.warnings.length > 0 ? 'L6' : 'L4',
+        property: codes.length > 0 ? 'L6' : 'L4',
         onShown,
       })
     }
@@ -6272,18 +6367,26 @@ const PINS = {
       : "no block creation of this tab ended the per-tool edit's inheriting state before its save"
   },
   cardB15: (w: World) => {
+    // The codes of the PUT answer that decided the save, from the fake's log.
+    const codesOf = (item: CardSaveRecord) => {
+      const entry =
+        item.outcome?.kind === 'saved'
+          ? decidingAnswer(w, { kind: 'card', id: item.id }, item.outcome.stored as HostObject)
+          : undefined
+      return entry?.kind === 'write' ? approvalCodesOf(entry.response?.body) : []
+    }
     const save = w.cardSaves.find(
       item =>
-        item.outcome?.kind === 'saved' &&
-        item.outcome.warnings.length > 0 &&
-        item.settledInView === true
+        item.settledInView === true &&
+        codesOf(item).includes('approval_ceiling_lowered') &&
+        codesOf(item).includes('approval_policy_restricted')
     )
     const notice = Array.from(
       cardRoot()?.querySelectorAll('.cu-host-approvals-tab__card-notice p') ?? []
     ).map(node => node.textContent ?? '')
-    return save && notice.includes(APPROVAL_LOWERED_TEXT)
+    return save && warningSentences(codesOf(save)).every(sentence => notice.includes(sentence))
       ? null
-      : 'no capping card save on a Host with an active channel showed its warning in the card'
+      : 'no capping card save on a Host with an active channel showed each warning of its answer'
   },
   cardB16: (w: World) => {
     const record = w.switches[0]
@@ -7181,8 +7284,9 @@ const EXAMPLES: Example[] = [
       new UntilSettled(16),
     ],
   ],
-  // B15 (U18), L6: a card save that lowers the ceiling on an agent with an
-  // active Telegram, Slack or Teams channel; its warning shows in the card.
+  // B15 (U18), L6: a card save that lowers the ceiling and restricts the
+  // policy on an agent with an active Telegram, Slack or Teams channel; each
+  // warning of its answer shows in the card.
   [
     scriptedScheduler(),
     {
@@ -7195,7 +7299,13 @@ const EXAMPLES: Example[] = [
     },
     [
       new Step(4),
-      new CardSaveDraft([{ kind: 'mode', mode: 'manual' }], true),
+      new CardSaveDraft(
+        [
+          { kind: 'mode', mode: 'manual' },
+          { kind: 'policy', policy: 'cli_only' },
+        ],
+        true
+      ),
       new UntilSettled(16),
       new Step(4),
     ],
