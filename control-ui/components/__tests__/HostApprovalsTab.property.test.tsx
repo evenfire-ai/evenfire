@@ -2233,6 +2233,9 @@ function cardSwitchEvent(w: World, view: View, record: SwitchRecord): void {
   if (!host) return
   const created = switchCreatedByLog(w, record)
   checkCreatedFlag(w, record)
+  // F22: this run's write created the block while a section of this
+  // instance was dirty (cardCreation counts the other writes).
+  if (created && (view.dirty || view.card.dirty)) count(w.stats, 'events', 'F22')
   if (cardSaving(w, view)) {
     if (created) view.card.held.push({ kind: 'creation', host })
     view.card.held.push({ kind: 'switch', record })
