@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
+import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
 import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
@@ -31,7 +32,25 @@ import './realPostgres.requirement.ts'
 // Slack account row, on real PostgreSQL with a local Slack Web API fake and a
 // CommunicationChannel gateway double.
 
-const testState = vi.hoisted(() => ({ databasePool: null as unknown }))
+const testState = vi.hoisted(() => ({
+  databasePool: null as unknown,
+  externalUserId: null as string | null,
+}))
+
+// The person's session: each request is authenticated as `externalUserId`.
+vi.mock('../src/middleware/externalSessionAuth.js', () => ({
+  requireValidExternalSessionToken: (
+    req: express.Request,
+    _res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (!testState.externalUserId) throw new Error('realpg_test_session_user_not_bound')
+    ;(req as express.Request & { externalAuth?: { userId: string } }).externalAuth = {
+      userId: testState.externalUserId,
+    }
+    next()
+  },
+}))
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -118,6 +137,15 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     return instance
   }
 
+  /** The person's medium routes, with a session of `userId`. */
+  function personApp(userId: string) {
+    testState.externalUserId = userId
+    const instance = express()
+    instance.use(express.json())
+    instance.use(createExternalWorkflowApprovalMediumsRouter(gateway))
+    return instance
+  }
+
   beforeAll(async () => {
     adminPool = new Pool({ connectionString: adminUrl })
     database = `ecirev_${randomBytes(6).toString('hex')}`
@@ -183,6 +211,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
                 workflow_approval_medium_accounts, workflow_approval_medium_challenges,
                 user_notification_preferences, user_agents, users CASCADE`
     )
+    testState.externalUserId = null
     slack.email = null
     slack.authCalls = 0
     slack.usersInfoCalls = 0
@@ -483,6 +512,172 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         [bob, null, true],
       ])
       expect(await accountSnapshot()).toEqual(rowsBefore)
+    })
+  })
+
+  describe("the person's list and delete by identity through the medium routes", () => {
+    /** Every identity row with the columns an end of the identity writes. */
+    async function identityRows() {
+      const { rows } = await pool.query(
+        `SELECT id, user_id, disabled_reason, disabled_at::text AS disabled_at
+           FROM external_channel_identities ORDER BY created_at, id`
+      )
+      return rows
+    }
+
+    it("the person's list shows an identity once no active account row of its key is left", async () => {
+      const ana = await insertUser('ana@example.test')
+      const ref = addChannel('slack-a', [ana])
+      expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+      const [identity] = await identities()
+
+      const before = await request(personApp(ana))
+        .get('/external/workflow-approval-mediums')
+        .expect(200)
+      expect(before.body.items).toHaveLength(1)
+      expect(before.body.identities).toEqual([])
+
+      channels.delete(ref)
+      await expect(disableCommunicationChannelAccounts(ref)).resolves.toBe(1)
+
+      const created = await pool.query<{ created_at: Date }>(
+        `SELECT created_at FROM external_channel_identities WHERE id = $1`,
+        [identity!.id]
+      )
+      const after = await request(personApp(ana))
+        .get('/external/workflow-approval-mediums')
+        .expect(200)
+      expect(after.body).toEqual({
+        items: [],
+        identities: [
+          {
+            id: identity!.id,
+            medium: 'slack',
+            providerWorkspaceId: WORKSPACE,
+            createdAt: created.rows[0]!.created_at.toISOString(),
+          },
+        ],
+      })
+
+      // Another person's list does not show it.
+      const bob = await insertUser('bob@example.test')
+      const bobs = await request(personApp(bob))
+        .get('/external/workflow-approval-mediums')
+        .expect(200)
+      expect(bobs.body).toEqual({ items: [], identities: [] })
+    })
+
+    it('the person ends the identity by its id with user_unlink; no account row changes and the key stays ended', async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      const rowsBefore = await accountSnapshot()
+      expect(rowsBefore).toHaveLength(1)
+
+      await request(personApp(ana))
+        .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
+        .expect(204)
+
+      expect(await identities()).toEqual([
+        {
+          id: identityId,
+          user_id: ana,
+          origin: 'code',
+          disabled_reason: 'user_unlink',
+          active: false,
+        },
+      ])
+      expect(await accountSnapshot()).toEqual(rowsBefore)
+      const listed = await request(personApp(ana))
+        .get('/external/workflow-approval-mediums')
+        .expect(200)
+      expect(listed.body.identities).toEqual([])
+
+      // The next message is refused before any lookup, and no email link
+      // brings the identity back.
+      slack.email = 'ana@example.test'
+      addChannel('slack-c', [ana])
+      const lookups = { auth: slack.authCalls, usersInfo: slack.usersInfoCalls }
+      await expect(resolve('slack-c')).resolves.toMatchObject({ status: 404 })
+      expect({ auth: slack.authCalls, usersInfo: slack.usersInfoCalls }).toEqual(lookups)
+      expect((await identities()).map(row => row.active)).toEqual([false])
+    })
+
+    it("the person's delete leaves active an account row of the key written after the list was read", async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      const listed = await request(personApp(ana))
+        .get('/external/workflow-approval-mediums')
+        .expect(200)
+      expect(listed.body.identities).toMatchObject([{ id: identityId }])
+
+      const refB = addChannel('slack-b', [ana])
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+      const projectedId = await accountIdOn(ana, refB)
+      const rowsBefore = await accountSnapshot()
+      expect(rowsBefore.find(row => row.id === projectedId)).toMatchObject({
+        projected: true,
+        disabled_at: null,
+      })
+
+      await request(personApp(ana))
+        .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
+        .expect(204)
+
+      expect((await identities())[0]).toMatchObject({
+        id: identityId,
+        disabled_reason: 'user_unlink',
+        active: false,
+      })
+      expect(await accountSnapshot()).toEqual(rowsBefore)
+    })
+
+    it("another person's identity id answers 404 to the person and nothing is written", async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      const bob = await insertUser('bob@example.test')
+      const identitiesBefore = await identityRows()
+      const rowsBefore = await accountSnapshot()
+
+      const refused = await request(personApp(bob))
+        .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
+        .expect(404)
+      expect(refused.body).toEqual({ error: 'identity_not_found' })
+      expect(await identityRows()).toEqual(identitiesBefore)
+      expect(await accountSnapshot()).toEqual(rowsBefore)
+
+      // Witness: the same request with the owner's session ends it.
+      await request(personApp(ana))
+        .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
+        .expect(204)
+      expect(await identities()).toMatchObject([
+        { id: identityId, user_id: ana, disabled_reason: 'user_unlink', active: false },
+      ])
+    })
+
+    it('an identity the person already ended answers 404 and nothing is written', async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      await request(personApp(ana))
+        .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
+        .expect(204)
+      const identitiesBefore = await identityRows()
+      expect(identitiesBefore).toMatchObject([{ id: identityId, disabled_reason: 'user_unlink' }])
+      const rowsBefore = await accountSnapshot()
+
+      const refused = await request(personApp(ana))
+        .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
+        .expect(404)
+      expect(refused.body).toEqual({ error: 'identity_not_found' })
+      expect(await identityRows()).toEqual(identitiesBefore)
+      expect(await accountSnapshot()).toEqual(rowsBefore)
+    })
+
+    it('an identity id that is not a UUID answers 400 and nothing is written', async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      const identitiesBefore = await identityRows()
+
+      const refused = await request(personApp(ana))
+        .delete('/external/workflow-approval-mediums/identities/not-a-uuid')
+        .expect(400)
+      expect(refused.body).toEqual({ error: 'invalid_identity_id' })
+      expect(await identityRows()).toEqual(identitiesBefore)
+      expect(identitiesBefore).toMatchObject([{ id: identityId, disabled_reason: null }])
     })
   })
 
