@@ -182,6 +182,21 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * The host accepted this approve or deny. Recorded before the follow-up
+ * reconcile so that reconcile's fetch starts after the confirmation sequence
+ * advances. A read that started on the click stays stale.
+ */
+function confirmHostDecision(
+  deps: DecideApprovalDeps,
+  chatKey: string,
+  requestId: string,
+  hasEntry: boolean
+): void {
+  if (!hasEntry) return
+  deps.fsm.dispatch(chatKey, { type: 'APPROVAL_HOST_CONFIRMED', requestId })
+}
+
+/**
  * The five ordered steps of §4.7.4. The order is part of the contract.
  */
 export async function decideApproval(
@@ -245,6 +260,7 @@ export async function decideApproval(
       requestId: target.requestId,
       state: resolvedState,
     })
+    confirmHostDecision(deps, chatKey, target.requestId, hasEntry)
     deps.reconcile(chatKey, 'approval_decided', target.taskId)
     deps.pushToast(`${verb} request for ${target.agentRef}.`, 'success')
     return 'ok'
@@ -259,6 +275,7 @@ export async function decideApproval(
       state: resolvedState,
     })
     deps.pushToast('That request was already decided.', 'info')
+    confirmHostDecision(deps, chatKey, target.requestId, hasEntry)
     deps.reconcile(chatKey, 'approval_conflict', target.taskId)
     return 'already_decided'
   }
@@ -273,6 +290,7 @@ export async function decideApproval(
       requestId: target.requestId,
       state: resolvedState,
     })
+    confirmHostDecision(deps, chatKey, target.requestId, hasEntry)
     deps.reconcile(chatKey, 'approval_decided', target.taskId)
     deps.pushToast(
       "The call was cancelled, but the denial wasn't saved; this tool may ask again.",

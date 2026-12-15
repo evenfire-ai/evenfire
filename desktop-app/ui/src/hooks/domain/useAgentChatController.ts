@@ -134,6 +134,7 @@ import {
   type SessionStateProjection,
   createSessionFsmStore,
   projectSessionState,
+  shouldReleaseResidualTracker,
 } from './sessionFsm'
 import {
   mapTrackerStatusToProgress,
@@ -915,16 +916,31 @@ export function useAgentChatController({
       fsm,
       loadSessionMessages: (agentRef, chatId, query, stillRelevant) =>
         reconcileBranchesRef.current!.loadSessionMessages(agentRef, chatId, query, stillRelevant),
-      attachLiveTask: (chatKey, resp, epoch, approvalReadEpoch, stillRelevant) =>
+      attachLiveTask: (
+        chatKey,
+        resp,
+        epoch,
+        approvalReadEpoch,
+        stillRelevant,
+        approvalConfirmSeq
+      ) =>
         reconcileBranchesRef.current!.attachLiveTask(
           chatKey,
           resp,
           epoch,
           approvalReadEpoch,
-          stillRelevant
+          stillRelevant,
+          approvalConfirmSeq
         ),
-      settleIdle: (chatKey, resp, epoch, hint, stillRelevant) =>
-        reconcileBranchesRef.current!.settleIdle(chatKey, resp, epoch, hint, stillRelevant),
+      settleIdle: (chatKey, resp, epoch, hint, stillRelevant, approvalConfirmSeq) =>
+        reconcileBranchesRef.current!.settleIdle(
+          chatKey,
+          resp,
+          epoch,
+          hint,
+          stillRelevant,
+          approvalConfirmSeq
+        ),
       revokeAccess: chatKey => reconcileBranchesRef.current!.revokeAccess(chatKey),
       holdAccess: chatKey => reconcileBranchesRef.current!.holdAccess(chatKey),
       isNetworkError,
@@ -2497,7 +2513,7 @@ export function useAgentChatController({
   )
 
   const reconcileAttachLiveTask = useCallback<ReconcileChatDeps['attachLiveTask']>(
-    async (chatKey, resp, snapshotEpoch, approvalReadEpoch, stillRelevant) => {
+    async (chatKey, resp, snapshotEpoch, approvalReadEpoch, stillRelevant, approvalConfirmSeq) => {
       // Staleness guard for the TRACKER (the FSM has R2, the coordinator does not):
       // if a newer local `SEND_STARTED` bumped the epoch since this reconcile's
       // fetch began, the server's `activeTaskId` is stale — calling `attach` would
@@ -2535,6 +2551,7 @@ export function useAgentChatController({
         pendingApproval: resp.pendingApproval,
         tokens: resp.tokens,
         snapshotEpoch,
+        approvalConfirmSeq,
       })
       const approvalSnapshot = snapshotFromSessionRead(resp)
       if (approvalSnapshot) {
@@ -2569,24 +2586,37 @@ export function useAgentChatController({
   )
 
   const reconcileSettleIdle = useCallback<ReconcileChatDeps['settleIdle']>(
-    async (chatKey, resp, snapshotEpoch, taskIdHint, stillRelevant) => {
+    async (chatKey, resp, snapshotEpoch, taskIdHint, stillRelevant, approvalConfirmSeq) => {
+      const phaseBefore = fsm.getState(chatKey)?.phase
+      const settledBefore = fsm.getState(chatKey)?.settledApproval
       fsm.dispatch(chatKey, {
         type: 'SERVER_SNAPSHOT',
         state: 'idle',
         tokens: resp.tokens,
         snapshotEpoch,
+        approvalConfirmSeq,
       })
       const { agentRef, chatId } = parseTaskKey(chatKey)
       // Zombie-ack (epoch-anchored): the server reports idle, so any residual
       // tracker entry is a stream that will not deliver a terminal (a dropped
       // connection, or a denial whose terminal lost the race with this
       // reconcile). A fresher local `SEND_STARTED` bumps the epoch during this
-      // fetch and must not be torn down. Clear the message stepper before the
-      // ack: ack does not notify subscribers, so a suspended card would stay
-      // on every view of the conversation.
-      const epochUnchanged = (fsm.getState(chatKey)?.epoch ?? 0) === snapshotEpoch
+      // fetch and must not be torn down. An in-flight or failed decision must
+      // not be torn down either: the tracker is what paints the card back.
+      // Clear the message stepper before the ack: ack does not notify
+      // subscribers, so a suspended card would stay on every view.
+      const after = fsm.getState(chatKey)
       const residual = tracker.get(chatKey as TaskKey)
-      if (epochUnchanged && residual) {
+      if (
+        shouldReleaseResidualTracker({
+          epochUnchanged: (after?.epoch ?? 0) === snapshotEpoch,
+          hasResidual: Boolean(residual),
+          phaseBefore,
+          phaseAfter: after?.phase,
+          settled: settledBefore,
+        }) &&
+        residual
+      ) {
         if (residual.userMessageId && residual.userMessageId !== '<unknown>') {
           updateMessageProgress(agentRef, residual.userMessageId, () => ({
             taskId: residual.taskId,

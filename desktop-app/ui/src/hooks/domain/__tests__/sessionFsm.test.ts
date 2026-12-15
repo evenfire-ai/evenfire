@@ -5,6 +5,7 @@ import {
   initialSessionFsmState,
   projectSessionState,
   sessionFsmReducer,
+  shouldReleaseResidualTracker,
 } from '../sessionFsm'
 
 const approval = { requestId: 'req-1', displayName: 'shell.exec' }
@@ -33,7 +34,7 @@ describe('sessionFsmReducer — send / task lifecycle', () => {
       activeTaskId: 't0',
       pendingApproval: approval,
       decision: { requestId: 'req-1', outcome: 'deny', superseded: false },
-      settledApproval: { requestId: 'req-1', outcome: 'deny' },
+      settledApproval: { requestId: 'req-1', outcome: 'deny', confirmed: false },
       notified: { taskId: 't0', requestId: 'req-1' },
     })
     const { state } = sessionFsmReducer(prev, { type: 'SEND_STARTED', taskId: 't1' })
@@ -240,7 +241,11 @@ describe('sessionFsmReducer — R3 decision optimism / revert / suppression', ()
     })
     expect(state).toMatchObject({ phase: 'processing', activeTaskId: 't1' })
     expect(state?.pendingApproval).toBeUndefined()
-    expect(state?.settledApproval).toEqual({ requestId: 'req-1', outcome: 'approve' })
+    expect(state?.settledApproval).toEqual({
+      requestId: 'req-1',
+      outcome: 'approve',
+      confirmed: false,
+    })
     expect(state?.decision).toEqual({
       requestId: 'req-1',
       outcome: 'approve',
@@ -381,8 +386,8 @@ describe('sessionFsmReducer — unread mirror (GAP-N2) & teardown (R5)', () => {
 })
 
 describe('sessionFsmReducer — settled approval is shared by every view', () => {
-  function decide(decision: 'approve' | 'deny') {
-    return sessionFsmReducer(
+  function decide(decision: 'approve' | 'deny', confirm = false) {
+    const decided = sessionFsmReducer(
       stateWith({
         phase: 'awaiting_approval',
         activeTaskId: 't1',
@@ -391,19 +396,65 @@ describe('sessionFsmReducer — settled approval is shared by every view', () =>
       }),
       { type: 'APPROVAL_DECIDED', taskId: 't1', requestId: 'req-1', decision }
     ).state!
+    if (!confirm) return decided
+    return sessionFsmReducer(decided, {
+      type: 'APPROVAL_HOST_CONFIRMED',
+      requestId: 'req-1',
+    }).state!
   }
 
-  it('a post-deny idle snapshot settles the running phase instead of being dropped', () => {
-    const { state } = sessionFsmReducer(decide('deny'), {
+  it('records the click before the host answers and does not treat that idle read as final', () => {
+    const clicked = decide('deny')
+    expect(clicked.settledApproval).toEqual({
+      requestId: 'req-1',
+      outcome: 'deny',
+      confirmed: false,
+    })
+    expect(clicked.approvalConfirmSeq).toBe(0)
+    const { state } = sessionFsmReducer(clicked, {
       type: 'SERVER_SNAPSHOT',
       state: 'idle',
       snapshotEpoch: 2,
     })
-    expect(state).toMatchObject({ phase: 'idle', syncing: false })
-    expect(state?.pendingApproval).toBeUndefined()
-    expect(state?.activeTaskId).toBeUndefined()
-    expect(projectSessionState(state!).state).toBe('idle')
-    expect(projectSessionState(state!).settledApprovalRequestId).toBe('req-1')
+    expect(state?.phase).toBe('processing')
+    expect(state?.activeTaskId).toBe('t1')
+  })
+
+  it('a sidebar idle seed has no confirmation sequence and does not settle a confirmed decision', () => {
+    const { state } = sessionFsmReducer(decide('deny', true), {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: 2,
+    })
+    expect(state?.phase).toBe('processing')
+  })
+
+  it('an idle read that started before confirmation does not settle', () => {
+    const confirmed = decide('deny', true)
+    const { state } = sessionFsmReducer(confirmed, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: 2,
+      approvalConfirmSeq: confirmed.approvalConfirmSeq - 1,
+    })
+    expect(state?.phase).toBe('processing')
+  })
+
+  it('a host-confirmed deny or approve settles when the idle snapshot is newer than the click', () => {
+    for (const decision of ['deny', 'approve'] as const) {
+      const confirmed = decide(decision, true)
+      const { state } = sessionFsmReducer(confirmed, {
+        type: 'SERVER_SNAPSHOT',
+        state: 'idle',
+        snapshotEpoch: 2,
+        approvalConfirmSeq: confirmed.approvalConfirmSeq,
+      })
+      expect(state).toMatchObject({ phase: 'idle', syncing: false })
+      expect(state?.pendingApproval).toBeUndefined()
+      expect(state?.activeTaskId).toBeUndefined()
+      expect(projectSessionState(state!).state).toBe('idle')
+      expect(projectSessionState(state!).settledApprovalRequestId).toBe('req-1')
+    }
   })
 
   it('an unanchored idle snapshot still does not downgrade a live send that has no decision', () => {
@@ -414,11 +465,13 @@ describe('sessionFsmReducer — settled approval is shared by every view', () =>
 
   it('a stale awaiting snapshot cannot restore a denied or approved request', () => {
     for (const decision of ['deny', 'approve'] as const) {
-      const idle = sessionFsmReducer(decide(decision), {
+      const confirmed = decide(decision, true)
+      const idle = sessionFsmReducer(confirmed, {
         type: 'SERVER_SNAPSHOT',
         state: decision === 'deny' ? 'idle' : 'processing',
         activeTaskId: 't1',
         snapshotEpoch: 2,
+        approvalConfirmSeq: confirmed.approvalConfirmSeq,
       }).state!
       const { state } = sessionFsmReducer(idle, {
         type: 'SERVER_SNAPSHOT',
@@ -431,11 +484,51 @@ describe('sessionFsmReducer — settled approval is shared by every view', () =>
     }
   })
 
-  it('a stale processing snapshot cannot put a settled denial back into the running badge', () => {
-    const idle = sessionFsmReducer(decide('deny'), {
+  it('a failed deny restores the card and an idle snapshot does not clear it', () => {
+    const failed = sessionFsmReducer(decide('deny'), {
+      type: 'APPROVAL_DECISION_FAILED',
+      taskId: 't1',
+      requestId: 'req-1',
+    }).state!
+    expect(failed.phase).toBe('awaiting_approval')
+    expect(failed.pendingApproval).toEqual(approval)
+    expect(failed.settledApproval).toBeUndefined()
+    const { state } = sessionFsmReducer(failed, {
       type: 'SERVER_SNAPSHOT',
       state: 'idle',
       snapshotEpoch: 2,
+      approvalConfirmSeq: failed.approvalConfirmSeq,
+    })
+    expect(state?.phase).toBe('awaiting_approval')
+    expect(state?.pendingApproval).toEqual(approval)
+    expect(
+      shouldReleaseResidualTracker({
+        epochUnchanged: true,
+        hasResidual: true,
+        phaseBefore: 'awaiting_approval',
+        phaseAfter: state?.phase,
+        settled: undefined,
+      })
+    ).toBe(false)
+  })
+
+  it('STREAM_TERMINAL clears the closed-request marker', () => {
+    const { state } = sessionFsmReducer(decide('deny', true), {
+      type: 'STREAM_TERMINAL',
+      taskId: 't1',
+      status: 'completed',
+    })
+    expect(state?.phase).toBe('idle')
+    expect(state?.settledApproval).toBeUndefined()
+  })
+
+  it('a stale processing snapshot cannot put a settled denial back into the running badge', () => {
+    const confirmed = decide('deny', true)
+    const idle = sessionFsmReducer(confirmed, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: 2,
+      approvalConfirmSeq: confirmed.approvalConfirmSeq,
     }).state!
     const { state } = sessionFsmReducer(idle, {
       type: 'SERVER_SNAPSHOT',
@@ -445,6 +538,41 @@ describe('sessionFsmReducer — settled approval is shared by every view', () =>
     expect(state?.phase).toBe('idle')
     expect(projectSessionState(state!).state).toBe('idle')
     expect(projectSessionState(state!).pendingApproval).toBeUndefined()
+  })
+
+  it('a pre-confirmation processing snapshot cannot put a settled approve back into the running badge', () => {
+    const confirmed = decide('approve', true)
+    const idle = sessionFsmReducer(confirmed, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: 2,
+      approvalConfirmSeq: confirmed.approvalConfirmSeq,
+    }).state!
+    const stale = sessionFsmReducer(idle, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'processing',
+      activeTaskId: 't1',
+      snapshotEpoch: 2,
+      approvalConfirmSeq: confirmed.approvalConfirmSeq - 1,
+    }).state!
+    expect(stale.phase).toBe('idle')
+    const stillRunning = sessionFsmReducer(confirmed, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'processing',
+      activeTaskId: 't1',
+      snapshotEpoch: 2,
+      approvalConfirmSeq: confirmed.approvalConfirmSeq,
+    }).state!
+    expect(stillRunning.phase).toBe('processing')
+    const nextApproval = { requestId: 'req-2', displayName: 'Fetch' }
+    const nextGate = sessionFsmReducer(idle, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'awaiting_approval',
+      activeTaskId: 't1',
+      pendingApproval: nextApproval,
+    }).state!
+    expect(nextGate.phase).toBe('awaiting_approval')
+    expect(nextGate.pendingApproval).toEqual(nextApproval)
   })
 
   it('a replayed suspend of the decided request does not reopen the gate', () => {
@@ -474,6 +602,50 @@ describe('sessionFsmReducer — settled approval is shared by every view', () =>
         displayName: 'Fetch',
       },
     ])
+  })
+})
+
+describe('shouldReleaseResidualTracker', () => {
+  it('keeps the tracker while the decision is unconfirmed or the idle read did not settle', () => {
+    expect(
+      shouldReleaseResidualTracker({
+        epochUnchanged: true,
+        hasResidual: true,
+        phaseBefore: 'processing',
+        phaseAfter: 'processing',
+        settled: { confirmed: false },
+      })
+    ).toBe(false)
+    expect(
+      shouldReleaseResidualTracker({
+        epochUnchanged: true,
+        hasResidual: true,
+        phaseBefore: 'processing',
+        phaseAfter: 'processing',
+        settled: { confirmed: true },
+      })
+    ).toBe(false)
+  })
+
+  it('releases a zombie with no decision and a confirmed decision whose snapshot went idle', () => {
+    expect(
+      shouldReleaseResidualTracker({
+        epochUnchanged: true,
+        hasResidual: true,
+        phaseBefore: 'processing',
+        phaseAfter: 'processing',
+        settled: undefined,
+      })
+    ).toBe(true)
+    expect(
+      shouldReleaseResidualTracker({
+        epochUnchanged: true,
+        hasResidual: true,
+        phaseBefore: 'processing',
+        phaseAfter: 'idle',
+        settled: { confirmed: true },
+      })
+    ).toBe(true)
   })
 })
 

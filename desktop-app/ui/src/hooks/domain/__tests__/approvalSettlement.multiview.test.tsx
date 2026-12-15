@@ -76,6 +76,10 @@ describe('approval settlement across views', () => {
         requestId: 'req-1',
         decision: 'deny',
       })
+      result.current.sessionFsmStore.dispatch(key, {
+        type: 'APPROVAL_HOST_CONFIRMED',
+        requestId: 'req-1',
+      })
     })
     await waitFor(() => {
       const entry = progressEntry(result.current.progressByAgentMessage['agent-x'])
@@ -181,6 +185,98 @@ describe('approval settlement across views', () => {
     })
     expect(result.current.sessionStateByChatKey[key]?.pendingApproval).toBeUndefined()
     expect(progressEntry(result.current.progressByMessageId)?.suspendedInfo).toBeUndefined()
+
+    send.catch(() => undefined)
+  })
+
+  it('a confirmed approve whose server snapshot is idle clears the running badge', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-approve-idle' })
+    const { result, send } = await openSuspendedShell('task-approve-idle')
+    const chatId = result.current.activeChatId!
+    const key = makeTaskKey('agent-x', chatId)
+
+    await act(async () => {
+      result.current.sessionFsmStore.dispatch(key, {
+        type: 'APPROVAL_DECIDED',
+        taskId: 'task-approve-idle',
+        requestId: 'req-1',
+        decision: 'approve',
+      })
+      result.current.sessionFsmStore.dispatch(key, {
+        type: 'APPROVAL_HOST_CONFIRMED',
+        requestId: 'req-1',
+      })
+    })
+    expect(result.current.sessionStateByChatKey[key]?.state).toBe('processing')
+
+    clerum.rpc.loadSessionMessages.mockResolvedValue({
+      agent: 'agent-x',
+      chatId,
+      state: 'idle',
+      turns: [],
+    })
+    await act(async () => {
+      await result.current.reconcileChat(key, {
+        reason: 'approval_decided',
+        taskIdHint: 'task-approve-idle',
+      })
+    })
+
+    expect(result.current.sessionStateByChatKey[key]).toMatchObject({
+      state: 'idle',
+      syncing: false,
+    })
+    expect(result.current.sessionStateByChatKey[key]?.pendingApproval).toBeUndefined()
+
+    send.catch(() => undefined)
+  })
+
+  it('a failed deny restores the card and does not release the live tracker', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-deny-fail' })
+    const { result, send } = await openSuspendedShell('task-deny-fail')
+    const chatId = result.current.activeChatId!
+    const key = makeTaskKey('agent-x', chatId)
+
+    await act(async () => {
+      result.current.sessionFsmStore.dispatch(key, {
+        type: 'APPROVAL_DECIDED',
+        taskId: 'task-deny-fail',
+        requestId: 'req-1',
+        decision: 'deny',
+      })
+      result.current.sessionFsmStore.dispatch(key, {
+        type: 'APPROVAL_DECISION_FAILED',
+        taskId: 'task-deny-fail',
+        requestId: 'req-1',
+      })
+    })
+    await waitFor(() => {
+      expect(progressEntry(result.current.progressByAgentMessage['agent-x'])?.status).toBe(
+        'suspended'
+      )
+    })
+
+    clerum.rpc.loadSessionMessages.mockResolvedValue({
+      agent: 'agent-x',
+      chatId,
+      state: 'idle',
+      turns: [],
+    })
+    await act(async () => {
+      await result.current.reconcileChat(key, {
+        reason: 'approval_decision_failed',
+        taskIdHint: 'task-deny-fail',
+      })
+    })
+
+    expect(result.current.sessionStateByChatKey[key]?.state).toBe('awaiting_approval')
+    expect(result.current.sessionStateByChatKey[key]?.pendingApproval?.requestId).toBe('req-1')
+    expect(progressEntry(result.current.progressByAgentMessage['agent-x'])?.status).toBe(
+      'suspended'
+    )
+    expect(
+      progressEntry(result.current.progressByAgentMessage['agent-x'])?.suspendedInfo
+    ).toBeDefined()
 
     send.catch(() => undefined)
   })

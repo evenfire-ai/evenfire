@@ -31,10 +31,11 @@ type PendingApprovalLite = RpcPendingApprovalLite & { inputPreview?: ApprovalInp
  *    local `SEND_STARTED` (stale `snapshotEpoch`) is dropped; and an idle/parity
  *    snapshot never downgrades a live in-flight phase (mirrors
  *    `mergeSeededSessionStates`). `epoch` still exists for THIS rule (bumped on
- *    every `SEND_STARTED`, compared against `snapshotEpoch`). A denial is
- *    terminal: once that decision is recorded, an idle snapshot settles the
- *    phase, and a later live snapshot of the same request cannot restore the
- *    gate.
+ *    every `SEND_STARTED`, compared against `snapshotEpoch`). An idle snapshot
+ *    settles an in-flight phase only after the host has confirmed the approve
+ *    or deny, and only when the read started after that confirmation. A live
+ *    snapshot from before that confirmation cannot put the badge back, and a
+ *    confirmed denial ignores a later live snapshot of the same request.
  *  - R3 approval decisions: only `server`/`stream` sources set
  *    `awaiting_approval`; a local `APPROVAL_DECIDED` optimistically moves to
  *    `processing`; a following `APPROVAL_DECISION_FAILED` reverts UNLESS a
@@ -75,13 +76,20 @@ export interface SessionFsmState {
     superseded: boolean
   }
   /**
-   * The request a local approve/deny already closed. Survives the optimistic
-   * `processing` phase, the terminal, and a later idle snapshot so a stale
-   * session poll or a replayed `suspended` cannot reopen that same gate.
-   * Cleared on the next send and on a failed decision that must show the gate
-   * again. The id is projected for the approval card; the outcome is not.
+   * The request a local approve/deny already closed. Set when the user clicks,
+   * before the host answers, so a replay cannot reopen that same gate.
+   * `confirmed` becomes true only after the host accepts the decision.
+   * Cleared on the next send, on a failed decision, and on `STREAM_TERMINAL`.
+   * The id is projected for the approval card; the outcome is not.
    */
-  settledApproval?: { requestId: string; outcome: 'approve' | 'deny' }
+  settledApproval?: { requestId: string; outcome: 'approve' | 'deny'; confirmed: boolean }
+  /**
+   * Bumped when the host confirms an approve or deny. A session read records
+   * the value it saw when the fetch started (`SERVER_SNAPSHOT.approvalConfirmSeq`).
+   * Sidebar seeds omit it. An idle read may end an in-flight phase only when
+   * the two numbers match, so a poll that started before confirmation cannot.
+   */
+  approvalConfirmSeq: number
   /** GAP-N3 dedupe — the last approval for which a notification was emitted.
    *  NOT projected. */
   notified?: { taskId: string; requestId: string }
@@ -92,6 +100,7 @@ export const initialSessionFsmState: SessionFsmState = {
   epoch: 0,
   syncing: false,
   unreadTerminal: false,
+  approvalConfirmSeq: 0,
 }
 
 export type SessionFsmEvent =
@@ -116,8 +125,15 @@ export type SessionFsmEvent =
       tokens?: SessionTokensLite
       /** The epoch captured when the reconcile fetch STARTED (R2). */
       snapshotEpoch?: number
+      /**
+       * `approvalConfirmSeq` captured when this read started. Absent on sidebar
+       * seeds. Compared with the FSM value so a pre-confirmation read cannot
+       * settle an in-flight phase.
+       */
+      approvalConfirmSeq?: number
     }
   | { type: 'APPROVAL_DECIDED'; taskId: string; requestId: string; decision: 'approve' | 'deny' }
+  | { type: 'APPROVAL_HOST_CONFIRMED'; requestId: string }
   | { type: 'APPROVAL_DECISION_FAILED'; taskId: string; requestId: string }
   | { type: 'RECONCILE_STARTED' }
   | { type: 'RECONCILE_FINISHED' }
@@ -187,6 +203,44 @@ function markDecisionSuperseded(
   return { ...decision, superseded: true }
 }
 
+/**
+ * Whether an idle reconcile may release the live tracker.
+ *
+ * Ack drops the stream without a terminal. That is correct for a zombie whose
+ * server session is already idle, and for a host-confirmed approve or deny
+ * whose idle snapshot was applied. It is wrong while the decision is still in
+ * flight, when the idle read predates confirmation (the phase stays live), and
+ * when a failed decision has already put the gate back: the tracker is the
+ * only source that can repaint the card.
+ */
+export function shouldReleaseResidualTracker(input: {
+  epochUnchanged: boolean
+  hasResidual: boolean
+  phaseBefore: SessionPhase | undefined
+  phaseAfter: SessionPhase | undefined
+  settled: { confirmed: boolean } | undefined
+}): boolean {
+  if (!input.epochUnchanged || !input.hasResidual) return false
+  if (input.settled && !input.settled.confirmed) return false
+  const idleAfter = input.phaseAfter === 'idle' || input.phaseAfter === 'offline'
+  if (
+    input.settled?.confirmed &&
+    !idleAfter &&
+    input.phaseBefore !== 'idle' &&
+    input.phaseBefore !== 'offline'
+  ) {
+    return false
+  }
+  if (
+    !input.settled &&
+    input.phaseBefore === 'awaiting_approval' &&
+    input.phaseAfter === 'awaiting_approval'
+  ) {
+    return false
+  }
+  return true
+}
+
 export function sessionFsmReducer(
   state: SessionFsmState,
   event: SessionFsmEvent
@@ -229,6 +283,9 @@ export function sessionFsmReducer(
       if (isStale(state, event.taskId)) return { state, effects: [] }
       // A replay of the request that was just approved or denied must not reopen
       // the gate in this view or any other that shares the session projection.
+      // The catalog snapshot stack treats a local event as fresh activity unless
+      // this return also sets `discarded: true`. Without that, catalog pages of
+      // this request stay ignored for the catalog lag window.
       if (state.settledApproval?.requestId === event.approval.requestId) {
         return { state, effects: [] }
       }
@@ -292,6 +349,10 @@ export function sessionFsmReducer(
         offlineUnderlying: undefined,
         decision: undefined,
         notified: undefined,
+        // The terminal is the host's own end of this task. A later approval
+        // belongs to the next send, so the closed-request marker does not
+        // outlive it.
+        settledApproval: undefined,
       }
       if (event.status !== 'cancelled' && event.chatVisible === false) {
         if (!state.unreadTerminal) effects.push({ type: 'mark_unread' })
@@ -310,10 +371,20 @@ export function sessionFsmReducer(
         state.phase === 'processing' ||
         state.phase === 'sending' ||
         state.phase === 'awaiting_approval'
-      const denySettled = state.settledApproval?.outcome === 'deny'
-      // The decided request is closed. A poll that still reports it pending was
-      // read before the decision landed; applying it would put the gate and the
-      // running badge back in every open view.
+      const denyConfirmed =
+        state.settledApproval?.outcome === 'deny' && state.settledApproval.confirmed
+      // An idle read settles an in-flight phase only when the host has confirmed
+      // the approve or deny and this read started after that confirmation.
+      // Sidebar seeds omit `approvalConfirmSeq`. A fetch that started on the
+      // click, before the RPC returned, carries the previous sequence and is
+      // dropped, so a failed decision can still restore the card.
+      const hostConfirmedThisRead =
+        state.settledApproval?.confirmed === true &&
+        event.approvalConfirmSeq != null &&
+        event.approvalConfirmSeq === state.approvalConfirmSeq
+      // The click closes the request before the host answers. A poll that still
+      // reports it pending was read too early; applying it would put the gate
+      // and the running badge back in every open view.
       if (
         event.state === 'awaiting_approval' &&
         state.settledApproval &&
@@ -321,16 +392,27 @@ export function sessionFsmReducer(
       ) {
         return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
       }
-      // A denial is terminal on the server (the session is idle). A snapshot that
-      // still says the same task is running or waiting was captured too early.
-      if (denySettled && snapLive) {
+      // A confirmed denial is idle on the server, so a later live page is stale.
+      if (denyConfirmed && snapLive) {
         return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
       }
-      // Parity with mergeSeededSessionStates: an idle/parity snapshot never
-      // downgrades a live in-flight phase (the snapshot may predate the send).
-      // A denial is the exception: the idle read is the terminal state, and
-      // dropping it leaves the running badge up after the stream is released.
-      if (liveInFlight && !snapLive && !denySettled) {
+      // A live page captured before an approve was confirmed must not put an
+      // already-idle badge back into Running. A different pending request, and
+      // a live page captured after the approve, can still be a task running on.
+      const sameSettledRequest =
+        !event.pendingApproval ||
+        event.pendingApproval.requestId === state.settledApproval?.requestId
+      if (
+        state.settledApproval?.confirmed &&
+        state.settledApproval.outcome === 'approve' &&
+        snapLive &&
+        !hostConfirmedThisRead &&
+        sameSettledRequest &&
+        (state.phase === 'idle' || state.phase === 'offline')
+      ) {
+        return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
+      }
+      if (liveInFlight && !snapLive && !hostConfirmedThisRead) {
         return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
       }
       const next: SessionFsmState = {
@@ -361,7 +443,11 @@ export function sessionFsmReducer(
           phase: 'processing',
           activeTaskId: event.taskId,
           pendingApproval: undefined,
-          settledApproval: { requestId: event.requestId, outcome: event.decision },
+          settledApproval: {
+            requestId: event.requestId,
+            outcome: event.decision,
+            confirmed: false,
+          },
           decision: {
             requestId: event.requestId,
             outcome: event.decision,
@@ -370,6 +456,21 @@ export function sessionFsmReducer(
           },
         },
         effects: [{ type: 'schedule_reconcile', reason: 'approval_decided' }],
+      }
+    }
+
+    case 'APPROVAL_HOST_CONFIRMED': {
+      const settled = state.settledApproval
+      if (!settled || settled.requestId !== event.requestId || settled.confirmed) {
+        return { state, effects: [] }
+      }
+      return {
+        state: {
+          ...state,
+          approvalConfirmSeq: state.approvalConfirmSeq + 1,
+          settledApproval: { ...settled, confirmed: true },
+        },
+        effects: [],
       }
     }
 
