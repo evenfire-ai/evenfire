@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net'
 import request from 'supertest'
 import { createApp } from '../../../src/app.js'
 import { config } from '../../../src/config.js'
+import { pool } from '../../../src/db.js'
 import { encodeSlackTargetId } from '../../../src/utils/slackTargetId.js'
 import { type FakeSlackAuthTest, startFakeSlackAuthTest } from '../../helpers/fakeSlackAuthTest.js'
 import { MockGateway } from '../../mockGateway.js'
@@ -22,6 +23,12 @@ const WORKSPACE_ID = 'T0FIXTURE1'
 const BOT_USER_ID = 'U0FIXTUREA'
 const SUCCESS_BODY_FIXTURE = new URL(
   '../../fixtures/verify-signature-slack-success-body.json',
+  import.meta.url
+)
+// The body for the required request when it also sends `opensThread`: the
+// reader's producer contract test reads it as control-api's answer.
+const THREAD_STATE_BODY_FIXTURE = new URL(
+  '../../fixtures/verify-signature-slack-success-body-thread-state.json',
   import.meta.url
 )
 const NO_IDENTITY_BODY_FIXTURE = new URL(
@@ -514,6 +521,50 @@ describe('verify-signature reads the target bot identity with auth.test when req
       expect(authTestRequests()).toHaveLength(authTestCalls)
     }
   )
+
+  // The reader sends the required request fixture with `opensThread: false` (a
+  // text approval command never opens a thread; the reader's producer contract
+  // test asserts that request). The route then reads the thread state and
+  // answers it: the reader's contract test reads this file as control-api's answer.
+  it('the required request with opensThread is answered with its thread-state success body', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
+    const query = vi.mocked(pool.query)
+    query.mockReset()
+    // No participation row for this thread: the state is `none`.
+    query.mockResolvedValue({ rows: [] } as never)
+    const fixture = JSON.parse(readFileSync(REQUIRED_REQUEST_FIXTURE, 'utf8')) as Record<
+      string,
+      unknown
+    >
+    const rawBody = Buffer.from(String(fixture.rawBodyBase64), 'base64')
+    const timestamp = `${Math.floor(Date.now() / 1000)}`
+
+    const res = await request(app)
+      .post(
+        `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+          targetId
+        )}/verify-signature`
+      )
+      .set('authorization', `Bearer ${READER_TOKEN}`)
+      .set('x-service-token', 'workflow-approval-reader')
+      .send({
+        ...fixture,
+        timestamp,
+        signature: slackSignature(SIGNING_SECRET, timestamp, rawBody),
+        opensThread: false,
+      })
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(JSON.parse(readFileSync(THREAD_STATE_BODY_FIXTURE, 'utf8')))
+    // Witness: the state came from one read of the participation table, and a
+    // command that mentions only this bot inserts no row (K-1).
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(String(query.mock.calls[0]![0])).toMatch(
+      /SELECT communication_channel_ref[\s\S]*FROM communication_channel_thread_participation/
+    )
+    expect(authTestRequests()).toHaveLength(1)
+  })
 
   it("a request without botIdentity is the dev reader's", async () => {
     const targetId = await seedSlackTarget(gateway)
