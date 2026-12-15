@@ -117,6 +117,38 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     expect(mocks.showToast).toHaveBeenCalledWith('Identity removed.', { tone: 'success' })
   })
 
+  it('disables the identity actions while the delete is in flight', async () => {
+    let finishDelete!: () => void
+    mocks.apiGet
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, otherWorkspaceIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [otherWorkspaceIdentity] })
+    mocks.apiSend.mockImplementationOnce(
+      () => new Promise<void>(resolve => (finishDelete = () => resolve()))
+    )
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+    await chooseRemove(slackIdentity)
+
+    await waitFor(() => expect(mocks.apiSend).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeDisabled()
+    )
+    expect(
+      screen.getByRole('button', { name: actionsLabel(otherWorkspaceIdentity) })
+    ).toBeDisabled()
+    expect(mocks.apiGet).toHaveBeenCalledTimes(1)
+
+    finishDelete()
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: actionsLabel(otherWorkspaceIdentity) })
+      ).toBeEnabled()
+    )
+    expect(screen.queryByText(slackIdentity.providerWorkspaceId)).not.toBeInTheDocument()
+  })
+
   it('sends no delete when the confirmation is declined', async () => {
     mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity] })
     mocks.confirm.mockResolvedValue(false)
