@@ -26,12 +26,11 @@ FAIL=0
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
 source "$REPO_ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
-FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-build.XXXXXX")" || exit 1
-# build-images.sh derives PROJECT_DIR with a logical `cd && pwd`, and its lease
-# check compares that string with the T2_PROJECT_DIR run_build passes. A TMPDIR
-# with a trailing slash (the macOS default) leaves `//` in the mktemp path, which
-# `pwd` collapses, so the check would refuse every case. Normalize the same way.
-FIXTURE_ROOT="$(cd "$FIXTURE_ROOT" && pwd)" || exit 1
+raw_fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-build.XXXXXX")" || exit 1
+# Canonical path, as minikube-fixture-repo.sh does: run_build passes
+# T2_PROJECT_DIR="$d/repo" and build-images.sh compares it with its own
+# `cd && pwd`, so a raw path with `//` (macOS TMPDIR ends with `/`) is refused.
+FIXTURE_ROOT="$(cd -- "$raw_fixture_root" && pwd -P)" || { rm -rf -- "$raw_fixture_root"; exit 1; }
 verify_host_on_exit() {
   local result=$?
   trap - EXIT
