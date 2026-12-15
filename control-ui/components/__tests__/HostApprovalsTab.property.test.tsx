@@ -482,6 +482,8 @@ type CardOracle = {
   dialog: CardPress | null
   /** Block-creating writes and switch outcomes held while a card save of this view runs. */
   held: Array<{ kind: 'creation'; host: HostObject } | { kind: 'switch'; record: SwitchRecord }>
+  /** Each replacement of the base by this instance's own writes, in order, for the pins. */
+  applied: Array<{ kind: 'creation' | 'switch'; generation: number | undefined; step: number }>
 }
 
 type CardSaveRecord = {
@@ -1583,6 +1585,7 @@ function newCardOracle(): CardOracle {
     unblocked: new Set(),
     dialog: null,
     held: [],
+    applied: [],
   }
 }
 
@@ -2192,7 +2195,8 @@ function applyCardCreation(w: World, view: View, host: HostObject): void {
   if (stored && Object.hasOwn(stored, 'defaultPolicy')) block.defaultPolicy = stored.defaultPolicy
   else delete block.defaultPolicy
   view.card.base = { ...base, block, exists: true, generation: generationOfHost(host) }
-  count(w.stats, 'events', 'cardBaseCreation')
+  view.card.applied.push({ kind: 'creation', generation: generationOfHost(host), step: w.step })
+  count(w.stats, 'checks', 'cardBaseCreation')
 }
 
 /**
@@ -2239,7 +2243,8 @@ function applyCardSwitch(w: World, view: View, record: SwitchRecord, host: HostO
       exists: created ? true : base.exists,
       generation: generationOfHost(host),
     }
-    count(w.stats, 'events', 'cardBaseSwitch')
+    view.card.applied.push({ kind: 'switch', generation: generationOfHost(host), step: w.step })
+    count(w.stats, 'checks', 'cardBaseSwitch')
   }
   checkL7(w, record)
 }
@@ -6308,6 +6313,42 @@ const PINS = {
       ? null
       : "no card took its base at generation 1 under a second tab's switch at generation 3, then stopped at the raise guard"
   },
+  // The held path (spec §6.9 step 3, B1 Ruling 39): a per-tool first save
+  // creates the block and this tab's switch writes Manual while a card first
+  // save runs; once that save stops, the creation applies, then the switch.
+  // The card's next Save lands on that base.
+  cardHeldCreationThenSwitch: (w: World) => {
+    const stop = w.cardSaves.find(item => item.outcome?.kind === 'switch_ran')
+    const created = w.saves.find(item => item.press.firstSavePolicy === 'cli_only')
+    const record = w.switches.find(item => item.outcome?.kind === 'saved')
+    const view = stop ? w.views.get(stop.viewId) : undefined
+    const atSettle = view?.card.applied.filter(item => item.step === stop?.settleStep) ?? []
+    const createdAt =
+      created?.outcome?.kind === 'saved' ? generationOfHost(created.outcome.stored) : undefined
+    const switchAt =
+      record?.outcome?.kind === 'saved' ? generationOfHost(record.outcome.stored) : undefined
+    const next = w.cardSaves.find(
+      item => stop !== undefined && item.id > stop.id && item.outcome?.kind === 'saved'
+    )
+    const nextBase = next?.press.base
+    return stop &&
+      created?.settleStep !== undefined &&
+      record?.settleStep !== undefined &&
+      (stop.settleStep ?? 0) > record.settleStep &&
+      createdAt !== undefined &&
+      switchAt !== undefined &&
+      sameJson(atSettle, [
+        { kind: 'creation', generation: createdAt, step: stop.settleStep },
+        { kind: 'switch', generation: switchAt, step: stop.settleStep },
+      ]) &&
+      nextBase?.exists === true &&
+      nextBase.generation === switchAt &&
+      nextBase.block?.modeCeiling === 'manual' &&
+      nextBase.block?.defaultPolicy === 'cli_only' &&
+      cardPuts(w, next as CardSaveRecord).some(put => put.applied)
+      ? null
+      : 'no card save stopped with a held creation and switch, applied in that order, then landed on that base'
+  },
   cardB1d: (w: World) => {
     const record = w.switches.find(
       item => item.outcome?.kind === 'saved' && item.settledInInstance === true
@@ -7231,6 +7272,37 @@ const EXAMPLES: Example[] = [
       new Step(6),
     ],
   ],
+  // The held path (Ruling 39): on an agent with no approval settings the
+  // card's first save is confirmed and its read is held; the per-tool section
+  // saves a first save with "Nobody (Desktop only)", which creates the block;
+  // this tab's switch then writes Manual. The card's read is released: the
+  // save stops at the switch check, then the held creation and the held
+  // switch apply, in that order. The card's next Save lands on that base.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 49,
+      pin: 'cardHeldCreationThenSwitch',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'policy', policy: 'channel_users' }], false),
+      new ArmFault('alpha', 'read', 'hold'),
+      new CardConfirm(),
+      new Step(1),
+      new PerToolFirstSave('cli_only', 1),
+      new UntilSettled(16),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new ReleaseHold(),
+      new Step(8),
+      new CardSave(),
+      new Step(8),
+    ],
+  ],
   // B1d (U4), L7: this tab's switch saves Manual while the card is in Edit
   // with a raise; the draft's highest mode becomes Manual, and the next Save
   // sends Manual.
@@ -7539,6 +7611,8 @@ const CARD_CHECKS: readonly string[] = [
   'S13emptyShown',
   'L6',
   'L7',
+  'cardBaseCreation',
+  'cardBaseSwitch',
 ]
 
 const SEED = Number(process.env.APPROVAL_MODEL_SEED ?? Date.now() % 2_147_483_647)
