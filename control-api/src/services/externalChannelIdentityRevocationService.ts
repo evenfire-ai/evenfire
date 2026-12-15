@@ -11,18 +11,18 @@ import { pool, withTransaction } from '../db.js'
 
 export type ExternalChannelIdentityWithoutAccount = {
   id: string
-  medium: 'slack' | 'teams'
-  /** The Slack workspace or Teams tenant of the identity's key. */
+  medium: 'slack'
+  /** The Slack workspace of the identity's key. */
   providerWorkspaceId: string
   /** ISO 8601 timestamp of the identity's creation. */
   createdAt: string
 }
 
 /**
- * The user's active identities that no active account row of the same key
- * stands for. An account row carries the key of a Slack identity in
- * (`provider_workspace_id`, `provider_user_id`); no account column carries the
- * key of a Teams identity, so no Teams account row excludes one.
+ * The user's active Slack identities that no active account row of the same
+ * key stands for. An account row carries the key of a Slack identity in
+ * (`provider_workspace_id`, `provider_user_id`). Teams identities are not
+ * listed: no account column carries their key.
  */
 export async function listActiveIdentitiesWithoutAccount(
   userId: string
@@ -34,17 +34,15 @@ export async function listActiveIdentitiesWithoutAccount(
             identity.created_at AS "createdAt"
        FROM external_channel_identities identity
       WHERE identity.user_id = $1
+        AND identity.medium = 'slack'
         AND identity.disabled_at IS NULL
-        AND NOT (
-          identity.medium = 'slack'
-          AND EXISTS (
-            SELECT 1
-              FROM workflow_approval_medium_accounts account
-             WHERE account.medium = 'slack'
-               AND account.provider_workspace_id = identity.provider_scope_id
-               AND account.provider_user_id = identity.provider_account_id
-               AND account.disabled_at IS NULL
-          )
+        AND NOT EXISTS (
+          SELECT 1
+            FROM workflow_approval_medium_accounts account
+           WHERE account.medium = 'slack'
+             AND account.provider_workspace_id = identity.provider_scope_id
+             AND account.provider_user_id = identity.provider_account_id
+             AND account.disabled_at IS NULL
         )
       ORDER BY identity.created_at, identity.id`,
     [userId]
@@ -52,7 +50,7 @@ export async function listActiveIdentitiesWithoutAccount(
   return (
     result.rows as Array<{
       id: string
-      medium: 'slack' | 'teams'
+      medium: 'slack'
       providerWorkspaceId: string
       createdAt: Date
     }>

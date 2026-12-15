@@ -370,6 +370,27 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ).resolves.toBe(true)
       await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toEqual([])
     })
+
+    it('a list holds only Slack identities; an active Teams identity of the person is not listed', async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'teams', 'tenant-fixture-1', 'teams-user-fixture-1', 'code')`,
+        [ana]
+      )
+      expect((await identities()).filter(row => row.active)).toHaveLength(2)
+
+      // The Slack identity in the same answer is the witness that the list was read.
+      await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toMatchObject([
+        { id: identityId, medium: 'slack' },
+      ])
+      const listed = await request(adminApp())
+        .get(`/admin/users/${ana}/workflow-approval-mediums`)
+        .expect(200)
+      expect(listed.body.identities).toMatchObject([{ id: identityId, medium: 'slack' }])
+      expect(listed.body.identities).toHaveLength(1)
+    })
   })
 
   describe('delete by identity id', () => {
