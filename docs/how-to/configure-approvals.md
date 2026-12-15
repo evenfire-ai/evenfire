@@ -610,10 +610,11 @@ the draft:
   value the card does not know, its listed people are blocked, or no one is
   listed.
 
-In the read view, under **Only listed people**, each channel's line is
-followed by `Listed: <IDs>`. A Desktop or email chat keeps the mode it chose
-when a change lowers it, so a chat that chose a higher mode earlier runs at it
-again as soon as the settings allow it.
+In the read view, under **Only listed people**, the line of each channel
+with listed people is followed by `Listed: <IDs>`; for email it adds
+`Anyone who can send mail as this address counts.` A Desktop or email chat
+keeps the mode it chose when a change lowers it, so a chat that chose a
+higher mode earlier runs at it again as soon as the settings allow it.
 
 **Saving.** A change that lets some chat run at a higher mode opens **Confirm
 looser approval**. It lists each kind of chat that rises, with its **Now** and
