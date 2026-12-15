@@ -3131,7 +3131,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
-      it('D5s a switch run that ends while the save runs leaves the card as it was; the rule applies once the save has settled, in Edit', async () => {
+      it('U24s D5s a switch run that ends while the save runs leaves the card as it was; the rule applies once the save has settled, in Edit', async () => {
         const { fake, tab } = await showTab({ modeCeiling: 'manual' })
         openEdit()
         fireEvent.click(radio('Auto'))
