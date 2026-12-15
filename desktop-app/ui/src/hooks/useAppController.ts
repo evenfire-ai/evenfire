@@ -1269,9 +1269,6 @@ export function useAppController() {
     ) => {
       if (!agentName) return
       const targetChatId = String(options.chatId || '').trim()
-      if (!targetChatId && options.wake !== false) {
-        void hostWakeStore.requestWake(agentName, { reason: 'intent' })
-      }
       // Fast path — ONLY when we are already on the chat route. `switchToChat`
       // sets the active chat imperatively and leaves no pending selection behind,
       // which is safe exactly while the agent-selection effect
@@ -1333,6 +1330,10 @@ export function useAppController() {
         if (options.workspaceTabId && !prepared) return
       } else if (options.keepNavItem && targetChatId) {
         nav.rememberDrawerChatBinding(agentName, targetChatId)
+      }
+      // After the blank-tab guard: a selection it drops opens no host to wake.
+      if (!targetChatId && options.wake !== false) {
+        void hostWakeStore.requestWake(agentName, { reason: 'intent' })
       }
       const pendingSelectionOptions: {
         selectLatest: boolean
