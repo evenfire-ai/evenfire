@@ -14,7 +14,7 @@
  *   src/gfsRuntime.ts:49-50 puts the GfsDownloadStore and the
  *   ScopedWorkspaceProvider on one Host root; the store is available once its
  *   `initialize()` succeeds;
- * - src/agent/stateMachine.ts:1622-1643 (`createTaskExecutor`) resolves the
+ * - src/agent/stateMachine.ts:1909-1951 (`createTaskExecutor`) resolves the
  *   task's caller root with `resolveCallerRootBinding` when there is a store,
  *   and passes `gfsDownloadStore` and `gfsCallerWorkspacePath`;
  * - taskExecutor.ts:2529-2548 builds `gfsManagedWorkspaceExecution` and
@@ -507,7 +507,7 @@ async function registerDesktopToolsChecked(registry: NativeToolRegistry): Promis
   }
 }
 
-/** The task's caller root, as stateMachine.ts:1622-1625 resolves it for a Host with a store. */
+/** The task's caller root, as stateMachine.ts:1919-1921 resolves it for a Host with a store. */
 function callerRoot(runtime: GfsRuntimeFixture, message: IncomingMessage): string {
   const binding = resolveCallerRootBinding(runtime.provider, message)
   if (!binding.root) throw new Error(`caller root not resolved: ${binding.failureCode}`)
@@ -528,7 +528,7 @@ async function buildChatRegistry(
   runtime: GfsRuntimeFixture
 ): Promise<BuiltRegistry> {
   const message = chatMessage(task.inputs.channelType, task.sender, attachment)
-  // TaskExecutorDeps (stateMachine.ts:1622-1643): the store, the caller root
+  // TaskExecutorDeps (stateMachine.ts:1944-1952): the store, the caller root
   // (resolved only for a Host with a store; a failed binding passes none), and
   // the Host approval block.
   const store =
