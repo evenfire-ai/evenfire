@@ -580,24 +580,27 @@ async function readStatelessSessionIds(
   }, HOST_REF)
 }
 
-// rpc-proxy's availability answers for a read that reaches a cold host, as the
-// main-process RpcProxyClient projects them for listSessions/getHostModels
-// (`<op> failed (<status>): <body excerpt>`): the held read's 503
-// `{code:'host_waking'|'host_draining'}`, and the pre-wake 502
-// `{error:'Upstream host unavailable'}` / 504 `{error:'Gateway Timeout'}` of a
-// read that arrives before any wake it could ride (respondUpstreamUnavailable).
-const HOST_AVAILABILITY_REJECTION =
-  /\((?:502|503|504)\): \{"(?:code":"host_(?:waking|draining)"|error":"(?:Upstream host unavailable|Gateway Timeout)")/
+// rpc-proxy's answers to a read that reaches a cold host, as the main-process
+// RpcProxyClient projects them (`<op> failed (<status>): <body excerpt>`).
+// A wake-capable read (listSessions carries host:wake:write) holds until the
+// host is up or the hold deadline answers the structured 503 host_waking.
+const HOST_WAKING_REJECTION = /\(503\): \{"code":"host_waking"/
+// The chat-less model list deliberately carries no wake scope (it loads on
+// mount and focus, which are not gestures that may wake the host). Before any
+// wake entry exists rpc-proxy answers it with the pre-wake 502
+// (respondUpstreamUnavailable); riding an existing hold it gets the 503.
+const NO_WAKE_READ_REJECTION = /\(502\): \{"error":"Upstream host unavailable"\}/
 
-// A read during a cold wake either succeeds or gets one of those answers; null
-// is success. A 401/403 or any other error is not an availability answer.
-function isColdReadOutcome(error: string | null): boolean {
-  return error === null || HOST_AVAILABILITY_REJECTION.test(error)
+// A read during a cold wake succeeds or gets the answer its scopes allow; null
+// is success. A 401/403 or any other error fails the burst.
+function isColdReadOutcome(error: string | null, wakeCapable: boolean): boolean {
+  if (error === null || HOST_WAKING_REJECTION.test(error)) return true
+  return !wakeCapable && NO_WAKE_READ_REJECTION.test(error)
 }
 
-// Loads the host-level model list through the wake-capable RPC (`GET …/models`,
-// now `host:session:read` + `host:wake:write`). A structured error surfaces a
-// wake 403; a `null` model list is a legitimate compat outcome, not a failure.
+// Loads the host-level model list with no chat (`GET …/models`, observation
+// scope `host:session:read`, no wake scope). A structured error surfaces a 403;
+// a `null` model list is a legitimate compat outcome, not a failure.
 async function probeStatelessHostModels(
   appPage: import('@playwright/test').Page
 ): Promise<{ error: string | null; modelCount: number | null }> {
@@ -868,7 +871,7 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   const markerA = `WAKE_S4_A_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerA}`)
   // FOUR concurrent ops as the first touch against the (now re-suspended) host: the
-  // authoritative wake (wakeHost) + the two wake-scoped reads + the send. Keep
+  // authoritative wake (wakeHost) + the session and model reads + the send. Keep
   // the click LAST so the explicit wake and reads race the send's own
   // server-side reactive wake (rpc-proxy wake-and-hold) — a strictly harder
   // exercise of the coordinator dedup (the Desktop mirror of bash Test 6). The
@@ -880,16 +883,16 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
     probeStatelessHostModels(appPage),
     sendButton.click(),
   ])
-  // A read of the cold burst can reach the proxy before any wake it could ride,
-  // or outlast the wake hold: rpc-proxy's availability answer is the contract
-  // then, not a failure. A 403 or any other error still fails the burst, and the
-  // same reads must succeed once the host has answered the send (below).
+  // listSessions may outlast the wake hold (503 host_waking); the chat-less
+  // model list cannot wake the host and may get the pre-wake 502. A 403 or any
+  // other error still fails the burst, and both reads must succeed once the
+  // host has answered the send (below).
   expect(
-    isColdReadOutcome(sessionsDuringColdWake.error),
+    isColdReadOutcome(sessionsDuringColdWake.error, true),
     `[stateless-wake] concurrent listSessions during the COLD wake must not 403/fail — ${sessionsDuringColdWake.error}`
   ).toBe(true)
   expect(
-    isColdReadOutcome(modelsDuringColdWake.error),
+    isColdReadOutcome(modelsDuringColdWake.error, false),
     `[stateless-wake] concurrent getHostModels during the COLD wake must not 403/fail — ${modelsDuringColdWake.error}`
   ).toBe(true)
 
@@ -1002,7 +1005,7 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   await openExistingSession(appPage, titleB, chatIdB)
 
   // SF3 — the model list must be genuinely usable, not merely "did not 403".
-  // Assert a positive model count over the wake-capable RPC AND drive the visible
+  // Assert a positive model count over the model-list RPC AND drive the visible
   // model picker to prove selectable options render.
   const modelsWarm = await probeStatelessHostModels(appPage)
   expect(
