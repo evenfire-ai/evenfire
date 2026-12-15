@@ -447,6 +447,40 @@ test('listWorkflowApprovalMediumsAndIdentities refuses a list without identities
   }
 })
 
+test('listWorkflowApprovalMediumsAndIdentities refuses a list without accounts', async () => {
+  const previousFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response(JSON.stringify({ identities: [] }), { status: 200 })
+  }) as typeof fetch
+  try {
+    await assert.rejects(listWorkflowApprovalMediumsAndIdentities(), {
+      message: 'Approval channel accounts were not returned',
+    })
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('listWorkflowApprovalMediumsAndIdentities refuses an empty answer', async () => {
+  const previousFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response('', { status: 200 })
+  }) as typeof fetch
+  try {
+    await assert.rejects(listWorkflowApprovalMediumsAndIdentities(), {
+      message: 'Approval channel accounts were not returned',
+    })
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
 test('removeWorkflowApprovalMediumIdentity deletes the identity by its encoded id', async () => {
   const previousFetch = globalThis.fetch
   const requests: Array<{ url: string; init?: RequestInit }> = []

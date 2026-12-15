@@ -267,22 +267,28 @@ export async function listWorkflowApprovalMediums(
 
 /**
  * One read of the person's list: the active accounts and the linked identities
- * that have no conversation. A response without an `identities` array is a
- * contract failure and is thrown, not read as an empty list.
+ * that have no conversation. The answer always carries both an `items` array
+ * and an `identities` array; a response without either one (an empty body
+ * included) is a contract failure and is thrown, not read as an empty list.
  */
 export async function listWorkflowApprovalMediumsAndIdentities(): Promise<{
   accounts: WorkflowApprovalMediumAccount[]
   identities: WorkflowApprovalMediumIdentity[]
 }> {
-  const response = (await apiGet('/api/v1/workflow-approval-mediums', {})) as {
-    items?: WorkflowApprovalMediumAccount[]
-    identities?: WorkflowApprovalMediumIdentity[]
+  const response = (await apiGet('/api/v1/workflow-approval-mediums', {})) as
+    | {
+        items?: WorkflowApprovalMediumAccount[]
+        identities?: WorkflowApprovalMediumIdentity[]
+      }
+    | undefined
+  if (!Array.isArray(response?.items)) {
+    throw new Error('Approval channel accounts were not returned')
   }
   if (!Array.isArray(response.identities)) {
     throw new Error('Linked identities were not returned')
   }
   return {
-    accounts: Array.isArray(response.items) ? response.items : [],
+    accounts: response.items,
     identities: response.identities,
   }
 }
