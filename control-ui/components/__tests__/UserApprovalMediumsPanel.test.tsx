@@ -33,10 +33,12 @@ const slackIdentity = {
   providerWorkspaceId: 'TFIXTURE01',
   createdAt: '2026-01-02T10:00:00.000Z',
 }
-const teamsIdentity = {
+// The only identity writer inserts Slack identities with UUID ids; the second identity is a
+// Slack identity of another workspace.
+const otherWorkspaceIdentity = {
   id: '00000000-0000-4000-8000-000000000002',
-  medium: 'teams' as const,
-  providerWorkspaceId: 'tenant-fixture-1',
+  medium: 'slack' as const,
+  providerWorkspaceId: 'TFIXTURE02',
   createdAt: '2026-02-03T10:00:00.000Z',
 }
 
@@ -70,13 +72,16 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
   })
 
   it('lists each identity with its medium, workspace and creation date', async () => {
-    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity, teamsIdentity] })
+    mocks.apiGet.mockResolvedValue({
+      items: [],
+      identities: [slackIdentity, otherWorkspaceIdentity],
+    })
 
     renderPanel()
 
     expect(await screen.findByText(SECTION_TITLE)).toBeInTheDocument()
     expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
-    for (const identity of [slackIdentity, teamsIdentity]) {
+    for (const identity of [slackIdentity, otherWorkspaceIdentity]) {
       const row = within(rowOf(identity.providerWorkspaceId))
       expect(row.getByText(identity.medium)).toBeInTheDocument()
       expect(row.getByText(new Date(identity.createdAt).toLocaleDateString())).toBeInTheDocument()
@@ -87,8 +92,8 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
 
   it('removes an identity through the identity delete of the user in the path and reloads', async () => {
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, teamsIdentity] })
-      .mockResolvedValueOnce({ items: [], identities: [teamsIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, otherWorkspaceIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [otherWorkspaceIdentity] })
     mocks.apiSend.mockResolvedValue(undefined)
     mocks.confirm.mockResolvedValue(true)
 
@@ -108,7 +113,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     await waitFor(() =>
       expect(screen.queryByText(slackIdentity.providerWorkspaceId)).not.toBeInTheDocument()
     )
-    expect(screen.getByText(teamsIdentity.providerWorkspaceId)).toBeInTheDocument()
+    expect(screen.getByText(otherWorkspaceIdentity.providerWorkspaceId)).toBeInTheDocument()
     expect(mocks.showToast).toHaveBeenCalledWith('Identity removed.', { tone: 'success' })
   })
 
