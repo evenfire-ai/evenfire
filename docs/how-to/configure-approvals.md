@@ -309,7 +309,8 @@ entry must equal the ID the channel reports:
 
 - Telegram: the numeric Telegram user ID, not the `@` username. A
   CommunicationChannel that filters Telegram senders lists the same IDs in
-  `spec.telegram[].userIds`.
+  `spec.telegram[].userIds` (see
+  [Connect Telegram](connect-telegram.md#any-cluster-crd-path)).
 - Slack: the Slack user ID, the member ID that starts with `U` or `W`. When a
   person confirms a Slack conversation, control-api adds their ID to the
   CommunicationChannel's `spec.slack[].userIds` (see
