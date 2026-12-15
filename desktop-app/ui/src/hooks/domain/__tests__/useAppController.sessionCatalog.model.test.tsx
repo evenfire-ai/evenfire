@@ -4307,8 +4307,9 @@ describe('session lists — reference model (F4d2)', () => {
       expect(witnessed.get('L-F1 past grace') ?? 0).toBeGreaterThan(0)
       expect(witnessed.get('renamePending') ?? 0).toBeGreaterThan(0)
       expect(witnessed.get('remoteListLocal') ?? 0).toBeGreaterThan(0)
-      expect(witnessed.get('catalog-proven chats judged') ?? 0).toBeGreaterThan(0)
-      expect(witnessed.get('proven mark on disk') ?? 0).toBeGreaterThan(0)
+      // A chat the catalog proves is too rare in this mix to require here (one
+      // run in a hundred reached it, and any change upstream of the walk moves
+      // it); the dedicated test below requires both of its witnesses.
       expect(witnessed.get('T-R1 rows checked') ?? 0).toBeGreaterThan(0)
     }
   }, 600_000)
