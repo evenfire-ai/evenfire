@@ -209,15 +209,17 @@ export async function resolveExternalChannelSender(
       })
       switch (link.kind) {
         case 'linked':
-          log.info(
-            {
-              communicationChannelRef: channel.ref,
-              userId: matchedUserId,
-              providerScopeId: key.providerScopeId,
-              providerAccountId: key.providerAccountId,
-            },
-            'slack email link created'
-          )
+          if (link.created) {
+            log.info(
+              {
+                communicationChannelRef: channel.ref,
+                userId: matchedUserId,
+                providerScopeId: key.providerScopeId,
+                providerAccountId: key.providerAccountId,
+              },
+              'slack email link created'
+            )
+          }
           return { ok: true, userId: matchedUserId }
         case 'held':
           return finishResolve(input, deps, link.userId, null)
@@ -553,7 +555,10 @@ export async function readSlackChannelBotToken(
   return Buffer.from(encoded, 'base64').toString('utf8').trim() || null
 }
 
-type EmailLinkResult = { kind: 'linked' } | { kind: 'held'; userId: string } | { kind: 'refused' }
+type EmailLinkResult =
+  | { kind: 'linked'; created: boolean }
+  | { kind: 'held'; userId: string }
+  | { kind: 'refused' }
 
 /**
  * Thrown inside the match transaction to roll it back when the key has an
@@ -640,7 +645,7 @@ async function linkIdentityAndAccountByEmail(params: {
         // that row committed before this read: roll back the identity too.
         throw new Error('slack_email_link_account_row_missing')
       }
-      return { kind: 'linked' }
+      return { kind: 'linked', created: inserted }
     })
   } catch (err) {
     if (!(err instanceof EmailLinkKeyUnlinked)) throw err
