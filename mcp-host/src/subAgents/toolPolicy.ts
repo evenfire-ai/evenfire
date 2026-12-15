@@ -238,14 +238,18 @@ export class HelperGeneratorNaming implements Tool {
   joinsAbortSettlement?: Tool['joinsAbortSettlement']
 
   execute(params: Record<string, unknown>, context?: ExecutionContext): Promise<ToolOutput> {
-    // A missing, empty or non-string filename would make the generator fall
-    // back to its own default stem (output, chart, deck, dashboard), a name
-    // every helper shares. `<prefix>output` keeps that fallback per helper.
+    // Generators keep only the last path segment of the filename
+    // (`outputFilename` takes its `path.basename`), so the prefix goes on that
+    // segment: a prefix in front of a folder would be dropped with the folder.
+    // A missing, empty or non-string filename, or one with no last segment,
+    // would make the generator fall back to its own default stem (output,
+    // chart, deck, dashboard), a name every helper shares. `<prefix>output`
+    // keeps that fallback per helper.
     const filename = params.filename
-    const usable = typeof filename === 'string' && filename.length > 0
+    const base = typeof filename === 'string' ? path.basename(filename) : ''
     const renamed = {
       ...params,
-      filename: usable ? this.prefix + filename : `${this.prefix}output`,
+      filename: base.length > 0 ? this.prefix + base : `${this.prefix}output`,
     }
     return this.inner.execute(renamed, context)
   }

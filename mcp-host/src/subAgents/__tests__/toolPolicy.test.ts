@@ -128,10 +128,38 @@ describe('HelperGeneratorNaming', () => {
   })
 
   it.each([
+    ['reports/summary.pdf', 'h2-summary.pdf'],
+    ['./summary.pdf', 'h2-summary.pdf'],
+    ['a/b/c/summary.pdf', 'h2-summary.pdf'],
+  ])(
+    'prefixes the last segment of %s, so the prefix survives outputFilename',
+    async (requested, expected) => {
+      const execute = vi.fn(async () => ({ content: 'ok', duration_ms: 0, is_error: false }))
+      const inner = {
+        name: () => 'clerum__generate_pdf',
+        description: () => 'd',
+        parametersSchema: () => ({}),
+        requiresSanitization: () => false,
+        requiresApproval: () => false,
+        execute,
+      } as unknown as Tool
+      await new HelperGeneratorNaming(inner, 'h2-').execute({ filename: requested })
+      const passed = (execute.mock.calls[0] as unknown as [{ filename: string }])[0].filename
+      expect(passed).toBe(expected)
+      // What the generator writes: the prefix is still there, and differs per helper.
+      expect(outputFilename(passed, 'pdf', 'output')).toBe(expected)
+      expect(outputFilename(passed, 'pdf', 'output')).not.toBe(
+        outputFilename(requested, 'pdf', 'output')
+      )
+    }
+  )
+
+  it.each([
     ['missing', undefined, false],
     ['empty', '', true],
     ['a number', 42, true],
     ['null', null, true],
+    ['a bare slash', '/', true],
   ])('gives a %s filename the prefixed fallback', async (_label, value, present) => {
     const execute = vi.fn(async () => ({ content: 'ok', duration_ms: 0, is_error: false }))
     const inner = {

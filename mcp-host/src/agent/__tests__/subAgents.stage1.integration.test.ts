@@ -1816,6 +1816,55 @@ describe('helper sub-agents stage 1', () => {
     ).toEqual(['h1-report.pdf', 'h2-report.pdf'])
   })
 
+  it('[26] two helpers generate reports/summary.pdf: h1-summary.pdf and h2-summary.pdf, each with its own bytes, both reach the reply', async () => {
+    const pdf = (id: string, title: string): ToolCall[] => [
+      {
+        id,
+        name: 'clerum__generate_pdf',
+        arguments: { filename: 'reports/summary.pdf', title, body: `# ${title}\n\nFixture body.` },
+      },
+    ]
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      script: {
+        parent: [
+          spawnCall([
+            { task: 'HK-s1 write the summary', label: 's1' },
+            { task: 'HK-s2 write the summary', label: 's2' },
+          ]),
+          'two summaries',
+        ],
+        helpers: {
+          'HK-s1': [pdf('same-pdf', 'First'), 'first summary'],
+          'HK-s2': [pdf('same-pdf', 'Second'), 'second summary'],
+        },
+      },
+    })
+    await harness.runTurn()
+    const results = harness.spawnResult().results
+    expect(results.map(r => r.files)).toEqual([['h1-summary.pdf'], ['h2-summary.pdf']])
+    expect(harness.replies).toEqual(['two summaries'])
+    const attached = [...harness.replyAttachments[0]].sort((a, b) =>
+      String(a.filename).localeCompare(String(b.filename))
+    )
+    expect(attached.map(a => a.filename)).toEqual(['h1-summary.pdf', 'h2-summary.pdf'])
+    // Each helper's attachment holds its own file, not the sibling's.
+    expect(attached[0]!.dataBase64).not.toBe(attached[1]!.dataBase64)
+    const outputs = path.join(
+      harness.workspaceProvider.forSource({ sender: HARNESS_SENDER, channelType: 'rpc' } as never)
+        .userRootPath,
+      CALLER_OUTPUTS_DIR
+    )
+    const onDisk = fs.existsSync(outputs) ? fs.readdirSync(outputs, { recursive: true }) : []
+    expect(
+      onDisk
+        .map(String)
+        .filter(name => name.endsWith('summary.pdf'))
+        .sort()
+    ).toEqual(['h1-summary.pdf', 'h2-summary.pdf'])
+  })
+
   it('[27] helper usage recorded on the parent with source_kind/user/team, not unknown', async () => {
     const helperUsage = { input_tokens: 1234, output_tokens: 56, total_tokens: 1290 }
     harness = createSubAgentHarness({
