@@ -919,15 +919,19 @@ describe('routes/resources', () => {
     }
 
     it('accepts a valid tools map on PUT', async () => {
-      const { app } = makeApp()
+      const { app, gateway } = makeApp()
       await request(app)
         .post('/admin/hosts')
         .send({ metadata: { name: 'host-x' }, spec: { contextRef: 'c1' } })
         .expect(201)
+      const current = (await gateway.getResource('hosts', 'host-x', config.hostsNamespace)) as {
+        metadata: { resourceVersion: string }
+      }
 
       await request(app)
         .put('/admin/hosts/host-x')
         .send({
+          metadata: { resourceVersion: current.metadata.resourceVersion },
           spec: {
             contextRef: 'c1',
             approval: {
@@ -985,15 +989,19 @@ describe('routes/resources', () => {
     })
 
     it('passes through when tools is absent but approval is present', async () => {
-      const { app } = makeApp()
+      const { app, gateway } = makeApp()
       await request(app)
         .post('/admin/hosts')
         .send({ metadata: { name: 'host-w' }, spec: { contextRef: 'c1' } })
         .expect(201)
+      const current = (await gateway.getResource('hosts', 'host-w', config.hostsNamespace)) as {
+        metadata: { resourceVersion: string }
+      }
 
       await request(app)
         .put('/admin/hosts/host-w')
         .send({
+          metadata: { resourceVersion: current.metadata.resourceVersion },
           spec: {
             approval: {
               defaultPolicy: 'channel_users',
@@ -1078,6 +1086,28 @@ describe('routes/resources', () => {
         .map(call => call.slice(0, 2))
     }
 
+    async function storedHost(gateway: MockGateway, name: string) {
+      return (await gateway.getResource('hosts', name, config.hostsNamespace)) as {
+        metadata: { resourceVersion: string }
+        spec: Record<string, unknown>
+      }
+    }
+
+    async function versionedPut(
+      app: express.Express,
+      gateway: MockGateway,
+      name: string,
+      spec: Record<string, unknown>
+    ) {
+      const current = await storedHost(gateway, name)
+      return request(app)
+        .put(`/admin/hosts/${name}`)
+        .send({ metadata: { resourceVersion: current.metadata.resourceVersion }, spec })
+    }
+
+    // A CommunicationChannel the way control-api stores it: created through the
+    // admin route (empty provider arrays), then confirmed by the Telegram
+    // target-association producer, which appends the conversation entry.
     it('lists channels before the model lock and bounds that list with an abort signal', async () => {
       const gateway = new MockGateway('mcp-server')
       const app = makeApp(gateway)
@@ -1132,9 +1162,36 @@ describe('routes/resources', () => {
       }
     })
 
-    // A CommunicationChannel the way control-api stores it: created through the
-    // admin route (empty provider arrays), then confirmed by the Telegram
-    // target-association producer, which appends the conversation entry.
+    it('a version-less PUT that changes spec.approval is refused, writes nothing, and returns no warnings', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-version' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-version')
+
+      const refused = await request(app)
+        .put('/admin/hosts/agent-version')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(409)
+      expect(refused.body).toEqual({ error: 'conflict', reason: 'approval_requires_version' })
+      expect(refused.body.warnings).toBeUndefined()
+      await expect(storedHost(gateway, 'agent-version')).resolves.toMatchObject({
+        spec: { contextRef: 'c1' },
+      })
+      expect((await storedHost(gateway, 'agent-version')).spec.approval).toBeUndefined()
+
+      const accepted = await versionedPut(app, gateway, 'agent-version', {
+        contextRef: 'c1',
+        approval: { modeCeiling: 'manual' },
+      })
+      expect(accepted.body.warnings).toEqual([ceilingWarning])
+      expect((await storedHost(gateway, 'agent-version')).spec.approval).toEqual({
+        modeCeiling: 'manual',
+      })
+    })
+
     async function confirmTelegramChannel(
       app: express.Express,
       gateway: MockGateway,
@@ -1200,10 +1257,10 @@ describe('routes/resources', () => {
         .expect(201)
       await confirmTelegramChannel(app, gateway, 'agent-locked')
       update.mockClear()
-      const storedPut = await request(app)
-        .put('/admin/hosts/agent-locked')
-        .send({ spec: { contextRef: 'c1', approval: lockingApproval } })
-        .expect(200)
+      const storedPut = await versionedPut(app, gateway, 'agent-locked', {
+        contextRef: 'c1',
+        approval: lockingApproval,
+      })
       expect(storedPut.body.warnings).toEqual(cappingWarnings)
       expect(hostWrites(update)).toHaveLength(1)
       const storedLocked = (await gateway.getResource(
@@ -1258,10 +1315,10 @@ describe('routes/resources', () => {
           .send({ metadata: { name: hostName }, spec: { contextRef: 'c1' } })
           .expect(201)
         update.mockClear()
-        const updated = await request(app)
-          .put(`/admin/hosts/${hostName}`)
-          .send({ spec: { contextRef: 'c1', approval: lockingApproval } })
-          .expect(200)
+        const updated = await versionedPut(app, gateway, hostName, {
+          contextRef: 'c1',
+          approval: lockingApproval,
+        })
         expect(updated.body.warnings, hostName).toBeUndefined()
         expect(hostWrites(update)).toHaveLength(1)
       }
@@ -1282,10 +1339,10 @@ describe('routes/resources', () => {
         .expect(201)
       await confirmTelegramChannel(app, gateway, 'agent-lowered')
       update.mockClear()
-      const lowered = await request(app)
-        .put('/admin/hosts/agent-lowered')
-        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
-        .expect(200)
+      const lowered = await versionedPut(app, gateway, 'agent-lowered', {
+        contextRef: 'c1',
+        approval: { modeCeiling: 'manual' },
+      })
       expect(lowered.body.warnings).toEqual([ceilingWarning])
       expect(lowered.body.spec.approval).toEqual({ modeCeiling: 'manual' })
       expect(hostWrites(update)).toHaveLength(1)
@@ -1298,10 +1355,10 @@ describe('routes/resources', () => {
 
       // Raising the ceiling, or leaving it as stored, answers no warning.
       for (const modeCeiling of ['manual', 'allow_all']) {
-        const answer = await request(app)
-          .put('/admin/hosts/agent-lowered')
-          .send({ spec: { contextRef: 'c1', approval: { modeCeiling } } })
-          .expect(200)
+        const answer = await versionedPut(app, gateway, 'agent-lowered', {
+          contextRef: 'c1',
+          approval: { modeCeiling },
+        })
         expect(answer.body.warnings, modeCeiling).toBeUndefined()
         expect(answer.body.spec.approval).toEqual({ modeCeiling })
       }
@@ -1344,10 +1401,10 @@ describe('routes/resources', () => {
       // The lower ceiling is the kill switch: only its warning reads the
       // channel list, so a failed list writes it with the unchecked warning.
       gateway.failChannelList = true
-      const res = await request(app)
-        .put('/admin/hosts/agent-list')
-        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
-        .expect(200)
+      const res = await versionedPut(app, gateway, 'agent-list', {
+        contextRef: 'c1',
+        approval: { modeCeiling: 'manual' },
+      })
       expect(res.body.warnings).toEqual([channelsUncheckedWarning])
       expect(res.body.spec.approval).toEqual({ modeCeiling: 'manual' })
       expect(channelLists(list)).toEqual([
@@ -1370,10 +1427,10 @@ describe('routes/resources', () => {
       list.mockClear()
       update.mockClear()
       gateway.failChannelList = false
-      const control = await request(app)
-        .put('/admin/hosts/agent-list-control')
-        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
-        .expect(200)
+      const control = await versionedPut(app, gateway, 'agent-list-control', {
+        contextRef: 'c1',
+        approval: { modeCeiling: 'manual' },
+      })
       expect(control.body.warnings).toEqual([ceilingWarning])
       expect(channelLists(list)).toEqual([
         ['communicationchannels', config.communicationChannelsNamespace],
@@ -1407,10 +1464,10 @@ describe('routes/resources', () => {
         ).spec.approval
 
       gateway.failChannelList = true
-      const updated = await request(app)
-        .put('/admin/hosts/agent-list-policy')
-        .send({ spec: { contextRef: 'c1', approval: cappingApproval } })
-        .expect(200)
+      const updated = await versionedPut(app, gateway, 'agent-list-policy', {
+        contextRef: 'c1',
+        approval: cappingApproval,
+      })
       expect(updated.body.warnings).toEqual([channelsUncheckedWarning, UNCHECKED_POLICY])
       expect(channelLists(list)).toEqual([
         ['communicationchannels', config.communicationChannelsNamespace],
@@ -1425,10 +1482,10 @@ describe('routes/resources', () => {
         ...cappingApproval,
         channels: { telegram: { allowModeChange: false } },
       }
-      const switched = await request(app)
-        .put('/admin/hosts/agent-list-policy')
-        .send({ spec: { contextRef: 'c1', approval: switchedApproval } })
-        .expect(200)
+      const switched = await versionedPut(app, gateway, 'agent-list-policy', {
+        contextRef: 'c1',
+        approval: switchedApproval,
+      })
       expect(switched.body.warnings).toEqual([uncheckedSwitch('telegram', 'Telegram')])
       expect(channelLists(list)).toEqual([
         ['communicationchannels', config.communicationChannelsNamespace],
@@ -1457,10 +1514,10 @@ describe('routes/resources', () => {
       list.mockClear()
       update.mockClear()
       create.mockClear()
-      const controlPut = await request(app)
-        .put('/admin/hosts/agent-list-policy-control')
-        .send({ spec: { contextRef: 'c1', approval: cappingApproval } })
-        .expect(200)
+      const controlPut = await versionedPut(app, gateway, 'agent-list-policy-control', {
+        contextRef: 'c1',
+        approval: cappingApproval,
+      })
       expect(controlPut.body.warnings).toEqual([ceilingWarning, POLICY_WARNING])
       expect(hostWrites(update)).toHaveLength(1)
       const controlPost = await request(app)
@@ -1543,10 +1600,10 @@ describe('routes/resources', () => {
       expect(hostWrites(update)).toHaveLength(0)
 
       // Witness: the correctly spelled key, with no active channel, is written.
-      await request(app)
-        .put('/admin/hosts/agent-typo')
-        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
-        .expect(200)
+      await versionedPut(app, gateway, 'agent-typo', {
+        contextRef: 'c1',
+        approval: { modeCeiling: 'manual' },
+      })
       expect(hostWrites(update)).toHaveLength(1)
       const stored = (await gateway.getResource('hosts', 'agent-typo', config.hostsNamespace)) as {
         spec: Record<string, unknown>
@@ -1579,6 +1636,7 @@ describe('routes/resources', () => {
       const update = vi.spyOn(gateway, 'updateResource')
 
       const currentHost = (await request(app).get('/admin/hosts/agent-ui').expect(200)).body as {
+        metadata: { resourceVersion: string }
         spec: Record<string, unknown>
       }
       const currentApproval = (currentHost.spec?.approval as Record<string, unknown>) ?? {}
@@ -1587,7 +1645,13 @@ describe('routes/resources', () => {
         ...currentHost.spec,
         approval: { ...currentApproval, tools },
       }
-      await request(app).put('/admin/hosts/agent-ui').send({ spec: nextSpec }).expect(200)
+      await request(app)
+        .put('/admin/hosts/agent-ui')
+        .send({
+          metadata: { resourceVersion: currentHost.metadata.resourceVersion },
+          spec: nextSpec,
+        })
+        .expect(200)
       expect(hostWrites(update)).toHaveLength(1)
 
       const stored = (await gateway.getResource('hosts', 'agent-ui', config.hostsNamespace)) as {
@@ -1666,9 +1730,10 @@ describe('routes/resources', () => {
         expect(hostWrites(update)).toHaveLength(1)
         expect(channelLists(lists)).toEqual([])
 
-        const answer = await request(app)
-          .put('/admin/hosts/agent-capped')
-          .send({ spec: { contextRef: 'c1', approval: worse } })
+        const answer = await versionedPut(app, gateway, 'agent-capped', {
+          contextRef: 'c1',
+          approval: worse,
+        })
         expect(answer.status).toBe(200)
         expect(answer.body.warnings).toEqual([warning])
         expect(hostWrites(update)).toHaveLength(2)
