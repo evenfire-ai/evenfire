@@ -61,3 +61,17 @@ export function mentionsOwnBot(text: string, botUserId: string): boolean {
 
 /** A RegExp source that matches a mention of any user, with or without a label. */
 export const SLACK_ANY_MENTION_SOURCE = '<@[A-Z0-9]+(?:\\|[^>]*)?>'
+
+/**
+ * The distinct user ids `text` mentions (`<@ID>` or `<@ID|label>`), in order of first
+ * appearance. `<!here>`, `<!channel>` and user-group mentions (`<!subteam^…>`) are not
+ * user mentions and are not listed.
+ */
+export function mentionedUserIds(text: string): string[] {
+  const ids: string[] = []
+  for (const match of text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g)) {
+    const id = match[1]!
+    if (!ids.includes(id)) ids.push(id)
+  }
+  return ids
+}
