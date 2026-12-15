@@ -2924,7 +2924,11 @@ export class TaskExecutor {
     return { provider: built, providerType: built.getProviderType(), modelName: pair.modelName }
   }
 
-  private approvalModeInputs(conversation: Conversation): ApprovalModeInputs {
+  /**
+   * `signal` cancels this caller's classifier calls on top of the task abort.
+   * The parent loop passes none; a helper passes its own deadline.
+   */
+  private approvalModeInputs(conversation: Conversation, signal?: AbortSignal): ApprovalModeInputs {
     return {
       storedMode: () =>
         requestedApprovalMode(conversation.channel_type ?? undefined, conversation.approval_mode),
@@ -2943,8 +2947,12 @@ export class TaskExecutor {
         return isClassifierAvailable(caller.providerType, caller.modelName, args)
       },
       approvalTools: () => this.approvalSnapshot().effective?.tools,
-      classify: (call, description) => {
+      classify: (call, description, callSignal) => {
         const caller = this.classifierCaller()
+        const extraSignal =
+          signal && callSignal && signal !== callSignal
+            ? AbortSignal.any([signal, callSignal])
+            : (callSignal ?? signal)
         // `setUsageReporter` sets the reporter and the static context
         // together. Without both, usage reporting is not wired, and the call
         // reports nothing rather than billing a placeholder Host.
@@ -2958,6 +2966,7 @@ export class TaskExecutor {
           providerType: caller.providerType,
           modelName: caller.modelName,
           taskSignal: this.abortController.signal,
+          ...(extraSignal ? { signal: extraSignal } : {}),
           usage:
             reporter && staticContext
               ? { reporter, context: this.buildDefaultUsageContext(), staticContext }
