@@ -80,7 +80,7 @@ const CATALOG_OFFLINE_TOAST = 'Chat list is offline. Showing saved chats.'
  *
  * The controller is the SINGLE owner of the lists' state and exposes semantic
  * imperative operations. The few parent-side concerns the CRUD needs
- * (switchToChat, scrollChatToBottom, dispatchSession, clearComposerDraft, the
+ * (switchToChat, scrollChatToBottom, dispatchSession, discardComposerDraft, the
  * live active chat) are injected through a stable `host` ref the parent fills
  * each render.
  */
@@ -135,7 +135,7 @@ export interface ChatListControllerHost {
   clearActiveChat: () => void
   scrollChatToBottom: () => void
   dispatchSession: (chatKey: string, event: SessionFsmEvent) => void
-  clearComposerDraft: (chatId: string) => void
+  discardComposerDraft: (agentRef: string, chatId: string) => void
   getActiveChatId: () => string | null
   /**
    * `${agentRef}:${chatId}` of the active chat, agent and chat read from one
@@ -1547,7 +1547,7 @@ export function useChatListController({
       hideSyncRef.current?.trigger()
       // Storage was mutated: any later exit reports the deletion as done.
       if (!stillOwned()) return 'deleted'
-      host.current?.clearComposerDraft(chatId)
+      host.current?.discardComposerDraft(agentRef, chatId)
       if (result.cleanupPending) {
         host.current?.pushToast(
           'Chat removed. Local transcript cleanup will retry when this team is active.',

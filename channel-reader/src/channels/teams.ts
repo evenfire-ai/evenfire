@@ -285,6 +285,15 @@ export class TeamsAdapter implements ChannelAdapter {
     this.serviceUrlByConversationId.clear()
   }
 
+  /**
+   * True when `connect` set the app id, password and tenant id that every
+   * token request needs; `disconnect` clears them. A wrong but non-empty
+   * secret is not seen here: the token is requested on the first send.
+   */
+  canDeliver(): boolean {
+    return Boolean(this.appId && this.appPassword && this.tenantId)
+  }
+
   rememberConversation(conversationId: string, serviceUrl: string): void {
     const normalizedConversationId = conversationId.trim()
     const normalizedServiceUrl = serviceUrl.trim()

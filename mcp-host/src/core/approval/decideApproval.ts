@@ -1,5 +1,6 @@
 import { type ApprovalMode, FIXED_MODE_CHANNEL_TYPES } from './approvalMode'
 import type { GateCause } from './gateCause'
+import { grantNames } from './nativeApprovalCause'
 import type { ShellVerdict } from './shellClassifier'
 
 export type CellId =
@@ -13,6 +14,7 @@ export type CellId =
   | 'A4'
   | 'A5'
   | 'A6'
+  | 'A9'
   | 'X1'
   | 'X2'
   | 'X3'
@@ -42,10 +44,11 @@ const AUTO_EXACT_CAUSES = new Set<GateCause>([
   'guardrail_ask',
 ])
 
-function toolClass(toolName: string): 'shell' | 'http' | 'cron' | 'other' {
+function toolClass(toolName: string): 'shell' | 'http' | 'cron' | 'git' | 'other' {
   if (toolName === 'shell_exec') return 'shell'
   if (toolName === 'http_request') return 'http'
   if (toolName === 'cron_manage') return 'cron'
+  if (toolName === 'git_read') return 'git'
   return 'other'
 }
 
@@ -53,7 +56,9 @@ function nameGranted(input: {
   toolName: string
   grants: { task: ReadonlySet<string>; always: ReadonlySet<string> }
 }): boolean {
-  return input.grants.task.has(input.toolName) || input.grants.always.has(input.toolName)
+  return grantNames(input.toolName).some(
+    name => input.grants.task.has(name) || input.grants.always.has(name)
+  )
 }
 
 /**
@@ -110,6 +115,12 @@ export function decideApproval(input: {
     autoShell: { wholeTool: boolean; commands: ReadonlySet<string> }
   }
   command?: string
+  /**
+   * For git_read: false when the call returns only names, ids and metadata
+   * (commit messages, authors, dates, sizes). Absent or true means it can
+   * return file content, which cards in auto (A6).
+   */
+  contentRead?: boolean
   classifierAvailable: boolean
   verdict?: ShellVerdict
 }): ModeDecision {
@@ -148,6 +159,15 @@ export function decideApproval(input: {
     return { kind: 'card', cell: 'A5', scope: 'exact_invocation' }
   }
   if (tool === 'http') return { kind: 'run', cell: 'A2' }
+  // git_read runs without a card in auto only when it returns names, ids and
+  // metadata, never file content: content rules keyed on path names cannot
+  // hold against repository state written without approval, so content reads
+  // show their card.
+  if (tool === 'git') {
+    return input.contentRead === false
+      ? { kind: 'run', cell: 'A9' }
+      : { kind: 'card', cell: 'A6', scope: 'exact_invocation' }
+  }
   if (tool === 'other') return { kind: 'card', cell: 'A6', scope: 'exact_invocation' }
 
   const shell = input.grants.autoShell

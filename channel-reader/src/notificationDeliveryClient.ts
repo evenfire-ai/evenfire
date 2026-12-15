@@ -83,6 +83,7 @@ export interface NotificationDeliveryClient {
     medium: NotificationDeliveryMedium
     providerChannelIds: string[]
     providerWorkspaceId?: string | null
+    communicationChannelRef?: string | null
     hostRef: string
     limit: number
   }): Promise<NotificationDelivery[]>

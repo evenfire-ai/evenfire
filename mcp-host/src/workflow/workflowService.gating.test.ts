@@ -478,6 +478,22 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
     )
   })
 
+  it('does not register the workspace upload tools even when the recipe names them', async () => {
+    gfsGate.enabled = true
+    process.env.MCP_HOST_GFS_SCOPES = 'gfs.read,gfs.write'
+
+    const names = await toolNamesExposedToProvider([
+      'clerum__gfs_write',
+      'clerum__gfs_write_from_workspace',
+      'clerum__gfs_create_file_from_workspace',
+    ])
+
+    // A step has no caller root to read from.
+    expect(names).toContain('clerum__gfs_write')
+    expect(names).not.toContain('clerum__gfs_write_from_workspace')
+    expect(names).not.toContain('clerum__gfs_create_file_from_workspace')
+  })
+
   it('does not register a GFS write tool for a read-only runtime credential', async () => {
     gfsGate.enabled = true
     process.env.MCP_HOST_GFS_SCOPES = 'gfs.read'

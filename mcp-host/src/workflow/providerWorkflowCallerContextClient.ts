@@ -52,6 +52,18 @@ function providerIdentityPayload(message: IncomingMessage): Record<string, unkno
   }
 }
 
+/**
+ * `<namespace>/<name>` of the CommunicationChannel in the message's
+ * `providerTarget`, or undefined when either part is missing or blank.
+ */
+function communicationChannelRefOf(message: IncomingMessage): string | undefined {
+  const target = message.providerIdentity?.providerTarget
+  const namespace = target?.communicationChannelNamespace?.trim()
+  const name = target?.communicationChannelName?.trim()
+  if (!namespace || !name) return undefined
+  return `${namespace}/${name}`
+}
+
 export async function resolveProviderWorkflowCallerContext(
   message: IncomingMessage | undefined,
   getEnv: EnvGetter = defaultEnv,
@@ -93,6 +105,7 @@ export async function resolveProviderWorkflowCallerContext(
   // the key (`null` = top-level); an older channel-reader sends only `threadId`.
   const replyThread = message.replyThreadId !== undefined ? message.replyThreadId : message.threadId
   const sourceThreadId = replyThread?.trim()
+  const communicationChannelRef = communicationChannelRefOf(message)
 
   return {
     targetUserId: userId,
@@ -101,6 +114,7 @@ export async function resolveProviderWorkflowCallerContext(
     providerUserId: message.providerIdentity?.providerUserId,
     providerWorkspaceId: message.providerIdentity?.providerWorkspaceId ?? null,
     providerChannelId: message.providerIdentity?.providerChannelId,
+    ...(communicationChannelRef ? { communicationChannelRef } : {}),
     providerEventId: message.providerIdentity?.providerEventId,
     ...(sourceThreadId ? { sourceThreadId } : {}),
     sourceMessageId: message.messageId,

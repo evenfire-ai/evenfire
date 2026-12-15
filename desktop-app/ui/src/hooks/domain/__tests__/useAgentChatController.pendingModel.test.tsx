@@ -8,6 +8,7 @@
  * Harness mirrors `useAgentChatController.crossChat.test.tsx` — a rendered
  * component so the real send path runs — trimmed to a single agent + chat.
  */
+import { useLayoutEffect, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
@@ -15,7 +16,7 @@ import { useAgentChatController } from '@hooks/domain/useAgentChatController'
 import { useToastController } from '@hooks/domain/useToastController'
 import { useChatStore } from '@hooks/useChatStore'
 import { useComposerDraft } from '@hooks/useComposerDraft'
-import { resetComposerDraftStore } from '@lib/composerDraftStore'
+import { resetComposerDraftStore, syncComposerDraftOwners } from '@lib/composerDraftStore'
 import { resetHostModelSelectionStore } from '@lib/hostModelSelectionStore'
 import type { TaskProgressStreamEvent } from '../../../../../src/types'
 import { useHarnessHostAuthority } from './__fixtures__/hostAuthorityHarness'
@@ -29,6 +30,7 @@ function createChatMeta(chatId: string) {
 }
 
 const HOST_DEFAULT_MODEL = 'claude-opus-4-8'
+let blankOwnerSequence = 0
 
 function installClerumHarness() {
   let taskIndex = 0
@@ -139,6 +141,10 @@ function installClerumHarness() {
 }
 
 function AgentChatHarness() {
+  const [blankOwnerId] = useState(() => `pending-model-blank-${++blankOwnerSequence}`)
+  useLayoutEffect(() => {
+    syncComposerDraftOwners([blankOwnerId], [], new Map([[blankOwnerId, 'trader']]))
+  }, [blankOwnerId])
   const hostAuthority = useHarnessHostAuthority()
   const { pushToast } = useToastController()
   const vm = useAgentChatController({
@@ -165,7 +171,11 @@ function AgentChatHarness() {
     decideApprovalFromNotification: vi.fn(async () => undefined),
   })
   // Mirror ComposerPanel/crossChat exactly (the send path reads the draft store).
-  const [draft, setDraft] = useComposerDraft(vm.activeChatId)
+  const [draft, setDraft] = useComposerDraft(
+    vm.activeChatId,
+    'trader',
+    vm.activeChatId ? undefined : blankOwnerId
+  )
 
   return (
     <div>
@@ -179,7 +189,12 @@ function AgentChatHarness() {
       <button type="button" onClick={() => void vm.handleCreateChat()}>
         Create chat
       </button>
-      <button type="button" onClick={() => void vm.handleSendAgentMessage('hello')}>
+      <button
+        type="button"
+        onClick={() =>
+          void vm.handleSendAgentMessage('hello', vm.activeChatId ? undefined : blankOwnerId)
+        }
+      >
         Send message
       </button>
     </div>

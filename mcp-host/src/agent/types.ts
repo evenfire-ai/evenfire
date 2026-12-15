@@ -6,7 +6,7 @@ import type { SingleTurnProvider } from '../llm'
 import type { FailoverEngine } from '../llm/failover/engine'
 import type { FallbackEntry, LlmPolicy } from '../llm/failover/types'
 import { Task } from '../queue/types'
-import type { IncomingMessage } from '../server/types'
+import type { IncomingMessage, ProviderIdentity } from '../server/types'
 
 /**
  * R5 — per-task provider-fallback support injected into the agent (built in
@@ -161,6 +161,11 @@ export interface CronJob {
     channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
     channelId: string
     sender: string
+    /**
+     * The creating task's provider target, so the job's turns derive the
+     * session channel id of their origin's CommunicationChannel.
+     */
+    providerTarget?: ProviderIdentity['providerTarget']
   }
 }
 
