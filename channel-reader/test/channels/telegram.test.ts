@@ -1821,3 +1821,51 @@ describe('TelegramAdapter — edit and send failure contract', () => {
     }
   })
 })
+
+// ── receive log (P05) ──
+
+describe('TelegramAdapter — receive log', () => {
+  it('T-P05-1: logs ids and the text length of a received message, never its text or the username', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter()
+      await adapter.connect({ telegramBotToken: TEST_TOKEN })
+      const handler = getMessageHandler(grammy.instances[0]!)
+      await adapter.fetchMessages('111222', new Set(['123456']), telegramOptions())
+
+      const text = 'fixture message marker: example private words'
+      const username = 'fixture_example_username'
+      handler({
+        from: { id: 123456, username },
+        message: { text, message_id: 42, date: Math.floor(Date.now() / 1000) },
+        chat: { id: 111222, type: 'private' },
+      })
+
+      const lines = logSpy.mock.calls.map(call => call.map(arg => String(arg)).join(' '))
+      expect(lines.filter(line => line.includes('fixture message marker'))).toEqual([])
+      expect(lines.filter(line => line.includes(username))).toEqual([])
+
+      const received = lines
+        .filter(line => line.startsWith('{'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(entry => entry.msg === 'telegram_message_received')
+      expect(received).toEqual([
+        {
+          level: 'info',
+          msg: 'telegram_message_received',
+          chatId: '111222',
+          chatType: 'private',
+          senderId: '123456',
+          textLength: text.length,
+          attachmentCount: 0,
+        },
+      ])
+
+      // Witness: the message itself went through the receive path.
+      const messages = await adapter.fetchMessages('111222', new Set(['123456']), telegramOptions())
+      expect(messages.map(m => m.content)).toEqual([text])
+    } finally {
+      logSpy.mockRestore()
+    }
+  })
+})

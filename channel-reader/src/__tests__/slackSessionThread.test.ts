@@ -305,4 +305,60 @@ describe('Slack reply thread on the mcp-host payload (X110)', () => {
     expect(body.threadId).toBe('1700000000.000100')
     expect(body.replyThreadId).toBe('1700000000.000100')
   })
+
+  // RUN-02, X20 (R160, R196): a press on a root card that has replies carries
+  // the card's own ts as its thread. In a DM with replyInThreads:false that is
+  // not a thread the user wrote in, so the answer stays at the top level. A
+  // channel keeps the inbound thread as before.
+  it('T-S18-1: a button press on a DM root card with replyInThreads:false replies at the top level', async () => {
+    const message = slackMessage(
+      readerWith(false),
+      handoff({
+        providerChannelId: 'D123',
+        providerEventId: 'slack:T123:D123:1700000000.000200',
+        threadTs: '1700000000.000200',
+        slackEventKind: 'block_actions',
+      })
+    )
+    // Witness: the handoff ran as a button click.
+    expect(message.slackEventKind).toBe('block_actions')
+
+    const body = await sentBody(message)
+
+    expect(body.channelId).toBe('D123')
+    expect(body).not.toHaveProperty('threadId')
+    expect(body).toHaveProperty('replyThreadId', null)
+  })
+
+  it('T-S18-2: a button press on a channel root card with replyInThreads:false replies in the card thread', async () => {
+    const message = slackMessage(
+      readerWith(false),
+      handoff({ threadTs: '1700000000.000200', slackEventKind: 'block_actions' })
+    )
+    // Witness: the handoff ran as a button click.
+    expect(message.slackEventKind).toBe('block_actions')
+
+    const body = await sentBody(message)
+
+    expect(body.channelId).toBe('C123')
+    expect(body.threadId).toBe('1700000000.000200')
+    expect(body).toHaveProperty('replyThreadId', '1700000000.000200')
+  })
+
+  it('T-S18-3: a typed DM message whose thread is its own ts, with replyInThreads:false, replies at the top level', async () => {
+    const body = await sentBody(
+      slackMessage(
+        readerWith(false),
+        handoff({
+          providerChannelId: 'D123',
+          providerEventId: 'slack:T123:D123:1700000000.000200',
+          threadTs: '1700000000.000200',
+        })
+      )
+    )
+
+    expect(body.channelId).toBe('D123')
+    expect(body).not.toHaveProperty('threadId')
+    expect(body).toHaveProperty('replyThreadId', null)
+  })
 })

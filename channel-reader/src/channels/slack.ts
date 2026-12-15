@@ -405,11 +405,7 @@ export class SlackAdapter implements ChannelAdapter {
         }
       } while (cursor)
     } catch (error) {
-      console.warn(
-        `[Slack] Failed to resolve channel ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
+      logCaughtError('warn', 'slack_channel_resolve_failed', error, { channelId })
     }
 
     return null
@@ -471,11 +467,7 @@ export class SlackAdapter implements ChannelAdapter {
         ...(title ? { providerChannelTitle: title } : {}),
       }
     } catch (err) {
-      console.warn(
-        `[Slack] Could not read conversation metadata for ${channelId}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      )
+      logCaughtError('warn', 'slack_conversation_metadata_failed', err, { channelId })
       return {}
     }
   }

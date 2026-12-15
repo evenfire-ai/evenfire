@@ -567,6 +567,121 @@ describe('Slack long replies', () => {
         .some(value => value.includes("couldn't finish"))
     ).toBe(true)
   })
+
+  // T-S21-1 (R187, R124, R125, R158): a bubble-mode run whose status message
+  // could not be posted delivers its answer without an edit.
+  describe('a run whose status message could not be posted', () => {
+    type PostOutcome = 'posted' | 'no id' | Error
+    const LONG = `${'review '.repeat(4_500)}end`
+    const SHORT = 'A short answer.'
+
+    /**
+     * A bubble-mode run on a real SlackAdapter: the status post is refused, then
+     * the client answers each later post in turn and posts by default after that.
+     */
+    async function runWithoutStatusMessage(answer: string, postOutcomes: PostOutcome[]) {
+      vi.useFakeTimers()
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const slack = new SlackAdapter()
+      const clientIndex = slackClients.length
+      await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
+      const client = slackClients[clientIndex]!
+      client.chat.postMessage.mockImplementationOnce(async () => {
+        throw slackRefusal('internal_error')
+      })
+      for (const [index, outcome] of postOutcomes.entries()) {
+        client.chat.postMessage.mockImplementationOnce(async () => {
+          if (outcome instanceof Error) throw outcome
+          return outcome === 'posted' ? { ok: true, ts: `1710000002.00000${index}` } : { ok: true }
+        })
+      }
+      const { instance } = reader({ response: answer, adapter: slack as ChannelAdapter })
+      await progressHandle(instance).handleMessageWithProgress(
+        slackMessage('Write an answer'),
+        slack as ChannelAdapter
+      )
+      await vi.advanceTimersByTimeAsync(2_000)
+      const posts = () =>
+        client.chat.postMessage.mock.calls.map(call => {
+          const post = call[0] as { text: string; blocks?: Array<{ text: string }> }
+          return post.blocks?.[0]?.text ?? post.text
+        })
+      return { client, errors, posts }
+    }
+
+    function pieces(answer: string): string[] {
+      return planSlackReply(answer).flatMap(piece =>
+        piece.kind === 'message' ? [piece.markdown] : []
+      )
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('posts every piece of a long answer and edits nothing', async () => {
+      const expected = pieces(LONG)
+      expect(expected).toHaveLength(3)
+
+      const run = await runWithoutStatusMessage(LONG, ['posted', 'posted', 'posted'])
+
+      // The refused status post, then the pieces.
+      expect(run.posts().slice(1)).toEqual(expected)
+      expect(run.posts().slice(1).join('')).toBe(LONG)
+      expect(run.client.chat.update).toHaveBeenCalledTimes(0)
+      expect(jsonLines(run.errors, 'run_start_failed')).toHaveLength(1)
+      expect(jsonLines(run.errors, 'status_edit_failed')).toEqual([])
+      expect(jsonLines(run.errors, 'slack_answer_incomplete')).toEqual([])
+    })
+
+    it('posts the error text after the pieces already posted when a later piece fails', async () => {
+      const [first, second] = pieces(LONG)
+
+      const run = await runWithoutStatusMessage(LONG, [
+        'posted',
+        slackRefusal('internal_error'),
+        'posted',
+      ])
+
+      expect(run.posts().slice(1)).toEqual([first, second, runErrorText(true)])
+      expect(run.client.chat.update).toHaveBeenCalledTimes(0)
+      expect(jsonLines(run.errors, 'status_edit_failed')).toEqual([])
+      expect(jsonLines(run.errors, 'slack_answer_incomplete')).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(5 * 2_000)
+      expect(run.posts()).toHaveLength(4)
+    })
+
+    it("'error': the answer is refused, the error text is posted and the run ends", async () => {
+      const run = await runWithoutStatusMessage(SHORT, [slackRefusal('internal_error'), 'posted'])
+
+      expect(run.posts().slice(1)).toEqual([SHORT, runErrorText(true)])
+      expect(run.client.chat.update).toHaveBeenCalledTimes(0)
+      expect(jsonLines(run.errors, 'status_edit_failed')).toEqual([])
+      expect(jsonLines(run.errors, 'slack_answer_incomplete')).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(5 * 2_000)
+      expect(run.posts()).toHaveLength(3)
+    })
+
+    it("'unposted': the error text is refused too, and the next poll posts the answer", async () => {
+      const run = await runWithoutStatusMessage(SHORT, [
+        slackRefusal('internal_error'),
+        slackRefusal('internal_error'),
+      ])
+
+      expect(run.posts().slice(1)).toEqual([SHORT, runErrorText(true)])
+      expect(run.client.chat.update).toHaveBeenCalledTimes(0)
+      expect(jsonLines(run.errors, 'status_edit_failed')).toEqual([])
+      expect(jsonLines(run.errors, 'result_poll_failed')).toEqual([
+        expect.objectContaining({ message: 'slack_answer_unposted' }),
+      ])
+
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(run.posts().slice(3)).toEqual([SHORT])
+      expect(run.client.chat.update).toHaveBeenCalledTimes(0)
+      await vi.advanceTimersByTimeAsync(5 * 2_000)
+      expect(run.posts()).toHaveLength(4)
+    })
+  })
 })
 
 /** The plain text of a message for raw `text`. Production has no unescape to compare with. */

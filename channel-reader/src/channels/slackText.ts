@@ -128,7 +128,7 @@ export function splitSlackText(text: string, limit: number): string[] {
  * Escape the three characters Slack reads as control characters in message
  * text. `&` goes first so the entities written for `<` and `>` stay intact.
  */
-function escapeSlackText(text: string): string {
+export function escapeSlackText(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 

@@ -2893,3 +2893,58 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
     }
   })
 })
+
+describe('ChannelReader synchronous answer log', () => {
+  it('T-P05-3: logs the length of a synchronous answer, never its text', async () => {
+    const marker = 'fixture-answer-marker example private reply'
+    const rpc = rpcClient()
+    rpc.sendMessage = vi.fn(async () => ({
+      success: true as const,
+      status: 'completed' as const,
+      response: marker,
+      model: 'fixture-model',
+    }))
+    const emailChannel = adapterTestChannel('email', 'sync-email')
+    const emailAdapter = stubAdapter('email')
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([[channelAdapterKey('email', emailChannel), emailAdapter]]),
+      channels: [emailChannel],
+    })
+    await reader.initializeAdapters(channelCredentials([emailChannel]))
+    const lines: string[] = []
+    for (const method of ['log', 'info', 'warn', 'error'] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(arg => String(arg)).join(' '))
+      })
+    }
+
+    try {
+      await reader.handleMessages([
+        {
+          channelType: 'email',
+          channelId: 'INBOX',
+          sender: 'fixture-sender@example.com',
+          content: 'list workflows',
+          timestamp: new Date('2026-05-28T10:00:00.000Z'),
+          messageId: 'fixture-sync-message-1@example.com',
+        },
+      ])
+
+      // Witnesses: the synchronous flow ran and the answer was sent as the reply.
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(emailAdapter.sendMessage).mock.calls.map(call => call[1])).toEqual([marker])
+      const received = lines
+        .filter(line => line.startsWith('{'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(entry => entry.msg === 'sync_answer_received')
+      expect(received).toEqual([
+        { level: 'info', msg: 'sync_answer_received', responseLength: marker.length },
+      ])
+      expect(lines.filter(line => line.includes('fixture-answer-marker'))).toEqual([])
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+})

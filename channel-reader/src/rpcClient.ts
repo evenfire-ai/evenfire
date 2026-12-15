@@ -513,7 +513,7 @@ export class RPCClient {
             },
           }
         }
-        console.error('[RPC] Attachment ingest network error:', error)
+        logCaughtError('error', 'attachment_ingest_network_error', error)
         return {
           ok: false,
           error: {
@@ -1229,7 +1229,8 @@ export class RPCClient {
   }
 
   /**
-   * Get pending cron task results for delivery.
+   * Get pending cron task results for delivery. Rejects when the request
+   * fails, mcp-host answers non-2xx, or the body is not JSON.
    */
   async getCronResults(): Promise<
     Array<{
@@ -1243,29 +1244,24 @@ export class RPCClient {
       status?: 'completed'
     }>
   > {
-    try {
-      const response = await fetch(`${this.baseUrl}/v1/runtime/cron/results`, {
-        method: 'GET',
-        headers: this.runtimeHeaders(),
-      })
-      if (!response.ok) return []
-      const data = (await response.json()) as {
-        results: Array<{
-          id: string
-          origin: CronResultOrigin
-          response: string
-          attachments?: Attachment[]
-          cronJobId: string
-          cronJobName: string
-          timestamp: string
-          status?: 'completed'
-        }>
-      }
-      return data.results || []
-    } catch {
-      // Silent — cron results are best-effort
-      return []
+    const response = await fetch(`${this.baseUrl}/v1/runtime/cron/results`, {
+      method: 'GET',
+      headers: this.runtimeHeaders(),
+    })
+    if (!response.ok) throw new Error(`cron results read failed: HTTP ${response.status}`)
+    const data = (await response.json()) as {
+      results: Array<{
+        id: string
+        origin: CronResultOrigin
+        response: string
+        attachments?: Attachment[]
+        cronJobId: string
+        cronJobName: string
+        timestamp: string
+        status?: 'completed'
+      }>
     }
+    return data.results || []
   }
 
   /**
