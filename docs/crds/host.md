@@ -54,7 +54,7 @@ represents a single LLM agent instance (an "agent" in Control UI and the Desktop
 | `spec.lifecycle.stateless` | boolean | no | Default `false`. Enables the stateless lifecycle: session state is persisted to the workspace volume and the controller may scale the agent to zero while idle (`status.lifecycle.state: suspended`). Rejected at reconcile (condition `StatelessEnableRejected`) for Hosts with channels or a desktop. |
 | `spec.subAgents.enabled` | boolean | no | Default `false`. Turns helper sub-agents on: a channel task can spawn short-lived helpers that work on sub-tasks in parallel and hand their results back. Read live from the Host watch; no restart. Apply the CRD before any component that writes this block, because the apiserver prunes unknown fields. |
 | `spec.subAgents.helperTimeoutSeconds` | integer | no | Default `300`, range `30` to `900`. Maximum running time of one helper. Out of range is rejected by control-api; an invalid block read by mcp-host turns the feature off and logs `sub_agents_config_invalid`. |
-| `spec.subAgents.helperApprovalCards` | boolean | no | Default `false`. Lets a helper show approval cards to the person instead of handing the call back to the parent. |
+| `spec.subAgents.helperApprovalCards` | boolean | no | Default `false`. Reserved: accepted and ignored in this release. A helper call that needs the person's approval is always handed back to the parent. |
 | `spec.personalization` | object | no | Identity files (admin-managed, read-only to the agent). |
 | `spec.personalization.enabled` | boolean | no | Whether mcp-host should reconcile identity files from this block. |
 | `spec.personalization.identity` | string | no | Content of `IDENTITY.md` (system-prompt section "## Identity"). |

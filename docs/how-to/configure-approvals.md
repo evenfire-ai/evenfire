@@ -505,7 +505,7 @@ desktop.
 | --- | --- | --- |
 | `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
 | `spec.subAgents.helperTimeoutSeconds` | `300` | Running time of one helper, 30 to 900 seconds |
-| `spec.subAgents.helperApprovalCards` | `false` | Reserved. Stage 1 always hands the call back, whatever this says |
+| `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
 
 The switch is read live: turning it off stops new spawns without a restart.
 

@@ -512,8 +512,9 @@ spec:
                       type: boolean
                       default: false
                       description: >-
-                        Let a helper show approval cards to the person instead of
-                        handing the call back to the parent.
+                        Reserved. Accepted and ignored in this release: a helper
+                        call that needs the person's approval is always handed
+                        back to the parent.
                 workflowControl:
                   type: object
                   description: >-
