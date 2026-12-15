@@ -134,7 +134,8 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * A write of this tab that creates the block (`ownBlockCreations` moves up;
  * spec section 6.9, "When a write of this instance creates the block") ends
  * the inheriting state of an edit still dirty, with its draft kept, so its
- * next Save writes no policy. An open first-save dialog closes with
+ * next Save writes no policy. An open dialog of a first save (the policy
+ * dialog, or the loosening dialog after a policy choice) closes with
  * `BLOCK_CREATED_SAVE_AGAIN_TEXT`, shown as the stop its save would meet.
  * A save that stops at the inheritance check after such a write since Save
  * says to save again too (step 3), here or in the tab's root toast; the rule
@@ -159,10 +160,11 @@ export function HostApprovalSection({
   // section shows when it comes: the tab's count is the instance's, and a kept
   // section moves between agents, so a stop of one agent's save says to save
   // again only after writes for that agent (Ruling 45). A rise that comes
-  // while the first-save dialog is open closes it, in the render where the
-  // hook ends the edit's inheriting state: the agent has settings of its own
-  // now, and the dialog's policy would replace none. Its message takes the
-  // focus, as a stop does.
+  // while a dialog of a first save is open, the policy dialog or the
+  // loosening dialog that follows a policy choice, closes it in the render
+  // where the hook ends the edit's inheriting state: the agent has settings of
+  // its own now, and the policy would no longer replace the cluster default.
+  // Its message takes the focus, as a stop does, and nothing is written.
   const [credits, setCredits] = useState<CreditedCreations>(() => ({
     seen: ownBlockCreations,
     byAgent: new Map(),
@@ -172,16 +174,22 @@ export function HostApprovalSection({
     const byAgent = new Map(credits.byAgent)
     if (added > 0) byAgent.set(host, (byAgent.get(host) ?? 0) + added)
     setCredits({ seen: ownBlockCreations, byAgent })
+    const firstSaveDialog =
+      dialog?.kind === 'first_save'
+        ? { editSession: dialog.editSession, creationsAtSave: dialog.creationsAtSave }
+        : dialog?.kind === 'loosening' && dialog.run.input.baseInherited
+          ? { editSession: dialog.run.editSession, creationsAtSave: dialog.run.creationsAtSave }
+          : null
     if (
       added > 0 &&
-      dialog?.kind === 'first_save' &&
+      firstSaveDialog !== null &&
       state.editing &&
-      state.editSession === dialog.editSession
+      state.editSession === firstSaveDialog.editSession
     ) {
       setDialog(null)
       setMessage({
         outcome: { kind: 'created_elsewhere' },
-        creationsAtSave: dialog.creationsAtSave,
+        creationsAtSave: firstSaveDialog.creationsAtSave,
       })
     }
   }

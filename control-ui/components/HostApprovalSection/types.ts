@@ -37,7 +37,8 @@ export interface HostApprovalSectionProps {
    * The count never goes down, and the section counts from the value it
    * mounts with. When it moves up, a write of this tab created the block
    * (spec section 6.9, "When a write of this instance creates the block"):
-   * an open first-save dialog closes with `BLOCK_CREATED_SAVE_AGAIN_TEXT`, an
+   * an open dialog of a first save (the policy dialog, or the loosening
+   * dialog after a policy choice) closes with `BLOCK_CREATED_SAVE_AGAIN_TEXT`, an
    * edit still dirty stops inheriting with its draft kept, so its next Save
    * writes no policy, and a running first save that stops at the inheritance
    * check says to save again (step 3). The section's own first save moves it

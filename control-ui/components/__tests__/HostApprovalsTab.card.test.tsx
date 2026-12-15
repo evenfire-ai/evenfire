@@ -30,6 +30,7 @@ import {
   BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   FIRST_SAVE_DIALOG_TITLE,
+  FIRST_SAVE_POLICY_LABEL,
   LOOSENING_CANCEL_LABEL,
   LOOSENING_CONFIRM_LABEL,
   LOOSENING_DIALOG_TITLE,
@@ -4073,6 +4074,11 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           return screen.queryByRole('dialog', { name: FIRST_SAVE_DIALOG_TITLE })
         }
 
+        /** The per-tool loosening dialog (it renders outside the section), or null. */
+        function toolsLooseningDialog(): HTMLElement | null {
+          return screen.queryByRole('alertdialog', { name: LOOSENING_DIALOG_TITLE })
+        }
+
         /** The per-tool section's save message, or null. */
         function toolsMessage(): HTMLElement | null {
           return toolsSection().querySelector<HTMLElement>('.cu-host-approval-section__message')
@@ -4165,6 +4171,54 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           await settle()
           await clickToolsSave()
           expect(firstSaveDialog(), 'no longer a first save').toBeNull()
+          await toolsSaved()
+          expect(toolsMessage()).toBeNull()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+            [true, { modeCeiling: 'manual', tools: { http_request: true } }],
+          ])
+          tab.unmount()
+        })
+
+        it('Ruling 45: this tab\'s switch creates the block while the loosening dialog of a first save with "Everyone" is open: the dialog closes with the notice, nothing is written, and the next Save lands', async () => {
+          const { fake, tab } = await showTab(undefined)
+          await toolsDraft()
+          // The switch's read waits while the admin goes through both dialogs.
+          const switchRead = fake.hold({ method: 'GET', path: FOO })
+          await clickSetToManual()
+          await act(async () => {
+            await switchRead.arrived
+          })
+          await clickToolsSave()
+          const first = firstSaveDialog()
+          if (!first) throw new Error('The first save shows no first-save dialog')
+          fireEvent.change(within(first).getByLabelText(FIRST_SAVE_POLICY_LABEL), {
+            target: { value: 'channel_users' },
+          })
+          await act(async () => {
+            fireEvent.click(within(first).getByRole('button', { name: 'Save' }))
+          })
+          expect(firstSaveDialog()).toBeNull()
+          expect(toolsLooseningDialog(), '"Everyone" on a first save loosens').not.toBeNull()
+
+          await act(async () => {
+            switchRead.deliverNow()
+          })
+          await switchEnded()
+          expect(
+            writes(fake).map(entry => [entry.applied, sent(entry)]),
+            'only the block the switch created'
+          ).toEqual([[true, { modeCeiling: 'manual' }]])
+          expect(toolsLooseningDialog(), 'the loosening dialog closed').toBeNull()
+          expect(toolsMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          expect(toolsMessage()).toHaveFocus()
+          expect(toolsEditButton(), 'the section is still in Edit').toBeNull()
+          expect(toolState('http_request'), 'its draft is kept').toBe('required')
+
+          await settle()
+          await clickToolsSave()
+          expect(firstSaveDialog(), 'no longer a first save').toBeNull()
+          expect(toolsLooseningDialog(), 'Required on http_request loosens nothing').toBeNull()
           await toolsSaved()
           expect(toolsMessage()).toBeNull()
           expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
