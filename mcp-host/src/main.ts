@@ -160,9 +160,8 @@ import {
   checkpointMcpHostActivityStreamAuthority,
   runtimeActionCheckpointDecision,
 } from './runtime/actionAuthorityCheckpointClient'
-import { markFileAttachmentsDelivered } from './runtime/fileAttachmentDelivery'
 import { startPr2ReadinessReporter } from './runtime/pr2ReadinessReporter'
-import { isUndeliveredResult, markResultDelivered } from './runtime/resultDelivery'
+import { isUndeliveredResult, markResultDelivered, readCronResults } from './runtime/resultDelivery'
 import { dispatchMcpHostRuntime } from './runtimeDispatch'
 import {
   ActivitySnapshotVisibility,
@@ -3092,21 +3091,7 @@ function getCronResults(caller?: RuntimeCallerContext): Array<PendingCronResult 
       ? entries.filter(([, entry]) => sourceMatchesRuntimeCaller(entry.origin, caller))
       : entries
 
-  const results = filteredEntries.map(([id, entry]) => ({
-    id,
-    ...entry,
-  }))
-  for (const [id, entry] of filteredEntries) {
-    // D8 delivered-on-read: the caller fetched this cron result. Stamp it
-    // BEFORE markFileAttachmentsDelivered (which re-sets a spread copy) so
-    // the stamp survives. A read is delivery — the explicit ACK delete below
-    // remains the strong consumption signal; the stamp only unpins the
-    // stateless pendingResults idle gauge.
-    markResultDelivered(entry)
-    markFileAttachmentsDelivered(pendingCronResults, id, entry)
-  }
-
-  return results
+  return readCronResults(filteredEntries)
 }
 
 /**
