@@ -23,8 +23,9 @@
  * S12, S13, L6 and L7.
  *
  * **The card's base in the oracle** (spec A6). When the card turns dirty the
- * suite reads what the edit view showed and takes, as the base, the logged
- * read or write response of the agent that shows those values, of the highest
+ * suite reads what the edit view showed and takes, as the base, the answer
+ * this view could have shown (its own loads, and this instance's own
+ * settings-group write answers) that shows those values, of the highest
  * generation (`captureCardBase`); hidden lists come from that answer. Four
  * things of the same instance then replace parts of it, each taken from a
  * logged answer: a switch outcome (its ceiling and generation, and block
@@ -418,6 +419,12 @@ type View = {
    * save (spec §6.9, "When a write of this instance creates the block"; S11, S12).
    */
   creations: Array<{ kind: 'switch' | 'card' | 'save'; settleLogLen: number; settleStep: number }>
+  /**
+   * The answers this instance's own writes seeded the settings group with in
+   * this view (the switch, card saves, per-tool first saves), from the log:
+   * with this view's loads, what the card could have shown (`captureCardBase`).
+   */
+  settingsSeeds: Array<{ host: HostObject; seq: number; tick: number }>
 }
 
 /**
@@ -429,8 +436,8 @@ type CardBase = {
   block: Record<string, unknown> | undefined
   exists: boolean
   generation: number | undefined
-  /** The logged answer the base was captured from (its seq), or the seed. */
-  source: number | 'seed'
+  /** The logged answer the base was captured from (its seq). */
+  source: number
   logLen: number
   /** The step the card turned dirty in. */
   step: number
@@ -1562,6 +1569,7 @@ function openView(w: World): void {
     dirty: false,
     card: newCardOracle(),
     creations: [],
+    settingsSeeds: [],
   })
   w.instance.viewId = w.viewSeq
 }
@@ -1937,7 +1945,10 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
       view.groupWrites.tools = write
       view.lastWrite = write
       // A first save writes the policy too, so it seeds the settings group.
-      if (save.press.firstSavePolicy !== undefined) seedSettings(view, write)
+      if (save.press.firstSavePolicy !== undefined) {
+        seedSettings(view, write)
+        recordSettingsSeed(w, view, { kind: 'save', id: save.id }, outcome.stored as HostObject)
+      }
       // The card of this instance: a first save created the block (held
       // while a card save runs), then this save's own answer (D3g).
       const host = loggedAnswer(w, { kind: 'save', id: save.id }, outcome.stored as HostObject)
@@ -2013,6 +2024,7 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         const write = groupWrite(w, outcome.stored as HostObject, record.settleLogLen)
         view.lastWrite = write
         seedSettings(view, write)
+        recordSettingsSeed(w, view, { kind: 'switch', id: record.id }, outcome.stored as HostObject)
         if (outcome.kind === 'saved' && outcome.created) {
           view.creations.push({
             kind: 'switch',
@@ -2102,6 +2114,14 @@ function decidingAnswer(w: World, owner: Owner, stored: HostObject): FakeLogEntr
     })
     .at(-1)
   return write ?? own.filter(entry => entry.kind === 'read' && holds(hostOfRead(entry))).at(-1)
+}
+
+/** A settings-group write of this instance in `view`: its logged answer, for `captureCardBase`. */
+function recordSettingsSeed(w: World, view: View, owner: Owner, stored: HostObject): void {
+  const entry = decidingAnswer(w, owner, stored)
+  const host = entry?.kind === 'read' ? hostOfRead(entry) : (entry?.response?.body as HostObject)
+  if (!entry || !host) return
+  view.settingsSeeds.push({ host, seq: entry.seq, tick: (w.tick += 1) })
 }
 
 /** The approval warning codes of an answer's `warnings`, in answer order, by the oracle's reader. */
@@ -2344,6 +2364,7 @@ function settleCardSave(w: World, save: CardSaveRecord): void {
     const write = groupWrite(w, outcome.stored as HostObject, save.settleLogLen)
     view.lastWrite = write
     seedSettings(view, write)
+    recordSettingsSeed(w, view, { kind: 'card', id: save.id }, outcome.stored as HostObject)
     if (!save.press.base.exists) {
       view.creations.push({ kind: 'card', settleLogLen: write.settleLogLen, settleStep: w.step })
     }
@@ -5327,29 +5348,36 @@ function listedPool(agent: Agent, take: number): string[] {
 }
 
 /**
- * The card's base when it turns dirty, by the oracle's reader (spec A6): the
- * logged answer of the agent whose values the clean edit view showed, of the
- * highest generation, the latest delivered among equals; the seed when no
- * answer does. A clean card shows its base, and the display state never seeds
- * the settings group from a lower generation, so the base the card took is
- * never newer than this one.
+ * The card's base when it turns dirty, by the oracle's reader (spec A6): of
+ * the answers this view could have shown (its own loads, and this instance's
+ * own settings-group write answers), the one whose values the clean edit view
+ * showed, of the highest generation, the latest among equals. A clean card
+ * shows its base, and the display state never seeds the settings group from a
+ * lower generation, so the base the card took is never newer than this one.
  */
-function captureCardBase(w: World, agent: Agent, form: CardForm, logLen: number): CardBase | null {
-  const candidates: Array<{ host: HostObject; source: number | 'seed'; order: number }> = []
-  if (formShows(form, blockOf(w.seeds[agent]))) {
-    candidates.push({ host: w.seeds[agent], source: 'seed', order: -1 })
-  }
+function captureCardBase(w: World, view: View, form: CardForm, logLen: number): CardBase | null {
+  const agent = view.agent
+  // What this view could have shown (spec A4: "the read the card showed at
+  // Edit"): its own delivered loads, and the answers this instance's own
+  // writes seeded the settings group with. Never another instance's answer
+  // or another save's fresh read.
+  const candidates: Array<{ host: HostObject; source: number; order: number }> = []
   for (const entry of w.fake.log) {
-    if (agentOfPath(entry.path) !== agent || !entry.delivered) continue
-    const status = entry.response?.status ?? 0
-    const host =
-      entry.kind === 'read'
-        ? hostOfRead(entry)
-        : status >= 200 && status < 300 && isRecord(entry.response?.body)
-          ? (entry.response?.body as HostObject)
-          : undefined
-    if (!host || !isRecord(host.spec) || !formShows(form, blockOf(host))) continue
-    candidates.push({ host, source: entry.seq, order: w.deliveries.indexOf(entry.seq) })
+    if (
+      entry.seq <= view.openedLogLen ||
+      entry.path !== `/api/v1/admin/hosts/${agent}/detail` ||
+      !entry.delivered
+    ) {
+      continue
+    }
+    const host = hostOfRead(entry)
+    if (!host || !formShows(form, blockOf(host))) continue
+    candidates.push({ host, source: entry.seq, order: w.deliveredTick.get(entry.seq) ?? 0 })
+  }
+  for (const seed of view.settingsSeeds) {
+    if (formShows(form, blockOf(seed.host))) {
+      candidates.push({ host: seed.host, source: seed.seq, order: seed.tick })
+    }
   }
   const best = candidates.sort(
     (a, b) => (generationOfHost(b.host) ?? 0) - (generationOfHost(a.host) ?? 0) || b.order - a.order
@@ -5440,7 +5468,7 @@ async function applyCardChange(w: World, change: CardChange): Promise<void> {
   if (change.kind === 'unblock') view.card.unblocked.add(change.channel)
   const draft = currentCardDraft(view, cardForm(after))
   if (wasClean) {
-    const base = captureCardBase(w, view.agent, before, logLen)
+    const base = captureCardBase(w, view, before, logLen)
     if (base && cardDraftDirty(draft, base)) {
       view.card.base = base
       view.card.dirty = true
@@ -6264,6 +6292,21 @@ const PINS = {
       (w.deliveredTick.get(read.seq) ?? 0) > delivered
       ? null
       : 'no raise whose read came before an Already Manual run stopped at the switch check'
+  },
+  // The base is what this view showed (spec A4): a clean card at generation 1,
+  // another writer raises, a second tab's switch writes Manual at generation
+  // 3 and its answer is delivered, and the card turns dirty before any newer
+  // load reaches it. Its raise stops at the raise guard.
+  cardStaleBaseGuard: (w: World) => {
+    const elsewhere = w.switches.find(item => item.elsewhere && item.outcome?.kind === 'saved')
+    const save = w.cardSaves[0]
+    return elsewhere?.outcome?.kind === 'saved' &&
+      generationOfHost(elsewhere.outcome.stored) === 3 &&
+      save?.press.base.generation === 1 &&
+      save.outcome?.kind === 'generation_moved' &&
+      cardPuts(w, save).length === 0
+      ? null
+      : "no card took its base at generation 1 under a second tab's switch at generation 3, then stopped at the raise guard"
   },
   cardB1d: (w: World) => {
     const record = w.switches.find(
@@ -7156,6 +7199,35 @@ const EXAMPLES: Example[] = [
       new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
       new SetToManual(false),
       new UntilSettled(16),
+      new Step(6),
+    ],
+  ],
+  // Spec A4's base: the card is clean at generation 1 (Manual); another
+  // writer raises (generation 2); a second tab's switch writes Manual
+  // (generation 3), and its answer is delivered; the card turns dirty with a
+  // raise before the load that notice sends reaches it, which then keeps the
+  // dirty base. The base is the load the card showed, at generation 1, so the
+  // raise stops at the raise guard.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 48,
+      pin: 'cardStaleBaseGuard',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new External('alpha', { kind: 'ceiling', value: 'allow_all' }),
+      new SwitchElsewhere('alpha'),
+      new Step(4),
+      new CardSetHighestMode('auto'),
+      // The notice's load now reaches the dirty card, which keeps its base.
+      new Step(2),
+      new CardSave(),
+      new CardConfirm(),
       new Step(6),
     ],
   ],
