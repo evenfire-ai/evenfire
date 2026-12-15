@@ -37,9 +37,7 @@ export const SPAWN_AGENT_TOOL_NAME = 'clerum__spawn_agent'
 function shouldCollectAttachment(result: ToolResult, attachment: Attachment): boolean {
   if (result.is_error || attachment.visualSource?.kind === 'gfs') return false
   if (result.name === SPAWN_AGENT_TOOL_NAME) {
-    return (
-      attachment.kind === 'file' && isInternalGeneratedArtifactSourceTool(attachment.sourceTool)
-    )
+    return isInternalGeneratedArtifactAttachment(attachment)
   }
   if (attachment.kind === 'image') return true
   if (attachment.kind !== 'file') return false
