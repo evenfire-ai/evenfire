@@ -4,11 +4,13 @@ import { config } from '../config.js'
 /**
  * Slack's `auth.test` client: the bot identity (workspace, bot user and
  * granted scopes) of a Slack bot token, and the `users.info` email lookup.
- * `slackAuthTest` has four callers: the startup shared-workspace check, the
+ * `slackAuthTest` has five callers: the startup shared-workspace check, the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
- * email lookup of the External channel sender resolve, and the admin
- * `slack-email-permission` route. The last two call it directly, never through
- * the cache, and are the only readers of `scopes`.
+ * email lookup of the External channel sender resolve, the admin
+ * `slack-email-permission` route, and the Slack link-session issuance, which
+ * reads the workspace of a channel that has none configured. The email lookup
+ * and the admin route call it directly, never through the cache, and are the
+ * only readers of `scopes`.
  */
 
 const SLACK_AUTH_TEST_TIMEOUT_MS = 3000
