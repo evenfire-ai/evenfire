@@ -172,6 +172,65 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
       expect(await readThreadState(pool, other)).toBe('sole')
       expect(await rows(root, 'C0CHANNEL02')).toEqual([{ ref: refA, shared: false }])
     })
+
+    // The deployed control-api connects as control_api_runtime
+    // (deploy/scripts/provision-control-api-runtime-roles.sh), so the store
+    // must work under that role, and no runtime role may delete a row.
+    async function asRole<T>(
+      role: string,
+      work: (db: Pick<DbClient, 'query'>) => Promise<T>
+    ): Promise<T | { refused: string }> {
+      const client = await pool.connect()
+      try {
+        await client.query('BEGIN')
+        await client.query(`SET LOCAL ROLE ${role}`)
+        return await work(client as unknown as Pick<DbClient, 'query'>).catch(
+          (error: { code?: unknown }) => {
+            if (typeof error.code !== 'string') throw error
+            return { refused: error.code }
+          }
+        )
+      } finally {
+        try {
+          await client.query('ROLLBACK')
+        } finally {
+          client.release()
+        }
+      }
+    }
+
+    it('control_api_runtime inserts, reads and marks shared, and cannot delete', async () => {
+      const root = nextTs()
+      const states = await asRole('control_api_runtime', async db => {
+        await insertThreadParticipation(db, key(refA, root))
+        const before = await readThreadState(db, key(refA, root))
+        await markThreadShared(db, key(refA, root))
+        const after = await readThreadState(db, key(refA, root))
+        return { before, after }
+      })
+      expect(states).toEqual({ before: 'sole', after: 'shared' })
+      await insertThreadParticipation(pool, key(refA, root))
+      const deleted = await asRole('control_api_runtime', db =>
+        db.query(
+          'DELETE FROM communication_channel_thread_participation WHERE thread_root_id = $1',
+          [root]
+        )
+      )
+      expect(deleted).toEqual({ refused: '42501' })
+      expect(await rows(root)).toEqual([{ ref: refA, shared: false }])
+    })
+
+    it.each(['workflow_recipes_runtime', 'trace_maintenance_runtime'])(
+      '%s cannot read the table',
+      async role => {
+        const read = await asRole(role, db => readThreadState(db, key(refA, nextTs())))
+        expect(read).toEqual({ refused: '42501' })
+        // Liveness: the same read as the control-api role answers.
+        expect(
+          await asRole('control_api_runtime', db => readThreadState(db, key(refA, nextTs())))
+        ).toBe('none')
+      }
+    )
   })
 
   describe('verify route sequences', () => {
