@@ -39,6 +39,7 @@ import {
 } from '../core/attachments/attachmentReadBudget'
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
+import type { SessionTokenUsage } from '../core/conversation/conversationStore'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
 import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
@@ -48,6 +49,7 @@ import type { ApprovalConfig } from '../core/extensions/approvalTypes'
 import {
   COMPACTION_PRESSURE_THRESHOLD,
   PressureContextManager,
+  type PressureContextManagerOptions,
   tierDecisionTokens,
   toolMessageBudgetTokens,
 } from '../core/extensions/contextManager'
@@ -2130,7 +2132,10 @@ export class TaskExecutor {
    * accounting + `usage_events` stay correct) and a per-pair token counter.
    * Returns the primary unchanged when no policy / no fallbacks (byte-identical).
    */
-  private wrapFailoverPort(primaryPort: LlmPortAdapter, conversation: Conversation): LlmPort {
+  private wrapFailoverPort(
+    primaryPort: LlmPortAdapter,
+    onUsageRecorded: (usage: SessionTokenUsage) => void
+  ): LlmPort {
     const support = this.deps.failover
     if (!support || support.policy.fallbacks.length === 0) return primaryPort
     const primaryProvider = this.deps.llmProvider.getProviderType()
@@ -2161,12 +2166,7 @@ export class TaskExecutor {
           this.deps.usageStaticContext,
           this.buildDefaultUsageContext(),
           counter,
-          usage => {
-            this.deps.conversationManager.recordSessionUsage(conversation, usage)
-            if (conversation.contextBreakdown && usage.input_tokens > 0) {
-              conversation.contextBreakdown.totalInputTokens = usage.input_tokens
-            }
-          },
+          onUsageRecorded,
           this.deps.imageInput
         )
         const authorityBinding = this.task.sourceMessage?.authorityV2
@@ -2199,48 +2199,14 @@ export class TaskExecutor {
     // the closure) so a later reassignment of `this.conversation` can't re-point
     // the usage sink at a different session.
     const conversation = this.conversation!
-    const llmPort = new LlmPortAdapter(
-      this.deps.llmProvider,
-      this.deps.modelName,
-      this.deps.llmProvider.getProviderType(),
-      this.deps.usageReporter,
-      this.deps.usageStaticContext,
-      this.buildDefaultUsageContext(),
+    const { llmPort, effectiveLlmPort, hookedLlmPort } = this.buildLlmPorts({
       tokenCounter,
-      usage => {
-        this.deps.conversationManager.recordSessionUsage(conversation, usage)
-        // F1.3b — finalize the send-time breakdown's provisional total
-        // (Σbuckets) with the provider's authoritative `input_tokens` from the
-        // SAME call. Runs inside the usage sink so there is no lag/race (#8).
-        if (conversation.contextBreakdown && usage.input_tokens > 0) {
-          conversation.contextBreakdown.totalInputTokens = usage.input_tokens
-        }
-      },
-      this.deps.imageInput
-    )
+      usageConversation: conversation,
+      breakdownConversation: conversation,
+      signal: this.abortController.signal,
+    })
 
-    // R5 — wrap the primary port with provider-failover when a policy is wired.
-    // Each fallback entry gets its OWN adapter (built with the SAME per-task
-    // usage sink + a per-pair token counter) so `usage_events` records the pair
-    // really served. No policy → returns `llmPort` unchanged (byte-identical).
-    const effectiveLlmPort = this.wrapFailoverPort(llmPort, conversation)
-    // LLM-lane guardrails (spec §7): wrap ABOVE failover so built-in request
-    // shaping fires once per logical request, not per fallback attempt. Inert
-    // (returns the port unchanged) when no built-ins are configured (§5).
-    const hookedLlmPort = bindTaskSignal(
-      maybeWrapHookedLlmPort(effectiveLlmPort, this.deps.guardrailsConfig),
-      this.abortController.signal
-    )
-
-    const metadata: Record<string, unknown> = {}
-    if (this.task.sourceMessage) {
-      if (this.task.sourceMessage.channelType === 'rpc') {
-        metadata.channelType = 'desktop'
-      } else {
-        metadata.channelType = this.task.sourceMessage.channelType
-        metadata.sender = this.task.sourceMessage.sender
-      }
-    }
+    const metadata = this.reasoningMetadata()
 
     const {
       registry,
@@ -2269,19 +2235,12 @@ export class TaskExecutor {
     // `SystemPromptParts` once per session via the cache and ship them
     // out-of-band through `ReasoningPort`. Otherwise fall back to the legacy
     // single-string identity built by `buildSystemIdentity`.
-    const reasoningFactory = new DefaultReasoningFactory(
+    const reasoningFactory = this.createReasoningFactory(
       hookedLlmPort,
-      new DefaultPromptBuilder({
-        nativeToolPresentation: appConfig.nativeToolPresentation,
-        discoverableNatives,
-      }),
-      metadata,
-      // F1.4 — wire the send-time context-window-breakdown capture. The sink is
-      // bound to the captured `conversation` local (not `this.conversation!`) so
-      // a later reassignment can't re-point it at a different session.
       tokenCounter,
-      raw => this.deps.conversationManager.recordContextBreakdown(conversation, raw),
-      this.contextMaxTokens()
+      discoverableNatives,
+      metadata,
+      conversation
     )
     const parts = await this.maybeGetOrBuildParts(actionRegistry.listDefinitions())
     const identity = parts ? undefined : await this.buildSystemIdentity(llmPort)
@@ -2304,50 +2263,47 @@ export class TaskExecutor {
       const cachedPrompt = [parts.stable, parts.context].filter(s => s.length > 0).join('\n\n')
       systemPromptFor = () => cachedPrompt
     } else {
-      const promptBuilder = new DefaultPromptBuilder({
-        nativeToolPresentation: appConfig.nativeToolPresentation,
-        discoverableNatives,
-      })
-      systemPromptFor = tools => promptBuilder.buildSystemPrompt(tools, identity, metadata).content
+      systemPromptFor = this.legacySystemPromptFor(discoverableNatives, identity, metadata)
     }
 
+    const contextManagerOptions: PressureContextManagerOptions = {
+      dryRun: appConfig.tokenizerDryrun,
+      ineffectiveRatio: appConfig.compactionIneffectiveRatio,
+      ineffectiveMaxRun: appConfig.compactionIneffectiveMaxRun,
+      events: this.deps.coreEvents,
+      taskId: this.taskId,
+      prePruneEnabled: appConfig.compactionPrePruneEnabled,
+      prePruneOptions: {
+        protectedTailTurns: appConfig.compactionPrePruneProtectedTailTurns,
+        summaryThresholdTokens: appConfig.compactionPrePruneSummaryTokens,
+        maxArgsBytes: appConfig.compactionPrePruneMaxArgsBytes,
+        dedupEnabled: appConfig.compactionPrePruneDedup,
+        oneLineSummariesEnabled: appConfig.compactionPrePruneOneLine,
+        jsonSafeTruncateEnabled: appConfig.compactionPrePruneJsonTruncate,
+        stripMediaEnabled: appConfig.compactionPrePruneStripMedia,
+      },
+      // T1.1 — structured summary template. Default OFF until the
+      // bake-week confirms ≥80% `parseStatus:'ok'` on the configured model.
+      structuredSummaryEnabled: appConfig.compactionStructuredSummary,
+      // T2.2 — when a `summarize` tier runs we invalidate the prompt cache
+      // (P0-005 §5.7): the daily-log snapshot is now stale (the summary just
+      // got appended to it), and the next turn should re-snapshot.
+      onCompactionEffective: this.deps.promptCache
+        ? () => {
+            const key = this.sessionKey
+            if (key) this.deps.promptCache!.invalidate(key, 'compact')
+          }
+        : undefined,
+      // #731 — the subscription contracts refuse a request on message count
+      // alone; the registry carries that bound from each contract's LIMITS.
+      maxMessages: this.contractMaxMessages(),
+    }
     const unguardedContextManager = new PressureContextManager(
       this.contextMaxTokens(),
       this.deps.workspaceService,
       hookedLlmPort,
       tokenCounter,
-      {
-        dryRun: appConfig.tokenizerDryrun,
-        ineffectiveRatio: appConfig.compactionIneffectiveRatio,
-        ineffectiveMaxRun: appConfig.compactionIneffectiveMaxRun,
-        events: this.deps.coreEvents,
-        taskId: this.taskId,
-        prePruneEnabled: appConfig.compactionPrePruneEnabled,
-        prePruneOptions: {
-          protectedTailTurns: appConfig.compactionPrePruneProtectedTailTurns,
-          summaryThresholdTokens: appConfig.compactionPrePruneSummaryTokens,
-          maxArgsBytes: appConfig.compactionPrePruneMaxArgsBytes,
-          dedupEnabled: appConfig.compactionPrePruneDedup,
-          oneLineSummariesEnabled: appConfig.compactionPrePruneOneLine,
-          jsonSafeTruncateEnabled: appConfig.compactionPrePruneJsonTruncate,
-          stripMediaEnabled: appConfig.compactionPrePruneStripMedia,
-        },
-        // T1.1 — structured summary template. Default OFF until the
-        // bake-week confirms ≥80% `parseStatus:'ok'` on the configured model.
-        structuredSummaryEnabled: appConfig.compactionStructuredSummary,
-        // T2.2 — when a `summarize` tier runs we invalidate the prompt cache
-        // (P0-005 §5.7): the daily-log snapshot is now stale (the summary just
-        // got appended to it), and the next turn should re-snapshot.
-        onCompactionEffective: this.deps.promptCache
-          ? () => {
-              const key = this.sessionKey
-              if (key) this.deps.promptCache!.invalidate(key, 'compact')
-            }
-          : undefined,
-        // #731 — the subscription contracts refuse a request on message count
-        // alone; the registry carries that bound from each contract's LIMITS.
-        maxMessages: this.contractMaxMessages(),
-      }
+      contextManagerOptions
     )
     const contextManager = authorityBinding
       ? withRuntimeActionAuthorityForContextManager(
@@ -2407,12 +2363,8 @@ export class TaskExecutor {
     // oversized outputs and stamp `spillover_ref` on the result.
     loopConfig.spilloverStorage = this.deps.spilloverStorage
     loopConfig.taskId = this.taskId
-    if (this.resolvedLinkedUserId) {
-      loopConfig.spilloverScope = {
-        linkedUserId: this.resolvedLinkedUserId,
-        sessionKey: this.sessionKey ?? null,
-      }
-    }
+    const spilloverScope = this.spilloverScope()
+    if (spilloverScope) loopConfig.spilloverScope = spilloverScope
     // C15/C16 — the exact synchronous measurement the bounded native readers
     // use for a result: the full tool message (framing + the larger applicable
     // provider/BPE estimate), never a content-only shortcut.
@@ -2425,20 +2377,141 @@ export class TaskExecutor {
     // needs in `executeToolCalls`. Undefined when the registry registered no
     // bridge tools (no MCP discovery with an McpManager, and native `direct`).
     loopConfig.bridge = bridge
-    // P2 token budgets (§5.2): wire the per-task emergency brake when the P1
-    // verdict carried a per-task cap AND we captured a start-of-task baseline.
-    // Same baseline is reused across resumeAfterApproval (set once in run()), so
-    // the delta spans the whole task. Left undefined otherwise → loop no-op.
-    const verdict = this.task.budgetVerdict
-    if (this.taskTokenBaseline && this.hasTaskBudgetCap() && verdict) {
-      loopConfig.taskBrake = {
-        maxTaskTokens: verdict.maxTaskTokens ?? null,
-        maxTaskCost: verdict.maxTaskCost ?? null,
-        price: verdict.price ?? null,
-        baseline: this.taskTokenBaseline,
+    const taskBrake = this.taskBrakeConfig()
+    if (taskBrake) loopConfig.taskBrake = taskBrake
+    return loopConfig
+  }
+
+  /**
+   * The LLM port chain a loop of this task uses: the provider adapter, the
+   * failover wrap and the LLM-lane hooks, bound to `signal`. Usage is recorded
+   * on `usageConversation`; the authoritative total of a send-time breakdown
+   * is written to `breakdownConversation`. The parent passes its conversation
+   * for both.
+   */
+  private buildLlmPorts(opts: {
+    tokenCounter: TokenCounter
+    usageConversation: Conversation
+    breakdownConversation: Conversation
+    signal: AbortSignal
+  }): { llmPort: LlmPortAdapter; effectiveLlmPort: LlmPort; hookedLlmPort: LlmPort } {
+    const { usageConversation, breakdownConversation } = opts
+    const onUsageRecorded = (usage: SessionTokenUsage): void => {
+      this.deps.conversationManager.recordSessionUsage(usageConversation, usage)
+      // F1.3b — finalize the send-time breakdown's provisional total
+      // (Σbuckets) with the provider's authoritative `input_tokens` from the
+      // SAME call. Runs inside the usage sink so there is no lag/race (#8).
+      if (breakdownConversation.contextBreakdown && usage.input_tokens > 0) {
+        breakdownConversation.contextBreakdown.totalInputTokens = usage.input_tokens
       }
     }
-    return loopConfig
+    const llmPort = new LlmPortAdapter(
+      this.deps.llmProvider,
+      this.deps.modelName,
+      this.deps.llmProvider.getProviderType(),
+      this.deps.usageReporter,
+      this.deps.usageStaticContext,
+      this.buildDefaultUsageContext(),
+      opts.tokenCounter,
+      onUsageRecorded,
+      this.deps.imageInput
+    )
+
+    // R5 — wrap the primary port with provider-failover when a policy is wired.
+    // Each fallback entry gets its OWN adapter (built with the SAME usage sink
+    // + a per-pair token counter) so `usage_events` records the pair really
+    // served. No policy → returns `llmPort` unchanged (byte-identical).
+    const effectiveLlmPort = this.wrapFailoverPort(llmPort, onUsageRecorded)
+    // LLM-lane guardrails (spec §7): wrap ABOVE failover so built-in request
+    // shaping fires once per logical request, not per fallback attempt. Inert
+    // (returns the port unchanged) when no built-ins are configured (§5).
+    const hookedLlmPort = bindTaskSignal(
+      maybeWrapHookedLlmPort(effectiveLlmPort, this.deps.guardrailsConfig),
+      opts.signal
+    )
+    return { llmPort, effectiveLlmPort, hookedLlmPort }
+  }
+
+  /** Channel and sender metadata the system prompt carries for this task. */
+  private reasoningMetadata(): Record<string, unknown> {
+    const metadata: Record<string, unknown> = {}
+    if (this.task.sourceMessage) {
+      if (this.task.sourceMessage.channelType === 'rpc') {
+        metadata.channelType = 'desktop'
+      } else {
+        metadata.channelType = this.task.sourceMessage.channelType
+        metadata.sender = this.task.sourceMessage.sender
+      }
+    }
+    return metadata
+  }
+
+  /**
+   * The reasoning factory over `llmPort`, with the host's native-tool
+   * presentation. F1.4 — the send-time context-window breakdown is recorded on
+   * `breakdownConversation`, bound here (not `this.conversation!`) so a later
+   * reassignment can't re-point it at a different session.
+   */
+  private createReasoningFactory(
+    llmPort: LlmPort,
+    tokenCounter: TokenCounter,
+    discoverableNatives: ToolDefinition[],
+    metadata: Record<string, unknown>,
+    breakdownConversation: Conversation
+  ): DefaultReasoningFactory {
+    return new DefaultReasoningFactory(
+      llmPort,
+      new DefaultPromptBuilder({
+        nativeToolPresentation: appConfig.nativeToolPresentation,
+        discoverableNatives,
+      }),
+      metadata,
+      tokenCounter,
+      raw => this.deps.conversationManager.recordContextBreakdown(breakdownConversation, raw),
+      this.contextMaxTokens()
+    )
+  }
+
+  /**
+   * R9-14 / R21-1 — the legacy (non-cache) system prompt text for a request
+   * that presents `tools`, as `DefaultReasoningPort` builds it.
+   */
+  private legacySystemPromptFor(
+    discoverableNatives: ToolDefinition[],
+    identity: string | undefined,
+    metadata: Record<string, unknown>
+  ): (tools: ToolDefinition[]) => string {
+    const promptBuilder = new DefaultPromptBuilder({
+      nativeToolPresentation: appConfig.nativeToolPresentation,
+      discoverableNatives,
+    })
+    return tools => promptBuilder.buildSystemPrompt(tools, identity, metadata).content
+  }
+
+  /** The `(linkedUserId, sessionKey)` spillover scope, when the turn has a linked user. */
+  private spilloverScope(): LoopConfig['spilloverScope'] {
+    if (!this.resolvedLinkedUserId) return undefined
+    return {
+      linkedUserId: this.resolvedLinkedUserId,
+      sessionKey: this.sessionKey ?? null,
+    }
+  }
+
+  /**
+   * P2 token budgets (§5.2): the per-task emergency brake when the P1 verdict
+   * carried a per-task cap AND we captured a start-of-task baseline. Same
+   * baseline is reused across resumeAfterApproval (set once in run()), so the
+   * delta spans the whole task. Undefined otherwise → loop no-op.
+   */
+  private taskBrakeConfig(): LoopConfig['taskBrake'] {
+    const verdict = this.task.budgetVerdict
+    if (!this.taskTokenBaseline || !this.hasTaskBudgetCap() || !verdict) return undefined
+    return {
+      maxTaskTokens: verdict.maxTaskTokens ?? null,
+      maxTaskCost: verdict.maxTaskCost ?? null,
+      price: verdict.price ?? null,
+      baseline: this.taskTokenBaseline,
+    }
   }
 
   private buildTrackingEventEmitter(): AgentEventEmitter {
