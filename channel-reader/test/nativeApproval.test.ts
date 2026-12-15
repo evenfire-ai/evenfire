@@ -12,13 +12,14 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { Message } from '../src/types'
 import {
   type ChannelReaderClass,
-  type FakeAdapter,
+  FakeAdapter,
   NATIVE_RUN,
   type Run,
   type RunOptions,
   TASK_ID,
   THREAD_TS,
   approvalPayload,
+  buildReader,
   channelMessage,
   completedAnswer,
   pendingAnswer,
@@ -564,6 +565,33 @@ describe('a prompt that is an edit of the status message', () => {
       const edit = run.fake.promptEdits()[0]
       if (channelType === 'slack') expectEscapedSlackPrompt(edit)
       else expect(edit?.content).toBe(MENTION_NOTIFICATION)
+    }
+  )
+})
+
+describe('the prompt of a send answered at once with a waiting approval', () => {
+  it.each(['slack', 'teams', 'telegram'] as const)(
+    'on %s, carries the notification, escaped as plain text on Slack only (R1-L6)',
+    async channelType => {
+      const fake = new FakeAdapter(channelType)
+      const { reader, rpc } = buildReader(ChannelReader, [fake.adapter])
+      rpc.sendMessage.mockResolvedValueOnce({
+        success: true,
+        status: 'waiting_approval',
+        approval: approvalPayload(A, { notification: MENTION_NOTIFICATION }),
+      })
+
+      await reader.handleMessages([channelMessage(channelType, 'run the tool')])
+      await settle()
+
+      // Witness: the send had no task, and its answer was posted once as the prompt.
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(streams).toHaveLength(0)
+      expect(fake.calls).toHaveLength(1)
+      const prompt = fake.promptPosts()[0]
+      expect(prompt).toBeDefined()
+      if (channelType === 'slack') expectEscapedSlackPrompt(prompt)
+      else expect(prompt?.content).toBe(MENTION_NOTIFICATION)
     }
   )
 })

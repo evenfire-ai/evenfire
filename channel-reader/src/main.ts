@@ -874,7 +874,8 @@ function renderedApprovalPrompt(
   const shellCard = readShellCard(approval.shellCard)
   const notification = approvalPromptText(approval.notification, shellCard, msg)
   return {
-    notification,
+    // Slack reads mention markup in plain text; its blocks keep the notification as it is.
+    notification: msg.channelType === 'slack' ? escapeSlackText(notification) : notification,
     options: toolApprovalMessageOptions(
       msg.channelType,
       notification,
