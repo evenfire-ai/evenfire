@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useState } from 'react'
-import { DataTable, TableViewport } from '@clerum/frontend-components'
+import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
 import {
   type ExternalChannelIdentityWithoutConversation,
   type WorkflowApprovalMediumAccount,
@@ -37,15 +37,18 @@ export function UserApprovalMediumsPanel({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  const load = useCallback(async () => {
+  /** Reads the list; resolves false after it has shown its own load error. */
+  const load = useCallback(async (): Promise<boolean> => {
     setLoading(true)
     setError('')
     try {
       const media = await getAdminUserWorkflowApprovalMediums(userId)
-      setItems(media.items ?? [])
-      setIdentities(media.identities ?? [])
+      setItems(media.items)
+      setIdentities(media.identities)
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
+      return false
     } finally {
       setLoading(false)
     }
@@ -117,6 +120,10 @@ export function UserApprovalMediumsPanel({
       await load()
       showToast('Identity removed.', { tone: 'success' })
     } catch (e) {
+      // 404 and 409 mean the listed row is stale: reload the list before showing the delete
+      // error. A failed reload has already shown its own error, which is kept.
+      const status = (e as { status?: unknown } | null | undefined)?.status
+      if ((status === 404 || status === 409) && !(await load())) return
       setError(e instanceof Error ? e.message : 'Failed to remove identity')
     } finally {
       setBusy(false)
@@ -153,9 +160,7 @@ export function UserApprovalMediumsPanel({
 
       {identities.length > 0 && (
         <div>
-          <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
-            Identities without a conversation
-          </p>
+          <p className="cu-section-title">Identities without a conversation</p>
           <TableViewport className="cu-table-wrap">
             <DataTable className="eft-table cu-table">
               <thead>
@@ -173,15 +178,18 @@ export function UserApprovalMediumsPanel({
                     <td>{identity.providerWorkspaceId}</td>
                     <td>{new Date(identity.createdAt).toLocaleDateString()}</td>
                     <td className="cu-table__cell-actions">
-                      <button
-                        type="button"
-                        className="cu-btn cu-btn--ghost cu-btn--sm"
-                        aria-label={`Remove ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`}
-                        disabled={busy}
-                        onClick={() => void removeIdentity(identity)}
-                      >
-                        Remove
-                      </button>
+                      <RowActionMenu
+                        ariaLabel={`Actions for ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`}
+                        actions={[
+                          {
+                            key: 'remove',
+                            label: 'Remove',
+                            danger: true,
+                            disabled: busy,
+                            onSelect: () => void removeIdentity(identity),
+                          },
+                        ]}
+                      />
                     </td>
                   </tr>
                 ))}
