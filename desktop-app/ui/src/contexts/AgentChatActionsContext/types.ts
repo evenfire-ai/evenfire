@@ -1,6 +1,10 @@
 import type { ReactNode, RefObject } from 'react'
 import type { ChatDeleteFence } from '../../../../src/types'
-import type { ComposerImageAttachment, ComposerReferenceAttachment } from '../../uiTypes'
+import type {
+  ComposerImageAttachment,
+  ComposerImageReadOwner,
+  ComposerReferenceAttachment,
+} from '../../uiTypes'
 
 /** Outcome of the fenced storage mutation, independent of navigation. */
 export type ChatDeleteOutcome = 'deleted' | 'retryable-failure' | 'stale-authority'
@@ -31,7 +35,11 @@ export interface AgentChatActionsContextValue {
   ) => Promise<ChatDeleteOutcome>
   handleSelectChat: (chatId: string) => Promise<void>
   clearComposerSendError: () => void
-  handleAddComposerImageAttachments: (attachments: ComposerImageAttachment[]) => void
+  captureComposerImageReadOwner: () => ComposerImageReadOwner
+  handleAddComposerImageAttachments: (
+    attachments: ComposerImageAttachment[],
+    owner?: ComposerImageReadOwner
+  ) => void
   handleUpdateComposerImageAttachment: (attachment: ComposerImageAttachment) => void
   handleRemoveComposerImageAttachment: (attachmentId: string) => void
   handleAddComposerFiles: (files: File[], draft: string) => void

@@ -13,7 +13,6 @@ import {
   updateAdminUserContext,
 } from '../../services/directory/index.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
-import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
   preferVerifiedMediumAccount,
@@ -24,14 +23,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 async function userExists(userId: string): Promise<boolean> {
   return Boolean(await getAdminUserContext(userId))
-}
-
-function mediumLifecycleStatus(error: string): number {
-  if (error === 'unsupported_medium') return 400
-  if (error === 'telegram_target_required') return 400
-  if (error === 'slack_workspace_id_required') return 400
-  if (error === 'invalid_provider_workspace_id') return 400
-  return 500
 }
 
 export function createAdminUsersRouter(gateway: K8sGateway): Router {
@@ -93,38 +84,6 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
       next(error)
     }
   })
-
-  router.post(
-    '/admin/users/:userId/workflow-approval-mediums/link-sessions',
-    async (req, res, next) => {
-      try {
-        if (!(await userExists(req.params.userId))) {
-          res.status(404).json({ error: 'not_found' })
-          return
-        }
-        const result = await createMediumLinkSession({
-          userId: req.params.userId,
-          medium: String(req.body?.medium || '').trim(),
-          providerWorkspaceId: req.body?.providerWorkspaceId,
-        })
-        res.status(202).json({
-          linkSessionId: result.id,
-          nonce: result.nonce,
-          expiresAt: result.expiresAt,
-          deepLinkUrl: result.deepLinkUrl,
-        })
-      } catch (error) {
-        if (error instanceof Error) {
-          const status = mediumLifecycleStatus(error.message)
-          if (status !== 500) {
-            res.status(status).json({ error: error.message })
-            return
-          }
-        }
-        next(error)
-      }
-    }
-  )
 
   router.put(
     '/admin/users/:userId/workflow-approval-mediums/:accountId/preference',

@@ -1,0 +1,442 @@
+import React from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { ToastProvider } from '@components/Toast'
+import EditCommunicationChannelPage from '../../app/communication-channels/[name]/edit/page'
+import * as api from '../../lib/api'
+import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
+
+/**
+ * The Slack email permission notice on the channel edit page
+ * and the Slack copy of the "Confirmed conversations" panel.
+ */
+
+const navigation = vi.hoisted(() => ({
+  params: { name: 'slack-channel' },
+  push: vi.fn(),
+}))
+
+vi.mock('next/navigation', () => ({
+  useParams: () => navigation.params,
+  useRouter: () => ({ push: navigation.push }),
+}))
+
+vi.mock('@components/AuthGate', () => ({
+  AuthGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('@components/DashboardLayout', () => ({
+  DashboardLayout: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('../../lib/api', async () => {
+  const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+  return {
+    ...actual,
+    apiGet: vi.fn(),
+    apiSend: vi.fn().mockResolvedValue({}),
+    getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+  }
+})
+
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+  navigation.params = { name: 'slack-channel' }
+})
+
+/** Written out rather than imported: the link and the copy are the feature. */
+const RUNBOOK_URL =
+  'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#turn-on-email-linking'
+const BASE_SUBTITLE = 'Conversations are connected from Profile UI and can be removed here.'
+const SLACK_SUBTITLE =
+  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
+const BASE_DELETE_MESSAGE = 'Delete this confirmed conversation from the communication channel?'
+const SLACK_DELETE_MESSAGE =
+  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+
+type ChannelSpec = Record<string, unknown>
+
+const SLACK_CONVERSATION = {
+  channelId: 'C1',
+  workspaceId: 'T1',
+  userIds: ['U1'],
+  title: 'Slack General',
+}
+const TEAMS_CONVERSATION = {
+  channelId: '19:channel@thread.tacv2',
+  tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+  conversationType: 'channel',
+  title: 'Teams General',
+  confirmedAt: '2026-07-10T12:00:00Z',
+}
+const SLACK_SPEC: ChannelSpec = {
+  credentialsSecretRef: { name: 'cc-slack-channel-credentials' },
+  slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: true },
+  slack: [SLACK_CONVERSATION],
+}
+const ALL_PROVIDERS_SPEC: ChannelSpec = {
+  ...SLACK_SPEC,
+  telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
+  teamsSettings: { appName: 'evenfire', appId: '', tenantId: '' },
+  teams: [TEAMS_CONVERSATION],
+}
+
+const permissionPath = (name: string) =>
+  `/api/v1/admin/communication-channels/${name}/slack-email-permission`
+
+type MockedChannel = { spec: ChannelSpec; permission: unknown }
+
+/**
+ * Mocks the page's reads for every channel in `channels`, keyed by name. `permission` is what that
+ * channel's email-permission read answers: a body, an Error the request rejects with, or a promise
+ * that keeps the read pending until the test settles it.
+ */
+function mockChannels(channels: Record<string, MockedChannel>) {
+  vi.mocked(api.apiGet).mockImplementation(async path => {
+    if (path === '/api/v1/admin/hosts') return { items: [{ metadata: { name: 'agent-a' } }] }
+    for (const [name, { spec, permission }] of Object.entries(channels)) {
+      if (path === `/api/v1/admin/communication-channels/${name}`) {
+        return {
+          item: {
+            metadata: { name, namespace: 'channels' },
+            spec: { access: { users: [], teams: [] }, hostRef: 'agent-a', ...spec },
+          },
+        }
+      }
+      if (path === `/api/v1/admin/communication-channels/${name}/credentials`) {
+        return { name, keys: [] }
+      }
+      if (path === permissionPath(name)) {
+        if (permission instanceof Error) throw permission
+        return permission
+      }
+    }
+    throw new Error(`unexpected read ${path}`)
+  })
+}
+
+/** Opens the page on `name`, the only channel its reads know. */
+function mockChannel(name: string, spec: ChannelSpec, permission: unknown) {
+  navigation.params = { name }
+  mockChannels({ [name]: { spec, permission } })
+}
+
+/** A permission read the test settles itself, after the page has moved on to another channel. */
+function deferredPermission() {
+  let resolve!: (body: unknown) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<unknown>((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
+}
+
+/** Settles a pending read and waits until the page has handled it. */
+async function settleRead(settle: () => void) {
+  await act(async () => {
+    settle()
+    await new Promise(done => setTimeout(done, 0))
+  })
+}
+
+function readsOf(path: string): number {
+  return vi.mocked(api.apiGet).mock.calls.filter(([called]) => called === path).length
+}
+
+function pageTree() {
+  return (
+    <ToastProvider>
+      <EditCommunicationChannelPage />
+    </ToastProvider>
+  )
+}
+
+/** Renders the page on its Provider step; `navigate` moves the mounted page to another channel. */
+async function renderLoadedPage() {
+  const { rerender } = render(pageTree())
+  fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
+  return {
+    navigate(name: string) {
+      navigation.params = { name }
+      rerender(pageTree())
+    },
+  }
+}
+
+function selectProvider(name: string) {
+  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('option', { name }))
+}
+
+describe('Slack email permission on the channel edit page', () => {
+  it('missing: an error that names users:read.email and links the email-linking runbook', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, { state: 'missing' })
+    await renderLoadedPage()
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('users:read.email')
+    expect(alert).toHaveTextContent(/does not have the users:read\.email permission/)
+    expect(within(alert).getByRole('link', { name: 'Turn on email linking' })).toHaveAttribute(
+      'href',
+      RUNBOOK_URL
+    )
+    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    // One email-permission read per page load, to the edit page's admin path.
+    expect(readsOf(permissionPath('slack-channel'))).toBe(1)
+  })
+
+  it('unknown: "cannot verify the permission", and no error', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, { state: 'unknown' })
+    await renderLoadedPage()
+
+    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Turn on email linking' })).not.toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-channel'))).toBe(1)
+  })
+
+  it('granted: nothing is shown', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, { state: 'granted' })
+    await renderLoadedPage()
+
+    // Witness: the page loaded and the read was answered.
+    expect(await screen.findByText(SLACK_SUBTITLE)).toBeInTheDocument()
+    await waitFor(() => expect(readsOf(permissionPath('slack-channel'))).toBe(1))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+  })
+
+  it('a failed read is shown as "cannot verify" with its reason, never as granted', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, new Error('Request failed with 502'))
+    await renderLoadedPage()
+
+    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+    expect(screen.getByText('Request failed with 502')).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-channel'))).toBe(1)
+  })
+
+  it('a body without a valid state is shown as "cannot verify", never as granted', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, { state: 'yes' })
+    await renderLoadedPage()
+
+    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+    expect(screen.getByText('The permission response did not carry a state.')).toBeInTheDocument()
+  })
+
+  it('saving with missing is not blocked: the PUT is sent', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, { state: 'missing' })
+    await renderLoadedPage()
+    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+
+    selectProvider('Slack')
+    fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Ops Bot' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(navigation.push).toHaveBeenCalled())
+    const puts = vi
+      .mocked(api.apiSend)
+      .mock.calls.filter(
+        ([method, path]) =>
+          method === 'PUT' && path === '/api/v1/admin/communication-channels/slack-channel'
+      )
+    expect(puts).toHaveLength(1)
+    // Still one read: the save's own re-reads do not repeat the email-permission read.
+    expect(readsOf(permissionPath('slack-channel'))).toBe(1)
+  })
+
+  it('reads the permission once per load: draft edits, steps and tabs do not repeat it', async () => {
+    mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'missing' })
+    await renderLoadedPage()
+    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+
+    selectProvider('Microsoft Teams')
+    selectProvider('Slack')
+    fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Ops Bot' } })
+    fireEvent.click(screen.getByRole('button', { name: /Access/ }))
+
+    expect(readsOf(permissionPath('slack-channel'))).toBe(1)
+    // The answer stays on screen through all of that.
+    expect(screen.getByRole('alert')).toHaveTextContent('users:read.email')
+  })
+
+  it('a channel that is not Slack is not read', async () => {
+    mockChannel(
+      'telegram-channel',
+      { telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true } },
+      { state: 'missing' }
+    )
+    await renderLoadedPage()
+
+    // Witness: the page loaded its channel.
+    expect(await screen.findByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(readsOf('/api/v1/admin/communication-channels/telegram-channel')).toBe(1)
+    expect(readsOf(permissionPath('telegram-channel'))).toBe(0)
+    expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
+  })
+})
+
+describe('an email-permission answer that arrives after the page moved to another channel', () => {
+  /** Only the second Slack channel lists this conversation, so its title shows that it loaded. */
+  const SECOND_SLACK_SPEC: ChannelSpec = {
+    ...SLACK_SPEC,
+    slack: [{ ...SLACK_CONVERSATION, channelId: 'C2', title: 'Slack Support' }],
+  }
+
+  it("a late answer does not replace the current channel's answer", async () => {
+    const firstRead = deferredPermission()
+    mockChannels({
+      'slack-a': { spec: SLACK_SPEC, permission: firstRead.promise },
+      'slack-b': { spec: SECOND_SLACK_SPEC, permission: { state: 'unknown' } },
+    })
+    navigation.params = { name: 'slack-a' }
+    const { navigate } = await renderLoadedPage()
+    await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
+
+    navigate('slack-b')
+    expect(await screen.findByText('Slack Support')).toBeInTheDocument()
+    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+
+    await settleRead(() => firstRead.resolve({ state: 'missing' }))
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByText(/cannot verify the permission/)).toBeInTheDocument()
+    // Witnesses: the second channel is on screen, and each channel was read once.
+    expect(screen.getByText('Slack Support')).toBeInTheDocument()
+    expect(screen.getByText(SLACK_SUBTITLE)).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-a'))).toBe(1)
+    expect(readsOf(permissionPath('slack-b'))).toBe(1)
+  })
+
+  it("a late failure does not replace the current channel's answer", async () => {
+    const firstRead = deferredPermission()
+    mockChannels({
+      'slack-a': { spec: SLACK_SPEC, permission: firstRead.promise },
+      'slack-b': { spec: SECOND_SLACK_SPEC, permission: { state: 'missing' } },
+    })
+    navigation.params = { name: 'slack-a' }
+    const { navigate } = await renderLoadedPage()
+    await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
+
+    navigate('slack-b')
+    expect(await screen.findByText('Slack Support')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+
+    await settleRead(() => firstRead.reject(new Error('Request failed with 502')))
+
+    expect(screen.getByRole('alert')).toHaveTextContent('users:read.email')
+    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Request failed with 502')).not.toBeInTheDocument()
+    // Witnesses: the second channel is on screen, and each channel was read once.
+    expect(screen.getByText('Slack Support')).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-a'))).toBe(1)
+    expect(readsOf(permissionPath('slack-b'))).toBe(1)
+  })
+
+  it('a late answer shows nothing on a channel that is not Slack', async () => {
+    const firstRead = deferredPermission()
+    mockChannels({
+      'slack-a': { spec: SLACK_SPEC, permission: firstRead.promise },
+      'telegram-channel': {
+        spec: { telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true } },
+        permission: { state: 'granted' },
+      },
+    })
+    navigation.params = { name: 'slack-a' }
+    const { navigate } = await renderLoadedPage()
+    await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
+
+    navigate('telegram-channel')
+    // The read settles only after the Telegram channel loaded: the load itself clears the notice,
+    // so an earlier answer would be hidden whether or not the read was invalidated.
+    expect(await screen.findByText(BASE_SUBTITLE)).toBeInTheDocument()
+
+    await settleRead(() => firstRead.resolve({ state: 'missing' }))
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
+    // Witnesses: the Telegram channel is on screen, and only the Slack channel was read.
+    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-a'))).toBe(1)
+    expect(readsOf(permissionPath('telegram-channel'))).toBe(0)
+  })
+})
+
+describe('"Confirmed conversations" panel copy', () => {
+  it('Slack takes the new subtitle; Teams and Telegram keep the base copy', async () => {
+    mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'granted' })
+    await renderLoadedPage()
+
+    selectProvider('Slack')
+    expect(screen.getByText(SLACK_SUBTITLE)).toBeInTheDocument()
+    expect(screen.queryByText(BASE_SUBTITLE)).not.toBeInTheDocument()
+
+    selectProvider('Microsoft Teams')
+    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(screen.queryByText(SLACK_SUBTITLE)).not.toBeInTheDocument()
+
+    selectProvider('Telegram')
+    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(screen.queryByText(SLACK_SUBTITLE)).not.toBeInTheDocument()
+  })
+
+  it('the Slack Delete confirm takes the new text; the Teams one keeps the base text', async () => {
+    mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'granted' })
+    await renderLoadedPage()
+    const user = userEvent.setup()
+
+    selectProvider('Slack')
+    await user.click(screen.getByRole('button', { name: 'Actions for Slack General' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    const slackDialog = await screen.findByRole('alertdialog')
+    expect(slackDialog).toHaveTextContent(SLACK_DELETE_MESSAGE)
+    await user.click(within(slackDialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+
+    selectProvider('Microsoft Teams')
+    await user.click(screen.getByRole('button', { name: 'Actions for Teams General' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    const teamsDialog = await screen.findByRole('alertdialog')
+    expect(teamsDialog).toHaveTextContent(BASE_DELETE_MESSAGE)
+    expect(teamsDialog).not.toHaveTextContent('no one is unlinked')
+    // Cancelled twice: nothing was written.
+    await user.click(within(teamsDialog).getByRole('button', { name: 'Cancel' }))
+    expect(api.apiSend).not.toHaveBeenCalled()
+  })
+})
+
+describe('channels table (no indicator, no request)', () => {
+  it('renders the Slack rows with no permission indicator and no email-permission request', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const slackItem = (name: string) => ({
+      metadata: { name, namespace: 'channels' },
+      spec: {
+        hostRef: 'agent-a',
+        slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: true },
+      },
+    })
+    render(
+      <ToastProvider>
+        <CommunicationChannelsTable
+          provider="slack"
+          items={[slackItem('slack-a'), slackItem('slack-b')]}
+          onChanged={vi.fn().mockResolvedValue(undefined)}
+        />
+      </ToastProvider>
+    )
+
+    // Witness: both Slack rows rendered.
+    expect(screen.getByText('slack-a')).toBeInTheDocument()
+    expect(screen.getByText('slack-b')).toBeInTheDocument()
+    expect(screen.getAllByRole('row').filter(row => row.closest('tbody'))).toHaveLength(2)
+    expect(vi.mocked(api.apiGet)).not.toHaveBeenCalled()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    fetchSpy.mockRestore()
+  })
+})

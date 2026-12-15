@@ -13,7 +13,7 @@
  * them. The deadline is crossed by moving the registration back in both, so
  * "expired" means the same thing on both sides.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
@@ -41,6 +41,21 @@ import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
+
+// The Host routes rate-limit per Host against the limiter's own pool, which no
+// test database backs: each Host request would wait out its connect timeout
+// before the in-process fallback. Neither model limits, so it always allows.
+vi.mock('../src/services/rateLimiterService.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/rateLimiterService.js')>()),
+  checkAndIncrement: vi.fn(async () => ({
+    allowed: true,
+    remaining: 99,
+    resetMs: Date.now() + 60_000,
+    windowStartMs: Date.now(),
+    count: 1,
+    backendAvailable: true,
+  })),
+}))
 
 // The deadline both sides apply. A registration moved back by twice that is
 // past it; a fresh one never is during a run.

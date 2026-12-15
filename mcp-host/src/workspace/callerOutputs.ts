@@ -85,6 +85,19 @@ export function resolveRpcCallerOutputDir(hostBase: string, userId: string): Cal
   return resolveCallerOutputDir(root, { create: false })
 }
 
+/**
+ * Whether `file`, links resolved, sits directly in the outputs directory
+ * `dir`, and is not itself a link. Both the generators (where they wrote) and
+ * the upload (what it reads) hold a file in the folder to this.
+ */
+export function directlyInside(file: string, dir: string): boolean {
+  try {
+    return fs.realpathSync(path.dirname(file)) === dir && !fs.lstatSync(file).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 /** The message a generator returns when the caller's folder cannot be used; it names no path. */
 export function callerOutputUnavailableMessage(code: string): string {
   return (
