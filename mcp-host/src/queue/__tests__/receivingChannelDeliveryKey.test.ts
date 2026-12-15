@@ -127,6 +127,16 @@ describe.each(MEDIA)('Host delivery key with the receiving channel · $medium (S
     expect(runsFor([toA, toB])).toEqual({ runs: 2, outcomes: ['admitted', 'admitted'] })
   })
 
+  it('the replay check before admission (hasAdmittedDelivery) answers per receiving channel', () => {
+    const { queue } = wiredQueue()
+    const toA = delivery(fixture, target('bot-a'))
+    // Witness: A's delivery was admitted, so the index holds a live record.
+    expect(queue.admit(queue.createTaskFromMessage(toA))).toEqual({ admitted: true })
+
+    expect(queue.hasAdmittedDelivery(delivery(fixture, target('bot-a')))).toBe(true)
+    expect(queue.hasAdmittedDelivery(delivery(fixture, target('bot-b')))).toBe(false)
+  })
+
   it('the same channels in two namespaces → two runs', () => {
     const first = delivery(fixture, target('bot-a', 'team-one'))
     const second = delivery(fixture, target('bot-a', 'team-two'))
