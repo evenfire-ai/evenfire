@@ -2285,10 +2285,10 @@ function applyCardSwitch(w: World, view: View, record: SwitchRecord, host: HostO
       if (stored && Object.hasOwn(stored, key)) block[key] = stored[key]
       else delete block[key]
     }
-    // After a lost answer the run decides `created` by its own rule (B1
-    // Ruling 38: the re-read block is exactly the one its PUT writes); where
-    // that rule and the log part, the card's base existence is the product's
-    // call, and S2card does not hold the write to it.
+    // After a lost answer the run decides `created` by its own rule
+    // (B1 Ruling 38: the re-read block is exactly the one its PUT writes);
+    // where that rule and the log part, the card's base existence is the
+    // product's call, and S2card does not hold the write to it.
     const productCreated = outcome.kind === 'saved' && outcome.created
     view.card.base = {
       ...base,
