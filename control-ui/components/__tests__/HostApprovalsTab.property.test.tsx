@@ -3822,8 +3822,9 @@ function checkS3card(w: World): void {
       }
     }
     // No false failure: `not_stored` needs an applied PUT whose stored block
-    // does not hold the draft.
-    if (applied.length > 0) count(w.stats, 'checks', 'S3card')
+    // does not hold the draft. Counted apart, as PR A's S3noFalseFailure is:
+    // S3card counts only the saved case it asserts.
+    if (applied.length > 0) count(w.stats, 'checks', 'S3cardNoFalseFailure')
     if (outcome.kind === 'not_stored') {
       const last = applied.at(-1)
       if (
