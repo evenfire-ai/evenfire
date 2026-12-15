@@ -275,9 +275,12 @@ const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 /** How long a notice that could not be sent holds back the next attempt. */
 const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
 /**
- * Sent when mcp-host answers `missing_channel_grant`, which it does for every
- * `communication_channel_access_denied` of control-api: a known person without
- * access to this conversation, or a Host or channel that does not serve it.
+ * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
+ * does for every `communication_channel_access_denied` of control-api: a known
+ * person without access to this conversation, or a Host or channel that does not
+ * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_TELEGRAM instead: there
+ * control-api denies access only after it found a linked account, so this text
+ * would tell a group that the sender's account is linked.
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
@@ -3187,8 +3190,9 @@ export class ChannelReader {
       return
     }
 
-    // The cause is in the key because the two causes ask for different steps: a
-    // sender who links the account and still lacks the grant is told so. The
+    // The cause is in the key because on Slack and Teams the two causes ask for
+    // different steps: a sender who links the account and still lacks the grant
+    // is told so. Telegram sends one text for both causes. The
     // adapter key is in it because each app in a conversation has its own grants
     // and answers for itself.
     const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
@@ -3222,10 +3226,12 @@ export class ChannelReader {
     this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
 
     let content: string
-    if (cause === 'missing_channel_grant') {
-      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
-    } else if (msg.channelType === 'telegram') {
+    if (msg.channelType === 'telegram') {
+      // Both causes: control-api reports a missing grant on Telegram only for a
+      // linked account, and a group reads the notice.
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
+    } else if (cause === 'missing_channel_grant') {
+      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
     } else {
       const profileUrl = config.profileUiUrl?.trim()
       const baseCopy =
