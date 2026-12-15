@@ -4294,15 +4294,22 @@ function checkS13(w: World): void {
     const empty = outcome.message.startsWith(prefix)
     const mayHave = switchShowsMayHaveSaved(w, record)
     const ownEmpty = own.filter(event => creates(event) && sameJson(blockOf(event.after), {}))
-    // §6.3 "Never removed": the run's `{}` that another writer filled.
-    const filled = (event: StoreEvent) =>
-      changes.some(
+    // §6.3 "Never removed": the run's `{}` that another writer filled, that
+    // is, turned from that `{}` into a block that holds something before any
+    // removal of it. A block another writer creates after the run removed its
+    // own is no fill.
+    const filled = (event: StoreEvent) => {
+      const removal = changes.find(other => index(other) > index(event) && removes(other))
+      return changes.some(
         other =>
           index(other) > index(event) &&
+          (removal === undefined || index(other) < index(removal)) &&
           other.owner?.kind !== 'switch' &&
+          sameJson(blockOf(other.before), {}) &&
           blockOf(other.after) !== undefined &&
           !sameJson(blockOf(other.after), {})
       )
+    }
     // Without strict field validation: a run whose `{}` was the only change
     // of spec since, and whose every later request was answered, removes it.
     for (const event of ownEmpty) {
@@ -6690,6 +6697,37 @@ const PINS = {
       ? null
       : 'the switch did not remove its own {} with a versioned PUT and end in the older-CRD failure'
   },
+  // S13's existence rule (seed 2034868564, Ruling 49 round): the run removes
+  // its own {}; before its answer another writer creates and removes another
+  // block, which is no fill of the run's {}.
+  switchOwnRemovalThenOtherBlock: (w: World) => {
+    const record = w.switches[0]
+    const own = w.timeline.filter(
+      event => event.owner?.kind === 'switch' && event.owner.id === record?.id
+    )
+    const removal = own.find(
+      event => sameJson(blockOf(event.before), {}) && blockOf(event.after) === undefined
+    )
+    const other = w.timeline.filter(
+      event =>
+        event.kind === 'external' &&
+        removal !== undefined &&
+        record?.settleStep !== undefined &&
+        event.step > removal.step &&
+        event.step < record.settleStep
+    )
+    return record?.outcome?.kind === 'failed' &&
+      record.outcome.fallback === null &&
+      own.some(
+        event => blockOf(event.before) === undefined && sameJson(blockOf(event.after), {})
+      ) &&
+      other.some(
+        event => blockOf(event.before) === undefined && blockOf(event.after) !== undefined
+      ) &&
+      other.some(event => blockOf(event.before) !== undefined && blockOf(event.after) === undefined)
+      ? null
+      : 'no run removed its own {} while another writer created and removed another block'
+  },
   switchLeavesEmptyShown: (w: World) => {
     const record = w.switches[0]
     const outcome = record?.outcome
@@ -7697,6 +7735,28 @@ const EXAMPLES: Example[] = [
       pin: 'switchRemovesOwnEmpty',
     },
     [new Step(4), new SetToManual(false), new UntilSettled(24)],
+  ],
+  // S13's existence rule (seed 2034868564): as above; after the run's removal
+  // applies and before its answer, another writer creates a block of its own
+  // and removes it. The run ends in the older-CRD failure, existence as found.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 51,
+      pin: 'switchOwnRemovalThenOtherBlock',
+    },
+    [
+      new Step(4),
+      new SetToManual(false),
+      new Step(7),
+      new External('alpha', { kind: 'channelSwitch', value: false }),
+      new External('alpha', { kind: 'remove' }),
+      new UntilSettled(16),
+    ],
   ],
   // S13's last clause (U38f): as above, with the removal refused (403); the
   // run shows the empty-settings failure, and `{}` stays.
