@@ -2,7 +2,8 @@
 
 Thanks for your interest! evenfire is **open source** under the
 [Mozilla Public License 2.0](LICENSE) (MPL-2.0). Contributions are accepted
-under the same license; see [License of contributions](#license-of-contributions).
+under the same license. There is no Contributor License Agreement to sign.
+See [CLA.md](CLA.md).
 
 ## Set up
 
@@ -176,4 +177,4 @@ for private reporting.
 
 Contributions are accepted under MPL-2.0, the license of the project. There is
 no contributor license agreement to sign. Keyper Labs does not relicense files
-in this repository under proprietary terms.
+in this repository under proprietary terms. Details are in [CLA.md](CLA.md).
