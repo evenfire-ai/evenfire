@@ -1237,7 +1237,11 @@ export async function hasActiveFixedModeChannel(
 }
 
 export interface HostApprovalCappingInput {
-  /** The spec being written; it has already passed `validateHostSpec`. */
+  /**
+   * The spec the write proposes. The Host routes read the channel list from
+   * it before `validateHostSpec`, and they return these warnings only after
+   * that validation has accepted the spec and the write has persisted.
+   */
   incoming: Record<string, unknown>
   /** The stored spec on update; `undefined` on create (the unset baseline). */
   stored: Record<string, unknown> | undefined
