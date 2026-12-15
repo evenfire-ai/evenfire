@@ -2272,6 +2272,36 @@ describe('App chat drawer — universal availability (mini-spec 04a)', () => {
     expect(currentController.handleSelectChatAgent).toHaveBeenCalledOnce()
   })
 
+  // Opening the drawer is an explicit gesture: restoring the last blank chat tab
+  // selects its agent WITH a wake (the controller half lives in
+  // useAppController.hostWake.test.tsx), unlike a blank tab revealed without a
+  // click on it.
+  it.each([null, 'beta'])(
+    'restores the last blank chat tab with its agent waking when the drawer opens (selected agent %s)',
+    selectedAgent => {
+      currentController.workspaceTabs = openFilesTab(
+        createWorkspaceTabsState('chat-tab-1', 'alpha'),
+        { id: 'files-root', path: null }
+      )
+      currentController.selectedAgent = selectedAgent
+      currentController.activeChatId = null
+      currentController.lastActiveChatTabId = 'chat-tab-1'
+      renderApp(<App />)
+      vi.mocked(currentController.handleSelectChatAgent).mockClear()
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      expect(currentController.handleSelectChatAgent).toHaveBeenCalledOnce()
+      const [agent, options] = vi.mocked(currentController.handleSelectChatAgent).mock.calls[0]!
+      expect(agent).toBe('alpha')
+      expect(options).toMatchObject({
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: 'chat-tab-1',
+      })
+      expect(options?.chatId).toBeUndefined()
+      expect(options?.wake).not.toBe(false)
+    }
+  )
+
   it('makes the drawer available on non-chat tabs and hides it on chat tabs (R2)', () => {
     renderApp(<App />)
     expect(appHeaderHarness.props?.drawerAvailable).toBe(false) // chat tab
