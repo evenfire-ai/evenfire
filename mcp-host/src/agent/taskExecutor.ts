@@ -3135,7 +3135,8 @@ export class TaskExecutor {
    * remote OAuth partitions (per-user and SHARED oauth-context) so their tools
    * are in the catalog this turn builds — a failure only forfeits that head start
    * and falls back to lazy admission, so it NEVER throws. It runs once per task
-   * (createToolRegistry is cached by toolRegistryPromise), and the abort only cuts
+   * (the no-argument buildToolRegistry call is cached by toolRegistryPromise;
+   * a call with options builds a fresh registry), and the abort only cuts
    * this turn's wait: the admissions belong to the manager, are coalesced there,
    * and outlive the turn.
    */
