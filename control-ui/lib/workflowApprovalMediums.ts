@@ -25,7 +25,7 @@ export type AdminUserWorkflowApprovalMediumList = {
 
 /**
  * Reads the user's approval DMs and identities without a conversation. The list answer always
- * carries both arrays; an answer without either one is refused instead of read as empty.
+ * carries both arrays; an answer that lacks one of them is refused instead of read as empty.
  */
 export async function getAdminUserWorkflowApprovalMediums(
   userId: string
