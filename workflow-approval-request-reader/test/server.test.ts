@@ -73,13 +73,17 @@ const APPROVAL_ID = '99999999-8888-7777-6666-555555555555'
 const SLACK_TARGET_ID = 'slack:test-target'
 
 /**
- * The mocked verify-signature answer for a target. Like control-api, it carries the bot
- * user id ('UAPP') only when the reader asks for it with `botIdentity: 'required'`.
+ * The mocked verify-signature answer for a target, as the real client returns it: the bot
+ * user id ('UAPP') only when the reader asks for it with `botIdentity: 'required'`, and
+ * the thread state (the target's `threadState`, `none` when it names none) only for a
+ * request that sent `opensThread`.
  */
 function slackTargetAnswer(target: Record<string, unknown>) {
-  return async (_cfg: unknown, params: { botIdentity: string }) => ({
-    ...target,
+  const { threadState = 'none', ...answer } = target
+  return async (_cfg: unknown, params: { botIdentity: string; opensThread?: boolean }) => ({
+    ...answer,
     botUserId: params.botIdentity === 'required' ? 'UAPP' : null,
+    threadState: params.opensThread === undefined ? null : threadState,
   })
 }
 const TEAMS_TARGET_ID = 'teams:test-target'
@@ -1098,7 +1102,6 @@ describe('workflow approval request reader server', () => {
           communicationChannelRef: 'channels/slack-app',
           providerWorkspaceId: 'T123',
           replyInThreads: true,
-          replyOnlyWhenMentioned: true,
         }),
         expect.objectContaining({
           content: 'hello',
@@ -1151,7 +1154,6 @@ describe('workflow approval request reader server', () => {
           hostRef: 'sandbox-recipes/figure-d-recipe',
           communicationChannelRef: 'channels/teams-bot',
           providerWorkspaceId: 'tenant-1',
-          replyOnlyWhenMentioned: true,
         }),
         expect.objectContaining({
           content: 'Download the completed workflow result',
@@ -1269,7 +1271,8 @@ describe('workflow approval request reader server', () => {
       await vi.waitFor(() => {
         expect(handoffTeamsMessageToChannelReader).toHaveBeenCalledWith(
           expect.any(Object),
-          expect.objectContaining({ replyOnlyWhenMentioned: true }),
+          // The stored option is not carried to channel-reader (X14).
+          expect.not.objectContaining({ replyOnlyWhenMentioned: expect.anything() }),
           expect.objectContaining({
             content: 'tool:a:abcdefghijklmnop',
             providerUserId: 'teams-user-1',
@@ -1323,7 +1326,8 @@ describe('workflow approval request reader server', () => {
     await vi.waitFor(() => {
       expect(handoffSlackMessageToChannelReader).toHaveBeenCalledWith(
         expect.any(Object),
-        expect.objectContaining({ replyOnlyWhenMentioned: true }),
+        // The stored option is not carried to channel-reader (X14).
+          expect.not.objectContaining({ replyOnlyWhenMentioned: expect.anything() }),
         expect.objectContaining({
           content: 'tool:d:abcdefghijklmnop',
           providerUserId: 'U123',
@@ -1337,6 +1341,8 @@ describe('workflow approval request reader server', () => {
     })
   })
 
+  // R14: in a thread the bot follows alone, a reply that names a person is handed off
+  // with the person's leading mention kept.
   it('preserves leading user mentions in Slack message events', async () => {
     vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
       slackTargetAnswer({
@@ -1348,6 +1354,7 @@ describe('workflow approval request reader server', () => {
         replyOnlyWhenMentioned: false,
         channelName: 'slack-app',
         channelNamespace: 'channels',
+        threadState: 'sole',
       })
     )
     const body = JSON.stringify({
@@ -1360,6 +1367,7 @@ describe('workflow approval request reader server', () => {
         channel: 'C123',
         text: '<@U456> can you check this ticket?',
         ts: '1710000000.000004',
+        thread_ts: '1710000000.000001',
       },
     })
     const timestamp = `${Math.floor(Date.now() / 1000)}`
@@ -1381,7 +1389,6 @@ describe('workflow approval request reader server', () => {
         expect.any(Object),
         expect.objectContaining({
           communicationChannelRef: 'channels/slack-app',
-          replyOnlyWhenMentioned: false,
         }),
         expect.objectContaining({
           content: '<@U456> can you check this ticket?',
@@ -1439,7 +1446,6 @@ describe('workflow approval request reader server', () => {
         expect.any(Object),
         expect.objectContaining({
           communicationChannelRef: 'channels/slack-app',
-          replyOnlyWhenMentioned: true,
         }),
         expect.objectContaining({
           content: '\\approve research-summary-workflow',
@@ -1452,7 +1458,9 @@ describe('workflow approval request reader server', () => {
     })
   })
 
-  it('ignores Slack app_mention envelopes when mention is not required', async () => {
+  // R41: the stored option is not read. At the base a target whose option was false
+  // refused every app_mention; the bot's own mention is now handed off (R4).
+  it('hands a Slack app_mention to channel-reader whatever the stored option', async () => {
     vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
       slackTargetAnswer({
         ok: true,
@@ -1490,11 +1498,19 @@ describe('workflow approval request reader server', () => {
       SLACK_TARGET_ID
     )
 
-    expect(response).toEqual({
-      status: 200,
-      body: { ok: true, ignored: true },
+    expect(response).toEqual({ status: 200, body: { ok: true } })
+    await vi.waitFor(() => {
+      expect(handoffSlackMessageToChannelReader).toHaveBeenCalledWith(
+        expect.any(Object),
+        expect.not.objectContaining({ replyOnlyWhenMentioned: expect.anything() }),
+        expect.objectContaining({
+          content: 'hello',
+          providerEventId: 'slack:T123:C123:1710000998.000001',
+        }),
+        true,
+        expect.any(Number)
+      )
     })
-    expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
   })
 
   // The bot post and the edit keep the fields of deliveries captured from real Slack,
@@ -1751,7 +1767,6 @@ describe('workflow approval request reader server', () => {
           hostRef: 'sandbox-recipes/figure-d-recipe',
           communicationChannelRef: 'channels/slack-app',
           replyInThreads: true,
-          replyOnlyWhenMentioned: true,
         }),
         expect.objectContaining({
           content: 'hello again',
@@ -2313,7 +2328,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: true,
   }
-  // Bot A's app on a channel that answers every message.
+  // Bot A's app on a channel whose stored option is false (not read, R41), answered as a
+  // thread bot A follows alone: it answers every reply in that thread (R13).
   const TARGET_A_OPEN: FakeSlackTarget = {
     targetId: 'slack:bot-a-open',
     hostRef: 'host-a-open',
@@ -2322,6 +2338,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     botUserId: BOT_A_USER_ID,
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: false,
+    threadState: 'sole',
   }
   // A second target id that control-api resolves to TARGET_A_OPEN's channel: another URL
   // spelling of the same channel.
@@ -2329,7 +2346,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     ...TARGET_A_OPEN,
     targetId: 'slack:bot-a-open-alias',
   }
-  // Bot B's app on a channel that answers every message.
+  // Bot B's app, answered as a thread bot B follows alone (R13).
   const TARGET_B_OPEN: FakeSlackTarget = {
     targetId: 'slack:bot-b-open',
     hostRef: 'host-b-open',
@@ -2338,7 +2355,18 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     botUserId: BOT_B_USER_ID,
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: false,
+    threadState: 'sole',
   }
+  // A control-api older than the reader: it answers without the thread state (R78).
+  const TARGET_A_OLD_CONTROL_API: FakeSlackTarget = {
+    ...TARGET_A,
+    targetId: 'slack:bot-a-old-control-api',
+    hostRef: 'host-a-old-control-api',
+    name: 'slack-a-old-control-api',
+    threadState: 'omitted',
+  }
+  // The root of the thread the "open" targets follow alone.
+  const OPEN_THREAD_TS = '1799999999.000100'
   // A target whose control-api answers without a bot user id (an older control-api).
   const TARGET_NO_ID: FakeSlackTarget = {
     targetId: 'slack:bot-no-id',
@@ -2393,8 +2421,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     name: 'teams-two',
     appId: 'teams-app-two',
   }
-  // Bot A of the BUG-344 share fixtures, on a channel that answers every
-  // message, so the capture payloads can be delivered as Slack sent them.
+  // Bot A of the BUG-344 share fixtures, answered as a thread it follows alone. The
+  // captures are top-level posts without a mention, which no target admits (R3); a test
+  // delivers them as replies in that thread (`inOpenThread`).
   const TARGET_CAPTURE_A_OPEN: FakeSlackTarget = {
     targetId: 'slack:capture-a-open',
     hostRef: 'host-capture-a-open',
@@ -2403,6 +2432,15 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     botUserId: SHARE_CAPTURE_BOT_A_USER_ID,
     providerWorkspaceId: SHARE_CAPTURE_TEAM_ID,
     replyOnlyWhenMentioned: false,
+    threadState: 'sole',
+  }
+
+  /** A captured delivery, unchanged but for a `thread_ts`: a reply in the open thread. */
+  function inOpenThread(payload: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    return {
+      ...payload,
+      event: { ...(payload.event as Record<string, unknown>), thread_ts: OPEN_THREAD_TS },
+    }
   }
   // A target whose control-api answers 200 without a host ref.
   const TARGET_NO_HOST_REF: FakeSlackTarget = {
@@ -2512,6 +2550,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
         TARGET_A_BAD_SIGNATURE,
         TARGET_A_OPEN_ALIAS,
         TARGET_NO_HOST_REF,
+        TARGET_A_OLD_CONTROL_API,
         TARGET_CAPTURE_A_OPEN,
       ],
       teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS, TEAMS_NO_REF],
@@ -2724,6 +2763,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       eventType: 'message',
       text: 'status of the alias build please',
       ts: nextTs(),
+      threadTs: OPEN_THREAD_TS,
     })
 
     const first = await deliverSlack(TARGET_A_OPEN, payload)
@@ -2950,11 +2990,13 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     async (_name, first, second) => {
       const ts = nextTs()
       const text = `${mention(BOT_A_USER_ID)} hi`
-      // B answers every message, so the same event passes both gates.
+      // A reply in a thread B follows alone that mentions A: A admits it by its own
+      // mention, B by its thread state, so the same event passes both gates.
       const targets: Record<string, FakeSlackTarget> = { A: TARGET_A, B: TARGET_B_OPEN }
+      const payload = slackHumanEvent({ eventType: 'message', text, ts, threadTs: OPEN_THREAD_TS })
       const responses: Record<string, { status: number; body: unknown }> = {}
-      responses[first] = await deliverHuman(targets[first]!, 'message', text, ts)
-      responses[second] = await deliverHuman(targets[second]!, 'message', text, ts)
+      responses[first] = await deliverSlack(targets[first]!, payload)
+      responses[second] = await deliverSlack(targets[second]!, payload)
 
       expect(responses.A).toEqual({ status: 200, body: { ok: true } })
       expect(responses.B).toEqual({ status: 200, body: { ok: true } })
@@ -3025,18 +3067,18 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       // R73: a sign, letters and a repeated header (Node joins it with ", ").
       const malformed = ['abc', '-1', '1, 2']
       for (const header of malformed) {
-        expect(await deliverCapture(CAPTURE_A_ORIGINAL, header)).toEqual({
+        expect(await deliverCapture(inOpenThread(CAPTURE_A_ORIGINAL), header)).toEqual({
           status: 400,
           body: { error: 'invalid_slack_retry_num' },
         })
       }
       // R69: the same event without the header is handed off.
-      expect(await deliverCapture(CAPTURE_A_ORIGINAL)).toEqual({
+      expect(await deliverCapture(inOpenThread(CAPTURE_A_ORIGINAL))).toEqual({
         status: 200,
         body: { ok: true },
       })
       // R70: a Slack retry number of 2.
-      expect(await deliverCapture(CAPTURE_A_SHARE_COMMENT_MESSAGE, '2')).toEqual({
+      expect(await deliverCapture(inOpenThread(CAPTURE_A_SHARE_COMMENT_MESSAGE), '2')).toEqual({
         status: 200,
         body: { ok: true },
       })
@@ -3126,9 +3168,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     }
   })
 
-  // PR01 S9 (R24, R25): outside a DM a mention-only target takes an app_mention only
-  // when the text mentions its own bot.
-  it('app_mention without the target bot mention is ignored in a mention-only channel', async () => {
+  // PR01 S9 (R24, R25): outside a DM a target takes an app_mention only when the text
+  // mentions its own bot.
+  it('app_mention without the target bot mention is ignored in a channel', async () => {
     const foreign = await deliverHuman(
       TARGET_A,
       'app_mention',
@@ -3164,18 +3206,20 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     expect(verifyCallsFor(TARGET_A)).toBe(3)
   })
 
-  it('a leading human mention is not addressed to the bot', async () => {
+  // R5: the bot's mention after a person's is the bot's own mention in any position;
+  // both copies are handed off with one provider event id, and only a leading own mention
+  // would be stripped, so the text is kept.
+  it('a leading human mention is kept and the later bot mention admits both copies', async () => {
     const ts = nextTs()
     const text = `${mention(HUMAN_USER_ID)} ${mention(BOT_A_USER_ID)} hi`
     const message = await deliverHuman(TARGET_A, 'message', text, ts)
-    expect(message).toEqual({ status: 200, body: { ok: true, ignored: true } })
-
-    // The app_mention of the same text carries it, with nothing removed.
+    expect(message).toEqual({ status: 200, body: { ok: true } })
     const appMention = await deliverHuman(TARGET_A, 'app_mention', text, ts)
     expect(appMention).toEqual({ status: 200, body: { ok: true } })
-    const handoffs = await waitForHandoffs(channelReader, 1)
-    expect(handoffs).toHaveLength(1)
-    expect(handoffs[0]!.body.content).toBe(text)
+    const handoffs = await waitForHandoffs(channelReader, 2)
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs.map(handoff => handoff.body.content)).toEqual([text, text])
+    expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
     expect(verifyCallsFor(TARGET_A)).toBe(2)
   })
 
@@ -3212,32 +3256,66 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       await deliverHuman(TARGET_B, 'app_mention', text, ts),
     ]
 
-    // Bot B's message is refused by its mention gate; bot A's app_mention twin is handed
-    // off (pr01-slack-accept-mark R11, X5).
+    // R7: each bot admits both copies by its own mention, in any position; the app_mention
+    // twins are handed off too (pr01-slack-accept-mark R11, X5). Only a leading own
+    // mention is stripped.
     expect(results).toEqual([
       { status: 200, body: { ok: true } },
-      { status: 200, body: { ok: true, ignored: true } },
+      { status: 200, body: { ok: true } },
       { status: 200, body: { ok: true } },
       { status: 200, body: { ok: true } },
     ])
-    await waitForHandoffs(channelReader, 3)
-    expect(channelReader.handoffs).toHaveLength(3)
+    await waitForHandoffs(channelReader, 4)
+    expect(channelReader.handoffs).toHaveLength(4)
     expect(handoffsTo(TARGET_A).map(handoff => handoff.body.content)).toEqual([
       `${mention(BOT_B_USER_ID)} hi`,
       `${mention(BOT_B_USER_ID)} hi`,
     ])
-    expect(handoffsTo(TARGET_B).map(handoff => handoff.body.content)).toEqual([text])
+    expect(handoffsTo(TARGET_B).map(handoff => handoff.body.content)).toEqual([text, text])
   })
 
-  it('a flag-false target answers a message that mentions another bot', async () => {
+  // R6, SF-10: the base answered this message at a target whose option was false. The
+  // option is not read, and a top-level post is never admitted by the thread state.
+  it('a top-level message that names only another bot is refused at a sole target', async () => {
     const text = `${mention(BOT_B_USER_ID)} hi`
     const response = await deliverHuman(TARGET_A_OPEN, 'message', text, nextTs())
+    expect(response).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyRequestsFor(TARGET_A_OPEN).map(request => request.opensThread)).toEqual([true])
 
-    expect(response).toEqual({ status: 200, body: { ok: true } })
+    // Positive control: the same target admits a reply in its thread.
+    const reply = await deliverSlack(
+      TARGET_A_OPEN,
+      slackHumanEvent({ eventType: 'message', text: 'hi', ts: nextTs(), threadTs: OPEN_THREAD_TS })
+    )
+    expect(reply).toEqual({ status: 200, body: { ok: true } })
     const handoffs = await waitForHandoffs(channelReader, 1)
     expect(handoffs).toHaveLength(1)
     expect(handoffs[0]!.host).toBe(TARGET_A_OPEN.hostRef)
-    expect(handoffs[0]!.body.content).toBe(text)
+    expect(handoffs[0]!.body.content).toBe('hi')
+  })
+
+  // S11 (R78): a control-api older than the reader answers without the thread state; the
+  // reader refuses the delivery with a 502 and hands nothing off.
+  it('a verify-signature answer without threadState is a 502 to Slack and nothing is handed off', async () => {
+    const ts = nextTs()
+    const refused = await deliverHuman(
+      TARGET_A_OLD_CONTROL_API,
+      'message',
+      `${mention(BOT_A_USER_ID)} hi`,
+      ts
+    )
+    expect(refused).toEqual({ status: 502, body: { error: 'slack_thread_state_missing' } })
+    // Witness: the request went out with opensThread.
+    expect(verifyRequestsFor(TARGET_A_OLD_CONTROL_API)).toEqual([
+      expect.objectContaining({ botIdentity: 'required', opensThread: true }),
+    ])
+
+    // Positive control: the same message at a target whose answer carries the state.
+    const accepted = await deliverHuman(TARGET_A, 'message', `${mention(BOT_A_USER_ID)} hi`, ts)
+    expect(accepted).toEqual({ status: 200, body: { ok: true } })
+    await waitForHandoffs(channelReader, 1)
+    expect(channelReader.handoffs).toHaveLength(1)
+    expect(channelReader.handoffs[0]!.host).toBe(TARGET_A.hostRef)
   })
 
   it('verify with another bot\'s mention is not an enrolment', async () => {
@@ -3266,9 +3344,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     })
   })
 
-  // S24: with the flag off every message passes the gate, so only the enrolment rule
-  // keeps another bot's verify command from enrolling at this target.
-  it('verify with another bot\'s mention is not an enrolment at a target with the flag off', async () => {
+  // S24: at a target whose stored option is false (not read, R41), another bot's verify
+  // command does not enrol at this target.
+  it('verify with another bot\'s mention is not an enrolment at a target whose stored option is false', async () => {
     const ignored = await deliverHuman(
       TARGET_A_OPEN,
       'message',
@@ -3334,7 +3412,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
 
     controlApi.setSlackIdentityResponse(TARGET_A_RETRY.targetId, {
       status: 200,
-      body: slackVerifySuccessBody(TARGET_A_RETRY, 'required'),
+      body: slackVerifySuccessBody(TARGET_A_RETRY, 'required', true),
     })
     const processed = await deliverSlack(TARGET_A_RETRY, payload)
     expect(processed).toEqual({ status: 200, body: { ok: true } })
@@ -3614,10 +3692,10 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     ])
   })
 
-  it('a mentioned command is handed off stripped in a channel, with the flag off, and in a DM', async () => {
+  it('a mentioned command is handed off stripped in a channel, whatever the stored option, and in a DM', async () => {
     const contexts: Array<{ name: string; target: FakeSlackTarget; channel: string }> = [
-      { name: 'channel, flag on', target: TARGET_A, channel: SLACK_CHANNEL_ID },
-      { name: 'channel, flag off', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID },
+      { name: 'channel, stored option true', target: TARGET_A, channel: SLACK_CHANNEL_ID },
+      { name: 'channel, stored option false', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID },
       { name: 'DM', target: TARGET_A, channel: SLACK_DM_CHANNEL_ID },
     ]
     let ran = 0
@@ -3682,20 +3760,22 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     }
   })
 
+  // R37: a command that names bot B decides nothing at bot A, whatever the stored option
+  // (R41); in a one-to-one DM it is handed off as chat.
   it('another bot\'s mention before a command', async () => {
     const text = `${mention(BOT_B_USER_ID)} /approve`
     const ignored = await deliverHuman(TARGET_A, 'message', text, nextTs())
     expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    const optionFalse = await deliverHuman(TARGET_A_OPEN, 'message', text, nextTs())
+    expect(optionFalse).toEqual({ status: 200, body: { ok: true, ignored: true } })
     expect(verifyCallsFor(TARGET_A)).toBe(1)
+    expect(verifyCallsFor(TARGET_A_OPEN)).toBe(1)
 
-    const flagOff = await deliverHuman(TARGET_A_OPEN, 'message', text, nextTs())
     const dm = await deliverHuman(TARGET_A, 'message', text, nextTs(), SLACK_DM_CHANNEL_ID)
-    expect(flagOff).toEqual({ status: 200, body: { ok: true } })
     expect(dm).toEqual({ status: 200, body: { ok: true } })
-    const handoffs = await waitForHandoffs(channelReader, 2)
-    expect(handoffs).toHaveLength(2)
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
     expect(handoffs.map(handoff => [handoff.host, handoff.body.content, handoff.body.mentionedTargetBot])).toEqual([
-      [TARGET_A_OPEN.hostRef, text, false],
       [TARGET_A.hostRef, text, false],
     ])
   })
@@ -3749,15 +3829,22 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       {
         name: 'a command that mentions both bots',
         text: `${mention(BOT_A_USER_ID)} ${mention(BOT_B_USER_ID)} /approve`,
+        // Not a command for either bot (the other bot's mention stays); each admits its
+        // copies by its own mention (R7).
         deliveries: [
           { target: TARGET_A, eventType: 'message', accepted: true },
-          { target: TARGET_B, eventType: 'message', accepted: false },
+          { target: TARGET_B, eventType: 'message', accepted: true },
           { target: TARGET_B, eventType: 'app_mention', accepted: true },
         ],
         expected: [
           {
             host: TARGET_A.hostRef,
             content: `${mention(BOT_B_USER_ID)} /approve`,
+            mentionedTargetBot: true,
+          },
+          {
+            host: TARGET_B.hostRef,
+            content: `${mention(BOT_A_USER_ID)} ${mention(BOT_B_USER_ID)} /approve`,
             mentionedTargetBot: true,
           },
           {
@@ -3836,12 +3923,12 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     expect(controlApi.slackVerifyCalls).toHaveLength(bare.length * 2)
 
     // Mentioned, they are chat wherever the gate accepts the message. The content
-    // loses the own mention only where a leading mention is stripped: an accepted
-    // channel message with the flag on.
+    // loses the own leading mention in every message outside a one-to-one DM, whatever
+    // the stored option (SP-7, X11).
     const mentioned = `${mention(BOT_A_USER_ID)} /deny always`
     const contexts: Array<{ name: string; target: FakeSlackTarget; channel: string; content: string }> = [
-      { name: 'channel, flag on', target: TARGET_A, channel: SLACK_CHANNEL_ID, content: '/deny always' },
-      { name: 'channel, flag off', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID, content: mentioned },
+      { name: 'channel, stored option true', target: TARGET_A, channel: SLACK_CHANNEL_ID, content: '/deny always' },
+      { name: 'channel, stored option false', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID, content: '/deny always' },
       { name: 'DM', target: TARGET_A, channel: SLACK_DM_CHANNEL_ID, content: mentioned },
     ]
     for (const context of contexts) {
@@ -3935,7 +4022,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
           expected: [{ host: TARGET_A.hostRef, body: chatHandoff }],
         },
         {
-          name: 'verify in a channel, flag on',
+          name: 'verify in a channel, stored option true',
           deliveries: [
             {
               target: TARGET_A,
@@ -3947,7 +4034,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
           expected: [{ host: TARGET_A.hostRef, body: enrollmentHandoff }],
         },
         {
-          name: 'verify in a channel, flag off',
+          name: 'verify in a channel, stored option false',
           deliveries: [
             {
               target: TARGET_A_OPEN,

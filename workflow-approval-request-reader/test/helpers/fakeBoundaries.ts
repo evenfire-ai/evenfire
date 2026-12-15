@@ -3,6 +3,8 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 
+export type FakeThreadState = 'none' | 'sole' | 'shared'
+
 export type FakeSlackTarget = {
   targetId: string
   hostRef: string
@@ -10,8 +12,19 @@ export type FakeSlackTarget = {
   name: string
   botUserId: string
   providerWorkspaceId: string
-  replyOnlyWhenMentioned: boolean
+  /**
+   * The stored option control-api still sends for one release; the reader does not
+   * read it. Absent means unset: the answer carries no such key.
+   */
+  replyOnlyWhenMentioned?: boolean
   replyInThreads?: boolean
+  /**
+   * The bot's thread state control-api answers to a request that sends `opensThread`;
+   * `none` when absent (no participation row), as for a thread the bot was never
+   * addressed in. `omitted` answers without the field, as a control-api older than the
+   * reader does.
+   */
+  threadState?: FakeThreadState | 'omitted'
 }
 
 export type FakeTeamsTarget = {
@@ -20,7 +33,8 @@ export type FakeTeamsTarget = {
   namespace: string
   name: string
   providerWorkspaceId: string
-  replyOnlyWhenMentioned: boolean
+  /** The stored option control-api still sends; absent means unset. */
+  replyOnlyWhenMentioned?: boolean
   appId: string
 }
 
@@ -72,22 +86,30 @@ const TEAMS_RESOLVE_RE = /^\/api\/v1\/internal\/workflow-approval-reader\/teams-
 
 /**
  * control-api's verify-signature 200 body for a target. It carries the bot user id only
- * for a request with `botIdentity: 'required'`, as control-api answers.
+ * for a request with `botIdentity: 'required'`, and the thread state only for a request
+ * that sent `opensThread`, as control-api answers. The stored option is sent when it is
+ * set.
  */
 export function slackVerifySuccessBody(
   target: FakeSlackTarget,
-  botIdentity: 'required' | 'not_required'
+  botIdentity: 'required' | 'not_required',
+  opensThreadSent = false
 ): Record<string, unknown> {
   return {
     ok: true,
     hostRef: target.hostRef,
     communicationChannelRef: `${target.namespace}/${target.name}`,
     providerWorkspaceId: target.providerWorkspaceId,
-    replyOnlyWhenMentioned: target.replyOnlyWhenMentioned,
+    ...(target.replyOnlyWhenMentioned === undefined
+      ? {}
+      : { replyOnlyWhenMentioned: target.replyOnlyWhenMentioned }),
     replyInThreads: target.replyInThreads === true,
     channelName: target.name,
     channelNamespace: target.namespace,
     ...(botIdentity === 'required' ? { botUserId: target.botUserId } : {}),
+    ...(opensThreadSent && target.threadState !== 'omitted'
+      ? { threadState: target.threadState ?? 'none' }
+      : {}),
   }
 }
 
@@ -96,6 +118,8 @@ export type RecordedSlackVerify = {
   targetId: string
   /** The body's `botIdentity`; `undefined` when the request did not send it. */
   botIdentity: unknown
+  /** The body's `opensThread`; `undefined` when the request did not send it. */
+  opensThread: unknown
   timestamp: unknown
   signature: unknown
 }
@@ -123,6 +147,8 @@ export type FakeControlApi = {
    * decides when each request resumes.
    */
   setSlackVerifyGate(gate: ((targetId: string) => Promise<unknown>) | null): void
+  /** Sets the thread state answered for one target from now on. */
+  setSlackThreadState(targetId: string, threadState: FakeThreadState): void
   /** Replaces the Teams resolve answer for one target. */
   setTeamsResolveResponse(targetId: string, response: FakeResponse): void
   close(): Promise<void>
@@ -132,7 +158,9 @@ export async function startFakeControlApi(params: {
   slackTargets: FakeSlackTarget[]
   teamsTargets?: FakeTeamsTarget[]
 }): Promise<FakeControlApi> {
-  const slackTargets = new Map(params.slackTargets.map(target => [target.targetId, target]))
+  const slackTargets = new Map<string, FakeSlackTarget>(
+    params.slackTargets.map(target => [target.targetId, { ...target }])
+  )
   const teamsTargets = new Map((params.teamsTargets ?? []).map(target => [target.targetId, target]))
   const slackOverrides = new Map<string, FakeResponse>()
   const slackIdentityOverrides = new Map<string, FakeResponse>()
@@ -152,12 +180,14 @@ export async function startFakeControlApi(params: {
       slackVerifyRequests.push({
         targetId,
         botIdentity: body.botIdentity,
+        opensThread: body.opensThread,
         timestamp: body.timestamp,
         signature: body.signature,
       })
       if (gate) await gate(targetId)
       // control-api's order: the request fields (an empty timestamp or signature, an
-      // unknown botIdentity; absent means not_required), then the timestamp's freshness
+      // unknown botIdentity, an `opensThread` that is present and not a boolean; absent
+      // botIdentity means not_required), then the timestamp's freshness
       // (not finite, or more than 300 s from now), both before any read; then the target,
       // then the signature, then the identity, for `required` only.
       const botIdentity = body.botIdentity === undefined ? 'not_required' : body.botIdentity
@@ -165,7 +195,8 @@ export async function startFakeControlApi(params: {
       if (
         !timestamp ||
         !String(body.signature || '').trim() ||
-        (botIdentity !== 'required' && botIdentity !== 'not_required')
+        (botIdentity !== 'required' && botIdentity !== 'not_required') ||
+        (body.opensThread !== undefined && typeof body.opensThread !== 'boolean')
       ) {
         return send(res, { status: 400, body: { error: 'invalid_signature_payload' } })
       }
@@ -179,7 +210,10 @@ export async function startFakeControlApi(params: {
       if (override) return send(res, override)
       const identityOverride = slackIdentityOverrides.get(targetId)
       if (botIdentity === 'required' && identityOverride) return send(res, identityOverride)
-      return send(res, { status: 200, body: slackVerifySuccessBody(target, botIdentity) })
+      return send(res, {
+        status: 200,
+        body: slackVerifySuccessBody(target, botIdentity, body.opensThread !== undefined),
+      })
     }
     const teamsMatch = TEAMS_RESOLVE_RE.exec(path)
     if (req.method === 'GET' && teamsMatch) {
@@ -198,7 +232,9 @@ export async function startFakeControlApi(params: {
           providerWorkspaceId: target.providerWorkspaceId,
           tenantId: target.providerWorkspaceId,
           appId: target.appId,
-          replyOnlyWhenMentioned: target.replyOnlyWhenMentioned,
+          ...(target.replyOnlyWhenMentioned === undefined
+            ? {}
+            : { replyOnlyWhenMentioned: target.replyOnlyWhenMentioned }),
           channelName: target.name,
           channelNamespace: target.namespace,
         },
@@ -222,6 +258,11 @@ export async function startFakeControlApi(params: {
     },
     setSlackVerifyGate(next) {
       gate = next
+    },
+    setSlackThreadState(targetId, threadState) {
+      const target = slackTargets.get(targetId)
+      if (!target) throw new Error(`fake control-api has no Slack target ${targetId}`)
+      target.threadState = threadState
     },
     setTeamsResolveResponse(targetId, response) {
       teamsOverrides.set(targetId, response)

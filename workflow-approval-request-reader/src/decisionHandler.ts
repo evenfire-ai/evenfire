@@ -3,6 +3,11 @@ import {
   ownMentionLengthAt,
   withoutLeadingOwnMention,
 } from './slackMention.js'
+import {
+  slackEditCheck,
+  slackEventFields,
+  slackEventId,
+} from './slackEventFields.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 export type ApprovalDecision = 'approve' | 'deny'
@@ -93,6 +98,8 @@ export type ReaderMessageCommand = {
   providerReplyToMessageId?: string | null
   providerEventId: string
   providerMessageTs: string
+  /** `edited.ts` of a Slack edit; absent for every other message. */
+  providerMessageEditTs?: string
   threadTs?: string | null
   slackEventKind?: 'event_callback' | 'block_actions'
   attachments?: ProviderAttachmentDescriptorV1[]
@@ -152,11 +159,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
-}
-
-function slackEvent(payload: unknown): Record<string, unknown> {
-  const body = asRecord(payload)
-  return asRecord(body.event)
 }
 
 function teamsChannelData(payload: unknown): Record<string, unknown> {
@@ -464,8 +466,7 @@ type SlackSharedMessage = { authorName: string; authorId: string; text: string }
  * empty after trimming is dropped: it carries no content, so it neither makes an event a
  * message nor renders a block.
  */
-function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage[] {
-  const attachments = Array.isArray(event.attachments) ? event.attachments : []
+function slackSharedMessages(attachments: unknown[]): SlackSharedMessage[] {
   return attachments
     .map(asRecord)
     .filter(attachment => attachment.is_share === true)
@@ -477,8 +478,7 @@ function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage
     .filter(share => share.text.trim() !== '')
 }
 
-function extractSlackAttachments(event: Record<string, unknown>): ProviderAttachmentDescriptorV1[] {
-  const rawFiles = Array.isArray(event.files) ? event.files : []
+function extractSlackAttachments(rawFiles: unknown[]): ProviderAttachmentDescriptorV1[] {
   const attachments: ProviderAttachmentDescriptorV1[] = []
   for (const rawFile of rawFiles) {
     const file = asRecord(rawFile)
@@ -508,15 +508,30 @@ function extractSlackAttachments(event: Record<string, unknown>): ProviderAttach
   return attachments
 }
 
-// Subtypes a Slack post may carry and still be read. A thread reply also sent to the
-// channel (`thread_broadcast`) is a message; enrollment keeps reading only plain posts and
-// file shares.
-const SLACK_MESSAGE_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast'])
-const SLACK_ENROLLMENT_SUBTYPES: ReadonlySet<string> = new Set(['file_share'])
+/**
+ * What a Slack payload may be and still be read. `subtypes`: the subtypes a post may
+ * carry; a thread reply also sent to the channel (`thread_broadcast`) is a message, and
+ * enrollment keeps reading only plain posts and file shares. `edits`: whether a
+ * `message_changed` edit is read (messages read it; enrollment does not, as at the base).
+ */
+type SlackIdentityAdmission = { subtypes: ReadonlySet<string>; edits: boolean }
+const SLACK_MESSAGE_ADMISSION: SlackIdentityAdmission = {
+  subtypes: new Set(['file_share', 'thread_broadcast']),
+  edits: true,
+}
+const SLACK_ENROLLMENT_ADMISSION: SlackIdentityAdmission = {
+  subtypes: new Set(['file_share']),
+  edits: false,
+}
 
+/**
+ * A person's Slack message, read through the edit accessor (`slackEventFields`). A
+ * `message_changed` event is read only as an edit: it carries `edited`, a person wrote it
+ * and its text changed (`slackEditCheck`); every other update is not a message.
+ */
 function slackMessageIdentity(
   payload: unknown,
-  admittedSubtypes: ReadonlySet<string>
+  admission: SlackIdentityAdmission
 ): {
   teamId: string
   userId: string
@@ -524,30 +539,34 @@ function slackMessageIdentity(
   /** The top-level text: the comment of a forward, empty when none was typed. */
   text: string
   shares: SlackSharedMessage[]
+  /** The reader's event id; the edit identity for a message that carries `edited`. */
   eventId: string
   threadTs: string | null
+  /** The message's ts; for an edit, the original message's ts. */
   ts: string
+  /** `edited.ts`, for a message that carries `edited`; null otherwise. */
+  editedTs: string | null
   eventType: 'message' | 'app_mention'
   attachments: ProviderAttachmentDescriptorV1[]
 } | null {
   const body = asRecord(payload)
   if (asString(body.type) !== 'event_callback') return null
-  const event = slackEvent(payload)
-  const eventType = asString(event.type)
+  const fields = slackEventFields(payload)
+  const eventType = fields.type
   if (eventType !== 'message' && eventType !== 'app_mention') return null
-  const subtype = asString(event.subtype)
-  if ((subtype && !admittedSubtypes.has(subtype)) || asString(event.bot_id)) return null
+  if (fields.changed && (!admission.edits || slackEditCheck(payload) !== 'edit')) return null
+  if ((fields.subtype && !admission.subtypes.has(fields.subtype)) || fields.botId) return null
 
-  const teamId = asString(body.team_id) || asString(event.team)
-  const userId = asString(event.user)
-  const channelId = asString(event.channel)
-  const text = asString(event.text)
-  const ts = asString(event.ts)
-  const eventId = asString(event.client_msg_id) || ts || asString(body.event_id)
+  const teamId = asString(body.team_id) || fields.team
+  const userId = fields.user
+  const channelId = fields.channel
+  const text = fields.text
+  const ts = fields.ts
+  const eventId = slackEventId(payload, fields)
   // A forward without a comment has an empty top-level text; its content is the share.
   // Shares with empty text are already dropped, so they never make the event usable.
-  const shares = slackSharedMessages(event)
-  const attachments = extractSlackAttachments(event)
+  const shares = slackSharedMessages(fields.attachments)
+  const attachments = extractSlackAttachments(fields.files)
   if (!teamId || !userId || !channelId || !eventId) return null
   if (!text && shares.length === 0 && attachments.length === 0) return null
   return {
@@ -558,7 +577,8 @@ function slackMessageIdentity(
     shares,
     eventId,
     ts,
-    threadTs: asString(event.thread_ts) || null,
+    threadTs: fields.threadTs || null,
+    editedTs: fields.editedTs || null,
     eventType,
     attachments,
   }
@@ -566,10 +586,12 @@ function slackMessageIdentity(
 
 /**
  * True when the payload is a Slack message the reader matches against the target
- * bot's mentions: the only payloads for which control-api must read the bot's user id.
+ * bot's mentions, an edit included: the only payloads for which control-api must read
+ * the bot's user id. An update without `edited`, with an unchanged text, or by a bot is
+ * not one, so the bot's id is not asked for it.
  */
 export function slackEventReadsBotUserId(payload: unknown): boolean {
-  return slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES) !== null
+  return slackMessageIdentity(payload, SLACK_MESSAGE_ADMISSION) !== null
 }
 
 function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
@@ -682,7 +704,7 @@ function slackMessageContent(
   options: SlackMessageNormalizeOptions
 ): string {
   const comment =
-    asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
+    slackEventFields(payload).type === 'app_mention' || options.stripLeadingMention
       ? stripLeadingSlackMention(text, options.botUserId)
       : text.trim()
   if (shares.length === 0) return comment
@@ -850,14 +872,14 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
 
 /**
  * A `verify <code>` command in a Slack `message` or `app_mention` event with no
- * subtype or a file share (`SLACK_ENROLLMENT_SUBTYPES`). Null for every other
+ * subtype or a file share (`SLACK_ENROLLMENT_ADMISSION`), never an edit. Null for every other
  * payload, a thread reply also sent to the channel (`thread_broadcast`) included.
  */
 export function normalizeSlackEventEnrollment(
   payload: unknown,
   options: SlackEnrollmentNormalizeOptions
 ): ReaderEnrollmentCommand | null {
-  const message = slackMessageIdentity(payload, SLACK_ENROLLMENT_SUBTYPES)
+  const message = slackMessageIdentity(payload, SLACK_ENROLLMENT_ADMISSION)
   if (!message) return null
   // A verify command may start with the target's own mention (`<@ID>` or
   // `<@ID|label>`), never another one's.
@@ -960,7 +982,7 @@ export function normalizeSlackEventMessage(
   payload: unknown,
   options: SlackMessageNormalizeOptions
 ): ReaderMessageCommand | null {
-  const message = slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES)
+  const message = slackMessageIdentity(payload, SLACK_MESSAGE_ADMISSION)
   if (!message) return null
   if (SLACK_VERIFY_COMMAND_RE.test(message.text)) return null
   const content = slackMessageContent(payload, message.text, message.shares, options)
@@ -976,7 +998,17 @@ export function normalizeSlackEventMessage(
     threadTs: message.threadTs,
     slackEventKind: 'event_callback',
     ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
+    // An edit: channel-reader makes the Host's message id the edit identity from it.
+    ...(message.editedTs ? { providerMessageEditTs: message.editedTs } : {}),
   }
+}
+
+/**
+ * True when the Slack message's text is a `verify <code>` command, bare or behind a
+ * leading mention of any user (`SLACK_VERIFY_COMMAND_RE`).
+ */
+export function slackEventIsVerifyCommand(payload: unknown): boolean {
+  return SLACK_VERIFY_COMMAND_RE.test(slackEventFields(payload).text)
 }
 
 function teamsDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
