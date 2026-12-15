@@ -93,6 +93,9 @@ jobs:
       - name: Test the service counter check (into dev)
         if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         run: bash scripts/tests/test-validate-release-version-bumps.sh
+      - name: Test the Windows runtime attempt budget
+        if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
+        run: node --test scripts/ci/desktop-windows-runtime-budget.test.mjs
       # Also here because the ruleset requires this job: build-publish.yml's detect, merge and
       # notify-infra jobs use this script to keep a run whose commit a newer push run on dev
       # already published from moving :latest and the dev pins back. A red test blocks the merge.

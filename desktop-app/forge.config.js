@@ -193,6 +193,24 @@ module.exports = {
       console.log(
         `Dropped ${removed.length} renderer-bundled packages (${rendererBundledDependencies.join(', ')} and their own dependencies) from the app archive`
       )
+      if (process.env.EVENFIRE_PACKAGE_GFS_FIXTURE === '1') {
+        const fixtureDirectory = path.resolve(
+          __dirname,
+          process.env.EVENFIRE_GFS_RUNTIME_FIXTURE_DIR || ''
+        )
+        const fixtureHtml = path.join(fixtureDirectory, 'gfs-mermaid-preview.html')
+        if (!fs.existsSync(fixtureHtml)) {
+          throw new Error('The packaged GFS Mermaid runtime fixture was requested but is missing')
+        }
+        const packageFixtureDirectory = path.join(
+          buildPath,
+          'ui-dist',
+          'gfs-mermaid-runtime-fixture'
+        )
+        fs.mkdirSync(path.dirname(packageFixtureDirectory), { recursive: true })
+        fs.cpSync(fixtureDirectory, packageFixtureDirectory, { recursive: true })
+        console.log('Added the test-only GFS Mermaid runtime fixture to the validation package')
+      }
     },
   },
 

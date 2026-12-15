@@ -1,0 +1,138 @@
+name: Desktop Windows runtime
+
+on:
+  pull_request:
+    types: [synchronize]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Existing PR number
+        required: true
+        type: string
+      candidate_sha:
+        description: Exact PR head SHA for the one authorized second attempt
+        required: true
+        type: string
+      attempt:
+        description: Owner-authorized attempt number
+        required: true
+        type: choice
+        options: ['2']
+      reason:
+        description: Owner authorization reason for attempt two
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: desktop-windows-runtime-pr-1964
+  cancel-in-progress: false
+
+jobs:
+  authorize-attempt:
+    name: Authorize Windows runtime budget
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+       github.event.pull_request.number == 1964) ||
+      (github.event_name == 'workflow_dispatch' && github.actor == 'josue-tech-94')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Enforce the two-attempt owner budget
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WINDOWS_RUNTIME_INPUTS: ${{ toJson(inputs) }}
+        run: node scripts/ci/desktop-windows-runtime-budget.mjs
+  desktop-runtime:
+    name: Desktop Windows runtime attempt ${{ github.event_name == 'workflow_dispatch' && inputs.attempt || '1' }}
+    needs: authorize-attempt
+    if: needs.authorize-attempt.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop-app/package-lock.json
+      - name: Install Desktop dependencies
+        working-directory: desktop-app
+        run: npm ci
+      - name: Verify Electron runtime materialization
+        working-directory: desktop-app
+        run: npm run verify:electron
+      - name: Build Desktop application and renderer
+        working-directory: desktop-app
+        run: npm run build
+      - name: Build the packaged Mermaid runtime fixture
+        working-directory: desktop-app
+        run: node scripts/build-gfs-mermaid-runtime-fixture.mjs
+      - name: Install Chromium for the real file URL browser checks
+        working-directory: desktop-app
+        run: npx playwright install chromium
+      - name: Build the Windows package
+        working-directory: desktop-app
+        env:
+          EVENFIRE_PACKAGE_GFS_FIXTURE: '1'
+          EVENFIRE_GFS_RUNTIME_FIXTURE_DIR: out/gfs-mermaid-runtime-fixture
+        run: npm run make:windows:x64
+      - name: Verify the packaged app opens its local renderer
+        working-directory: desktop-app
+        shell: pwsh
+        run: |
+          $app = Get-ChildItem out -Filter Evenfire.exe -Recurse | Select-Object -First 1
+          if (-not $app) { throw 'electron-forge make produced no Evenfire.exe' }
+          $localPackage = Join-Path $env:RUNNER_TEMP '100%Joe\Evenfire'
+          New-Item -ItemType Directory -Force -Path (Split-Path $localPackage) | Out-Null
+          Copy-Item $app.Directory.FullName $localPackage -Recurse
+          $env:EVENFIRE_PACKAGED_EXECUTABLE = Join-Path $localPackage 'Evenfire.exe'
+          $env:GFS_MERMAID_FIXTURE_HTML = Join-Path $localPackage 'resources\app.asar\ui-dist\gfs-mermaid-runtime-fixture\gfs-mermaid-preview.html'
+          node ../scripts/ci/desktop-windows-packaged-smoke.mjs
+      - name: Create a controlled local SMB share
+        id: controlled-share
+        shell: pwsh
+        run: |
+          $sharePath = Join-Path $env:RUNNER_TEMP "evenfire-gfs-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Force -Path $sharePath | Out-Null
+          $shareName = "EvenfireGfs$($env:GITHUB_RUN_ID)"
+          New-SmbShare -Name $shareName -Path $sharePath -FullAccess 'Everyone' | Out-Null
+          $package = Get-ChildItem out -Directory | Where-Object Name -Like 'Evenfire-win32-*' | Select-Object -First 1
+          if (-not $package) { throw 'electron-forge make produced no packaged application directory' }
+          Copy-Item $package.FullName (Join-Path $sharePath 'Evenfire') -Recurse
+          "GFS_RUNTIME_SHARE_DIR=$sharePath" >> $env:GITHUB_ENV
+          "GFS_RUNTIME_SHARE_UNC=\\localhost\$shareName" >> $env:GITHUB_ENV
+          "GFS_MERMAID_FIXTURE_HTML=\\localhost\$shareName\Evenfire\resources\app.asar\ui-dist\gfs-mermaid-runtime-fixture\gfs-mermaid-preview.html" >> $env:GITHUB_ENV
+      - name: Verify file host blocking and legitimate UNC application loading in Electron
+        working-directory: desktop-app
+        shell: pwsh
+        run: |
+          $env:EVENFIRE_PACKAGED_EXECUTABLE = '\\localhost\EvenfireGfs${{ github.run_id }}\Evenfire\Evenfire.exe'
+          node ../scripts/ci/desktop-windows-packaged-smoke.mjs
+          npm run test:native:file-host-request-guard
+      - name: Verify Mermaid lazy assets and security behavior from the controlled UNC share
+        working-directory: desktop-app
+        run: npx vitest run ui/src/test/GfsMermaidPreview.file.browser.test.tsx
+      - name: Verify the Mermaid viewer in Chromium on Windows
+        working-directory: desktop-app
+        run: npx vitest run ui/src/test/GfsMermaidPreview.browser.test.tsx
+      - name: Remove the controlled SMB share
+        if: always()
+        shell: pwsh
+        run: |
+          $shareName = "EvenfireGfs$($env:GITHUB_RUN_ID)"
+          Remove-SmbShare -Name $shareName -Force -ErrorAction SilentlyContinue
