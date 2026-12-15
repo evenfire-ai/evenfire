@@ -1090,8 +1090,10 @@ Roll the images in this order:
    expired one; no account is linked to the wrong user, and the user starts
    again. A Slack code that the old image confirms on the migrated schema links
    only that conversation: after the upgrade, unless email linking links them,
-   the person's other conversations are not linked and they get no approval
-   requests in Slack. They fix both by linking again with a code.
+   the person's other conversations are not linked, and approval requests for
+   workflow runs asked for in a Slack conversation do not reach them in Slack.
+   An approval request that is not tied to a conversation can still be sent to
+   the confirmed conversation. They fix both by linking again with a code.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
@@ -1140,10 +1142,18 @@ no component accepts the old claim for one more release. It belongs to the
 upgrade that crosses this release, not to later ones. Once both have rolled:
 
 - an approval request is sent only while it is still pending and has not
-  expired, so a request that expires or is decided elsewhere during the window
-  never reaches Slack. The approval of a workflow run asked for in a Slack
-  conversation expires after 3 minutes, so most of those asked for during the
-  window are lost and the person has to ask again;
+  expired, so a request that expires, is cancelled or is decided elsewhere
+  during the window never reaches Slack. For a workflow run asked for in a Slack
+  conversation, the Host waits 3 minutes for the decision and cancels the
+  request only when that wait ends, so most of those asked for during the window
+  are cancelled before they can be sent, and the person has to ask again. A
+  request is not cancelled when the Host stops waiting earlier: its pod is
+  replaced while it waits, which happens to requests made in the last 3 minutes
+  before the Host rolls, or its status read fails, which can happen while
+  control-api rolls. Such a request stays pending for 24 hours by default
+  (`WORKFLOW_APPROVAL_DEFAULT_TTL_SEC`), is sent to Slack once both have rolled,
+  and approving it creates the run. A request made by asking again is a
+  separate one;
 - an approval update (for example approved or denied) is sent only within
   5 minutes of the change, so an update older than that is lost;
 - a run result is sent late, if it is less than 7 days old;
