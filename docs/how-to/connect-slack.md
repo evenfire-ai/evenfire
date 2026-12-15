@@ -147,7 +147,9 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
      backslash (`\approve`): see [Approvals over Slack](#approvals-over-slack).
      If another Slack channel's app is in the same workspace, this must stay
      on: see [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace).
-   - **Reply in threads**: replies go in a thread on the triggering message.
+   - **Reply in threads**: replies go in a thread on the triggering message. When
+     it is off, replies go at the top level. A message written inside a thread is
+     answered in that thread either way.
 5. **The Slack App Manifest appears.** Copy it, follow the link to Slack, and
    build the app from it — **Create New App** → **From an app manifest** → pick
    the workspace → paste. It makes the app an agent app and sets the scopes,
@@ -555,9 +557,9 @@ app. `workflow-approval-request-reader` verifies the Slack signature, hands the
 message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and
 posts the reply back with the bot token.
 
-**Threads are not exempt from the mention rule.** With **Reply in threads** on,
-the agent answers inside a thread, but a reply you write in that thread still
-needs a mention while **Only reply when mentioned** is set. The gate
+**Threads are not exempt from the mention rule.** The agent can answer inside a
+thread, but a reply you write in that thread still needs a mention while **Only
+reply when mentioned** is set. The gate
 (`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`) accepts
 only `app_mention` events, messages whose text starts with a mention of this
 app, and typed approval commands; in a channel or group DM, typed approval

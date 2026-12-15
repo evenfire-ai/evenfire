@@ -75,7 +75,7 @@ export interface TeamsConfig {
   confirmedAt?: string
   title?: string
   replyOnlyWhenMentioned?: boolean
-  /** Defaults to true. False posts bot responses at the conversation root. */
+  /** Defaults to true. False answers a top-level post at the conversation root; a message in a thread stays in it. */
   replyInThreads?: boolean
 }
 
@@ -503,8 +503,9 @@ export interface ChannelAdapter {
   /**
    * Whether the adapter can send: a synchronous read of its own connection
    * state, with no network call. Read by the Slack and Teams message
-   * hand-offs before they enqueue; an adapter without it counts as unable to
-   * deliver there.
+   * hand-offs before they enqueue, and by `restart` for every medium before it
+   * keeps the connected adapters; an adapter without it counts as unable to
+   * deliver.
    */
   canDeliver?(): boolean
 }

@@ -979,7 +979,8 @@ Slack direct messages with `replyInThreads` false or unset keep their session.
 - Slack channels, private channels and group DMs with `replyInThreads` false or
   unset: a message inside a thread uses that thread's own session, and the
   agent's reply is posted in that thread. Before, it shared the sender's channel
-  session. Workflow-approval decision notices still post at the top level.
+  session. In this release, workflow-approval decision notices still post at the
+  top level; later releases post them in that thread too.
 - Teams channels: one session per sender and thread, keyed by the thread's root
   post.
 

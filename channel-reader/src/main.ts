@@ -3981,7 +3981,7 @@ export class ChannelReader {
         err instanceof TaskResultHttpError && (err.status === 403 || err.status === 404)
 
       // HTTP 403/404 on a result read: the task is gone or no longer readable by
-      // this caller. The status message gets a final text that names no cause,
+      // this caller. The run gets a final text that names no cause,
       // unless a terminal text was already written or is being written. Nothing
       // is left to retry, so the run ends even when that text fails.
       const abortRevokedTask = async (): Promise<void> => {

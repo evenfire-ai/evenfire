@@ -249,6 +249,8 @@ spec:
                       description: >
                         If true, Slack app responses are posted in a thread for the triggering
                         message and follow-up messages in that thread continue there.
+                        Otherwise they are posted at the top level, except that a message sent
+                        inside a thread is answered in that thread.
                 teams:
                   type: array
                   description: >
@@ -298,8 +300,9 @@ spec:
                       replyInThreads:
                         type: boolean
                         description: >
-                          If false, Teams bot responses are posted at the conversation root.
-                          Missing values default to replying in the source thread.
+                          If false, a top-level post is answered at the conversation root.
+                          Missing values default to replying in its thread. A message sent
+                          inside a thread is always answered in that thread.
                 teamsSettings:
                   type: object
                   description: >

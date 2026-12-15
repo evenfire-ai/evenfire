@@ -150,7 +150,7 @@ copy the new URL into the provider's settings.
 | `spec.slackSettings.workspaceId`            | string  | no       | Slack workspace/team ID (pattern `^T[A-Z0-9]+$`) used while conversations are confirmed.                          |
 | `spec.slackSettings.botHandle`              | string  | no       | Slack App name shown to users during setup.                                                                       |
 | `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, a message in a channel or group DM is processed only when it mentions the app; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels and group DMs, whatever this flag says. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere. |
-| `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. If `false` or unset, responses are posted at the top level, except that the agent's replies to a message sent inside a thread (in any conversation other than a one-to-one direct message) are posted in that thread. |
+| `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. If `false` or unset, responses are posted at the top level, except that a message sent inside a thread is answered in that thread, in a direct message too. |
 
 ### Microsoft Teams
 
@@ -169,7 +169,7 @@ recorded here as users confirm them.
 | `spec.teams[].userIds` | string[] | no | Allowed Teams user IDs for this conversation. |
 | `spec.teams[].title` | string | no | Conversation title captured at setup. |
 | `spec.teams[].confirmedByUserId` / `confirmedAt` | string | no | evenfire user who confirmed the conversation, and when. |
-| `spec.teams[].replyInThreads` | boolean | no | `false` posts replies at the conversation root; missing means reply in the source thread. |
+| `spec.teams[].replyInThreads` | boolean | no | `false` answers a top-level post at the conversation root; missing means a reply in its thread. A message sent inside a thread is always answered in that thread. |
 
 #### Teams global settings
 
