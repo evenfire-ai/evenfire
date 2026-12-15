@@ -9,6 +9,7 @@ import {
   withTransaction,
 } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { validateCommunicationChannelSpec } from '../../http/validateCommunicationChannelSpec.js'
 import {
@@ -654,7 +655,11 @@ export function createAdminResourcesRouter(
       // lock. Keep the list's own failure here so a timeout and an apiserver
       // error stay distinguishable.
       log.warn(
-        { err, host: hostName, event: 'host_approval_channel_lookup_failed' },
+        {
+          err: safeErrorLogMessage(err),
+          host: hostName,
+          event: 'host_approval_channel_lookup_failed',
+        },
         'CommunicationChannel list failed before the model lock'
       )
       return 'unchecked'

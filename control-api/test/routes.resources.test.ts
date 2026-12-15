@@ -1509,7 +1509,7 @@ describe('routes/resources', () => {
           expect.objectContaining({
             event: 'host_approval_channel_lookup_failed',
             host: 'agent-list-log',
-            err: expect.objectContaining({ message: 'communicationchannels list failed' }),
+            err: 'communicationchannels list failed',
           }),
           'CommunicationChannel list failed before the model lock'
         )
