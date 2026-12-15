@@ -395,8 +395,9 @@ An answer carries the active-channel entries or the
 the checked changes does not list the CommunicationChannels.
 
 A warning comes only in the answer to the write that made the change. If
-**Set to Manual now** or a per-tool save gets no answer to its write and then
-finds the change on a later read, it shows no warning, though those sessions
+**Set to Manual now**, a per-tool save or a **Modes and channels** card save
+gets no answer to its write and then finds the change on a later read, it
+shows no warning, though those sessions
 get cards again all the same. On a Host CRD that does not declare the field
 (`modeCeiling` on v0.12.1), control-api refuses the write with 422 and the
 answer carries no warning (see the older-CRD answer below).
@@ -555,7 +556,7 @@ link points to [Approval modes](#approval-modes), which explains each setting.
 **Everyone** is `channel_users`, **Only listed people** is
 `designated_approvers`, and **Nobody (Desktop only)** is `cli_only`. A stored
 value that is none of the three shows
-'Unknown policy "<value>": nobody (Desktop only). Choose a policy to save.',
+`Unknown policy "<value>": nobody (Desktop only). Choose a policy to save.`,
 with no choice selected. The policy and the listed people decide whose
 Telegram, Slack, Teams and email sessions run above Manual, and how a
 channel's approval card is worded. Under **Nobody (Desktop only)** every
@@ -594,13 +595,13 @@ apply." The card never sets `enabled: false`.
 the draft:
 
 - **Desktop** stands for every session over the RPC channel: the Desktop app
-  and the API clients of members with access to the agent. It reads "Each
-  chat runs at the mode its user chose, up to <mode>".
-- **Telegram**, **Slack** and **Teams** read "<mode> for everyone", or
-  "<mode> for <n> listed people, Manual for everyone else".
-- **Email** reads "Manual, until a sender raises their own chat by command
-  (up to <mode>). Earlier raises apply again.", or the same with "one of <n>
-  listed people" as the sender.
+  and the API clients of members with access to the agent. It reads
+  `Each chat runs at the mode its user chose, up to <mode>`.
+- **Telegram**, **Slack** and **Teams** read `<mode> for everyone`, or
+  `<mode> for <n> listed people, Manual for everyone else`.
+- **Email** reads
+  `Manual, until a sender raises their own chat by command (up to <mode>). Earlier raises apply again.`,
+  or the same with `one of <n> listed people` as the sender.
 - A line at Manual says why, with the first reason that applies: the highest
   mode is Manual (or keeps Desktop and email at Manual), its **May run above
   Manual** switch is off, the policy is **Nobody (Desktop only)** or a stored
@@ -608,7 +609,7 @@ the draft:
   listed.
 
 In the read view, under **Only listed people**, each channel's line is
-followed by "Listed: <IDs>". A Desktop or email chat keeps the mode it chose
+followed by `Listed: <IDs>`. A Desktop or email chat keeps the mode it chose
 when a change lowers it, so a chat that chose a higher mode earlier runs at it
 again as soon as the settings allow it.
 
@@ -616,8 +617,8 @@ again as soon as the settings allow it.
 looser approval**. It lists each kind of chat that rises, with its **Now** and
 **After save** lines, the IDs added to a list, and the description of each
 mode a chat newly reaches; when the Desktop or email line rises it adds
-"Chats that chose a higher mode earlier go back to it at once, up to
-<mode>." Nothing is sent until you choose **Save these changes**. A change
+`Chats that chose a higher mode earlier go back to it at once, up to
+<mode>.` Nothing is sent until you choose **Save these changes**. A change
 that raises nothing saves with no dialog.
 
 The save reads the Host again and writes only the settings you changed, with
@@ -625,15 +626,15 @@ the version it read. If one of the card's settings changed since you pressed
 **Edit**, nothing is saved and the card says so; **Cancel** shows the latest
 values. A save that raises something also needs the agent's spec to be
 unchanged since **Edit**. If anything changed it, **Set to Manual now**
-included, nothing is saved and the dialog shows again with the new lines, for
-you to confirm. With an active Telegram, Slack or Teams channel, a save that
-lowers those chats is stored, and the card shows a notice that they will show
-approval cards again (see [Kill switch](#kill-switch)).
+included, nothing is saved and the dialog shows again, with a line above it
+that says so, for you to confirm. With an active Telegram, Slack or Teams
+channel, a save that lowers those chats is stored, and the card shows a
+notice that they will show approval cards again (see [Kill switch](#kill-switch)).
 
 **On an agent with no approval settings of its own** no policy is chosen, and
 the group reads "Set by the cluster default (not shown here). Choose one to
-save." Until you choose one, the Telegram, Slack and Teams lines read "<mode>
-for anyone the cluster default allows (not shown here)". The first save
+save." Until you choose one, the Telegram, Slack and Teams lines read `<mode>
+for anyone the cluster default allows (not shown here)`. The first save
 always shows the dialog, because the cluster default it replaces cannot be
 read and may have been stricter: each of Telegram, Slack and Teams that will
 run above Manual for anyone is listed with "Depends on the cluster default
@@ -793,7 +794,7 @@ block, the page says:
 > Manual was not saved. This cluster's Host schema is older than this Control
 > UI and did not store the highest mode. The agent may now have empty
 > approval settings of its own, which replace the cluster default, and
-> Control UI could not remove them: <error>
+> Control UI could not remove them: `<error>`
 
 It then shows "To remove the empty approval settings and go back to the
 cluster default, run:", this command, and "Reload this page first: if the
