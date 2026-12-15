@@ -484,9 +484,15 @@ async function harness(
       // under the medium key.
       ['email', adapters.email],
       // Each extra channel has its own token, and its replies go to the fake
-      // adapter of its medium.
+      // adapter of its medium: Slack, Teams, or Telegram for any other channel.
+      // initializeAdapters looks the adapter up under the channel's own medium
+      // key, so a channel stored under another medium's key gets a real adapter.
       ...extraChannels.map((channel): [string, ChannelAdapter] => {
-        const medium = channel.spec.slackSettings ? 'slack' : 'telegram'
+        const medium = channel.spec.slackSettings
+          ? 'slack'
+          : channel.spec.teamsSettings
+            ? 'teams'
+            : 'telegram'
         return [channelAdapterKey(medium, channel), adapters[medium]]
       }),
       // A message whose provider target is absent or names no channel gets the
@@ -2050,6 +2056,54 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
       )
     }
   )
+
+  it("the Teams pair's prompts go out through the Teams fake", async () => {
+    const teamsPairs = SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams')
+    if (teamsPairs.length !== 1) {
+      throw new Error(`expected one Teams pair in the vectors, found ${teamsPairs.length}`)
+    }
+    const pair = teamsPairs[0]
+    const errors = vi.spyOn(console, 'error')
+    const h = await harness({
+      telegramUnderMediumKey: true,
+      extraChannels: vectorChannels(pair),
+    })
+    // The Teams pair, run as the vectors case above runs it.
+    const promptA = await triggerWaiting(
+      h,
+      () => h.reader.handleMessages([vectorMessage(pair.a, 'run tool 1', 'vector-trigger-a')]),
+      'task-1',
+      'approval-1',
+      pair.a.sender
+    )
+    const promptB = await triggerWaiting(
+      h,
+      () => h.reader.handleMessages([vectorMessage(pair.b, 'run tool 2', 'vector-trigger-b')]),
+      'task-2',
+      'approval-2',
+      pair.b.sender
+    )
+    await deliverAndCollect(h, () =>
+      h.reader.handleMessages([vectorMessage(pair.a, approveButton(promptA), 'vector-press-a')])
+    )
+    await deliverAndCollect(h, () =>
+      h.reader.handleMessages([vectorMessage(pair.b, approveButton(promptB), 'vector-press-b')])
+    )
+
+    // No reply failed to go out: a real TeamsAdapter would fail its sends
+    // and log reply_send_failed (logCaughtError writes it to console.error).
+    const errorLines = errors.mock.calls.map(call => call.map(String).join(' '))
+    expect(errorLines.filter(line => line.includes('"msg":"reply_send_failed"'))).toEqual([])
+    // Liveness witness: every reply went through the Teams fake, in order:
+    // both prompts, the miss reply to the press of prompt A (one session),
+    // and the answer to the press of prompt B.
+    expect(vi.mocked(h.adapters.teams.sendMessage).mock.calls.map(call => call[1])).toEqual([
+      SERVER_TEXT,
+      SERVER_TEXT,
+      NO_PENDING_REPLY,
+      'Approved. Processing...',
+    ])
+  })
 })
 
 // ── One mcp-host session per CommunicationChannel ──────────
