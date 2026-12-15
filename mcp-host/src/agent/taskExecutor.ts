@@ -181,7 +181,9 @@ import {
   serializeSessionKey,
 } from '../session'
 import { sessionChannelIdFor } from '../session/types'
+import type { HelperCapacity } from '../subAgents/capacity'
 import type { SubAgentsConfig } from '../subAgents/config'
+import type { HelperModelGate } from '../subAgents/modelGate'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
@@ -329,6 +331,10 @@ export interface TaskExecutorDeps {
   approvalConfigProvider: () => ApprovalConfigSnapshot
   /** Live helper sub-agents switch. A getter, so a Host edit reaches running executors. Absent means disabled. */
   subAgentsProvider?: () => SubAgentsConfig
+  /** Host-wide running-helper counter, shared by every executor of this process. */
+  helperCapacity?: HelperCapacity
+  /** Host-wide helper model-call gate, shared by every executor of this process. */
+  helperModelGate?: HelperModelGate
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null

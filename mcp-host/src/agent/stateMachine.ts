@@ -70,7 +70,9 @@ import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
 import type { IncomingMessage } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
+import { HelperCapacity } from '../subAgents/capacity'
 import { SUB_AGENTS_DISABLED, type SubAgentsConfig } from '../subAgents/config'
+import { HelperModelGate } from '../subAgents/modelGate'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
@@ -280,6 +282,9 @@ export class AgentStateMachine extends EventEmitter {
   // once the Host CR was read, or in dev mode; until then the ceiling is manual.
   private approvalConfig: ApprovalConfig | undefined
   private subAgentsConfig: SubAgentsConfig = SUB_AGENTS_DISABLED
+  // One per Host process: every executor's helpers share the same running cap and model gate.
+  private readonly helperCapacity = new HelperCapacity()
+  private readonly helperModelGate = new HelperModelGate()
   private approvalHostSpec: ApprovalConfig | undefined
   private approvalHostLoaded = false
   private guardrailsConfig: GuardrailsConfig | undefined
@@ -1962,6 +1967,8 @@ export class AgentStateMachine extends EventEmitter {
       approvalConfig: this.approvalConfig,
       approvalConfigProvider: () => this.approvalSnapshot(),
       subAgentsProvider: () => this.subAgentsSnapshot(),
+      helperCapacity: this.helperCapacity,
+      helperModelGate: this.helperModelGate,
       guardrailsConfig: this.guardrailsConfig,
       coreEvents: this.coreEvents,
       cronScheduler: this.cronScheduler,
