@@ -4034,6 +4034,17 @@ function unfencedRaises(w: World): Array<{ save: CardSaveRecord; record: SwitchR
   return found
 }
 
+/** A PUT of the run created `{}` (its pruned ceiling, on an agent with no block). */
+function ownEmptyCreated(w: World, record: SwitchRecord | undefined): boolean {
+  return w.timeline.some(
+    event =>
+      event.owner?.kind === 'switch' &&
+      event.owner.id === record?.id &&
+      blockOf(event.before) === undefined &&
+      sameJson(blockOf(event.after), {})
+  )
+}
+
 /** The block the oracle's card draft stands for, over its base: each setting as the draft holds it. */
 function draftBlockOf(press: CardPress): Record<string, unknown> {
   const { base, draft } = press
@@ -4273,7 +4284,8 @@ function checkS12(w: World): void {
  * the run that control-api applies after the run settled is not the run's.
  * §6.3 "Never removed" is excluded too: a `{}` of the run that another writer
  * filled before the run settled is kept, and the run ends in its ordinary
- * failure.
+ * failure. A `{}` of the run that another writer removed is that writer's
+ * doing (B1 Ruling 50).
  */
 function checkS13(w: World): void {
   const schema = loadHostCrdApprovalSchema(w.crd)
@@ -4373,23 +4385,26 @@ function checkS13(w: World): void {
         )
       }
     }
-    // An ordinary failure leaves existence as the run found it.
+    // An ordinary failure leaves existence as the run found it: each block
+    // the run created is gone again by a removal of the run's own. A creation
+    // counts no more once another writer removed that block before any
+    // removal of the run's (existence is then that writer's doing), or filled
+    // it (§6.3 "Never removed"). A removal of the run's that matches no
+    // creation of its own (known limit 1) changes nothing here; one of a
+    // block that holds anything fails the removal clause above.
     if (!empty && !mayHave) {
-      let net = 0
-      for (const event of own) {
-        if (creates(event) && !filled(event)) net += 1
-        // Known limit 1: only a removal of the run's own creation counts.
-        if (removes(event) && own.some(other => index(other) < index(event) && creates(other))) {
-          net -= 1
-        }
-      }
+      const left = own.filter(creates).filter(event => {
+        const removal = changes.find(other => index(other) > index(event) && removes(other))
+        if (removal) return false
+        return !filled(event)
+      })
       count(w.stats, 'checks', 'S13')
       count(w.stats, 'checks', 'S13existence')
-      if (net !== 0) {
+      if (left.length > 0) {
         flag(
           w,
           'S13',
-          `switch #${record.id} failed with "${outcome.message.slice(0, 60)}" and left spec.approval ${net > 0 ? 'created' : 'removed'}`
+          `switch #${record.id} failed with "${outcome.message.slice(0, 60)}" and left spec.approval created`
         )
       }
     }
@@ -6787,6 +6802,57 @@ const PINS = {
       ? null
       : 'no run removed its own {} while another writer created and removed another block'
   },
+  // S13's existence rule (B1 Ruling 50): another writer removes the run's {}
+  // and then creates a block of its own; the run ends in its ordinary failure.
+  switchEmptyRemovedThenOtherBlock: (w: World) => {
+    const record = w.switches[0]
+    const outcome = record?.outcome
+    const outside = w.timeline.filter(event => event.kind === 'external')
+    return outcome?.kind === 'failed' &&
+      !outcome.message.startsWith(emptySettingsMessage('')) &&
+      ownEmptyCreated(w, record) &&
+      outside.some(event => sameJson(blockOf(event.before), {}) && !blockOf(event.after)) &&
+      outside.some(event => !blockOf(event.before) && blockOf(event.after) !== undefined) &&
+      blockOf(w.fake.stored('alpha')) !== undefined
+      ? null
+      : "no run's {} was removed by another writer, which then created a block of its own"
+  },
+  // S13's existence rule (B1 Ruling 50): another writer removes the run's {}
+  // before the check's read; the run ends in the older-CRD failure.
+  switchEmptyRemovedElsewhere: (w: World) => {
+    const record = w.switches[0]
+    const outcome = record?.outcome
+    const removedOutside = w.timeline.some(
+      event =>
+        event.kind === 'external' &&
+        sameJson(blockOf(event.before), {}) &&
+        blockOf(event.after) === undefined
+    )
+    return outcome?.kind === 'failed' &&
+      outcome.fallback === null &&
+      ownEmptyCreated(w, record) &&
+      removedOutside &&
+      w.fake.stored('alpha').spec.approval === undefined
+      ? null
+      : "no run's {} was removed by another writer before the run's check"
+  },
+  // §6.3 "Never removed": after a PUT of the run that may have landed,
+  // another writer creates a block that holds something, the only change of
+  // spec since the run's read; the check finds it and removes nothing.
+  switchNeverRemovesOtherBlock: (w: World) => {
+    const record = w.switches[0]
+    const own = w.timeline.filter(
+      event => event.owner?.kind === 'switch' && event.owner.id === record?.id
+    )
+    const block = blockOf(w.fake.stored('alpha'))
+    return record?.outcome?.kind === 'failed' &&
+      emptyBlockCheck(w, record).baseRead !== undefined &&
+      !own.some(event => blockOf(event.before) !== undefined && !blockOf(event.after)) &&
+      block !== undefined &&
+      !sameJson(block, {})
+      ? null
+      : 'no run met a block that holds something at its check and kept it'
+  },
   switchLeavesEmptyShown: (w: World) => {
     const record = w.switches[0]
     const outcome = record?.outcome
@@ -7843,6 +7909,73 @@ const EXAMPLES: Example[] = [
       new External('alpha', { kind: 'channelSwitch', value: false }),
       new External('alpha', { kind: 'remove' }),
       new UntilSettled(16),
+    ],
+  ],
+  // S13's existence rule (B1 Ruling 50): the run's PUT stores {}; before the
+  // check's read another writer removes it and then creates a block of its
+  // own. The check finds a block that holds something and removes nothing.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 53,
+      pin: 'switchEmptyRemovedThenOtherBlock',
+    },
+    [
+      new Step(4),
+      new SetToManual(false),
+      new Step(4),
+      new External('alpha', { kind: 'remove' }),
+      new External('alpha', { kind: 'create' }),
+      new UntilSettled(16),
+    ],
+  ],
+  // S13's existence rule (B1 Ruling 50): the run's PUT stores {}; another
+  // writer removes it before the check's read, which finds no block. The run
+  // ends in the older-CRD failure.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 54,
+      pin: 'switchEmptyRemovedElsewhere',
+    },
+    [
+      new Step(4),
+      new SetToManual(false),
+      new Step(4),
+      new External('alpha', { kind: 'remove' }),
+      new UntilSettled(16),
+    ],
+  ],
+  // §6.3 "Never removed" (S13's removal clause): the run's first PUT is
+  // answered by the proxy's 504 and not applied; another writer then creates
+  // a block that holds something; the run's retry is pruned, and its check
+  // finds that block one generation above its read and keeps it.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'v0.12.1',
+      ignoresStrict: true,
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 55,
+      pin: 'switchNeverRemovesOtherBlock',
+    },
+    [
+      new Step(4),
+      new ArmFault('alpha', 'put', 'unapplied-504'),
+      new SetToManual(false),
+      new Step(3),
+      new External('alpha', { kind: 'create' }),
+      new AdvanceClock(3_000),
+      new UntilSettled(24),
     ],
   ],
   // S13's last clause (U38f): as above, with the removal refused (403); the
