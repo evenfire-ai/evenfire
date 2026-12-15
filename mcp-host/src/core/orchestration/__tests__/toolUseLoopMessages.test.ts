@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { PNG_2X2_BASE64 } from '../../../llm/__tests__/codexImageFixtures'
 import { TOOL_RESULT_IMAGE_TEXT } from '../../../visualInput/messageProjection'
 import type { Attachment, ChatMessage, ToolResult } from '../../types'
-import { appendToolResults } from '../toolUseLoopMessages'
+import { SPAWN_AGENT_TOOL_NAME, appendToolResults } from '../toolUseLoopMessages'
 
 describe('appendToolResults', () => {
   it('collects workflow artifact files without adding their bytes to LLM messages', () => {
@@ -435,5 +435,47 @@ describe('appendToolResults', () => {
     // tool screenshot (withheld) from a user attachment (refused).
     expect(screenshotMessage).toMatchObject({ role: 'user', imageOrigin: 'tool_result' })
     expect(screenshotMessage!.contentParts?.filter(part => part.type === 'image')).toHaveLength(2)
+  })
+})
+
+describe('appendToolResults through clerum__spawn_agent', () => {
+  const fileAttachment = (sourceTool: string): Attachment =>
+    ({
+      id: `${sourceTool}-a`,
+      kind: 'file',
+      mimeType: 'application/pdf',
+      encoding: 'base64',
+      dataBase64: Buffer.from(sourceTool).toString('base64'),
+      filename: `${sourceTool}.pdf`,
+      sourceTool,
+    }) as unknown as Attachment
+  const imageAttachment = {
+    id: 'img',
+    kind: 'image',
+    mimeType: 'image/png',
+    encoding: 'base64',
+    dataBase64: PNG_2X2_BASE64,
+    filename: 'a.png',
+  } as unknown as Attachment
+
+  it('keeps a generator file returned through the spawn tool and drops image and workflow_result files', () => {
+    expect(SPAWN_AGENT_TOOL_NAME).toBe('clerum__spawn_agent')
+    // Probe a real generator name, so the test follows the table.
+    const generator = fileAttachment('clerum__generate_pdf')
+    const collected: Attachment[] = []
+    appendToolResults(
+      [],
+      [
+        {
+          tool_call_id: 't1',
+          name: SPAWN_AGENT_TOOL_NAME,
+          content: '{}',
+          is_error: false,
+          attachments: [generator, fileAttachment('workflow_result'), imageAttachment],
+        },
+      ],
+      collected
+    )
+    expect(collected.map(a => a.sourceTool ?? a.kind)).toEqual(['clerum__generate_pdf'])
   })
 })

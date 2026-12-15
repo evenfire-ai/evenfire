@@ -203,6 +203,7 @@ export async function runToolUseLoop(
             Array.isArray(lastCompletedToolResultsForFallback) &&
             lastCompletedToolResultsForFallback.some(result => result.name === 'workflow_list')
           if (
+            config.workflowTriggerRecovery !== false &&
             continuingFromToolResults &&
             !workflowTriggerAfterListTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -248,6 +249,7 @@ export async function runToolUseLoop(
           }
 
           if (
+            config.workflowTriggerRecovery !== false &&
             !continuingFromToolResults &&
             !workflowTriggerTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -532,6 +534,7 @@ export async function runToolUseLoop(
             messages,
             iteration,
             userRequestText,
+            workflowTriggerRecovery: config.workflowTriggerRecovery,
           })
 
           if (recovery.type === 'continue') {

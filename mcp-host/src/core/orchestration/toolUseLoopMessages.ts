@@ -31,8 +31,16 @@ export function isLoopInjectedMessage(message: ChatMessage): boolean {
   return (message as Partial<LoopInjectedMessage>).loopInjected === true
 }
 
+/** The helper spawn tool. Its result may carry generator files made by helpers. */
+export const SPAWN_AGENT_TOOL_NAME = 'clerum__spawn_agent'
+
 function shouldCollectAttachment(result: ToolResult, attachment: Attachment): boolean {
   if (result.is_error || attachment.visualSource?.kind === 'gfs') return false
+  if (result.name === SPAWN_AGENT_TOOL_NAME) {
+    return (
+      attachment.kind === 'file' && isInternalGeneratedArtifactSourceTool(attachment.sourceTool)
+    )
+  }
   if (attachment.kind === 'image') return true
   if (attachment.kind !== 'file') return false
   if (attachment.sourceTool === 'workflow_result') return result.name === 'workflow_result'
