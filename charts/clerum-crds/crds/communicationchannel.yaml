@@ -219,8 +219,9 @@ spec:
                       replyOnlyWhenMentioned:
                         type: boolean
                         description: >
-                          Not read for Slack apps. Slack messages arrive through
-                          workflow-approval-request-reader, which takes this setting from
+                          Deprecated and not read. Slack messages arrive through
+                          workflow-approval-request-reader, which decides whether to answer from
+                          the mentions and the thread, not from this setting or from
                           spec.slackSettings.replyOnlyWhenMentioned.
                 slackSettings:
                   type: object
@@ -238,12 +239,16 @@ spec:
                     replyOnlyWhenMentioned:
                       type: boolean
                       description: >
-                        If true, a message in a channel or group DM is processed only when it
-                        mentions the app; a message in a 1:1 DM needs no mention. Typed approval
-                        commands (/approve, /deny) need a mention of this bot in channels and
-                        group DMs, whatever this flag says. In a 1:1 DM they need no mention; type
-                        them there with a backslash (\approve, \deny), because Slack takes a message
-                        that starts with / for a slash command. @bot /approve works everywhere.
+                        Deprecated: no longer decides whether a message is answered, and the Slack
+                        reader does not read it. A stored value is kept for a previous release,
+                        which still reads it.
+                        A message in a channel or group DM is processed when it mentions the app,
+                        or when it is a follow-up in a thread this app follows alone and names no
+                        other bot; a message in a 1:1 DM needs no mention. Typed approval commands
+                        (/approve, /deny) need a mention of this bot in channels, group DMs and
+                        threads. In a 1:1 DM they need no mention; type them there with a
+                        backslash (\approve, \deny), because Slack takes a message that starts
+                        with / for a slash command. @bot /approve works everywhere.
                     replyInThreads:
                       type: boolean
                       description: >
@@ -319,7 +324,10 @@ spec:
                       description: Microsoft app/client ID for the Teams bot.
                     replyOnlyWhenMentioned:
                       type: boolean
-                      description: If true, process Teams messages only when the bot is mentioned.
+                      description: >
+                        Deprecated: no longer decides whether a message is answered. The Teams
+                        reader does not read it and processes Teams messages as if it were true.
+                        A stored value is kept for a previous release, which still reads it.
             status:
               type: object
               description: Observed state written by host-context-controller.

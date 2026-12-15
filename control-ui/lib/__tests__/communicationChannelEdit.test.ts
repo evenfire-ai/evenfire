@@ -73,7 +73,7 @@ describe('communication channel edit helpers', () => {
 
   it('keeps the Slack label annotation out of the Slack provider gate and the saved spec', () => {
     // An annotation-only bot handle is not a Slack provider: the Request URL, the
-    // app manifest, the reply-to-all warning and the saved spec all ignore it.
+    // app manifest and the saved spec all ignore it.
     // The field it fills and the tab the page opens on still honour it, so this
     // pins the split rather than the exclusion alone.
     const item = channel({
@@ -98,7 +98,7 @@ describe('communication channel edit helpers', () => {
 
   it('saves a Telegram channel that carries a Slack label without Slack settings', () => {
     // Writing slackSettings from the label would make control-api count this
-    // Telegram channel as a Slack channel that replies to all messages.
+    // Telegram channel as a Slack channel.
     const draft = createCommunicationChannelDraft(
       channel({
         metadata: {
