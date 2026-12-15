@@ -352,6 +352,9 @@ export async function resolveSlackCommunicationChannelTarget(params: {
  * Stores the confirmed conversation on the channel. `confirmedAt` is the date of
  * the first confirmation: a later one keeps it, and writes nothing when it would
  * change nothing else, because every write reaches the watchers of the channel.
+ * On a cluster the Slack item schema does not declare `confirmedByUserId` and
+ * `confirmedAt`, so the API server drops them, the stored item never equals the
+ * one to write, and a replace is sent each time (filed, F05).
  */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,

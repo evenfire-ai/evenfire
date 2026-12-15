@@ -519,8 +519,9 @@ export interface ProviderMessageAuthorizationResult {
   reason?: 'unresolved' | 'error'
   /**
    * Why an `unresolved` sender was refused, so channel-reader can word its notice:
-   * the account is not linked (`no_match`), or it is linked and has no access to this
-   * channel (`missing_channel_grant`). Absent for every other answer.
+   * the account is not linked (`no_match`), or control-api denied access to this channel
+   * (`missing_channel_grant`): the person has no grant for it, or the Host or channel does
+   * not serve it. Absent for every other answer.
    */
   noticeReason?: 'no_match' | 'missing_channel_grant'
 }

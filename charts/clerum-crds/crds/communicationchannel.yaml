@@ -292,11 +292,11 @@ spec:
                         description: Teams conversation title captured at setup.
                       confirmedByUserId:
                         type: string
-                        description: Clerum user id that confirmed this conversation.
+                        description: Clerum user id of the latest confirmation of this conversation.
                       confirmedAt:
                         type: string
                         format: date-time
-                        description: Time this conversation was confirmed.
+                        description: Time of the first confirmation of this conversation. A later confirmation keeps it.
                       replyInThreads:
                         type: boolean
                         description: >

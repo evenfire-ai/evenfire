@@ -1003,11 +1003,22 @@ describe('Teams send-message route', () => {
       })
     })
 
-    // A typed decision is answered under itself, so its id is also the reply id.
+    // A decision typed inside a thread carries the thread root as its reply id and its
+    // own id as the source id.
     it.each([
-      { name: 'inside a thread', typedId: '1700000007777', threaded: true },
-      { name: 'at the top level', typedId: REPLY_TO_ID, threaded: replyInThreads },
-    ])('places the notice for a decision typed $name', async ({ typedId, threaded }) => {
+      {
+        name: 'inside a thread',
+        typedId: '1700000007777',
+        replyToId: REPLY_TO_ID,
+        threaded: true,
+      },
+      {
+        name: 'at the top level',
+        typedId: REPLY_TO_ID,
+        replyToId: REPLY_TO_ID,
+        threaded: replyInThreads,
+      },
+    ])('places the notice for a decision typed $name', async ({ typedId, replyToId, threaded }) => {
       const fetchMock = stubSuccessfulSend()
       const { app, targetId } = await teamsTargetApp({
         teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
@@ -1015,17 +1026,17 @@ describe('Teams send-message route', () => {
 
       const res = await authedPost(app, sendPath(targetId), {
         ...sendBody,
-        replyToId: typedId,
+        replyToId,
         sourceMessageId: typedId,
       })
 
       expect(res.status).toBe(200)
       expect(sentActivity(fetchMock)).toMatchObject({
         url: threaded
-          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_THREAD_CONVERSATION_ID}/activities/${typedId}`
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_THREAD_CONVERSATION_ID}/activities/${replyToId}`
           : topLevelUrl,
         body: threaded
-          ? { type: 'message', text: TEXT, replyToId: typedId }
+          ? { type: 'message', text: TEXT, replyToId }
           : { type: 'message', text: TEXT },
       })
     })
