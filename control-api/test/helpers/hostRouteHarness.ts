@@ -22,8 +22,9 @@
  *   locks and idle bound run over a fake client. It answers the two
  *   `llm_allowed_models` reads of the Host model checks from `allowedModels`,
  *   the directory reads of `/detail` with no rows, and the transaction's own
- *   statements with no rows. Any other statement throws, so a route that starts
- *   reading another table fails loudly instead of reading an empty one.
+ *   statements, including the carrier liveness `SELECT 1`, with no rows. Any
+ *   other statement throws, so a route that starts reading another table fails
+ *   loudly instead of reading an empty one.
  *
  * No `vi.mock` is needed in the test file. Call `dispose()` after each test: it
  * restores the Postgres spies and clears the administrative-operation service.
@@ -673,7 +674,9 @@ function installDatabase(allowedModels: readonly HarnessAllowedModel[]): MockIns
     allowedModels.find(entry => entry.provider === values[0] && entry.model === values[1])
   const answer = async (text: string, values: readonly unknown[] = []): Promise<QueryResult> => {
     const sql = text.replace(/\s+/g, ' ').trim()
-    if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return EMPTY_RESULT
+    if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK' || sql === 'SELECT 1') {
+      return EMPTY_RESULT
+    }
     if (sql.startsWith('SELECT pg_advisory_xact_lock(')) return EMPTY_RESULT
     if (sql.startsWith("SELECT set_config('idle_in_transaction_session_timeout'")) {
       return EMPTY_RESULT

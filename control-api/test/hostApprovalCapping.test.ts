@@ -825,4 +825,13 @@ describe('hasActiveFixedModeChannel', () => {
     expect(list).toHaveBeenCalledTimes(1)
     expect(list).toHaveBeenCalledWith('communicationchannels', channelsNamespace)
   })
+
+  it('forwards an abort signal to the channel list', async () => {
+    const gateway = new MockGateway(channelsNamespace)
+    const list = vi.spyOn(gateway, 'listResource')
+    const signal = AbortSignal.timeout(1_000)
+    await hasActiveFixedModeChannel(gateway, channelsNamespace, HOST, signal)
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledWith('communicationchannels', channelsNamespace, signal)
+  })
 })

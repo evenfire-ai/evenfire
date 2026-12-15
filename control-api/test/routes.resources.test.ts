@@ -22,6 +22,14 @@ vi.mock('node:dns/promises', () => ({
   lookup: vi.fn(),
 }))
 
+// Observable stand-in for the carrier session. Host writes call `query` for the
+// alive check and `lockNames` for the model lock; both stay successful unless a
+// test replaces them.
+const dbHarness = vi.hoisted(() => ({
+  query: vi.fn(async () => ({ rows: [] as unknown[], rowCount: 0 })),
+  lockNames: vi.fn(async () => {}),
+}))
+
 // R1-H3 fase 1: Host create/update now wrap validation + the K8s write in a
 // carrier transaction that holds a per-model-name advisory lock. Keep the rest of
 // db.js real; stub only the transaction runner + lock / idle-timeout guards so
@@ -32,9 +40,9 @@ vi.mock('../src/db.js', async () => {
   return {
     ...actual,
     withTransaction: (work: (db: { query: (...a: unknown[]) => unknown }) => Promise<unknown>) =>
-      work({ query: async () => ({ rows: [], rowCount: 0 }) }),
+      work({ query: (...a: unknown[]) => dbHarness.query(...a) }),
     advisoryLockModelName: async () => {},
-    advisoryLockModelNames: async () => {},
+    advisoryLockModelNames: (...a: unknown[]) => dbHarness.lockNames(...a),
     boundCarrierTransactionIdleTimeout: async () => {},
     // The McpServer uninstall runs its OAuth teardown before the CR delete and answers
     // 503 when it fails, so it needs a DB that answers (empty: nothing to tear down).
@@ -1065,8 +1073,64 @@ describe('routes/resources', () => {
     }
 
     function channelLists(spy: { mock: { calls: unknown[][] } }) {
-      return spy.mock.calls.filter(call => call[0] === 'communicationchannels')
+      return spy.mock.calls
+        .filter(call => call[0] === 'communicationchannels')
+        .map(call => call.slice(0, 2))
     }
+
+    it('lists channels before the model lock and bounds that list with an abort signal', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      const order: string[] = []
+      dbHarness.lockNames.mockImplementation(async () => {
+        order.push('lock')
+      })
+      const list = vi.spyOn(gateway, 'listResource').mockImplementation(async function (
+        this: MockGateway,
+        plural,
+        namespace
+      ) {
+        if (plural === 'communicationchannels') order.push('list')
+        return MockGateway.prototype.listResource.call(this, plural, namespace)
+      })
+      try {
+        await request(app)
+          .post('/admin/hosts')
+          .send({
+            metadata: { name: 'agent-lock-order' },
+            spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+          })
+          .expect(201)
+        expect(order).toEqual(['list', 'lock'])
+        const channelCall = list.mock.calls.find(call => call[0] === 'communicationchannels')
+        expect(channelCall?.[2]).toBeInstanceOf(AbortSignal)
+      } finally {
+        dbHarness.lockNames.mockImplementation(async () => {})
+        list.mockRestore()
+      }
+    })
+
+    it('does not write a Host when the carrier transaction is already dead', async () => {
+      dbHarness.query.mockRejectedValue(new Error('carrier connection terminated'))
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      const create = vi.spyOn(gateway, 'createResource')
+      try {
+        const res = await request(app)
+          .post('/admin/hosts')
+          .send({
+            metadata: { name: 'agent-dead' },
+            spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+          })
+        expect(res.status).not.toBe(201)
+        expect(hostWrites(create)).toHaveLength(0)
+        await expect(
+          gateway.getResource('hosts', 'agent-dead', config.hostsNamespace)
+        ).rejects.toThrow('not found')
+      } finally {
+        dbHarness.query.mockResolvedValue({ rows: [], rowCount: 0 })
+      }
+    })
 
     // A CommunicationChannel the way control-api stores it: created through the
     // admin route (empty provider arrays), then confirmed by the Telegram
