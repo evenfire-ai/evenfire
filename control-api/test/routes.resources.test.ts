@@ -54,11 +54,14 @@ class PruningCommunicationChannelGateway extends MockGateway {
   override async createResource(
     plural: Parameters<MockGateway['createResource']>[0],
     body: Parameters<MockGateway['createResource']>[1],
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<MockGateway['createResource']>[3]
   ): Promise<unknown> {
-    if (plural !== 'communicationchannels') return super.createResource(plural, body, namespace)
+    if (plural !== 'communicationchannels') {
+      return super.createResource(plural, body, namespace, options)
+    }
     const { teamsSettings: _teamsSettings, ...spec } = body.spec
-    return super.createResource(plural, { ...body, spec }, namespace)
+    return super.createResource(plural, { ...body, spec }, namespace, options)
   }
 }
 
@@ -89,11 +92,12 @@ class PruningFirstUpdateCommunicationChannelGateway extends MockGateway {
     plural: Parameters<MockGateway['updateResource']>[0],
     name: Parameters<MockGateway['updateResource']>[1],
     body: Parameters<MockGateway['updateResource']>[2],
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<MockGateway['updateResource']>[4]
   ): Promise<unknown> {
     this.updateBodies.push(body)
     if (plural !== 'communicationchannels' || this.prunedUpdates > 0) {
-      const updated = (await super.updateResource(plural, name, body, namespace)) as {
+      const updated = (await super.updateResource(plural, name, body, namespace, options)) as {
         metadata?: Record<string, unknown>
       }
       this.resourceVersion = '3'
@@ -107,7 +111,13 @@ class PruningFirstUpdateCommunicationChannelGateway extends MockGateway {
     }
     this.prunedUpdates += 1
     const { teamsSettings: _teamsSettings, ...spec } = body.spec
-    const updated = (await super.updateResource(plural, name, { ...body, spec }, namespace)) as {
+    const updated = (await super.updateResource(
+      plural,
+      name,
+      { ...body, spec },
+      namespace,
+      options
+    )) as {
       metadata?: Record<string, unknown>
     }
     this.resourceVersion = '2'
@@ -128,9 +138,12 @@ class ReplacingCredentialOnCommunicationChannelFailureGateway extends MockGatewa
   override async createResource(
     plural: Parameters<MockGateway['createResource']>[0],
     body: Parameters<MockGateway['createResource']>[1],
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<MockGateway['createResource']>[3]
   ): Promise<unknown> {
-    if (plural !== 'communicationchannels') return super.createResource(plural, body, namespace)
+    if (plural !== 'communicationchannels') {
+      return super.createResource(plural, body, namespace, options)
+    }
     const ns = namespace || this.getNamespace()
     const credentialName = `cc-${body.metadata.name}-credentials`
     const original = await this.getSecret(credentialName, ns)

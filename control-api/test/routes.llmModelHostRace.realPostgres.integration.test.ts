@@ -161,15 +161,14 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
       releaseChannelList = deferred()
 
       override async createResource(
-        plural: Parameters<InstanceType<typeof MockGateway>['createResource']>[0],
-        body: Parameters<InstanceType<typeof MockGateway>['createResource']>[1],
-        namespace?: string
+        ...args: Parameters<InstanceType<typeof MockGateway>['createResource']>
       ): Promise<unknown> {
+        const [plural] = args
         if (plural === 'hosts' && this.blockHostCreate) {
           this.hostCreateEntered.resolve()
           await this.releaseHostCreate.promise
         }
-        return super.createResource(plural, body, namespace)
+        return super.createResource(...args)
       }
 
       override async listResource(
