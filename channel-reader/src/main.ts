@@ -3485,13 +3485,17 @@ export class ChannelReader {
   /**
    * Handle a message using the async progress flow.
    * Sends the message with async=true and opens an SSE progress stream that
-   * stays open for the entire task lifecycle. Progress shows in one of two ways,
-   * chosen once per run:
+   * stays open for the entire task lifecycle. Progress shows in one of three
+   * ways, chosen once per run:
    * - native: a Slack run answered in a thread sets Slack's own status in that
    *   thread. It has no status message: the approval prompt and the final text
    *   are posts of their own.
    * - bubble: every other run posts a status message and edits it in place; the
    *   approval prompt and the final text are edits of that message.
+   * - no status message: a bubble run whose status post throws or returns no id
+   *   logs `run_start_failed` and goes on without one. Its notes and progress
+   *   are not shown, its approval prompt is a post of its own and its final text
+   *   is a new message.
    *
    * Architecture:
    * - The wrapping Promise resolves on the FIRST state-signal event
@@ -3505,7 +3509,8 @@ export class ChannelReader {
    *   the prompt (fetched once from getTaskResult; falls back to a generic
    *   message if the cache hasn't been written yet — the sub-millisecond
    *   micro-race in mcp-host's taskExecutor.ts:472-485).
-   * - On `tool_start`/`tool_complete` after approval: keeps showing progress.
+   * - On `tool_start`/`tool_complete` after approval: keeps showing progress,
+   *   except in a run without a status message.
    * - On `terminal`: fetch final response via getTaskResult and deliver it.
    * - Every Slack, Teams and Telegram run also reads the task result every
    *   2 s, in case the stream closes or misses the terminal event, until the
