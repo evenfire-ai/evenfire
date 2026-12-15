@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import type { Tool } from '../../core/interfaces'
 import { FileWriteTool } from '../../core/tools/fileWrite'
+import { outputFilename } from '../../workflow/artifactOutput'
 import {
   HELPER_ALLOWED_TOOLS,
   HELPER_REMOVED_TOOLS,
@@ -41,6 +42,13 @@ describe('helperToolDisposition', () => {
     expect(helperToolDisposition('memory_write')).toBe('removed')
     expect(helperToolDisposition('desktop_click')).toBe('removed')
     expect(helperToolDisposition('browser_open')).toBe('removed')
+    for (const name of [
+      'git_read',
+      'clerum__gfs_create_file_from_workspace',
+      'clerum__gfs_write_from_workspace',
+    ]) {
+      expect(helperToolDisposition(name)).toBe('allowed')
+    }
     expect(helperToolDisposition('brand_new_tool')).toBe('unlisted')
     expect(isHelperToolAllowed('file_write')).toBe(true)
     expect(isHelperToolAllowed('cron_manage')).toBe(false)
@@ -117,5 +125,39 @@ describe('HelperGeneratorNaming', () => {
     await naming.execute({ filename: 'report.pdf', title: 'T' })
     expect(execute).toHaveBeenCalledWith({ filename: 'h2-report.pdf', title: 'T' }, undefined)
     expect(naming.name()).toBe('clerum__generate_pdf')
+  })
+
+  it.each([
+    ['missing', undefined, false],
+    ['empty', '', true],
+    ['a number', 42, true],
+    ['null', null, true],
+  ])('gives a %s filename the prefixed fallback', async (_label, value, present) => {
+    const execute = vi.fn(async () => ({ content: 'ok', duration_ms: 0, is_error: false }))
+    const inner = {
+      name: () => 'clerum__generate_pdf',
+      description: () => 'd',
+      parametersSchema: () => ({}),
+      requiresSanitization: () => false,
+      requiresApproval: () => false,
+      execute,
+    } as unknown as Tool
+    await new HelperGeneratorNaming(inner, 'h1-').execute({
+      title: 'T',
+      ...(present ? { filename: value } : {}),
+    })
+    expect(execute).toHaveBeenCalledWith({ title: 'T', filename: 'h1-output' }, undefined)
+  })
+
+  it.each([
+    ['pdf', 'pdf'],
+    ['docx', 'docx'],
+    ['xlsx', 'xlsx'],
+    ['markdown', 'md'],
+    ['pptx', 'pptx'],
+    ['chart', 'png'],
+    ['dashboard', 'html'],
+  ])('the prefixed fallback survives outputFilename for %s', (_tool, ext) => {
+    expect(outputFilename('h1-output', ext, 'whatever')).toBe(`h1-output.${ext}`)
   })
 })

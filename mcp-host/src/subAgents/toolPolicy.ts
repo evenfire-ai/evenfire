@@ -238,9 +238,15 @@ export class HelperGeneratorNaming implements Tool {
   joinsAbortSettlement?: Tool['joinsAbortSettlement']
 
   execute(params: Record<string, unknown>, context?: ExecutionContext): Promise<ToolOutput> {
+    // A missing, empty or non-string filename would make the generator fall
+    // back to its own default stem (output, chart, deck, dashboard), a name
+    // every helper shares. `<prefix>output` keeps that fallback per helper.
     const filename = params.filename
-    const renamed =
-      typeof filename === 'string' ? { ...params, filename: this.prefix + filename } : params
+    const usable = typeof filename === 'string' && filename.length > 0
+    const renamed = {
+      ...params,
+      filename: usable ? this.prefix + filename : `${this.prefix}output`,
+    }
     return this.inner.execute(renamed, context)
   }
 }
