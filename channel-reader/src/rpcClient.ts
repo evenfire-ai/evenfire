@@ -221,7 +221,6 @@ export type TeamsLinkSessionConfirmResponse =
   | {
       ok: true
       account?: unknown
-      replyInThreads?: boolean | null
     }
   | {
       ok?: false
@@ -1125,9 +1124,7 @@ export class RPCClient {
     providerTeamsChannelId?: string | null
     serviceUrl?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<
-    { ok: true; account?: unknown; replyInThreads?: boolean | null } | { ok: false; error: string }
-  > {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1163,7 +1160,6 @@ export class RPCClient {
       return {
         ok: true,
         ...(body.account !== undefined ? { account: body.account } : {}),
-        ...(body.replyInThreads !== undefined ? { replyInThreads: body.replyInThreads } : {}),
       }
     }
     return {

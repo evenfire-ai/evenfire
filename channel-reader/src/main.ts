@@ -2445,9 +2445,7 @@ export class ChannelReader {
       result.ok
         ? 'Teams identity confirmed.'
         : 'Teams verification failed. Check that the code is active and try again.',
-      result.ok && result.replyInThreads === false
-        ? undefined
-        : handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+      handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
     )
     return { ok: true }
   }
