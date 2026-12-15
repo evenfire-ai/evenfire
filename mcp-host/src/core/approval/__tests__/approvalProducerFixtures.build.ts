@@ -1346,7 +1346,7 @@ function reachBlock(
 
 /**
  * Every input combination of the four readers mcp-host composes for a
- * session's mode (stateMachine.ts:755-767): the ceiling, the channel switch,
+ * session's mode (stateMachine.ts:756-768): the ceiling, the channel switch,
  * the policy, the channel block's enabled flag, the session owner and the
  * channel type, each with the mode and the cap that mcp-host computes.
  */
