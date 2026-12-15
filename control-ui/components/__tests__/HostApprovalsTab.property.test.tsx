@@ -101,7 +101,7 @@
  * "Unsaved changes" decides nothing: the suite keeps its own dirty flag from
  * the rows it set.
  *
- * **Runs (Ruling 53).** `APPROVAL_MODEL_RUNS` generated runs (default 50, see
+ * **Runs (PR A Ruling 53).** `APPROVAL_MODEL_RUNS` generated runs (default 50, see
  * Budget) follow the fixed `EXAMPLES`. `APPROVAL_MODEL_SEED` sets the seed, which is
  * logged; `APPROVAL_MODEL_PATH` with `APPROVAL_MODEL_REPLAY` replays a reported
  * failure (its `path` and its commands' `replayPath`);
@@ -253,7 +253,7 @@ vi.mock('../../lib/hostApprovalSave', async importOriginal => {
 
 // ── Budget (Ruling 53) ──────────────────────────────────────────────────────
 
-// N = 50, below the spec's 100 (Ruling 53: the largest N under 60 s inside the
+// N = 50, below the spec's 100 (PR A Ruling 53: the largest N under 60 s inside the
 // whole control-ui run; B1 Ruling 47). For PR A, on an Apple M4 with Node 24
 // (9 workers), N = 100 took 54-78 s there and N = 75 took 41-48 s. With the
 // Modes and channels card (plan Task 20, seed 101, 10 cores) and 36 fixed

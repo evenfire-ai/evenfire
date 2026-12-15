@@ -437,7 +437,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('shows the static line and the How approvals work link beside the switch (Ruling 43(c))', async () => {
+    it('shows the static line and the How approvals work link beside the switch (PR A Ruling 43(c))', async () => {
       const fake = tabFake({ modeCeiling: 'auto' })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()

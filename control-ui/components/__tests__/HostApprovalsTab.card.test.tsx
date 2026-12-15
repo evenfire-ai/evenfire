@@ -806,7 +806,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     })
   })
 
-  it('after a Retry whose load applies, the focus moves to the Modes and channels heading (Ruling 46)', async () => {
+  it('after a Retry whose load applies, the focus moves to the Modes and channels heading (PR A Ruling 46)', async () => {
     const fake = tabFake({ tools: { json_transform: true } })
     const hold = fake.hold({ method: 'GET', path: FOO_DETAIL, nth: 1 })
     void hold.arrived.then(() => hold.respondWith(DETAIL_500.status, DETAIL_500.body))
