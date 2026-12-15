@@ -1163,7 +1163,6 @@ export function useAppController() {
       options: {
         selectLatest?: boolean
         chatId?: string
-        isRemote?: boolean
         title?: string
         // When true, drive the chat controller (pending selection + selectedAgent)
         // WITHOUT flipping `navItem` to the chat route. The chat-drawer coexists
@@ -1242,14 +1241,12 @@ export function useAppController() {
         suppressAutoSelect: boolean
         deferSwitch: boolean
         title?: string
-        isRemote?: boolean
       } = {
         selectLatest: shouldSelectLatest,
         suppressAutoSelect: !shouldSelectLatest && !targetChatId,
         deferSwitch: options.keepNavItem === true,
       }
       if (options.title) pendingSelectionOptions.title = options.title
-      if (options.isRemote !== undefined) pendingSelectionOptions.isRemote = options.isRemote
       chat.setPendingChatSelection(agentName, targetChatId || null, pendingSelectionOptions)
       if (!targetChatId) {
         chat.clearActiveChat()

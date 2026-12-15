@@ -508,7 +508,6 @@ export function SidebarNav({
                                       onSelectChatAgent(session.agentRef, {
                                         selectLatest: false,
                                         chatId: session.id,
-                                        isRemote: session.remote === true,
                                         title: session.title,
                                       })
                                       closeCompactMenu()

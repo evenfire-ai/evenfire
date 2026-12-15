@@ -95,7 +95,7 @@ export interface LatestSidebarChatEntry extends SidebarChatEntry {
 export type PendingChatSelection =
   | { mode: 'latest'; chatId: null }
   | { mode: 'none'; chatId: null }
-  | { mode: 'specific'; chatId: string; title?: string; isRemote?: boolean }
+  | { mode: 'specific'; chatId: string; title?: string }
 
 /**
  * Parent-owned collaborators the CRUD flows need. The parent fills this ref each
@@ -133,8 +133,6 @@ export interface ChatListControllerHost {
    * rather than taking `pushToast` as a param (its callers don't have it).
    */
   pushToast: (message: string, tone: 'success' | 'error' | 'info') => void
-  /** The catalog display name for an agent reference, used in user-facing copy. */
-  agentDisplayName: (agentRef: string) => string
 }
 
 interface UseChatListControllerParams {

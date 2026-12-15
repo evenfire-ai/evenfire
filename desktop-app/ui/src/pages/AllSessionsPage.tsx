@@ -133,7 +133,6 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                           handleSelectChatAgent(session.agentRef, {
                             chatId: session.id,
                             selectLatest: false,
-                            isRemote: session.remote === true,
                             title: session.title,
                           })
                         }

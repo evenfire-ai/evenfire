@@ -12,7 +12,6 @@ export interface NavigationContextValue {
     options?: {
       selectLatest?: boolean
       chatId?: string
-      isRemote?: boolean
       title?: string
       /** `false` for an implicit pick that must not wake the agent's host. */
       wake?: boolean

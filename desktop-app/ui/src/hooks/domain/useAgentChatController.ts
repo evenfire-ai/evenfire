@@ -1852,7 +1852,6 @@ export function useAgentChatController({
       },
       shouldAutoSelectLatest: () => navItem === DESKTOP_ROUTES.chat,
       pushToast,
-      agentDisplayName,
     }
   })
 
@@ -4926,7 +4925,6 @@ export function useAgentChatController({
         suppressAutoSelect?: boolean
         deferSwitch?: boolean
         title?: string
-        isRemote?: boolean
       } = {}
     ) => {
       if (isHostAccessBlocked(agentName) || (chatId && isChatDeleted(agentName, chatId))) return
@@ -4981,7 +4979,6 @@ export function useAgentChatController({
         chatId: chatId!,
       }
       if (options.title) specificSelection.title = options.title
-      if (options.isRemote !== undefined) specificSelection.isRemote = options.isRemote
       writePendingSelection(agentName, specificSelection)
       activeChatVisibilityRef.current = {
         ...activeChatVisibilityRef.current,
