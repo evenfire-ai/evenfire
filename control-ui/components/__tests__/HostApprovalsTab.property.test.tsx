@@ -2215,7 +2215,14 @@ function applyCardCreation(w: World, view: View, host: HostObject): void {
   const stored = blockOf(host)
   if (stored && Object.hasOwn(stored, 'defaultPolicy')) block.defaultPolicy = stored.defaultPolicy
   else delete block.defaultPolicy
-  view.card.base = { ...base, block, exists: true, generation: generationOfHost(host) }
+  // A creation the log shows makes existence certain again (B1 Ruling 50).
+  view.card.base = {
+    ...base,
+    block,
+    exists: true,
+    generation: generationOfHost(host),
+    existenceUncertain: false,
+  }
   view.card.applied.push({ kind: 'creation', generation: generationOfHost(host), step: w.step })
   count(w.stats, 'checks', 'cardBaseCreation')
 }
@@ -2271,7 +2278,12 @@ function applyCardSwitch(w: World, view: View, record: SwitchRecord, host: HostO
       block,
       exists: created ? true : base.exists,
       generation: generationOfHost(host),
-      ...(created !== productCreated ? { existenceUncertain: true } : {}),
+      // Where both say the run created the block, existence is certain again.
+      ...(created !== productCreated
+        ? { existenceUncertain: true }
+        : created
+          ? { existenceUncertain: false }
+          : {}),
     }
     view.card.applied.push({ kind: 'switch', generation: generationOfHost(host), step: w.step })
     count(w.stats, 'checks', 'cardBaseSwitch')
