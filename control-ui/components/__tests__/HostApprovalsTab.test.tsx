@@ -928,25 +928,37 @@ describe('HostApprovalsTab', () => {
       const stored = seedHost('foo') as HostResource
 
       expect(
-        continuationToast('foo', {
-          kind: 'saved',
-          stored,
-          via: 'response',
-          approvalWarnings: ['approval_policy_restricted'],
-        })
+        continuationToast(
+          'foo',
+          {
+            kind: 'saved',
+            stored,
+            via: 'response',
+            approvalWarnings: ['approval_policy_restricted'],
+          },
+          { createdHere: false }
+        )
       ).toEqual({
         message: `Per-tool overrides saved for agent foo. ${APPROVAL_LOWERED}`,
         options: { tone: 'warning', durationMs: 8000 },
       })
       expect(
-        continuationToast('foo', { kind: 'saved', stored, via: 'response' }),
+        continuationToast(
+          'foo',
+          { kind: 'saved', stored, via: 'response' },
+          { createdHere: false }
+        ),
         'without approval warnings: the success toast'
       ).toEqual({ message: savedFor('foo'), options: { tone: 'success' } })
     })
 
     it('an older-CRD per-tool continuation carries the older-CRD message as an error (spec B0 §6.4)', () => {
       expect(
-        continuationToast('foo', { kind: 'unsupported', fields: ['spec.approval.modeCeiling'] })
+        continuationToast(
+          'foo',
+          { kind: 'unsupported', fields: ['spec.approval.modeCeiling'] },
+          { createdHere: false }
+        )
       ).toEqual({
         message:
           "Per-tool overrides for agent foo were not saved. This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs.",

@@ -41,7 +41,10 @@ export interface HostApprovalSectionProps {
    * edit still dirty stops inheriting with its draft kept, so its next Save
    * writes no policy, and a running first save that stops at the inheritance
    * check says to save again (step 3). The section's own first save moves it
-   * too; that save has closed its edit session by then.
+   * too; that save has closed its edit session by then. The count is the tab
+   * instance's, and a kept section moves between agents, so the section counts
+   * each rise for the agent it shows then (`CreditedCreations`): a save's stop
+   * says to save again only after writes counted for its own agent (Ruling 45).
    */
   ownBlockCreations: number
   /** The stored ceiling, for the loosening dialog's items. */
@@ -60,9 +63,13 @@ export interface HostApprovalSectionProps {
    * its closure names the save's agent, and it is called even when the
    * section has since unmounted or shows another agent. `info.firstSave` is
    * whether the save ran on a base with no approval block: it created the
-   * block, with the policy the first-save dialog chose.
+   * block, with the policy the first-save dialog chose. `info.createdHere` is
+   * whether a `created_elsewhere` stop came after a block-creating write of
+   * this tab for the save's agent since Save, as of the save's end: the tab's
+   * root toast then gives step 3's own text (spec section 6.9 step 3; Ruling
+   * 45). The section's own message reads the count again at each render.
    */
-  onSettled: (outcome: ToolsSaveOutcome, info: { firstSave: boolean }) => void
+  onSettled: (outcome: ToolsSaveOutcome, info: { firstSave: boolean; createdHere: boolean }) => void
   /**
    * The Save release: true while the tab's
    * newest load of this agent has not settled, applied or failed. Save stays
@@ -127,11 +134,21 @@ export interface SaveRun {
   /** The `onSettled` of the render where Save was pressed. */
   report: HostApprovalSectionProps['onSettled']
   /**
-   * `ownBlockCreations` when Save was pressed: a count above it when the save
-   * stops at the inheritance check means a write of this tab created the
-   * block (spec section 6.9 step 3).
+   * The block-creating writes of this tab counted for the save's agent when
+   * Save was pressed (`CreditedCreations`): a count above it when the save
+   * stops at the inheritance check means a write of this tab created that
+   * agent's block (spec section 6.9 step 3).
    */
   creationsAtSave: number
+}
+
+/**
+ * The tab's `ownBlockCreations` as the section last saw it (`seen`), and each
+ * rise counted for the agent the section showed when it came (`byAgent`).
+ */
+export interface CreditedCreations {
+  seen: number
+  byAgent: ReadonlyMap<string, number>
 }
 
 /** The dialog the section shows: the first save's policy, then the loosening items. */
@@ -163,11 +180,12 @@ export interface ShownMessage {
    */
   retry?: boolean
   /**
-   * `ownBlockCreations` when Save was pressed. While the message shows, a
+   * The writes counted for the save's agent when Save was pressed
+   * (`SaveRun.creationsAtSave`). While the message shows, a
    * `created_elsewhere` reads `BLOCK_CREATED_SAVE_AGAIN_TEXT` whenever the
-   * count now is above it (spec section 6.9 step 3), read at each render, so
-   * a creating write of this tab whose answer comes after the stop still
-   * counts.
+   * count for that agent now is above it (spec section 6.9 step 3), read at
+   * each render, so a creating write of this tab whose answer comes after the
+   * stop still counts. A message belongs to the agent it was raised for.
    */
   creationsAtSave: number
 }
@@ -216,8 +234,8 @@ export interface AddCustomToolProps {
 
 export interface OutcomeMessageProps {
   message: ShownMessage
-  /** The section's `ownBlockCreations` now, compared with `message.creationsAtSave`. */
-  ownBlockCreations: number
+  /** The writes counted for the agent the section shows now, compared with `message.creationsAtSave`. */
+  creations: number
   messageRef: RefObject<HTMLDivElement>
   /** Retry is disabled whenever Save is. */
   retryDisabled: boolean

@@ -574,18 +574,23 @@ function problem(message: string, tone: 'warning' | 'error' = 'error'): Continua
   return { message, options: { tone, durationMs: CONTINUATION_PROBLEM_DURATION_MS } }
 }
 
-/** Why a save that stopped wrote nothing, as the section words it. */
+/**
+ * Why a save that stopped wrote nothing, as the section words it. A block
+ * that a write of this tab created for the save's agent while the save ran is
+ * step 3's own case (`createdHere`, spec section 6.9 step 3; Ruling 45).
+ */
 function stopReason(
   outcome: Extract<
     ToolsSaveOutcome,
     { kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up' }
-  >
+  >,
+  createdHere: boolean
 ): string {
   switch (outcome.kind) {
     case 'conflict':
       return TOOLS_CHANGED_MESSAGE
     case 'created_elsewhere':
-      return APPROVAL_CREATED_ELSEWHERE_MESSAGE
+      return createdHere ? BLOCK_CREATED_SAVE_AGAIN_TEXT : APPROVAL_CREATED_ELSEWHERE_MESSAGE
     case 'unsupported':
       return fieldsUnsupportedMessage(outcome.fields)
     case 'refused':
@@ -603,8 +608,15 @@ function stopReason(
  * every outcome, named after the agent. A save whose answer carried approval
  * warnings adds step 10's sentence for each (spec §6.9, §7 L6), as a warning
  * that stays as long as a continuation's problem; no section shows them then.
+ * A stop at the inheritance check after a block-creating write of this tab
+ * for that agent since Save (`createdHere`, as the section decided it) gives
+ * step 3's own text, `BLOCK_CREATED_SAVE_AGAIN_TEXT` (Ruling 45).
  */
-export function continuationToast(host: string, outcome: ToolsSaveOutcome): ContinuationToast {
+export function continuationToast(
+  host: string,
+  outcome: ToolsSaveOutcome,
+  { createdHere }: { createdHere: boolean }
+): ContinuationToast {
   switch (outcome.kind) {
     case 'saved': {
       const saved = `Per-tool overrides saved for agent ${host}.`
@@ -620,7 +632,9 @@ export function continuationToast(host: string, outcome: ToolsSaveOutcome): Cont
     case 'not_stored':
       return problem(`Per-tool overrides for agent ${host}: ${notStoredMessage(outcome.fields)}`)
     default:
-      return problem(`Per-tool overrides for agent ${host} were not saved. ${stopReason(outcome)}`)
+      return problem(
+        `Per-tool overrides for agent ${host} were not saved. ${stopReason(outcome, createdHere)}`
+      )
   }
 }
 

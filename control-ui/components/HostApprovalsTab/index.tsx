@@ -322,20 +322,22 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       savedHost: string,
       savedSection: number,
       outcome: ToolsSaveOutcome,
-      firstSave: boolean
+      { firstSave, createdHere }: { firstSave: boolean; createdHere: boolean }
     ): void => {
       try {
         const current = viewRef.current
         // A save whose tab is gone, or now shows another agent, writes
         // nothing to the tab and reports through the root toast, naming the
         // agent. So does a save whose section the tab dropped meanwhile: no
-        // section on screen can show its outcome.
+        // section on screen can show its outcome. A stop after this tab's own
+        // block creation for that agent says so, as the section decided
+        // (`createdHere`, Ruling 45).
         if (
           !mountedRef.current ||
           current.host !== savedHost ||
           shownSectionRef.current !== savedSection
         ) {
-          const toast = continuationToast(savedHost, outcome)
+          const toast = continuationToast(savedHost, outcome, { createdHere })
           emitRootToast(toast.message, toast.options)
           return
         }
@@ -535,8 +537,11 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // The section calls the `onSettled` of the render where Save was pressed,
   // so `host` and `generation` here are the save's agent and section.
   const { generation } = section
-  function handleSettled(outcome: ToolsSaveOutcome, info: { firstSave: boolean }): void {
-    settleSave(host, generation, outcome, info.firstSave)
+  function handleSettled(
+    outcome: ToolsSaveOutcome,
+    info: { firstSave: boolean; createdHere: boolean }
+  ): void {
+    settleSave(host, generation, outcome, info)
   }
   // The card calls the `onSettled` of the render where Save was pressed, so
   // `host` here is the save's agent.

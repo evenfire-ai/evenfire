@@ -4364,6 +4364,153 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           ])
           tab.unmount()
         })
+
+        describe("Ruling 45: the per-tool stop counts only this tab's writes for the save's agent", () => {
+          const BAR = '/api/v1/admin/hosts/bar'
+
+          /** Starts the per-tool first save with its PUT held at arrival; returns the hold. */
+          async function toolsFirstSaveHeld(fake: FakeControlApi): Promise<FakeHold> {
+            await toolsDraft()
+            const toolsPut = fake.hold({ method: 'PUT', path: FOO })
+            // The driver answers the first-save dialog with "Nobody (Desktop only)".
+            const driver = await approvalSettingsDriver()
+            await driver.save()
+            await act(async () => {
+              await toolsPut.arrived
+            })
+            return toolsPut
+          }
+
+          /** Runs `run` and returns the root toasts about foo's per-tool overrides it sends. */
+          async function fooToastsDuring(
+            run: (seen: readonly string[]) => Promise<void>
+          ): Promise<string[]> {
+            const toasts: string[] = []
+            const unsubscribe = subscribeRootToast(message => {
+              if (message.startsWith('Per-tool overrides for agent foo')) toasts.push(message)
+            })
+            try {
+              await run(toasts)
+            } finally {
+              unsubscribe()
+            }
+            return toasts
+          }
+
+          /** Delivers the held per-tool PUT, waits for its root toast, then for the work it starts. */
+          async function deliverForToast(toolsPut: FakeHold, seen: readonly string[]) {
+            await act(async () => {
+              toolsPut.deliverNow()
+            })
+            await waitFor(() => expect(seen).not.toHaveLength(0))
+            await settle()
+          }
+
+          /** The kept tab moves to bar, whose card first save creates bar's block. */
+          async function barBlockCreatedHere(
+            fake: FakeControlApi,
+            tab: { rerenderKept(host: string): void }
+          ): Promise<void> {
+            tab.rerenderKept('bar')
+            await waitFor(() => expect(editButton()).not.toBeNull())
+            await settle()
+            await cardFirstSave()
+            expect(
+              writes(fake, BAR).map(entry => [entry.applied, sent(entry)]),
+              "this tab created bar's block"
+            ).toEqual([[true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }]])
+            await settle()
+          }
+
+          it("U37 with the tab left before the held PUT answers: the root toast names this tab's own creation", async () => {
+            const { fake, tab } = await showTab(undefined)
+            const toolsPut = await toolsFirstSaveHeld(fake)
+            await cardFirstSave()
+            expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+              [false, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+              [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+            ])
+
+            const toasts = await fooToastsDuring(async seen => {
+              tab.leave()
+              await deliverForToast(toolsPut, seen)
+            })
+            expect(
+              writes(fake).map(entry => [entry.applied, entry.response?.status]),
+              "the per-tool PUT carried the version of a read before the card's write"
+            ).toEqual([
+              [false, 409],
+              [true, 200],
+            ])
+            expect(toasts).toEqual([
+              `Per-tool overrides for agent foo were not saved. ${BLOCK_CREATED_SAVE_AGAIN_TEXT}`,
+            ])
+            tab.unmount()
+          })
+
+          it('partner: a block another writer created still says "created elsewhere" in the root toast', async () => {
+            const { fake, tab } = await showTab(undefined)
+            const toolsPut = await toolsFirstSaveHeld(fake)
+            fake.writeExternal('foo', spec => {
+              spec.approval = { defaultPolicy: 'channel_users', modeCeiling: 'auto' }
+            })
+
+            const toasts = await fooToastsDuring(async seen => {
+              tab.leave()
+              await deliverForToast(toolsPut, seen)
+            })
+            expect(
+              writes(fake).map(entry => [entry.applied, entry.response?.status]),
+              'the per-tool PUT, refused: the version had moved'
+            ).toEqual([[false, 409]])
+            expect(toasts).toEqual([
+              `Per-tool overrides for agent foo were not saved. ${APPROVAL_CREATED_ELSEWHERE_MESSAGE}`,
+            ])
+            tab.unmount()
+          })
+
+          it("a block this tab created for bar while foo's save ran does not count for foo: foo's root toast says created elsewhere", async () => {
+            const { fake, tab } = await showTab(undefined, { others: { bar: seedHost('bar') } })
+            const toolsPut = await toolsFirstSaveHeld(fake)
+            await barBlockCreatedHere(fake, tab)
+            fake.writeExternal('foo', spec => {
+              spec.approval = { defaultPolicy: 'channel_users', modeCeiling: 'auto' }
+            })
+
+            const toasts = await fooToastsDuring(seen => deliverForToast(toolsPut, seen))
+            expect(
+              writes(fake).map(entry => [entry.applied, entry.response?.status]),
+              "foo's per-tool PUT, refused: the version had moved"
+            ).toEqual([[false, 409]])
+            expect(toasts).toEqual([
+              `Per-tool overrides for agent foo were not saved. ${APPROVAL_CREATED_ELSEWHERE_MESSAGE}`,
+            ])
+            tab.unmount()
+          })
+
+          it("Minor 1: foo's save runs, the tab creates bar's block and comes back to foo, and another writer's block stops foo's save: the section says created elsewhere", async () => {
+            const { fake, tab } = await showTab(undefined, { others: { bar: seedHost('bar') } })
+            const toolsPut = await toolsFirstSaveHeld(fake)
+            await barBlockCreatedHere(fake, tab)
+            tab.rerenderKept('foo')
+            await waitFor(() => expect(editButton()).not.toBeNull())
+            await settle()
+            fake.writeExternal('foo', spec => {
+              spec.approval = { defaultPolicy: 'channel_users', modeCeiling: 'auto' }
+            })
+
+            await act(async () => {
+              toolsPut.deliverNow()
+            })
+            await waitFor(() => expect(toolsMessage()).not.toBeNull())
+            expect(
+              writes(fake).map(entry => [entry.applied, entry.response?.status]),
+              "foo's per-tool PUT, refused: the version had moved"
+            ).toEqual([[false, 409]])
+            expect(toolsMessage()?.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+            tab.unmount()
+          })
+        })
       })
     })
   })

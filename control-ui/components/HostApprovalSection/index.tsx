@@ -30,6 +30,7 @@ import {
 import { useApprovalToolsSection } from './hooks'
 import type {
   AddCustomToolProps,
+  CreditedCreations,
   EditRowProps,
   EditViewProps,
   FirstSavePolicy,
@@ -136,7 +137,9 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * next Save writes no policy. An open first-save dialog closes with
  * `BLOCK_CREATED_SAVE_AGAIN_TEXT`, shown as the stop its save would meet.
  * A save that stops at the inheritance check after such a write since Save
- * says to save again too (step 3); the rule then applies once it has settled.
+ * says to save again too (step 3), here or in the tab's root toast; the rule
+ * then applies once it has settled. Only writes that came while the section
+ * showed the save's agent count for that save (Ruling 45).
  */
 export function HostApprovalSection({
   host,
@@ -152,16 +155,25 @@ export function HostApprovalSection({
   const { state, isDirty } = section
   const [message, setMessage] = useState<ShownMessage | null>(null)
   const [dialog, setDialog] = useState<SectionDialog | null>(null)
-  // The block-creating writes of this tab the section has seen. One that
-  // comes while the first-save dialog is open closes it, in the render where
-  // the hook ends the edit's inheriting state: the agent has settings of its
-  // own now, and the dialog's policy would replace none. Its message takes
-  // the focus, as a stop does.
-  const [creationsSeen, setCreationsSeen] = useState(ownBlockCreations)
-  if (creationsSeen !== ownBlockCreations) {
-    setCreationsSeen(ownBlockCreations)
+  // The block-creating writes of this tab, each rise counted for the agent the
+  // section shows when it comes: the tab's count is the instance's, and a kept
+  // section moves between agents, so a stop of one agent's save says to save
+  // again only after writes for that agent (Ruling 45). A rise that comes
+  // while the first-save dialog is open closes it, in the render where the
+  // hook ends the edit's inheriting state: the agent has settings of its own
+  // now, and the dialog's policy would replace none. Its message takes the
+  // focus, as a stop does.
+  const [credits, setCredits] = useState<CreditedCreations>(() => ({
+    seen: ownBlockCreations,
+    byAgent: new Map(),
+  }))
+  if (credits.seen !== ownBlockCreations) {
+    const added = ownBlockCreations - credits.seen
+    const byAgent = new Map(credits.byAgent)
+    if (added > 0) byAgent.set(host, (byAgent.get(host) ?? 0) + added)
+    setCredits({ seen: ownBlockCreations, byAgent })
     if (
-      ownBlockCreations > creationsSeen &&
+      added > 0 &&
       dialog?.kind === 'first_save' &&
       state.editing &&
       state.editSession === dialog.editSession
@@ -184,10 +196,15 @@ export function HostApprovalSection({
   // transition to another agent that suspends) does not move them.
   const hostRef = useRef(host)
   const stateRef = useRef(state)
+  const creditsRef = useRef(credits.byAgent)
   useLayoutEffect(() => {
     hostRef.current = host
     stateRef.current = state
-  }, [host, state])
+    creditsRef.current = credits.byAgent
+  }, [host, state, credits])
+  // The writes counted for the agent shown now: what Save records, and what
+  // a message of this agent compares with.
+  const creationsHere = credits.byAgent.get(host) ?? 0
 
   // A message, notice or dialog belongs to the agent it was raised for.
   if (shownHost !== host) {
@@ -227,8 +244,13 @@ export function HostApprovalSection({
       return
     }
     // The tab hears every save that ends, even when the section is gone or
-    // shows another agent.
-    run.report(outcome, { firstSave: run.input.baseInherited })
+    // shows another agent. Step 3: a block-creating write of this tab for the
+    // save's agent since Save made the block, so a root toast says to save
+    // again too (Ruling 45). Decided from the counts the last commit holds.
+    const createdHere =
+      outcome.kind === 'created_elsewhere' &&
+      (creditsRef.current.get(run.input.host) ?? 0) > run.creationsAtSave
+    run.report(outcome, { firstSave: run.input.baseInherited, createdHere })
     if (!shown) return
     switch (outcome.kind) {
       case 'saved': {
@@ -322,11 +344,11 @@ export function HostApprovalSection({
         kind: 'first_save',
         editSession: state.editSession,
         report: onSettled,
-        creationsAtSave: ownBlockCreations,
+        creationsAtSave: creationsHere,
       })
       return
     }
-    proceed(undefined, onSettled, ownBlockCreations)
+    proceed(undefined, onSettled, creationsHere)
   }
 
   function handleEdit(): void {
@@ -368,8 +390,8 @@ export function HostApprovalSection({
       {message ? (
         <OutcomeMessage
           message={message}
+          creations={creationsHere}
           messageRef={messageRef}
-          ownBlockCreations={ownBlockCreations}
           retryDisabled={saving || saveDisabled}
           onRetry={handleSave}
         />
@@ -661,7 +683,7 @@ function AddCustomTool({ customNames, disabled, onAdd }: AddCustomToolProps) {
 
 function OutcomeMessage({
   message,
-  ownBlockCreations,
+  creations,
   messageRef,
   retryDisabled,
   onRetry,
@@ -677,7 +699,7 @@ function OutcomeMessage({
       // elsewhere. Read now, so a creating write whose answer reached the tab
       // after the stop still counts.
       body =
-        ownBlockCreations > creationsAtSave
+        creations > creationsAtSave
           ? BLOCK_CREATED_SAVE_AGAIN_TEXT
           : APPROVAL_CREATED_ELSEWHERE_MESSAGE
       break
