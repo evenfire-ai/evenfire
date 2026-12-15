@@ -125,10 +125,11 @@ function rebuildColumns(deadlineParam: string): string {
 
 // The latest rebuild of a Host is the active one when there is one (at most
 // one: registration supersedes under the Host lock). Otherwise it is the most
-// recently registered. registered_at alone is not enough: it is the start of
-// the registering transaction, so a registration that waited for the Host lock
-// can insert the active rebuild with a lower registered_at than the one it
-// superseded.
+// recently registered: registered_at is set with clock_timestamp() after the
+// Host lock is taken, so it follows the real order of registration, also once
+// every rebuild is terminal. now() would not: it is the start of the
+// registering transaction, and one that began earlier and waited for the lock
+// would insert its rebuild below the one it superseded.
 const LATEST_ORDER = `(status IN ('pending','running')) DESC, registered_at DESC, nonce DESC`
 
 function timeoutMs(deps: SessionCatalogRebuildDeps): number {
@@ -357,7 +358,8 @@ export async function registerSessionCatalogRebuild(
         )
       }
       await db.query(
-        `INSERT INTO session_catalog_rebuilds (host_ref, nonce, status) VALUES ($1, $2, 'pending')`,
+        `INSERT INTO session_catalog_rebuilds (host_ref, nonce, status, registered_at)
+         VALUES ($1, $2, 'pending', clock_timestamp())`,
         [hostRef, nonce]
       )
       transitions.entered.push('pending')

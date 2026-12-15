@@ -1464,16 +1464,28 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
       status: 'pending',
       latest: { nonce: n2, status: 'pending' },
     })
-    const order = await db.admin.query(
-      `SELECT nonce, status FROM session_catalog_rebuilds WHERE host_ref = $1 ORDER BY registered_at`,
+    // The interleaving H50 describes: N3 registered first, and N2, whose
+    // transaction began earlier, took the Host lock after it and superseded it.
+    const rows = await db.admin.query(
+      `SELECT nonce, status FROM session_catalog_rebuilds WHERE host_ref = $1 ORDER BY nonce`,
       [hostRef]
     )
-    // The interleaving H50 describes: the active N2 has the lower registered_at.
-    expect(order.rows).toEqual([
-      { nonce: n2, status: 'pending' },
-      { nonce: n3, status: 'superseded' },
-    ])
+    expect(Object.fromEntries(rows.rows.map(r => [r.nonce, r.status]))).toEqual({
+      [n2]: 'pending',
+      [n3]: 'superseded',
+    })
     expect(await statusOf(hostRef)).toMatchObject({ nonce: n2, status: 'pending' })
     expect(parseRebuildPoll((await h.poll(hostRef)).body)).toMatchObject({ nonce: n2 })
+
+    // Through N2's terminal state: with both rebuilds terminal, latest is still
+    // N2, so HCC reads N2 and the annotation it repairs is N2's, never N3's.
+    expect(await started(await h.start(hostRef, n2, `${dbId()}.1`, 0))).toBe(1)
+    expect(parseRebuildEndResponse((await h.end(hostRef, n2, 1, 0)).body)).toMatchObject({
+      status: 'completed',
+    })
+    expect(await statusOf(hostRef)).toMatchObject({ nonce: n2, status: 'completed' })
+    expect(h.gateway.last(hostRef)).toBe(`${n2}:completed:0:-`)
+    const reregistered = parseRebuildRegisterResponse((await h.register(hostRef, n3)).body)
+    expect(reregistered).toMatchObject({ latest: { nonce: n2, status: 'completed' } })
   })
 })
