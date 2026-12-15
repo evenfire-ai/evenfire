@@ -1103,6 +1103,7 @@ describe('routes/resources', () => {
       return request(app)
         .put(`/admin/hosts/${name}`)
         .send({ metadata: { resourceVersion: current.metadata.resourceVersion }, spec })
+        .expect(200)
     }
 
     // A CommunicationChannel the way control-api stores it: created through the
