@@ -916,6 +916,41 @@ describe('HostApprovalsTab', () => {
       tab.unmount()
     })
 
+    it('a first save whose answer arrives after leaving the tab carries that answer warning (L6)', async () => {
+      const fake = createFakeControlApi({
+        hosts: { foo: seedHost('foo') },
+        crd: 'current',
+        versionRule: true,
+        activeFixedModeChannels: ['foo'],
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      const driver = await approvalSettingsDriver()
+      await driver.edit()
+      await driver.editTool('system_info', 'required')
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      await driver.save()
+      await act(async () => {
+        await put.arrived
+      })
+
+      tab.leave()
+      await act(async () => {
+        put.deliverNow()
+      })
+      await waitFor(() => expect(tab.toasts('warning')).toHaveLength(1))
+
+      const delivered = writes(fake).find(
+        entry => entry.delivered && entry.response?.status === 200
+      )
+      const warnings = (
+        delivered?.response?.body as { warnings?: Array<{ code?: string }> } | undefined
+      )?.warnings
+      expect(warnings?.map(warning => warning.code)).toEqual(['approval_policy_restricted'])
+      expect(tab.toasts('warning')).toEqual([`${savedFor('foo')} ${APPROVAL_LOWERED}`])
+      expect(unanswered(fake)).toEqual([])
+      tab.unmount()
+    })
+
     it('a saved per-tool continuation with an approval warning carries its sentence (L6)', () => {
       const stored = seedHost('foo') as HostResource
 

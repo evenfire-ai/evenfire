@@ -1447,6 +1447,31 @@ type ToastDue = {
 }
 
 /** The approval toasts (spec §6.3 step 7, §6.4 step 10, §6.5): every other toast is the page's. */
+/** Sentences of the approval codes on this save's delivered 200 PUT bodies, in log order. */
+function loggedApprovalSentences(w: World, saveId: number): string[] {
+  const sentences: string[] = []
+  for (const entry of w.fake.log) {
+    const tag = w.owners.get(entry.seq)
+    if (
+      tag?.kind !== 'save' ||
+      tag.id !== saveId ||
+      entry.kind !== 'write' ||
+      !entry.delivered ||
+      entry.response?.status !== 200
+    ) {
+      continue
+    }
+    const warnings = isRecord(entry.response.body) ? entry.response.body.warnings : undefined
+    if (!Array.isArray(warnings)) continue
+    for (const warning of warnings) {
+      if (!isRecord(warning) || typeof warning.code !== 'string') continue
+      const sentence = APPROVAL_WARNING_TEXT[warning.code as ApprovalWarningCode]
+      if (sentence && !sentences.includes(sentence)) sentences.push(sentence)
+    }
+  }
+  return sentences
+}
+
 function isApprovalToast(text: string): boolean {
   return text.startsWith('Per-tool overrides') || text.startsWith('Manual ')
 }
@@ -1474,11 +1499,10 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       const prefix = `Per-tool overrides for agent ${record.agent}`
       if (outcome.kind === 'saved') {
         const saved = `Per-tool overrides saved for agent ${record.agent}.`
-        // L6: no section shows the answer's approval warnings, so the toast
-        // carries each one's sentence, once, as a warning.
-        const sentences = [
-          ...new Set((outcome.approvalWarnings ?? []).map(code => APPROVAL_WARNING_TEXT[code])),
-        ]
+        // L6: the expected sentences come from the logged PUT body, not from
+        // outcome.approvalWarnings. That list is the one the UI already parsed,
+        // so a parser that drops a code would otherwise drop it here too.
+        const sentences = loggedApprovalSentences(w, record.id)
         if (sentences.length > 0) {
           const text = [saved, ...sentences].join(' ')
           due.push({ owner, matches: shown => shown === text, tone: 'warning', property: 'L6' })
