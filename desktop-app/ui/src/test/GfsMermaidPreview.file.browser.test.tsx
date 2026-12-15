@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -98,14 +98,38 @@ async function openPreview(markdown: string) {
       value: { gfs: { downloadPreview: async () => ({ bytes }) } },
     })
   }, markdown)
-  const url = pathToFileURL(path.join(outDir, 'gfs-mermaid-preview.html')).href
+  const localHtml = path.join(outDir, 'gfs-mermaid-preview.html')
+  const shareRoot = process.env.GFS_RUNTIME_SHARE_DIR
+  const shareUncRoot = process.env.GFS_RUNTIME_SHARE_UNC
+  const htmlPath =
+    shareRoot && shareUncRoot
+      ? path.win32.join(shareUncRoot, path.relative(shareRoot, localHtml))
+      : localHtml
+  const url = pathToFileURL(htmlPath).href
   await page.goto(url, { waitUntil: 'load' })
-  return { page, requests, pageErrors }
+  return { page, requests, pageErrors, allowedHost: new URL(url).host }
 }
 
 // A `file:` URL that names a host other than the local one (UNC on Windows).
-const fileHostRequests = (requests: string[]) =>
-  requests.filter(url => url.startsWith('file:') && new URL(url).host !== '')
+const fileHostRequests = (requests: string[], allowedHost = '') =>
+  requests.filter(
+    url =>
+      url.startsWith('file:') &&
+      new URL(url).host !== '' &&
+      new URL(url).host.toLowerCase() !== allowedHost.toLowerCase()
+  )
+
+function expectApplicationRuntimeLoaded(requests: string[], allowedHost: string) {
+  expect(
+    requests.some(url => {
+      if (!url.startsWith('file:')) return false
+      const parsed = new URL(url)
+      return (
+        parsed.host.toLowerCase() === allowedHost.toLowerCase() && /\.js$/i.test(parsed.pathname)
+      )
+    })
+  ).toBe(true)
+}
 
 async function articleState(page: Page) {
   return page
@@ -123,7 +147,9 @@ async function articleState(page: Page) {
 }
 
 beforeAll(async () => {
-  outDir = mkdtempSync(path.join(tmpdir(), 'gfs-mermaid-file-'))
+  const shareRoot = process.env.GFS_RUNTIME_SHARE_DIR
+  if (shareRoot) mkdirSync(shareRoot, { recursive: true })
+  outDir = mkdtempSync(path.join(shareRoot ?? tmpdir(), 'gfs-mermaid-file-'))
   const indexHtml = readFileSync(path.join(uiRoot, 'index.html'), 'utf8')
   const cspMeta = /<meta\s+http-equiv="Content-Security-Policy"[\s\S]*?\/>/.exec(indexHtml)?.[0]
   if (!cspMeta) throw new Error('ui/index.html has no Content-Security-Policy meta')
@@ -154,9 +180,54 @@ afterAll(async () => {
 })
 
 describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', () => {
+  it('shows Mermaid 12.3.0 native size-limit output as a diagram image', async () => {
+    const commentPrefix = 'flowchart TD\nA-->B\n%%'
+    const withinLimit = commentPrefix + 'x'.repeat(50_000 - commentPrefix.length - 1)
+    const labelPrefix = 'flowchart TD\nA["'
+    const labelSuffix = '"]'
+    const overLimit =
+      labelPrefix + 'x'.repeat(50_000 - labelPrefix.length - labelSuffix.length) + labelSuffix
+    expect(withinLimit.length + 1).toBe(50_000)
+    expect(overLimit.length + 1).toBe(50_001)
+    const markdown = ['```mermaid', withinLimit, '```', '', '```mermaid', overLimit, '```'].join(
+      '\n'
+    )
+    const { page, pageErrors } = await openPreview(markdown)
+    try {
+      const article = page.getByRole('article', { name: 'Markdown preview of diagram.md' })
+      const images = article.getByRole('img', { name: 'Mermaid diagram' })
+      await expect.poll(() => images.count(), { timeout: 30_000 }).toBe(2)
+      const rendered = await images.evaluateAll(elements =>
+        (elements as HTMLImageElement[]).map(image => {
+          const markup = decodeURIComponent(
+            image.src.slice('data:image/svg+xml;charset=utf-8,'.length)
+          )
+          const svg = new DOMParser().parseFromString(markup, 'image/svg+xml').documentElement
+          return {
+            markup,
+            labels: Array.from(svg.querySelectorAll('text')).map(node => node.textContent),
+          }
+        })
+      )
+      const nativeLimitGraphics = rendered.filter(diagram =>
+        diagram.labels.some(
+          label => label?.replace(/\s/g, '') === 'Maximumtextsizeindiagramexceeded'
+        )
+      )
+      expect(nativeLimitGraphics).toHaveLength(1)
+      expect(
+        rendered.some(diagram => diagram.labels.some(label => /\bA\b|\bB\b/.test(label ?? '')))
+      ).toBe(true)
+      expect(await article.locator('pre > code.language-mermaid').count()).toBe(0)
+      expect(pageErrors).toEqual([])
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+
   it('T-SEC: directive and front-matter fences cannot request a file: host or add HTML labels', async () => {
     const markdown = ['# Probe', '', fence(DIRECTIVE_FENCE), fence(FRONT_MATTER_FENCE)].join('\n')
-    const { page, requests, pageErrors } = await openPreview(markdown)
+    const { page, requests, pageErrors, allowedHost } = await openPreview(markdown)
     try {
       const article = page.getByRole('article', { name: 'Markdown preview of diagram.md' })
       await article.waitFor()
@@ -171,7 +242,8 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
         .toBe(2)
       await page.waitForTimeout(500)
 
-      expect(fileHostRequests(requests)).toEqual([])
+      expectApplicationRuntimeLoaded(requests, allowedHost)
+      expect(fileHostRequests(requests, allowedHost)).toEqual([])
       const state = await articleState(page)
       expect(state.unsafe).toBe(0)
       expect(state.images).toBe(0)
@@ -188,7 +260,7 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
   }, 120_000)
 
   it('T-SEC (gate bypassed): the locked Mermaid configuration ignores directive and front-matter settings', async () => {
-    const { page, requests } = await openPreview('# Direct\n')
+    const { page, requests, allowedHost } = await openPreview('# Direct\n')
     try {
       await page.getByRole('article', { name: 'Markdown preview of diagram.md' }).waitFor()
       const rendered = await page.evaluate(
@@ -205,7 +277,8 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
       )
       await page.waitForTimeout(500)
 
-      expect(fileHostRequests(requests)).toEqual([])
+      expectApplicationRuntimeLoaded(requests, allowedHost)
+      expect(fileHostRequests(requests, allowedHost)).toEqual([])
       for (const markup of rendered) {
         expect(markup.startsWith('<svg')).toBe(true)
         expect(markup).not.toMatch(/foreignObject/i)
