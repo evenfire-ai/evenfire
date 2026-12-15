@@ -630,8 +630,10 @@ export function createAdminResourcesRouter(
   }
 
   // The channel list stays before the model lock. `unchecked` means that list
-  // failed; `false` means it was not needed for the pre-lock spec. The update
-  // compares again under the lock and must not start another list there.
+  // failed. `not-needed` means the pre-lock spec had no capping change, so no
+  // list was started. Boolean `false` means the list ran and found no active
+  // channel. The update compares again under the lock and must not start
+  // another list there.
   type HostChannelLookup = 'not-needed' | 'unchecked' | boolean
 
   async function readHostChannelLookup(
