@@ -100,6 +100,7 @@ beforeAll(async () => {
 let teamsPosts: string[]
 let teamsRefuses: (text: string) => boolean
 let errors: ReturnType<typeof vi.spyOn>
+let warns: ReturnType<typeof vi.spyOn>
 
 beforeEach(() => {
   let ids = 0
@@ -124,7 +125,7 @@ beforeEach(() => {
     })
   )
   errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   vi.spyOn(console, 'log').mockImplementation(() => undefined)
 })
 
@@ -132,6 +133,7 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   errors.mockRestore()
+  warns.mockRestore()
 })
 
 async function connectedAdapter(medium: Medium): Promise<ChannelAdapter> {
@@ -194,12 +196,14 @@ async function setup(results: Array<ReturnType<typeof scheduled>>, only?: Channe
   const inside = reader as unknown as {
     pollCronResults(): Promise<void>
     cleanupStaleApprovals(): void
-    cronResultAttempts: Map<string, number>
+    cronResultAttempts: Map<string, { at: number; posted: boolean }>
+    adapters: Map<string, ChannelAdapter>
   }
   return {
     rpc,
     sendMessage,
     attempts: inside.cronResultAttempts,
+    adapters: inside.adapters,
     poll: () => inside.pollCronResults(),
     sweep: () => inside.cleanupStaleApprovals(),
     acknowledged: () => rpc.acknowledgeCronResult.mock.calls.map(call => call[0]),
@@ -653,21 +657,61 @@ describe('spacing of the attempts', () => {
     expect(h.attempts.has('result-1')).toBe(true)
   })
 
-  it('a failed acknowledge keeps the entry, and a later one deletes it', async () => {
-    vi.useFakeTimers()
+  it.each(['slack', 'teams', 'telegram', 'email'] as const)(
+    'a failed acknowledge is retried a minute later and the %s result is not posted again',
+    async medium => {
+      const h = await setup([scheduled(medium, 'All good.')])
+      vi.useFakeTimers()
+      const posts = (): string[] =>
+        ({
+          slack: slackPosts(),
+          teams: teamsPosts,
+          telegram: telegramPosts(),
+          email: h.sendMessage.mock.calls.map(call => String(call[1])),
+        })[medium]
+      h.rpc.acknowledgeCronResult.mockRejectedValueOnce(new Error('acknowledge failed'))
+      await h.poll()
+      expect(posts()).toEqual(['All good.'])
+      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+
+      vi.advanceTimersByTime(POLL)
+      await h.poll()
+      // Witness: the poll read the results and skipped the result inside the minute.
+      expect(h.rpc.getCronResults).toHaveBeenCalledTimes(2)
+      expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+      expect(posts()).toHaveLength(1)
+      expect(h.attempts.has('result-1')).toBe(true)
+
+      vi.advanceTimersByTime(MINUTE)
+      await h.poll()
+      // Witness: the poll read the results and acknowledged the result again.
+      expect(h.rpc.getCronResults).toHaveBeenCalledTimes(3)
+      expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(2)
+      expect(h.acknowledged()).toEqual(['result-1', 'result-1'])
+      expect(posts()).toHaveLength(1)
+      expect(h.attempts.size).toBe(0)
+    }
+  )
+
+  it('a posted result whose adapter is gone is still acknowledged', async () => {
     const h = await setup([scheduled('teams', 'All good.')])
+    vi.useFakeTimers()
     h.rpc.acknowledgeCronResult.mockRejectedValueOnce(new Error('acknowledge failed'))
     await h.poll()
-    vi.advanceTimersByTime(POLL)
-    await h.poll()
-    expect(teamsPosts).toHaveLength(1)
-    expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
-    expect(h.attempts.has('result-1')).toBe(true)
+    expect(teamsPosts).toEqual(['All good.'])
+    h.adapters.clear()
 
     vi.advanceTimersByTime(MINUTE)
     await h.poll()
-    expect(teamsPosts).toHaveLength(2)
+    // Witness: the poll read the results and acknowledged the result again.
+    expect(h.rpc.getCronResults).toHaveBeenCalledTimes(2)
     expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(2)
+    expect(
+      warns.mock.calls
+        .map((call: unknown[]) => String(call[0]))
+        .filter((line: string) => line.includes('No adapter for teams'))
+    ).toEqual([])
+    expect(teamsPosts).toHaveLength(1)
     expect(h.attempts.size).toBe(0)
   })
 
