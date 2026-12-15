@@ -1167,8 +1167,8 @@ export function createUserApprovalRequestsRoutes(
           const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
           if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
-          const [refNamespace, refName, ...refRest] = communicationChannelRef.split('/')
-          if (!refNamespace || !refName || refRest.length > 0) {
+          const [refNamespace, refName] = communicationChannelRef.split('/')
+          if (!refNamespace || !refName) {
             return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
           }
 
