@@ -56,7 +56,8 @@ afterEach(cleanup)
 
 describe('UserApprovalMediumsPanel identities without a conversation', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    // Reset, not clear: a queued mockResolvedValueOnce left by one test must not answer the next.
+    vi.resetAllMocks()
   })
 
   it('lists each identity with its medium, workspace and creation date', async () => {
