@@ -698,8 +698,8 @@ kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -
 Until you repair a refused channel, a cron result for one of its conversations
 goes out through the adapter of another channel of the Host that lists the same
 conversation. When none does, it goes out through the Host's first adapter of
-the same medium, when the Host has one. Another channel's bot can then post it, or fail to post it and hold back
-the results after it.
+the same medium, when the Host has one. Another channel's bot can then post it, or fail to post it. A result that fails
+does not stop the results after it, and is tried again later.
 
 To repair one, see
 [Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).

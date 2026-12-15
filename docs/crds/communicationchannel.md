@@ -168,7 +168,7 @@ recorded here as users confirm them.
 | `spec.teams[].teamId` / `teamsChannelId` | string | no | Team and channel IDs when the conversation is a team channel. |
 | `spec.teams[].userIds` | string[] | no | Allowed Teams user IDs for this conversation. |
 | `spec.teams[].title` | string | no | Conversation title captured at setup. |
-| `spec.teams[].confirmedByUserId` / `confirmedAt` | string | no | evenfire user who confirmed the conversation, and when. |
+| `spec.teams[].confirmedByUserId` / `confirmedAt` | string | no | evenfire user of the latest confirmation, and the time of the first one. A later confirmation replaces the user and keeps the time. |
 | `spec.teams[].replyInThreads` | boolean | no | `false` answers a top-level post at the conversation root; missing means a reply in its thread. A message sent inside a thread is always answered in that thread. |
 
 #### Teams global settings
