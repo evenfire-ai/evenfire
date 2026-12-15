@@ -4637,8 +4637,10 @@ export class ChannelReader {
 
   /**
    * Post a scheduled result on Teams or Telegram: the text as a message of its
-   * own, then the attachments. Throws only when the text was not posted. A
-   * failed attachment is told once in the conversation.
+   * own, then the attachments. On Teams a result with no text posts no text
+   * message. Throws when the send of the text fails, and, on Teams with no
+   * text, when neither the attachments nor their failure notice were posted.
+   * A failed attachment is told once in the conversation.
    */
   private async postCronResultTextFirst(
     adapter: ChannelAdapter,
@@ -4656,7 +4658,10 @@ export class ChannelReader {
       }
     }
 
-    await send(result.response)
+    // Teams posts a blank message for an empty text; Telegram posts nothing for
+    // one and still throws when it has no bot.
+    const textSent = channelType !== 'teams' || result.response.trim().length > 0
+    if (textSent) await send(result.response)
     if (!result.attachments?.length) return
     try {
       await send('', result.attachments)
@@ -4666,6 +4671,9 @@ export class ChannelReader {
         await send(ATTACHMENTS_FAILED_TEXT)
       } catch (noticeErr) {
         logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, logFields)
+        // No text of the result was posted, and the failure notice could not be
+        // posted either: the result is tried again.
+        if (!textSent) throw noticeErr
       }
     }
   }

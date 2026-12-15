@@ -652,9 +652,67 @@ describe('Teams attachments', () => {
     expect(logged('attachment_failure_notice_failed')).toMatchObject([{ cronResultId: 'result-1' }])
     expect(h.acknowledged()).toEqual(['result-1'])
   })
+
+  // R1-L4: a result with no text posts no blank message on Teams.
+  it('of a result with no text go out with no blank message before them (T-L4-1)', async () => {
+    const h = await setup([scheduled('teams', '', { attachments: [DOCUMENT] })])
+    await h.poll()
+
+    expect(teamsPosts).toEqual([expect.stringContaining('result.txt')])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('are absent and nothing is posted for a result with no text and none (T-L4-2)', async () => {
+    const h = await setup([scheduled('teams', '')])
+    await h.poll()
+
+    // Witness: the poll read the result.
+    expect(h.rpc.getCronResults).toHaveBeenCalledTimes(1)
+    expect(teamsPosts).toEqual([])
+    expect(h.sendMessage).not.toHaveBeenCalled()
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('of a result with no text, refused with their notice, leave the result unacknowledged (T-L4-3)', async () => {
+    const h = await setup([scheduled('teams', '', { attachments: [DOCUMENT] })])
+    teamsRefuses = () => true
+    await h.poll()
+
+    // Witness: the attachment and then the notice were tried, with no blank before them.
+    expect(teamsPosts).toEqual([expect.stringContaining('result.txt'), ATTACHMENTS_FAILED])
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+    expect(logged('cron_result_deliver_failed')).toHaveLength(1)
+    expect(logged('attachment_failure_notice_failed')).toHaveLength(1)
+  })
 })
 
 describe('Telegram attachments', () => {
+  // R1-L4: the Teams guard does not reach Telegram, which keeps its text call.
+  it('of a result with no text keep the text call, which posts nothing (T-L4-4)', async () => {
+    const h = await setup([scheduled('telegram', '', { attachments: [PHOTO] })])
+    await h.poll()
+
+    expect(h.sendMessage.mock.calls.map(call => call.slice(1))).toEqual([
+      ['', undefined, undefined, { runId: 'result-1' }],
+      ['', undefined, [PHOTO], { runId: 'result-1' }],
+    ])
+    expect(telegramPosts()).toEqual([])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('of a result with no text are not sent without a running bot (T-L4-4)', async () => {
+    const h = await setup(
+      [scheduled('telegram', '', { attachments: [PHOTO] })],
+      new TelegramAdapter()
+    )
+    await h.poll()
+
+    // Witness: the text call was made and threw.
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
+    expect(h.sendMessage.mock.calls[0]![1]).toBe('')
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+  })
+
   it('follow the text, which is a message of its own and no caption', async () => {
     const h = await setup([scheduled('telegram', 'All good.', { attachments: [PHOTO] })])
     await h.poll()
