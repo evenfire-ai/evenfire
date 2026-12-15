@@ -237,7 +237,7 @@ describe('legacy workflow_result actions are no longer recognized', () => {
     expectNoLegacyContent(handoffs)
   })
 
-  it('a Teams legacy action in a mention-only channel is ignored, and a run-id click there is handed off', async () => {
+  it('a Teams legacy action in a channel is ignored, and a run-id click there is handed off', async () => {
     const legacy = await clickTeams(LEGACY_VALUE, 'teams-legacy-channel-1', 'channel')
     // Witness of the zero count below: the channel filter answered for this activity.
     expect(legacy).toEqual({ status: 200, body: { ok: true, ignored: true } })
