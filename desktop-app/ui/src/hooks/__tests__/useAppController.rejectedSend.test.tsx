@@ -1359,19 +1359,26 @@ describe('useAppController: a send the server rejects', () => {
           const exactText = '  held verification @mention\nsecond line  '
           expect(setComposerDraft(null, exactText, AGENT, ownerId)).toBe(true)
           const revision = getComposerDraftRevision(null, AGENT, ownerId)
-          clerum.rpc.listSessions.mockImplementation(async (hostRef: string, _hosts, query) => {
-            if (hostRef === 'agent-y' && isFollowUpRead(query)) {
-              await scheduler.schedule(Promise.resolve(), 'verify agent-y')
-              if (!allow) throw denial
+          // Re-selecting a held host verifies it with a fresh wake; its catalog
+          // reads answer again once the hold is released.
+          clerum.rpc.listSessions.mockImplementation(async () => ({ items: [] }))
+          const wakeDenial = await ipcHostAccessDenied('rpc:wakeHost')
+          const defaultWake = clerum.rpc.wakeHost.getMockImplementation()!
+          clerum.rpc.wakeHost.mockImplementation(
+            async (hostRef: string, options?: { fresh?: boolean }) => {
+              if (hostRef === 'agent-y' && options?.fresh) {
+                await scheduler.schedule(Promise.resolve(), 'verify agent-y')
+                if (!allow) throw wakeDenial
+              }
+              return defaultWake(hostRef, options)
             }
-            return { items: [] }
-          })
+          )
           try {
             act(() => app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false }))
             await waitFor(() => expect(scheduler.count()).toBe(1))
             expect(
-              clerum.rpc.listSessions.mock.calls.some(
-                ([hostRef, , query]) => hostRef === 'agent-y' && isFollowUpRead(query)
+              clerum.rpc.wakeHost.mock.calls.some(
+                ([hostRef, options]) => hostRef === 'agent-y' && options?.fresh === true
               )
             ).toBe(true)
             if (supersede) scheduler.schedule(Promise.resolve(), 'select agent-x')
@@ -1613,6 +1620,7 @@ describe('useAppController: a send the server rejects', () => {
         model.hasVerified = true
         const denial = await ipcHostAccessDenied('rpc:listSessions')
         const originalList = real.clerum.rpc.listSessions.getMockImplementation()
+        const originalWake = real.clerum.rpc.wakeHost.getMockImplementation()
         real.clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
           if (hostRef === 'agent-y') throw denial
           return { items: [] }
@@ -1626,11 +1634,14 @@ describe('useAppController: a send the server rejects', () => {
           )
           act(() => real.app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
           await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(AGENT))
-          real.clerum.rpc.listSessions.mockImplementation(
-            async (hostRef: string, _hosts, query) => {
-              if (hostRef === 'agent-y' && isFollowUpRead(query))
+          // Re-selecting a held host verifies it with a fresh wake; its catalog
+          // reads answer again once the hold is released.
+          real.clerum.rpc.listSessions.mockImplementation(async () => ({ items: [] }))
+          real.clerum.rpc.wakeHost.mockImplementation(
+            async (hostRef: string, options?: { fresh?: boolean }) => {
+              if (hostRef === 'agent-y' && options?.fresh)
                 await real.scheduler.schedule(Promise.resolve(), 'host-verification')
-              return { items: [] }
+              return originalWake!(hostRef, options)
             }
           )
           act(() =>
@@ -1646,6 +1657,7 @@ describe('useAppController: a send the server rejects', () => {
           syncDraft(model, real)
         } finally {
           if (originalList) real.clerum.rpc.listSessions.mockImplementation(originalList)
+          if (originalWake) real.clerum.rpc.wakeHost.mockImplementation(originalWake)
         }
       },
       toString: () => 'supersede held host verification',
