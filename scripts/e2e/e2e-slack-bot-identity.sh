@@ -380,7 +380,7 @@ cleanup_step() {
 # stderr cannot end it.
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
-  local rc=$? failed=0 name config_file root_file revision_file current loop_end
+  local rc=$? failed=0 name config_file root_file revision_file current loop_end read_status
   trap 'cleanup_signal=1' HUP INT QUIT TERM
   trap '' PIPE
   trap - EXIT
@@ -440,21 +440,30 @@ cleanup() {
     # channels reference, so once the lane's channels are gone it is the pre-run
     # value: wait for that value before waiting for the rollout. The wait is
     # measured with SECONDS, so a sleep that a signal ends early does not
-    # shorten it, and it never runs past cleanup's budget.
+    # shorten it, and it never runs past cleanup's budget. A read that its cap
+    # ends (status 124, with its "exceeded" line in cleanup.log) is one poll with
+    # no answer: the wait reads again until its own bound. The file is not read
+    # after such a read, since an ended call can leave it empty or partial, so
+    # `current` keeps the value of the last read that answered. A read that
+    # fails with any other status ends the wait at once.
     revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
     loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
     if [ "$loop_end" -gt "$cleanup_deadline" ]; then
       loop_end=$cleanup_deadline
     fi
+    current=''
     while :; do
+      read_status=0
       cleanup_step 5 "$revision_file" -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" \
-        -o "$CHANNEL_READER_REVISION_JSONPATH" || {
+        -o "$CHANNEL_READER_REVISION_JSONPATH" || read_status=$?
+      if [ "$read_status" -eq 0 ]; then
+        current=''
+        IFS= read -r current <"$revision_file"
+        [ "$current" = "$revision_before" ] && break
+      elif [ "$read_status" -ne 124 ]; then
         failed=1
         break
-      }
-      current=''
-      IFS= read -r current <"$revision_file"
-      [ "$current" = "$revision_before" ] && break
+      fi
       if [ "$SECONDS" -ge "$loop_end" ]; then
         cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run (now ${current:0:12}, before the run ${revision_before:0:12})"
         failed=1

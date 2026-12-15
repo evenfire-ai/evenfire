@@ -9,7 +9,8 @@
 # also its replay and its log wait), keeps the
 # cluster state in a JSON file, and answers each signal the way the probed
 # kubectl does (kubectl-signal-probe.txt). Every call appends `start <args>` to
-# the call log at entry and `done <args>` at a normal end; a state change is
+# the call log at entry (after a `stall=` action, see below) and `done <args>`
+# at a normal end; a state change is
 # applied only at the end of the call, so a call that a signal ends changes
 # nothing.
 #
@@ -68,11 +69,15 @@
 #
 # `actions` has one line per action: `<action> <occurrence> <command substring>`.
 # The occurrence counts the calls whose command line (after `--context <name>`)
-# contains the substring, from 1. Actions:
+# contains the substring, from 1. For every action but `stall=` it counts only
+# the calls that logged `start`; for `stall=` it counts every entry, including
+# a call a signal ends during its stall. Actions:
 #   block=<seconds>  write `marker-<line>` in the stub directory, then sleep
 #   hang             write `marker-<line>`, then sleep until killed
 #   fail=<status>    end with that status without answering (`fail <args>`)
 #   revision=<value> set channel-reader's credentials revision at entry
+#   stall=<seconds>  before `start` is logged: write `marker-<line>`, then sleep.
+#                    A call that a signal ends during its stall logs nothing.
 use strict;
 use warnings;
 use Fcntl qw(:flock);
@@ -191,6 +196,50 @@ sub write_state {
   rename $tmp, "$dir/state.json" or fatal("cannot rename $tmp: $!");
 }
 
+# `stall=` lines act before `start` is logged, to play a call that stalls
+# before it runs (a slow process start). Their occurrence counts every entry of
+# a matching call, including one a signal ends during its stall, so it is kept
+# in `stallCounters`, apart from `counters`. Only well-formed `stall=` lines are
+# read here; any other line, malformed ones included, is left to the action
+# pass below, which fails after `start`.
+my @stalls;
+if (open my $sfh, '<', "$dir/actions") {
+  my $n = 0;
+  while (my $row = <$sfh>) {
+    $n++;
+    chomp $row;
+    my ($seconds, $occurrence, $substring) =
+      $row =~ /^stall=(\d+(?:\.\d+)?) (\d+) (.+)$/ or next;
+    push @stalls, [$n, $seconds, $occurrence] if index($line, $substring) >= 0;
+  }
+  close $sfh;
+}
+if (@stalls) {
+  my @due = with_lock(sub {
+    my @hits;
+    my $state = read_state();
+    for my $stall (@stalls) {
+      my ($n, $seconds, $occurrence) = @$stall;
+      my $seen = ++$state->{stallCounters}{$n};
+      push @hits, [$n, $seconds] if $seen == $occurrence;
+    }
+    write_state($state);
+    return @hits;
+  });
+  # The sleep runs after the lock is released, so a stalled call never holds
+  # `lock` and the next call goes ahead.
+  for my $hit (@due) {
+    my ($n, $seconds) = @$hit;
+    open my $marker, '>', "$dir/marker-$n" or fatal("cannot write $dir/marker-$n: $!");
+    print {$marker} "$$\n";
+    close $marker;
+    my $end = time + $seconds;
+    while ((my $left = $end - time) > 0) {
+      sleep($left < 0.2 ? $left : 0.2);
+    }
+  }
+}
+
 append_log("start $logged");
 
 my $stdin = '';
@@ -211,6 +260,7 @@ my @fired = with_lock(sub {
     next if $row =~ /^\s*$/;
     my ($action, $occurrence, $substring) = $row =~ /^(\S+) (\d+) (.+)$/
       or fatal("malformed action line $n: $row");
+    next if $action =~ /^stall=/;
     next unless index($line, $substring) >= 0;
     my $seen = ++$state->{counters}{$n};
     push @hits, [$n, $action] if $seen == $occurrence;
