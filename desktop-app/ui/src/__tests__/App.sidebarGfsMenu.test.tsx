@@ -18,6 +18,7 @@ import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { ERROR_TOAST_DURATION_MS } from '@constants/toasts'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { installEditorCloseGuard } from '@lib/editor/closeGuard'
 import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/documentOwner'
 import { resolveGfsPreview } from '@lib/gfsPreview'
 import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
@@ -645,6 +646,82 @@ describe('App sidebar GFS resource menu', () => {
     expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
     expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
   })
+
+  it.each([false, true])(
+    'Zach R5-M1: the existing Discard and Check file can supply an exact replacement (held read: %s)',
+    async holdBeforeDiscard => {
+      const { producer, editor, reader, entry, read } = await openRecoveryEditor()
+      const owner = editorDocumentOwner(document)
+      fireEvent.change(editor, { target: { value: 'unsaved work' } })
+      // Establish the incompatible source before recovery. Every recovery click
+      // reads the same producer version, including the one after Discard.
+      producer.server.externalWrite('remote\r\nversion')
+      act(() => expect(owner.deliverWatch(entry.workspaceId, entry.id, entry.key, 1)).toBe(true))
+      await waitFor(() => expect(editor.readOnly).toBe(true))
+      expect(editor.value).toBe('unsaved work')
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+      const version = producer.server.current()
+
+      let releaseRead: (() => void) | undefined
+      const disposeGuard = installEditorCloseGuard(window, owner)
+      try {
+        if (holdBeforeDiscard) {
+          let producerFinished!: () => void
+          const reached = new Promise<void>(resolve => {
+            producerFinished = resolve
+          })
+          const hold = new Promise<void>(resolve => {
+            releaseRead = resolve
+          })
+          read.mockImplementationOnce(async input => {
+            const result = await producer.bridge.editorRead(input)
+            producerFinished()
+            await hold
+            return result
+          })
+          fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+          await reached
+          expect(reader.status()).toBe('loading')
+          expect(editor.value).toBe('unsaved work')
+        }
+
+        const beforeUnload = new Event('beforeunload', { cancelable: true })
+        act(() => window.dispatchEvent(beforeUnload))
+        expect(beforeUnload.defaultPrevented).toBe(true)
+        const dialog = await screen.findByRole('dialog', {
+          name: 'Resolve editor work before closing',
+        })
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Discard draft' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        if (holdBeforeDiscard) await act(async () => releaseRead?.())
+        await waitFor(() => expect(reader.status()).toBe('ready'))
+        expect(editor.value).toBe('accepted\nbase')
+        expect(editor.readOnly).toBe(true)
+        expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+        expect(reader.hasUnresolvedText()).toBe(false)
+        expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+        expect(read).toHaveBeenCalledTimes(holdBeforeDiscard ? 3 : 2)
+
+        fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+        const use = await screen.findByRole('button', { name: 'Use current version' })
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+        expect(screen.getByRole('textbox', { name: 'Edit notes.txt' })).toBe(editor)
+        expect(editor.value).toBe('accepted\nbase')
+        expect(read).toHaveBeenCalledTimes(holdBeforeDiscard ? 4 : 3)
+        expect(reader.hasConflictChoice()).toBe(false)
+        fireEvent.click(use)
+        expect(editor.value).toBe('remote\nversion')
+        expect(editor.readOnly).toBe(false)
+        expect(reader.view()).toMatchObject({ verifiedFloor: version.version })
+        expect(reader.hasConflictChoice()).toBe(false)
+        expect(producer.server.current()).toEqual(version)
+        expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+      } finally {
+        releaseRead?.()
+        disposeGuard()
+      }
+    }
+  )
 
   it('presents the admitted editor from an open Apps picker', async () => {
     const user = userEvent.setup()

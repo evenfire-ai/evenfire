@@ -769,6 +769,27 @@ it.each(['active Save', 'current overwrite choice'] as const)(
   }
 )
 
+it('Zach R5-M1: Check file preserves a restricted draft and restores permitted input', async () => {
+  const { reader, editor, composition, read, observe } = await openEditor('a\nb')
+  fireEvent.change(editor, { target: { value: 'accepted draft' } })
+  await observe('bad\r\nmix\nfile')
+  expect(editor.readOnly).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+  await waitFor(() => expect(reader.status()).toBe('restricted'))
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(editor.value).toBe('accepted draft')
+  expect(editor.readOnly).toBe(true)
+  expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+  composition.server.externalWrite('a\nb')
+  fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+  await waitFor(() => expect(editor.readOnly).toBe(false))
+  expect(read).toHaveBeenCalledTimes(4)
+  expect(editor.value).toBe('accepted draft')
+  expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+  expect(reader.hasConflictChoice()).toBe(false)
+  expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+})
+
 it('revokes the candidate when a read offers different bytes at its verified version', async () => {
   const { reader, editor, read, observe } = await openEditor('a\nb')
   const initial = await read.mock.results[0]!.value
@@ -785,7 +806,7 @@ it('revokes the candidate when a read offers different bytes at its verified ver
   expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
   act(() => expect(reader.useSourceReplacement(receipt!, () => true)).toBe(false))
   expect(editor.value).toBe('a\nb')
-  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Use current version' }))
   expect(editor.value).toBe('newer\nactual version')
 })

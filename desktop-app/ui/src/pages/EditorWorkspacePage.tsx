@@ -614,14 +614,11 @@ export function EditorWorkspacePage({
     reader.status() !== 'loading'
   const contextualObservationLabel = () => {
     const result = reader.saveResult()
-    if (
-      reader.sourceRestrictionState() !== null &&
-      result &&
-      result !== 'saving' &&
-      result.kind === 'conflict'
-    )
+    const restricted = reader.sourceRestrictionState() !== null
+    if (restricted && result && result !== 'saving' && result.kind === 'conflict')
       return 'Fetch current version'
     if (
+      restricted ||
       (result &&
         result !== 'saving' &&
         (result.kind === 'success_unverified' ||
