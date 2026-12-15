@@ -25,24 +25,24 @@ caller
 ```
 
 1. **Process spawn** -- On startup, `StdioBridge` spawns the target MCP server as a child process using `StdioClientTransport` from `@modelcontextprotocol/sdk`. The command and args are configured via environment variables.
-2. **Request routing** -- Incoming HTTP POST requests are parsed as JSON-RPC messages, sent to the child process over stdin, and the corresponding response (matched by `id`) is returned as the HTTP response.
+2. **Request routing** -- Incoming HTTP POST requests are parsed as JSON-RPC messages, sent to the child process over stdin, and the corresponding response is returned as the HTTP response. The bridge sends each request to the child with an integer `id` of its own, matches the response on it, and puts the caller's `id` back on the answer. `notifications/cancelled` is answered by the bridge and not forwarded to the child, and a JSON-RPC batch is rejected with HTTP 400 (`-32600`).
 3. **Health** -- `GET /health` returns process status, command name, and restart count.
 4. **Auto-restart** -- If the child process exits unexpectedly, stdio-bridge restarts it with exponential backoff (base delay x 3^n), up to a configurable maximum number of retries.
 5. **Graceful shutdown** -- On SIGTERM/SIGINT, pending requests are rejected, the HTTP server is closed, and the child process stdin is closed with a configurable timeout.
 
 ## Environment Variables
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `STDIO_COMMAND` | *(required)* | Command to spawn (e.g., `node`, `npx`) |
-| `STDIO_ARGS` | `[]` | JSON array of arguments (e.g., `["dist/index.js"]`) |
-| `BRIDGE_PORT` | `3000` | HTTP listen port |
-| `BRIDGE_HEALTH_PATH` | `/health` | Health endpoint path |
-| `STDIO_RESTART_MAX` | `3` | Max auto-restart attempts |
-| `STDIO_RESTART_DELAY` | `5000` | Base restart delay (ms) |
-| `STDIO_INIT_TIMEOUT` | `30000` | Process init timeout (ms) |
-| `STDIO_SHUTDOWN_TIMEOUT` | `10000` | Graceful shutdown timeout (ms) |
-| `LOG_LEVEL` | `info` | Log verbosity |
+| Variable                 | Default      | Description                                         |
+| ------------------------ | ------------ | --------------------------------------------------- |
+| `STDIO_COMMAND`          | _(required)_ | Command to spawn (e.g., `node`, `npx`)              |
+| `STDIO_ARGS`             | `[]`         | JSON array of arguments (e.g., `["dist/index.js"]`) |
+| `BRIDGE_PORT`            | `3000`       | HTTP listen port                                    |
+| `BRIDGE_HEALTH_PATH`     | `/health`    | Health endpoint path                                |
+| `STDIO_RESTART_MAX`      | `3`          | Max auto-restart attempts                           |
+| `STDIO_RESTART_DELAY`    | `5000`       | Base restart delay (ms)                             |
+| `STDIO_INIT_TIMEOUT`     | `30000`      | Process init timeout (ms)                           |
+| `STDIO_SHUTDOWN_TIMEOUT` | `10000`      | Graceful shutdown timeout (ms)                      |
+| `LOG_LEVEL`              | `info`       | Log verbosity                                       |
 
 ## Local Development
 
@@ -64,13 +64,13 @@ stdio-bridge is not deployed as a standalone service. It runs as a **sidecar con
 
 - HCC adds stdio-bridge as a container in the pod spec
 - An `emptyDir` volume is shared between the MCP server init container and stdio-bridge
-- MCP Proxy routes HTTP requests to `stdio-bridge:3000` transparently
+- Hosts connect to the server's Service, `http://<name>.mcp-server.svc.cluster.local:3000/mcp`. When a Host has MCP Proxy enabled (`MCP_PROXY_ENABLED`, off by default), the proxy forwards its requests to the same address
 
 ## Testing
 
 ```bash
 cd stdio-bridge
-npm test          # vitest — 1 test file (bridge.test.ts)
+npm test          # vitest — bridge.test.ts, requestCorrelation.test.ts, requestCorrelation.model.test.ts
 npm run test:watch
 ```
 

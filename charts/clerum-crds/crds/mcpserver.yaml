@@ -108,7 +108,8 @@ spec:
                       description: >-
                         Client-facing URL endpoint of the MCP server.
                         Required for sse and streamableHttp transports.
-                        Auto-generated for stdio transport (stdio-bridge sidecar provides the HTTP endpoint).
+                        Omitted for stdio: clients use http://<name>.mcp-server.svc.cluster.local:3000/mcp,
+                        which the stdio-bridge sidecar serves.
                     port:
                       type: integer
                       default: 3000

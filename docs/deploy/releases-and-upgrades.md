@@ -455,6 +455,7 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Managed stdio servers rollout order](#managed-stdio-servers-rollout-order)              | You run an McpServer with `spec.transport.type: stdio`. Roll stdio-bridge, then host-context-controller.                                                                                                                                                                                                                      |
 
 #### Snippet runner Node permissions
 
@@ -1001,6 +1002,40 @@ without its files, because that release does not read Slack files; resend it.
 `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
 channel-reader image. A channel-reader pod that starts without them exits at
 config load and restarts until they arrive.
+
+### Managed stdio servers rollout order
+
+From this release Hosts connect to McpServers with `spec.transport.type: stdio`
+over Streamable HTTP, through the stdio-bridge container that
+host-context-controller (HCC) runs in the server's Pod. Roll the images in this
+order:
+
+1. stdio-bridge: set `CONTEXT_MAPPER_STDIO_BRIDGE_IMAGE` on the
+   host-context-controller Deployment and keep its current image. HCC restarts
+   and replaces the Deployment of every stdio server. Wait until each of them
+   has finished its rollout and its Pods run the new image:
+
+   ```bash
+   kubectl --context "$KCTX" -n mcp-server get pods \
+     -o custom-columns='POD:.metadata.name,BRIDGE:.spec.containers[?(@.name=="stdio-bridge")].image,READY:.status.containerStatuses[?(@.name=="stdio-bridge")].ready'
+   ```
+
+2. host-context-controller.
+
+If both change at once, HCC reports a stdio server to Hosts before it has
+replaced that server's Pod, so for a time Hosts connect to the bridge of the
+previous release. That bridge does not support several Hosts using one server at
+the same time. After such a one-step change, run the Pod check of step 1 and do
+not let Hosts use the stdio servers until all their Pods run the new image.
+
+Do not set the previous stdio-bridge image again while the new HCC image runs.
+With the two steps above, a rollback of HCC to the revision of step 1 keeps the
+new bridge; when both changed in one step, it also brings back the previous
+bridge.
+
+The new bridge acknowledges `notifications/cancelled` and does not forward it to
+the server process, and it refuses a JSON-RPC batch with HTTP 400 and error
+`-32600`.
 
 ### File-read hooks and `json_transform`
 

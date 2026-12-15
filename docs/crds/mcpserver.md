@@ -36,8 +36,8 @@ an agent is a separate edit of that agent's Context.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `spec.transport` | object | yes | -- | Transport configuration for connecting to the MCP server. |
-| `spec.transport.type` | string | yes | -- | Transport type. One of: `sse` (Server-Sent Events), `streamableHttp` (HTTP streaming), `stdio` (stdin/stdout, requires stdio-bridge sidecar). |
-| `spec.transport.url` | string | no | -- | Client-facing URL endpoint. Required for `sse` and `streamableHttp`. Auto-generated for `stdio` (stdio-bridge sidecar provides the HTTP endpoint). |
+| `spec.transport.type` | string | yes | -- | Transport type. One of: `sse` (Server-Sent Events), `streamableHttp` (HTTP streaming), `stdio` (stdin/stdout, requires stdio-bridge sidecar). HCC reports a managed `stdio` server to Hosts as `streamableHttp`, because the sidecar serves Streamable HTTP. |
+| `spec.transport.url` | string | no | -- | Client-facing URL endpoint. Required for `sse` and `streamableHttp`. Omitted for `stdio`: clients use `http://<name>.mcp-server.svc.cluster.local:3000/mcp`. |
 | `spec.transport.port` | integer | no | `3000` | Port the MCP server listens on (used for container port and Service). |
 
 ### Authentication

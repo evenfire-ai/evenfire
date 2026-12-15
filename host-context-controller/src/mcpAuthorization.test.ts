@@ -9,9 +9,10 @@ import {
   McpAuthorizationService,
   type McpAuthorizationStore,
   deriveAuthKind,
+  toClientFacingMcpTransport,
   toPublicMcpTransport,
 } from './mcpAuthorization'
-import type { McpServerOAuth } from './types'
+import type { McpServerOAuth, McpServerTransport } from './types'
 
 // A complete McpServerOAuth block, shaped like the CRD `spec.oauth` the real
 // producer (k8sClient.readMcpServer) projects — never a hand-built partial.
@@ -222,6 +223,32 @@ describe('McpAuthorizationService', () => {
       expect(toPublicMcpTransport({ type: 'streamableHttp', port })).toEqual({
         type: 'streamableHttp',
       })
+    }
+  })
+
+  it('reports a managed stdio transport as streamableHttp and leaves every other transport unchanged', () => {
+    const url = 'http://server-a/mcp'
+    const rows: Array<
+      [McpServerTransport['type'], boolean | undefined, McpServerTransport['type']]
+    > = [
+      ['stdio', true, 'streamableHttp'],
+      ['stdio', undefined, 'streamableHttp'],
+      ['stdio', false, 'stdio'],
+      ['sse', true, 'sse'],
+      ['sse', undefined, 'sse'],
+      ['sse', false, 'sse'],
+      ['streamableHttp', true, 'streamableHttp'],
+      ['streamableHttp', undefined, 'streamableHttp'],
+      ['streamableHttp', false, 'streamableHttp'],
+    ]
+    for (const [type, managed, expected] of rows) {
+      const input: McpServerTransport = { type, url, port: 8080 }
+      expect(
+        toClientFacingMcpTransport(input, managed),
+        `type=${type} managed=${String(managed)}`
+      ).toEqual({ type: expected, url, port: 8080 })
+      // The reconciler reads the same spec object to decide on the bridge sidecar.
+      expect(input).toEqual({ type, url, port: 8080 })
     }
   })
 
