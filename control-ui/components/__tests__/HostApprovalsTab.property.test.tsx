@@ -3925,20 +3925,22 @@ function checkS10(w: World): void {
 }
 
 /**
- * S12: a per-tool save whose base had no block sends no first-save policy
- * once a write of this instance created the block. A save that starts after
- * that write is no first save. A save already running when it lands stops at
- * step 3 on its next fresh read (spec §6.9 steps 1 and 3), so no PUT of it
- * built on a read taken after the creation writes the policy, and none that
- * writes it is accepted.
- *
- * Read as the protocol gives it: an attempt whose fresh read arrived before
- * the creation applied, and whose PUT leaves after the tab heard of the
- * creation, still sends the policy it captured at Save. That PUT carries the
- * pre-creation version, so control-api refuses it (409), and the retry's read
- * stops at step 3. The suite counts it (`S12staleRead`, example
- * `perToolStaleFirstSave`) and checks that it is refused; the spec's "never
- * sends" claims more than §6.9's steps give here (Task 20 report).
+ * S12 (spec §7 PR B A4, B1 Ruling 46), over stored state: a per-tool save
+ * never stores a first-save policy for an agent whose block a write of this
+ * instance created. Checked for each save whose base had no block, once such
+ * a write settled:
+ * - a save that starts after that write is no first save;
+ * - no PUT built from a read that shows the block carries a first-save policy;
+ * - a PUT built from a read taken before that creation may still be sent:
+ *   its version is older than the creating write, so control-api refuses it
+ *   (409) and stores nothing, and the retry stops at step 3
+ *   (`S12staleRead`, example `perToolStaleFirstSave`);
+ * - no PUT of the save that carries a first-save policy is stored, unless
+ *   another writer removed the block after this instance created it and the
+ *   PUT was built from a read taken after that removal: the agent again has
+ *   no block of its own, and step 3 compares the save's fresh read with its
+ *   base, which had none (as S11's "unless a later load says so";
+ *   `S12removedSince`, example `perToolFirstSaveAfterRemoval`).
  */
 function checkS12(w: World): void {
   for (const save of w.saves) {
@@ -3964,28 +3966,46 @@ function checkS12(w: World): void {
       const fresh = read ? blockOf(hostOfRead(read)) : undefined
       const sent = blockOf({ spec: sentSpec(put) })
       if (sameJson(fresh?.defaultPolicy, sent?.defaultPolicy)) continue
-      // Built on a read taken before the creation applied: a stale version.
+      const what = `per-tool save #${save.id}'s PUT #${put.seq} carries a first-save policy after this instance created the block (read #${read?.seq} ${fresh === undefined ? 'with no block' : 'with a block'}, answered ${put.response?.status}, applied ${put.applied})`
+      if (fresh !== undefined) {
+        flag(w, 'S12', `${what}: built from a read that shows the block`)
+        continue
+      }
+      // Built from a read taken before the creation applied: a stale version.
+      const arrived = read ? (w.arrivedAt.get(read.seq) ?? Infinity) : Infinity
       const staleRead =
-        read !== undefined &&
-        fresh === undefined &&
-        (w.arrivedAt.get(read.seq) ?? Infinity) < created.settleStep &&
+        arrived < created.settleStep &&
         w.timeline.some(
           event =>
             event.agent === save.agent &&
-            event.step > (w.arrivedAt.get(read.seq) ?? Infinity) &&
+            event.step > arrived &&
             event.step <= created.settleStep &&
             blockOf(event.before) === undefined &&
             blockOf(event.after) !== undefined
         )
-      if (staleRead && !put.applied) {
+      if (staleRead) {
         count(w.stats, 'checks', 'S12staleRead')
+        const stored = put.applied || applyEvent(w, put) !== undefined
+        if (put.response?.status !== 409 || stored) {
+          flag(w, 'S12', `${what}: built from a read before the creation, and not refused with 409`)
+        }
         continue
       }
-      flag(
-        w,
-        'S12',
-        `per-tool save #${save.id}'s PUT #${put.seq} sent a first-save policy after this instance created the block (read #${read?.seq} ${fresh === undefined ? 'with no block' : 'with a block'}, answered ${put.response?.status}, applied ${put.applied})`
-      )
+      if (put.applied || applyEvent(w, put) !== undefined) {
+        const removedSince = w.timeline.some(
+          event =>
+            event.agent === save.agent &&
+            event.owner?.kind !== 'switch' &&
+            event.owner?.kind !== 'card' &&
+            event.owner?.kind !== 'save' &&
+            event.step > created.settleStep &&
+            event.step < arrived &&
+            blockOf(event.before) !== undefined &&
+            blockOf(event.after) === undefined
+        )
+        if (removedSince) count(w.stats, 'checks', 'S12removedSince')
+        else flag(w, 'S12', `${what}: it was stored`)
+      }
     }
   }
 }
@@ -6230,10 +6250,10 @@ const PINS = {
       ? null
       : 'the switch did not create { modeCeiling: manual } with the created-block result'
   },
-  // S12 as the protocol gives it: a per-tool first save whose read came
-  // before this tab's card first save created the block sends its policy
-  // after the creation settled; control-api refuses it (409), and the retry
-  // stops at step 3.
+  // S12 (B1 Ruling 46): a per-tool first save whose read came before this
+  // tab's card first save created the block sends its policy after the
+  // creation settled; control-api refuses it (409) and stores nothing, and
+  // the retry stops at step 3.
   perToolStaleFirstSave: (w: World) => {
     const card = w.cardSaves.find(item => item.outcome?.kind === 'saved' && !item.press.base.exists)
     const save = w.saves.find(
@@ -6252,6 +6272,30 @@ const PINS = {
     return card && save
       ? null
       : 'no per-tool first save sent its policy on a read from before this tab created the block'
+  },
+  // S12 after an outside removal: the per-tool first save started before this
+  // tab's switch created the block, another writer removed the block, and
+  // the save's read, taken after that, stores its policy as a first save.
+  perToolFirstSaveAfterRemoval: (w: World) => {
+    const record = w.switches.find(item => item.outcome?.kind === 'saved' && item.outcome.created)
+    const removed = w.timeline.some(
+      event =>
+        event.kind === 'external' &&
+        record?.settleStep !== undefined &&
+        event.step > record.settleStep &&
+        blockOf(event.before) !== undefined &&
+        blockOf(event.after) === undefined
+    )
+    const save = w.saves.find(
+      item =>
+        record !== undefined &&
+        item.startStep < record.startStep &&
+        item.outcome?.kind === 'saved' &&
+        policyOf(blockOf(item.outcome.stored)) === 'cli_only'
+    )
+    return record && removed && save
+      ? null
+      : 'no per-tool first save stored its policy after another writer removed the block this tab created'
   },
   // B8 (U12i), S3card's no false success: an apiserver that ignores strict
   // field validation prunes the card's ceiling, and the save is not stored.
@@ -7093,10 +7137,10 @@ const EXAMPLES: Example[] = [
     },
     [new Step(4), new SetToManual(false), new UntilSettled(16)],
   ],
-  // S12 as the protocol gives it (see checkS12): this tab's card first save
-  // and per-tool first save run together on an agent with no approval
-  // settings; the per-tool read arrives before the card's PUT creates the
-  // block and is answered after the card save settled.
+  // S12 over stored state (B1 Ruling 46, see checkS12): this tab's card
+  // first save and per-tool first save run together on an agent with no
+  // approval settings; the per-tool read arrives before the card's PUT
+  // creates the block and is answered after the card save settled.
   [
     scriptedScheduler([
       'arrival GET alpha #5',
@@ -7117,6 +7161,34 @@ const EXAMPLES: Example[] = [
       new Step(4),
       new CardSaveDraft([{ kind: 'policy', policy: 'cli_only' }], true),
       new PerToolFirstSave('channel_users', 1),
+      new UntilSettled(16),
+      new UntilSettled(16),
+    ],
+  ],
+  // S12 after an outside removal (see checkS12): a per-tool first save is
+  // pressed; this tab's switch creates the block before the save's read
+  // arrives; another writer then removes the block; the save's read finds
+  // none, as its base did, and the save stores its policy.
+  [
+    scriptedScheduler([
+      'arrival GET alpha #5',
+      'delivery GET alpha #5',
+      'apply PUT alpha #6',
+      'delivery PUT alpha #6',
+    ]),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 46,
+      pin: 'perToolFirstSaveAfterRemoval',
+    },
+    [
+      new Step(4),
+      new PerToolFirstSave('cli_only', 1),
+      new SetToManual(false),
+      new Step(4),
+      new External('alpha', { kind: 'remove' }),
       new UntilSettled(16),
       new UntilSettled(16),
     ],
@@ -7201,6 +7273,7 @@ const CARD_CHECKS: readonly string[] = [
   'S11',
   'S12',
   'S12staleRead',
+  'S12removedSince',
   'S13',
   'S13strict',
   'S13removal',
