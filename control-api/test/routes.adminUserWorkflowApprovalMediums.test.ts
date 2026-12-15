@@ -127,6 +127,26 @@ describe('routes/admin user workflow approval media', () => {
     })
   })
 
+  it('answers 409 identity_has_account when an active account row of the key refuses the delete', async () => {
+    const identityId = '22222222-2222-4222-8222-222222222222'
+    const userId = '44444444-4444-4444-8444-444444444444'
+    revocationSvc.disableIdentityByIdForUser.mockRejectedValueOnce(
+      new Error('identity_has_account')
+    )
+
+    const response = await request(app())
+      .delete(`/admin/users/${userId}/workflow-approval-mediums/identities/${identityId}`)
+      .expect(409)
+
+    expect(response.body).toEqual({ error: 'identity_has_account' })
+    expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
+    expect(revocationSvc.disableIdentityByIdForUser).toHaveBeenCalledWith({
+      userId,
+      identityId,
+      reason: 'admin_removal',
+    })
+  })
+
   it('refuses an identity id that is not a UUID before reaching the service', async () => {
     await request(app())
       .delete('/admin/users/u1/workflow-approval-mediums/identities/not-a-uuid')

@@ -371,6 +371,19 @@ describe('external workflow approval medium routes', () => {
     expect(identityRevocationMock.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
   })
 
+  it('answers 409 identity_has_account when an active account row of the key refuses the delete', async () => {
+    identityRevocationMock.disableIdentityByIdForUser.mockRejectedValueOnce(
+      new Error('identity_has_account')
+    )
+
+    const response = await request(makeApp())
+      .delete('/external/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .expect(409)
+
+    expect(response.body).toEqual({ error: 'identity_has_account' })
+    expect(identityRevocationMock.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
+  })
+
   it('answers 400 invalid_identity_id for an identity id that is not a UUID and reads nothing', async () => {
     const response = await request(makeApp())
       .delete('/external/workflow-approval-mediums/identities/not-a-uuid')

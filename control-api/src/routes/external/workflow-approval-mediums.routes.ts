@@ -467,6 +467,9 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           if (!disabled) return res.status(404).json({ error: 'identity_not_found' })
           return res.status(204).send()
         } catch (err) {
+          if (err instanceof Error && err.message === 'identity_has_account') {
+            return res.status(409).json({ error: err.message })
+          }
           next(err)
         }
       })()

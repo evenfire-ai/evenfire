@@ -106,6 +106,10 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         })
         res.status(disabled ? 204 : 404).send()
       } catch (error) {
+        if (error instanceof Error && error.message === 'identity_has_account') {
+          res.status(409).json({ error: error.message })
+          return
+        }
         next(error)
       }
     }
