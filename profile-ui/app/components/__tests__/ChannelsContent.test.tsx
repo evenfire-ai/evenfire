@@ -317,7 +317,7 @@ describe('Linked identities without a conversation', () => {
   it('shows the error of a failed removal and keeps the identity listed', async () => {
     mocks.confirm.mockResolvedValue(true)
     mocks.removeWorkflowApprovalMediumIdentity.mockRejectedValue(
-      new Error('404 Not Found - identity_not_found')
+      Object.assign(new Error('500 Internal Server Error - internal_error'), { status: 500 })
     )
     render(<ChannelsContent activeChannel="slack" />)
 
@@ -328,9 +328,63 @@ describe('Linked identities without a conversation', () => {
     )
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
 
-    expect(await screen.findByText('404 Not Found - identity_not_found')).toBeInTheDocument()
+    expect(
+      await screen.findByText('500 Internal Server Error - internal_error')
+    ).toBeInTheDocument()
     expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith(slackIdentity.id)
     expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('cell', { name: 'workspace-fixture-1' })).toBeInTheDocument()
+  })
+
+  it.each([
+    [404, '404 Not Found - identity_not_found'],
+    [409, '409 Conflict - identity_has_account'],
+  ])('reloads the list when a removal answers %s and shows its error', async (status, message) => {
+    mocks.confirm.mockResolvedValue(true)
+    mocks.removeWorkflowApprovalMediumIdentity.mockImplementation(async () => {
+      mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+        accounts: [],
+        identities: [otherSlackIdentity],
+      })
+      throw Object.assign(new Error(message), { status })
+    })
+    render(<ChannelsContent activeChannel="slack" />)
+
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Actions for Slack identity in workspace-fixture-1',
+      })
+    )
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
+
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith(slackIdentity.id)
+    expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
+    // Witness for the absence: the reloaded list is rendered.
+    expect(screen.getByRole('cell', { name: 'workspace-fixture-2' })).toBeInTheDocument()
+    expect(screen.queryByRole('cell', { name: 'workspace-fixture-1' })).not.toBeInTheDocument()
+    expect(mocks.showToast).not.toHaveBeenCalled()
+  })
+
+  it('shows the reload error when the reload after a 409 removal fails', async () => {
+    mocks.confirm.mockResolvedValue(true)
+    mocks.removeWorkflowApprovalMediumIdentity.mockImplementation(async () => {
+      mocks.listWorkflowApprovalMediumsAndIdentities.mockRejectedValue(
+        new Error('Service unavailable')
+      )
+      throw Object.assign(new Error('409 Conflict - identity_has_account'), { status: 409 })
+    })
+    render(<ChannelsContent activeChannel="slack" />)
+
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'Actions for Slack identity in workspace-fixture-1',
+      })
+    )
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
+
+    expect(await screen.findByText('Service unavailable')).toBeInTheDocument()
+    expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText('409 Conflict - identity_has_account')).not.toBeInTheDocument()
   })
 })
