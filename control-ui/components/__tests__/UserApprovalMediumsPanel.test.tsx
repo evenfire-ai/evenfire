@@ -52,6 +52,15 @@ function rowOf(workspaceId: string): HTMLElement {
   return row
 }
 
+function actionsLabel(identity: { medium: string; providerWorkspaceId: string }): string {
+  return `Actions for ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`
+}
+
+async function chooseRemove(identity: { medium: string; providerWorkspaceId: string }) {
+  fireEvent.click(await screen.findByRole('button', { name: actionsLabel(identity) }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
+}
+
 afterEach(cleanup)
 
 describe('UserApprovalMediumsPanel identities without a conversation', () => {
@@ -71,11 +80,8 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
       const row = within(rowOf(identity.providerWorkspaceId))
       expect(row.getByText(identity.medium)).toBeInTheDocument()
       expect(row.getByText(new Date(identity.createdAt).toLocaleDateString())).toBeInTheDocument()
-      expect(
-        row.getByRole('button', {
-          name: `Remove ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`,
-        })
-      ).toHaveTextContent('Remove')
+      expect(row.getByRole('button', { name: actionsLabel(identity) })).toBeEnabled()
+      expect(row.queryByRole('button', { name: /^Remove/ })).not.toBeInTheDocument()
     }
   })
 
@@ -87,11 +93,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     mocks.confirm.mockResolvedValue(true)
 
     renderPanel()
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: `Remove slack identity in workspace ${slackIdentity.providerWorkspaceId}`,
-      })
-    )
+    await chooseRemove(slackIdentity)
 
     await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
     expect(mocks.confirm).toHaveBeenCalledWith(
@@ -115,11 +117,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     mocks.confirm.mockResolvedValue(false)
 
     renderPanel()
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: `Remove slack identity in workspace ${slackIdentity.providerWorkspaceId}`,
-      })
-    )
+    await chooseRemove(slackIdentity)
 
     await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
     expect(mocks.apiSend).not.toHaveBeenCalled()
@@ -133,11 +131,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     mocks.confirm.mockResolvedValue(true)
 
     renderPanel()
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: `Remove slack identity in workspace ${slackIdentity.providerWorkspaceId}`,
-      })
-    )
+    await chooseRemove(slackIdentity)
 
     expect(await screen.findByText('Identity removal refused')).toBeInTheDocument()
     expect(mocks.apiSend).toHaveBeenCalledTimes(1)

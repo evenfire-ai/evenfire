@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useState } from 'react'
-import { DataTable, TableViewport } from '@clerum/frontend-components'
+import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
 import {
   type ExternalChannelIdentityWithoutConversation,
   type WorkflowApprovalMediumAccount,
@@ -153,9 +153,7 @@ export function UserApprovalMediumsPanel({
 
       {identities.length > 0 && (
         <div>
-          <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
-            Identities without a conversation
-          </p>
+          <p className="cu-section-title">Identities without a conversation</p>
           <TableViewport className="cu-table-wrap">
             <DataTable className="eft-table cu-table">
               <thead>
@@ -173,15 +171,18 @@ export function UserApprovalMediumsPanel({
                     <td>{identity.providerWorkspaceId}</td>
                     <td>{new Date(identity.createdAt).toLocaleDateString()}</td>
                     <td className="cu-table__cell-actions">
-                      <button
-                        type="button"
-                        className="cu-btn cu-btn--ghost cu-btn--sm"
-                        aria-label={`Remove ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`}
-                        disabled={busy}
-                        onClick={() => void removeIdentity(identity)}
-                      >
-                        Remove
-                      </button>
+                      <RowActionMenu
+                        ariaLabel={`Actions for ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`}
+                        actions={[
+                          {
+                            key: 'remove',
+                            label: 'Remove',
+                            danger: true,
+                            disabled: busy,
+                            onSelect: () => void removeIdentity(identity),
+                          },
+                        ]}
+                      />
                     </td>
                   </tr>
                 ))}
