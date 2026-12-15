@@ -314,7 +314,9 @@ entry must equal the ID the channel reports:
   person confirms a Slack conversation, control-api adds their ID to the
   CommunicationChannel's `spec.slack[].userIds` (see
   [Connect Slack](connect-slack.md)).
-- Microsoft Teams: the `from.id` of the Bot Framework activity. Under
+- Microsoft Teams: the person's Bot Framework user ID, the `from.id` of their
+  messages to the agent. It starts with `29:`, and it is not their email
+  address or their Microsoft Entra object ID. Under
   `designated_approvers`, a Host with no `teams.approvers` list runs every
   Teams session as `manual`.
 - Email: the From address, compared case-sensitively, so
