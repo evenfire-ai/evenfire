@@ -474,6 +474,18 @@ it('edits source through the Markdown editor, previews the accepted draft, and c
     const input = (await screen.findByRole('textbox', {
       name: 'Edit notes.md',
     })) as HTMLTextAreaElement
+    const editHeader = screen.getByRole('heading', { name: 'notes.md' }).closest('header')!
+    expect(
+      within(editHeader)
+        .getAllByRole('button')
+        .map(button => button.textContent)
+    ).toEqual(['Preview', 'Reload', 'Save'])
+    const formatting = await screen.findByRole('group', { name: 'Markdown formatting' })
+    expect(editHeader.nextElementSibling).toBe(formatting)
+    expect(within(formatting).getAllByRole('button')).toHaveLength(20)
+    expect(
+      within(formatting).getByRole('button', { name: 'Bold' }).querySelector('svg')
+    ).not.toBeNull()
     fireEvent.compositionStart(input)
     expect(input.disabled).toBe(false)
     input.value = '# composed draft'
@@ -505,6 +517,15 @@ it('edits source through the Markdown editor, previews the accepted draft, and c
     )
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
     expect(await screen.findByRole('heading', { name: 'accepted draft' })).toBeTruthy()
+    const previewHeader = screen.getByRole('heading', { name: 'notes.md' }).closest('header')!
+    expect(
+      within(previewHeader)
+        .getAllByRole('button')
+        .map(button => button.textContent)
+    ).toEqual(['Edit', 'Save'])
+    expect(screen.getAllByRole('button', { name: 'Edit' })).toHaveLength(1)
+    expect(screen.queryByRole('group', { name: 'Markdown formatting' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Reload' })).toBeNull()
     await waitFor(() =>
       expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
         false
@@ -697,6 +718,13 @@ it('restores a same-turn rejected textarea mutation before recovery can re-enabl
     const input = (await screen.findByRole('textbox', {
       name: 'Edit note.txt',
     })) as HTMLTextAreaElement
+    const header = screen.getByRole('heading', { name: 'note.txt' }).closest('header')!
+    expect(
+      within(header)
+        .getAllByRole('button')
+        .map(button => button.textContent)
+    ).toEqual(['Reload', 'Save'])
+    expect(screen.queryByRole('group', { name: 'Markdown formatting' })).toBeNull()
     input.setSelectionRange(3, 3)
     fireEvent.select(input)
     act(() => {

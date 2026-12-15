@@ -11,9 +11,11 @@ const Markdown = memo(GfsMarkdownContent)
 export function EditorMarkdownPreview({
   preview,
   onChange,
+  showEditButton = true,
 }: {
   preview: PreviewCapability
   onChange: () => void
+  showEditButton?: boolean
 }) {
   const current = preview.project()
   if (current.kind !== 'preview' && current.kind !== 'failed') return null
@@ -23,7 +25,7 @@ export function EditorMarkdownPreview({
     onChange()
   }
   return (
-    <section aria-label="Markdown Preview">
+    <section className="editor-preview" aria-label="Markdown Preview" tabIndex={0}>
       {current.kind === 'failed' ? (
         <p role="status">Could not display Markdown.</p>
       ) : (
@@ -38,10 +40,12 @@ export function EditorMarkdownPreview({
             },
           }}
         >
-          <Markdown source={current.text} />
+          <div className="da-gfs-markdown-preview__content">
+            <Markdown source={current.text} />
+          </div>
         </MarkdownFailureBoundary>
       )}
-      <Button onClick={edit}>Edit</Button>
+      {showEditButton && <Button onClick={edit}>Edit</Button>}
     </section>
   )
 }

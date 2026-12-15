@@ -1,4 +1,12 @@
-import React, { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import React, {
+  Suspense,
+  lazy,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import { Button } from '@components/Common/Button'
 import { useDialogFocusBoundary } from '@components/DialogFocus/useDialogFocusBoundary'
 import { EditorMarkdownPreview } from '@components/EditorMarkdownPreview'
@@ -18,28 +26,12 @@ type CompositionBase = {
 }
 type MarkdownCommand = keyof typeof commands
 
-const MARKDOWN_COMMANDS: readonly { name: MarkdownCommand; label: string }[] = [
-  { name: 'bold', label: 'Bold' },
-  { name: 'italic', label: 'Italic' },
-  { name: 'strikethrough', label: 'Strikethrough' },
-  { name: 'title1', label: 'Heading 1' },
-  { name: 'title2', label: 'Heading 2' },
-  { name: 'title3', label: 'Heading 3' },
-  { name: 'title4', label: 'Heading 4' },
-  { name: 'title5', label: 'Heading 5' },
-  { name: 'title6', label: 'Heading 6' },
-  { name: 'hr', label: 'Horizontal rule' },
-  { name: 'link', label: 'Link' },
-  { name: 'quote', label: 'Quote' },
-  { name: 'code', label: 'Inline code' },
-  { name: 'codeBlock', label: 'Code block' },
-  { name: 'comment', label: 'Comment' },
-  { name: 'image', label: 'Image syntax' },
-  { name: 'table', label: 'Table' },
-  { name: 'unorderedListCommand', label: 'Bulleted list' },
-  { name: 'orderedListCommand', label: 'Numbered list' },
-  { name: 'checkedListCommand', label: 'Task list' },
-]
+const EditorMarkdownToolbar = lazy(() =>
+  import('@components/EditorMarkdownToolbar').catch(() => ({
+    // A missing toolbar chunk must leave the source and header actions usable.
+    default: () => <p role="status">Markdown formatting controls could not be loaded.</p>,
+  }))
+)
 
 function sourceRestrictionMessage(reason: EditorSourceRestriction): string {
   switch (reason) {
@@ -610,6 +602,16 @@ export function EditorWorkspacePage({
     }
   }
 
+  const saveAction = writeRestriction.active ? (
+    <Button onClick={() => save('recovery')} disabled={recoverySaveDisabled} size="sm">
+      Attempt Save (may modify file)
+    </Button>
+  ) : (
+    <Button onClick={() => save('ordinary')} disabled={saveDisabled} size="sm">
+      Save
+    </Button>
+  )
+
   if (previewing && preview.current && markdown && !conflictDecisionOpen && !sourceRestriction) {
     return (
       <section
@@ -618,20 +620,20 @@ export function EditorWorkspacePage({
         onKeyDownCapture={handleEditorKeyDown}
         onPointerDownCapture={advanceInteraction}
       >
-        <header className="editor-toolbar">
-          <h2>{name}</h2>
-          <Button onClick={editSource}>Edit</Button>
-          {writeRestriction.active ? (
-            <Button onClick={() => save('recovery')} disabled={recoverySaveDisabled}>
-              Attempt Save (may modify file)
+        <header className="editor-header">
+          <h2 title={name}>{name}</h2>
+          <div className="editor-header-actions">
+            <Button onClick={editSource} color="neutral" variant="outline" size="sm">
+              Edit
             </Button>
-          ) : (
-            <Button onClick={() => save('ordinary')} disabled={saveDisabled}>
-              Save
-            </Button>
-          )}
+            {saveAction}
+          </div>
         </header>
-        <EditorMarkdownPreview preview={preview.current} onChange={() => setPreviewing(false)} />
+        <EditorMarkdownPreview
+          preview={preview.current}
+          onChange={() => setPreviewing(false)}
+          showEditButton={false}
+        />
         {writeRestriction.active && (
           <p role="status">
             Editing is paused because write access could not be confirmed. Attempt Save may modify
@@ -658,51 +660,50 @@ export function EditorWorkspacePage({
         if (!conflictDecisionOpen) advanceInteraction()
       }}
     >
-      <div inert={conflictDecisionOpen} aria-hidden={conflictDecisionOpen || undefined}>
-        <header className="editor-toolbar">
-          <h2>{name}</h2>
-          {markdown && (
-            <>
-              {MARKDOWN_COMMANDS.map(command => (
-                <Button
-                  key={command.name}
-                  onClick={() => void applyCommand(command.name)}
-                  disabled={editingDisabled}
-                >
-                  {command.label}
-                </Button>
-              ))}
-              {capabilitiesReady && preview.current && (
-                <Button
-                  onClick={showPreview}
-                  disabled={
-                    !isCurrent() ||
-                    Boolean(composition.current) ||
-                    compositionOutstanding ||
-                    conflictDecisionOpen
-                  }
-                >
-                  Preview
-                </Button>
-              )}
-            </>
-          )}
-          <Button
-            onClick={retry}
-            disabled={!isCurrent() || reader.hasActiveSave() || conflictDecisionOpen}
-          >
-            Reload
-          </Button>
-          {writeRestriction.active ? (
-            <Button onClick={() => save('recovery')} disabled={recoverySaveDisabled}>
-              Attempt Save (may modify file)
+      <div
+        className="editor-edit-layout"
+        inert={conflictDecisionOpen}
+        aria-hidden={conflictDecisionOpen || undefined}
+      >
+        <header className="editor-header">
+          <h2 title={name}>{name}</h2>
+          <div className="editor-header-actions">
+            {markdown && capabilitiesReady && preview.current && (
+              <Button
+                onClick={showPreview}
+                color="neutral"
+                variant="outline"
+                size="sm"
+                disabled={
+                  !isCurrent() ||
+                  Boolean(composition.current) ||
+                  compositionOutstanding ||
+                  conflictDecisionOpen
+                }
+              >
+                Preview
+              </Button>
+            )}
+            <Button
+              onClick={retry}
+              color="neutral"
+              variant="outline"
+              size="sm"
+              disabled={!isCurrent() || reader.hasActiveSave() || conflictDecisionOpen}
+            >
+              Reload
             </Button>
-          ) : (
-            <Button onClick={() => save('ordinary')} disabled={saveDisabled}>
-              Save
-            </Button>
-          )}
+            {saveAction}
+          </div>
         </header>
+        {markdown && (
+          <Suspense fallback={null}>
+            <EditorMarkdownToolbar
+              disabled={editingDisabled}
+              onCommand={command => void applyCommand(command)}
+            />
+          </Suspense>
+        )}
         <div className="editor-markdown-source">
           <textarea
             ref={textarea}
