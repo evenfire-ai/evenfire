@@ -1713,6 +1713,15 @@ export class ChannelReader {
         ? inboundThreadTs || responseThreadTs || messageTs
         : inboundThreadTs || undefined
 
+    // An edit runs as a new message: its Host `messageId` is the edit identity,
+    // so the Host does not answer it from the original's run. The thread and
+    // the reply anchor above keep the original ts (Slack replies never anchor
+    // on `messageId`, see replyTargetMessageId). The body is not validated, so
+    // only a non-empty string counts as an edit.
+    const editTs =
+      typeof handoff.providerMessageEditTs === 'string' ? handoff.providerMessageEditTs.trim() : ''
+    const messageId = editTs ? `${messageTs}:edited:${editTs}` : messageTs
+
     const timestampMs = Number.parseFloat(messageTs) * 1000
     return {
       channelType: 'slack',
@@ -1720,7 +1729,7 @@ export class ChannelReader {
       sender: handoff.providerUserId,
       content: handoff.content ?? '',
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
-      messageId: messageTs,
+      messageId,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId: responseThreadTs ?? (!isDm && !replyInThreads ? inboundThreadTs : null),
       slackEventKind,
