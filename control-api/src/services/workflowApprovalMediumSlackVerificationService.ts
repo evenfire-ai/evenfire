@@ -4,7 +4,9 @@ import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { secretKeyNames } from './secretKeyNames.js'
+import { slackAuthTest } from './slackAuthTest.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
 const log = rootLogger.child({ service: 'workflow_approval_medium_slack' })
@@ -287,11 +289,67 @@ export async function listSlackApprovalTargets(params: {
   return { items }
 }
 
+/**
+ * The workspace of a channel that has none configured: the team Slack's
+ * `auth.test` reports for the channel's bot token. Throws
+ * `slack_workspace_unavailable` when the Secret or its token is missing or
+ * Slack does not answer with a workspace id; any other Secret read error is
+ * thrown as is.
+ */
+async function readSlackChannelWorkspace(
+  gateway: K8sGateway,
+  channel: CommunicationChannelResource,
+  target: SlackApprovalTarget
+): Promise<string> {
+  const ref = `${target.channelNamespace}/${target.channelName}`
+  const unavailable = (reason: string, err?: unknown): Error => {
+    log.warn(
+      {
+        event: 'slack_link_session_workspace_unavailable',
+        communicationChannelRef: ref,
+        reason,
+        ...(err === undefined ? {} : { err: safeErrorLogMessage(err) }),
+      },
+      'Slack link session not created: the channel workspace could not be read'
+    )
+    return new Error('slack_workspace_unavailable')
+  }
+  const secretName = optionalString(channel.spec?.credentialsSecretRef?.name)
+  if (!secretName) throw unavailable('bot_token_missing')
+  let secret: { data?: Record<string, string> }
+  try {
+    secret = (await gateway.getSecret(secretName, target.channelNamespace)) as typeof secret
+  } catch (err) {
+    if (extractK8sStatus(err) === 404) throw unavailable('bot_token_missing')
+    throw err
+  }
+  const encoded = secret.data?.['slack-bot-token']
+  const botToken = encoded ? Buffer.from(encoded, 'base64').toString('utf8').trim() : ''
+  if (!botToken) throw unavailable('bot_token_missing')
+  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  try {
+    auth = await slackAuthTest(botToken)
+  } catch (err) {
+    throw unavailable('auth_test_network_error', err)
+  }
+  if (!auth.ok) throw unavailable(auth.providerError)
+  if (!auth.teamId || !SLACK_WORKSPACE_ID_RE.test(auth.teamId)) {
+    throw unavailable('invalid_team_id')
+  }
+  return auth.teamId
+}
+
+/**
+ * The Slack target a link session is issued for. A channel without a
+ * configured workspace gets the workspace of its bot token, read with
+ * `auth.test`; when it cannot be read, no session is issued
+ * (`slack_workspace_unavailable`).
+ */
 export async function resolveSlackProviderEventTarget(params: {
   gateway: K8sGateway
   userId: string
   targetId: string
-}): Promise<SlackApprovalTarget> {
+}): Promise<SlackApprovalTarget & { providerWorkspaceId: string }> {
   const decoded = decodeSlackTargetId(params.targetId)
   const channel = (await params.gateway.getResource(
     'communicationchannels',
@@ -305,7 +363,11 @@ export async function resolveSlackProviderEventTarget(params: {
     throw new Error('slack_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('slack_target_not_found')
-  return target
+  if (target.providerWorkspaceId) {
+    return { ...target, providerWorkspaceId: target.providerWorkspaceId }
+  }
+  const providerWorkspaceId = await readSlackChannelWorkspace(params.gateway, channel, target)
+  return { ...target, providerWorkspaceId }
 }
 
 export async function userCanAccessSlackCommunicationChannel(params: {
