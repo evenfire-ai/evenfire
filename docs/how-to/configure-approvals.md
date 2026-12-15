@@ -676,10 +676,11 @@ admin is not waited for (see the known limit in
 When the button saves Manual, or finds it, while the card on the same page is
 open in **Edit** and not saving, the card's highest mode becomes Manual, and
 the card says "Highest mode was set to Manual just now." (or "Highest mode is
-Manual."). The rest of your draft stays. A card save that is running when you press the
-button and raises something stops: '"Set to Manual now" was pressed while
+Manual."). The rest of your draft stays. A card save that raises something
+and has not sent its write yet stops: '"Set to Manual now" was pressed while
 this save ran, so nothing was saved. Your draft is kept. Check the result
-above, then save again.'
+above, then save again.' One whose write is already on its way is waited
+for, as above.
 
 On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
 Allow all, so the button writes there too: it creates the approval block
