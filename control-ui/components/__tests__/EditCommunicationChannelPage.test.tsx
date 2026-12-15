@@ -512,8 +512,9 @@ describe('EditCommunicationChannelPage channel credentials', () => {
  *  so a reworded page must fail here instead of quietly passing. */
 const EMPTY_CONVERSATIONS_COPY =
   'No conversations confirmed yet. Each user links their own by copying the verify command from their profile page and sending it in the conversation they want to link.'
-const THREAD_MENTION_COPY =
-  'Replies inside a thread still require a mention: even in a thread the app started, a follow-up that does not mention the app is ignored.'
+/** The first sentence of the Slack mention rule: a thread the app follows alone. */
+const SLACK_SOLE_THREAD_RULE =
+  'In a thread this app follows alone, a follow-up that names no other bot is answered without a mention.'
 
 describe('EditCommunicationChannelPage setup guidance', () => {
   it('reads an empty conversation list as the next step, not a broken setup', async () => {
@@ -526,23 +527,25 @@ describe('EditCommunicationChannelPage setup guidance', () => {
     expect(screen.getByText(EMPTY_CONVERSATIONS_COPY)).toBeInTheDocument()
   })
 
-  it('warns that a thread does not exempt a follow-up from the mention rule', async () => {
-    // With "Reply in threads" on, the app answers inside a thread and then
-    // ignores every unmentioned follow-up there, which reads as the app
-    // breaking mid-conversation.
+  it('states the thread mention rule on a Slack channel and offers no reply behavior', async () => {
+    // The reader decides from the mentions and the thread, not from a stored
+    // option, so the page states that rule instead of offering a switch.
     mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
     await renderLoadedPage()
 
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toBeInTheDocument()
-    expect(screen.getByText(THREAD_MENTION_COPY)).toBeInTheDocument()
+    // Witness: the Slack panel is rendered.
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toBeInTheDocument()
+    expect(screen.getByTestId('slack-mention-rule')).toHaveTextContent(SLACK_SOLE_THREAD_RULE)
+    expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
   })
 
-  it('keeps the Slack thread warning off a Telegram channel', async () => {
+  it('keeps the Slack mention rule off a Telegram channel', async () => {
     mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
     await renderLoadedPage()
 
+    // Witness: the Telegram panel is rendered.
     expect(screen.getByRole('button', { name: 'Telegram reply behavior' })).toBeInTheDocument()
-    expect(screen.queryByText(THREAD_MENTION_COPY)).not.toBeInTheDocument()
+    expect(screen.queryByTestId('slack-mention-rule')).not.toBeInTheDocument()
   })
 })
 
@@ -655,7 +658,7 @@ describe('EditCommunicationChannelPage Slack app manifest', () => {
     selectProvider('Slack')
 
     // The annotation still fills the visible field. The URL and the manifest are gated,
-    // as are the reply-to-all warning and the Slack settings a save writes.
+    // as are the Slack settings a save writes.
     expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Evenfire')
     expect(screen.getByText('Available once this channel has a Slack App Name')).toBeInTheDocument()
     expect(screen.queryByText(LABELLED_TELEGRAM_REQUEST_URL)).not.toBeInTheDocument()
@@ -1377,138 +1380,90 @@ describe('prevent removing the last supported channel provider', () => {
 })
 
 /**
- * Slack apps that share a workspace must all reply only when mentioned.
- * control-api saves either setting and reports the rule at start, so the page
- * warns, above its steps, whenever the channel has a Slack provider and replies
- * to all messages, and the save goes through. A Slack bot handle that only the
- * clerum.io/slack-bot-label annotation supplied is not a Slack provider.
+ * S11 (X18): the page has no control for the Slack or Teams reply option and no
+ * consumer of this release reads it, but Save is a full-spec PUT and control-api
+ * preserves only credentialsSecretRef. A stored value is carried raw through an
+ * unrelated save; an unset one stays unset. The page shows no reply-to-all
+ * warning whatever the stored value.
  */
-describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
-  /** Written out, not imported: the copy is the change. */
-  const REPLY_TO_ALL_WARNING =
-    'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
-  const RUNBOOK_URL =
-    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
-  const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
+describe('EditCommunicationChannelPage stored reply option (S11)', () => {
+  const TEAMS_APP_ID = '00000000-0000-4000-8000-00000000f001'
+  const TEAMS_TENANT_ID = '00000000-0000-4000-8000-00000000f002'
 
-  /** Like renderLoadedPage, but stays on the first step. */
-  async function renderOnFirstStep() {
-    render(
-      <ToastProvider>
-        <EditCommunicationChannelPage />
-      </ToastProvider>
-    )
-    await screen.findByRole('button', { name: /Provider/ })
+  function storedOption(stored: boolean | undefined) {
+    return stored === undefined ? {} : { replyOnlyWhenMentioned: stored }
   }
 
-  it('edit a Slack channel that replies to all messages', async () => {
-    mockChannel('slack-channel', {
-      ...SLACK_CHANNEL_SPEC,
-      slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: false },
-    })
-    await renderOnFirstStep()
-
-    // First step: the warning is above the steps, not inside the Slack panel.
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
-    expect(
-      screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
-    ).toHaveAttribute('href', RUNBOOK_URL)
-
-    // Provider step: still exactly one warning, so the panel does not add a second.
-    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
-    )
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
-    expect(
-      screen.getByText(
-        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
-          'The workspace is detected when a user verifies a Slack conversation.'
-      )
-    ).toBeInTheDocument()
-    expect(screen.getByText(WORKSPACE_SENTENCE, { exact: false })).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
-    fireEvent.click(screen.getByRole('option', { name: 'Only when mentioned' }))
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-
+  async function savedSpec(name: string) {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
     const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
       string,
       string,
-      { spec: { slackSettings?: { replyOnlyWhenMentioned?: boolean } } },
+      { spec: ChannelSpec },
     ]
     expect(method).toBe('PUT')
-    expect(path).toBe('/api/v1/admin/communication-channels/slack-channel')
-    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(true)
-  })
+    expect(path).toBe(`/api/v1/admin/communication-channels/${name}`)
+    return body.spec
+  }
 
-  it('the warning follows Slack config, not the flag alone', async () => {
-    // (a) A Telegram-only channel: its draft's Slack flag is false, but it has no Slack config.
-    mockChannel('telegram-only', {
-      credentialsSecretRef: { name: 'cc-telegram-only-credentials' },
-      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
-    })
-    await renderLoadedPage()
-    selectProvider('Slack')
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
-    )
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
-      target: { value: 'Support Bot' },
-    })
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
-    cleanup()
+  it.each([{ stored: true }, { stored: false }, { stored: undefined }])(
+    'Slack: a stored reply option of $stored survives an unrelated save unchanged',
+    async ({ stored }) => {
+      mockChannel('slack-channel', {
+        credentialsSecretRef: { name: 'cc-slack-channel-credentials' },
+        slackSettings: { botHandle: 'Evenfire', ...storedOption(stored) },
+      })
+      await renderLoadedPage()
 
-    // (b) The only Slack trace is the stale label annotation: that is not a Slack
-    // provider, and a save writes no slackSettings for it, so it does not warn.
-    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
-    await renderOnFirstStep()
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
-    selectProvider('Slack')
-    expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('Evenfire')
-  })
+      expect(screen.getByTestId('slack-mention-rule')).toHaveTextContent(SLACK_SOLE_THREAD_RULE)
+      expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
+      expect(screen.queryByText(/replies to every message/i)).not.toBeInTheDocument()
 
-  it('a Telegram and Slack channel warns on load', async () => {
-    mockChannel('telegram-and-slack', {
-      credentialsSecretRef: { name: 'cc-telegram-and-slack-credentials' },
-      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
-      slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: false },
-    })
-    await renderOnFirstStep()
+      fireEvent.change(screen.getByLabelText(/Slack App Name/), {
+        target: { value: 'Support Bot' },
+      })
+      const spec = await savedSpec('slack-channel')
 
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
-    // The page opened on the Telegram tab: the Slack panel is not rendered at all.
-    expect(
-      screen.getByRole('button', { name: 'Telegram reply behavior', hidden: true })
-    ).toBeInTheDocument()
-    expect(
-      screen.queryByRole('button', { name: 'Slack reply behavior', hidden: true })
-    ).not.toBeInTheDocument()
-  })
+      // Exact object: the edited handle is the witness that this is the saved
+      // draft, and the option is present only when it was stored.
+      expect(spec.slackSettings).toEqual({
+        botHandle: 'Support Bot',
+        replyInThreads: false,
+        ...storedOption(stored),
+      })
+    }
+  )
 
-  it('edit a Telegram channel that carries a stale Slack label: no warning', async () => {
-    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
-    await renderOnFirstStep()
+  it.each([{ stored: true }, { stored: false }, { stored: undefined }])(
+    'Teams: a stored reply option of $stored survives an unrelated save unchanged',
+    async ({ stored }) => {
+      mockChannel('teams-channel', {
+        credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
+        teamsSettings: {
+          appName: 'evenfire',
+          appId: TEAMS_APP_ID,
+          tenantId: TEAMS_TENANT_ID,
+          ...storedOption(stored),
+        },
+      })
+      await renderLoadedPage()
 
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+      // Witness: the Teams panel is rendered, with no reply behavior control.
+      expect(screen.getByLabelText(/^Name/)).toHaveValue('evenfire')
+      expect(screen.queryByRole('button', { name: 'Reply behavior' })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
-    selectProvider('Slack')
-    // Witness: the page rendered the draft, and the label filled the App Name field.
-    expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Evenfire')
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
-    )
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-  })
+      fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'evenfire-two' } })
+      const spec = await savedSpec('teams-channel')
+
+      expect(spec.teamsSettings).toEqual({
+        appName: 'evenfire-two',
+        appId: TEAMS_APP_ID,
+        tenantId: TEAMS_TENANT_ID,
+        ...storedOption(stored),
+      })
+    }
+  )
 })
 
 describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () => {
