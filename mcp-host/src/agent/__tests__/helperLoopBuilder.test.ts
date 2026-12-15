@@ -41,7 +41,13 @@ import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { SpilloverStorage } from '../../core/spillover'
 import type { TokenCounter } from '../../core/tokenizer/tokenCounter'
 import { FileWriteTool } from '../../core/tools/fileWrite'
-import { type ChatMessage, type Conversation, FinishReason, type ToolCall } from '../../core/types'
+import {
+  type Attachment,
+  type ChatMessage,
+  type Conversation,
+  FinishReason,
+  type ToolCall,
+} from '../../core/types'
 import { type GfscProducer, gfscProducer } from '../../internalTools/__tests__/gfscProducer'
 import { GFS_CREATE_FILE_FROM_WORKSPACE_TOOL } from '../../internalTools/gfs'
 import { GfsDownloadStore } from '../../internalTools/gfsDownloadStore'
@@ -578,6 +584,42 @@ describe('buildHelperLoop over the parent executor', () => {
     // The parent's own chain does consume it: the same call is its one-shot.
     expect(parent.loopController.beforeTool('http_request', params, 'call-1')).toBe('proceed')
     expect(conversation.pending_approval).toBeUndefined()
+  })
+
+  it('helper attachments collect into the helper files, never the parent reply', async () => {
+    const { parent, ctx, executor } = await setup()
+    const loop = await buildHelperLoop(ctx, spec())
+    const completed = (executor as unknown as { completedAttachments: Attachment[] })
+      .completedAttachments
+    const attachment: Attachment = {
+      id: 'generated-1',
+      kind: 'file',
+      mimeType: 'text/markdown',
+      encoding: 'base64',
+      dataBase64: Buffer.from('# Report').toString('base64'),
+      filename: 'h1-report.md',
+    }
+
+    loop.config.onAttachments!([attachment])
+    expect(loop.files).toEqual([attachment])
+    expect(completed).toEqual([])
+    // The parent's own collector is the parent reply's.
+    parent.onAttachments!([attachment])
+    expect(completed).toEqual([attachment])
+  })
+
+  it('each helper iteration consumes the parent iteration budget and is counted', async () => {
+    const { ctx, executor } = await setup({ respond: oneToolThenAnswer('system_info', {}) })
+    const budget = (executor as unknown as { executionBudget: { remainingIterations: number } })
+      .executionBudget
+    const before = budget.remainingIterations
+    const loop = await buildHelperLoop(ctx, spec())
+    expect(loop.iterationsUsed()).toBe(0)
+
+    const result = await runToolUseLoop(loop.config, loop.initialMessages)
+    expect(result.type).toBe('response')
+    expect(loop.iterationsUsed()).toBe(2)
+    expect(budget.remainingIterations).toBe(before - 2)
   })
 
   it('a Host secret in a helper tool output is redacted in the helper next model request', async () => {
