@@ -26,6 +26,19 @@ import {
 } from './limits'
 import { helperNeedsApprovalTotal, helperRunningSeconds, helpersTotal } from './metrics'
 
+/** Fixed set, so the metric label stays bounded. */
+export type HelperSurface = 'desktop' | 'slack' | 'teams' | 'telegram' | 'email' | 'cli' | 'other'
+
+const SURFACES: ReadonlySet<string> = new Set(['slack', 'teams', 'telegram', 'email', 'cli'])
+
+/** The metric surface of a channel type: `rpc` is the desktop, an unknown type is `other`. */
+export function helperSurface(channelType: string | undefined): HelperSurface {
+  if (channelType === 'rpc') return 'desktop'
+  return channelType !== undefined && SURFACES.has(channelType)
+    ? (channelType as HelperSurface)
+    : 'other'
+}
+
 export interface HelperRunInput {
   label: string
   /** The parent's abort signal. */
@@ -33,7 +46,7 @@ export interface HelperRunInput {
   /** Aborts when the helper's own running time is over. */
   timeoutSignal: AbortSignal
   safety: Safety
-  metrics: { mode: ApprovalMode; surface: string }
+  metrics: { mode: ApprovalMode; surface: HelperSurface }
   /** Id used in logs. Defaults to the label. */
   helperKey?: string
 }

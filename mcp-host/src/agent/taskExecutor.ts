@@ -19,6 +19,7 @@ import { CompositeToolRegistry, McpToolRegistryAdapter } from '../core/adapters/
 import {
   type ApprovalConfigSnapshot,
   type ApprovalMode,
+  effectiveApprovalMode,
   readChannelCap,
   readModeCeiling,
   requestedApprovalMode,
@@ -194,6 +195,8 @@ import { sessionChannelIdFor } from '../session/types'
 import type { HelperCapacity } from '../subAgents/capacity'
 import type { SubAgentsConfig } from '../subAgents/config'
 import type { HelperModelGate } from '../subAgents/modelGate'
+import { helperSurface, runHelper } from '../subAgents/runHelper'
+import { SpawnAgentTool } from '../subAgents/spawnAgentTool'
 import { HelperFileWriteGuard, HelperGeneratorNaming } from '../subAgents/toolPolicy'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
@@ -219,6 +222,7 @@ import {
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
+import { buildHelperLoop } from './helperLoopBuilder'
 import type {
   HelperLoopContext,
   HelperRegistryOptions,
@@ -3271,6 +3275,67 @@ export class TaskExecutor {
   }
 
   /**
+   * The helper spawn tool, on interactive channel turns with the Host switch
+   * on. The tool reads the switch again on every call, so a Host edit that
+   * turns it off stops new spawns without a new registry.
+   */
+  private registerSpawnAgentTool(registry: ToolRegistry): void {
+    const subAgents = this.deps.subAgentsProvider
+    if (!subAgents?.().enabled || this.task.source !== 'channel') return
+    const capacity = this.deps.helperCapacity
+    if (!capacity) {
+      // A per-executor counter would drop the Host-wide bound on running helpers.
+      logger.warn(
+        { taskId: this.taskId },
+        'Helpers are enabled but the Host helper capacity is not wired; spawn_agent not registered'
+      )
+      return
+    }
+    const safety = new BasicSafety(this.deps.secretEntriesProvider)
+    registry.register(
+      new SpawnAgentTool({
+        config: subAgents,
+        interactive: this.task.source === 'channel',
+        capacity,
+        safety,
+        parentIterationsLeft: () => this.executionBudget.remainingIterations,
+        startHelper: async (task, helperKey, signals) => {
+          const context = this.helperLoopContext()
+          const loop = await buildHelperLoop(context, {
+            helperKey,
+            index: task.index,
+            task: task.task,
+            context: task.context,
+            signal: signals.signal,
+          })
+          return runHelper(
+            {
+              label: task.label,
+              helperKey,
+              signal: signals.signal,
+              timeoutSignal: signals.timeoutSignal,
+              safety,
+              metrics: {
+                mode: this.helperMetricsMode(),
+                surface: helperSurface(this.task.sourceMessage?.channelType),
+              },
+            },
+            loop
+          )
+        },
+      })
+    )
+  }
+
+  /** The parent's effective approval mode now, as the tool policy computes it. */
+  private helperMetricsMode(): ApprovalMode {
+    const conversation = this.conversation
+    if (!this.approvalModeApplies() || !conversation) return 'allow_all'
+    const inputs = this.approvalModeInputs(conversation)
+    return effectiveApprovalMode(inputs.storedMode(), inputs.ceiling(), inputs.channelCap())
+  }
+
+  /**
    * Without `opts`, the parent's registry (memoised by `buildToolRegistry`).
    * With `opts`, a fresh, unmemoised helper registry from the same inputs: the
    * name filter and a per-helper read ledger on the native registry, no MCP
@@ -3380,6 +3445,7 @@ export class TaskExecutor {
     if (opts) {
       wrapHelperNativeTools(nativeRegistry, opts.fileNamePrefix)
     } else {
+      this.registerSpawnAgentTool(nativeRegistry)
       // Eagerly open this caller's remote OAuth partitions before the catalog is
       // read, so grant-backed tools exist in the very first turn instead of after a
       // failed lazy call. Best-effort: a failure here must never invalidate the

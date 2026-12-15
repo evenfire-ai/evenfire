@@ -45,6 +45,7 @@ import {
   Tool,
   ToolRegistry,
 } from '../interfaces'
+import { SPAWN_AGENT_TOOL_NAME } from '../orchestration/toolUseLoopMessages'
 import { BasicSafety } from '../safety/safety'
 import type { SessionSearchService } from '../sessionSearch'
 import type { SpilloverStorage } from '../spillover'
@@ -725,7 +726,9 @@ export class NativeToolRegistry implements ToolRegistry {
  * Native tool names an approval config may name (`tools.<name>`): the tools a
  * registry built from `config` alone registers, plus `git_read`, which a task
  * registers only when the probe passed and its roots are equal, plus the GFS
- * uploads whenever the inline write is there. A task registers the uploads
+ * uploads whenever the inline write is there, plus `clerum__spawn_agent`, which
+ * an interactive channel task registers only with the Host helper switch on.
+ * A task registers the uploads
  * only with the Host's GFS store and the caller's roots and secrets, so on a
  * Host without the store they are named here and never registered: an
  * override on them is not flagged there, and has nothing to apply to.
@@ -735,5 +738,5 @@ export function knownNativeToolNames(config: NativeToolConfig): Set<string> {
   const uploads = names.includes('clerum__gfs_write')
     ? [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, GFS_WRITE_FROM_WORKSPACE_TOOL]
     : []
-  return new Set([...names, GIT_READ_TOOL_NAME, ...uploads])
+  return new Set([...names, GIT_READ_TOOL_NAME, SPAWN_AGENT_TOOL_NAME, ...uploads])
 }
