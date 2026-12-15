@@ -454,6 +454,7 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower. |
 | [Approval writes through control-api](#approval-writes-through-control-api) | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422. |
+| [Control UI approval settings rollout order](#control-ui-approval-settings-rollout-order) | You upgrade to the release with the **Modes and channels** card on the Approvals tab. Roll control-api before control-ui, and apply the Host CRD first. |
 
 #### Snippet runner Node permissions
 
@@ -987,3 +988,24 @@ through control-api:
   readable field gets that answer too, with one entry naming `spec`; any
   other 400 is passed through as before. A Host write that does not change
   `spec.approval` is sent as before.
+
+### Control UI approval settings rollout order
+
+The release that brings the **Modes and channels** card to the agent's
+**Approvals** tab rolls control-api before control-ui:
+
+1. Apply the Host CRD first (see [General order](#general-order)).
+2. Roll control-api.
+3. Roll control-ui.
+
+control-api applies the strict field validation that refuses an approval
+change the cluster's Host CRD cannot store (see
+[Approval writes through control-api](#approval-writes-through-control-api)).
+A newer control-ui in front of an older control-api does not get that
+refusal. On a cluster whose Host CRD is also older (it does not declare
+`modeCeiling`), **Set to Manual now** on an agent with no `spec.approval` can
+then leave an empty `spec.approval`, which replaces the cluster default for
+that agent. The button removes such a block again when it can, and otherwise
+shows the command that removes it (see
+[Set to Manual now](../how-to/configure-approvals.md#set-to-manual-now)). The
+same holds while control-api is rolled back alone.

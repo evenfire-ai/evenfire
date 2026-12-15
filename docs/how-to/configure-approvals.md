@@ -307,13 +307,21 @@ that channel block sets `enabled: false`. Every other messaging session runs
 as `manual`, whatever it stored and whenever it stored it. Desktop sessions are never affected. An
 entry must equal the ID the channel reports:
 
-- Telegram: the Telegram user ID.
-- Slack: the Slack user ID.
+- Telegram: the numeric Telegram user ID, not the `@` username. A
+  CommunicationChannel that filters Telegram senders lists the same IDs in
+  `spec.telegram[].userIds`.
+- Slack: the Slack user ID, the member ID that starts with `U` or `W`. When a
+  person confirms a Slack conversation, control-api adds their ID to the
+  CommunicationChannel's `spec.slack[].userIds` (see
+  [Connect Slack](connect-slack.md)).
 - Microsoft Teams: the `from.id` of the Bot Framework activity. Under
   `designated_approvers`, a Host with no `teams.approvers` list runs every
   Teams session as `manual`.
 - Email: the From address, compared case-sensitively, so
   `Ana@example.com` and `ana@example.com` are different entries.
+
+In Control UI these are the **Listed people** of the **Modes and channels**
+card (see [Option C](#modes-and-channels)). Each entry is stored as typed.
 
 On email, a refused raise leaves the stored mode unchanged, and the reply says why;
 lowering the mode is always allowed. The reply's effective mode includes the
@@ -499,28 +507,13 @@ Open the agent in Control UI and choose the **Approvals** tab, between
 **Access** and **Advanced** (`/agents/<name>/approval-settings`; the older
 `/agents/<name>/approvals` link redirects there). It does three things.
 
-- **Reads every approval setting.** The highest mode and what it lets run
-  (on an agent that stores none, per channel: Manual for Desktop and email,
-  Allow all for Telegram, Slack and Teams up to each channel's cap), the shell
-  judge (shown in Auto and Allow all), which channels may run above Manual
-  (Telegram, Slack and Teams do not change modes: they run at Allow all unless
-  the highest mode or that switch caps them; email may store a higher mode
-  only with its switch on),
-  who can run above Manual from a channel (the policy and, under **Only listed
-  people**, the people listed for each channel type, or **Blocked for
-  listed people** where that type stores `enabled: false`), and the per-tool
-  overrides. mcp-host reads a channel's `approvers` and `enabled` under that
-  policy only, so under any other one the page shows a single **Listed
-  people** row saying they are not used. Neither decides who answers an
-  approval card. The channel rows are the
-  agent's settings for each channel type, whether or not it has that channel
-  connected. Under **Only listed people**, approver IDs and email addresses
-  show on this page, which any admin who can open the agent can read. The
-  mode, channel and approver sections are read-only. Change
-  them on the Host as described in [Approval modes](#approval-modes); the
-  tab's **How approvals work** link points there.
+- **Shows and changes the approval settings** in the **Modes and channels**
+  card: the highest mode and what it lets run, the shell judge (shown in Auto
+  and Allow all), who can run above Manual from a channel, each channel
+  type's switch and listed people, and the mode each kind of chat runs at as
+  a result. The card is described next.
 - **Lowers the ceiling with one button.** **Set to Manual now** is the off
-  switch, described next.
+  switch, described after the card.
 - **Edits per-tool overrides.** Each native tool is **Default / Required /
   Skip**. A change that loosens approval (a tool set to Skip, or Required put
   back to Default on a tool whose default is Skip, among others) lists each
@@ -537,6 +530,128 @@ pointer to the **Approvals** tab. The Overview, Model and guardrails saves on
 the agent page read the Host's version first and refuse to save without one
 (the page says "Reload the page to save").
 
+### Modes and channels
+
+The card shows the agent's approval settings, and **Edit** changes them. It
+writes `modeCeiling`, `defaultPolicy`, and each channel type's
+`allowModeChange` and `approvers` on the Host. It removes a channel's
+`enabled` only through **Unblock** (below), and it never writes `tools` or
+`shellClassifierModel`. These are the agent's settings for each channel type,
+whether or not it has that channel connected. The tab's **How approvals work**
+link points to [Approval modes](#approval-modes), which explains each setting.
+
+**Highest mode** has four choices:
+
+- **Manual**, **Auto** and **Allow all** store `modeCeiling`. In the edit view
+  each shows one line, and **Details** shows its full description; Auto's adds
+  that `git_read` runs with no card when it returns only names and metadata.
+- **Allow all in Telegram, Slack and Teams only** removes `modeCeiling`.
+  Telegram, Slack and Teams sessions then run at Allow all, up to each
+  channel's cap, and Desktop and email sessions stay at Manual (see
+  [Ceiling](#ceiling)). The card shows this choice for a block with no
+  `modeCeiling`, and for an agent with no approval settings of its own.
+
+**Who can run above Manual from a channel** writes `defaultPolicy`:
+**Everyone** is `channel_users`, **Only listed people** is
+`designated_approvers`, and **Nobody (Desktop only)** is `cli_only`. A stored
+value that is none of the three shows
+'Unknown policy "<value>": nobody (Desktop only). Choose a policy to save.',
+with no choice selected. The policy and the listed people decide whose
+Telegram, Slack, Teams and email sessions run above Manual, and how a
+channel's approval card is worded. Under **Nobody (Desktop only)** every
+Telegram, Slack, Teams and email chat runs at Manual. Desktop is never
+limited by the policy.
+
+**May run above Manual** is one switch per channel type, which writes
+`channels.<type>.allowModeChange`. For Telegram, Slack and Teams, on runs
+chats at the highest mode, for the people the policy allows, and off keeps
+them at Manual. For email, on lets a sender raise their own chat by sending
+`approval-mode auto` or `approval-mode allow-all`, up to the highest mode.
+
+**Listed people** shows only while **Only listed people** is chosen. Each
+channel type has a box with one ID per line, which writes
+`channels.<type>.approvers`; [Approver policy](#approver-policy) says which ID
+each channel uses, and the card's **How to find these IDs** link points there.
+Blank lines are dropped, and every other entry is stored as typed. An entry
+with a space or an invisible character, and an entry listed twice, keep
+**Save** disabled. An entry that does not look like the channel's ID form gets
+a hint and is saved as typed. Only a list you changed is checked; a list
+hidden by a change of policy keeps what you typed and is saved as it is.
+Listed people's IDs and email addresses show on this page, which any admin
+who can open the agent can read. The Host stores them, in
+`spec.approval.channels.<type>.approvers`. The `host_approval_changed` line
+records only how many were added and removed for each channel (see
+[The audit line](#the-audit-line-and-its-retention)); their history is in the
+Kubernetes API server's audit log, where your cluster keeps one.
+
+A channel type whose block stores `enabled: false`, which is set outside this
+page, shows under **Only listed people**: "Blocked for listed people. Set
+outside this page: the people listed here stay at Manual." **Unblock**
+removes `enabled` from your draft, and the row then reads "Unblocked. Save to
+apply." The card never sets `enabled: false`.
+
+**Result** has one line for each kind of chat, and follows every change of
+the draft:
+
+- **Desktop** stands for every session over the RPC channel: the Desktop app
+  and the API clients of members with access to the agent. It reads "Each
+  chat runs at the mode its user chose, up to <mode>".
+- **Telegram**, **Slack** and **Teams** read "<mode> for everyone", or
+  "<mode> for <n> listed people, Manual for everyone else".
+- **Email** reads "Manual, until a sender raises their own chat by command
+  (up to <mode>). Earlier raises apply again.", or the same with "one of <n>
+  listed people" as the sender.
+- A line at Manual says why, with the first reason that applies: the highest
+  mode is Manual (or keeps Desktop and email at Manual), its **May run above
+  Manual** switch is off, the policy is **Nobody (Desktop only)** or a stored
+  value the card does not know, its listed people are blocked, or no one is
+  listed.
+
+In the read view, under **Only listed people**, each channel's line is
+followed by "Listed: <IDs>". A Desktop or email chat keeps the mode it chose
+when a change lowers it, so a chat that chose a higher mode earlier runs at it
+again as soon as the settings allow it.
+
+**Saving.** A change that lets some chat run at a higher mode opens **Confirm
+looser approval**. It lists each kind of chat that rises, with its **Now** and
+**After save** lines, the IDs added to a list, and the description of each
+mode a chat newly reaches; when the Desktop or email line rises it adds
+"Chats that chose a higher mode earlier go back to it at once, up to
+<mode>." Nothing is sent until you choose **Save these changes**. A change
+that raises nothing saves with no dialog.
+
+The save reads the Host again and writes only the settings you changed, with
+the version it read. If one of the card's settings changed since you pressed
+**Edit**, nothing is saved and the card says so; **Cancel** shows the latest
+values. A save that raises something also needs the agent's spec to be
+unchanged since **Edit**. If anything changed it, **Set to Manual now**
+included, nothing is saved and the dialog shows again with the new lines, for
+you to confirm. With an active Telegram, Slack or Teams channel, a save that
+lowers those chats is stored, and the card shows a notice that they will show
+approval cards again (see [Kill switch](#kill-switch)).
+
+**On an agent with no approval settings of its own** no policy is chosen, and
+the group reads "Set by the cluster default (not shown here). Choose one to
+save." Until you choose one, the Telegram, Slack and Teams lines read "<mode>
+for anyone the cluster default allows (not shown here)". The first save
+always shows the dialog, because the cluster default it replaces cannot be
+read and may have been stricter: each of Telegram, Slack and Teams that will
+run above Manual for anyone is listed with "Depends on the cluster default
+(not shown here)" under **Now**, and the dialog says
+that per-tool overrides the cluster default set no longer apply. Copy a
+stricter `CLERUM_APPROVAL_CONFIG` into the Host first (see
+[Other things to know](#other-things-to-know)).
+
+**Known limit: a raise from Manual elsewhere.** **Set to Manual now** waits
+for a save of this card in the same browser tab that raises something (see
+[Set to Manual now](#set-to-manual-now)). It does not wait for one in another
+browser tab or by another admin, or for one whose request this browser gave
+up on. If that card was opened while the highest mode was Manual, and the
+button then finds Manual and writes nothing, that save can still raise the
+highest mode afterwards: nothing changed on the agent in between, so it is
+accepted. Its dialog listed the raise from Manual, and the audit line records
+it. Press the button again after such a save.
+
 ### Set to Manual now
 
 The button writes `modeCeiling: manual` and nothing else in `spec`. It needs
@@ -552,7 +667,16 @@ button does not report "It was already Manual". It waits for that save and
 reads again, and writes `manual` over a raise that landed. If its 20 seconds
 end first, the page says "Manual may not hold: a save from this page was
 still in flight. Press again." A save from another browser tab or another
-admin is not waited for.
+admin is not waited for (see the known limit in
+[Modes and channels](#modes-and-channels)).
+
+When the button saves Manual, or finds it, while the card on the same page is
+open in **Edit** and not saving, the card's highest mode becomes Manual, and
+the card says "Highest mode was set to Manual just now." (or "Highest mode is
+Manual."). The rest of your draft stays. A card save that is running when you press the
+button and raises something stops: '"Set to Manual now" was pressed while
+this save ran, so nothing was saved. Your draft is kept. Check the result
+above, then save again.'
 
 On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
 Allow all, so the button writes there too: it creates the approval block
@@ -564,8 +688,9 @@ channel" is now "Everyone". Review both before you raise the highest mode
 again. To keep the cluster default's `defaultPolicy`, `channels` and `tools`
 for this agent, set them on the Host (see [Dev mode](#dev-mode-no-cluster)).
 
-If the button fails on such a Host, the page shows this command, which
-creates the same block:
+If the button fails and its last read found no `spec.approval`, the page
+shows this command, which creates the same block, except after the older-CRD
+failures in the known limit below:
 
 ```bash
 kubectl -n <namespace> patch host <name> --type=merge \
@@ -579,7 +704,7 @@ empty `spec.approval`, which replaces the cluster default for this agent and
 sets no ceiling. On that CRD Desktop and email sessions already read Manual:
 the v0.12.1 mcp-host has no approval modes, and a current mcp-host reads an
 absent ceiling as `manual` for them. Apply the current Host CRD before you run
-the command.
+the command. The page says so in one line under the command.
 
 When it writes, it sends the Host with the version it just read, and retries on a version
 conflict, a 429, a server error or no answer, starting no new attempt more
@@ -629,8 +754,12 @@ kubectl -n <namespace> patch host <name> --type=json \
 ```
 
 The patch needs `spec.approval` to exist, and sets `modeCeiling` whether or not
-the block already has one. On a Host without `spec.approval` use the merge
-patch above.
+the block already has one. The page shows it when its last read found
+`spec.approval`, including a block another writer created while the button
+ran, and the merge patch above when that read found none. If the JSON patch
+fails because the block is gone, run the merge patch above: it creates the
+block, and on a Host that has one it sets only `modeCeiling` and keeps the
+rest.
 
 **Known limit: a Host CRD rolled back.** After a rollback to a Host CRD without
 `modeCeiling`, control-api refuses the switch's write (see
@@ -643,17 +772,44 @@ every chat at Manual.', and shows no command: on that CRD the command stores
 nothing either. On a Host with no `spec.approval` no block is created, so the
 cluster default keeps applying. A per-tool
 save that control-api refuses the same way shows the older-CRD message, with
-the fields it names, and keeps your draft. An API server that ignores strict
-field validation drops the ceiling instead. On a Host with its own approval
-settings the page then says "This cluster's Host schema is older than this
-Control UI and did not store: modeCeiling." with the command. On a Host with
-no `spec.approval` the drop leaves an empty block, which replaces the cluster
-default: the button reads the Host again and removes that block with a
-versioned write, tried again only after a conflict that only a status change
-caused, then shows the older-CRD message above. If it cannot remove
-it, the page says the agent may now have empty approval settings of its own
-and shows the command that removes them. Upgrade the CRD again, then set the
-ceiling.
+the fields it names, and keeps your draft.
+
+Strict field validation is control-api's. Where it is not applied, the API
+server drops the ceiling instead: an API server that ignores strict field
+validation, or a control-api older than this Control UI (Control UI rolled
+out first, or control-api rolled back alone; see the
+[upgrade note](../deploy/releases-and-upgrades.md#control-ui-approval-settings-rollout-order)).
+On a Host with its own approval settings the page then says "This cluster's
+Host schema is older than this Control UI and did not store: modeCeiling."
+with the command. On a Host with no `spec.approval` the drop leaves an empty
+block, `spec.approval: {}`, which replaces the cluster default. The button
+then reads the Host again and removes that block with a versioned write, but
+only while the block is still empty and nothing else changed the agent's
+spec since its own write. After a conflict it tries again only while that
+still holds. It then fails with the older-CRD message above. A block that
+holds anything is never removed. If the button cannot remove the empty
+block, the page says:
+
+> Manual was not saved. This cluster's Host schema is older than this Control
+> UI and did not store the highest mode. The agent may now have empty
+> approval settings of its own, which replace the cluster default, and
+> Control UI could not remove them: <error>
+
+It then shows "To remove the empty approval settings and go back to the
+cluster default, run:", this command, and "Reload this page first: if the
+agent shows no approval settings of its own, there is nothing to remove."
+
+```bash
+kubectl -n <namespace> patch host <name> --type=json \
+  -p '[{"op":"remove","path":"/spec/approval"}]'
+```
+
+The removal cannot tell an empty block another writer stored at the same
+moment from its own; removing that one leaves the agent as it was when you
+pressed the button. If the page showed the older-CRD message after a request
+that got no answer, reload it: control-api can still apply that request
+later and leave the empty block, and the page then shows the agent with
+approval settings of its own. Upgrade the CRD again, then set the ceiling.
 
 ### Other things to know
 
@@ -663,9 +819,12 @@ ceiling.
   agent runs Desktop and email sessions at Manual and Telegram, Slack and
   Teams sessions at Allow all. **Set to Manual now** writes
   `{ modeCeiling: manual }` as the agent's own block, which replaces the
-  cluster default. It shows the merge patch above only when that write
-  fails, and no command when an older Host CRD refuses it (see the known
-  limit above). Its first per-tool save asks you to pick who can
+  cluster default. Only when that write fails does it show a command: the
+  one that fits its last read (see [Set to Manual now](#set-to-manual-now)),
+  none when an older Host CRD refuses it, and the removal command when empty
+  settings may remain (see the known limit there). The card's first save
+  asks for a policy (see [Modes and channels](#modes-and-channels)). The
+  first per-tool save asks you to pick who can
   run above Manual from a channel ("Everyone" or "Nobody (Desktop
   only)") and writes that `defaultPolicy` with the tools. With an active
   Telegram, Slack or Teams channel, choosing "Nobody (Desktop only)" saves,
