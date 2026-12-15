@@ -647,7 +647,14 @@ export function createAdminResourcesRouter(
         hostName,
         AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
       )
-    } catch {
+    } catch (err) {
+      // The warning helper later sees only the stand-in error thrown under the
+      // lock. Keep the list's own failure here so a timeout and an apiserver
+      // error stay distinguishable.
+      log.warn(
+        { err, host: hostName, event: 'host_approval_channel_lookup_failed' },
+        'CommunicationChannel list failed before the model lock'
+      )
       return 'unchecked'
     }
   }

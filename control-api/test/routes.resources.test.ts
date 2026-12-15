@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from 'express'
 import { lookup } from 'node:dns/promises'
 import request from 'supertest'
 import { config } from '../src/config.js'
-import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sConflictError, ResourceService } from '../src/services/resourceService.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { MockGateway } from './mockGateway.js'
@@ -1487,6 +1487,35 @@ describe('routes/resources', () => {
         ['communicationchannels', config.communicationChannelsNamespace],
       ])
       expect(hostWrites(update)).toHaveLength(1)
+    })
+
+    it('logs the channel list error when an update stores an unchecked warning', async () => {
+      const gateway = new FailingChannelListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list-log' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list-log')
+      gateway.failChannelList = true
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        const updated = await versionedPut(app, gateway, 'agent-list-log', {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual' },
+        })
+        expect(updated.body.warnings).toEqual([channelsUncheckedWarning])
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'host_approval_channel_lookup_failed',
+            host: 'agent-list-log',
+            err: expect.objectContaining({ message: 'communicationchannels list failed' }),
+          }),
+          'CommunicationChannel list failed before the model lock'
+        )
+      } finally {
+        warn.mockRestore()
+      }
     })
 
     it("U11 a failed channel list stores a capping write with approval_channels_unchecked on each change's field, on update and on create", async () => {
