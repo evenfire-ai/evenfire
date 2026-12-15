@@ -1,0 +1,157 @@
+import React from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { UserApprovalMediumsPanel } from '../UserApprovalMediumsPanel'
+
+const mocks = vi.hoisted(() => ({
+  apiGet: vi.fn(),
+  apiSend: vi.fn(),
+  confirm: vi.fn(),
+  showToast: vi.fn(),
+}))
+
+vi.mock('../../lib/api', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../lib/api')>()
+  return { ...actual, apiGet: mocks.apiGet, apiSend: mocks.apiSend }
+})
+
+vi.mock('../ConfirmDialog', () => ({
+  useConfirmDialog: () => ({ confirm: mocks.confirm, confirmDialog: null }),
+}))
+
+vi.mock('../Toast', () => ({
+  useToast: () => ({ showToast: mocks.showToast }),
+}))
+
+const USER_ID = 'user-fixture-1'
+const LIST_PATH = `/api/v1/admin/users/${USER_ID}/workflow-approval-mediums`
+const SECTION_TITLE = 'Identities without a conversation'
+
+const slackIdentity = {
+  id: '00000000-0000-4000-8000-000000000001',
+  medium: 'slack' as const,
+  providerWorkspaceId: 'TFIXTURE01',
+  createdAt: '2026-01-02T10:00:00.000Z',
+}
+const teamsIdentity = {
+  id: '00000000-0000-4000-8000-000000000002',
+  medium: 'teams' as const,
+  providerWorkspaceId: 'tenant-fixture-1',
+  createdAt: '2026-02-03T10:00:00.000Z',
+}
+
+function renderPanel() {
+  return render(
+    <UserApprovalMediumsPanel userId={USER_ID} legacySlackHandles={[]} legacyTelegramIds={[]} />
+  )
+}
+
+function rowOf(workspaceId: string): HTMLElement {
+  const row = screen.getByText(workspaceId).closest('tr')
+  if (!row) throw new Error(`no table row for workspace ${workspaceId}`)
+  return row
+}
+
+afterEach(cleanup)
+
+describe('UserApprovalMediumsPanel identities without a conversation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('lists each identity with its medium, workspace and creation date', async () => {
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity, teamsIdentity] })
+
+    renderPanel()
+
+    expect(await screen.findByText(SECTION_TITLE)).toBeInTheDocument()
+    expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
+    for (const identity of [slackIdentity, teamsIdentity]) {
+      const row = within(rowOf(identity.providerWorkspaceId))
+      expect(row.getByText(identity.medium)).toBeInTheDocument()
+      expect(row.getByText(new Date(identity.createdAt).toLocaleDateString())).toBeInTheDocument()
+      expect(
+        row.getByRole('button', {
+          name: `Remove ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`,
+        })
+      ).toHaveTextContent('Remove')
+    }
+  })
+
+  it('removes an identity through the identity delete of the user in the path and reloads', async () => {
+    mocks.apiGet
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, teamsIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [teamsIdentity] })
+    mocks.apiSend.mockResolvedValue(undefined)
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: `Remove slack identity in workspace ${slackIdentity.providerWorkspaceId}`,
+      })
+    )
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    expect(mocks.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Remove Identity', confirmLabel: 'Remove', tone: 'danger' })
+    )
+    expect(mocks.apiSend).toHaveBeenCalledTimes(1)
+    expect(mocks.apiSend).toHaveBeenCalledWith(
+      'DELETE',
+      `${LIST_PATH}/identities/${slackIdentity.id}`,
+      {}
+    )
+    await waitFor(() =>
+      expect(screen.queryByText(slackIdentity.providerWorkspaceId)).not.toBeInTheDocument()
+    )
+    expect(screen.getByText(teamsIdentity.providerWorkspaceId)).toBeInTheDocument()
+    expect(mocks.showToast).toHaveBeenCalledWith('Identity removed.', { tone: 'success' })
+  })
+
+  it('sends no delete when the confirmation is declined', async () => {
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity] })
+    mocks.confirm.mockResolvedValue(false)
+
+    renderPanel()
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: `Remove slack identity in workspace ${slackIdentity.providerWorkspaceId}`,
+      })
+    )
+
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+    expect(mocks.apiSend).not.toHaveBeenCalled()
+    expect(mocks.apiGet).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+  })
+
+  it('shows the error of a refused delete and keeps the identity listed', async () => {
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity] })
+    mocks.apiSend.mockRejectedValue(new Error('Identity removal refused'))
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: `Remove slack identity in workspace ${slackIdentity.providerWorkspaceId}`,
+      })
+    )
+
+    expect(await screen.findByText('Identity removal refused')).toBeInTheDocument()
+    expect(mocks.apiSend).toHaveBeenCalledTimes(1)
+    expect(mocks.apiGet).toHaveBeenCalledTimes(1)
+    expect(mocks.showToast).not.toHaveBeenCalled()
+    expect(screen.getByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+  })
+
+  it('renders no identities section when the list has none', async () => {
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [] })
+
+    renderPanel()
+
+    expect(await screen.findByText('No verified approval DMs yet.')).toBeInTheDocument()
+    expect(mocks.apiGet).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(SECTION_TITLE)).not.toBeInTheDocument()
+  })
+})

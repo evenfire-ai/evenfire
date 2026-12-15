@@ -1,10 +1,13 @@
 'use client'
 
 import React, { useCallback, useEffect, useState } from 'react'
+import { DataTable, TableViewport } from '@clerum/frontend-components'
 import {
+  type ExternalChannelIdentityWithoutConversation,
   type WorkflowApprovalMediumAccount,
   getAdminUserWorkflowApprovalMediums,
   preferAdminUserWorkflowApprovalMedium,
+  removeAdminUserExternalChannelIdentity,
   revokeAdminUserWorkflowApprovalMedium,
 } from '../lib/workflowApprovalMediums'
 import { useConfirmDialog } from './ConfirmDialog'
@@ -29,6 +32,7 @@ export function UserApprovalMediumsPanel({
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
   const [items, setItems] = useState<WorkflowApprovalMediumAccount[]>([])
+  const [identities, setIdentities] = useState<ExternalChannelIdentityWithoutConversation[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -39,6 +43,7 @@ export function UserApprovalMediumsPanel({
     try {
       const media = await getAdminUserWorkflowApprovalMediums(userId)
       setItems(media.items ?? [])
+      setIdentities(media.identities ?? [])
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
     } finally {
@@ -96,6 +101,28 @@ export function UserApprovalMediumsPanel({
     }
   }
 
+  async function removeIdentity(identity: ExternalChannelIdentityWithoutConversation) {
+    const shouldRemove = await confirm({
+      title: 'Remove Identity',
+      message: `Remove the ${identity.medium} identity in workspace ${identity.providerWorkspaceId}?`,
+      confirmLabel: 'Remove',
+      tone: 'danger',
+    })
+    if (!shouldRemove) return
+
+    setBusy(true)
+    setError('')
+    try {
+      await removeAdminUserExternalChannelIdentity(userId, identity.id)
+      await load()
+      showToast('Identity removed.', { tone: 'success' })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to remove identity')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="cu-form-stack">
       <div>
@@ -123,6 +150,46 @@ export function UserApprovalMediumsPanel({
         onPrefer={accountId => void prefer(accountId)}
         onRevoke={accountId => void revoke(accountId)}
       />
+
+      {identities.length > 0 && (
+        <div>
+          <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
+            Identities without a conversation
+          </p>
+          <TableViewport className="cu-table-wrap">
+            <DataTable className="eft-table cu-table">
+              <thead>
+                <tr>
+                  <th>Medium</th>
+                  <th>Workspace</th>
+                  <th>Created</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {identities.map(identity => (
+                  <tr key={identity.id}>
+                    <td>{identity.medium}</td>
+                    <td>{identity.providerWorkspaceId}</td>
+                    <td>{new Date(identity.createdAt).toLocaleDateString()}</td>
+                    <td className="cu-table__cell-actions">
+                      <button
+                        type="button"
+                        className="cu-btn cu-btn--ghost cu-btn--sm"
+                        aria-label={`Remove ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`}
+                        disabled={busy}
+                        onClick={() => void removeIdentity(identity)}
+                      >
+                        Remove
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </DataTable>
+          </TableViewport>
+        </div>
+      )}
       {confirmDialog}
     </div>
   )
