@@ -252,6 +252,12 @@ const ATTACHMENTS_FAILED_TEXT = 'One or more attachments could not be delivered.
 const CRON_RESULT_RETRY_MS = 60 * 1000
 /** How long mcp-host keeps a scheduled result that nobody acknowledged. */
 const CRON_RESULT_ATTEMPT_TTL_MS = 30 * 60 * 1000
+/**
+ * How long a scheduled Slack result that posted nothing is retried without
+ * telling the channel. Well under the 30 minutes mcp-host keeps an
+ * unacknowledged result (CRON_RESULT_ATTEMPT_TTL_MS).
+ */
+const CRON_RESULT_SILENT_RETRY_MS = 10 * 60 * 1000
 /** The last delivery attempt of a scheduled result. */
 interface CronResultAttempt {
   at: number
@@ -3966,6 +3972,7 @@ export class ChannelReader {
                       logFields: { taskId },
                     }),
                     taskId,
+                    retryWhenNothingPosted: false,
                     ...(statusMessageId === undefined
                       ? {}
                       : {
@@ -4494,8 +4501,12 @@ export class ChannelReader {
    * through that channel's adapter; any other result through the adapter of its
    * runtime channel or the medium's default. One that fails is logged and tried
    * again by a later poll; the results behind it are delivered in this one. A
-   * result whose delivery returned and whose acknowledge failed is acknowledged
-   * again a minute later, and not posted again.
+   * Slack result of which nothing could be posted, with a failure a later
+   * attempt can clear, is tried again without a word for
+   * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored it, and then told with
+   * the error text. A result whose delivery returned and whose
+   * acknowledge failed is acknowledged again a minute later, and not posted
+   * again.
    */
   private async pollCronResults(): Promise<void> {
     let results: CronResult[]
@@ -4521,7 +4532,7 @@ export class ChannelReader {
         await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
       } catch (err) {
         // The delivery returned: a later poll acknowledges it again and posts nothing.
-        logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
+        logCaughtError('error', 'cron_result_ack_failed', err, { cronResultId: result.id })
         continue
       }
       this.cronResultAttempts.delete(result.id)
@@ -4534,7 +4545,9 @@ export class ChannelReader {
    * this poll makes no attempt, and true without posting when an earlier
    * attempt's delivery returned and only its acknowledge failed. Throws when
    * nothing was posted; the result is then tried again, CRON_RESULT_RETRY_MS
-   * later at the earliest.
+   * later at the earliest. On Slack, after a failure a later attempt can
+   * clear, nothing posted includes no error text for
+   * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored the result.
    */
   private async deliverCronResult(result: CronResult): Promise<boolean> {
     const now = Date.now()
@@ -4561,7 +4574,7 @@ export class ChannelReader {
     )
     switch (result.origin.channelType) {
       case 'slack':
-        await this.postSlackCronResult(adapter, result)
+        await this.postSlackCronResult(adapter, result, now)
         break
       case 'teams':
       case 'telegram':
@@ -4586,12 +4599,26 @@ export class ChannelReader {
   /**
    * Post a scheduled result on Slack: its pieces, then the attachments in one
    * send. Throws when neither a piece nor the error text reached the channel.
+   * A result younger than CRON_RESULT_SILENT_RETRY_MS (from the time mcp-host
+   * stored it) of which no piece was posted, after a failure a later attempt
+   * can clear, gets no error text and throws, so it is tried again.
    */
-  private async postSlackCronResult(adapter: ChannelAdapter, result: CronResult): Promise<void> {
+  private async postSlackCronResult(
+    adapter: ChannelAdapter,
+    result: CronResult,
+    now: number
+  ): Promise<void> {
     const { channelId } = result.origin
     const logFields = { cronResultId: result.id }
+    // `timestamp` is the time mcp-host stored the result. One that does not
+    // parse is told at once.
+    const retry = now - Date.parse(result.timestamp) < CRON_RESULT_SILENT_RETRY_MS
     const outcome = await deliverSlackAnswerOutcome(
-      { ...this.slackAnswerPosts({ adapter, channelId, logFields }), taskId: result.id },
+      {
+        ...this.slackAnswerPosts({ adapter, channelId, logFields }),
+        taskId: result.id,
+        retryWhenNothingPosted: retry,
+      },
       result.response
     )
     // 'delivered' with nothing posted is an answer with no text: nothing is missing.
@@ -4612,8 +4639,10 @@ export class ChannelReader {
 
   /**
    * Post a scheduled result on Teams or Telegram: the text as a message of its
-   * own, then the attachments. Throws only when the text was not posted. A
-   * failed attachment is told once in the conversation.
+   * own, then the attachments. On Teams a result with no text posts no text
+   * message. Throws when the send of the text fails, and, on Teams with no
+   * text, when neither the attachments nor their failure notice were posted.
+   * A failed attachment is told once in the conversation.
    */
   private async postCronResultTextFirst(
     adapter: ChannelAdapter,
@@ -4631,7 +4660,10 @@ export class ChannelReader {
       }
     }
 
-    await send(result.response)
+    // Teams posts a blank message for an empty text; Telegram posts nothing for
+    // one and still throws when it has no bot.
+    const textSent = channelType !== 'teams' || result.response.trim().length > 0
+    if (textSent) await send(result.response)
     if (!result.attachments?.length) return
     try {
       await send('', result.attachments)
@@ -4641,6 +4673,9 @@ export class ChannelReader {
         await send(ATTACHMENTS_FAILED_TEXT)
       } catch (noticeErr) {
         logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, logFields)
+        // No text of the result was posted, and the failure notice could not be
+        // posted either: the result is tried again.
+        if (!textSent) throw noticeErr
       }
     }
   }
@@ -4775,6 +4810,7 @@ export class ChannelReader {
           logFields: { messageId: msg.messageId },
         }),
         taskId: msg.messageId,
+        retryWhenNothingPosted: false,
       },
       answer
     )

@@ -1418,7 +1418,8 @@ describe('ChannelReader cron result delivery', () => {
       response: 'cron output',
       cronJobId: 'job-1',
       cronJobName: 'HN News',
-      timestamp: new Date('2026-05-28T10:00:00.000Z').toISOString(),
+      // A result as mcp-host stores it: its age decides whether a failed Slack post is told.
+      timestamp: new Date().toISOString(),
       status: 'completed' as const,
       ...overrides,
     }
@@ -1664,8 +1665,8 @@ describe('ChannelReader cron result delivery', () => {
       origin: { channelType: 'slack' as const, channelId: 'C0CRONTEST', sender: 'U0CRONTEST' },
       build: () => new SlackAdapter(),
       warnLine: '[Slack] Not connected, cannot send message',
-      // The result and then the error text.
-      attempts: 2,
+      // Only the result: no error text for a result under 10 minutes old (R1-H1).
+      attempts: 1,
       errorName: 'slack_cron_result_unposted',
     },
   ])(
@@ -1820,7 +1821,7 @@ describe('ChannelReader cron result delivery', () => {
       'cron-result-2',
     ])
     const lines = jsonErrorLines(error)
-    expect(lines.filter(line => line.msg === 'cron_poll_failed')).toEqual([
+    expect(lines.filter(line => line.msg === 'cron_result_ack_failed')).toEqual([
       expect.objectContaining({ cronResultId: 'cron-result-1' }),
     ])
     expect(lines.filter(line => line.msg === 'cron_result_deliver_failed')).toEqual([])

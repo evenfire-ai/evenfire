@@ -19,6 +19,13 @@ export interface SlackAnswerDelivery {
   uploadSnippet: (filename: string, text: string) => Promise<void>
   /** Logs the failure: its reason reaches no chat. */
   onApiError: (err: unknown, op: 'chat.update' | 'chat.postMessage' | 'files.upload') => void
+  /**
+   * True when the caller tries the whole answer again after an `'unposted'`
+   * result. A failure that leaves nothing of the answer in the conversation,
+   * with a code a later attempt can clear, then returns `'unposted'` at once
+   * and writes no error text.
+   */
+  retryWhenNothingPosted: boolean
 }
 
 export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
@@ -28,7 +35,9 @@ export interface SlackAnswerOutcome {
   /**
    * True when the conversation shows something of this delivery: at least one
    * piece was written, or the error text was. An `'error'` result can have
-   * either value.
+   * either value. With `retryWhenNothingPosted`, no error text is written
+   * when no piece was, the status message was not edited and the failure code
+   * is not permanent.
    */
   posted: boolean
 }
@@ -52,9 +61,14 @@ export async function deliverSlackAnswer(
  * piece was written. Without `edit` every piece is posted or uploaded and
  * nothing is edited.
  *
- * When a piece fails, the delivery writes the error text: as an edit while it
- * has not edited the status message, otherwise, or when that edit fails, as a
- * post.
+ * When a piece fails and nothing of the answer was written, the status message
+ * was not edited, the failure code is not permanent and the caller sets
+ * `retryWhenNothingPosted`, the delivery writes nothing more and returns
+ * `'unposted'`: the caller tries the whole answer again.
+ *
+ * Otherwise, when a piece fails, the delivery writes the error text: as an
+ * edit while it has not edited the status message, otherwise, or when that
+ * edit fails, as a post.
  * The result is then `'error'`. When nothing at all was written it is
  * `'unposted'` and the caller retries, unless the last call (the post of the
  * error text) failed with a permanent Slack error code: then the result is
@@ -121,7 +135,14 @@ export async function deliverSlackAnswerOutcome(
     return { result: 'delivered', posted }
   }
 
-  const errorText = runErrorText(!SLACK_PERMANENT_ERROR_CODES.has(failureCode ?? ''))
+  const permanent = SLACK_PERMANENT_ERROR_CODES.has(failureCode ?? '')
+  // Nothing of the answer is in the conversation and a later attempt can clear
+  // the failure: the caller tries again, so no error text is spent on it. With
+  // the status message edited, it already says that the answer follows.
+  if (delivery.retryWhenNothingPosted && !posted && !statusEdited && !permanent) {
+    return { result: 'unposted', posted: false }
+  }
+  const errorText = runErrorText(!permanent)
   // The status message already shows the first piece, or says that the answer
   // follows. A second edit would wipe it, so the error is a post of its own and
   // the run is still terminal.

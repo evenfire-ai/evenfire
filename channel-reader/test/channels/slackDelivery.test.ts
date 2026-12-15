@@ -27,6 +27,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-1',
+        retryWhenNothingPosted: false,
         edit: async text => {
           edits.push(text)
           if (!text.startsWith('⚠️')) throw slackError('msg_too_long')
@@ -69,7 +70,14 @@ describe('deliverSlackAnswer', () => {
     const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
 
     const result = await deliverSlackAnswer(
-      { taskId: 'task-unposted', edit, post, uploadSnippet, onApiError },
+      {
+        taskId: 'task-unposted',
+        retryWhenNothingPosted: false,
+        edit,
+        post,
+        uploadSnippet,
+        onApiError,
+      },
       answer
     )
 
@@ -105,7 +113,14 @@ describe('deliverSlackAnswer', () => {
       })
       const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
       const result = await deliverSlackAnswer(
-        { taskId: 'task-last-failure', edit, post, uploadSnippet, onApiError },
+        {
+          taskId: 'task-last-failure',
+          retryWhenNothingPosted: false,
+          edit,
+          post,
+          uploadSnippet,
+          onApiError,
+        },
         answer
       )
       return { result, edit, post, uploadSnippet, onApiError }
@@ -164,7 +179,14 @@ describe('deliverSlackAnswer', () => {
       const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
 
       const result = await deliverSlackAnswer(
-        { taskId: 'task-upload-scope', edit, post, uploadSnippet, onApiError },
+        {
+          taskId: 'task-upload-scope',
+          retryWhenNothingPosted: false,
+          edit,
+          post,
+          uploadSnippet,
+          onApiError,
+        },
         `${fence}\n\nAfter the code.`
       )
 
@@ -220,7 +242,14 @@ describe('deliverSlackAnswer', () => {
     const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
 
     const result = await deliverSlackAnswer(
-      { taskId: 'task-partial', edit, post, uploadSnippet, onApiError },
+      {
+        taskId: 'task-partial',
+        retryWhenNothingPosted: false,
+        edit,
+        post,
+        uploadSnippet,
+        onApiError,
+      },
       text
     )
 
@@ -250,6 +279,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-2',
+        retryWhenNothingPosted: false,
         edit: async value => {
           edits.push(value)
         },
@@ -278,6 +308,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-missing-ts',
+        retryWhenNothingPosted: false,
         edit: async value => {
           edits.push(value)
         },
@@ -309,6 +340,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-fence',
+        retryWhenNothingPosted: false,
         edit: async () => undefined,
         post: async value => {
           posts.push(value)
@@ -333,7 +365,14 @@ describe('deliverSlackAnswer', () => {
     const post = vi.fn(async (_text: string) => undefined)
     const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
     const result = await deliverSlackAnswer(
-      { taskId: 'task-fence-first', edit, post, uploadSnippet, onApiError: () => undefined },
+      {
+        taskId: 'task-fence-first',
+        retryWhenNothingPosted: false,
+        edit,
+        post,
+        uploadSnippet,
+        onApiError: () => undefined,
+      },
       `${fence}\n\nAfter the code.`
     )
 
@@ -357,6 +396,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-recovery',
+        retryWhenNothingPosted: false,
         edit: async value => {
           editCalls += 1
           events.push('edit')
@@ -403,7 +443,14 @@ describe('deliverSlackAnswer', () => {
       const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
 
       const result = await deliverSlackAnswer(
-        { taskId: 'task-pointer', edit, post, uploadSnippet, onApiError },
+        {
+          taskId: 'task-pointer',
+          retryWhenNothingPosted: false,
+          edit,
+          post,
+          uploadSnippet,
+          onApiError,
+        },
         text
       )
 
@@ -434,7 +481,14 @@ describe('deliverSlackAnswer', () => {
     const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
 
     const result = await deliverSlackAnswer(
-      { taskId: 'task-fence-pointer', edit, post, uploadSnippet, onApiError },
+      {
+        taskId: 'task-fence-pointer',
+        retryWhenNothingPosted: false,
+        edit,
+        post,
+        uploadSnippet,
+        onApiError,
+      },
       `${fence}\n\nAfter the code.`
     )
 
@@ -462,6 +516,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-escape',
+        retryWhenNothingPosted: false,
         edit: async value => {
           edits.push(value)
         },
@@ -489,6 +544,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-raw-fence',
+        retryWhenNothingPosted: false,
         edit: async value => {
           edits.push(value)
         },
@@ -517,6 +573,7 @@ describe('deliverSlackAnswer', () => {
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-reason',
+        retryWhenNothingPosted: false,
         edit: async value => {
           edits.push(value)
           if (edits.length === 1) throw refusal
@@ -545,7 +602,14 @@ describe('deliverSlackAnswer', () => {
     })
 
     const outcome = await deliverSlackAnswerOutcome(
-      { taskId: 'task-arguments', edit, post, uploadSnippet: vi.fn(), onApiError: () => undefined },
+      {
+        taskId: 'task-arguments',
+        retryWhenNothingPosted: false,
+        edit,
+        post,
+        uploadSnippet: vi.fn(),
+        onApiError: () => undefined,
+      },
       text
     )
 
@@ -569,7 +633,14 @@ describe('deliverSlackAnswer', () => {
     })
 
     const outcome = await deliverSlackAnswerOutcome(
-      { taskId: 'task-placeholder', edit, post, uploadSnippet, onApiError: () => undefined },
+      {
+        taskId: 'task-placeholder',
+        retryWhenNothingPosted: false,
+        edit,
+        post,
+        uploadSnippet,
+        onApiError: () => undefined,
+      },
       fence
     )
 
@@ -578,5 +649,95 @@ describe('deliverSlackAnswer', () => {
     expect(uploadSnippet).toHaveBeenCalledTimes(1)
     expect(post.mock.calls).toEqual([[TRY_AGAIN]])
     expect(outcome).toEqual({ result: 'error', posted: false })
+  })
+})
+
+// R1-H1: a caller that tries the whole answer again (the scheduled Slack
+// result) gets no error text when nothing of the answer was written and the
+// failure code can clear.
+describe('retryWhenNothingPosted', () => {
+  const answer = 'A short scheduled answer.'
+
+  function calls(postFailures: Array<Error | null>) {
+    const posts: string[] = []
+    const post = vi.fn(async (content: string, fallbackText?: string) => {
+      posts.push(fallbackText ?? content)
+      const failure = postFailures[posts.length - 1]
+      if (failure) throw failure
+    })
+    const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
+    const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+    return { posts, post, uploadSnippet, onApiError }
+  }
+
+  it('U1: a first post refused with a code that can clear returns unposted and writes no error text', async () => {
+    const c = calls([slackPlatformError('internal_error')])
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-u1', retryWhenNothingPosted: true, ...c },
+      answer
+    )
+
+    expect(outcome).toEqual({ result: 'unposted', posted: false })
+    // Witness: the answer was tried and its failure was reported.
+    expect(c.posts).toEqual([answer])
+    expect(c.onApiError).toHaveBeenCalledTimes(1)
+    expect(c.onApiError.mock.calls[0]?.[1]).toBe('chat.postMessage')
+  })
+
+  it('U2: a permanent code still gets the error text', async () => {
+    const c = calls([slackPlatformError('channel_not_found')])
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-u2', retryWhenNothingPosted: true, ...c },
+      answer
+    )
+
+    expect(outcome).toEqual({ result: 'error', posted: true })
+    expect(c.posts).toEqual([answer, ASK_ADMIN])
+  })
+
+  it('U3: a later piece refused after the first was written still gets the error text', async () => {
+    const long = `${'review '.repeat(4_500)}end`
+    const c = calls([null, slackPlatformError('internal_error')])
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-u3', retryWhenNothingPosted: true, ...c },
+      long
+    )
+
+    expect(outcome).toEqual({ result: 'error', posted: true })
+    expect(c.posts).toHaveLength(3)
+    expect(c.posts.at(-1)).toBe(TRY_AGAIN)
+  })
+
+  it('U4: without the input, the input of U1 gets the error text', async () => {
+    const c = calls([slackPlatformError('internal_error')])
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-u4', retryWhenNothingPosted: false, ...c },
+      answer
+    )
+
+    expect(outcome).toEqual({ result: 'error', posted: true })
+    expect(c.posts).toEqual([answer, TRY_AGAIN])
+  })
+
+  it('U5: a status message that says the answer follows gets the error text when the upload fails', async () => {
+    const fence = '```\n' + 'x'.repeat(12_992) + '\n```'
+    const edit = vi.fn(async (_content: string) => undefined)
+    const c = calls([])
+    c.uploadSnippet.mockRejectedValue(slackPlatformError('internal_error'))
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-u5', retryWhenNothingPosted: true, edit, ...c },
+      fence
+    )
+
+    // Witnesses: the status message was edited and the upload was tried.
+    expect(edit).toHaveBeenCalledTimes(1)
+    expect(c.uploadSnippet).toHaveBeenCalledTimes(1)
+    expect(c.posts).toEqual([TRY_AGAIN])
+    expect(outcome).toEqual({ result: 'error', posted: true })
   })
 })
