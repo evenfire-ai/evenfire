@@ -338,6 +338,21 @@ describe('routes/workflowApprovalMediums', () => {
     expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1)
   })
 
+  it("relays control-api's 409 for an identity whose key has an active account row", async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ userId: 'user-1', exp: 9999999999 })
+    serviceMock.disableWorkflowApprovalMediumIdentity.mockRejectedValueOnce(
+      new ControlApiError('private upstream detail', 409, { error: 'identity_has_account' })
+    )
+
+    const response = await request(makeApp())
+      .delete('/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .set('Authorization', 'Bearer session-token')
+      .expect(409)
+
+    expect(response.body).toEqual({ error: 'identity_has_account' })
+    expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects an identity id that is not a UUID before control-api', async () => {
     authTokenMock.verifyToken.mockReturnValue({ userId: 'user-1', exp: 9999999999 })
 
