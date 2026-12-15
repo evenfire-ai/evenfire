@@ -3927,14 +3927,17 @@ function checkS4card(w: World): void {
         )
         continue
       }
-      // An Already Manual run, judged when its read reached the browser:
-      // a save of this tab that had not settled by then and had sent its PUT
-      // is in flight (B1g), and one whose read came before it raises over a
-      // report it could not see (S4's first fenced case; the switch check,
-      // D5s, stops it). A save settled by then was given up (B1c).
+      // An Already Manual run (B1g, D5w, B1 Ruling 11): a raising PUT of this
+      // tab counted in flight when the run's read was sent fences it. So does
+      // one not settled when that read reached the browser: its PUT sent by
+      // then, or its read come before it (S4's first fenced case; the switch
+      // check, D5s, stops that one). Only a save that was neither is B1c: in
+      // this suite, a PUT the browser gave up on (`unfencedRaises`).
       if (record.outcome?.kind === 'already' && point.read) {
         const delivered = w.deliveredTick.get(point.read.seq) ?? Infinity
-        if ((save.settleTick ?? Infinity) > delivered) {
+        if (inFlightAtSend(w, save, put, point.read)) {
+          flag(w, 'S4', `${what}: its PUT was in flight when the switch's read was sent (B1g)`)
+        } else if ((save.settleTick ?? Infinity) > delivered) {
           if ((w.sentTick.get(put.seq) ?? Infinity) < delivered) {
             flag(
               w,
@@ -3974,11 +3977,38 @@ function checkS4card(w: World): void {
 }
 
 /**
+ * The switch's read was sent while this raising card PUT was counted in
+ * flight (spec §6.3 B1, D5w; B1 Ruling 11): sent before the read, and its
+ * answer delivered after the read was sent, or with no answer, its step-13
+ * re-read (the save's next read) delivered after it, or else the save not
+ * settled before it.
+ */
+function inFlightAtSend(
+  w: World,
+  save: CardSaveRecord,
+  put: FakeLogEntry,
+  read: FakeLogEntry
+): boolean {
+  const sent = w.sentTick.get(read.seq) ?? Infinity
+  if ((w.sentTick.get(put.seq) ?? Infinity) >= sent) return false
+  const reread = ownedReads(w, { kind: 'card', id: save.id }).find(
+    entry => entry.seq > put.seq && entry.delivered
+  )
+  const ended =
+    w.deliveredTick.get(put.seq) ??
+    (reread ? w.deliveredTick.get(reread.seq) : undefined) ??
+    save.settleTick ??
+    Infinity
+  return ended > sent
+}
+
+/**
  * B1c, which nothing fences (spec §7 PR B, A3 and A4): a card PUT that raised
  * an outcome above Manual after an Already Manual run that read after the
  * card's base, from a base that showed Manual at the generation the run read,
- * of a save that had settled before the run's read was delivered: in this
- * suite, a PUT the browser abandoned and control-api applied later.
+ * of a save that had settled before the run's read was delivered and whose
+ * PUT was not counted in flight when that read was sent: in this suite, a PUT
+ * the browser abandoned and control-api applied later.
  */
 function unfencedRaises(w: World): Array<{ save: CardSaveRecord; record: SwitchRecord }> {
   const found: Array<{ save: CardSaveRecord; record: SwitchRecord }> = []
@@ -3993,6 +4023,7 @@ function unfencedRaises(w: World): Array<{ save: CardSaveRecord; record: SwitchR
       const delivered = w.deliveredTick.get(point.read.seq) ?? Infinity
       if (
         (save.settleTick ?? Infinity) < delivered &&
+        !inFlightAtSend(w, save, event.entry as FakeLogEntry, point.read) &&
         save.press.base.generation === point.generation &&
         manualEverywhere({ spec: { approval: save.press.base.block } })
       ) {
@@ -6428,6 +6459,30 @@ const PINS = {
       ? null
       : 'no card save stopped with a held creation and switch, applied in that order, then landed on that base'
   },
+  // B1g at send time (B1 Ruling 11): this tab's switch read is sent while the
+  // card's raise PUT is in flight; the raise applies and its answer comes
+  // before the read's. The run must not report Already Manual: it reads
+  // again and writes Manual over the raise.
+  cardB1gSentInFlight: (w: World) => {
+    const record = w.switches.find(item => item.settledInInstance === true)
+    const save = w.cardSaves.find(item => item.outcome?.kind === 'saved' && raisesFrom(item))
+    const put = save ? cardPuts(w, save)[0] : undefined
+    const read = record
+      ? ownedReads(w, { kind: 'switch', id: record.id }).find(
+          entry =>
+            put !== undefined &&
+            (w.sentTick.get(entry.seq) ?? 0) > (w.sentTick.get(put.seq) ?? Infinity) &&
+            (w.deliveredTick.get(put.seq) ?? Infinity) <
+              (w.deliveredTick.get(entry.seq) ?? Infinity) &&
+            manualEverywhere(hostOfRead(entry))
+        )
+      : undefined
+    return record?.outcome?.kind === 'saved' &&
+      read !== undefined &&
+      blockOf(w.fake.stored('alpha'))?.modeCeiling === 'manual'
+      ? null
+      : 'the switch did not read Manual during a raise sent before it and answered first, then store Manual'
+  },
   cardB1d: (w: World) => {
     const record = w.switches.find(
       item => item.outcome?.kind === 'saved' && item.settledInInstance === true
@@ -7457,6 +7512,34 @@ const EXAMPLES: Example[] = [
       new Step(8),
       new CardSave(),
       new Step(8),
+    ],
+  ],
+  // B1g at send time (B1 Ruling 11): the card's raise PUT is sent; this tab's
+  // switch then sends its read, which finds Manual; the raise applies and is
+  // answered (the save settles) before the switch's read is delivered.
+  [
+    scriptedScheduler([
+      'arrival GET alpha #4',
+      'delivery GET alpha #4',
+      'arrival GET alpha #6',
+      'apply PUT alpha #5',
+      'delivery PUT alpha #5',
+      'delivery GET alpha #6',
+    ]),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 52,
+      pin: 'cardB1gSentInFlight',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new Step(2),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new UntilSettled(16),
     ],
   ],
   // B1d (U4), L7: this tab's switch saves Manual while the card is in Edit
