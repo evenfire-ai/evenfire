@@ -323,7 +323,8 @@ entry must equal the ID the channel reports:
   `Ana@example.com` and `ana@example.com` are different entries.
 
 In Control UI these are the **Listed people** of the **Modes and channels**
-card (see [Option C](#modes-and-channels)). Each entry is stored as typed.
+card (see [Modes and channels](#modes-and-channels)). Each entry is stored
+as typed.
 
 On email, a refused raise leaves the stored mode unchanged, and the reply says why;
 lowering the mode is always allowed. The reply's effective mode includes the
