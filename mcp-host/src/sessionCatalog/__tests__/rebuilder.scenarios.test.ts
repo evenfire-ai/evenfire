@@ -273,6 +273,7 @@ describe('SessionCatalogRebuilder', () => {
       getAccessToken: () => 'runtime-access',
       redactTitle: title => title,
       fetchImpl: r.net.publish,
+      getSnapshotPageWatermarks: () => r.rebuilder,
     })
     for (let i = 0; i < 5; i += 1) await publisher.flushNow({ timeoutMs: 10_000 })
     await publisher.stop()
@@ -293,6 +294,7 @@ describe('SessionCatalogRebuilder', () => {
       getAccessToken: () => 'runtime-access',
       redactTitle: title => title,
       fetchImpl: r.net.publish,
+      getSnapshotPageWatermarks: () => r.rebuilder,
     })
     let changed = false
     r.net.beforeAnswer = async (method, body) => {
