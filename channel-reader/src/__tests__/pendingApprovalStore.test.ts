@@ -2096,6 +2096,7 @@ function theTeamsPair(): SessionKeyVectors['pairs'][number] {
 describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
   it('has the pairs to check', () => {
     expect(SESSION_KEY_VECTORS.pairs.length).toBeGreaterThanOrEqual(6)
+    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams').length).toBe(1)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
   })
