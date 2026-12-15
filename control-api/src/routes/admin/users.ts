@@ -12,6 +12,10 @@ import {
   retireDesktopUser,
   updateAdminUserContext,
 } from '../../services/directory/index.js'
+import {
+  disableIdentityByIdForUser,
+  listActiveIdentitiesWithoutAccount,
+} from '../../services/externalChannelIdentityRevocationService.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
@@ -77,13 +81,35 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         res.status(404).json({ error: 'not_found' })
         return
       }
-      res
-        .status(200)
-        .json({ items: await listVerifiedMediumAccountsWithPreference(req.params.userId) })
+      res.status(200).json({
+        items: await listVerifiedMediumAccountsWithPreference(req.params.userId),
+        identities: await listActiveIdentitiesWithoutAccount(req.params.userId),
+      })
     } catch (error) {
       next(error)
     }
   })
+
+  router.delete(
+    '/admin/users/:userId/workflow-approval-mediums/identities/:identityId',
+    async (req, res, next) => {
+      try {
+        const identityId = String(req.params.identityId || '').trim()
+        if (!UUID_RE.test(identityId)) {
+          res.status(400).json({ error: 'Invalid identity id format' })
+          return
+        }
+        const disabled = await disableIdentityByIdForUser({
+          userId: req.params.userId,
+          identityId,
+          reason: 'admin_removal',
+        })
+        res.status(disabled ? 204 : 404).send()
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
 
   router.put(
     '/admin/users/:userId/workflow-approval-mediums/:accountId/preference',
