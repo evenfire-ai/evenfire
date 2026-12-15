@@ -243,6 +243,7 @@ class InternalToolAdapter implements Tool {
  */
 export class NativeToolRegistry implements ToolRegistry {
   private readonly tools = new Map<string, Tool>()
+  private readonly toolNameFilter: ((name: string) => boolean) | undefined
 
   constructor(
     config: NativeToolConfig,
@@ -312,8 +313,14 @@ export class NativeToolRegistry implements ToolRegistry {
     // generators write under its reserved outputs directory; without it they
     // refuse to write, never falling back to a folder shared by the Host.
     // Trailing optional; only taskExecutor passes it.
-    callerOutputRoot?: string
+    callerOutputRoot?: string,
+    // Helper sub-agents: a name filter applied at `register`, so a refused
+    // tool is absent from get(), listDefinitions() and the discovery catalog,
+    // including tools registered after construction (desktop tools).
+    // `knownNativeToolNames` passes none, so it stays unfiltered.
+    toolNameFilter?: (name: string) => boolean
   ) {
+    this.toolNameFilter = toolNameFilter
     // A Host-owned GFS store establishes a trusted caller binding even when
     // memory is disabled. In that mode file tools never fall back to the shared
     // Host root; if the caller root cannot be verified they are omitted.
@@ -703,6 +710,7 @@ export class NativeToolRegistry implements ToolRegistry {
   }
 
   register(tool: Tool): void {
+    if (this.toolNameFilter && !this.toolNameFilter(tool.name())) return
     this.tools.set(tool.name(), tool)
   }
 }
