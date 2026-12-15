@@ -521,7 +521,8 @@ describe('TelegramVerificationPanel empty state', () => {
 describe('TelegramVerificationPanel mention hint', () => {
   /** Written out, not imported: the copy is what the user reads. */
   const HINTS = {
-    slack: 'When using a channel, mention the Slack App in each message so it responds.',
+    slack:
+      'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until the app of another connected channel is mentioned there.',
     teams: 'Mention the Microsoft Teams bot in each channel message so it responds.',
     telegram: 'When adding the bot to a group, mention it in each message so it responds.',
   } as const
