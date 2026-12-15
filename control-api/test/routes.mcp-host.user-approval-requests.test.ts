@@ -5,6 +5,7 @@ import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { mcpHostJwtRefreshTotal } from '../src/observability/metrics.js'
 import * as notificationDeliveryQueueService from '../src/services/notificationDeliveryQueueService.js'
+import * as rateLimiterService from '../src/services/rateLimiterService.js'
 import * as userApprovalRequestService from '../src/services/userApprovalRequestService.js'
 import * as workflowApprovalMediumLinkSessionService from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import * as workflowApprovalMediumOperationalIdentityService from '../src/services/workflowApprovalMediumOperationalIdentityService.js'
@@ -21,9 +22,23 @@ vi.mock('../src/services/userApprovalRequestService.js')
 vi.mock('../src/services/workflowApprovalProviderDecisionService.js', () => ({
   recordProviderApprovalDecision: vi.fn(),
 }))
-vi.mock('../src/services/workflowApprovalMediumLinkSessionService.js', () => ({
-  confirmMediumLinkSessionFromReader: vi.fn(),
-}))
+vi.mock('../src/services/workflowApprovalMediumLinkSessionService.js', async importOriginal => {
+  const actual =
+    await importOriginal<
+      typeof import('../src/services/workflowApprovalMediumLinkSessionService.js')
+    >()
+  return {
+    parseLinkSessionConfirmRequest: actual.parseLinkSessionConfirmRequest,
+    linkSessionConfirmSenderKey: actual.linkSessionConfirmSenderKey,
+    confirmMediumLinkSessionFromReader: vi.fn(),
+  }
+})
+// The real limiter by default; the link-session confirm tests answer their own
+// keys, because the db mock has no limiter pool.
+vi.mock('../src/services/rateLimiterService.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/services/rateLimiterService.js')>()
+  return { ...actual, checkAndIncrement: vi.fn(actual.checkAndIncrement) }
+})
 vi.mock('../src/services/workflows/workflowTriggerApprovalService.js', () => ({
   createWorkflowTriggerApprovalRequest: vi.fn(),
 }))
@@ -2496,11 +2511,60 @@ describe('User Approval Request Routes', () => {
   })
 
   describe('POST /api/v1/workflow-approval-mediums/link-sessions/confirm', () => {
+    const confirmSenderKeys: string[] = []
+
+    beforeEach(async () => {
+      confirmSenderKeys.length = 0
+      const actualCount = vi.mocked(rateLimiterService.checkAndIncrement).getMockImplementation()
+      vi.mocked(rateLimiterService.checkAndIncrement).mockImplementation(
+        async (key, max, ...rest) => {
+          if (!key.startsWith('link-session-confirm:')) return actualCount!(key, max, ...rest)
+          confirmSenderKeys.push(key)
+          return {
+            allowed: true,
+            count: 1,
+            remaining: max - 1,
+            resetMs: Date.now() + 60_000,
+            windowStartMs: Date.now(),
+            backendAvailable: true,
+          }
+        }
+      )
+      for (const name of ['cc-a', 'teams-a']) {
+        await gateway.createResource(
+          'communicationchannels',
+          { metadata: { name }, spec: { hostRef: SANDBOX_CALLER } },
+          'channels'
+        )
+      }
+    })
+
+    const slackBody = {
+      nonce: '123456',
+      medium: 'slack',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'D123',
+      communicationChannelRef: 'channels/cc-a',
+    }
+
     it('returns 409 when the provider identity is already bound to another user', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).mockResolvedValueOnce({ ok: false, error: 'medium_identity_already_bound' })
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+        .set('Authorization', `Bearer ${auth}`)
+        .send(slackBody)
+
+      expect(res.status).toBe(409)
+      expect(res.body).toEqual({ ok: false, error: 'medium_identity_already_bound' })
+    })
+
+    it('answers 400 telegram_target_required to a Telegram body before any session read', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
@@ -2512,8 +2576,23 @@ describe('User Approval Request Routes', () => {
           providerChannelId: '123456',
         })
 
-      expect(res.status).toBe(409)
-      expect(res.body).toEqual({ ok: false, error: 'medium_identity_already_bound' })
+      expect(res.status).toBe(400)
+      expect(res.body).toEqual({ ok: false, error: 'telegram_target_required' })
+      expect(
+        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+      ).not.toHaveBeenCalled()
+
+      // Witness: a Slack body on the same route reaches the confirm.
+      vi.mocked(
+        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+      ).mockResolvedValueOnce({ ok: false, error: 'link_session_not_found' })
+      await request(app)
+        .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+        .set('Authorization', `Bearer ${auth}`)
+        .send(slackBody)
+      expect(
+        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+      ).toHaveBeenCalledTimes(1)
     })
 
     it('passes the reader channel ref to channel-scoped link-session confirmation', async () => {
@@ -2522,18 +2601,14 @@ describe('User Approval Request Routes', () => {
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).mockResolvedValueOnce({ ok: true, account: { id: 'a1' } as never })
 
-      await request(app)
+      const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
         .set('Authorization', `Bearer ${auth}`)
-        .send({
-          nonce: '123456',
-          medium: 'slack',
-          providerUserId: 'U123',
-          providerWorkspaceId: 'T123',
-          providerChannelId: 'D123',
-          communicationChannelRef: 'channels/cc-a',
-        })
+        .send(slackBody)
 
+      // A Slack answer keeps its earlier shape.
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ ok: true, account: { id: 'a1' }, replyInThreads: null })
       expect(
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).toHaveBeenCalledWith(
@@ -2547,9 +2622,11 @@ describe('User Approval Request Routes', () => {
           }),
         })
       )
+      // The sender's attempts are counted per channel.
+      expect(confirmSenderKeys).toEqual(['link-session-confirm:slack:channels/cc-a:U123'])
     })
 
-    it('persists and returns the Teams thread reply preference during confirmation', async () => {
+    it('links a Teams conversation without a thread reply choice', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       const target = {
         channelNamespace: 'channels',
@@ -2567,7 +2644,6 @@ describe('User Approval Request Routes', () => {
           providerWorkspaceId: 'tenant-1',
           providerChannelId: 'conversation-1',
         } as never,
-        replyInThreads: false,
       })
       vi.mocked(
         workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
@@ -2588,71 +2664,23 @@ describe('User Approval Request Routes', () => {
           providerTeamsChannelId: 'channel-1',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           communicationChannelRef: 'channels/teams-a',
-        })
-
-      expect(res.status).toBe(200)
-      expect(res.body.replyInThreads).toBe(false)
-      expect(
-        workflowApprovalMediumTeamsVerificationService.addTeamsTargetAssociation
-      ).toHaveBeenCalledWith(
-        gateway,
-        target,
-        expect.objectContaining({
-          userId: 'user-1',
-          providerChannelId: 'conversation-1',
           replyInThreads: false,
         })
-      )
-    })
-
-    it('does not overwrite Teams thread replies when the link session omits the preference', async () => {
-      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
-      const target = {
-        channelNamespace: 'channels',
-        channelName: 'teams-a',
-        providerWorkspaceId: 'tenant-1',
-      }
-      vi.mocked(
-        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
-      ).mockResolvedValueOnce({
-        ok: true,
-        account: {
-          id: 'account-1',
-          userId: 'user-1',
-          providerUserId: 'teams-user-1',
-          providerWorkspaceId: 'tenant-1',
-          providerChannelId: 'conversation-1',
-        } as never,
-        replyInThreads: null,
-      })
-      vi.mocked(
-        workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
-      ).mockResolvedValueOnce(target as never)
-
-      const res = await request(app)
-        .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
-        .set('Authorization', `Bearer ${auth}`)
-        .send({
-          nonce: '123456',
-          medium: 'teams',
-          providerUserId: 'teams-user-1',
-          providerWorkspaceId: 'tenant-1',
-          providerChannelId: 'conversation-1',
-          providerChannelType: 'channel',
-          providerChannelTitle: 'General',
-          communicationChannelRef: 'channels/teams-a',
-        })
 
       expect(res.status).toBe(200)
-      expect(
+      expect(res.body).toEqual({ ok: true, account: expect.objectContaining({ id: 'account-1' }) })
+      expect(res.body).not.toHaveProperty('replyInThreads')
+      const associationCalls = vi.mocked(
         workflowApprovalMediumTeamsVerificationService.addTeamsTargetAssociation
-      ).toHaveBeenCalledWith(
-        gateway,
-        target,
-        expect.not.objectContaining({
-          replyInThreads: expect.any(Boolean),
-        })
-      )
+      ).mock.calls
+      expect(associationCalls).toHaveLength(1)
+      expect(associationCalls[0]?.[1]).toEqual(target)
+      expect(associationCalls[0]?.[2]).toMatchObject({
+        userId: 'user-1',
+        providerChannelId: 'conversation-1',
+      })
+      // The stored thread reply choice of an existing entry is kept.
+      expect(associationCalls[0]?.[2]).not.toHaveProperty('replyInThreads')
     })
 
     it('returns 409 when the link-session workspace does not match the reader identity', async () => {
@@ -2664,14 +2692,7 @@ describe('User Approval Request Routes', () => {
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
         .set('Authorization', `Bearer ${auth}`)
-        .send({
-          nonce: '123456',
-          medium: 'slack',
-          providerUserId: 'U123',
-          providerWorkspaceId: 'T999',
-          providerChannelId: 'D123',
-          communicationChannelRef: 'channels/cc-a',
-        })
+        .send({ ...slackBody, providerWorkspaceId: 'T999' })
 
       expect(res.status).toBe(409)
       expect(res.body).toEqual({ ok: false, error: 'link_session_workspace_mismatch' })

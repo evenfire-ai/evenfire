@@ -179,14 +179,12 @@ describe('external workflow approval medium routes', () => {
   })
 
   it('rejects Telegram link sessions because Telegram verification must be target-scoped', async () => {
-    linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
-      new Error('telegram_target_required')
-    )
-
     await request(makeApp())
       .post('/external/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'telegram' })
+      .send({ medium: 'telegram', targetId: 'telegram:target' })
       .expect(400, { error: 'telegram_target_required' })
+
+    expect(linkSessionMock.createMediumLinkSession).not.toHaveBeenCalled()
   })
 
   it('rejects Slack generic challenges because Slack verification must be target-scoped', async () => {
@@ -201,43 +199,7 @@ describe('external workflow approval medium routes', () => {
       .expect(400, { error: 'slack_target_required' })
   })
 
-  it('creates Slack link sessions for reader-driven channel-scoped enrollment', async () => {
-    linkSessionMock.createMediumLinkSession.mockResolvedValueOnce({
-      id: 'link-session-1',
-      nonce: '123456',
-      expiresAt: '2026-06-16T12:00:00.000Z',
-      deepLinkUrl: null,
-    })
-
-    await request(makeApp())
-      .post('/external/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'slack', providerWorkspaceId: 'T123' })
-      .expect(202, {
-        linkSessionId: 'link-session-1',
-        nonce: '123456',
-        expiresAt: '2026-06-16T12:00:00.000Z',
-        deepLinkUrl: null,
-      })
-
-    expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledWith({
-      userId: 'user-1',
-      medium: 'slack',
-      providerWorkspaceId: 'T123',
-    })
-  })
-
-  it('rejects Slack link sessions without a workspace', async () => {
-    linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
-      new Error('slack_workspace_id_required')
-    )
-
-    await request(makeApp())
-      .post('/external/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'slack' })
-      .expect(400, { error: 'slack_workspace_id_required' })
-  })
-
-  it('creates Teams link sessions with the selected thread reply preference', async () => {
+  it('creates Teams link sessions without a thread reply choice', async () => {
     teamsTargetMock.resolveTeamsProviderEventTarget.mockResolvedValueOnce({
       id: 'teams:target',
       medium: 'teams',
@@ -257,12 +219,12 @@ describe('external workflow approval medium routes', () => {
       .send({ medium: 'teams', targetId: 'teams:target', replyInThreads: false })
       .expect(202)
 
+    // A thread reply choice in the body is not part of the session.
     expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledWith({
       userId: 'user-1',
       medium: 'teams',
       providerWorkspaceId: 'tenant-1',
       communicationChannelRef: 'channels/teams-a',
-      replyInThreads: false,
     })
   })
 

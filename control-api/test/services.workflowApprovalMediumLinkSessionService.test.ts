@@ -28,39 +28,37 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     mockedWithTransaction.mockReset()
   })
 
-  // A create whose first code is free runs two statements: the retire of an
+  // A create whose first code is free runs three statements: the delete of
+  // Slack and Teams sessions kept past their retention, the retire of an
   // expired session that holds the code, then the insert.
   function queueCreateAnswers() {
-    mockedPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-      rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
-      rowCount: 1,
-    })
+    mockedPoolQuery
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
+        rowCount: 1,
+      })
   }
 
   function insertParameters(): unknown {
-    expect(mockedPoolQuery).toHaveBeenCalledTimes(2)
-    const [retireSql, retireParameters] = mockedPoolQuery.mock.calls[0]!
-    const [insertSql, parameters] = mockedPoolQuery.mock.calls[1]!
+    expect(mockedPoolQuery).toHaveBeenCalledTimes(3)
+    const [deleteSql, deleteParameters] = mockedPoolQuery.mock.calls[0]!
+    const [retireSql, retireParameters] = mockedPoolQuery.mock.calls[1]!
+    const [insertSql, parameters] = mockedPoolQuery.mock.calls[2]!
+    expect(deleteSql).toContain('DELETE FROM workflow_approval_medium_challenges')
+    expect(deleteSql).toContain("medium IN ('slack', 'teams')")
+    expect(deleteParameters).toEqual([24])
     expect(retireSql).toContain('UPDATE workflow_approval_medium_challenges')
     expect(insertSql).toContain('INSERT INTO workflow_approval_medium_challenges')
     expect(insertSql).toContain('ON CONFLICT (medium, code_hash)')
+    expect(insertSql).not.toContain('reply_in_threads')
     // Both statements name the same medium and code.
     expect(retireParameters).toEqual([parameters[1], parameters[5]])
     return parameters
   }
 
-  it('rejects Telegram reader-driven link sessions before storing a nonce', async () => {
-    await expect(
-      createMediumLinkSession({
-        userId: 'user-1',
-        medium: 'telegram',
-      })
-    ).rejects.toThrow('telegram_target_required')
-
-    expect(mockedPoolQuery).not.toHaveBeenCalled()
-  })
-
-  it('creates Slack reader-driven link sessions scoped to a workspace', async () => {
+  it('creates Slack reader-driven link sessions scoped to a workspace and a channel', async () => {
     queueCreateAnswers()
 
     await expect(
@@ -68,6 +66,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
         userId: 'user-1',
         medium: 'slack',
         providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-a',
       })
     ).resolves.toMatchObject({
       id: 'session-1',
@@ -81,90 +80,64 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       'slack',
       '__reader_link__',
       'T123',
-      null,
+      'channels/slack-a',
       expect.stringMatching(/^reader-link-sha256:/),
       120,
-      null,
     ])
   })
 
-  it('creates Slack reader-driven link sessions before the workspace is detected', async () => {
-    queueCreateAnswers()
-
-    await expect(
-      createMediumLinkSession({
-        userId: 'user-1',
-        medium: 'slack',
-      })
-    ).resolves.toMatchObject({
-      id: 'session-1',
-      nonce: expect.stringMatching(/^\d{6}$/),
-      expiresAt: '2026-06-16T12:00:00.000Z',
-      deepLinkUrl: null,
-    })
-
-    expect(insertParameters()).toEqual([
-      'user-1',
-      'slack',
-      '__reader_link__',
-      null,
-      null,
-      expect.stringMatching(/^reader-link-sha256:/),
-      120,
-      null,
-    ])
-  })
-
-  it('creates Teams link sessions without overwriting the channel thread preference by default', async () => {
+  it('creates Teams link sessions scoped to a tenant and a channel', async () => {
     queueCreateAnswers()
 
     await createMediumLinkSession({
       userId: 'user-1',
       medium: 'teams',
+      providerWorkspaceId: '11111111-1111-4111-8111-111111111111',
+      communicationChannelRef: 'channels/teams-a',
     })
 
     expect(insertParameters()).toEqual([
       'user-1',
       'teams',
       '__reader_link__',
-      null,
-      null,
+      '11111111-1111-4111-8111-111111111111',
+      'channels/teams-a',
       expect.stringMatching(/^reader-link-sha256:/),
       120,
-      null,
     ])
   })
 
-  it('stores an explicit Teams thread reply opt-out', async () => {
-    queueCreateAnswers()
-
-    await createMediumLinkSession({
-      userId: 'user-1',
-      medium: 'teams',
-      replyInThreads: false,
-    })
-
-    expect(insertParameters()).toEqual(expect.arrayContaining(['user-1', 'teams', false]))
-  })
-
   it.each([
-    ['an unsupported medium', { medium: 'email' }, 'unsupported_medium'],
+    [
+      'a Slack session without a workspace',
+      { medium: 'slack', providerWorkspaceId: ' ', communicationChannelRef: 'channels/slack-a' },
+      'slack_workspace_id_required',
+    ],
+    [
+      'a Teams session without a tenant',
+      { medium: 'teams', providerWorkspaceId: '', communicationChannelRef: 'channels/teams-a' },
+      'teams_tenant_id_required',
+    ],
+    [
+      'a session without a channel ref',
+      { medium: 'slack', providerWorkspaceId: 'T123', communicationChannelRef: ' ' },
+      'communication_channel_ref_required',
+    ],
     [
       'a workspace longer than 256 characters',
-      { medium: 'slack', providerWorkspaceId: 'T'.repeat(257) },
+      {
+        medium: 'slack',
+        providerWorkspaceId: 'T'.repeat(257),
+        communicationChannelRef: 'channels/slack-a',
+      },
       'invalid_provider_workspace_id',
     ],
     [
       'a channel ref longer than 256 characters',
-      { medium: 'slack', communicationChannelRef: 'c'.repeat(257) },
+      { medium: 'slack', providerWorkspaceId: 'T123', communicationChannelRef: 'c'.repeat(257) },
       'invalid_provider_workspace_id',
     ],
-    [
-      'a thread preference that is not a boolean',
-      { medium: 'teams', replyInThreads: 'yes' },
-      'reply_in_threads_must_be_boolean',
-    ],
-  ])('rejects %s before drawing a code', async (_label, input, error) => {
+  ] as const)('rejects %s before drawing a code', async (_label, input, error) => {
     await expect(createMediumLinkSession({ userId: 'user-1', ...input })).rejects.toThrow(error)
 
     expect(mockedPoolQuery).not.toHaveBeenCalled()
@@ -173,14 +146,20 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   it('rejects the create when the insert fails', async () => {
     mockedPoolQuery
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockRejectedValueOnce(new Error('connection lost'))
 
-    await expect(createMediumLinkSession({ userId: 'user-1', medium: 'slack' })).rejects.toThrow(
-      'connection lost'
-    )
+    await expect(
+      createMediumLinkSession({
+        userId: 'user-1',
+        medium: 'slack',
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-a',
+      })
+    ).rejects.toThrow('connection lost')
 
     // The failed insert is not a held code: no other code is drawn.
-    expect(mockedPoolQuery).toHaveBeenCalledTimes(2)
+    expect(mockedPoolQuery).toHaveBeenCalledTimes(3)
   })
 
   it('rejects Telegram link-session confirmations before reading the nonce', async () => {
@@ -236,6 +215,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   // The fake answers by statement so each test names what it returns.
   function scriptedConfirmDb(answers: {
     sessionWorkspace: string | null
+    sessionChannelRef?: string | null
     identities?: Array<Record<string, unknown>>
     identityHolder?: string
     existingAccount?: Record<string, unknown>
@@ -245,6 +225,8 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       id: 'session-1',
       userId: 'user-1',
       providerWorkspaceId: answers.sessionWorkspace,
+      communicationChannelRef:
+        answers.sessionChannelRef === undefined ? 'channels/slack-a' : answers.sessionChannelRef,
       isExpired: false,
       consumedAt: null,
     }
@@ -360,8 +342,20 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     ])
   })
 
-  it('confirms Slack link sessions when the nonce was created before workspace detection', async () => {
-    const db = scriptedConfirmDb({ sessionWorkspace: null, insertedAccount: slackAccount })
+  it.each([
+    ['without a workspace', { sessionWorkspace: null }, 'link_session_workspace_mismatch'],
+    [
+      'without a channel ref',
+      { sessionWorkspace: 'T123', sessionChannelRef: null },
+      'link_session_channel_mismatch',
+    ],
+    [
+      'issued for another channel',
+      { sessionWorkspace: 'T123', sessionChannelRef: 'channels/slack-b' },
+      'link_session_channel_mismatch',
+    ],
+  ] as const)('refuses a Slack session %s without consuming it', async (_label, answers, error) => {
+    const db = scriptedConfirmDb({ ...answers, insertedAccount: slackAccount })
     mockedWithTransaction.mockImplementation(async callback => callback(db as never))
 
     await expect(
@@ -375,19 +369,12 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           communicationChannelRef: 'channels/slack-a',
         },
       })
-    ).resolves.toEqual({ ok: true, account: slackAccount })
+    ).resolves.toEqual({ ok: false, error })
 
-    expect(callsMatching(db, 'INSERT INTO workflow_approval_medium_accounts')[0]?.[1]).toEqual([
-      'user-1',
-      'slack',
-      'U123',
-      'T123',
-      'D123',
-      'channels/slack-a',
-    ])
-    expect(callsMatching(db, 'UPDATE workflow_approval_medium_challenges')[0]?.[1]).toEqual([
-      'session-1',
-    ])
+    // Witness: the locked session read ran; no write followed it.
+    expect(callsMatching(db, 'FOR UPDATE')).toHaveLength(1)
+    expect(callsMatching(db, 'UPDATE workflow_approval_medium_challenges')).toHaveLength(0)
+    expect(callsMatching(db, 'workflow_approval_medium_accounts')).toHaveLength(0)
   })
 
   it('refuses a Slack confirm when another user holds the key identity, before any account write', async () => {

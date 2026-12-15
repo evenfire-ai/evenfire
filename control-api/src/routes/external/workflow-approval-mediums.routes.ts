@@ -211,12 +211,14 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
               userId: claims.userId,
               targetId,
             })
+            if (!target.providerWorkspaceId) {
+              throw new Error('teams_target_not_ready')
+            }
             const result = await createMediumLinkSession({
               userId: claims.userId,
               medium,
               providerWorkspaceId: target.providerWorkspaceId,
               communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
-              replyInThreads: body.replyInThreads,
             })
             return res.status(202).json({
               linkSessionId: result.id,
@@ -226,26 +228,18 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
               target,
             })
           }
-          const result = await createMediumLinkSession({
-            userId: claims.userId,
-            medium,
-            providerWorkspaceId: body.providerWorkspaceId,
-          })
-          return res.status(202).json({
-            linkSessionId: result.id,
-            nonce: result.nonce,
-            expiresAt: result.expiresAt,
-            deepLinkUrl: result.deepLinkUrl,
-          })
+          // A link session is issued only for a target the person picked.
+          if (medium === 'telegram' || medium === 'slack' || medium === 'teams') {
+            return res.status(400).json({ error: `${medium}_target_required` })
+          }
+          return res.status(400).json({ error: 'unsupported_medium' })
         } catch (err) {
+          if (err instanceof Error && err.message === 'slack_workspace_unavailable') {
+            return res.status(409).json({ error: err.message })
+          }
           if (
             err instanceof Error &&
-            (err.message === 'unsupported_medium' ||
-              err.message === 'telegram_target_required' ||
-              err.message === 'slack_workspace_id_required' ||
-              err.message === 'teams_tenant_id_required' ||
-              err.message === 'invalid_provider_workspace_id' ||
-              err.message === 'reply_in_threads_must_be_boolean' ||
+            (err.message === 'invalid_provider_workspace_id' ||
               err.message === 'invalid_target_id' ||
               err.message.startsWith('slack_target') ||
               err.message.startsWith('teams_target'))
