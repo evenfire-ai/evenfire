@@ -6,7 +6,8 @@ import { config } from '../config.js'
  * granted scopes) of a Slack bot token, the `users.info` email lookup, and the
  * `users.info` bot read of the verify route's thread participation
  * (`slackUserIsBot`, through `createSlackUserIsBotCache`).
- * `slackAuthTest` has four callers: the startup shared-workspace check, the
+ * `slackAuthTest` has five callers: the startup shared-workspace check, the
+ * one-app-per-channel check of a channel save (`checkSlackAppPerChannel`), the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
  * email lookup of the External channel sender resolve, and the admin
  * `slack-email-permission` route. The last two call it directly, never through

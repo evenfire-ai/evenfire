@@ -20,6 +20,12 @@ const CONTROL_API_VERIFY_SIGNATURE_BODY = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body.json',
   import.meta.url
 )
+// The 200 body control-api's verify-signature route returns for the required request
+// when it also sends `opensThread`; its route test asserts the route output equals it.
+const CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE = new URL(
+  '../../control-api/test/fixtures/verify-signature-slack-success-body-thread-state.json',
+  import.meta.url
+)
 const CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body-no-identity.json',
   import.meta.url
@@ -233,11 +239,11 @@ describe('bodies exchanged with the real producers and consumers', () => {
         ],
       })
       // The reader sends `opensThread` with every message, and control-api answers the
-      // thread state for it. The control-api fixture predates that field (control-api's
-      // package adds it), so the state a channel command gets is added here.
+      // thread state for it: this is control-api's real answer to the required request
+      // with `opensThread: false`, pinned by its route test.
       controlApi.setSlackVerifyResponse('slack:target-a', {
         status: 200,
-        body: { ...readBody(CONTROL_API_VERIFY_SIGNATURE_BODY), threadState: 'none' },
+        body: readBody(CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE),
       })
       const channelReader = await startFakeChannelReader()
       const readerConfig: ReaderConfig = {

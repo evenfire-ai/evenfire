@@ -54,18 +54,18 @@ Normalized payloads become one of:
   (`/v1/runtime/workflow-approval-mediums/link-sessions/confirm`), resolving
   the CommunicationChannel ref via control-api first; Slack enrollments are
   handed off to the per-host channel-reader.
-- **Slack message** — ordinary channel messages for the bot (mention-gated
-  only when the target's `replyOnlyWhenMentioned` flag is set — default false —
-  and DMs bypass the gate; with the flag set, a channel message passes as an
-  `app_mention` event or when its text starts with a mention of the target's
-  own bot, the `botUserId` that control-api's verify-signature reads with Slack
-  `auth.test`; a leading mention of anyone else does not count)
+- **Slack message** — ordinary channel messages for the bot (a 1:1 DM always
+  passes; in a channel or group DM a message passes when its text mentions the
+  target's own bot in any position, the `botUserId` that control-api's
+  verify-signature reads with Slack `auth.test`, or, for a reply in a thread,
+  when verify-signature answers `threadState: 'sole'`, meaning this bot follows
+  that thread alone; a mention of anyone else does not count, and the stored
+  `replyOnlyWhenMentioned` is not read)
   are handed off to `channel-reader-{host}:8099/internal/slack/handoff` with a
   bearer handoff token. A typed approval command (`/approve`, `/approve always`,
   `/deny`, their `\` forms, and `/approve <target>` / `/deny <target>`) is
   recognised on the text left after every mention of the own bot is removed,
-  and is handed off as that command text in every conversation, whatever the
-  flag; the hand-off's `mentionedTargetBot` says whether the text mentioned the
+  and is handed off as that command text in every conversation; the hand-off's `mentionedTargetBot` says whether the text mentioned the
   own bot, and channel-reader answers a command without it with a notice,
   except in a 1:1 DM, where it decides. The reader asks verify-signature for the bot identity
   (`botIdentity: 'required'`) only for a human message, the only payload it

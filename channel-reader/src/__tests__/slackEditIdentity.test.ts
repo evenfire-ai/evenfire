@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
+import path from 'node:path'
 import { type SlackMessageHandoff, createChannelReaderHandoffServer } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
@@ -351,5 +353,96 @@ describe('Slack edit hand-off over HTTP (SP-12, R79)', () => {
       channelId: CHANNEL,
       content: 'please summarize the final report',
     })
+  })
+})
+
+/**
+ * PR07 S7, channel-reader half (R27, R33). The vectors are the bodies the real
+ * reader posts for a Slack message and for its edit: the reader's own test
+ * (workflow-approval-request-reader/test/slackEditHandoff.producer.test.ts)
+ * asserts its captured hand-offs equal them. Here they go through the real
+ * hand-off server to the real ChannelReader, twice for the edit (a retry).
+ */
+const EDIT_VECTORS_PATH = path.join(
+  __dirname,
+  '../../../tests/contracts/slack-edit-handoff-vectors.json'
+)
+
+describe('Slack edit hand-off from the reader vectors (S7, channel-reader half)', () => {
+  it('the Host gets the edit identity as messageId, the original ts as reply anchor, and one run per body', async () => {
+    const vectors = JSON.parse(readFileSync(EDIT_VECTORS_PATH, 'utf8')) as {
+      originalMessage: SlackMessageHandoff
+      editedMessage: SlackMessageHandoff
+    }
+    const original = vectors.originalMessage
+    const edit = vectors.editedMessage
+    const originalTs = original.providerMessageTs
+    const editTs = String(edit.providerMessageEditTs)
+    expect(edit.providerMessageTs).toBe(originalTs)
+
+    const { rpc, reader, warn } = await harness()
+    awaitQueuedHandoffs(reader)
+    const has = vi.spyOn(internals(reader).processedProviderEvents, 'has')
+    const acceptLookups = (key: string) => has.mock.calls.filter(call => call[0] === key).length
+
+    const server = createChannelReaderHandoffServer(reader, HANDOFF_TOKEN)
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    const post = async (body: unknown) => {
+      const address = server.address() as AddressInfo
+      const res = await fetch(`http://${address.address}:${address.port}/internal/slack/handoff`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${HANDOFF_TOKEN}`,
+        },
+        body: JSON.stringify(body),
+      })
+      return { status: res.status, body: await res.json() }
+    }
+    try {
+      const ok = { status: 200, body: { ok: true } }
+      expect(await post(original)).toEqual(ok)
+      expect(await post(edit)).toEqual(ok)
+      expect(await post(edit)).toEqual(ok)
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+
+    // Witnesses: the edit's accept key was looked up for the first delivery and
+    // for the retry, and the retry was the one refused as a duplicate.
+    expect(acceptLookups(acceptKey(edit.providerEventId))).toBe(2)
+    expect(acceptLookups(acceptKey(original.providerEventId))).toBe(1)
+    expect(duplicateLines(warn)).toEqual([
+      `[Main] Duplicate provider message ignored: ${acceptKey(edit.providerEventId)}`,
+    ])
+    // The retry made no second run: the Host got the original and the edit once each.
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(
+      hostMessages(rpc).map(message => ({
+        messageId: message.messageId,
+        replyToMessageId: message.replyToMessageId,
+        threadId: message.threadId,
+        content: message.content,
+      }))
+    ).toEqual([
+      {
+        messageId: originalTs,
+        replyToMessageId: originalTs,
+        threadId: originalTs,
+        content: original.content,
+      },
+      {
+        messageId: `${originalTs}:edited:${editTs}`,
+        replyToMessageId: originalTs,
+        threadId: originalTs,
+        content: edit.content,
+      },
+    ])
   })
 })

@@ -138,16 +138,15 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
 2. Choose the **Slack** provider.
 3. Set **Slack App Name**. It is required, it becomes the manifest's
    `display_information.name`, and it is what users are told to message.
-4. Toggles:
-   - **Only reply when mentioned** (on by default). In a channel the app then
-     only acts on `app_mention` events and messages that start with a mention
-     of this app; a leading mention of another app or a person does not by
-     itself address this app. In a channel or group DM, approval commands must
-     mention the app. In a 1:1 DM they need no mention; type them with a
-     backslash (`\approve`): see [Approvals over Slack](#approvals-over-slack).
-     If another Slack channel's app is in the same workspace, this must stay
-     on: see [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace).
-   - **Reply in threads**: replies go in a thread on the triggering message.
+4. **Reply location**: **In threads** (the default for a new channel) posts
+   replies in a thread on the triggering message; **In the conversation**
+   posts them in the conversation. There is no reply-behavior setting for
+   Slack: in a channel the app acts on a message that mentions it anywhere in
+   its text, and on a reply in a thread it follows alone; see
+   [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace).
+   In a channel or group DM, approval commands must mention the app. In a 1:1
+   DM they need no mention; type them with a backslash (`\approve`): see
+   [Approvals over Slack](#approvals-over-slack).
 5. **The Slack App Manifest appears.** Copy it, follow the link to Slack, and
    build the app from it — **Create New App** → **From an app manifest** → pick
    the workspace → paste. It makes the app an agent app and sets the scopes,
@@ -169,80 +168,74 @@ not by hand — which is why an unlinked sender gets the notice described in
 
 ### Several Slack apps in one workspace
 
-Slack delivers every message in a channel to every app in that channel, so an
-app that replies to all messages also answers messages meant for another app.
-When two or more Slack channels, in any namespace, have apps in the same Slack
-workspace, every one of them must have **Only reply when mentioned** on. The
-workspace is the `team_id` that Slack's `auth.test` returns for each channel's
-bot token, not `slackSettings.workspaceId`.
+Slack delivers every message in a channel to every app in that channel. Each
+bot acts only on a message addressed to it:
 
-control-api does not enforce this rule. It saves any reply setting and any bot
-token, when a channel is created and on every later save, even when the result
-breaks the rule. It reports the rule instead, and you fix the channels it names.
+- a typed approval command, under the rules of
+  [Typed approval commands](#typed-approval-commands);
+- any message in a one-to-one DM with the bot;
+- a message whose own text mentions the bot anywhere: at the start, in the
+  middle or at the end;
+- a reply in a thread that the bot follows alone. A bot follows a thread once a
+  person mentions it there, or when people reply under a post the bot wrote.
+  When a person names another bot in the thread, or another of our bots
+  follows it too, the thread is shared for good, and in a shared thread each
+  bot answers only the replies that mention it.
 
-The Control UI shows this warning, with a link to this section, when a channel
-is set to reply to all messages: on the edit page of a channel that has Slack
-set up, at the top of the form on every step, and on the create page inside the Slack panel once
-**Reply behavior** is **All messages** and the Slack App Name is filled in.
+A top-level message that does not mention the bot is never acted on. The
+channel's `replyOnlyWhenMentioned` option no longer decides any of this for
+Slack; a stored value is kept and not read.
 
-> This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.
+Each External channel needs its own Slack app. Two channels that use the same
+Slack app share one bot user, so a mention of it would address both. The app of
+a channel is the bot `user_id` that Slack's `auth.test` returns for the
+channel's bot token, not `slackSettings.workspaceId`.
 
-The warning comes from the channel's own setting. It does not mean that
-another app was found in the same workspace.
+control-api checks this when a channel is created with credentials and when its
+settings are saved, before anything is written:
 
-To find and fix the channels that break the rule:
+- `409 slack_app_shared`: another External channel uses the same Slack app.
+  `conflictingChannels` names it, as `namespace/name`. Update the bot token of
+  one of the two channels through its credentials, then save the channel's
+  settings again.
+- `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
+  `providerError` carries Slack's error.
+- `503 slack_app_check_unavailable`: Slack did not answer the check. Nothing
+  was saved; try again.
 
-1. **Find the channels.** Use both sources:
-   - The Control UI channel list, **Slack** tab. A warning above the table
-     names every channel on that tab that replies to all messages.
-   - The control-api log. Each time control-api starts, it logs one error per
-     channel that breaks the rule, with `event: slack_shared_workspace_violation`
-     and the fields `name`, `namespace`, `workspace` (the `team_id`) and
-     `conflictingChannels` (the channels of other Slack apps in that workspace,
-     as `namespace/name`). Channels that use one bot token are one Slack app
-     and do not break the rule against each other. It ends with one
-     `slack_shared_workspace_startup_check`
-     line that counts `slackChannels`, `unreadableChannels`,
-     `violatingChannels` and `workspaceMismatches`.
+The credential routes are not checked, so a sharing made there, or one older
+than the check, is reported in the control-api log instead. Each time
+control-api starts, it runs `auth.test` once per Slack channel and logs:
 
-     A channel whose stored `workspaceId` differs from its bot token's
-     `team_id` also logs one error,
-     `event: slack_shared_workspace_startup_workspace_mismatch`, with
-     `channel`, `storedWorkspaceId` and `workspace` (the token's `team_id`).
-     Correct the channel's workspace id, or save the bot token of the right
-     workspace.
+- one error per pair of channels that use the same Slack app, with
+  `event: slack_shared_app`, `channels` (both, as `namespace/name`) and
+  `workspaces` (their `team_id`s);
+- one error per channel whose stored `workspaceId` differs from its bot
+  token's `team_id`, with `event: slack_shared_workspace_startup_workspace_mismatch`,
+  `channel`, `storedWorkspaceId` and `workspace`. Correct the channel's
+  workspace id, or save the bot token of the right workspace;
+- one error per channel it cannot read: `slack_shared_workspace_startup_auth_test_failed`
+  (no bot token, or `auth.test` failed; `providerError` says why) or
+  `slack_shared_workspace_startup_channel_unreadable` (the channel's Secret
+  could not be read, or a network failure before Slack answered: check DNS and
+  egress from control-api to Slack);
+- at the end, one `slack_shared_workspace_startup_check` line that counts
+  `slackChannels`, `unreadableChannels`, `sharedAppPairs` and
+  `workspaceMismatches`.
 
-     ```bash
-     kubectl -n control-plane logs deploy/control-api | grep slack_shared_workspace
-     ```
+When listing the channels fails, control-api logs
+`slack_shared_workspace_startup_list_failed` and no
+`slack_shared_workspace_startup_check` line: nothing was checked.
 
-2. **Know what each source misses.**
-   - The list banner names every channel the list shows as Slack with replies to
-     all messages, in any workspace, whether or not another app shares it. It
-     does not show a channel whose only Slack data is its reply settings.
-   - When any Slack channel replies to all messages, the log reads every Slack
-     channel's workspace from Slack, so it also counts a channel whose only
-     Slack data is its reply settings. It names a channel only when a channel
-     of another Slack app, whose workspace it could read, is in the same
-     workspace. A channel whose workspace it cannot read is skipped: no bot
-     token or a failed `auth.test` (refused, timed out, answered with a body
-     that is not Slack's JSON, or without a `team_id` or `user_id`) logs
-     `slack_shared_workspace_startup_auth_test_failed`; a
-     failure to read the channel's Secret, or a network failure before Slack
-     answers (`err: fetch failed`: check DNS and egress from control-api to
-     Slack, not RBAC), logs `slack_shared_workspace_startup_channel_unreadable`;
-     and both count in `unreadableChannels`. The log is complete only when the
-     `slack_shared_workspace_startup_check` line shows `unreadableChannels: 0`.
-     When listing the channels fails, control-api logs
-     `slack_shared_workspace_startup_list_failed` and no
-     `slack_shared_workspace_startup_check` line: nothing was checked.
+```bash
+kubectl -n control-plane logs deploy/control-api | grep -E 'slack_shared_app|slack_shared_workspace'
+```
 
-3. **Fix each channel.** Open it in the Control UI, set **Reply behavior** to
-   **Only when mentioned**, and save.
-
-4. **Confirm.** The fix needs no restart of control-api. The next time
-   control-api starts, its `slack_shared_workspace_startup_check` line shows
-   `violatingChannels: 0` and `unreadableChannels: 0`.
+To fix a pair, give one of the two channels the bot token of another Slack app
+through its credentials. The fix needs no restart of control-api. The next time
+control-api starts, its `slack_shared_workspace_startup_check` line shows
+`sharedAppPairs: 0`; the report is complete only when it also shows
+`unreadableChannels: 0`.
 
 ### If you are pasting a Request URL by hand
 
@@ -369,7 +362,6 @@ spec:
     name: cc-slack-support-credentials
   slackSettings:
     botHandle: 'Evenfire'
-    replyOnlyWhenMentioned: true
     replyInThreads: false
   slack:
     - channelId: 'C0123456789' # stable channel ID, not a display name
@@ -550,25 +542,23 @@ allowlist and are rejected as approval identity.
 ## Talk to the agent
 
 Message the app in a DM, or in a channel where it is a member. In a 1:1 DM any message reaches the
-agent. In a channel, with the default **Only reply when mentioned**, mention the
-app. `workflow-approval-request-reader` verifies the Slack signature, hands the
+agent. In a channel, mention the app anywhere in the message. `workflow-approval-request-reader` verifies the Slack signature, hands the
 message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and
 posts the reply back with the bot token.
 
-**Threads are not exempt from the mention rule.** With **Reply in threads** on,
-the agent answers inside a thread, but a reply you write in that thread still
-needs a mention while **Only reply when mentioned** is set. The gate
+**A thread the app follows alone needs no mention.** The gate
 (`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`) accepts
-only `app_mention` events, messages whose text starts with a mention of this
-app, and typed approval commands; in a channel or group DM, typed approval
-commands still need the mention (see
-[Typed approval commands](#typed-approval-commands)). Thread identity is used to decide where to post a reply,
-never whether to accept one. If threaded back-and-forth without tagging is what
-you want, turn **Only reply when mentioned** off, and accept that the agent then
-sees every message in that conversation. In a 1:1 DM an ordinary message never
-needs a mention. In a 1:1 DM a typed approval command needs no mention either;
-use the backslash form (`\approve`) (see
-[Typed approval commands](#typed-approval-commands)).
+a typed approval command, any message in a 1:1 DM, a message whose text
+mentions this app in any position, and a reply in a thread whose state for this
+app is `sole`, which control-api reads from its thread participation table. The
+app follows a thread alone once a person mentions it there, or when people
+reply under a post the app wrote, until a person names another bot there or
+another of our apps follows it too; from then on the thread is shared and each
+reply needs a mention. A top-level message that does not mention the app is
+never accepted. In a channel or group DM, typed approval commands still need
+the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
+DM a typed approval command needs no mention; use the backslash form
+(`\approve`).
 
 ## Approvals over Slack
 
@@ -674,10 +664,9 @@ to the ceiling and the Slack cap. A message that is exactly
 not sent to the agent and changes nothing; the Host answers
 `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
 where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
-channel cap. In a channel set to **Only reply when mentioned**, the mention of
-this app that the channel requires is removed before that check. In a 1:1 DM,
-or in a channel that does not require the mention, `@bot approval-mode …` is
-not exactly the command and is sent to the agent as typed.
+channel cap. In a channel or group DM, a mention of this app at the start of
+the message is removed before that check. In a 1:1 DM, `@bot approval-mode …`
+is not exactly the command and is sent to the agent as typed.
 
 Without the mention, in a channel or group DM, the app approves or denies nothing and
 replies to a confirmed sender:
@@ -835,7 +824,7 @@ you catch a wrong Request URL.
 | Slack cannot verify the Request URL                                                              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, give them access to it.                                                                                                                                                                                                                                                                                                                                                                 |
 | The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log). When the sender is not linked yet, check the email lookup too: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`      |
-| App answers only when tagged                                                                     | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| App answers only when tagged                                                                     | In a channel or group DM the app answers a message that mentions it, or a reply in a thread it follows alone. In a thread another of our apps also follows, or in a message that names another bot, mention the app.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Missing message events                                                                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Every file shared with the app is reported as not readable                                       | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `verify` never lands                                                                             | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
