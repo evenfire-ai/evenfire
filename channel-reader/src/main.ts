@@ -3700,10 +3700,9 @@ export class ChannelReader {
       // message, where the prompt is a message of its own. Never rejects.
       let promptPost: Promise<void> = Promise.resolve()
 
-      // A terminal text of a native run lands below a prompt that is being
-      // posted, and after the status call in flight, which would show over it.
-      // A run without a status message does not wait here: only its Slack
-      // answer waits for the prompt post.
+      // A terminal text of a native run, or of a run without a status message,
+      // lands below a prompt that is being posted. A native run's text also
+      // waits for the status call in flight, which would show over it.
       const nativeThreadSettled = async (): Promise<void> => {
         await nativeStatus?.settled()
         await promptPost
@@ -3720,15 +3719,11 @@ export class ChannelReader {
       // that edit fails; on Teams and Telegram the status message then points to
       // it. A native run and a run without a status message have no status
       // message: the text is posted as a new message (in the thread, for a
-      // native run). A failed send rejects; Telegram may already have sent some
-      // chunks.
+      // native run), below a prompt still being posted. A failed send rejects;
+      // Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
-        if (nativeStatus) {
+        if (nativeStatus || statusMessageId === undefined) {
           await nativeThreadSettled()
-          await sendForRun(text)
-          return
-        }
-        if (statusMessageId === undefined) {
           await sendForRun(text)
           return
         }
