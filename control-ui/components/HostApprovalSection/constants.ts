@@ -159,6 +159,12 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     description: 'Create a file in GFS.',
   },
   {
+    name: 'clerum__gfs_create_file_from_workspace',
+    codeDefault: 'skip',
+    description: 'Create a GFS file from a file in the agent workspace.',
+    follows: ['clerum__gfs_create_file', 'file_read'],
+  },
+  {
     name: 'clerum__gfs_create_folder',
     codeDefault: 'skip',
     description: 'Create a folder in GFS.',
@@ -202,6 +208,12 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     name: 'clerum__gfs_write',
     codeDefault: 'skip',
     description: 'Write a file in GFS.',
+  },
+  {
+    name: 'clerum__gfs_write_from_workspace',
+    codeDefault: 'skip',
+    description: 'Replace a GFS file with a file from the agent workspace.',
+    follows: ['clerum__gfs_write', 'file_read'],
   },
   {
     name: 'clerum__session_search',

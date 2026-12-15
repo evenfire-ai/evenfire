@@ -1693,6 +1693,9 @@ describe('useAppController: a send the server rejects', () => {
             real.ownerId
           )
         )
+        // Returning to the chat route starts a catalog read from disk. Wait for
+        // it to finish, so the model compares against the selection it settled on.
+        await waitFor(() => expect(real.app.result.current.chatListLoading).toBe(false))
         if (model.pending) model.pending.superseded = true
         syncDraft(model, real)
       },
@@ -2005,9 +2008,13 @@ describe('useAppController: a send the server rejects', () => {
           const stage = clerum.chat.upsertMessages.getMockImplementation()!
           const removeChat = clerum.chat.delete.getMockImplementation()!
           const subscribe = clerum.rpc.subscribeHostActivity.getMockImplementation()!
-          clerum.chat.create.mockImplementation(async (...args) =>
-            scheduler.schedule(create(...args), 'create')
-          )
+          // Hold the create itself, not only its result: the store writes the
+          // chat to disk, and a catalog read racing that write would let the
+          // test see a chat the model has not released yet.
+          clerum.chat.create.mockImplementation(async (...args) => {
+            await scheduler.schedule(Promise.resolve(), 'create')
+            return create(...args)
+          })
           clerum.chat.setLastActive.mockImplementation(async (...args) =>
             scheduler.schedule(lastActive(...args), 'last-active')
           )

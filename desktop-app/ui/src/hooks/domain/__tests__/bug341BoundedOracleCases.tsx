@@ -289,7 +289,10 @@ async function observe(
   let holdCatalog = false
   const clock = Date.now.bind(Date)
   let offset = 0
-  const date = vi.spyOn(Date, 'now').mockImplementation(() => clock() + offset)
+  // Stands still except for `offset`: on a slow machine a running clock expires
+  // the 5s catalog cache by itself and adds catalog reads to the count below.
+  const startedAt = clock()
+  const date = vi.spyOn(Date, 'now').mockImplementation(() => startedAt + offset)
   const holdClear = true
   let captured = 0
   let catalogIpc = 0
