@@ -537,6 +537,35 @@ describe('EditCommunicationChannelPage setup guidance', () => {
     expect(screen.getByRole('button', { name: 'Slack reply location' })).toBeInTheDocument()
     expect(screen.getByTestId('slack-mention-rule')).toHaveTextContent(SLACK_SOLE_THREAD_RULE)
     expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
+          'The workspace is detected when a user verifies a Slack conversation.'
+      )
+    ).toBeInTheDocument()
+  })
+
+  it('opens a Telegram and Slack channel on the Telegram tab, without rendering the Slack panel', async () => {
+    mockChannel('telegram-and-slack', {
+      credentialsSecretRef: { name: 'cc-telegram-and-slack-credentials' },
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
+      slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: false },
+    })
+    render(
+      <ToastProvider>
+        <EditCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await screen.findByRole('button', { name: /Provider/ })
+
+    // Witness: the Telegram panel is rendered (hidden on the first step).
+    expect(
+      screen.getByRole('button', { name: 'Telegram reply behavior', hidden: true })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Slack reply location', hidden: true })
+    ).not.toBeInTheDocument()
+    expect(screen.queryByTestId('slack-mention-rule')).not.toBeInTheDocument()
   })
 
   it('keeps the Slack mention rule off a Telegram channel', async () => {
