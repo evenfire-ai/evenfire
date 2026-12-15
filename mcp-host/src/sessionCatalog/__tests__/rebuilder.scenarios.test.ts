@@ -19,9 +19,10 @@ import {
   parseHostEpoch,
 } from '@clerum/session-catalog-contract'
 import { createSessionTitleRedactor } from '../../core/safety/sessionTitleRedaction'
-import type { CatalogMetaSnapshot, CatalogOutboxBatch } from '../../db/worker/protocol'
+import type { CatalogMetaSnapshot, CatalogOutboxBatch, WorkerOp } from '../../db/worker/protocol'
 import type { HostLifecycleState } from '../../lifecycle/statelessHeartbeat'
 import { logger } from '../../logger'
+import { catalogSyncHold } from '../drainGate'
 import { sessionCatalogRebuildTotal, sessionCatalogRegressionTotal } from '../metrics'
 import { SessionCatalogPublisher } from '../publisher'
 import { SessionCatalogRebuilder, type SessionCatalogRebuilderOptions } from '../rebuilder'
@@ -777,6 +778,72 @@ describe('SessionCatalogRebuilder', () => {
     r.lifecycle.state = 'active'
     await r.rebuilder.pollNow()
     expect(r.model.get(NONCE_1)).toMatchObject({ status: 'completed' })
+  })
+
+  it('S-H20b: a drain during the epoch read of a cycle past the guard stops it before the rotation', async () => {
+    const h = catalogHarness()
+    let metaHeld = false
+    let release!: () => void
+    const released = new Promise<void>(resolve => (release = resolve))
+    const r = rig(
+      {
+        runOp: async <T>(op: WorkerOp) => {
+          if (op.kind === 'catalog_meta_read' && !metaHeld) {
+            metaHeld = true
+            await released
+          }
+          return h.handle.persistQueue.enqueueSync<T>(op)
+        },
+      },
+      h
+    )
+    await openRpcSession(r.h, USER_A, 'chat-20b')
+    const seqBefore = await r.seq()
+    // control-api shows this database's epoch, so the cycle reads the local one.
+    r.model.ingest.adopt(await r.dbId(), seqBefore)
+    r.model.register(NONCE_1)
+
+    const cycle = r.rebuilder.pollNow()
+    await vi_waitFor(() => metaHeld)
+    r.lifecycle.state = 'draining'
+    release()
+    await cycle
+
+    expect(r.rebuilder.getLastOutcome()).toEqual({ nonce: NONCE_1, outcome: 'not_active' })
+    expect(sentPhases(r.net).filter(p => p.phase === 'start')).toEqual([])
+    expect(await r.seq()).toBe(seqBefore)
+    expect(r.model.get(NONCE_1)?.status).toBe('pending')
+    expect(r.rebuilder.wantsHold(r.clock.now)).toBe(false)
+  })
+
+  it('S-H48: a drain after the rotation does not abort: the start and its retry go out and the rebuild ends under the hold', async () => {
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-48')
+    r.model.register(NONCE_1)
+    const holds: boolean[] = []
+    r.net.beforeRespond = method => {
+      if (method === 'POST') holds.push(catalogSyncHold(null, r.rebuilder, r.clock.now))
+    }
+    // The drain arrives while the first start is in flight; that start fails
+    // with a 5xx and is retried while draining.
+    r.net.responders.push(
+      () => undefined,
+      () => {
+        r.lifecycle.state = 'draining'
+        return { status: 503, body: {} }
+      }
+    )
+
+    await r.rebuilder.pollNow()
+
+    const starts = sentPhases(r.net).filter(p => p.phase === 'start')
+    expect(starts).toHaveLength(2)
+    expect(starts[1]).toEqual(starts[0])
+    expect(starts[0]!.hostEpoch).toBe(`${await r.dbId()}.${await r.seq()}`)
+    expect(holds.length).toBeGreaterThan(2)
+    expect(holds.every(hold => hold)).toBe(true)
+    expect(r.rebuilder.getLastOutcome()).toEqual({ nonce: NONCE_1, outcome: 'completed' })
+    expect(r.model.get(NONCE_1)).toMatchObject({ status: 'completed', attempt: 1 })
   })
 
   it('a 400/403/413 aborts and this process never starts the nonce again', async () => {
