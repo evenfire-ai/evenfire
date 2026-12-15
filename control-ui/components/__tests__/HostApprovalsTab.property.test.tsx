@@ -254,20 +254,22 @@ vi.mock('../../lib/hostApprovalSave', async importOriginal => {
 // ── Budget (Ruling 53) ──────────────────────────────────────────────────────
 
 // N = 50, below the spec's 100 (Ruling 53: the largest N under 60 s inside the
-// whole control-ui run). For PR A, on an Apple M4 with Node 24 (9 workers),
-// N = 100 took 54-78 s there and N = 75 took 41-48 s. With the Modes and
-// channels card (plan Task 20: its commands and 36 fixed examples, seed 101,
-// 10 cores), N = 75 took 64.7-65.6 s there, N = 60 61.7-64.0 s, N = 55
-// 57.4-58.1 s (within 2 s of the limit) and N = 50 51.8-52.5 s; N = 75 takes
-// 23-27 s alone. APPROVAL_MODEL_RUNS=100 runs the spec's N.
+// whole control-ui run; B1 Ruling 47). For PR A, on an Apple M4 with Node 24
+// (9 workers), N = 100 took 54-78 s there and N = 75 took 41-48 s. With the
+// Modes and channels card (plan Task 20, seed 101, 10 cores) and 36 fixed
+// examples, N = 75 took 64.7-65.6 s there, N = 60 61.7-64.0 s, N = 55
+// 57.4-58.1 s (within 2 s of the limit) and N = 50 51.8-52.5 s; with 42
+// examples (the Task 20 review; it ends with 43), N = 50 took 44.4-55.6 s in
+// 3 runs. Alone, N = 75 takes 22-28 s. APPROVAL_MODEL_RUNS=100 runs the
+// spec's N.
 const NUM_RUNS = Number(process.env.APPROVAL_MODEL_RUNS ?? 50)
 const MAX_COMMANDS = 60
 /**
  * The per-test timeout, per run: about twice the slowest mean time per run
  * measured inside the whole control-ui run (0.67 s with the card: 64.0 s over
  * 96 runs at N = 60; PR A's was 0.68 s, 78.4 s over 116 runs; single runs
- * there took up to 2.5 s). About 116 s at N = 50, and it grows with
- * APPROVAL_MODEL_RUNS.
+ * there took up to 2.5 s). About 126 s at N = 50 with 43 examples, and it
+ * grows with APPROVAL_MODEL_RUNS.
  */
 const TIMEOUT_MS_PER_RUN = 1_350
 
@@ -4126,10 +4128,12 @@ function checkS10(w: World): void {
 }
 
 /**
- * S12 (spec §7 PR B A4, B1 Ruling 46), over stored state: a per-tool save
- * never stores a first-save policy for an agent whose block a write of this
- * instance created. Checked for each save whose base had no block, once such
- * a write settled:
+ * S12 (spec §7 PR B A4, as amended by B1 Rulings 46 and 48), over stored
+ * state: a per-tool save never stores a first-save policy for an agent whose
+ * block a write of this instance created; if another writer removes that
+ * block before the save's read, the agent inherits again and the save is a
+ * first save. Checked for each save whose base had no block, once such a
+ * write settled:
  * - a save that starts after that write is no first save;
  * - no PUT built from a read that shows the block carries a first-save policy;
  * - a PUT built from a read taken before that creation may still be sent:
@@ -4137,11 +4141,10 @@ function checkS10(w: World): void {
  *   (409) and stores nothing, and the retry stops at step 3
  *   (`S12staleRead`, example `perToolStaleFirstSave`);
  * - no PUT of the save that carries a first-save policy is stored, unless
- *   another writer removed the block after this instance created it and the
- *   PUT was built from a read taken after that removal: the agent again has
- *   no block of its own, and step 3 compares the save's fresh read with its
- *   base, which had none (as S11's "unless a later load says so";
- *   `S12removedSince`, example `perToolFirstSaveAfterRemoval`).
+ *   another writer removed the block after the creating write applied and
+ *   the PUT was built from a read taken after that removal: the agent
+ *   inherits again (B1 Ruling 48; `S12removedSince`, examples
+ *   `perToolFirstSaveAfterRemoval` and `perToolFirstSaveRemovedBeforeAnswer`).
  */
 function checkS12(w: World): void {
   for (const save of w.saves) {
@@ -6606,9 +6609,10 @@ const PINS = {
       ? null
       : 'no per-tool first save sent its policy on a read from before this tab created the block'
   },
-  // S12 after an outside removal: the per-tool first save started before this
-  // tab's switch created the block, another writer removed the block, and
-  // the save's read, taken after that, stores its policy as a first save.
+  // S12's last sentence (B1 Ruling 48): the per-tool first save started before
+  // this tab's switch created the block, another writer removed the block,
+  // and the save's read, taken after that, stores its policy as a first save:
+  // the agent inherits again.
   perToolFirstSaveAfterRemoval: (w: World) => {
     const record = w.switches.find(item => item.outcome?.kind === 'saved' && item.outcome.created)
     const removed = w.timeline.some(
@@ -7647,10 +7651,10 @@ const EXAMPLES: Example[] = [
       new UntilSettled(16),
     ],
   ],
-  // S12 after an outside removal (see checkS12): a per-tool first save is
+  // S12's last sentence (B1 Ruling 48, see checkS12): a per-tool first save is
   // pressed; this tab's switch creates the block before the save's read
   // arrives; another writer then removes the block; the save's read finds
-  // none, as its base did, and the save stores its policy.
+  // none, so the agent inherits again, and the save stores its policy.
   [
     scriptedScheduler([
       'arrival GET alpha #5',
