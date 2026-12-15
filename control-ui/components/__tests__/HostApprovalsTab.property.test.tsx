@@ -514,6 +514,8 @@ type CardSaveRecord = {
   processed?: boolean
   /** When the save settled on the suite's ordering clock (`World.tick`). */
   settleTick?: number
+  /** When the save started (its Save or confirm) on that clock. */
+  startTick: number
 }
 
 type GroupWrite = { stored: HostObject; settleLogLen: number; settleStep: number }
@@ -1685,6 +1687,7 @@ function installTracking(w: World): void {
       instanceId: view.instanceId,
       viewId: view.id,
       startStep: w.step,
+      startTick: (w.tick += 1),
     }
     w.cardSaves.push(record)
     count(w.stats, 'events', 'F1')
@@ -6314,15 +6317,14 @@ const PINS = {
         cardPuts(w, item).length === 0 &&
         item.press.base.block?.modeCeiling === 'auto'
     )
-    // Its notice load reached the dirty card before Save.
+    // Its notice load was delivered to the dirty card before Save.
     const noticeLoad =
       elsewhere?.settleLogLen !== undefined &&
       save !== undefined &&
       loadDeliveries(w, 'alpha').some(
         entry =>
           entry.seq > (elsewhere.settleLogLen as number) &&
-          w.deliveries.indexOf(entry.seq) >= 0 &&
-          sentStep(w, entry) < save.startStep
+          (w.deliveredTick.get(entry.seq) ?? Infinity) < save.startTick
       )
     return elsewhere && save && noticeLoad
       ? null
@@ -6428,9 +6430,30 @@ const PINS = {
         item.outcome?.kind === 'saved' &&
         raisesFrom(item)
     )
-    return stop && landed
+    // Since the base: another writer raised, then a second tab's switch,
+    // which saved, wrote Manual back, both before the stopped save.
+    const elsewhere = w.switches.find(item => item.elsewhere && item.outcome?.kind === 'saved')
+    const raise = w.timeline.find(
+      event =>
+        event.kind === 'external' &&
+        stop !== undefined &&
+        event.step > stop.press.base.step &&
+        !manualEverywhere(event.after)
+    )
+    const back = w.timeline.find(
+      event =>
+        event.owner?.kind === 'switch' &&
+        event.owner.id === elsewhere?.id &&
+        manualEverywhere(event.after)
+    )
+    return stop &&
+      landed &&
+      raise !== undefined &&
+      back !== undefined &&
+      raise.step < back.step &&
+      back.step < stop.startStep
       ? null
-      : 'no raise stopped at the raise guard with no PUT, then landed from the dialog with its line'
+      : 'no raise stopped at the raise guard after a raise and a switch back, then landed from the dialog with its line'
   },
   cardB1g: (w: World) => {
     const record = w.switches.find(item => item.settledInInstance === true)
