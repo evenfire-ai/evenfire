@@ -70,7 +70,7 @@ export interface HelperLoopContext {
     discoverableNatives: ToolDefinition[],
     breakdownConversation: Conversation
   ): { reasoning: ReasoningPort; systemPromptFor: (tools: ToolDefinition[]) => string }
-  approvalModeInputs(signal: AbortSignal): ApprovalModeInputs | undefined
+  approvalModeInputs(): ApprovalModeInputs | undefined
   safety: Safety
   shared: SharedLoopSettings
   /** The parent's authorityV2 wrappers, present only on an authorityV2 turn. */
@@ -223,7 +223,7 @@ function helperApprovalMode(
   ctx: HelperLoopContext,
   signal: AbortSignal
 ): ApprovalModeInputs | undefined {
-  const inner = ctx.approvalModeInputs(signal)
+  const inner = ctx.approvalModeInputs()
   if (!inner) return undefined
   return {
     ...inner,

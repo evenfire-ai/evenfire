@@ -2474,10 +2474,8 @@ export class TaskExecutor {
           systemPromptFor: this.legacySystemPromptFor(discoverableNatives, identity, metadata),
         }
       },
-      approvalModeInputs: signal =>
-        this.approvalModeApplies()
-          ? this.approvalModeInputs(parentConversation, signal)
-          : undefined,
+      approvalModeInputs: () =>
+        this.approvalModeApplies() ? this.approvalModeInputs(parentConversation) : undefined,
       safety: new BasicSafety(this.deps.secretEntriesProvider),
       shared,
       ...(authorityBinding
@@ -3184,10 +3182,10 @@ export class TaskExecutor {
   }
 
   /**
-   * `signal` cancels this caller's classifier calls on top of the task abort.
-   * The parent loop passes none; a helper passes its own deadline.
+   * A classifier call's own `signal` cancels it on top of the task abort. The
+   * parent loop passes none; a helper passes its own signal on each call.
    */
-  private approvalModeInputs(conversation: Conversation, signal?: AbortSignal): ApprovalModeInputs {
+  private approvalModeInputs(conversation: Conversation): ApprovalModeInputs {
     return {
       storedMode: () =>
         requestedApprovalMode(conversation.channel_type ?? undefined, conversation.approval_mode),
@@ -3208,10 +3206,6 @@ export class TaskExecutor {
       approvalTools: () => this.approvalSnapshot().effective?.tools,
       classify: (call, description, callSignal) => {
         const caller = this.classifierCaller()
-        const extraSignal =
-          signal && callSignal && signal !== callSignal
-            ? AbortSignal.any([signal, callSignal])
-            : (callSignal ?? signal)
         // `setUsageReporter` sets the reporter and the static context
         // together. Without both, usage reporting is not wired, and the call
         // reports nothing rather than billing a placeholder Host.
@@ -3225,7 +3219,7 @@ export class TaskExecutor {
           providerType: caller.providerType,
           modelName: caller.modelName,
           taskSignal: this.abortController.signal,
-          ...(extraSignal ? { signal: extraSignal } : {}),
+          ...(callSignal ? { signal: callSignal } : {}),
           usage:
             reporter && staticContext
               ? { reporter, context: this.buildDefaultUsageContext(), staticContext }
