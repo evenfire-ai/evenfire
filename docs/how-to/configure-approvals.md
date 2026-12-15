@@ -512,10 +512,10 @@ Open the agent in Control UI and choose the **Approvals** tab, between
 `/agents/<name>/approvals` link redirects there). It does three things.
 
 - **Shows and changes the approval settings** in the **Modes and channels**
-  card: the highest mode and what it lets run, the shell judge (shown in Auto
-  and Allow all), who can run above Manual from a channel, each channel
-  type's switch and listed people, and the mode each kind of chat runs at as
-  a result. The card is described next.
+  card: the highest mode and what it lets run, who can run above Manual from
+  a channel, each channel type's switch and listed people, and the mode each
+  kind of chat runs at as a result. It also shows the shell judge (in Auto
+  and Allow all), which it does not change. The card is described next.
 - **Lowers the ceiling with one button.** **Set to Manual now** is the off
   switch, described after the card.
 - **Edits per-tool overrides.** Each native tool is **Default / Required /
