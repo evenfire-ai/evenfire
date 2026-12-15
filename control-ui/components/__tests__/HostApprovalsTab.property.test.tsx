@@ -259,8 +259,8 @@ vi.mock('../../lib/hostApprovalSave', async importOriginal => {
 // Modes and channels card (plan Task 20, seed 101, 10 cores) and 36 fixed
 // examples, N = 75 took 64.7-65.6 s there, N = 60 61.7-64.0 s, N = 55
 // 57.4-58.1 s (within 2 s of the limit) and N = 50 51.8-52.5 s; with 42
-// examples, N = 50 took 44.4-55.6 s in 3 runs, and with the 47 of the second
-// review round 54.4-56.0 s in 3 runs. Alone, N = 75 takes 22-28 s.
+// examples, N = 50 took 44.4-55.6 s in 3 runs, with 47 54.4-56.0 s, and with
+// the 48 of the third review round 54.7-55.6 s. Alone, N = 75 takes 22-28 s.
 // APPROVAL_MODEL_RUNS=100 runs the spec's N.
 const NUM_RUNS = Number(process.env.APPROVAL_MODEL_RUNS ?? 50)
 const MAX_COMMANDS = 60
@@ -268,7 +268,7 @@ const MAX_COMMANDS = 60
  * The per-test timeout, per run: about twice the slowest mean time per run
  * measured inside the whole control-ui run (0.67 s with the card: 64.0 s over
  * 96 runs at N = 60; PR A's was 0.68 s, 78.4 s over 116 runs; single runs
- * there took up to 2.5 s). About 131 s at N = 50 with 47 examples, and it
+ * there took up to 2.5 s). About 132 s at N = 50 with 48 examples, and it
  * grows with APPROVAL_MODEL_RUNS.
  */
 const TIMEOUT_MS_PER_RUN = 1_350
@@ -646,7 +646,13 @@ type World = {
   tick: number
   sentTick: Map<number, number>
   arrivedTick: Map<number, number>
+  /** The fake reached the delivery point; set even when the client had given up. */
   deliveredTick: Map<number, number>
+  /**
+   * The client's `fetch` settled: answered, aborted (a timer, a signal) or
+   * failed. What the protocols await, so their counts end after it.
+   */
+  clientSettledTick: Map<number, number>
   seeds: Record<Agent, HostObject>
   observed: Record<Agent, HostObject>
   appliedSeen: Set<number>
@@ -1480,7 +1486,15 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
         const entry = fake.log[before]
         owners.set(entry.seq, owner)
         sentAt.set(entry.seq, world?.step ?? 0)
-        if (world) world.sentTick.set(entry.seq, (world.tick += 1))
+        if (world) {
+          const at = world
+          at.sentTick.set(entry.seq, (at.tick += 1))
+          // Registered before the caller's own handlers, so it runs first.
+          const settled = () => {
+            at.clientSettledTick.set(entry.seq, (at.tick += 1))
+          }
+          void response.then(settled, settled)
+        }
         // The fake gives an armed hold to the first matching request after it.
         const fault = world?.faults.find(
           item =>
@@ -1537,6 +1551,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     sentTick: new Map(),
     arrivedTick: new Map(),
     deliveredTick: new Map(),
+    clientSettledTick: new Map(),
     seeds: { alpha: clone(seeds.alpha), beta: clone(seeds.beta) },
     observed: { alpha: fake.stored('alpha'), beta: fake.stored('beta') },
     appliedSeen: new Set(),
@@ -3990,10 +4005,12 @@ function checkS4card(w: World): void {
 
 /**
  * The switch's read was sent while this raising card PUT was counted in
- * flight (spec §6.3 B1, D5w; B1 Ruling 11): sent before the read, and its
- * answer delivered after the read was sent, or with no answer, its step-13
- * re-read (the save's next read) delivered after it, or else the save not
- * settled before it.
+ * flight (spec §6.3 B1, D5w; B1 Ruling 11), with the window the product's
+ * count has (`raisingSavesInFlight`, B1 Ruling 51): from just before the PUT
+ * is sent until its answer settles, or, when step 13 decides instead (no
+ * answer, a 5xx, a 2xx with no Host), until the step-13 re-read settles. Both
+ * ends are where the client's `fetch` settled (`clientSettledTick`), never
+ * the fake's delivery point, which a PUT the client gave up on still reaches.
  */
 function inFlightAtSend(
   w: World,
@@ -4003,12 +4020,18 @@ function inFlightAtSend(
 ): boolean {
   const sent = w.sentTick.get(read.seq) ?? Infinity
   if ((w.sentTick.get(put.seq) ?? Infinity) >= sent) return false
-  const reread = ownedReads(w, { kind: 'card', id: save.id }).find(
-    entry => entry.seq > put.seq && entry.delivered
-  )
+  const status = put.response?.status ?? 0
+  const body = put.response?.body
+  const ok = status >= 200 && status < 300
+  const decidedByAnswer =
+    put.delivered && (ok ? isRecord(body) && isRecord(body.spec) : status < 500)
+  const reread = ownedReads(w, { kind: 'card', id: save.id }).find(entry => entry.seq > put.seq)
   const ended =
-    w.deliveredTick.get(put.seq) ??
-    (reread ? w.deliveredTick.get(reread.seq) : undefined) ??
+    (decidedByAnswer
+      ? w.clientSettledTick.get(put.seq)
+      : reread
+        ? w.clientSettledTick.get(reread.seq)
+        : undefined) ??
     save.settleTick ??
     Infinity
   return ended > sent
@@ -6417,6 +6440,25 @@ const PINS = {
     unfencedRaises(w).some(({ save }) => save.press.labels !== null)
       ? null
       : 'no raise from a Manual base landed after an Already Manual run, from a confirmed dialog',
+  // B1c with a held PUT (B1 Ruling 51): the raise PUT is held, its timer
+  // aborts it, and the save ends at its step-13 re-read; the switch then finds
+  // Manual; the held PUT is released afterwards and lands. Not B1g: the
+  // product's count had ended before the switch read.
+  cardB1cHeldAbandoned: (w: World) =>
+    unfencedRaises(w).some(({ save }) => {
+      const put = cardPuts(w, save)[0]
+      return (
+        save.press.labels !== null &&
+        save.outcome?.kind === 'maybe' &&
+        put !== undefined &&
+        !put.delivered &&
+        w.faults.some(
+          fault => fault.kind === 'hold' && fault.entrySeq === put.seq && fault.appliedLate
+        )
+      )
+    })
+      ? null
+      : 'no raise of a held PUT the browser gave up on landed after an Already Manual run',
   // S4's first fenced case, within one tab (D5s): the card's read arrives,
   // the switch's read finds Manual and reaches the browser first, and the
   // card's raise is stopped by the switch check before any PUT.
@@ -7618,6 +7660,33 @@ const EXAMPLES: Example[] = [
       new SetToManual(false),
       new UntilSettled(16),
       new UntilSettled(16),
+    ],
+  ],
+  // B1c with a held PUT (B1 Ruling 51): as cardB1c, with the raise PUT held
+  // before its apply, aborted by its 10 s timer, and released after the
+  // switch found Manual.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 56,
+      pin: 'cardB1cHeldAbandoned',
+    },
+    [
+      new Step(4),
+      new ArmFault('alpha', 'put', 'hold'),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new Step(2),
+      new AdvanceClock(10_000),
+      new UntilSettled(8),
+      new Step(4),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new Step(4),
+      new ReleaseHold(),
+      new Step(4),
     ],
   ],
   // B1d (U4), L7: this tab's switch saves Manual while the card is in Edit
