@@ -243,6 +243,11 @@ export class SpawnAgentTool implements Tool {
         try {
           return await deps.startHelper(task, helperKey, { signal, timeoutSignal })
         } catch (err) {
+          // A rejection after a signal fired is that signal's outcome, as
+          // runHelper maps a thrown loop: the helper's own deadline first,
+          // then the parent's abort. Neither is a fault, so neither is logged.
+          if (timeoutSignal.aborted) return emptyResult(task.label, 'timed_out')
+          if (parentSignal.aborted) return emptyResult(task.label, 'cancelled')
           // The helper's own error text can carry content; log the error class only.
           logger.warn(
             {

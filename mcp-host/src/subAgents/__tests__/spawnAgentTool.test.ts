@@ -251,6 +251,41 @@ describe('SpawnAgentTool.execute', () => {
     expect(capacity.running).toBe(0)
   })
 
+  it('a startHelper that rejects after the parent signal aborts gives cancelled, not failed', async () => {
+    const parent = new AbortController()
+    const startHelper = vi.fn<Start>(
+      (_task, _key, { signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted mid start')), {
+            once: true,
+          })
+        })
+    )
+    const { tool } = make({ startHelper })
+    const pending = tool.execute(tasks(1), ctx({ signal: parent.signal }))
+    await vi.waitFor(() => expect(startHelper).toHaveBeenCalledTimes(1))
+    parent.abort()
+    const [entry] = parse((await pending).content).results!
+    expect(entry).toMatchObject({ status: 'cancelled' })
+    expect(entry).not.toHaveProperty('reason')
+  })
+
+  it('a startHelper that rejects after the helper deadline gives timed_out, not failed', async () => {
+    const startHelper = vi.fn<Start>(
+      (_task, _key, { timeoutSignal }) =>
+        new Promise((_resolve, reject) => {
+          timeoutSignal.addEventListener('abort', () => reject(new Error('deadline mid start')), {
+            once: true,
+          })
+        })
+    )
+    const { tool } = make({ config: () => ({ ...ENABLED, helperTimeoutMs: 20 }), startHelper })
+    const [entry] = parse((await tool.execute(tasks(1), ctx())).content).results!
+    expect(startHelper).toHaveBeenCalledTimes(1)
+    expect(entry).toMatchObject({ status: 'timed_out' })
+    expect(entry).not.toHaveProperty('reason')
+  })
+
   it('all started helpers failed -> is_error false; a rejecting startHelper becomes failed/error', async () => {
     const { tool } = make({
       startHelper: async () => {
