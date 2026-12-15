@@ -2626,8 +2626,6 @@ export class ChannelReader {
       console.log('\n' + '-'.repeat(50))
       console.log(`[Main] New message from ${msg.channelType}`)
       console.log(`[Main]   Channel: ${msg.channelType} (${msg.channelId})`)
-      console.log(`[Main]   Sender: ${msg.sender}`)
-      console.log(`[Main]   Message ID: ${msg.messageId || '(none)'}`)
       if (msg.providerIdentity?.providerEventId) {
         console.log(`[Main]   Provider Event: ${msg.providerIdentity.providerEventId}`)
       }
@@ -2642,7 +2640,11 @@ export class ChannelReader {
         providerEventKey &&
         (this.inFlightProviderEvents.has(providerEventKey) || priorProviderEvent !== undefined)
       ) {
-        console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
+        // A `message:` key holds the sender and the message id; log its medium and channel only.
+        const loggedKey = providerEventKey.startsWith('message:')
+          ? `message:${msg.channelType}:${msg.channelId}`
+          : providerEventKey
+        console.warn(`[Main] Duplicate provider message ignored: ${loggedKey}`)
         continue
       }
       if (providerEventKey) {
