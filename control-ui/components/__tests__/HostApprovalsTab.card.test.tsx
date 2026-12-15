@@ -3013,7 +3013,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
 
       await clickSave()
-      if (cardDialog()) await confirmDialog()
+      // The draft loosens nothing (Telegram off, Manual), so Save asks nothing.
+      expect(cardDialog(), 'no dialog').toBeNull()
       await waitFor(() => expect(cardMessage()).not.toBeNull())
       expect(cardMessage()?.textContent).toBe(CARD_CONFLICT_MESSAGE)
       // The other admin's block as the CRD stored it (Slack's switch defaulted), at Manual.
@@ -3226,7 +3227,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       await act(async () => {
         fireEvent.click(within(firstCard).getByRole('button', { name: SAVE_LABEL }))
       })
-      if (cardDialog()) await confirmDialog()
+      // Slack off at the card's base (Auto) loosens nothing, so Save asks nothing.
+      expect(cardDialog(), 'no dialog').toBeNull()
       const banner = await waitFor(() => {
         const node = firstCard.querySelector<HTMLElement>('.cu-host-approvals-tab__card-message')
         expect(node).not.toBeNull()
