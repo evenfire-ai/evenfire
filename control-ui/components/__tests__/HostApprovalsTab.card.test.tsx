@@ -152,6 +152,9 @@ import {
 const FOO = '/api/v1/admin/hosts/foo'
 const FOO_DETAIL = '/api/v1/admin/hosts/foo/detail'
 
+/** Control UI's stylesheet, for the rules a class of the card relies on. */
+const CONTROL_UI_CSS = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8')
+
 type Block = Record<string, unknown>
 
 /** Agent foo as control-api returns it, at `generation`; `approval` is its block, none when undefined. */
@@ -3324,6 +3327,22 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
           tab.unmount()
         })
+      })
+
+      it("Task 17 review m7: the edit view's notice paragraph takes a cu- class whose rule resets the browser's margin", async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        await clickSetToManual()
+        await switchEnded()
+
+        const paragraph = within(card()).getByText(SWITCH_NOTICES.saved)
+        expect(paragraph.tagName).toBe('P')
+        const rules = Array.from(paragraph.classList).map(
+          name =>
+            CONTROL_UI_CSS.match(new RegExp(`(?:^|\\n)\\.${name}\\s*\\{([^}]*)\\}`))?.[1] ?? ''
+        )
+        expect(rules.join('\n')).toMatch(/(?:^|[;{\s])margin:\s*0;/)
+        tab.unmount()
       })
 
       it('the later notice replaces the earlier: "changed elsewhere", then the switch; then "changed elsewhere" again', async () => {

@@ -5772,6 +5772,13 @@ td.cu-registry-description {
   gap: var(--cu-space-1);
 }
 
+/* The edit view's status line ("changed elsewhere", or the switch's notice),
+   one sentence a paragraph, with no browser margin. */
+.cu-host-approvals-tab__card-status-text {
+  margin: 0;
+  line-height: var(--cu-line-height-normal);
+}
+
 /* A save that stopped, in the card's error banner, which takes the focus. */
 .cu-host-approvals-tab__card-message {
   display: grid;

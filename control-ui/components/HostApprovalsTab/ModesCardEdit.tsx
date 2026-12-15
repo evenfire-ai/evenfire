@@ -375,7 +375,9 @@ export function ModesCardEdit({ card, loadPending, saving, onSave, onCancel }: M
         role="status"
       >
         {notices.map(text => (
-          <p key={text}>{text}</p>
+          <p className="cu-host-approvals-tab__card-status-text" key={text}>
+            {text}
+          </p>
         ))}
       </div>
       <HighestModeGroup card={card} saving={saving} />
