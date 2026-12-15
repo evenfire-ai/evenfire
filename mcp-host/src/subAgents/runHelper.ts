@@ -14,6 +14,7 @@ import {
   type HelperResult,
   type HelperStatus,
   type NeedsApprovalEntry,
+  errorLogFields,
   isContextOverflowError,
   truncateAnswer,
 } from './helperOutcome'
@@ -41,6 +42,8 @@ export function helperSurface(channelType: string | undefined): HelperSurface {
 }
 
 export interface HelperRunInput {
+  /** The parent task's id, so helper log lines can be tied to it. */
+  taskId: string
   label: string
   /** The parent's abort signal. */
   signal: AbortSignal
@@ -64,6 +67,10 @@ function signalOutcome(input: HelperRunInput): Outcome | undefined {
   return undefined
 }
 
+function helperKeyOf(input: HelperRunInput): string {
+  return input.helperKey ?? input.label
+}
+
 function errorOutcome(input: HelperRunInput, err: unknown, labelLength: number): Outcome {
   const fromSignal = signalOutcome(input)
   if (fromSignal) return fromSignal
@@ -75,7 +82,16 @@ function errorOutcome(input: HelperRunInput, err: unknown, labelLength: number):
   if (isContextOverflowError(err)) {
     return { status: 'failed', reason: 'context_overflow', answer: '' }
   }
-  logger.warn({ event: 'helper_failed', label_length: labelLength }, 'Helper failed')
+  logger.warn(
+    {
+      event: 'helper_failed',
+      task_id: input.taskId,
+      helper_key: helperKeyOf(input),
+      label_length: labelLength,
+      ...errorLogFields(err),
+    },
+    'Helper failed'
+  )
   return { status: 'failed', reason: 'error', answer: '' }
 }
 
@@ -117,7 +133,7 @@ function entryFor(
  */
 export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promise<HelperResult> {
   const startedAt = Date.now()
-  const helperKey = input.helperKey ?? input.label
+  const helperKey = helperKeyOf(input)
   const labelLength = [...input.label].length
   const needsApproval: NeedsApprovalEntry[] = []
   const seen = new Set<string>()
@@ -125,7 +141,12 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
   let outcome: Outcome
 
   logger.info(
-    { event: 'helper_started', helper_key: helperKey, label_length: labelLength },
+    {
+      event: 'helper_started',
+      task_id: input.taskId,
+      helper_key: helperKey,
+      label_length: labelLength,
+    },
     'Helper started'
   )
 
@@ -178,6 +199,7 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
   logger.info(
     {
       event: 'helper_finished',
+      task_id: input.taskId,
       helper_key: helperKey,
       status: outcome.status,
       reason: outcome.reason,

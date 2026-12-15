@@ -15,6 +15,7 @@ import {
 } from '../../core/tools/generatedArtifactAttachments'
 import { knownNativeToolNames } from '../../core/tools/nativeToolRegistry'
 import type { Attachment } from '../../core/types'
+import { logger } from '../../logger'
 import { HelperCapacity } from '../capacity'
 import { SUB_AGENTS_DISABLED, type SubAgentsConfig } from '../config'
 import type { HelperResult } from '../helperOutcome'
@@ -50,6 +51,7 @@ function make(over: Partial<SpawnAgentDeps> = {}) {
   const capacity = over.capacity ?? new HelperCapacity()
   const startHelper = vi.fn<Start>(async task => result(task.label))
   const deps: SpawnAgentDeps = {
+    taskId: 'task-9',
     config: () => ENABLED,
     interactive: true,
     capacity,
@@ -263,6 +265,30 @@ describe('SpawnAgentTool.execute', () => {
       ['failed', 'error'],
     ])
     expect(out.content).not.toContain('boom')
+  })
+
+  it('logs helper_start_failed with the task id, helper key and error class, never the message', async () => {
+    const warn = vi.spyOn(logger, 'warn')
+    try {
+      const { tool } = make({
+        startHelper: async () => {
+          throw new RangeError('boom with private text')
+        },
+      })
+      await tool.execute(tasks(1), ctx())
+      expect(warn).toHaveBeenCalledWith(
+        {
+          event: 'helper_start_failed',
+          task_id: 'task-9',
+          helper_key: '1-0',
+          error_type: 'RangeError',
+        },
+        expect.any(String)
+      )
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('private text')
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('invalid entry on a full host -> invalid_task, not host_cap', async () => {

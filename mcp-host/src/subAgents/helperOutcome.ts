@@ -50,3 +50,20 @@ export function isContextOverflowError(err: unknown): boolean {
   if (code === LlmErrorCode.ContextLengthExceeded) return true
   return typeof message === 'string' && OVERFLOW_MESSAGE.test(message)
 }
+
+const ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
+
+/**
+ * What a helper log line may say about an error: its class and, when it has
+ * one, its code. Never the message, which can carry content the helper read.
+ * A code that is not a short identifier is left out for the same reason.
+ */
+export function errorLogFields(err: unknown): { error_type: string; error_code?: string } {
+  const errorType = err instanceof Error ? err.name : typeof err
+  const code =
+    typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined
+  const text = typeof code === 'number' ? String(code) : code
+  return typeof text === 'string' && ERROR_CODE_PATTERN.test(text)
+    ? { error_type: errorType, error_code: text }
+    : { error_type: errorType }
+}

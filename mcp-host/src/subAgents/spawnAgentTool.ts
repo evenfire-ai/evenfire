@@ -5,7 +5,7 @@ import type { Attachment, ToolOutput } from '../core/types'
 import { logger } from '../logger'
 import type { HelperCapacity } from './capacity'
 import type { SubAgentsConfig } from './config'
-import type { HelperResult } from './helperOutcome'
+import { type HelperResult, errorLogFields } from './helperOutcome'
 import {
   HELPER_LABEL_PATTERN,
   HELPER_TEXT_MAX_CHARS,
@@ -106,6 +106,8 @@ export const SPAWN_AGENT_DESCRIPTION = [
 ].join(' ')
 
 export interface SpawnAgentDeps {
+  /** The parent task's id, for log lines. */
+  taskId: string
   config: () => SubAgentsConfig
   interactive: boolean
   capacity: HelperCapacity
@@ -139,10 +141,6 @@ function emptyResult(label: string, status: HelperResult['status'], answer = '')
     files: [],
     attachments: [],
   }
-}
-
-function describeThrown(err: unknown): string {
-  return err instanceof Error ? err.name : typeof err
 }
 
 export class SpawnAgentTool implements Tool {
@@ -241,12 +239,18 @@ export class SpawnAgentTool implements Tool {
           return emptyResult(task.label, timeoutSignal.aborted ? 'timed_out' : 'cancelled')
         }
         progress(task, 'running')
+        const helperKey = `${seq}-${task.index}`
         try {
-          return await deps.startHelper(task, `${seq}-${task.index}`, { signal, timeoutSignal })
+          return await deps.startHelper(task, helperKey, { signal, timeoutSignal })
         } catch (err) {
           // The helper's own error text can carry content; log the error class only.
           logger.warn(
-            { event: 'helper_start_failed', error_type: describeThrown(err) },
+            {
+              event: 'helper_start_failed',
+              task_id: deps.taskId,
+              helper_key: helperKey,
+              ...errorLogFields(err),
+            },
             'Helper could not run'
           )
           return { ...emptyResult(task.label, 'failed'), reason: 'error' }

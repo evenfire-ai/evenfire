@@ -111,6 +111,7 @@ function makeLoop(setup: Setup) {
 
 function input(over: Partial<HelperRunInput> = {}): HelperRunInput {
   return {
+    taskId: 'task-77',
     label: 'jira',
     signal: new AbortController().signal,
     timeoutSignal: new AbortController().signal,
@@ -503,8 +504,9 @@ describe('runHelper telemetry', () => {
       .map(c => c[0] as Record<string, unknown>)
       .filter(o => typeof o === 'object' && 'event' in o)
     expect(events.map(e => e.event)).toEqual(['helper_started', 'helper_finished'])
-    expect(events[0]).toMatchObject({ helper_key: 'h1', label_length: 4 })
+    expect(events[0]).toMatchObject({ task_id: 'task-77', helper_key: 'h1', label_length: 4 })
     expect(events[1]).toMatchObject({
+      task_id: 'task-77',
       helper_key: 'h1',
       status: 'completed',
       needs_approval_count: 1,
@@ -520,14 +522,44 @@ describe('runHelper telemetry', () => {
     expect(dump).not.toContain('answer-text')
   })
 
-  it('logs helper_failed with the label length for an unclassified error', async () => {
+  it('logs helper_failed with the task id, helper key, label length and error class, never the message', async () => {
     const warn = vi.spyOn(logger, 'warn')
     const { loop } = makeLoop({ results: [] })
-    loopMock.override.push(() => Promise.reject(new Error('boom')))
-    await runHelper(input(), loop)
+    loopMock.override.push(() => Promise.reject(new TypeError('boom with private text')))
+    await runHelper(input({ helperKey: '3-1' }), loop)
     expect(warn).toHaveBeenCalledWith(
-      { event: 'helper_failed', label_length: 4 },
+      {
+        event: 'helper_failed',
+        task_id: 'task-77',
+        helper_key: '3-1',
+        label_length: 4,
+        error_type: 'TypeError',
+      },
       expect.any(String)
     )
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private text')
+  })
+
+  it('logs the error code of a failed helper when it is a short identifier', async () => {
+    const warn = vi.spyOn(logger, 'warn')
+    const { loop } = makeLoop({ results: [] })
+    const reset = Object.assign(new Error('socket hang up near secret-host'), {
+      code: 'ECONNRESET',
+    })
+    const odd = Object.assign(new Error('x'), { code: 'not an identifier: secret-host' })
+    loopMock.override.push(() => Promise.reject(reset))
+    await runHelper(input({ helperKey: '1-0' }), loop)
+    const second = makeLoop({ results: [] })
+    loopMock.override.push(() => Promise.reject(odd))
+    await runHelper(input({ helperKey: '1-1' }), second.loop)
+    const failed = warn.mock.calls
+      .map(call => call[0] as Record<string, unknown>)
+      .filter(fields => fields.event === 'helper_failed')
+    expect(failed).toEqual([
+      expect.objectContaining({ helper_key: '1-0', error_type: 'Error', error_code: 'ECONNRESET' }),
+      expect.not.objectContaining({ error_code: expect.anything() }),
+    ])
+    expect(failed[1]).toMatchObject({ helper_key: '1-1', error_type: 'Error' })
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('secret-host')
   })
 })

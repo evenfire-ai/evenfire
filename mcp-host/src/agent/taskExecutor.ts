@@ -3256,6 +3256,7 @@ export class TaskExecutor {
     const safety = new BasicSafety(this.deps.secretEntriesProvider)
     registry.register(
       new SpawnAgentTool({
+        taskId: this.taskId,
         config: subAgents,
         interactive: this.task.source === 'channel',
         capacity,
@@ -3272,6 +3273,7 @@ export class TaskExecutor {
           })
           return runHelper(
             {
+              taskId: this.taskId,
               label: task.label,
               helperKey,
               signal: signals.signal,
