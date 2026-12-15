@@ -18,13 +18,25 @@ export type ExternalChannelIdentityWithoutConversation = {
   createdAt: string
 }
 
-export async function getAdminUserWorkflowApprovalMediums(userId: string) {
-  return apiGet(
+export type AdminUserWorkflowApprovalMediumList = {
+  items: WorkflowApprovalMediumAccount[]
+  identities: ExternalChannelIdentityWithoutConversation[]
+}
+
+/**
+ * Reads the user's approval DMs and identities without a conversation. The list answer always
+ * carries both arrays; an answer without either one is refused instead of read as empty.
+ */
+export async function getAdminUserWorkflowApprovalMediums(
+  userId: string
+): Promise<AdminUserWorkflowApprovalMediumList> {
+  const response = (await apiGet(
     `/api/v1/admin/users/${encodeURIComponent(userId)}/workflow-approval-mediums`
-  ) as Promise<{
-    items?: WorkflowApprovalMediumAccount[]
-    identities?: ExternalChannelIdentityWithoutConversation[]
-  }>
+  )) as Partial<AdminUserWorkflowApprovalMediumList> | undefined
+  if (!Array.isArray(response?.items) || !Array.isArray(response?.identities)) {
+    throw new Error('Approval DM list answer is incomplete')
+  }
+  return { items: response.items, identities: response.identities }
 }
 
 export async function preferAdminUserWorkflowApprovalMedium(userId: string, accountId: string) {

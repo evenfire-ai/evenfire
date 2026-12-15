@@ -156,3 +156,24 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     expect(screen.queryByText(SECTION_TITLE)).not.toBeInTheDocument()
   })
 })
+
+describe('UserApprovalMediumsPanel list answer', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+  })
+
+  it.each([
+    ['without identities', { items: [] }],
+    ['without approval DMs', { identities: [] }],
+    ['with an empty body', undefined],
+  ])('shows the list error for an answer %s', async (_label, answer) => {
+    mocks.apiGet.mockResolvedValue(answer)
+
+    renderPanel()
+
+    expect(await screen.findByText('Approval DM list answer is incomplete')).toBeInTheDocument()
+    expect(mocks.apiGet).toHaveBeenCalledTimes(1)
+    expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
+    expect(screen.queryByText(SECTION_TITLE)).not.toBeInTheDocument()
+  })
+})

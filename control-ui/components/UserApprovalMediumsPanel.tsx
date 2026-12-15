@@ -42,8 +42,8 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       const media = await getAdminUserWorkflowApprovalMediums(userId)
-      setItems(media.items ?? [])
-      setIdentities(media.identities ?? [])
+      setItems(media.items)
+      setIdentities(media.identities)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
     } finally {
