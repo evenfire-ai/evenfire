@@ -31,7 +31,6 @@ FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-build.XXXXXX")" || exit 1
 # check compares that string with the T2_PROJECT_DIR run_build passes. A TMPDIR
 # with a trailing slash (the macOS default) leaves `//` in the mktemp path, which
 # `pwd` collapses, so the check would refuse every case. Normalize the same way.
-# Not `pwd -P`: it would also turn /var into /private/var and differ again.
 FIXTURE_ROOT="$(cd "$FIXTURE_ROOT" && pwd)" || exit 1
 verify_host_on_exit() {
   local result=$?
