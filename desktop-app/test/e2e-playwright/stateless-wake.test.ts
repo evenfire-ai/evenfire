@@ -583,8 +583,12 @@ async function readStatelessSessionIds(
 // rpc-proxy's answers to a read that reaches a cold host, as the main-process
 // RpcProxyClient projects them (`<op> failed (<status>): <body excerpt>`).
 // A wake-capable read (listSessions carries host:wake:write) holds until the
-// host is up or the hold deadline answers the structured 503 host_waking.
+// host is up or the hold deadline answers the structured 503 host_waking. A
+// held read whose retry runs out of the remaining hold budget on a host that
+// is up but slow gets the 504 instead (respondUpstreamUnavailable). Both apply
+// to any read riding a hold.
 const HOST_WAKING_REJECTION = /\(503\): \{"code":"host_waking"/
+const HELD_RETRY_TIMEOUT = /\(504\): \{"error":"Gateway Timeout"\}/
 // The chat-less model list deliberately carries no wake scope (it loads on
 // mount and focus, which are not gestures that may wake the host). Before any
 // wake entry exists rpc-proxy answers it with the pre-wake 502
@@ -594,7 +598,9 @@ const NO_WAKE_READ_REJECTION = /\(502\): \{"error":"Upstream host unavailable"\}
 // A read during a cold wake succeeds or gets the answer its scopes allow; null
 // is success. A 401/403 or any other error fails the burst.
 function isColdReadOutcome(error: string | null, wakeCapable: boolean): boolean {
-  if (error === null || HOST_WAKING_REJECTION.test(error)) return true
+  if (error === null || HOST_WAKING_REJECTION.test(error) || HELD_RETRY_TIMEOUT.test(error)) {
+    return true
+  }
   return !wakeCapable && NO_WAKE_READ_REJECTION.test(error)
 }
 
@@ -816,10 +822,11 @@ async function logoutViaUi(appPage: import('@playwright/test').Page): Promise<vo
 // list-sessions + load-models + send-message burst driven against the FIRST cold
 // wake (chat A, replicas 0), the VISIBLE session list carrying both identities
 // before and after navigation, VISIBLE transcript continuity, a usable model
-// picker, and a logout/login continuity cycle. The session/model reads now carry
-// host:wake:write, so the reads must not 403, must not fabricate an empty session
-// list, and must not lose either chat's identity across navigation or the auth
-// cycle. The repeat suspend/wake cycle (step 11) is Scenario 5, driven by the
+// picker, and a logout/login continuity cycle. The session read carries
+// host:wake:write and the chat-less model read only host:session:read; neither
+// may 403, the session read must not fabricate an empty session list, and
+// neither chat's identity may be lost across navigation or the auth cycle.
+// The repeat suspend/wake cycle (step 11) is Scenario 5, driven by the
 // bash gate's second pass after a fresh suspension.
 test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-chat continuity across nav + login', async ({
   appPage,
@@ -837,7 +844,7 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // it back to 0. No early probe send during the idle — a probe is itself a wake
   // that would burn the cold state. SF1: the concurrent list-sessions +
   // load-models burst then runs against THIS in-flight cold wake, so the
-  // wake-scoped reads are exercised while the host is actually waking — not
+  // session and model reads are exercised while the host is actually waking — not
   // against an already-warm host.
   await openStatelessAgent(appPage)
   const chatInput = appPage.getByTestId('chat-input')
@@ -1019,8 +1026,8 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   await exerciseVisibleModelPicker(appPage)
 
   // Post-warm concurrent burst (kept — one warm turn): list sessions + load
-  // models while a third send drives the composer, proving the wake-capable reads
-  // stay 200 even while a send is in flight, and the send is not double-forwarded
+  // models while a third send drives the composer, proving the session and model
+  // reads stay 200 even while a send is in flight, and the send is not double-forwarded
   // (SF4).
   const markerC = `WAKE_S4_C_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerC}`)
