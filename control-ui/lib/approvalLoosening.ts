@@ -399,7 +399,7 @@ export function cardLooseningLines(input: {
  * falls from Allow all.
  *
  * A first save (`before` undefined) claims only what the page can know
- * (Ruling 34). Before it Telegram, Slack and Teams read the cluster default,
+ * (B1 Ruling 34). Before it Telegram, Slack and Teams read the cluster default,
  * which the page cannot read, so they are left out, and `leftAllowAll` is
  * never set. Desktop and email are measured from `{}`, the code defaults, as
  * the dialog measures them; they run at Manual there, so `toManual` is not set

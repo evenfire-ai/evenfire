@@ -447,7 +447,7 @@ describe('cardLowerings', () => {
     })
   })
 
-  it('Ruling 34: a first save claims no Telegram, Slack or Teams lowering, and measures Desktop and email from the code defaults', () => {
+  it('B1 Ruling 34: a first save claims no Telegram, Slack or Teams lowering, and measures Desktop and email from the code defaults', () => {
     // Before a first save Telegram, Slack and Teams read the cluster default,
     // which the page cannot read; Desktop and email ran at Manual.
     expect(

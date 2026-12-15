@@ -140,7 +140,7 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * A save that stops at the inheritance check after such a write since Save
  * says to save again too (step 3), here or in the tab's root toast; the rule
  * then applies once it has settled. Only writes that came while the section
- * showed the save's agent count for that save (Ruling 45).
+ * showed the save's agent count for that save (B1 Ruling 45).
  */
 export function HostApprovalSection({
   host,
@@ -159,7 +159,7 @@ export function HostApprovalSection({
   // The block-creating writes of this tab, each rise counted for the agent the
   // section shows when it comes: the tab's count is the instance's, and a kept
   // section moves between agents, so a stop of one agent's save says to save
-  // again only after writes for that agent (Ruling 45). A rise that comes
+  // again only after writes for that agent (B1 Ruling 45). A rise that comes
   // while a dialog of a first save is open, the policy dialog or the
   // loosening dialog that follows a policy choice, closes it in the render
   // where the hook ends the edit's inheriting state: the agent has settings of
@@ -254,7 +254,7 @@ export function HostApprovalSection({
     // The tab hears every save that ends, even when the section is gone or
     // shows another agent. Step 3: a block-creating write of this tab for the
     // save's agent since Save made the block, so a root toast says to save
-    // again too (Ruling 45). Decided from the counts the last commit holds.
+    // again too (B1 Ruling 45). Decided from the counts the last commit holds.
     const createdHere =
       outcome.kind === 'created_elsewhere' &&
       (creditsRef.current.get(run.input.host) ?? 0) > run.creationsAtSave

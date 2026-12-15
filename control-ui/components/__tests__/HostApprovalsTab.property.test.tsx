@@ -6825,7 +6825,7 @@ const PINS = {
       ? null
       : 'the switch did not remove its own {} with a versioned PUT and end in the older-CRD failure'
   },
-  // S13's existence rule (seed 2034868564, Ruling 49 round): the run removes
+  // S13's existence rule (seed 2034868564, B1 Ruling 49 round): the run removes
   // its own {}; before its answer another writer creates and removes another
   // block, which is no fill of the run's {}.
   switchOwnRemovalThenOtherBlock: (w: World) => {
@@ -7603,7 +7603,7 @@ const EXAMPLES: Example[] = [
       new Step(6),
     ],
   ],
-  // The held path (Ruling 39): on an agent with no approval settings the
+  // The held path (B1 Ruling 39): on an agent with no approval settings the
   // card's first save is confirmed and its read is held; the per-tool section
   // saves a first save with "Nobody (Desktop only)", which creates the block;
   // this tab's switch then writes Manual. The card's read is released: the

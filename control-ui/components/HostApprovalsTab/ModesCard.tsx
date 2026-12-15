@@ -198,7 +198,7 @@ function switchMarkOf(host: string): SwitchMark {
  * approval warning of its answer, then, each under its condition, the two
  * lowering sentences, from the captured base to the stored block (on a first
  * save, no claim for Telegram, Slack and Teams, whose cluster default the
- * page cannot read: Ruling 34, `cardLowerings`). A notice
+ * page cannot read: B1 Ruling 34, `cardLowerings`). A notice
  * with any sentence adds, on a manifest-managed agent, the manifest warning
  * the switch's result shows (section 6.7), taken the way the switch takes it
  * (`switchManifestWarning`): the answer's own signal first, since it can show
@@ -244,7 +244,7 @@ function messageBody(
     case 'created_elsewhere':
       // Step 3: a block this tab created while the save ran is not from
       // elsewhere. Read now, so a creating write that reached the tab after
-      // the stop still counts (Ruling 41).
+      // the stop still counts (B1 Ruling 41).
       return (
         <>
           {ownBlockCreations > creationsAtSave
@@ -328,7 +328,7 @@ function messageBody(
  * - the raise guard's stop (`generation_moved`) in the same edit session
  *   moves the base generation (`applyGuardStop`) and asks again at once, the
  *   guard's line above the table; confirming starts a new save, on the
- *   original Save's switch mark (Ruling 33);
+ *   original Save's switch mark (B1 Ruling 33);
  * - every other end goes to the tab (`onSettled`), which seeds a success and
  *   shows its toast, and sends whatever no card on screen can show to the
  *   root toast. The card that ran it, still showing its agent, then shows a
@@ -354,7 +354,7 @@ function messageBody(
  * running, an open confirmation dialog closes, and a card in Edit moves its
  * base and draft to the outcome (`applySwitchOutcome`) and shows the
  * outcome's notice; when the run's stored Host brought a clean card another
- * writer's change, "changed elsewhere" shows instead (Ruling 37). A card in
+ * writer's change, "changed elsewhere" shows instead (B1 Ruling 37). A card in
  * the read view takes nothing from it. While a
  * save runs, the save keeps the input it captured at Save, and the card
  * holds the events, in order: once the save has settled, either way, the same
@@ -485,8 +485,8 @@ export function ModesCard({
     const notice = outcome.kind === 'saved' ? savedNoticeOf(run, outcome) : []
     // Step 3: a block-creating write of this tab since Save made the block,
     // so the admin saves again on it. Decided before the report, so the root
-    // toast of a stop no card shows says so too (Ruling 40); the card's own
-    // banner reads the count again at each render (Ruling 41).
+    // toast of a stop no card shows says so too (B1 Ruling 40); the card's own
+    // banner reads the count again at each render (B1 Ruling 41).
     const createdHere =
       outcome.kind === 'created_elsewhere' && creationsRef.current > run.creationsAtSave
     // The tab hears every save that ends. A raise-guard stop that can no

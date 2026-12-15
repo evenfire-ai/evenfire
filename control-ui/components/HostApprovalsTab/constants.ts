@@ -577,7 +577,7 @@ function problem(message: string, tone: 'warning' | 'error' = 'error'): Continua
 /**
  * Why a save that stopped wrote nothing, as the section words it. A block
  * that a write of this tab created for the save's agent while the save ran is
- * step 3's own case (`createdHere`, spec section 6.9 step 3; Ruling 45).
+ * step 3's own case (`createdHere`, spec section 6.9 step 3; B1 Ruling 45).
  */
 function stopReason(
   outcome: Extract<
@@ -610,7 +610,7 @@ function stopReason(
  * that stays as long as a continuation's problem; no section shows them then.
  * A stop at the inheritance check after a block-creating write of this tab
  * for that agent since Save (`createdHere`, as the section decided it) gives
- * step 3's own text, `BLOCK_CREATED_SAVE_AGAIN_TEXT` (Ruling 45).
+ * step 3's own text, `BLOCK_CREATED_SAVE_AGAIN_TEXT` (B1 Ruling 45).
  */
 export function continuationToast(
   host: string,
@@ -643,7 +643,7 @@ export function continuationToast(
  * words, except where they point at the card on screen. A conflict says what
  * PR A's continuation says, since no Cancel shows the latest then. A block
  * that a write of this tab created while the save ran is step 3's own case
- * (`createdHere`, Ruling 40).
+ * (`createdHere`, B1 Ruling 40).
  */
 function cardStopReason(
   outcome: Extract<
@@ -687,7 +687,7 @@ function cardStopReason(
  * - A stop at the inheritance check whose block a write of this tab created
  *   while the save ran (`createdHere`) gives step 3's own text,
  *   `BLOCK_CREATED_SAVE_AGAIN_TEXT`, after the refusal opening (§6.9 step
- *   10; Ruling 40).
+ *   10; B1 Ruling 40).
  */
 export function cardContinuationToast(
   host: string,
@@ -876,7 +876,7 @@ export const CHANGED_ELSEWHERE_TEXT =
  * `ModesCardState.switchNotice`), for each way the run ended: it stored
  * Manual, or found it ("Already Manual"). It takes the place of
  * `CHANGED_ELSEWHERE_TEXT`, unless the run's stored Host brought a clean card
- * another writer's change, which keeps that text (Ruling 37); the two never
+ * another writer's change, which keeps that text (B1 Ruling 37); the two never
  * show together.
  */
 export const SWITCH_NOTICES: Readonly<Record<'saved' | 'already', string>> = {

@@ -331,7 +331,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         // agent. So does a save whose section the tab dropped meanwhile: no
         // section on screen can show its outcome. A stop after this tab's own
         // block creation for that agent says so, as the section decided
-        // (`createdHere`, Ruling 45).
+        // (`createdHere`, B1 Ruling 45).
         if (
           !mountedRef.current ||
           current.host !== savedHost ||

@@ -1439,7 +1439,7 @@ describe('Set to Manual now (spec §6.3)', () => {
         expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_NO_VERSION_ERROR))
       })
 
-      it('the check read carries no generation: the empty-settings failure with the changed-again text, and no removal (Ruling 18)', async () => {
+      it('the check read carries no generation: the empty-settings failure with the changed-again text, and no removal (B1 Ruling 18)', async () => {
         const fake = strictlessFake(undefined)
         const check = fake.hold({ method: 'GET', path: FOO, nth: 2 })
         const switching = setManualNow('foo')
@@ -1971,7 +1971,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
     })
 
-    it("Ruling 11 (B1g): the count is taken when the read is sent: a raise answered before the read's answer still makes the run read again", async () => {
+    it("B1 Ruling 11 (B1g): the count is taken when the read is sent: a raise answered before the read's answer still makes the run read again", async () => {
       const fake = createFake({ modeCeiling: 'manual' })
       const cardPut = fake.hold({ method: 'PUT', path: FOO })
       const saving = saveSettings(raiseToAuto(fake))

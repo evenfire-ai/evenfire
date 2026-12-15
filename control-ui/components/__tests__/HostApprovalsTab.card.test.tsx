@@ -1597,7 +1597,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       })
     })
 
-    it('D4f a first save that raises nothing ("Nobody (Desktop only)", Manual) shows the dialog with no table, writes only once confirmed, and claims no lowering (Ruling 34)', async () => {
+    it('D4f a first save that raises nothing ("Nobody (Desktop only)", Manual) shows the dialog with no table, writes only once confirmed, and claims no lowering (B1 Ruling 34)', async () => {
       const { fake, tab } = await showTab(undefined)
       openEdit()
       fireEvent.click(radio('Manual'))
@@ -1624,7 +1624,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       tab.unmount()
     })
 
-    describe('U30 (D4f, Ruling 34) a first save', () => {
+    describe('U30 (D4f, B1 Ruling 34) a first save', () => {
       it('with "Everyone" and no stored ceiling shows the dialog with its three lines, and the write log is empty until it is confirmed', async () => {
         const { fake, tab } = await showTab(undefined)
         openEdit()
@@ -2368,7 +2368,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
-      it("Ruling 33: the guard-reopened save keeps the original Save's switch mark, so a switch run that started meanwhile still stops it", async () => {
+      it("B1 Ruling 33: the guard-reopened save keeps the original Save's switch mark, so a switch run that started meanwhile still stops it", async () => {
         const { fake, tab } = await showTab({ modeCeiling: 'auto' })
         openEdit()
         fireEvent.click(radio('Allow all'))
@@ -2629,7 +2629,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           expect(toast.message, outcome.kind).toBe(message)
           expect(toast.options.tone, outcome.kind).toBe(tone)
         }
-        // Ruling 40: a block a write of this tab created while the save ran.
+        // B1 Ruling 40: a block a write of this tab created while the save ran.
         expect(
           cardContinuationToast(
             host,
@@ -2713,7 +2713,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       second.unmount()
     })
 
-    describe('success and the focus (Ruling 32)', () => {
+    describe('success and the focus (B1 Ruling 32)', () => {
       it('success shows the toast and the read view of the saved answer, with the focus on Edit', async () => {
         const { fake, tab } = await showTab({ modeCeiling: 'auto' })
         openEdit()
@@ -3297,7 +3297,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         second.unmount()
       })
 
-      describe("Ruling 37: another writer's change inside this tab's switch's own Host keeps \"changed elsewhere\"", () => {
+      describe("B1 Ruling 37: another writer's change inside this tab's switch's own Host keeps \"changed elsewhere\"", () => {
         it('saved: a policy change another writer made comes in the switch\'s answer; the clean card says "changed elsewhere" and no switch notice', async () => {
           const { fake, tab } = await showTab({ modeCeiling: 'auto' })
           openEdit()
@@ -3945,7 +3945,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           return toasts
         }
 
-        it("Ruling 40: a step-3 stop no card shows names this tab's own creation in the root toast", async () => {
+        it("B1 Ruling 40: a step-3 stop no card shows names this tab's own creation in the root toast", async () => {
           const { fake, tab } = await showTab(undefined)
           const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
           await perToolSaveHere()
@@ -3967,7 +3967,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           tab.unmount()
         })
 
-        it('Ruling 40 partner: a block another writer created still says "created elsewhere" in the root toast', async () => {
+        it('B1 Ruling 40 partner: a block another writer created still says "created elsewhere" in the root toast', async () => {
           const { fake, tab } = await showTab(undefined)
           const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
           fake.writeExternal('foo', spec => {
@@ -3985,7 +3985,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           tab.unmount()
         })
 
-        it("the stop's text follows this tab's own creation when that write's answer comes after the stop (Ruling 41)", async () => {
+        it("the stop's text follows this tab's own creation when that write's answer comes after the stop (B1 Ruling 41)", async () => {
           const { fake, tab } = await showTab(undefined)
           const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
           // This tab's per-tool first save: its PUT applies, and its answer waits.
@@ -4180,7 +4180,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           tab.unmount()
         })
 
-        it('Ruling 45: this tab\'s switch creates the block while the loosening dialog of a first save with "Everyone" is open: the dialog closes with the notice, nothing is written, and the next Save lands', async () => {
+        it('B1 Ruling 45: this tab\'s switch creates the block while the loosening dialog of a first save with "Everyone" is open: the dialog closes with the notice, nothing is written, and the next Save lands', async () => {
           const { fake, tab } = await showTab(undefined)
           await toolsDraft()
           // The switch's read waits while the admin goes through both dialogs.
@@ -4365,7 +4365,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           tab.unmount()
         })
 
-        it("the per-tool stop's text follows this tab's own creation when that write's answer comes after the stop (Ruling 41 for the section)", async () => {
+        it("the per-tool stop's text follows this tab's own creation when that write's answer comes after the stop (B1 Ruling 41 for the section)", async () => {
           const { fake, tab } = await showTab(undefined)
           await toolsDraft()
           const toolsPut = fake.hold({ method: 'PUT', path: FOO })
@@ -4419,7 +4419,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           tab.unmount()
         })
 
-        describe("Ruling 45: the per-tool stop counts only this tab's writes for the save's agent", () => {
+        describe("B1 Ruling 45: the per-tool stop counts only this tab's writes for the save's agent", () => {
           const BAR = '/api/v1/admin/hosts/bar'
 
           /** Starts the per-tool first save with its PUT held at arrival; returns the hold. */

@@ -45,7 +45,7 @@ export interface HostApprovalSectionProps {
    * too; that save has closed its edit session by then. The count is the tab
    * instance's, and a kept section moves between agents, so the section counts
    * each rise for the agent it shows then (`CreditedCreations`): a save's stop
-   * says to save again only after writes counted for its own agent (Ruling 45).
+   * says to save again only after writes counted for its own agent (B1 Ruling 45).
    */
   ownBlockCreations: number
   /** The stored ceiling, for the loosening dialog's items. */
@@ -67,7 +67,7 @@ export interface HostApprovalSectionProps {
    * block, with the policy the first-save dialog chose. `info.createdHere` is
    * whether a `created_elsewhere` stop came after a block-creating write of
    * this tab for the save's agent since Save, as of the save's end: the tab's
-   * root toast then gives step 3's own text (spec section 6.9 step 3; Ruling
+   * root toast then gives step 3's own text (spec section 6.9 step 3; B1 Ruling
    * 45). The section's own message reads the count again at each render.
    */
   onSettled: (outcome: ToolsSaveOutcome, info: { firstSave: boolean; createdHere: boolean }) => void

@@ -177,7 +177,7 @@ export type ModesCardState = {
    * one notice: this and `changedElsewhere` are never both set, and the later
    * event's notice replaces the earlier one, except that a switch whose stored
    * Host brought a clean card another writer's change leaves "changed
-   * elsewhere" (Ruling 37). An edit of the draft ends either.
+   * elsewhere" (B1 Ruling 37). An edit of the draft ends either.
    */
   switchNotice: 'saved' | 'already' | null
 }
@@ -203,7 +203,7 @@ export type ModesCardInput = {
   /**
    * The card's `switchEvent`. A new one comes in the render that brings its
    * stored Host as new data, which tells this tab's own change from another
-   * writer's (Ruling 37); the card applies its outcome (`applySwitchOutcome`).
+   * writer's (B1 Ruling 37); the card applies its outcome (`applySwitchOutcome`).
    */
   switchEvent: ModesCardSwitchEvent | null
 }
@@ -318,7 +318,7 @@ export type ModesCardSettleInfo = {
    * A `created_elsewhere` stop whose block a write of this tab created while
    * the save ran (`ownBlockCreations` above the count taken at Save, as of
    * the save's end): the root toast then gives `BLOCK_CREATED_SAVE_AGAIN_TEXT`
-   * (spec section 6.9 steps 3 and 10; Ruling 40). The card's own banner reads
+   * (spec section 6.9 steps 3 and 10; B1 Ruling 40). The card's own banner reads
    * the count again at each render (`ModesCardMessage.creationsAtSave`).
    * False for every other outcome.
    */
@@ -366,7 +366,7 @@ export type ModesCardMessage = {
    * tab created the block, and the banner says to save again
    * (`BLOCK_CREATED_SAVE_AGAIN_TEXT`, spec section 6.9 step 3). It is read at
    * each render, so a creating write whose answer comes after the stop still
-   * changes the text (Ruling 41).
+   * changes the text (B1 Ruling 41).
    */
   creationsAtSave: number
 }

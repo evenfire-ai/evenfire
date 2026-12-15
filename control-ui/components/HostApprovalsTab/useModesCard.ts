@@ -31,7 +31,7 @@
  * since the card's data: on a clean open card, the switch's notice takes the
  * place of "changed elsewhere" only when that Host changed what the card
  * showed in the highest mode alone, and in the stored policy when the run
- * created the block (Ruling 37).
+ * created the block (B1 Ruling 37).
  */
 import { useCallback, useMemo, useState } from 'react'
 import type { HostResource } from '@lib/api'
@@ -75,7 +75,7 @@ type CreationData = { stored: HostResource | null; generation: number | undefine
  * The card's state, the source that came with its `stored`, the block
  * creations taken, the number of the last switch event seen, and whether that
  * event's stored Host brought a clean open card another writer's change
- * (Ruling 37): its outcome then leaves "changed elsewhere" in place.
+ * (B1 Ruling 37): its outcome then leaves "changed elsewhere" in place.
  * `heldCreation` is a block-creating write that came while a save of the
  * card ran, with its data; its rule waits for the save to settle.
  */
@@ -296,7 +296,7 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
  * highest mode, and the policy a block the run created holds
  * (`switchOnlyMoved`). Any other change in it is another writer's, so the
  * open card says "changed elsewhere", and the event's outcome keeps that
- * notice (`switchForeign`; Ruling 37).
+ * notice (`switchForeign`; B1 Ruling 37).
  */
 function takeData(
   held: Held,
@@ -581,7 +581,7 @@ export function useModesCard(input: ModesCardInput): ModesCard {
    * stops at the inheritance check. Every other base setting and draft value
    * stays. The card shows the notice of `kind` in place of any earlier one,
    * unless the run's stored Host brought another writer's change to the clean
-   * card (`switchForeign`, Ruling 37): "changed elsewhere" then stays, and the
+   * card (`switchForeign`, B1 Ruling 37): "changed elsewhere" then stays, and the
    * switch's notice does not show.
    */
   const applySwitchOutcome = useCallback(

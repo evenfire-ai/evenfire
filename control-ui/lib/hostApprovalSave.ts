@@ -1473,7 +1473,7 @@ async function offSwitchAttempt(
   // sent, not as its answer arrives. control-api can serve this read before
   // it applies a raise PUT whose answer then reaches the browser first: by
   // the time this read's answer arrives the count is back to 0, though the
-  // raise landed after what the read shows (Ruling 11). Nothing awaits
+  // raise landed after what the read shows (B1 Ruling 11). Nothing awaits
   // between this count and the read leaving.
   const raisingAtRead = raisingSavesInFlight(host)
   // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
