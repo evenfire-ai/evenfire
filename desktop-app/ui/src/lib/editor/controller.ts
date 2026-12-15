@@ -21,6 +21,7 @@ type EditRequest = {
   canRead(): boolean
   canExpose(): boolean
   captureDisplayFence?: () => { current: () => boolean; release: () => boolean | void }
+  sourceReplacementCloseFence?: () => number | null
   onChange?(): void
 }
 type EditResult =
@@ -138,6 +139,7 @@ export class EditorCandidateController {
           canRead: request.canRead,
           canExpose: request.canExpose,
           captureDisplayFence: request.captureDisplayFence,
+          sourceReplacementCloseFence: request.sourceReplacementCloseFence,
           accepts: value =>
             value.resource.drive === key.drive &&
             canonicalResourceId(value.resource.resourceId) === key.resourceId,

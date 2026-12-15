@@ -42,6 +42,8 @@ export type EditorEntryReadDependencies = {
     current: () => boolean
     release: () => boolean | void
   }
+  /** Current close-decision revision, or null while the document holds a decision. */
+  sourceReplacementCloseFence?: () => number | null
   /** Check exact entry/resource and applicable content before accepting any bytes. */
   accepts: (result: ContentResult) => boolean
   onSessionExpired: () => void
@@ -109,6 +111,11 @@ type View =
   | { kind: 'concealed' }
   | { kind: 'visible'; text: string; revision: number; verifiedFloor: number }
 type Status = 'idle' | 'loading' | 'ready' | 'inconclusive' | 'retryable' | 'restricted'
+type SourceReplacementBasis = Readonly<{
+  revision: number
+  riskRevision: number
+  closeFence: number
+}>
 export type EditorSourceRestriction =
   | 'content_too_large'
   | 'invalid_utf8'
@@ -140,6 +147,18 @@ export class EditorEntryReadOwner {
       interactionRevision: () => number
     }
   >()
+  private replacementReceipts = new WeakMap<
+    object,
+    {
+      candidate: SourceReplacementBasis
+      observationRevision: number
+      input: number
+      interaction: number
+      interactionRevision: () => number
+    }
+  >()
+  private replacementRead: SourceReplacementBasis | null = null
+  private replacementCandidate: SourceReplacementBasis | null = null
   private observationRevision = 0
   private observationCurrent = false
   private draft: Draft | null = null
@@ -215,6 +234,7 @@ export class EditorEntryReadOwner {
 
   private setDraft(draft: Draft | null): void {
     if (draft && this.draft && draft.revision !== this.draft.revision) {
+      this.clearSourceReplacement()
       this.preview.acceptedRevision(draft.revision)
       this.latestUnknownSave = null
     }
@@ -367,6 +387,7 @@ export class EditorEntryReadOwner {
   setConflictDecisionOpen(open: boolean): void {
     if (this.disposed || this.conflictDecisionOpen === open) return
     this.conflictDecisionOpen = open
+    if (open) this.clearSourceReplacement()
     this.changed()
   }
 
@@ -377,8 +398,10 @@ export class EditorEntryReadOwner {
   /** Replace local text only for the exact still-current displayed conflict decision. */
   reloadObservedDecision(receipt: object, decisionCurrent: () => boolean): boolean {
     const accepted = this.consumeConflictDecision(receipt, decisionCurrent)
-    if (!accepted) return false
-    const { draft, observation } = accepted
+    return accepted ? this.replaceObservedDraft(accepted.draft, accepted.observation) : false
+  }
+
+  private replaceObservedDraft(draft: Draft, observation: CoherentDraftContent): boolean {
     if (!Number.isSafeInteger(draft.revision + 1)) return false
     this.setDraft({
       text: observation.text,
@@ -387,10 +410,122 @@ export class EditorEntryReadOwner {
       observation: null,
       verifiedFloor: observation.version,
     })
+    this.sourceRestriction = null
     this.rejectedSaveBasis = null
     this.lastSaveResult = null
     this.changed()
     return true
+  }
+
+  private replacementBasis(): SourceReplacementBasis | null {
+    const closeFence = this.deps.sourceReplacementCloseFence
+      ? this.deps.sourceReplacementCloseFence()
+      : 0
+    const draft = this.draft
+    if (
+      closeFence === null ||
+      !draft ||
+      this.disposed ||
+      !this.attached ||
+      this.concealed ||
+      this.writeRestrictionActive ||
+      this.hasUnresolvedText() ||
+      this.captureSaveRisk().requiresWarning
+    )
+      return null
+    return { revision: draft.revision, riskRevision: this.saveRiskRevision, closeFence }
+  }
+
+  private replacementBasisCurrent(basis: SourceReplacementBasis): boolean {
+    const current = this.replacementBasis()
+    return (
+      current !== null &&
+      current.revision === basis.revision &&
+      current.riskRevision === basis.riskRevision &&
+      current.closeFence === basis.closeFence
+    )
+  }
+
+  private clearSourceReplacement(): void {
+    this.replacementRead = null
+    this.replacementCandidate = null
+  }
+
+  private currentReplacement() {
+    const candidate = this.replacementCandidate
+    const draft = this.draft
+    const observation = draft?.observation
+    if (
+      !candidate ||
+      !draft ||
+      !observation ||
+      this.sourceRestriction !== 'incompatible_source' ||
+      this.readStatus !== 'ready' ||
+      !this.observationCurrent ||
+      observation.version !== draft.verifiedFloor ||
+      observation.version <= draft.base.version ||
+      !this.replacementBasisCurrent(candidate)
+    )
+      return null
+    return { candidate, draft, observation }
+  }
+
+  /** A replacement receipt has no Continue or Save authority. */
+  captureSourceReplacement(interactionRevision: () => number): object | null {
+    const replacement = this.currentReplacement()
+    if (!replacement) return null
+    const interaction = interactionRevision()
+    const observationRevision = this.observationRevision
+    const input = this.inputSequence
+    if (
+      !Number.isSafeInteger(interaction) ||
+      interaction < 0 ||
+      !this.eligible() ||
+      this.view().kind !== 'visible' ||
+      interactionRevision() !== interaction ||
+      this.inputSequence !== input ||
+      this.observationRevision !== observationRevision ||
+      this.currentReplacement()?.candidate !== replacement.candidate
+    )
+      return null
+    const receipt = Object.freeze({})
+    this.replacementReceipts.set(receipt, {
+      candidate: replacement.candidate,
+      observationRevision,
+      input,
+      interaction,
+      interactionRevision,
+    })
+    return receipt
+  }
+
+  useSourceReplacement(receipt: object, decisionCurrent: () => boolean): boolean {
+    const captured = this.replacementReceipts.get(receipt)
+    this.replacementReceipts.delete(receipt)
+    if (!captured) return false
+    const current = () => {
+      const interaction = captured.interactionRevision()
+      const replacement = this.currentReplacement()
+      return replacement?.candidate === captured.candidate &&
+        this.observationRevision === captured.observationRevision &&
+        this.inputSequence === captured.input &&
+        interaction === captured.interaction
+        ? replacement
+        : null
+    }
+    if (
+      !current() ||
+      !decisionCurrent() ||
+      !current() ||
+      !this.eligible() ||
+      !current() ||
+      this.view().kind !== 'visible'
+    )
+      return false
+    const replacement = current()
+    return replacement
+      ? this.replaceObservedDraft(replacement.draft, replacement.observation)
+      : false
   }
 
   /** Apply a deliberate visible Discard to this entry's permitted saved base. */
@@ -521,6 +656,7 @@ export class EditorEntryReadOwner {
   /** Consume one current applicable denial before any React notification can run. */
   restrictWrite(): boolean {
     if (this.disposed || this.writeRestrictionSequence >= Number.MAX_SAFE_INTEGER) return false
+    this.clearSourceReplacement()
     this.writeRestrictionSequence += 1
     this.writeRestrictionActive = true
     this.revokeInput()
@@ -671,6 +807,7 @@ export class EditorEntryReadOwner {
         )
           return null
         const hold = { token: Symbol('composition'), input: token }
+        this.clearSourceReplacement()
         this.compositionSelection = null
         this.composition = hold
         this.preview.presentationLost()
@@ -1521,6 +1658,7 @@ export class EditorEntryReadOwner {
   /** Synchronously record an exact applicable watch delivery before ordinary reactions. */
   deliver(sequence: number): boolean {
     if (!this.eligible() || !this.coordinator.noteTrigger(sequence)) return false
+    this.replacementCandidate = null
     this.cancelRetry(true)
     this.start()
     return true
@@ -1529,6 +1667,8 @@ export class EditorEntryReadOwner {
   private launch(owner: ObservationOwner, deadline: number, wallCutoffMs: number): void {
     const proof = this.proof
     this.launchSequence += 1
+    this.clearSourceReplacement()
+    this.replacementRead = this.replacementBasis()
     if (this.verification && !this.verification.owner) {
       this.verification.owner = owner
       this.verification.dependent = null
@@ -1609,6 +1749,7 @@ export class EditorEntryReadOwner {
     }
 
     let accepted = false
+    let replacement: SourceReplacementBasis | null = null
     if (result.kind === 'content') {
       try {
         accepted = this.deps.accepts(result)
@@ -1722,6 +1863,15 @@ export class EditorEntryReadOwner {
         this.sourceRestriction = null
       } else if (this.draftAdapter && observedAdapter) {
         this.sourceRestriction = 'incompatible_source'
+        if (
+          this.draftAdapter === observedAdapter &&
+          observation.version > this.draft.base.version &&
+          canExpose &&
+          canExposeAfter &&
+          this.replacementRead &&
+          this.replacementBasisCurrent(this.replacementRead)
+        )
+          replacement = this.replacementRead
         this.revokeInput()
         this.preview.presentationLost()
       }
@@ -1805,10 +1955,10 @@ export class EditorEntryReadOwner {
     } else {
       this.readStatus = 'inconclusive'
     }
-    this.settle(owner)
+    this.settle(owner, replacement)
   }
 
-  private settle(owner: ObservationOwner): void {
+  private settle(owner: ObservationOwner, replacement: SourceReplacementBasis | null = null): void {
     this.supersededReloadOwners.delete(owner)
     if (this.pendingReloadOwner === owner) this.pendingReloadOwner = null
     const verification = this.verification
@@ -1821,6 +1971,15 @@ export class EditorEntryReadOwner {
     this.independentJoinOwners.delete(owner)
     const settled = this.coordinator.settle(owner)
     if (!settled.released) return
+    // A kept delivery may start another read reentrantly after the notification.
+    if (
+      !settled.followUp &&
+      replacement &&
+      this.replacementRead === replacement &&
+      this.replacementBasisCurrent(replacement)
+    )
+      this.replacementCandidate = replacement
+    this.replacementRead = null
     const proof = this.proof
     const interest = this.interest
     const sequence = this.launchSequence
@@ -1885,6 +2044,7 @@ export class EditorEntryReadOwner {
   /** Retire read work from a delivered old binding without inventing a read denial. */
   fenceReadAuthority(): void {
     if (this.disposed) return
+    this.clearSourceReplacement()
     const verification = this.verification
     if (verification && this.activeSave === verification.attempt) {
       const attempt = verification.attempt
@@ -1908,6 +2068,7 @@ export class EditorEntryReadOwner {
   /** First phase of document expiry: no outward callback or publication. */
   fenceConcealed(): void {
     if (this.disposed) return
+    this.clearSourceReplacement()
     this.observationCurrent = false
     const verification = this.verification
     if (verification && this.activeSave === verification.attempt) {
@@ -1956,6 +2117,7 @@ export class EditorEntryReadOwner {
     })
   }
   detach(): void {
+    this.clearSourceReplacement()
     this.revokeInput()
     this.previewBinding = null
     this.preview.presentationLost()
@@ -1977,6 +2139,8 @@ export class EditorEntryReadOwner {
   dispose(): void {
     this.previewBinding = null
     this.preview.retire()
+    this.clearSourceReplacement()
+    this.replacementReceipts = new WeakMap()
     this.conflictReceipts = new WeakMap()
     this.choices.dispose()
     this.composition = null

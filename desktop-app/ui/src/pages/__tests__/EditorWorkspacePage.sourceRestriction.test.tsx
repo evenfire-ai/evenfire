@@ -3,8 +3,6 @@ import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { EditorDocumentOwner } from '@lib/editor/documentOwner'
-import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
-import type { EditorEntry } from '@lib/editor/registry.types'
 import { cleanupNativeCommitTestHarness } from '../../../../testSupport/appService.nativeCommitTestHarness.js'
 import { createEditorProducerComposition } from '../../../../testSupport/editorProducerComposition.js'
 import { EditorWorkspacePage } from '../EditorWorkspacePage'
@@ -35,7 +33,13 @@ async function openEditor(text: string, name = 'note.md') {
   const { workspace, registry } = owner.getWorkspace()!
   const identity = workspace.identity
   let entryId = ''
+  const access = { read: true, expose: true }
+  let closeRevision = 0
+  type Read = Awaited<ReturnType<typeof composition.bridge.editorRead>>
+  let nextReadHold: { reached: (result: Read) => void; continue: Promise<void> } | null = null
   const read = vi.fn(async (budget: { remainingMs: number; wallCutoffMs: number }) => {
+    const hold = nextReadHold
+    nextReadHold = null
     const result = await composition.bridge.editorRead({
       workspace: identity,
       entryIncarnation: entryId,
@@ -45,6 +49,10 @@ async function openEditor(text: string, name = 'note.md') {
       uri: composition.uri,
       ...budget,
     })
+    if (hold) {
+      hold.reached(result)
+      await hold.continue
+    }
     return result
   })
   let nextSequence = 1
@@ -56,15 +64,17 @@ async function openEditor(text: string, name = 'note.md') {
     {
       read,
       isCurrent: () => true,
-      canRead: () => true,
-      canExpose: () => true,
+      canRead: () => access.read,
+      canExpose: () => access.expose,
+      sourceReplacementCloseFence: () => (owner.hasCloseDecisionHold() ? null : closeRevision),
       accepts: () => true,
       onSessionExpired: () => {},
     }
   )
   if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
-  entryId = admitted.entry.id
-  const reader = admitted.entry.value.reader
+  const { entry } = admitted
+  entryId = entry.id
+  const { reader } = entry.value
   const save = (intent?: 'ordinary' | 'recovery') =>
     reader.startSave({
       intent,
@@ -90,9 +100,9 @@ async function openEditor(text: string, name = 'note.md') {
     reader.start()
   })
   await waitFor(() => expect(reader.view()).toMatchObject({ kind: 'visible' }))
-  render(
+  const page = (
     <EditorWorkspacePage
-      entry={admitted.entry as EditorEntry<DocumentEditorEntry>}
+      entry={entry}
       name={name}
       isCurrent={() => true}
       subscribe={owner.subscribe}
@@ -106,6 +116,7 @@ async function openEditor(text: string, name = 'note.md') {
       }}
     />
   )
+  let mounted = render(page)
   const editor = screen.getByRole<HTMLTextAreaElement>('textbox', { name: `Edit ${name}` })
   function startObservation(next: string) {
     const before = read.mock.calls.length
@@ -122,7 +133,36 @@ async function openEditor(text: string, name = 'note.md') {
       expect(reader.status()).not.toBe('loading')
     })
   }
-  return { reader, editor, observe, composition, read, save }
+  function holdNextRead() {
+    if (nextReadHold) throw new Error('a read is already held')
+    let reached!: (result: Read) => void
+    let release!: () => void
+    const arrived = new Promise<Read>(resolve => (reached = resolve))
+    const continueRead = new Promise<void>(resolve => (release = resolve))
+    nextReadHold = { reached, continue: continueRead }
+    return { arrived, release }
+  }
+  function holdCloseDecision() {
+    closeRevision += 1
+    return owner.holdCloseDecision(entry.workspaceId, entry.id)
+  }
+  return {
+    reader,
+    editor,
+    observe,
+    startObservation,
+    holdNextRead,
+    holdCloseDecision,
+    unmount: () => mounted.unmount(),
+    remount: () => {
+      mounted = render(page)
+    },
+    access,
+    owner,
+    composition,
+    read,
+    save,
+  }
 }
 
 it('Zach R4-L2: restricted formatting never reaches the native replacement API', async () => {
@@ -344,3 +384,293 @@ it.each([
     expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
   }
 )
+
+it.each([
+  ['clean LF to CRLF', 'a\nb', 'different\r\ntext', false],
+  ['clean CRLF to no-newline', 'a\r\nb', 'one line now', false],
+  ['dirty CRLF until Discard and a fresh observation', 'a\r\nb', 'one line now', true],
+] as const)(
+  'Zach R4-M1: an exact replacement is reachable for %s',
+  async (_scenario, text, next, dirty) => {
+    const { reader, editor, observe } = await openEditor(text)
+    if (dirty) fireEvent.change(editor, { target: { value: 'unsaved work' } })
+    await observe(next)
+    expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+    expect(editor.readOnly).toBe(true)
+    expect(editor.disabled).toBe(false)
+    expect(editor.value).toBe(dirty ? 'unsaved work' : 'a\nb')
+    if (dirty) {
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+      act(() => {
+        expect(reader.discardVisibleDraft()).toBe(true)
+      })
+      expect(editor.value).toBe('a\nb')
+      expect(reader.hasUnresolvedText()).toBe(false)
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+      await observe(next)
+    } else await observe(next)
+    expect(editor.value).toBe('a\nb')
+    expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+    const useCurrent = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Use current version',
+    })
+    expect(useCurrent.disabled).toBe(false)
+    fireEvent.click(useCurrent)
+    expect(editor.value).toBe(next.replaceAll('\r\n', '\n'))
+    expect(reader.sourceRestrictionState()).toBeNull()
+    fireEvent.change(editor, { target: { value: 'accepted input' } })
+    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted input' })
+  }
+)
+
+it('Zach R4-M1: a held read that started while dirty cannot become fresh evidence after Discard', async () => {
+  const { reader, editor, observe, startObservation, holdNextRead, composition, read } =
+    await openEditor('a\nb')
+  fireEvent.change(editor, { target: { value: 'accepted dirty draft' } })
+  expect(reader.hasUnresolvedText()).toBe(true)
+  const held = holdNextRead()
+  try {
+    expect(startObservation('held\r\nversion')).toBe(1)
+    expect(await held.arrived).toMatchObject({ kind: 'content', version: 2 })
+    expect(reader.status()).toBe('loading')
+    act(() => {
+      expect(reader.discardVisibleDraft()).toBe(true)
+    })
+    expect(editor.value).toBe('a\nb')
+    expect(reader.hasUnresolvedText()).toBe(false)
+    await act(async () => held.release())
+    await waitFor(() => expect(reader.sourceRestrictionState()).toBe('incompatible_source'))
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(editor.value).toBe('a\nb')
+    expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+    await observe('fresh\r\nversion')
+    expect(read).toHaveBeenCalledTimes(3)
+    const useCurrent = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Use current version',
+    })
+    expect(useCurrent.disabled).toBe(false)
+    fireEvent.click(useCurrent)
+    expect(editor.value).toBe('fresh\nversion')
+    expect(reader.sourceRestrictionState()).toBeNull()
+    expect(reader.hasConflictChoice()).toBe(false)
+    expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+  } finally {
+    held.release()
+  }
+})
+
+it('does not publish a replacement between settlement and a kept watch, and saves with the freshly accepted codec', async () => {
+  const { reader, editor, observe, startObservation, holdNextRead, composition, read, owner } =
+    await openEditor('a\nb')
+  const offered = () => screen.queryByRole('button', { name: 'Use current version' })
+  const first = holdNextRead()
+  let followUp: ReturnType<typeof holdNextRead> | undefined
+  const intermediateReceipts: object[] = []
+  const unsubscribe = owner.subscribe(() => {
+    const view = reader.view()
+    if (view.kind === 'visible' && view.verifiedFloor === 2) {
+      const receipt = reader.captureSourceReplacement(() => 0)
+      if (receipt) intermediateReceipts.push(receipt)
+    }
+  })
+  try {
+    startObservation('intermediate\r\nversion')
+    expect(await first.arrived).toMatchObject({ kind: 'content', version: 2 })
+    followUp = holdNextRead()
+    startObservation('latest\r\nversion')
+    expect(read).toHaveBeenCalledTimes(2)
+    await act(async () => first.release())
+    expect(await followUp.arrived).toMatchObject({ kind: 'content', version: 3 })
+    expect(offered()).toBeNull()
+    expect(intermediateReceipts).toEqual([])
+    expect(editor.value).toBe('a\nb')
+    await act(async () => followUp?.release())
+    await waitFor(() => expect(offered()).toBeTruthy())
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(editor.value).toBe('a\nb')
+    fireEvent.click(offered()!)
+    expect(editor.value).toBe('latest\nversion')
+    expect(reader.hasConflictChoice()).toBe(false)
+    expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.change(editor, { target: { value: 'edited\nwith accepted codec' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(composition.server.current()).toEqual({
+        text: 'edited\r\nwith accepted codec',
+        version: 4,
+      })
+    )
+    expect(composition.requests.filter(request => request.method === 'PUT')).toEqual([
+      expect.objectContaining({ ifMatch: 3 }),
+    ])
+    await waitFor(() => expect(reader.hasActiveSave()).toBe(false))
+    await observe('compatible\r\nnext')
+    expect(reader.sourceRestrictionState()).toBeNull()
+  } finally {
+    unsubscribe()
+    first.release()
+    followUp?.release()
+  }
+})
+
+it.each(['newer watch', 'close hold cycle', 'read authority loss'] as const)(
+  'rejects an earlier replacement receipt after %s',
+  async cause => {
+    const { reader, editor, observe, holdCloseDecision, access, composition } =
+      await openEditor('a\nb')
+    await observe('candidate\r\nversion')
+    const receipt = reader.captureSourceReplacement(() => 0)
+    expect(receipt).not.toBeNull()
+    expect(editor.value).toBe('a\nb')
+    if (cause === 'newer watch') {
+      await observe('newer\r\nversion')
+    } else if (cause === 'close hold cycle') {
+      act(() => {
+        const hold = holdCloseDecision()
+        hold.release()
+      })
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+    } else {
+      access.read = false
+    }
+    act(() => expect(reader.useSourceReplacement(receipt!, () => true)).toBe(false))
+    expect(editor.value).toBe('a\nb')
+    expect(reader.hasConflictChoice()).toBe(false)
+    expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+    access.read = true
+    act(() => expect(reader.useSourceReplacement(receipt!, () => true)).toBe(false))
+    await observe('fresh\r\nversion')
+    const current = screen.getByRole('button', { name: 'Use current version' })
+    fireEvent.click(current)
+    expect(editor.value).toBe('fresh\nversion')
+    expect(reader.sourceRestrictionState()).toBeNull()
+  }
+)
+
+it('keeps an adapter change restricted even after a subsequent coherent observation', async () => {
+  const { reader, editor, observe, composition } = await openEditor('a\nb')
+  await observe('eligible\r\nversion')
+  const receipt = reader.captureSourceReplacement(() => 0)
+  expect(receipt).not.toBeNull()
+  composition.server.externalRename('note.txt')
+  await observe('adapter\r\nchanged')
+  expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+  expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+  act(() => expect(reader.useSourceReplacement(receipt!, () => true)).toBe(false))
+  expect(editor.value).toBe('a\nb')
+  expect(editor.readOnly).toBe(true)
+})
+
+it('requires a fresh observation after retiring unresolved remote Save risk', async () => {
+  const { reader, editor, composition, observe } = await openEditor('a\nb')
+  fireEvent.change(editor, { target: { value: 'attempted change' } })
+  composition.server.setSaveMode('lost')
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(reader.saveResult()).toEqual({ kind: 'unknown' }))
+  expect(composition.server.current()).toEqual({ text: 'attempted change', version: 2 })
+  const risk = reader.captureSaveRisk()
+  expect(risk.requiresWarning).toBe(true)
+  act(() => {
+    expect(
+      reader.discardVisibleDraft({ riskRevision: risk.revision, warningAcknowledged: true })
+    ).toBe(true)
+  })
+  expect(editor.value).toBe('a\nb')
+  expect(reader.captureSaveRisk().requiresWarning).toBe(true)
+  await observe('verified\r\nnewer')
+  expect(reader.captureSaveRisk().requiresWarning).toBe(false)
+  expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+  expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+  await observe('eligible\r\nnewer')
+  fireEvent.click(screen.getByRole('button', { name: 'Use current version' }))
+  expect(editor.value).toBe('eligible\nnewer')
+  expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+})
+
+it('captures a new replacement receipt when returning to a retained restricted entry', async () => {
+  const { reader, editor, observe, unmount, remount } = await openEditor('a\nb')
+  await observe('earlier\r\nversion')
+  const earlier = reader.captureSourceReplacement(() => 0)
+  expect(earlier).not.toBeNull()
+  unmount()
+  await observe('latest\r\nversion')
+  expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+  expect(reader.view()).toMatchObject({ kind: 'visible', text: 'a\nb' })
+  remount()
+  const returned = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Edit note.md' })
+  expect(returned).not.toBe(editor)
+  expect(returned.value).toBe('a\nb')
+  act(() => expect(reader.useSourceReplacement(earlier!, () => true)).toBe(false))
+  const action = screen.getByRole('button', { name: 'Use current version' })
+  expect(fireEvent.keyDown(action, { key: 'Enter', repeat: true })).toBe(false)
+  expect(fireEvent.keyDown(action, { key: 'Enter', isComposing: true })).toBe(false)
+  expect(returned.value).toBe('a\nb')
+  fireEvent.click(action)
+  expect(returned.value).toBe('latest\nversion')
+  expect(returned.readOnly).toBe(false)
+})
+
+it.each(['active Save', 'current overwrite choice'] as const)(
+  'requires another authorized observation after a source change read during %s',
+  async barrier => {
+    const { reader, editor, composition, observe } = await openEditor('a\nb')
+    fireEvent.change(editor, { target: { value: 'edited draft' } })
+    let release!: () => void
+    const heldSave = new Promise<void>(resolve => (release = resolve))
+    try {
+      if (barrier === 'active Save') {
+        composition.server.setSaveGate(() => heldSave)
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        await waitFor(() =>
+          expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+        )
+        expect(reader.hasActiveSave()).toBe(true)
+      } else {
+        await observe('current\nversion')
+        const dialog = screen.getByRole('dialog', { name: 'Resolve file change' })
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Continue editing' }))
+        expect(reader.hasConflictChoice()).toBe(true)
+      }
+      fireEvent.change(editor, { target: { value: 'a\nb' } })
+      expect(editor.value).toBe('a\nb')
+      expect(reader.hasUnresolvedText()).toBe(true)
+      await observe('blocked\r\nversion')
+      expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+      await act(async () => release())
+      await waitFor(() => expect(reader.hasUnresolvedText()).toBe(false))
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+      await observe('eligible\r\nversion')
+      fireEvent.click(screen.getByRole('button', { name: 'Use current version' }))
+      expect(editor.value).toBe('eligible\nversion')
+      expect(reader.hasConflictChoice()).toBe(false)
+      expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(
+        barrier === 'active Save' ? 1 : 0
+      )
+    } finally {
+      release()
+    }
+  }
+)
+
+it('revokes the candidate when a read offers different bytes at its verified version', async () => {
+  const { reader, editor, read, observe } = await openEditor('a\nb')
+  const initial = await read.mock.results[0]!.value
+  if (initial.kind !== 'content') throw new Error('expected the initial producer result')
+  await observe('candidate\r\nversion')
+  const version = reader.view()
+  if (version.kind !== 'visible') throw new Error('expected visible candidate')
+  const receipt = reader.captureSourceReplacement(() => 0)
+  expect(receipt).not.toBeNull()
+  read.mockResolvedValueOnce({ ...initial, version: version.verifiedFloor })
+  await observe('newer\r\nactual version')
+  expect(reader.status()).toBe('inconclusive')
+  expect(reader.view()).toMatchObject({ text: 'a\nb', verifiedFloor: version.verifiedFloor })
+  expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+  act(() => expect(reader.useSourceReplacement(receipt!, () => true)).toBe(false))
+  expect(editor.value).toBe('a\nb')
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Use current version' }))
+  expect(editor.value).toBe('newer\nactual version')
+})

@@ -370,6 +370,14 @@ export function App() {
     editorPresentationMountRef.current = new EditorPresentationMount()
   const editorPresentationMount = editorPresentationMountRef.current
   const editorSignalsRevisionRef = React.useRef(0)
+  const editorCloseDecisionRevision = React.useRef(0)
+  const holdEditorCloseDecision = React.useCallback(
+    (workspaceId: string, entryId: string) => {
+      editorCloseDecisionRevision.current += 1
+      return editorOwner.holdCloseDecision(workspaceId, entryId)
+    },
+    [editorOwner]
+  )
   const editorAuthorityRevisionRef = React.useRef({ key: '', revision: 0 })
   const editorAttributionRevisionRef = React.useRef({ key: '', revision: 0 })
   const editorLiveStateRef = React.useRef({
@@ -530,7 +538,7 @@ export function App() {
       const entry = editorOwner.getLiveEntryForLifecycle(target.workspaceId, target.entryId)
       if (!entry) return
       const promptId = crypto.randomUUID()
-      const closeHold = editorOwner.holdCloseDecision(target.workspaceId, target.entryId)
+      const closeHold = holdEditorCloseDecision(target.workspaceId, target.entryId)
       const navigationIntent = requestedIntent ?? live.vm.navigationIntentSequence
       editorClosePromptRef.current = { promptId, ...target, entry, closeHold, navigationIntent }
       void window.clerum.window.showEditorClosePrompt(promptId).then(
@@ -576,7 +584,7 @@ export function App() {
     }
     window.addEventListener('editor:close-resolution-requested', request)
     return () => window.removeEventListener('editor:close-resolution-requested', request)
-  }, [editorCloseTarget, editorOwner])
+  }, [editorCloseTarget, editorOwner, holdEditorCloseDecision])
   React.useEffect(() => {
     const unsubscribe = editorOwner.subscribe(() => {
       const pending = editorClosePromptRef.current
@@ -1245,7 +1253,7 @@ export function App() {
             workspaceId: target.editor.workspaceIncarnation,
             entryId: target.editor.entryIncarnation,
             source: 'tab',
-            closeHold: editorOwner.holdCloseDecision(
+            closeHold: holdEditorCloseDecision(
               target.editor.workspaceIncarnation,
               target.editor.entryIncarnation
             ),
@@ -1296,6 +1304,7 @@ export function App() {
       canCloseWorkspaceTab,
       canCommitWorkspaceTabClose,
       editorOwner,
+      holdEditorCloseDecision,
     ]
   )
 
@@ -1469,6 +1478,8 @@ export function App() {
         isIntentCurrent: () => editorLiveStateRef.current.vm.isNavigationIntentCurrent(intent),
         canRead: () => currentAuthority(admittedEntry ?? undefined),
         canExpose: () => currentAuthority(admittedEntry ?? undefined),
+        sourceReplacementCloseFence: () =>
+          editorOwner.hasCloseDecisionHold() ? null : editorCloseDecisionRevision.current,
         captureDisplayFence: () => {
           const receipt = editorOwner.capture()
           const entry = admittedEntry

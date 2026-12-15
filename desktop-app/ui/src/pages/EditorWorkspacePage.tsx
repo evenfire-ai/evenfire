@@ -127,6 +127,7 @@ export function EditorWorkspacePage({
   const [compositionRejected, setCompositionRejected] = useState(false)
   const previousWriteRestriction = useRef(writeRestriction.active)
   const previousSourceRestriction = useRef(sourceRestriction)
+  const inputFence = reader.captureInputFence()
   const interactionRevision = useRef(0)
   const advanceInteraction = () => {
     interactionRevision.current += 1
@@ -184,12 +185,14 @@ export function EditorWorkspacePage({
   useLayoutEffect(() => {
     const writeCleared = previousWriteRestriction.current && !writeRestriction.active
     const sourceCleared = previousSourceRestriction.current !== null && sourceRestriction === null
+    const mountRevoked = input.current?.isCurrent() === false
     previousWriteRestriction.current = writeRestriction.active
     previousSourceRestriction.current = sourceRestriction
     if (
-      (!writeCleared && !sourceCleared) ||
+      (!writeCleared && !sourceCleared && !mountRevoked) ||
       writeRestriction.active ||
       sourceRestriction !== null ||
+      reader.captureComposition() !== null ||
       !visible ||
       !isCurrent()
     )
@@ -197,7 +200,15 @@ export function EditorWorkspacePage({
     input.current?.dispose()
     input.current = reader.attachInput(isCurrent, eligibilityRevision)
     setCapabilitiesReady(Boolean(input.current))
-  }, [reader, isCurrent, eligibilityRevision, visible, writeRestriction.active, sourceRestriction])
+  }, [
+    reader,
+    isCurrent,
+    eligibilityRevision,
+    visible,
+    writeRestriction.active,
+    sourceRestriction,
+    inputFence,
+  ])
 
   useLayoutEffect(() => {
     if (!writeRestriction.active || !composition.current || !compositionBase.current) return
@@ -323,6 +334,21 @@ export function EditorWorkspacePage({
       ownerSignal,
       currentEligibilityRevision,
       eligibilityRevision,
+    ]
+  )
+  const sourceReplacementReceipt = useMemo(
+    () =>
+      sourceRestriction === 'incompatible_source' && !hasCloseDecisionHold?.()
+        ? reader.captureSourceReplacement(eligibilityRevision)
+        : null,
+    [
+      reader,
+      sourceRestriction,
+      inputFence,
+      ownerSignal,
+      currentEligibilityRevision,
+      eligibilityRevision,
+      hasCloseDecisionHold,
     ]
   )
   useLayoutEffect(() => {
@@ -599,21 +625,23 @@ export function EditorWorkspacePage({
     </p>
   )
   const restrictedConflict = hasRestrictedConflict()
-  const observationAction = !conflictDecisionOpen && (restrictedConflict || needsRetry()) && (
-    <div>
-      <Button
-        color="neutral"
-        variant="outline"
-        size="sm"
-        onClick={() =>
-          requestContextualObservation(restrictedConflict ? hasRestrictedConflict : needsRetry)
-        }
-        disabled={!canRequestObservation()}
-      >
-        {restrictedConflict ? 'Fetch current version' : 'Retry'}
-      </Button>
-    </div>
-  )
+  const observationAction = !conflictDecisionOpen &&
+    !sourceReplacementReceipt &&
+    (restrictedConflict || needsRetry()) && (
+      <div>
+        <Button
+          color="neutral"
+          variant="outline"
+          size="sm"
+          onClick={() =>
+            requestContextualObservation(restrictedConflict ? hasRestrictedConflict : needsRetry)
+          }
+          disabled={!canRequestObservation()}
+        >
+          {restrictedConflict ? 'Fetch current version' : 'Retry'}
+        </Button>
+      </div>
+    )
   const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     const inConflictDialog = Boolean(
       event.target instanceof Element && event.target.closest('[data-conflict-decision]')
@@ -801,6 +829,35 @@ export function EditorWorkspacePage({
           </p>
         )}
         {sourceRestriction && <p role="status">{sourceRestrictionMessage(sourceRestriction)}</p>}
+        {sourceReplacementReceipt && (
+          <div>
+            <Button
+              color="neutral"
+              variant="outline"
+              size="sm"
+              onKeyDown={event => {
+                if (event.repeat || event.nativeEvent.isComposing || reader.captureComposition()) {
+                  event.preventDefault()
+                  if (event.repeat) event.stopPropagation()
+                }
+              }}
+              onClick={event => {
+                if (event.detail > 1) return
+                const element = textarea.current
+                const current = () =>
+                  Boolean(
+                    element?.isConnected &&
+                    textarea.current === element &&
+                    isCurrent() &&
+                    !hasCloseDecisionHold?.()
+                  )
+                if (reader.useSourceReplacement(sourceReplacementReceipt, current)) element?.focus()
+              }}
+            >
+              Use current version
+            </Button>
+          </div>
+        )}
         {observationAction}
         {observationAnnouncement}
         {compositionOutstanding && !composition.current && (
