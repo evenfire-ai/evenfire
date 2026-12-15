@@ -122,7 +122,7 @@ async function openEditor(text: string, name = 'note.md') {
       expect(reader.status()).not.toBe('loading')
     })
   }
-  return { reader, editor, observe, composition, read }
+  return { reader, editor, observe, composition, read, save }
 }
 
 it('Zach R4-L2: restricted formatting never reaches the native replacement API', async () => {
@@ -254,3 +254,93 @@ it('offers contextual Retry only after a failed retained observation', async () 
   expect(editor.value).toBe('accepted draft')
   expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
 })
+
+it.each([
+  {
+    title: 'unsupported newlines, then Reload',
+    next: 'bad\r\nmix\nfile',
+    reason: 'unsupported_newlines',
+    notice: 'unsupported newline',
+    recovery: 'Reload this version',
+  },
+  {
+    title: 'incompatible codec, then Continue',
+    next: 'different\r\nfile',
+    reason: 'incompatible_source',
+    notice: 'type or encoding changed',
+    recovery: 'Continue editing',
+  },
+  {
+    title: 'unsupported newlines, then Discard',
+    next: 'bad\r\nmix\nfile',
+    reason: 'unsupported_newlines',
+    notice: 'unsupported newline',
+    recovery: 'Discard',
+  },
+] as const)(
+  'Zach R4-L3: a real CAS conflict with $title exits receiptless loading',
+  async ({ next, reason, notice, recovery }) => {
+    const { reader, editor, composition, read, save } = await openEditor('a\nb')
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    composition.server.externalWrite(next)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(reader.saveResult()).toMatchObject({ kind: 'conflict' }))
+    const fetchCurrent = await screen.findByRole('button', { name: 'Fetch current version' })
+    expect(read).toHaveBeenCalledTimes(1)
+    fireEvent.click(fetchCurrent)
+    await waitFor(() => expect(reader.sourceRestrictionState()).toBe(reason))
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(reader.saveResult()).toMatchObject({ kind: 'conflict' })
+    expect(composition.server.current().text).toBe(next)
+    expect(editor.value).toBe('accepted draft')
+    expect(save('ordinary')).toBe('unavailable')
+    expect(save('recovery')).toBe('unavailable')
+    expect(composition.requests.filter(request => request.method === 'PUT')).toEqual([
+      expect.objectContaining({ ifMatch: 1 }),
+    ])
+    expect(screen.queryByText('Loading the current server version before you choose.')).toBeNull()
+    const workspace = screen.getByRole('region', { name: 'note.md editor' })
+    expect(within(workspace).getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(true)
+    expect(editor.disabled).toBe(false)
+    expect(screen.getAllByRole('status').some(status => status.textContent?.includes(notice))).toBe(
+      true
+    )
+    editor.focus()
+    editor.setSelectionRange(0, editor.value.length)
+    expect(
+      fireEvent.keyDown(editor, {
+        key: 'c',
+        ...(navigator.platform.toLowerCase().includes('mac')
+          ? { metaKey: true }
+          : { ctrlKey: true }),
+      })
+    ).toBe(true)
+    expect(editor.value.slice(editor.selectionStart, editor.selectionEnd)).toBe('accepted draft')
+    expect(reader.hasConflictChoice()).toBe(false)
+
+    if (recovery === 'Discard') {
+      act(() => {
+        expect(reader.discardVisibleDraft()).toBe(true)
+      })
+      expect(editor.value).toBe('a\nb')
+      expect(reader.hasUnresolvedText()).toBe(false)
+      expect(composition.server.current().text).toBe(next)
+    } else {
+      const compatible = 'compatible\nserver version'
+      composition.server.externalWrite(compatible)
+      fireEvent.click(screen.getByRole('button', { name: 'Fetch current version' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Resolve file change' })
+      const action = await within(dialog).findByRole<HTMLButtonElement>('button', {
+        name: recovery,
+      })
+      await waitFor(() => expect(action.disabled).toBe(false))
+      expect(read).toHaveBeenCalledTimes(3)
+      expect(reader.conflictObservation()).toEqual({ text: compatible, version: 3 })
+      fireEvent.click(action)
+      expect(editor.value).toBe(recovery === 'Continue editing' ? 'accepted draft' : compatible)
+      expect(reader.hasConflictChoice()).toBe(recovery === 'Continue editing')
+      expect(composition.server.current().text).toBe(compatible)
+    }
+    expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+  }
+)

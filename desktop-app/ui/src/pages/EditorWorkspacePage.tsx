@@ -299,6 +299,7 @@ export function EditorWorkspacePage({
       : null)
   const conflictDecisionOpen =
     conflictVersion !== null &&
+    sourceRestriction === null &&
     !(hasCloseDecisionHold?.() ?? false) &&
     !composition.current &&
     reader.captureComposition() === null &&
@@ -347,7 +348,7 @@ export function EditorWorkspacePage({
         !compositionOutstanding &&
         !compositionRejected &&
         !rejectedComposition.current &&
-        !reader.writeRestrictionState().active
+        (!reader.writeRestrictionState().active || reader.sourceRestrictionState() !== null)
         ? textarea.current
         : null
     },
@@ -577,9 +578,14 @@ export function EditorWorkspacePage({
     !reader.hasActiveSave() &&
     !reader.captureComposition() &&
     reader.status() !== 'loading'
-  const retryObservation = () => {
-    const eligible = () =>
-      canRequestObservation() && !reader.hasConflictDecisionOpen() && needsRetry()
+  const hasRestrictedConflict = () => {
+    const result = reader.saveResult()
+    return (
+      reader.sourceRestrictionState() !== null && result !== 'saving' && result?.kind === 'conflict'
+    )
+  }
+  const requestContextualObservation = (needed: () => boolean) => {
+    const eligible = () => canRequestObservation() && !reader.hasConflictDecisionOpen() && needed()
     if (!eligible()) return
     const focusTarget = textarea.current ?? previewEditButton.current
     focusTarget?.focus()
@@ -592,16 +598,19 @@ export function EditorWorkspacePage({
       {requestedObservation && readStatus === 'loading' ? 'Checking the current file version…' : ''}
     </p>
   )
-  const retryAction = !conflictDecisionOpen && needsRetry() && (
+  const restrictedConflict = hasRestrictedConflict()
+  const observationAction = !conflictDecisionOpen && (restrictedConflict || needsRetry()) && (
     <div>
       <Button
         color="neutral"
         variant="outline"
         size="sm"
-        onClick={retryObservation}
+        onClick={() =>
+          requestContextualObservation(restrictedConflict ? hasRestrictedConflict : needsRetry)
+        }
         disabled={!canRequestObservation()}
       >
-        Retry
+        {restrictedConflict ? 'Fetch current version' : 'Retry'}
       </Button>
     </div>
   )
@@ -697,7 +706,7 @@ export function EditorWorkspacePage({
           </p>
         )}
         {saveResult && <p role="status">{saveMessage(saveResult)}</p>}
-        {retryAction}
+        {observationAction}
         {observationAnnouncement}
       </section>
     )
@@ -792,7 +801,7 @@ export function EditorWorkspacePage({
           </p>
         )}
         {sourceRestriction && <p role="status">{sourceRestrictionMessage(sourceRestriction)}</p>}
-        {retryAction}
+        {observationAction}
         {observationAnnouncement}
         {compositionOutstanding && !composition.current && (
           <p role="status">
