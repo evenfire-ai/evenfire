@@ -1,8 +1,14 @@
+import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { GfsMarkdownPreviewBody } from '@components/GfsMarkdownPreview'
 import { renderMermaidToDataUri } from '@lib/gfsMermaid'
 import '../styles.css'
 import '../styles/tokens.css'
+
+type BrowserTransferPreview = {
+  resource: Awaited<ReturnType<typeof window.clerum.gfs.downloadPreview>>['resource']
+  bytes: number[]
+}
 
 // Browser fixture for the GfsMermaidPreview browser tests: the real preview
 // body, with `window.clerum.gfs.downloadPreview` stubbed by the test's init
@@ -11,12 +17,53 @@ import '../styles/tokens.css'
 declare global {
   interface Window {
     __gfsMermaidRenderToDataUri?: typeof renderMermaidToDataUri
+    __replaceGfsMarkdownPreview?: (preview: BrowserTransferPreview) => void
+    __outsideControlClicks?: number
   }
 }
 window.__gfsMermaidRenderToDataUri = renderMermaidToDataUri
 
-createRoot(document.getElementById('root')!).render(
-  <div className="da-gfs-markdown-preview-dialog__body">
-    <GfsMarkdownPreviewBody byteLength={1} fileName="diagram.md" gfsUri="gfs://main/diagram" />
-  </div>
-)
+const root = createRoot(document.getElementById('root')!)
+let contentVersion = 0
+
+function renderPreview() {
+  flushSync(() => {
+    root.render(
+      <>
+        <button
+          id="app-outside-control"
+          onClick={() => {
+            window.__outsideControlClicks = (window.__outsideControlClicks ?? 0) + 1
+          }}
+          type="button"
+        >
+          Application action
+        </button>
+        <input aria-label="Application text field" id="app-outside-input" />
+        <section className="da-gfs-preview-page">
+          <div className="da-gfs-preview-content">
+            <GfsMarkdownPreviewBody
+              byteLength={1}
+              contentVersion={contentVersion}
+              fileName="diagram.md"
+              gfsUri="gfs://main/diagram"
+            />
+          </div>
+        </section>
+      </>
+    )
+  })
+}
+
+window.__replaceGfsMarkdownPreview = preview => {
+  const download = {
+    resource: preview.resource,
+    bytes: new Uint8Array(preview.bytes).buffer,
+  }
+  window.clerum.gfs.downloadPreview = async () =>
+    download as Awaited<ReturnType<typeof window.clerum.gfs.downloadPreview>>
+  contentVersion += 1
+  renderPreview()
+}
+
+renderPreview()

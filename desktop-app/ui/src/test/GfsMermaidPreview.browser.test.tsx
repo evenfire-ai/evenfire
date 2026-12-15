@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { type Plugin, createServer, loadConfigFromFile } from 'vite'
+import { downloadResult, resolvedFile } from '../gfs/__fixtures__/gfsProducerFixtures'
 
 /*
  * Spec 140 A6 real render: the real preview body and real mermaid@12.3.0 in
@@ -394,7 +395,21 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
         '  New --> Document',
         '\`\`\`',
       ].join('\n')
-      await page.evaluate(markdown => window.__replaceGfsMarkdownPreview?.(markdown), replacement)
+      const replacementPreview = await downloadResult(
+        resolvedFile('diagram', 'diagram.md', { version: 2 }),
+        new TextEncoder().encode(replacement).buffer
+      )
+      const replacementPayload = {
+        resource: replacementPreview.resource as Awaited<
+          ReturnType<typeof window.clerum.gfs.downloadPreview>
+        >['resource'],
+        bytes: Array.from(new Uint8Array(replacementPreview.bytes)),
+      }
+      await page.evaluate(preview => {
+        // The real producer's pathCache is optional; the renderer declaration
+        // currently marks it required, while this consumer only reads bytes.
+        window.__replaceGfsMarkdownPreview?.(preview)
+      }, replacementPayload)
       await expect.poll(() => article.getByRole('img', { name: 'Mermaid diagram' }).count()).toBe(1)
       await expect.poll(() => viewer.count()).toBe(0)
       expect(await article.locator('pre > code.language-mermaid').count()).toBe(0)
