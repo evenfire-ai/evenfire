@@ -494,6 +494,13 @@ async function applyStart(
   ) {
     return { kind: 'started', attempt: row.attempt }
   }
+  // The epoch is decided before the cap: a late start of an abandoned attempt
+  // (q < S) is rejected without spending the cap, so it cannot fail the
+  // attempt that is running now. Only a start that would be accepted counts.
+  const decision = decideEpoch(host, phase)
+  if (decision === 'stale') {
+    return { kind: 'stale_epoch', currentEpochSeq: Number(host.current_epoch_seq) }
+  }
   if (row.attempt >= MAX_ATTEMPTS) {
     const failed = await finish(
       db,
@@ -504,10 +511,6 @@ async function applyStart(
       transitions
     )
     return notActive(failed)
-  }
-  const decision = decideEpoch(host, phase)
-  if (decision === 'stale') {
-    return { kind: 'stale_epoch', currentEpochSeq: Number(host.current_epoch_seq) }
   }
   if (decision === 'adopt') {
     await adoptHostEpoch(db, hostRef, phase)
