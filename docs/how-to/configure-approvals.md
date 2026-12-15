@@ -632,9 +632,11 @@ and per-tool saves, which the card takes into account. If anything else
 changed it, for example **Set to Manual now** pressed in another browser tab
 or by another admin, nothing is saved and the dialog shows again, with a
 line above its table that says so, for you to confirm. With an active
-Telegram, Slack or Teams channel, a save that lowers those chats is stored,
-and the card shows a notice that they will show approval cards again (see
-[Kill switch](#kill-switch)).
+Telegram, Slack or Teams channel, a save that lowers the highest mode, makes
+the policy more restricting, or turns off **May run above Manual** for
+Telegram, Slack or Teams is stored, and the card shows a notice that the
+chats it lowers will show approval cards again (see
+[Kill switch](#kill-switch)). Removing a listed person brings no such notice.
 
 **On an agent with no approval settings of its own** no policy is chosen, and
 the group reads "Set by the cluster default (not shown here). Choose one to
