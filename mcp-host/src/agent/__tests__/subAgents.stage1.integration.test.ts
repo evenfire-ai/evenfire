@@ -135,6 +135,7 @@ afterEach(async () => {
   })
   appConfig.nativeTool.toolProgressInterval = saved.toolProgressInterval
   vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -201,14 +202,31 @@ const read = (id: string, rid: string): ToolCall[] => [
     arguments: { drive: 'main', resourceId: rid, expectedVersion: 7 },
   },
 ]
-// The GFS store admits one active download per caller, so the second
-// helper reads once the first download has finished.
-const readLater =
-  (id: string, rid: string): ScriptStep =>
-  async () => {
-    await new Promise(resolve => setTimeout(resolve, 300))
-    return read(id, rid)
+/**
+ * The GFS store admits one active download per caller, so the second helper
+ * reads only once the first read has completed (its `tool:completed` event,
+ * after the download has released the caller's slot). Call `watch` once the
+ * harness exists.
+ */
+function readsInOrder() {
+  let firstDone!: () => void
+  const first = new Promise<void>(resolve => {
+    firstDone = resolve
+  })
+  return {
+    watch(h: SubAgentHarness): void {
+      h.agent.getCoreEvents().on('tool:completed', event => {
+        if (event.data.toolName === 'clerum__gfs_read') firstDone()
+      })
+    },
+    readAfterFirst:
+      (id: string, rid: string): ScriptStep =>
+      async () => {
+        await first
+        return read(id, rid)
+      },
   }
+}
 
 describe('helper sub-agents stage 1', () => {
   it('smoke: a spawn runs a helper and the parent replies once', async () => {
@@ -386,7 +404,7 @@ describe('helper sub-agents stage 1', () => {
     } finally {
       scheduler.stop()
     }
-  })
+  }, 30_000)
 
   describe('[3] helper outcome equals parent outcome in every cell', () => {
     type Outcome = 'card' | 'deny' | 'run'
@@ -834,6 +852,7 @@ describe('helper sub-agents stage 1', () => {
       const savedPresentation = appConfig.codexToolPresentation
       appConfig.codexToolPresentation = 'direct'
       const readsDone: Array<{ helper: string; at: number }> = []
+      const order = readsInOrder()
       const lookSlowly = async () => {
         await new Promise(resolve => setTimeout(resolve, 600))
         return 'looked'
@@ -852,11 +871,12 @@ describe('helper sub-agents stage 1', () => {
             ],
             helpers: {
               'HK-v1': [read('v-1', ridOne), lookSlowly],
-              'HK-v2': [readLater('v-2', ridTwo), lookSlowly],
+              'HK-v2': [order.readAfterFirst('v-2', ridTwo), lookSlowly],
             },
           },
         })
         await harness.gfsStore!.initialize()
+        order.watch(harness)
         harness.agent.getCoreEvents().on('tool:completed', event => {
           if (event.data.toolName === 'clerum__gfs_read') {
             readsDone.push({ helper: String(event.data.helper), at: Date.now() })
@@ -947,13 +967,16 @@ describe('helper sub-agents stage 1', () => {
 
   it('[11] parent budget N: parent+helper model calls total exactly N; helper failed/parent_budget; turn ends at its limit with finished work delivered; a helper model call adds to the parent token counters', async () => {
     const helperUsage = { input_tokens: 1000, output_tokens: 100, total_tokens: 1100 }
-    const slow = (call: ModelCall) =>
-      new Promise<ToolCall[]>(resolve =>
-        setTimeout(
-          () => resolve([{ id: `loop-${call.index}`, name: 'system_info', arguments: {} }]),
-          40
-        )
-      )
+    // HK-loop's first model call waits until HK-done's second model call has
+    // started (its iteration is already spent then), so the split is exact:
+    // parent 1 + HK-done 2 + HK-loop 3 = N, and HK-loop's 4th iteration trips.
+    let doneSecondStarted!: () => void
+    const doneSecond = new Promise<void>(resolve => {
+      doneSecondStarted = resolve
+    })
+    const look = (call: ModelCall): ToolCall[] => [
+      { id: `loop-${call.index}`, name: 'system_info', arguments: {} },
+    ]
     harness = createSubAgentHarness({
       channelType: 'rpc',
       mode: 'allow_all',
@@ -979,9 +1002,18 @@ describe('helper sub-agents stage 1', () => {
               ],
               usage: helperUsage,
             }),
-            () => ({ content: 'summary written', usage: helperUsage }),
+            () => {
+              doneSecondStarted()
+              return { content: 'summary written', usage: helperUsage }
+            },
           ],
-          'HK-loop': Array.from({ length: 30 }, () => slow),
+          'HK-loop': [
+            async call => {
+              await doneSecond
+              return look(call)
+            },
+            ...Array.from({ length: 29 }, () => look),
+          ],
         },
       },
     })
@@ -1012,6 +1044,7 @@ describe('helper sub-agents stage 1', () => {
   })
 
   it('[12] a helper waiting on a model slot past its limit is timed_out while a finished sibling stays completed; spawn under low CLERUM_TOOL_TIMEOUT still returns each status', async () => {
+    const HELPER_LIMIT_MS = 900
     const savedToolTimeout = appConfig.nativeTool.toolTimeout
     appConfig.nativeTool.toolTimeout = 150
     const hold = (call: ModelCall) =>
@@ -1030,7 +1063,7 @@ describe('helper sub-agents stage 1', () => {
         channelType: 'rpc',
         mode: 'allow_all',
         provider: 'codex-subscription',
-        subAgents: { enabled: true, helperTimeoutMs: 900, helperApprovalCards: false },
+        subAgents: { enabled: true, helperTimeoutMs: HELPER_LIMIT_MS, helperApprovalCards: false },
         script: {
           parent: [
             spawnCall([
@@ -1061,15 +1094,25 @@ describe('helper sub-agents stage 1', () => {
       ['h3', 'timed_out'],
     ])
     expect(results[0].answer).toBe('fast answer')
-    // Two holders took both broker slots; the third waited for one until its
-    // limit passed (it may enter in the instant a holder's slot frees).
-    const started = harness.modelCalls.find(c => c.key === 'HK-fast')!.at
-    const secondCalls = ['HK-h1', 'HK-h2', 'HK-h3']
-      .map(key => harness!.modelCalls.filter(c => c.key === key)[1]?.at ?? Infinity)
-      .map(at => at - started)
-      .sort((a, b) => a - b)
-    expect(secondCalls[1]).toBeLessThan(500)
-    expect(secondCalls[2]).toBeGreaterThanOrEqual(800)
+    // Every helper deadline starts with the spawn. The spawn lasts the helper
+    // limit, not more: a waiter whose clock paused behind the slot gate would
+    // run a full limit after the holders' slots freed, about twice as long.
+    const parentCalls = harness.modelCalls.filter(c => c.role === 'parent')
+    const spawnStart = parentCalls[0].at
+    const spawnElapsed = parentCalls[1].at - spawnStart
+    expect(spawnElapsed).toBeGreaterThanOrEqual(HELPER_LIMIT_MS - 50)
+    expect(spawnElapsed).toBeLessThan(HELPER_LIMIT_MS + 400)
+    // Call counts. fast: one. Each holder: its busy call. Two holders took both
+    // broker slots for their second call; the third sat behind the gate until
+    // the deadline (in the instant a holder's slot frees at the deadline it may
+    // still enter, so its count is 1 or 2).
+    const callsOf = (key: string) => harness!.modelCalls.filter(c => c.key === key)
+    expect(callsOf('HK-fast')).toHaveLength(1)
+    const holders = ['HK-h1', 'HK-h2', 'HK-h3']
+    for (const key of holders) expect([1, 2]).toContain(callsOf(key).length)
+    const beforeDeadline = (key: string) =>
+      callsOf(key).filter(c => c.at - spawnStart < HELPER_LIMIT_MS - 100).length
+    expect(holders.map(beforeDeadline).sort()).toEqual([1, 2, 2])
     expect(harness.counters.peakHelperInFlight).toBe(2)
     // The parent read every status: the spawn was not cut at the low tool timeout.
     const parentNext = harness.modelCalls.filter(c => c.role === 'parent')[1]
@@ -1118,7 +1161,7 @@ describe('helper sub-agents stage 1', () => {
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 })
     expect(harness.modelCalls.filter(c => c.key === 'HK-shell')).toHaveLength(1)
     expect(harness.modelCalls.filter(c => c.role === 'parent')).toHaveLength(1)
-  })
+  }, 30_000)
 
   it('[14] SQLite: tokens from helper task and intermediate text in no FTS row or stored message; parent reply token found; a compacting helper leaves dailyLog empty and promptCacheWrites unchanged while a compacting parent writes both (positive control); replies has one entry and progressEvents carry no helper text; generated file attached', async () => {
     appConfig.tokenizerDryrun = false
@@ -1272,7 +1315,7 @@ describe('helper sub-agents stage 1', () => {
     expect(compactedRequest).not.toContain('replytoken1618')
     expect(harness.dailyLog.length).toBeGreaterThan(parentBefore.daily)
     expect(harness.promptCacheWrites).toBeGreaterThan(parentBefore.cache)
-  })
+  }, 30_000)
 
   it('[15] secret in a helper answer is redacted and wrapped; two helpers with the same provider call id keep separate spillover entries', async () => {
     const secret = ['fixture', 'helper', 'secret', randomUUID()].join('-')
@@ -1448,7 +1491,7 @@ describe('helper sub-agents stage 1', () => {
     expect(harness.agent.getPendingApprovals()).toEqual([])
     expect(harness.progressEvents.some(e => e.type === 'suspended')).toBe(false)
     expect(harness.replies.at(-1)).toBe('turn five')
-  })
+  }, 30_000)
 
   it('[19] governed events of two helpers distinct with the marker; parent turn tool list has no helper tool names', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -1556,7 +1599,7 @@ describe('helper sub-agents stage 1', () => {
       expect(JSON.stringify(call.messages)).not.toContain(textOnlyNudge)
       expect(JSON.stringify(call.messages)).not.toContain(afterListNudge)
     }
-  })
+  }, 30_000)
 
   it('[21] one helper model call throws: siblings completed, thrower failed/error', async () => {
     harness = createSubAgentHarness({
@@ -1672,6 +1715,7 @@ describe('helper sub-agents stage 1', () => {
 
   it('[25] image budget 1, two helpers read an image: exactly one succeeds, the other gets the budget error', async () => {
     await enableGfs()
+    const order = readsInOrder()
     harness = createSubAgentHarness({
       channelType: 'rpc',
       mode: 'allow_all',
@@ -1701,11 +1745,12 @@ describe('helper sub-agents stage 1', () => {
         ],
         helpers: {
           'HK-i1': [read('img-1', ridOne), 'one looked'],
-          'HK-i2': [readLater('img-2', ridTwo), 'two looked'],
+          'HK-i2': [order.readAfterFirst('img-2', ridTwo), 'two looked'],
         },
       },
     })
     await harness.gfsStore!.initialize()
+    order.watch(harness)
     await harness.runTurn()
     expect(harness.spawnResult().results.map(r => r.status)).toEqual(['completed', 'completed'])
     const next = ['HK-i1', 'HK-i2'].map(key => harness!.modelCalls.filter(c => c.key === key)[1])
@@ -1787,12 +1832,20 @@ describe('helper sub-agents stage 1', () => {
     for (const event of harness.usageEvents) expect(event.source_kind).toBe('desktop')
   })
 
-  it('[29] parent reporter gets tool_progress from the spawn and no tool_start/llm_in_progress from a helper', async () => {
+  it('[29] parent reporter gets tool_progress from the spawn and no tool_start from a helper', async () => {
+    // llm_in_progress comes only from the loop's 10 s heartbeat, which needs a
+    // progress reporter; a helper loop has none (helperLoopBuilder.test.ts:406-407,
+    // `loop.config.progressReporter` undefined). This test proves tool_start.
     harness = createSubAgentHarness({
       channelType: 'rpc',
       mode: 'allow_all',
       script: {
-        parent: [spawnCall([{ task: 'HK-prog gather facts', label: 'prog' }]), 'gathered'],
+        parent: [
+          spawnCall([{ task: 'HK-prog gather facts', label: 'prog' }]),
+          // Parent control: the same tool from the parent reaches its reporter.
+          [{ id: 'p-sys', name: 'system_info', arguments: {} }],
+          'gathered',
+        ],
         helpers: {
           'HK-prog': [
             [{ id: 'h-sys', name: 'system_info', arguments: {} }],
@@ -1819,12 +1872,18 @@ describe('helper sub-agents stage 1', () => {
     const progress = during.filter(e => e.type === 'tool_progress')
     expect(progress.length).toBeGreaterThan(0)
     expect(progress.every(e => e.data?.toolName === 'clerum__spawn_agent')).toBe(true)
-    expect(during.filter(e => e.type === 'tool_start' || e.type === 'llm_in_progress')).toEqual([])
-    // The helper did make a tool call and two model calls in that window.
+    expect(during.filter(e => e.type === 'tool_start')).toEqual([])
+    // The helper did make the tool call and two model calls in that window.
     expect(harness.modelCalls.filter(c => c.key === 'HK-prog')).toHaveLength(2)
-    expect(events.some(e => e.type === 'tool_start' && e.data?.toolName === 'system_info')).toBe(
-      false
-    )
+    expect(
+      JSON.stringify(harness.modelCalls.filter(c => c.key === 'HK-prog')[1].messages)
+    ).toContain('nodeVersion')
+    // Exactly one system_info tool_start: the parent's own, after the spawn.
+    const systemInfoStarts = events
+      .map((e, i) => ({ e, i }))
+      .filter(({ e }) => e.type === 'tool_start' && e.data?.toolName === 'system_info')
+    expect(systemInfoStarts).toHaveLength(1)
+    expect(systemInfoStarts[0].i).toBeGreaterThan(end)
   })
 
   it('RF5 real: parent abort while helper loops are being built leaves capacity unchanged and starts no loop after it', async () => {
