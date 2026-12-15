@@ -8,6 +8,10 @@ import {
 } from '../../middleware/externalSessionAuth.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import {
+  disableIdentityByIdForUser,
+  listActiveIdentitiesWithoutAccount,
+} from '../../services/externalChannelIdentityRevocationService.js'
+import {
   confirmMediumChallenge,
   createMediumChallenge,
 } from '../../services/workflowApprovalMediumIdentityService.js'
@@ -326,7 +330,8 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
             telegramAttached
           )
           const items = await attachTeamsTargetsToAccounts(gateway, claims.userId, slackAttached)
-          return res.status(200).json({ items })
+          const identities = await listActiveIdentitiesWithoutAccount(claims.userId)
+          return res.status(200).json({ items, identities })
         } catch (err) {
           next(err)
         }
@@ -429,6 +434,39 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           ) {
             return res.status(400).json({ error: err.message })
           }
+          next(err)
+        }
+      })()
+    }
+  )
+
+  // Ends one of the person's identities that no active account row stands
+  // for (the `identities` of the list). Registered before the account delete;
+  // the two paths differ in segment count, so neither matches the other's.
+  router.delete(
+    '/external/workflow-approval-mediums/identities/:identityId',
+    ...externalWorkflowApprovalEdgeRateLimits,
+    mcpHostHttpMetrics('external_workflow_approval_medium_identity_delete'),
+    requireValidExternalSessionToken,
+
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const extReq = req as ExternalAuthedRequest
+          const claims = extReq.externalAuth
+          const identityId = String(req.params.identityId || '').trim()
+          if (!claims) return res.status(401).json({ error: 'Unauthorized' })
+          if (!UUID_RE.test(identityId)) {
+            return res.status(400).json({ error: 'invalid_identity_id' })
+          }
+          const disabled = await disableIdentityByIdForUser({
+            userId: claims.userId,
+            identityId,
+            reason: 'user_unlink',
+          })
+          if (!disabled) return res.status(404).json({ error: 'identity_not_found' })
+          return res.status(204).send()
+        } catch (err) {
           next(err)
         }
       })()

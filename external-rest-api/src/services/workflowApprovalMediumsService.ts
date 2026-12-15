@@ -32,6 +32,14 @@ export type ApprovalChannelTarget = {
   status: 'ready'
 }
 
+/** An active identity of the person that no active account row stands for. */
+export type ExternalChannelIdentityWithoutAccount = {
+  id: string
+  medium: 'slack' | 'teams'
+  providerWorkspaceId: string
+  createdAt: string
+}
+
 export type CreateWorkflowApprovalMediumChallengeInput = {
   medium: string
   providerUserId?: string
@@ -98,7 +106,10 @@ export async function confirmWorkflowApprovalMediumChallenge(
 export async function listWorkflowApprovalMediums(
   sessionToken: string,
   options: { includeDisabled?: boolean } = {}
-): Promise<{ items: WorkflowApprovalMediumAccount[] }> {
+): Promise<{
+  items: WorkflowApprovalMediumAccount[]
+  identities: ExternalChannelIdentityWithoutAccount[]
+}> {
   return controlApiRequest('GET', '/external/workflow-approval-mediums', {
     userSessionToken: sessionToken,
     query: {
@@ -114,6 +125,19 @@ export async function disableWorkflowApprovalMedium(
   await controlApiRequestWithStatus<null>(
     'DELETE',
     `/external/workflow-approval-mediums/${encodeURIComponent(accountId)}`,
+    {
+      userSessionToken: sessionToken,
+    }
+  )
+}
+
+export async function disableWorkflowApprovalMediumIdentity(
+  sessionToken: string,
+  identityId: string
+): Promise<void> {
+  await controlApiRequestWithStatus<null>(
+    'DELETE',
+    `/external/workflow-approval-mediums/identities/${encodeURIComponent(identityId)}`,
     {
       userSessionToken: sessionToken,
     }

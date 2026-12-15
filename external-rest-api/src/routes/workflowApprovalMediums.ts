@@ -6,6 +6,7 @@ import {
   createWorkflowApprovalMediumChallenge,
   createWorkflowApprovalMediumLinkSession,
   disableWorkflowApprovalMedium,
+  disableWorkflowApprovalMediumIdentity,
   listApprovalChannelTargets,
   listWorkflowApprovalMediums,
   preferWorkflowApprovalMedium,
@@ -209,6 +210,26 @@ export function createWorkflowApprovalMediumsRouter(): Router {
           res.status(400).json({ error: error.message })
           return
         }
+        next(error)
+      }
+    }
+  )
+
+  // Ends one of the person's identities that no active account row stands
+  // for. Registered before the account delete.
+  router.delete(
+    '/workflow-approval-mediums/identities/:identityId',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const identityId = String(req.params.identityId || '').trim()
+        if (!UUID_RE.test(identityId)) {
+          res.status(400).json({ error: 'invalid_identity_id' })
+          return
+        }
+        await disableWorkflowApprovalMediumIdentity(extractAuthToken(req), identityId)
+        res.status(204).send()
+      } catch (error) {
         next(error)
       }
     }

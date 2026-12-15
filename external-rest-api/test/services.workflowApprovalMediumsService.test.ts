@@ -5,6 +5,7 @@ import {
   createWorkflowApprovalMediumChallenge,
   createWorkflowApprovalMediumLinkSession,
   disableWorkflowApprovalMedium,
+  disableWorkflowApprovalMediumIdentity,
   listApprovalChannelTargets,
   listWorkflowApprovalMediums,
   preferWorkflowApprovalMedium,
@@ -192,5 +193,52 @@ describe('workflowApprovalMediumsService', () => {
         userSessionToken: 'session-token',
       }
     )
+  })
+
+  it("returns the person's identities without an account row as control-api lists them", async () => {
+    const listed = {
+      items: [],
+      identities: [
+        {
+          id: '11111111-2222-4333-8444-555555555555',
+          medium: 'slack',
+          providerWorkspaceId: 'T0FIXTURE1',
+          createdAt: '2026-06-05T18:00:00.000Z',
+        },
+      ],
+    }
+    vi.mocked(controlApiRequest).mockResolvedValueOnce(listed)
+
+    await expect(listWorkflowApprovalMediums('session-token')).resolves.toEqual(listed)
+    expect(controlApiRequest).toHaveBeenCalledWith('GET', '/external/workflow-approval-mediums', {
+      userSessionToken: 'session-token',
+      query: { includeDisabled: undefined },
+    })
+  })
+
+  it("ends one of the person's identities through the control-api identity path", async () => {
+    vi.mocked(controlApiRequestWithStatus).mockResolvedValueOnce({ data: null, status: 204 })
+
+    await expect(
+      disableWorkflowApprovalMediumIdentity('session-token', 'identity/1')
+    ).resolves.toBeUndefined()
+
+    expect(controlApiRequestWithStatus).toHaveBeenCalledTimes(1)
+    expect(controlApiRequestWithStatus).toHaveBeenCalledWith(
+      'DELETE',
+      '/external/workflow-approval-mediums/identities/identity%2F1',
+      {
+        userSessionToken: 'session-token',
+      }
+    )
+  })
+
+  it("rejects with control-api's error when control-api refuses the identity delete", async () => {
+    const refused = new Error('identity_not_found')
+    vi.mocked(controlApiRequestWithStatus).mockRejectedValueOnce(refused)
+
+    await expect(
+      disableWorkflowApprovalMediumIdentity('session-token', '11111111-2222-4333-8444-555555555555')
+    ).rejects.toBe(refused)
   })
 })

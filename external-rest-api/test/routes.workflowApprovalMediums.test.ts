@@ -14,6 +14,7 @@ const serviceMock = vi.hoisted(() => ({
   preferWorkflowApprovalMedium: vi.fn(),
   updateWorkflowApprovalMediumDisplayName: vi.fn(),
   disableWorkflowApprovalMedium: vi.fn(),
+  disableWorkflowApprovalMediumIdentity: vi.fn(),
 }))
 const authTokenMock = vi.hoisted(() => ({
   verifyToken: vi.fn(),
@@ -279,6 +280,81 @@ describe('routes/workflowApprovalMediums', () => {
 
     expect(res.body.items).toHaveLength(1)
     expect(serviceMock.listApprovalChannelTargets).toHaveBeenCalledWith('session-token')
+  })
+
+  it("passes the person's identities without an account row through the list unchanged", async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ userId: 'user-1', exp: 9999999999 })
+    const listed = {
+      items: [{ id: 'account-1', medium: 'slack', disabledAt: null }],
+      identities: [
+        {
+          id: '11111111-2222-4333-8444-555555555555',
+          medium: 'slack',
+          providerWorkspaceId: 'T0FIXTURE1',
+          createdAt: '2026-06-05T18:00:00.000Z',
+        },
+      ],
+    }
+    serviceMock.listWorkflowApprovalMediums.mockResolvedValueOnce(listed)
+
+    const res = await request(makeApp())
+      .get('/workflow-approval-mediums')
+      .set('Authorization', 'Bearer session-token')
+      .expect(200)
+
+    expect(res.body).toEqual(listed)
+  })
+
+  it("ends one of the person's identities by its id through control-api", async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ userId: 'user-1', exp: 9999999999 })
+    serviceMock.disableWorkflowApprovalMediumIdentity.mockResolvedValueOnce(undefined)
+
+    await request(makeApp())
+      .delete('/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .set('Authorization', 'Bearer session-token')
+      .expect(204)
+
+    expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledWith(
+      'session-token',
+      '11111111-2222-4333-8444-555555555555'
+    )
+    // The identity path is not taken by the account delete.
+    expect(serviceMock.disableWorkflowApprovalMedium).not.toHaveBeenCalled()
+  })
+
+  it("relays control-api's 404 for an identity id the person cannot end", async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ userId: 'user-1', exp: 9999999999 })
+    serviceMock.disableWorkflowApprovalMediumIdentity.mockRejectedValueOnce(
+      new ControlApiError('private upstream detail', 404, { error: 'identity_not_found' })
+    )
+
+    const response = await request(makeApp())
+      .delete('/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .set('Authorization', 'Bearer session-token')
+      .expect(404)
+
+    expect(response.body).toEqual({ error: 'identity_not_found' })
+    expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects an identity id that is not a UUID before control-api', async () => {
+    authTokenMock.verifyToken.mockReturnValue({ userId: 'user-1', exp: 9999999999 })
+
+    const response = await request(makeApp())
+      .delete('/workflow-approval-mediums/identities/not-a-uuid')
+      .set('Authorization', 'Bearer session-token')
+      .expect(400)
+
+    expect(response.body).toEqual({ error: 'invalid_identity_id' })
+    expect(serviceMock.disableWorkflowApprovalMediumIdentity).not.toHaveBeenCalled()
+
+    // Witness: the same request with a UUID reaches control-api.
+    serviceMock.disableWorkflowApprovalMediumIdentity.mockResolvedValueOnce(undefined)
+    await request(makeApp())
+      .delete('/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .set('Authorization', 'Bearer session-token')
+      .expect(204)
+    expect(serviceMock.disableWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1)
   })
 
   it('forwards an upstream error body verbatim', async () => {
