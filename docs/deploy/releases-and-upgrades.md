@@ -1008,4 +1008,5 @@ then leave an empty `spec.approval`, which replaces the cluster default for
 that agent. The button removes such a block again when it can, and otherwise
 shows the command that removes it (see
 [Set to Manual now](../how-to/configure-approvals.md#set-to-manual-now)). The
-same holds while control-api is rolled back alone.
+same holds while control-api is rolled back alone. To roll back, roll
+control-ui back first, or together with control-api.
