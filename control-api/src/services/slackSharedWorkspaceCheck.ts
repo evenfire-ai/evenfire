@@ -247,11 +247,29 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
 }
 
 /**
+ * The `auth.test` errors that are Slack's verdict on the token itself: the
+ * token is missing, invalid, expired, revoked, of a type the method refuses, or
+ * belongs to a deleted bot or workspace (Slack's `auth.test` error table,
+ * https://docs.slack.dev/reference/methods/auth.test). Any other error
+ * (`internal_error`, `fatal_error`, `service_unavailable`, `ratelimited`, a
+ * workspace migration, and errors the table does not list) says nothing about
+ * which app the token belongs to.
+ */
+const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
+  'invalid_auth',
+  'not_authed',
+  'account_inactive',
+  'token_revoked',
+  'token_expired',
+  'not_allowed_token_type',
+])
+
+/**
  * Slack's answer about one bot token, for the save check. `rejected` is Slack's
- * own verdict on the token: `ok: false` with an error such as `invalid_auth`
- * or `token_revoked`. `noAnswer` is every case without that verdict: a
- * timeout, an HTTP failure or a body that is not a JSON object (`http_<status>`),
- * a network failure, and a success without a bot user id.
+ * own verdict on the token: `ok: false` with one of `TOKEN_VERDICT_ERRORS`.
+ * `noAnswer` is every case without that verdict: a timeout, an HTTP failure or
+ * a body that is not a JSON object (`http_<status>`), a network failure, any
+ * other Slack error, and a success without a bot user id.
  */
 type TokenApp =
   | { kind: 'app'; userId: string }
@@ -268,8 +286,8 @@ async function appOfToken(botToken: string): Promise<TokenApp> {
     return { kind: 'noAnswer', providerError: safeErrorLogMessage(err) }
   }
   if (!result.ok) {
-    const noVerdict = result.providerError === 'timeout' || result.providerError.startsWith('http_')
-    return { kind: noVerdict ? 'noAnswer' : 'rejected', providerError: result.providerError }
+    const verdict = TOKEN_VERDICT_ERRORS.has(result.providerError)
+    return { kind: verdict ? 'rejected' : 'noAnswer', providerError: result.providerError }
   }
   if (!result.userId) return { kind: 'noAnswer', providerError: 'missing_user_id' }
   return { kind: 'app', userId: result.userId }

@@ -19,7 +19,7 @@ vi.mock('../../../src/db.js', async importOriginal => ({
 }))
 
 /**
- * S13 (R63-R67, R69, R70, R97): one Slack app per External channel on an admin
+ * S13 (R63-R67, R69, R70, R85, R97): one Slack app per External channel on an admin
  * create and spec PUT. Slack is a local auth.test stub; the cluster is the
  * in-memory gateway, whose `vi.fn` methods are the call log of every write.
  */
@@ -281,6 +281,151 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
     expectNoTokenLogged([ownToken, peerToken])
   }, 10_000)
+
+  it("another channel's token gets a Slack error that is no verdict on the token (internal_error): 503, not skipped (R66)", async () => {
+    const cluster = fakeSlackChannelCluster()
+    const peerToken = addStoredSlackChannel(cluster, 'peer', null)
+    fake.answer(peerToken, {
+      kind: 'json',
+      status: 200,
+      body: { ok: false, error: 'internal_error' },
+    })
+    const ownToken = addStoredSlackChannel(cluster, 'own', BOT_B)
+
+    const res = await request(cluster.app())
+      .put('/admin/communicationchannels/own')
+      .send({ spec: slackSpec({ flag: true }) })
+
+    expect(res.status).toBe(503)
+    expect(res.body).toMatchObject({ code: 'slack_app_check_unavailable' })
+    // Witness: both tokens were asked.
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([ownToken, peerToken].sort())
+    expect(warnEvents()).toEqual([
+      {
+        event: 'slack_app_check_slack_unavailable',
+        channel: 'channels/peer',
+        savedChannel: 'channels/own',
+        providerError: 'internal_error',
+      },
+    ])
+    expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
+  })
+
+  it('a network failure before Slack answers the saved token: 503, nothing written (R66)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    addStoredSlackChannel(cluster, 'peer', BOT_A)
+    // A port nothing listens on: a stub server started and closed again.
+    const closed = await startFakeSlackAuthTest()
+    const closedRoot = closed.baseUrl
+    await closed.close()
+    config.workflowApprovalSlackApiRoot = closedRoot
+    let res: request.Response
+    try {
+      res = await request(cluster.app())
+        .post('/admin/communicationchannels')
+        .send({
+          metadata: { name: 'saved' },
+          spec: slackSpec({ flag: true }),
+          credentials: {
+            'slack-bot-token': fixtureBotToken('saved'),
+            'slack-signing-secret': signingSecret(),
+          },
+        })
+    } finally {
+      config.workflowApprovalSlackApiRoot = fake.baseUrl
+    }
+
+    expect(res.status).toBe(503)
+    expect(res.body).toMatchObject({ code: 'slack_app_check_unavailable' })
+    // Witness: the check ran and logged the saved channel's missing answer.
+    expect(warnEvents()).toEqual([
+      expect.objectContaining({
+        event: 'slack_app_check_slack_unavailable',
+        channel: 'channels/saved',
+        savedChannel: 'channels/saved',
+      }),
+    ])
+    expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
+    expect(cluster.gateway.createResource).not.toHaveBeenCalled()
+  })
+
+  it('after the credential update gives one of two sharing channels another app, the other spec saves (R69, SP-15)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    addStoredSlackChannel(cluster, 'a', BOT_A)
+    addStoredSlackChannel(cluster, 'b', BOT_A)
+    const app = cluster.app()
+
+    const refused = await request(app)
+      .put('/admin/communicationchannels/a')
+      .send({ spec: slackSpec({ flag: true, botHandle: 'A Bot' }) })
+    expect(refused.status).toBe(409)
+    expect(refused.body).toMatchObject({ conflictingChannels: ['channels/b'] })
+
+    // The credential update (exempt from the check, ruling D-e) rewrites b's
+    // Secret with the bot token of another Slack app.
+    const bNewToken = fixtureBotToken('b-new')
+    cluster.addSlackSecret('cc-b-credentials', bNewToken)
+    fake.identity(bNewToken, T1, BOT_B)
+    fake.requests.length = 0
+
+    const saved = await request(app)
+      .put('/admin/communicationchannels/a')
+      .send({ spec: slackSpec({ flag: true, botHandle: 'A Bot' }) })
+    expect(saved.status).toBe(200)
+    // Witness: the save asked b's new token, and a was written.
+    expect(fake.requests.map(entry => entry.token)).toContain(bNewToken)
+    expect(cluster.gateway.updateResource).toHaveBeenCalledOnce()
+    expect(cluster.channel('a')!.spec.slackSettings).toMatchObject({ botHandle: 'A Bot' })
+  })
+
+  it('two concurrent creates that give two channels the same app both pass, and the startup log shows the pair (R85, filed)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    const firstToken = fixtureBotToken('first')
+    const secondToken = fixtureBotToken('second')
+    fake.identity(firstToken, T1, BOT_A)
+    fake.identity(secondToken, T1, BOT_A)
+    // Hold each check's channel list until both checks have read it, so both
+    // read before either write lands.
+    const list = cluster.gateway.listResource.getMockImplementation()!
+    let reads = 0
+    let release!: () => void
+    const bothRead = new Promise<void>(resolve => {
+      release = resolve
+    })
+    cluster.gateway.listResource.mockImplementation(async (plural: string, namespace?: string) => {
+      const snapshot = await list(plural, namespace)
+      reads += 1
+      if (reads === 2) release()
+      await bothRead
+      return snapshot
+    })
+    const app = cluster.app()
+    const create = (name: string, token: string) =>
+      request(app)
+        .post('/admin/communicationchannels')
+        .send({
+          metadata: { name },
+          spec: slackSpec({ flag: true }),
+          credentials: { 'slack-bot-token': token, 'slack-signing-secret': signingSecret() },
+        })
+
+    const [first, second] = await Promise.all([
+      create('first', firstToken),
+      create('second', secondToken),
+    ])
+
+    expect(first.status).toBe(201)
+    expect(second.status).toBe(201)
+    expect(reads).toBe(2)
+    expect(cluster.gateway.createResource).toHaveBeenCalledTimes(2)
+
+    const error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
+    await runSlackSharedWorkspaceStartupCheck(cluster.gateway as unknown as K8sGateway)
+    expect(error).toHaveBeenCalledOnce()
+    const logged = error.mock.calls[0]![0] as { event: string; channels: string[] }
+    expect(logged.event).toBe('slack_shared_app')
+    expect([...logged.channels].sort()).toEqual(['channels/first', 'channels/second'])
+  })
 
   it("Slack rejects another channel's token (revoked), and another has none: both skipped and logged, the save passes (R67)", async () => {
     const cluster = fakeSlackChannelCluster()
