@@ -380,6 +380,32 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       }
     )
 
+    it("ends only the identity with that id; the person's identity of another key stays active and listed", async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      const other = await pool.query<{ id: string }>(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'slack', $2, 'U0SENDER2', 'code')
+         RETURNING id`,
+        [ana, WORKSPACE]
+      )
+      const otherId = other.rows[0]!.id
+      expect((await listActiveIdentitiesWithoutAccount(ana)).map(item => item.id).sort()).toEqual(
+        [identityId, otherId].sort()
+      )
+
+      await expect(
+        disableIdentityByIdForUser({ userId: ana, identityId, reason: 'user_unlink' })
+      ).resolves.toBe(true)
+
+      const byId = new Map((await identities()).map(row => [row.id, row]))
+      expect(byId.get(identityId)).toMatchObject({ disabled_reason: 'user_unlink', active: false })
+      expect(byId.get(otherId)).toMatchObject({ disabled_reason: null, active: true })
+      await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toMatchObject([
+        { id: otherId },
+      ])
+    })
+
     it('an account row of the key written after the list was read stays active', async () => {
       const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
       await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toMatchObject([
@@ -583,7 +609,8 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
     it.each([
       ['a Slack row without workspace', 'slack', null],
-      ['a Teams row', 'teams', 'tenant-fixture'],
+      // Same workspace and user ids as the Slack identity's key.
+      ['a Teams row', 'teams', WORKSPACE],
     ] as const)(
       '%s keeps the plain delete and the identity stays',
       async (_label, medium, scope) => {
