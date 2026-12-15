@@ -26,6 +26,7 @@ import {
   deliverSlackAnswer,
   deliverSlackAnswerOutcome,
 } from './channels/slackDelivery'
+import { statusTextForSteps } from './channels/slackStatusText'
 import { runErrorText } from './channels/slackText'
 import { config } from './config'
 import {
@@ -45,6 +46,7 @@ import {
   type TeamsMessageHandoff,
   createChannelReaderHandoffServer,
 } from './handoffServer'
+import { createNativeRunStatus } from './nativeRunStatus'
 import type { NotificationDeliveryClient } from './notificationDeliveryClient'
 import { createProgressStream } from './progressClient'
 import { formatFinalMessage, formatProgressUpdate } from './progressFormatter'
@@ -240,6 +242,7 @@ const CREATE_UNCONFIRMED_TEXT =
   "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
 const CREATE_REFUSED_TEXT =
   "I couldn't process this message. If it keeps happening, contact your admin."
+const STILL_SYNCING_TEXT = 'Final response is still syncing.'
 const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
 const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
 /** Shortest time between two delivery attempts of one scheduled result. */
@@ -3479,9 +3482,14 @@ export class ChannelReader {
 
   /**
    * Handle a message using the async progress flow.
-   * Sends the message with async=true, opens an SSE progress stream that stays
-   * open for the entire task lifecycle, and edits a status message in-place as
-   * progress events arrive.
+   * Sends the message with async=true and opens an SSE progress stream that
+   * stays open for the entire task lifecycle. Progress shows in one of two ways,
+   * chosen once per run:
+   * - native: a Slack run answered in a thread sets Slack's own status in that
+   *   thread. It has no status message: the approval prompt and the final text
+   *   are posts of their own.
+   * - bubble: every other run posts a status message and edits it in place; the
+   *   approval prompt and the final text are edits of that message.
    *
    * Architecture:
    * - The wrapping Promise resolves on the FIRST state-signal event
@@ -3491,13 +3499,12 @@ export class ChannelReader {
    *   abortController/fetch reader; JavaScript closures keep msg, adapter,
    *   editStatus, and `this` (ChannelReader instance) alive for the callbacks
    *   to use after this function returns.
-   * - On `suspended`: register pending approval, edit bubble with the
-   *   notification (fetched once from getTaskResult; falls back to a generic
+   * - On `suspended`: register pending approval and show the notification as
+   *   the prompt (fetched once from getTaskResult; falls back to a generic
    *   message if the cache hasn't been written yet — the sub-millisecond
    *   micro-race in mcp-host's taskExecutor.ts:472-485).
-   * - On `tool_start`/`tool_complete` after approval: keeps editing the
-   *   bubble with progress.
-   * - On `terminal`: fetch final response via getTaskResult, edit bubble.
+   * - On `tool_start`/`tool_complete` after approval: keeps showing progress.
+   * - On `terminal`: fetch final response via getTaskResult and deliver it.
    * - Every Slack, Teams and Telegram run also reads the task result every
    *   2 s, in case the stream closes or misses the terminal event, until the
    *   30-minute poll deadline.
@@ -3561,31 +3568,40 @@ export class ChannelReader {
     const taskId = response.taskId
     console.log(`[Main] Async task created: ${taskId}`)
     const responseChannelId = this.replyChannelId(msg)
+    const replyTarget = this.replyTargetMessageId(msg)
 
-    // 2. Send initial processing message and capture messageId for editing.
+    // The mode is chosen once per run. A Slack run answered in a thread shows
+    // Slack's own status there and posts no status message; a refused status
+    // call does not change the mode.
+    const nativeThreadTs =
+      msg.channelType === 'slack' && adapter.setRunStatus ? replyTarget : undefined
+
+    // 2. Every other run posts a status message and keeps its id for editing.
     // Without it the run goes on unseen: every later text edits this message.
     let statusMessageId: string | undefined
-    try {
-      statusMessageId = await adapter.sendMessage(
-        responseChannelId,
-        '\u23f3 Processing your request...',
-        this.replyTargetMessageId(msg),
-        undefined,
-        { runId: taskId }
-      )
-    } catch (err) {
-      logCaughtError('error', 'run_start_failed', err, { taskId, channelType: msg.channelType })
-      return 'ok'
-    }
+    if (nativeThreadTs === undefined) {
+      try {
+        statusMessageId = await adapter.sendMessage(
+          responseChannelId,
+          '\u23f3 Processing your request...',
+          replyTarget,
+          undefined,
+          { runId: taskId }
+        )
+      } catch (err) {
+        logCaughtError('error', 'run_start_failed', err, { taskId, channelType: msg.channelType })
+        return 'ok'
+      }
 
-    if (!statusMessageId) {
-      logCaughtError(
-        'error',
-        'run_start_failed',
-        new Error('the status message was posted without a message id'),
-        { taskId, channelType: msg.channelType }
-      )
-      return 'ok'
+      if (!statusMessageId) {
+        logCaughtError(
+          'error',
+          'run_start_failed',
+          new Error('the status message was posted without a message id'),
+          { taskId, channelType: msg.channelType }
+        )
+        return 'ok'
+      }
     }
 
     // 3. Open SSE stream and wire callbacks. The stream stays open until terminal.
@@ -3624,6 +3640,7 @@ export class ChannelReader {
         }
         const operation = statusEditQueue.then(async () => {
           try {
+            if (statusMessageId === undefined) throw new Error('run_without_status_message')
             await adapter.editMessage(responseChannelId, statusMessageId, content, {
               ...options,
               runId: taskId,
@@ -3642,18 +3659,45 @@ export class ChannelReader {
         content: string,
         attachments?: Attachment[]
       ): Promise<string | undefined> =>
-        adapter.sendMessage(
-          responseChannelId,
-          content,
-          this.replyTargetMessageId(msg),
-          attachments,
-          { runId: taskId }
-        )
+        adapter.sendMessage(responseChannelId, content, replyTarget, attachments, { runId: taskId })
+
+      // Native mode only. It sends nothing once a terminal text is being written.
+      const nativeStatus =
+        nativeThreadTs === undefined
+          ? null
+          : createNativeRunStatus({
+              send: async status =>
+                adapter.setRunStatus?.(responseChannelId, nativeThreadTs, status),
+              isTerminal: () => finalDelivered || terminalDeliveryStarted,
+              onFailure: err => logCaughtError('error', 'run_status_failed', err, { taskId }),
+            })
+      // The prompt post in flight in native mode. Never rejects.
+      let promptPost: Promise<void> = Promise.resolve()
+
+      // A terminal text of a native run lands below a prompt that is being
+      // posted, and after the status call in flight, which would show over it.
+      const nativeThreadSettled = async (): Promise<void> => {
+        await nativeStatus?.settled()
+        await promptPost
+      }
+
+      // A note about the run that is not its answer.
+      const showNote = (note: string, bubbleText: string = note): Promise<void> => {
+        if (!nativeStatus) return editStatus(bubbleText, 'status')
+        nativeStatus.show({ kind: 'step', text: note })
+        return Promise.resolve()
+      }
 
       // A terminal text goes to the status message, or as a new message when
       // that edit fails; on Teams and Telegram the status message then points to
-      // it. A failed send rejects; Telegram may already have sent some chunks.
+      // it. A native run has no status message: it is posted in the thread.
+      // A failed send rejects; Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
+        if (nativeStatus) {
+          await nativeThreadSettled()
+          await sendForRun(text)
+          return
+        }
         try {
           await editStatus(text, 'final')
         } catch {
@@ -3690,6 +3734,8 @@ export class ChannelReader {
       // True while a result poll loop runs. The loop clears it when it exits.
       let pollLoopActive = false
       let approvalPromptDelivered = false
+      // Native mode: the approval requests this run prompted. Each is posted once.
+      const promptedRequestIds = new Set<string>()
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
@@ -3706,6 +3752,13 @@ export class ChannelReader {
         return true
       }
 
+      // The run is over: its text was delivered, or there is none to deliver.
+      const endRun = (): void => {
+        finalDelivered = true
+        this.clearPendingApprovalForTask(msg, taskId)
+        nativeStatus?.clear()
+      }
+
       const deliverApprovalPrompt = async (params: {
         requestId: string
         userId: string
@@ -3718,7 +3771,13 @@ export class ChannelReader {
       }): Promise<void> => {
         if (finalDelivered || terminalDeliveryStarted) return
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
-        if (approvalPromptDelivered && existing?.requestId === params.requestId) return
+        if (nativeStatus) {
+          // A late read can report a request that was already decided.
+          if (promptedRequestIds.has(params.requestId)) return
+          promptedRequestIds.add(params.requestId)
+        } else if (approvalPromptDelivered && existing?.requestId === params.requestId) {
+          return
+        }
 
         approvalPromptDelivered = true
         acceptProgressUpdates = false
@@ -3728,7 +3787,7 @@ export class ChannelReader {
             : newToolApprovalActionToken()
 
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${params.requestId})`)
-        this.storePendingApproval(msg, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId: params.requestId,
           userId: params.userId,
@@ -3739,29 +3798,53 @@ export class ChannelReader {
           actionToken,
           ...lastingGrantState(params),
           // The prompt is an edit of the status message, so a reply to the
-          // prompt is a reply to that message.
-          promptMessageId: statusMessageId,
+          // prompt is a reply to that message. A native run has the id of its
+          // prompt only once it is posted.
+          ...(statusMessageId ? { promptMessageId: statusMessageId } : {}),
           ...(params.toolDisplayName ? { toolDisplayName: params.toolDisplayName } : {}),
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
             resetPollDeadline()
             acceptProgressUpdates = true
-            return editStatus(content, 'status')
+            // In native mode the posted confirmation is what the user sees; the
+            // status returns with the next step or heartbeat.
+            return nativeStatus ? Promise.resolve() : editStatus(content, 'status')
           },
-        })
+        }
+        this.storePendingApproval(msg, entry)
         const notification = approvalPromptText(params.notification, params.shellCard, msg)
-        await editStatus(
+        const promptOptions = toolApprovalMessageOptions(
+          msg.channelType,
           notification,
-          'status',
-          toolApprovalMessageOptions(
-            msg.channelType,
-            notification,
-            actionToken,
-            lastingGrantAllowed(params),
-            params.shellCard,
-            params.notificationRendered
-          )
+          actionToken,
+          lastingGrantAllowed(params),
+          params.shellCard,
+          params.notificationRendered
         )
+        if (!nativeStatus) {
+          await editStatus(notification, 'status', promptOptions)
+          return
+        }
+        promptPost = (async () => {
+          try {
+            const promptMessageId = await adapter.sendMessage(
+              responseChannelId,
+              notification,
+              replyTarget,
+              undefined,
+              { ...promptOptions, runId: taskId }
+            )
+            if (!promptMessageId) throw new Error('the prompt was posted without a message id')
+            entry.promptMessageId = promptMessageId
+            nativeStatus.clear()
+          } catch (err) {
+            logCaughtError('error', 'approval_prompt_failed', err, { taskId })
+            // The next result read posts it again.
+            promptedRequestIds.delete(params.requestId)
+            approvalPromptDelivered = false
+          }
+        })()
+        await promptPost
       }
 
       // `preRead` is a result already read by the caller (the approval prompt's
@@ -3805,8 +3888,7 @@ export class ChannelReader {
               acceptProgressUpdates = true
               throw err
             }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
+            endRun()
             return true
           }
           // A refused read with no error to show (for example an approval whose
@@ -3814,8 +3896,7 @@ export class ChannelReader {
           if (result.success === false && !result.error) {
             terminalDeliveryStarted = true
             acceptProgressUpdates = false
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
+            endRun()
             return true
           }
           // Commit before any channel edit so no status write can replace the
@@ -3828,27 +3909,31 @@ export class ChannelReader {
             if (result.success && result.response) {
               const finalText = formatFinalMessage(msg.channelType, streamSteps(), result.response)
               if (msg.channelType === 'slack') {
+                await nativeThreadSettled()
                 const outcome = await deliverSlackAnswer(
                   {
                     ...this.slackAnswerPosts({
                       adapter,
                       channelId: responseChannelId,
-                      replyToMessageId: this.replyTargetMessageId(msg),
+                      replyToMessageId: replyTarget,
                       runId: taskId,
                       logFields: { taskId },
                     }),
                     taskId,
-                    edit: (content, fallbackText) =>
-                      fallbackText === undefined
-                        ? editStatus(content, 'final')
-                        : editStatus(fallbackText, 'final', { slackMarkdown: content }),
+                    ...(nativeStatus
+                      ? {}
+                      : {
+                          edit: (content: string, fallbackText?: string) =>
+                            fallbackText === undefined
+                              ? editStatus(content, 'final')
+                              : editStatus(fallbackText, 'final', { slackMarkdown: content }),
+                        }),
                   },
                   finalText
                 )
                 if (outcome === 'unposted') throw new Error('slack_answer_unposted')
                 if (outcome === 'error') {
-                  finalDelivered = true
-                  this.clearPendingApprovalForTask(msg, taskId)
+                  endRun()
                   console.error(
                     JSON.stringify({
                       level: 'error',
@@ -3861,8 +3946,7 @@ export class ChannelReader {
               } else {
                 await writeTerminalText(finalText)
               }
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
                 await deliverAttachments(result.attachments)
@@ -3870,14 +3954,12 @@ export class ChannelReader {
             } else if (result.error) {
               logHostRefusal('error', 'run_failed', result.error, { taskId })
               await writeTerminalText(runErrorText(result.error.retryable))
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
               const finalText = formatFinalMessage(msg.channelType, streamSteps(), 'Done.')
               await writeTerminalText(finalText)
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
             }
             return true
@@ -3916,8 +3998,7 @@ export class ChannelReader {
         } catch (err) {
           logCaughtError('error', 'terminal_status_failed', err, { taskId })
         }
-        finalDelivered = true
-        this.clearPendingApprovalForTask(msg, taskId)
+        endRun()
         resolveOnce()
       }
 
@@ -3925,6 +4006,8 @@ export class ChannelReader {
         if (pollLoopActive) return
         pollLoopActive = true
         resetPollDeadline()
+        nativeStatus?.reopen()
+        nativeStatus?.show({ kind: 'thinking' })
 
         void (async () => {
           try {
@@ -3960,6 +4043,7 @@ export class ChannelReader {
           if (Date.now() >= pollDeadline) {
             // No cancel and no message: the Host ends the run, and the open
             // stream still delivers a later terminal event.
+            nativeStatus?.close()
             console.warn(
               JSON.stringify({ level: 'warn', msg: 'result_poll_deadline_reached', taskId })
             )
@@ -3975,10 +4059,19 @@ export class ChannelReader {
         onProgress: (steps: ProgressStep[]) => {
           // Tool progress is activity: it moves the poll deadline.
           if (!noteRunActivity()) return
-          void editStatus(formatProgressUpdate(steps), 'status')
+          if (!nativeStatus) {
+            void editStatus(formatProgressUpdate(steps), 'status')
+            return
+          }
+          const text = statusTextForSteps(
+            steps,
+            responseChannelId.startsWith('D') ? 'private' : 'shared'
+          )
+          nativeStatus.show(text === null ? { kind: 'thinking' } : { kind: 'step', text })
         },
         onActivity: () => {
-          noteRunActivity()
+          // A heartbeat keeps the native status from expiring in a long step.
+          if (noteRunActivity()) nativeStatus?.refresh()
         },
         onSuspended: async suspended => {
           // A run whose final outcome is written or being written shows no prompt.
@@ -4089,8 +4182,7 @@ export class ChannelReader {
               await writeTerminalText(
                 terminal.status === 'timeout' ? runErrorText(true) : 'Request cancelled.'
               )
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
             } catch (err) {
               terminalDeliveryStarted = false
               logCaughtError('error', 'terminal_status_failed', err, { taskId })
@@ -4101,8 +4193,7 @@ export class ChannelReader {
             logHostRefusal('error', 'run_failed', terminal.error, { taskId })
             try {
               await writeTerminalText(runErrorText(terminal.error.retryable))
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
             } catch (err) {
               terminalDeliveryStarted = false
               logCaughtError('error', 'terminal_status_failed', err, { taskId })
@@ -4113,13 +4204,9 @@ export class ChannelReader {
               const delivered = await deliverFinalResult()
               if (!delivered) {
                 startResultPollingFallback()
-                await editStatus(
-                  formatFinalMessage(
-                    msg.channelType,
-                    streamSteps(),
-                    'Final response is still syncing.'
-                  ),
-                  'status'
+                await showNote(
+                  STILL_SYNCING_TEXT,
+                  formatFinalMessage(msg.channelType, streamSteps(), STILL_SYNCING_TEXT)
                 )
               }
             } catch (err) {
@@ -4129,13 +4216,9 @@ export class ChannelReader {
               }
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
               startResultPollingFallback()
-              await editStatus(
-                formatFinalMessage(
-                  msg.channelType,
-                  streamSteps(),
-                  'Final response is still syncing.'
-                ),
-                'status'
+              await showNote(
+                STILL_SYNCING_TEXT,
+                formatFinalMessage(msg.channelType, streamSteps(), STILL_SYNCING_TEXT)
               )
             }
           }
@@ -4177,13 +4260,13 @@ export class ChannelReader {
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
-            await editStatus('Still processing \u2014 taking longer than usual\u2026', 'status')
+            await showNote('Still processing \u2014 taking longer than usual\u2026')
             startResultPollingFallback()
             resolveOnce()
             return
           }
           // Genuine transport/network failure.
-          await editStatus('\u26a0\ufe0f Lost connection to processing stream.', 'status')
+          await showNote('\u26a0\ufe0f Lost connection to processing stream.')
           resolveOnce()
         },
       })
