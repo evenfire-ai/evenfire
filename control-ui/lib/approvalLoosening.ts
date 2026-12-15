@@ -10,8 +10,10 @@
  * The card writes the highest mode, the policy, and each channel's switch,
  * listed people and `enabled`. Its rule is `cardLooseningLines` at the end of
  * this file: a line for each chat type and owner whose outcome
- * (`reachableMode`) rises. `__tests__/approvalLoosening.cardOracle.test.ts`
- * pins it to mcp-host's outcome table
+ * (`reachableMode`) rises. `cardLinesConfirmed` is its step 6 check, and
+ * `cardLowerings` gives what a save lowers, for its success notice.
+ * `__tests__/approvalLoosening.cardOracle.test.ts` pins the rule to
+ * mcp-host's outcome table
  * (mcp-host/test/fixtures/wire/mcp-host-approval-reach.json).
  *
  * The per-tool section writes only `tools` and a first save's policy, and the

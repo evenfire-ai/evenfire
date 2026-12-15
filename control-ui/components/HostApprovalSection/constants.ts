@@ -411,7 +411,11 @@ export const FIRST_SAVE_NOTES: readonly string[] = [
  * (approverPolicy.ts) and how to word a channel's approval card.
  */
 export const FIRST_SAVE_POLICY_LABEL = 'Who can run above Manual from a channel'
-/** Two policies: "Only listed people" needs approvers, which this page cannot add yet. */
+/**
+ * The per-tool first save offers two policies: "Only listed people" needs
+ * listed people, which only the Modes and channels card adds. The card offers
+ * all three.
+ */
 export const FIRST_SAVE_POLICY_OPTIONS: ReadonlyArray<{ value: FirstSavePolicy; label: string }> = [
   { value: 'channel_users', label: 'Everyone' },
   { value: 'cli_only', label: 'Nobody (Desktop only)' },
