@@ -315,6 +315,35 @@ describe('ResourceService host writes check the carrier after the intent append'
     expect(order).toEqual(['intent', 'alive', 'outcome'])
     expect(customApi.replaceNamespacedCustomObject).not.toHaveBeenCalled()
   })
+
+  it('does not send a second replace after the carrier dies on a conflict retry', async () => {
+    const checks: string[] = []
+    const customApi = hostApi()
+    customApi.replaceNamespacedCustomObject.mockImplementation(async () => {
+      const err = new Error('object has been modified') as Error & { statusCode: number }
+      err.statusCode = 409
+      throw err
+    })
+    const service = new ResourceService(customApi as never, 'control-plane', { hosts: 'mcp-host' })
+
+    await withIntent([], async () => {
+      await expect(
+        service.updateResource('hosts', 'host-a', { spec: { contextRef: 'c1' } }, 'mcp-host', {
+          preReadCurrent: {
+            metadata: { resourceVersion: '4', generation: 2 },
+            spec: { contextRef: 'c1' },
+          },
+          beforeKubernetesWrite: async () => {
+            checks.push('alive')
+            if (checks.length > 1) throw new Error('carrier connection terminated')
+          },
+        })
+      ).rejects.toThrow('carrier connection terminated')
+    })
+
+    expect(checks).toEqual(['alive', 'alive'])
+    expect(customApi.replaceNamespacedCustomObject).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('ResourceService.deleteResource', () => {

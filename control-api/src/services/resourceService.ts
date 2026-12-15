@@ -644,9 +644,10 @@ export class ResourceService {
       /** The intended `spec.approval` change, kept on the intent event. */
       approvalChangeSummary?: string
       /**
-       * Runs after the host-intent append and immediately before the first
-       * apiserver replace. The Host route uses it to prove the carrier session
-       * still holds the model advisory lock. A rejection skips the replace.
+       * Runs after the host-intent append and immediately before every apiserver
+       * replace, including a conflict retry. The Host route uses it to prove
+       * the carrier session still holds the model advisory lock. A rejection
+       * skips that replace.
        */
       beforeKubernetesWrite?: () => Promise<void>
     }
@@ -748,9 +749,9 @@ export class ResourceService {
 
       let replaced: unknown
       try {
-        // Attempt 1 only. The intent append uses another pool and can outlive
-        // the carrier idle timeout; a later attempt is a separate check.
-        if (attempt === 1) await options?.beforeKubernetesWrite?.()
+        // Every attempt. A 409 retry sends a new replace. The previous call
+        // can outlive the carrier idle timeout and drop the model lock.
+        await options?.beforeKubernetesWrite?.()
         replaced = await this.customApi.replaceNamespacedCustomObject({
           group: CLERUM_GROUP,
           version: CLERUM_VERSION,
