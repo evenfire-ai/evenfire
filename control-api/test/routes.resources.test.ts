@@ -1762,6 +1762,24 @@ describe('routes/resources', () => {
       expect(after.body.spec.contextRef).toBe('c2')
     })
 
+    // Pin: passes on dev too, because the spec is stored wholesale.
+    it('round-trip: get -> edit unrelated field -> update with echoed spec keeps subAgents', async () => {
+      const { app } = makeApp()
+      const subAgents = { enabled: true, helperTimeoutSeconds: 120, helperApprovalCards: true }
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'host-sa-rt' }, spec: { contextRef: 'c1', subAgents } })
+        .expect(201)
+
+      const fetched = await request(app).get('/admin/hosts/host-sa-rt').expect(200)
+      const echoedSpec = { ...fetched.body.spec, contextRef: 'c2' }
+      await request(app).put('/admin/hosts/host-sa-rt').send({ spec: echoedSpec }).expect(200)
+
+      const after = await request(app).get('/admin/hosts/host-sa-rt').expect(200)
+      expect(after.body.spec.subAgents).toEqual(subAgents)
+      expect(after.body.spec.contextRef).toBe('c2')
+    })
+
     it('mirrors the spec.desktop contract: an update WITHOUT lifecycle strips it (full spec replace)', async () => {
       const { app, gateway } = makeApp()
       await request(app)

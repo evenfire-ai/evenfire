@@ -422,6 +422,17 @@ const HostLifecycleSchema = z
   .passthrough()
   .optional()
 
+// Helper sub-agents switch. Strict: an unknown key is a typo that would
+// otherwise be stored and silently ignored. Bounds mirror the CRD schema.
+const HostSubAgentsSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    helperTimeoutSeconds: z.number().int().min(30).max(900).optional(),
+    helperApprovalCards: z.boolean().optional(),
+  })
+  .strict()
+  .optional()
+
 /**
  * Validate a Host spec before it reaches the K8s API.
  *
@@ -487,6 +498,17 @@ export async function validateHostSpec(
       for (const issue of result.error.issues) {
         structuralErrors.push({
           field: ['spec', 'lifecycle', ...issue.path].join('.'),
+          message: issue.message,
+        })
+      }
+    }
+  }
+  if (spec.subAgents !== undefined) {
+    const result = HostSubAgentsSchema.safeParse(spec.subAgents)
+    if (!result.success) {
+      for (const issue of result.error.issues) {
+        structuralErrors.push({
+          field: ['spec', 'subAgents', ...issue.path].join('.'),
           message: issue.message,
         })
       }

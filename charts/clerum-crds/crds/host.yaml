@@ -482,6 +482,38 @@ spec:
                         persists session state to SQLite on the workspace PVC
                         and the operator may scale the Deployment to 0 while
                         status.lifecycle.state is suspended.
+                subAgents:
+                  # Helper sub-agents (opt-in). OFF by default: a Host with no
+                  # subAgents block behaves exactly as before.
+                  #
+                  # ROLLOUT ORDER — CRD FIRST. apiextensions/v1 silently PRUNES
+                  # unknown fields: if the runtime writes a Host with `subAgents`
+                  # while the OLD CRD (without this schema) is still applied, the
+                  # apiserver drops `subAgents` on admission with no error. Always
+                  # apply this CRD before rolling out any component that reads or
+                  # writes `spec.subAgents` (mcp-host, control-api).
+                  type: object
+                  description: >-
+                    Helper sub-agents (opt-in). When enabled, a channel task can
+                    spawn short-lived helper agents that work on sub-tasks in
+                    parallel and hand their results back to the parent.
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                      description: Turn helper sub-agents on for this Host.
+                    helperTimeoutSeconds:
+                      type: integer
+                      minimum: 30
+                      maximum: 900
+                      default: 300
+                      description: Maximum running time of one helper, in seconds.
+                    helperApprovalCards:
+                      type: boolean
+                      default: false
+                      description: >-
+                        Let a helper show approval cards to the person instead of
+                        handing the call back to the parent.
                 workflowControl:
                   type: object
                   description: >-

@@ -70,6 +70,7 @@ import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
 import type { IncomingMessage } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
+import { SUB_AGENTS_DISABLED, type SubAgentsConfig } from '../subAgents/config'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
@@ -278,6 +279,7 @@ export class AgentStateMachine extends EventEmitter {
   // what the ceiling and the channel switch read. `approvalHostLoaded` is true
   // once the Host CR was read, or in dev mode; until then the ceiling is manual.
   private approvalConfig: ApprovalConfig | undefined
+  private subAgentsConfig: SubAgentsConfig = SUB_AGENTS_DISABLED
   private approvalHostSpec: ApprovalConfig | undefined
   private approvalHostLoaded = false
   private guardrailsConfig: GuardrailsConfig | undefined
@@ -736,6 +738,15 @@ export class AgentStateMachine extends EventEmitter {
       )
     }
     this.sweepEffectiveApprovalModes()
+  }
+
+  /** Helper sub-agents switch from the Host CRD. Dev mode (no Host) keeps it off. */
+  setSubAgentsConfig(config: SubAgentsConfig): void {
+    this.subAgentsConfig = config
+  }
+
+  subAgentsSnapshot(): SubAgentsConfig {
+    return this.subAgentsConfig
   }
 
   approvalSnapshot(): ApprovalConfigSnapshot {
@@ -1950,6 +1961,7 @@ export class AgentStateMachine extends EventEmitter {
       contextWindowTokens: effective?.contextWindowTokens,
       approvalConfig: this.approvalConfig,
       approvalConfigProvider: () => this.approvalSnapshot(),
+      subAgentsProvider: () => this.subAgentsSnapshot(),
       guardrailsConfig: this.guardrailsConfig,
       coreEvents: this.coreEvents,
       cronScheduler: this.cronScheduler,

@@ -181,6 +181,7 @@ import {
   serializeSessionKey,
 } from '../session'
 import { sessionChannelIdFor } from '../session/types'
+import type { SubAgentsConfig } from '../subAgents/config'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
@@ -326,6 +327,8 @@ export interface TaskExecutorDeps {
    * ceiling and the channel cap (switch and approver policy) through this.
    */
   approvalConfigProvider: () => ApprovalConfigSnapshot
+  /** Live helper sub-agents switch. A getter, so a Host edit reaches running executors. Absent means disabled. */
+  subAgentsProvider?: () => SubAgentsConfig
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null
