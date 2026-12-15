@@ -185,7 +185,7 @@ function resolveSessionJwtPublicKey(): string {
 
 export const config: Config = {
   port: Number(process.env.EXTERNAL_REST_API_PORT || 8091),
-  jsonBodyLimit: process.env.EXTERNAL_REST_API_JSON_BODY_LIMIT || '150mb',
+  jsonBodyLimit: process.env.EXTERNAL_REST_API_JSON_BODY_LIMIT || '1mb',
   corsOrigin: parseCorsOrigin(
     requiredOrDevDefault('EXTERNAL_REST_API_CORS_ORIGIN', 'http://localhost:3001')
   ),

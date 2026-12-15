@@ -229,6 +229,9 @@ function makeController(writes: StoreWrite[]): AppController {
     navigationIntentSequence,
     beginUserNavigationIntent: vi.fn(beginNavigationIntent),
     isNavigationIntentCurrent: vi.fn(sequence => sequence === navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
@@ -257,12 +260,20 @@ function makeController(writes: StoreWrite[]): AppController {
     selectedTeam: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
     clearAppsPicker,
     activateWorkspaceChatTab: noop,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     openFilesSection,
     openPreviewSection,
     lastActiveChatTabId: null,
@@ -624,6 +635,141 @@ describe('App activates app tabs only through its activation seam', () => {
     expect(screen.getByRole('button', { name: 'New chat', pressed: true })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Alpha Inbox', pressed: false })).toBeTruthy()
     expectActivationsOnlyThroughSeam(1)
+  })
+
+  it('reveals the live tab selected by a shortcut after an intervening workspace write', async () => {
+    await renderApp()
+    await openFromSidebar(ALPHA, 1)
+    vi.mocked(controller.handleSelectChatAgent).mockClear()
+
+    act(() => {
+      controller.setWorkspaceTabs(state => {
+        const withChat = openChatTab(state, {
+          id: 'live-chat',
+          agentRef: 'agent-live',
+          chatId: 'chat-live',
+          title: 'Live chat',
+        })
+        const chat = withChat.tabs.find(tab => tab.id === 'live-chat')!
+        return {
+          ...withChat,
+          tabs: [
+            withChat.tabs[0]!,
+            chat,
+            ...withChat.tabs.slice(1).filter(tab => tab.id !== chat.id),
+          ],
+          activeTabId: state.activeTabId,
+        }
+      })
+      shortcutCommandCb?.('tabs.select2', 'host')
+    })
+
+    expect(activeWorkspaceTab(controller.workspaceTabs)?.id).toBe('live-chat')
+    expect(controller.handleSelectChatAgent).toHaveBeenCalledWith(
+      'agent-live',
+      expect.objectContaining({ chatId: 'chat-live', selectLatest: false })
+    )
+  })
+
+  it('accepts a shortcut to a tab added before the workspace render', async () => {
+    await renderApp()
+    await openFromSidebar(ALPHA, 1)
+    vi.mocked(controller.handleSelectChatAgent).mockClear()
+
+    act(() => {
+      controller.setWorkspaceTabs(state => {
+        const next = openChatTab(state, {
+          id: 'live-chat',
+          agentRef: 'agent-live',
+          chatId: 'chat-live',
+          title: 'Live chat',
+        })
+        return { ...next, activeTabId: state.activeTabId }
+      })
+      shortcutCommandCb?.('tabs.select3', 'host')
+    })
+
+    expect(activeWorkspaceTab(controller.workspaceTabs)?.id).toBe('live-chat')
+    expect(controller.handleSelectChatAgent).toHaveBeenCalledWith(
+      'agent-live',
+      expect.objectContaining({ chatId: 'chat-live', selectLatest: false })
+    )
+  })
+
+  it('does not let a stale strip close remove a successor with the same tab ID', async () => {
+    await renderApp()
+    const original = controller.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')
+    if (!original?.draftOwnerId) throw new Error('Missing original blank owner')
+    let successorOwner: string | undefined
+    act(() => {
+      const successor = createWorkspaceTabsState('chat-tab-1', 'agent-live')
+      successorOwner = successor.tabs[0]?.draftOwnerId
+      controller.setWorkspaceTabs(successor)
+      fireEvent.click(screen.getByRole('button', { name: 'Close New chat' }))
+    })
+    expect(successorOwner).toBeTruthy()
+    expect(successorOwner).not.toBe(original.draftOwnerId)
+    expect(controller.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')?.draftOwnerId).toBe(
+      successorOwner
+    )
+  })
+
+  it('does not reveal a successor from a stale strip selection', async () => {
+    await renderApp()
+    await openFromSidebar(ALPHA, 1)
+    const original = controller.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')
+    if (!original?.draftOwnerId) throw new Error('Missing original blank owner')
+    const activeId = controller.workspaceTabs.activeTabId
+    const replacement = createWorkspaceTabsState('chat-tab-1', 'agent-live').tabs[0]!
+    expect(replacement.draftOwnerId).not.toBe(original.draftOwnerId)
+    vi.mocked(controller.handleSelectChatAgent).mockClear()
+    act(() => {
+      controller.setWorkspaceTabs(state => ({
+        ...state,
+        tabs: state.tabs.map(tab => (tab.id === original.id ? replacement : tab)),
+      }))
+      fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+    })
+    expect(controller.workspaceTabs.activeTabId).toBe(activeId)
+    expect(controller.handleSelectChatAgent).not.toHaveBeenCalled()
+  })
+
+  it('reveals the live agent when the selected blank birth was retargeted', async () => {
+    await renderApp()
+    await openFromSidebar(ALPHA, 1)
+    const original = controller.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')
+    if (!original?.draftOwnerId) throw new Error('Missing original blank owner')
+    vi.mocked(controller.handleSelectChatAgent).mockClear()
+    act(() => {
+      controller.setWorkspaceTabs(state => ({
+        ...state,
+        tabs: state.tabs.map(tab =>
+          tab.id === original.id ? { ...tab, chat: { agentRef: 'agent-live', chatId: null } } : tab
+        ),
+      }))
+      fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+    })
+    expect(controller.workspaceTabs.activeTabId).toBe(original.id)
+    expect(controller.handleSelectChatAgent).toHaveBeenCalledWith(
+      'agent-live',
+      expect.objectContaining({ selectLatest: false })
+    )
+  })
+
+  it('allows a stale strip close for the same blank birth after agent retarget', async () => {
+    await renderApp()
+    const original = controller.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')
+    if (!original?.draftOwnerId) throw new Error('Missing original blank owner')
+    act(() => {
+      controller.setWorkspaceTabs(state => ({
+        ...state,
+        tabs: state.tabs.map(tab =>
+          tab.id === original.id ? { ...tab, chat: { agentRef: 'agent-live', chatId: null } } : tab
+        ),
+      }))
+      fireEvent.click(screen.getByRole('button', { name: 'Close New chat' }))
+    })
+    expect(controller.workspaceTabs.tabs.some(tab => tab.id === original.id)).toBe(false)
   })
 
   it('keeps a pending store update when the strip closes another tab', async () => {

@@ -4942,6 +4942,7 @@
     "call gfs.listPendingDeepLinks#2 []",
     "vm.setWorkspaceTabs [\"<updater>\"]",
     "vm.setWorkspaceTabs [{\"activeTabId\":\"chat-tab-1\",\"tabs\":[\"chat-tab-1:chat\"]}]",
+    "vm.setWorkspaceTabs [\"<updater>\"]",
     "resp sandboxUi.listApps#1 {\"apps\":[{\"appRef\":\"ns/app\",\"defaultPath\":\"/\",\"phase\":\"active\",\"ready\":true,\"title\":\"App\"},{\"appRef\":\"ns/app-two\",\"defaultPath\":\"/\",\"phase\":\"active\",\"ready\":true,\"title\":\"App Two\"}]}",
     "resp sandboxUi.listPendingDeepLinks#1 {\"links\":[]}",
     "resp gfs.listPendingDeepLinks#1 {\"links\":[]}",
@@ -5008,7 +5009,7 @@
     "release auth.getRuntimeConfigState#4",
     "resp auth.getRuntimeConfigState#4 {\"activeOptionId\":null,\"configured\":true,\"currentConfig\":\"<undefined>\",\"envKey\":\"harness-environment\",\"isLocalhost\":false,\"options\":[],\"selectorVisible\":true,\"storagePath\":\"/harness/runtime-configs\"}",
     "sync gfs.getUserNavigationGeneration#4 -> 0",
-    "rest reemitted {\"banner\":null,\"dialogs\":[{\"body\":\"<p>Open ns/app in this desktop session.</p>\",\"cancelLabel\":\"Dismiss\",\"confirmLabel\":\"Open\",\"title\":\"Open app link?\"}],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"chat-tab-1\",\"navItem\":\"chat\",\"tabs\":[\"chat-tab-1:chat\"]}}",
+    "rest reemitted {\"banner\":null,\"dialogs\":[{\"body\":\"<p>Open ns/app in this desktop session.</p>\",\"cancelLabel\":\"Dismiss\",\"confirmLabel\":\"Open\",\"title\":\"Open app link?\"}],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"ws-tab-5\",\"navItem\":\"chat\",\"tabs\":[\"chat-tab-1:chat\",\"ws-tab-5:chat\"]}}",
     "user confirm \"Open app link?\"",
     "vm.beginUserNavigationIntent []",
     "vm.beginUserNavigationIntent -> 1",
@@ -5022,7 +5023,7 @@
     "resp sandboxUi.open#1 \"<undefined>\"",
     "call sandboxUi.acknowledgeDeepLink#1 [1]",
     "resp sandboxUi.acknowledgeDeepLink#1 \"<undefined>\"",
-    "rest app confirmed {\"banner\":null,\"dialogs\":[],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"ws-tab-5\",\"navItem\":\"sandbox-ui\",\"tabs\":[\"chat-tab-1:chat\",\"ws-tab-5:app\"]}}"
+    "rest app confirmed {\"banner\":null,\"dialogs\":[],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"ws-tab-6\",\"navItem\":\"sandbox-ui\",\"tabs\":[\"chat-tab-1:chat\",\"ws-tab-5:chat\",\"ws-tab-6:app\"]}}"
   ],
   "S-R7 × plain": [
     "call sandboxUi.listApps#1 []",

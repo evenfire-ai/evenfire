@@ -62,6 +62,8 @@ export type SessionsTabPayload = {
  */
 export type WorkspaceTab = {
   id: string
+  /** Stable identity for one blank-chat lifetime, independent of tab labels. */
+  draftOwnerId?: string
   kind: WorkspaceTabKind
   title: string
   chat?: ChatTabPayload

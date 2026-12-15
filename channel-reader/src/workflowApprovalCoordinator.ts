@@ -14,7 +14,7 @@ import type {
 import { formatNotificationDelivery } from './workflowApprovalNotificationFormatter'
 import { WorkflowApprovalPendingApprovals } from './workflowApprovalPendingApprovals'
 import {
-  getConfiguredProviderChannelGroups,
+  type NotificationPollTarget,
   hostRefForProviderIdentity,
 } from './workflowApprovalProviderChannels'
 
@@ -31,11 +31,13 @@ type WorkflowApprovalNotificationClient = Pick<
 export type WorkflowApprovalCoordinatorOptions = {
   rpcClient: WorkflowApprovalRpcClient
   notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  getAdapters: () => Map<string, ChannelAdapter>
-  getAdapterForChannel?: (
-    medium: NotificationDeliveryMedium,
-    channelRef: { namespace: string; name: string }
-  ) => ChannelAdapter | undefined
+  /**
+   * The poll targets of the last completed adapter initialization
+   * (`buildNotificationPollTargets`). The reader replaces the array when it
+   * builds new targets and when it shuts its adapters down, so a poll that
+   * finds another array has to stop.
+   */
+  getNotificationPollTargets: () => readonly NotificationPollTarget[]
   getChannels: () => CommunicationChannelCRD[]
   sendReply: (message: Message, content: string) => Promise<void>
 }
@@ -58,13 +60,7 @@ function optionalString(value: unknown): string | null {
 export class WorkflowApprovalCoordinator {
   private readonly rpcClient: WorkflowApprovalRpcClient
   private readonly notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  private readonly getAdapters: () => Map<string, ChannelAdapter>
-  private readonly getAdapterForChannel:
-    | ((
-        medium: NotificationDeliveryMedium,
-        channelRef: { namespace: string; name: string }
-      ) => ChannelAdapter | undefined)
-    | null
+  private readonly getNotificationPollTargets: () => readonly NotificationPollTarget[]
   private readonly getChannels: () => CommunicationChannelCRD[]
   private readonly sendReply: (message: Message, content: string) => Promise<void>
   private readonly pendingWorkflowApprovals = new WorkflowApprovalPendingApprovals()
@@ -72,8 +68,7 @@ export class WorkflowApprovalCoordinator {
   constructor(options: WorkflowApprovalCoordinatorOptions) {
     this.rpcClient = options.rpcClient
     this.notificationDeliveryClient = options.notificationDeliveryClient
-    this.getAdapters = options.getAdapters
-    this.getAdapterForChannel = options.getAdapterForChannel ?? null
+    this.getNotificationPollTargets = options.getNotificationPollTargets
     this.getChannels = options.getChannels
     this.sendReply = options.sendReply
   }
@@ -162,38 +157,34 @@ export class WorkflowApprovalCoordinator {
   async pollNotifications(): Promise<void> {
     if (!this.notificationDeliveryClient) return
 
-    for (const medium of ['telegram', 'slack', 'teams'] as const) {
-      const providerChannelGroups = getConfiguredProviderChannelGroups(medium, this.getChannels())
-      if (providerChannelGroups.length === 0) continue
+    const targets = this.getNotificationPollTargets()
+    for (const target of targets) {
+      // The reader replaces the target array when its adapters shut down (or
+      // new targets are built). A claim after that could go out through an
+      // adapter that is being disconnected, so the poll ends here instead.
+      if (this.getNotificationPollTargets() !== targets) return
 
-      for (const providerChannelGroup of providerChannelGroups) {
-        const adapter =
-          this.getAdapterForChannel?.(medium, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          }) ?? this.getAdapters().get(medium)
-        if (!adapter) continue
+      let deliveries: NotificationDelivery[]
+      try {
+        deliveries = await this.notificationDeliveryClient.fetchDeliveries({
+          ...target.claim,
+          limit: config.notificationDeliveryPollLimit,
+        })
+      } catch (err) {
+        logCaughtError('error', 'workflow_notification_fetch_failed', err, {
+          medium: target.medium,
+        })
+        continue
+      }
 
-        let deliveries: NotificationDelivery[]
-        try {
-          deliveries = await this.notificationDeliveryClient.fetchDeliveries({
-            medium,
-            providerChannelIds: providerChannelGroup.providerChannelIds,
-            providerWorkspaceId: providerChannelGroup.providerWorkspaceId,
-            hostRef: providerChannelGroup.hostRef,
-            limit: config.notificationDeliveryPollLimit,
-          })
-        } catch (err) {
-          logCaughtError('error', 'workflow_notification_fetch_failed', err, { medium })
-          continue
-        }
-
-        for (const delivery of deliveries) {
-          await this.deliverNotification(adapter, delivery, medium, providerChannelGroup.hostRef, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          })
-        }
+      for (const delivery of deliveries) {
+        await this.deliverNotification(
+          target.adapter,
+          delivery,
+          target.medium,
+          target.hostRef,
+          target.channelRef
+        )
       }
     }
   }
@@ -222,12 +213,15 @@ export class WorkflowApprovalCoordinator {
         communicationChannelRef: `${channelRef.namespace}/${channelRef.name}`,
       })
       const teamsThreadTarget = this.teamsThreadTarget(delivery, channelRef)
+      // The delivery id as runId makes the Slack and Telegram adapters throw on
+      // a send that did not happen (a disconnected bot or client), so the
+      // catch below records fail() instead of acknowledging it.
       await adapter.sendMessage(
         teamsThreadTarget?.conversationId ?? delivery.providerChannelId,
         message.content,
         teamsThreadTarget?.replyToMessageId,
         undefined,
-        message.sendOptions
+        { ...message.sendOptions, runId: delivery.id }
       )
       if (delivery.eventType === 'approval.requested') {
         this.pendingWorkflowApprovals.track(delivery)

@@ -66,7 +66,8 @@ import { SessionSearchService } from './core/sessionSearch'
 import { SpilloverStorage } from './core/spillover'
 import { FsSpilloverResolver } from './core/spillover/fsResolver'
 import { isInternalGeneratedArtifactAttachment } from './core/tools/generatedArtifactAttachments'
-import { NativeToolRegistry } from './core/tools/nativeToolRegistry'
+import { probeGitRead } from './core/tools/gitRead/probe'
+import { knownNativeToolNames as knownNativeToolNamesFor } from './core/tools/nativeToolRegistry'
 import { WorkflowResultTool } from './core/tools/workflow'
 import type { Attachment } from './core/types'
 import { ConversationState } from './core/types'
@@ -213,7 +214,9 @@ import {
 import { VISUAL_INPUT_LIMITS } from './visualInput/policy'
 import {
   classifyAuthorizationFailureDetailed,
+  communicationChannelRefForIdentity,
   isExternalChannelType,
+  logResolveFailure,
   workspaceOrTargetKeyForIdentity,
 } from './workflow/channelIdentity'
 import { getOutputDir, setOutputDirHostAccessor } from './workflow/internalTools'
@@ -349,9 +352,10 @@ let governedRunReporter: GovernedRunReporter | null = null
 // "unknown" by validateApprovalConfig if an operator overrides them here. v1
 // scope (http_request and the other always-on tools) is unaffected. Widen this
 // snapshot if/when overrides are extended past the always-registered set.
-const knownNativeToolNames: Set<string> = new Set(
-  new NativeToolRegistry(config.nativeTool, '').listDefinitions().map(d => d.name)
-)
+// git_read: one synchronous git probe at startup (at most 3 s), memoised, so
+// the tool list never changes between tasks.
+config.nativeTool.gitRead = probeGitRead()
+const knownNativeToolNames: Set<string> = knownNativeToolNamesFor(config.nativeTool)
 
 /**
  * Stores final responses or intermediate approval notifications for tasks
@@ -2472,6 +2476,8 @@ async function handleIncomingMessage(
           providerUserId: identity.providerUserId,
           channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
           liveLinkedUserId: null,
+          communicationChannelRef:
+            kind === 'channel_access_denied' ? communicationChannelRefForIdentity(identity) : null,
         })
         return {
           success: false,
@@ -2486,10 +2492,11 @@ async function handleIncomingMessage(
           model,
         }
       }
-      logger.warn(
-        { channelType: message.channelType, err: error },
-        '[Main] Transient error resolving external-channel sender identity before admission:'
-      )
+      logResolveFailure(kind, identity, {
+        fields: { channelType: message.channelType, err: error },
+        message:
+          '[Main] Transient error resolving external-channel sender identity before admission:',
+      })
       return {
         success: false,
         error: {
@@ -2744,6 +2751,10 @@ async function handleTaskResult(
             providerUserId: identity.providerUserId,
             channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
             liveLinkedUserId: null,
+            communicationChannelRef:
+              kind === 'channel_access_denied'
+                ? communicationChannelRefForIdentity(identity)
+                : null,
           })
           return {
             success: false,
@@ -2757,11 +2768,12 @@ async function handleTaskResult(
             model: result.model,
           }
         }
-        // Transient broker error: keep entry intact and do not disclose body.
-        logger.warn(
-          { taskId, channelType: result.source.channelType, err: error },
-          '[Main] Transient error verifying identity for task result poll:'
-        )
+        // Transient broker error or a missing Slack scope: keep entry intact and
+        // do not disclose body.
+        logResolveFailure(kind, identity, {
+          fields: { taskId, channelType: result.source.channelType, err: error },
+          message: '[Main] Transient error verifying identity for task result poll:',
+        })
         return {
           success: true,
           status: 'pending',
@@ -2887,8 +2899,10 @@ async function handleProviderWorkflowApprovalDecision(
 /**
  * An unlinked or access-denied identity reaches us as a THROWN 404/403 from the
  * broker, not as a null context. Only these map to 'unresolved'; everything else
- * (5xx, timeouts, network failures, unrecognized codes) is 'error', which keeps
- * channel-reader silent so a control-api outage never tells linked users they are
+ * (5xx, timeouts, network failures, unrecognized codes, and a Slack app without
+ * the users:read.email scope, class 'configuration') is 'error'. channel-reader
+ * then does not process the message and tries to tell the sender so, without saying
+ * they are unlinked, so a control-api outage never tells linked users they are
  * unlinked.
  */
 export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'error' {
@@ -2927,7 +2941,7 @@ export async function handleProviderMessageAuthorization(
     }
     // A null context is unreachable for validated Slack traffic: channel-reader's
     // handoff validation already rejects malformed provider identities before this
-    // runs. Treat it as 'error' (fail closed, stay silent) rather than invent a
+    // runs. Treat it as 'error' (fail closed, never reported as unlinked) rather than invent a
     // reason we cannot substantiate.
     return { authorized: false, reason: 'error' }
   } catch (error) {
@@ -2951,12 +2965,13 @@ export async function handleProviderMessageAuthorization(
         providerUserId: identity.providerUserId,
         channelScope: identity.providerChannelId,
         liveLinkedUserId: null,
+        communicationChannelRef: communicationChannelRefForIdentity(identity),
       })
     }
-    logger.warn(
-      { reason: reason, err: error },
-      '[Main] Provider message authorization failed closed ():'
-    )
+    logResolveFailure(detailed, identity, {
+      fields: { reason: reason, err: error },
+      message: '[Main] Provider message authorization failed closed ():',
+    })
     return { authorized: false, reason }
   }
 }
@@ -3000,7 +3015,10 @@ async function handleProviderWorkflowResultRequest(
   try {
     context = await resolveProviderWorkflowCallerContext(message, key => process.env[key])
   } catch (error) {
-    logger.warn({ err: error }, '[Main] Provider workflow result access failed closed:')
+    logResolveFailure(classifyAuthorizationFailureDetailed(error), input.providerIdentity, {
+      fields: { err: error },
+      message: '[Main] Provider workflow result access failed closed:',
+    })
     context = null
   }
   if (!context?.targetUserId && !context?.targetTeamId) {

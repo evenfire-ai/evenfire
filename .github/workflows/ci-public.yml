@@ -148,6 +148,9 @@ jobs:
       - name: Install producer-backed test dependencies
         run: bash scripts/ci/install-test-producer-dependencies.sh desktop-app
 
+      - name: Use Ubuntu package sources for Desktop and Chromium
+        run: bash scripts/ci/use-ubuntu-apt-sources.sh
+
       # keytar is a native Desktop dependency. When its prebuild is unavailable,
       # node-gyp requires libsecret development metadata on Linux.
       - name: Install Desktop native build prerequisite
@@ -323,14 +326,22 @@ jobs:
       # neither times out nor retries a slow transfer, so each download attempt
       # gets a deadline and a new connection, and apt resumes the partial file.
       # Only the deadline is retried. The step timeout bounds the rest.
+      # All three fonts come from Ubuntu. A third-party feed on the runner can fail
+      # during apt-get update even when the Ubuntu archives are healthy.
       - name: Install the mcp-host image fonts
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          sudo apt-get update
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [ ! -s "$ubuntu_sources" ]; then
+            echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
+            exit 1
+          fi
+          apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+          sudo apt-get update "${apt_sources[@]}" --error-on=any --no-list-cleanup
           for attempt in 1 2 3; do
             status=0
-            sudo timeout -k 10 150 apt-get install -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
+            sudo timeout -k 10 150 apt-get install "${apt_sources[@]}" -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
             if [ "$status" -eq 0 ]; then
               break
             fi
@@ -343,7 +354,7 @@ jobs:
             fi
             echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
           done
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+          sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 
       # Host's native HTTP admission test imports each proxy server. Install the
       # existing locked proxy dependencies on every shard of this otherwise
@@ -514,20 +525,14 @@ jobs:
       - name: Install producer-backed test dependencies
         run: bash scripts/ci/install-test-producer-dependencies.sh control-api
 
-      # This mounted Control API test also exercises rpc-proxy's real HTTP
-      # consumer, so service-only CI must materialize that producer package.
-      - name: Install RPC Proxy dependencies for Control API admission transport test
+      # The admission and parity suites use RPC Proxy's real HTTP consumer
+      # and shared JWT policy. Install its locked dependencies once per shard.
+      - name: Install RPC Proxy dependencies for Control API tests
         working-directory: rpc-proxy
         run: npm ci
 
       - name: Install dependencies
         working-directory: control-api
-        run: npm ci
-
-      # Cross-service integration tests import RPC Proxy source directly, whose
-      # config now loads the shared JWT policy package from its own node_modules.
-      - name: Install RPC Proxy dependencies for Control API tests
-        working-directory: rpc-proxy
         run: npm ci
 
       - name: Install External REST contract-test dependencies
@@ -739,13 +744,6 @@ jobs:
           scripts/e2e/playwright-mcp-cluster-probe.test.mjs
           scripts/e2e/test/playwright-mcp-cluster-runtime.test.mjs
 
-      # Inherited entity-change contracts still import Control API sources.
-      # directly, so install the producer's dependencies in this isolated job.
-      - name: Install Control API producer dependencies
-        if: matrix.service == 'external-rest-api'
-        working-directory: control-api
-        run: npm ci
-
       - name: Validate declared test inputs
         env:
           CERTIFICATION_SERVICE: ${{ matrix.service }}
@@ -833,6 +831,10 @@ jobs:
               printf '%s\n' "$listed" | grep -Fq 'Control UI connector survives provisioning and runtime restarts'
             fi
           done
+
+      - name: Use Ubuntu package sources for Profile UI Chromium
+        if: matrix.service == 'external-rest-api'
+        run: bash scripts/ci/use-ubuntu-apt-sources.sh
 
       - name: Install Profile UI recovery Chromium
         if: matrix.service == 'external-rest-api'
@@ -1542,6 +1544,9 @@ jobs:
       - name: Test HCC rollout readiness guards (executable, cluster-free)
         run: bash scripts/tests/test-hcc-rollout-readiness-guards.sh
 
+      - name: Test channel-reader RBAC isolation gate waits (stubbed kubectl, cluster-free)
+        run: bash scripts/tests/test-channel-reader-rbac-isolation-waits.sh
+
       - name: Test HCC netpol orphan-census guards (executable, cluster-free)
         run: bash scripts/tests/test-hcc-netpol-orphan-census-guards.sh
 
@@ -2019,8 +2024,9 @@ jobs:
       # Per-Host pods (`channel-reader-<host>`) created by HCC now own the
       # channel-reader role. Re-introducing the static Deployment would collide
       # with per-Host pods on Telegram's `getUpdates` long-poll (Telegram 409s
-      # the loser). ServiceAccount/ConfigMap/ClusterRole/ClusterRoleBinding named
-      # `clerum-channel-reader` ARE allowed — they're shared by per-Host pods.
+      # the loser). The ConfigMap `clerum-channel-reader-config` is allowed —
+      # per-Host pods share it. Each per-Host pod runs as its own ServiceAccount
+      # `channel-reader-<host>`, which HCC creates with a Role and RoleBinding.
       - name: No static clerum-channel-reader Deployment (issue #273)
         run: |
           python3 - <<'PY'
