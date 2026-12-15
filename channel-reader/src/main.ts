@@ -282,8 +282,8 @@ const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
  * does for every `communication_channel_access_denied` of control-api: a known
  * person without access to this conversation, or a Host or channel that does not
  * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_TELEGRAM instead: there
- * control-api denies access only after it found a linked account, so this text
- * would tell a group that the sender's account is linked.
+ * control-api can deny access after it found a linked account, so this text
+ * could tell a group that the sender's account is linked.
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
@@ -3230,8 +3230,8 @@ export class ChannelReader {
 
     let content: string
     if (msg.channelType === 'telegram') {
-      // Both causes: control-api reports a missing grant on Telegram only for a
-      // linked account, and a group reads the notice.
+      // Both causes: on Telegram control-api can report a missing grant after it
+      // found a linked account, and a group reads the notice.
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
     } else if (cause === 'missing_channel_grant') {
       content = MISSING_CHANNEL_GRANT_NOTICE_COPY

@@ -607,8 +607,8 @@ const TELEGRAM_COPY =
   "I can't accept messages from this account. If you think that is wrong, contact your administrator."
 /**
  * The missing-grant notice of each medium. Telegram sends its unresolved copy:
- * control-api denies a grant there only for a linked account, and a group reads
- * the notice (R1-L9).
+ * control-api can deny a grant there after it found a linked account, and a
+ * group reads the notice (R1-L9).
  */
 const NO_GRANT_TEXT = {
   slack: NO_GRANT_COPY,
