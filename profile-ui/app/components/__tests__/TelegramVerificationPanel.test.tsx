@@ -10,6 +10,7 @@ import { ToastProvider } from '../Toast'
 const mocks = vi.hoisted(() => ({
   updateDisplayName: vi.fn(),
   createChallenge: vi.fn(),
+  createLinkSession: vi.fn(),
 }))
 
 vi.mock('@lib/approvalChannels', async importOriginal => {
@@ -18,6 +19,7 @@ vi.mock('@lib/approvalChannels', async importOriginal => {
     ...original,
     updateWorkflowApprovalMediumDisplayName: mocks.updateDisplayName,
     createWorkflowApprovalMediumChallenge: mocks.createChallenge,
+    createWorkflowApprovalMediumLinkSession: mocks.createLinkSession,
   }
 })
 
@@ -452,6 +454,65 @@ describe('TelegramVerificationPanel channel table', () => {
     expect(
       within(screen.getByRole('table')).getByRole('cell', { name: 'Operations approvals' })
     ).toBeInTheDocument()
+  })
+})
+
+describe('TelegramVerificationPanel Teams link session', () => {
+  const teamsTarget: ApprovalChannelTarget = {
+    id: 'teams-target-1',
+    medium: 'teams',
+    agentName: 'Ops agent',
+    channelName: 'Ops Teams',
+    channelNamespace: 'ops',
+    botLabel: 'Ops Teams bot',
+    botUsername: null,
+    botDeepLink: null,
+    providerWorkspaceId: 'tenant-fixture-1',
+    status: 'ready',
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.createLinkSession.mockResolvedValue({
+      linkSessionId: 'link-session-1',
+      nonce: 'nonce-fixture-1',
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      deepLinkUrl: null,
+      target: teamsTarget,
+    })
+  })
+
+  it('offers no reply-in-thread choice and sends the link session without that field', async () => {
+    const panel = (connectRequestCount: number) => (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={[]}
+          disabled={false}
+          medium="teams"
+          onAccountsRefresh={vi.fn()}
+          onRemoveAccount={() => undefined}
+          targets={[teamsTarget]}
+          connectRequestCount={connectRequestCount}
+        />
+      </ToastProvider>
+    )
+    const { rerender } = render(panel(0))
+    rerender(panel(1))
+
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Microsoft Teams channel' })
+    // Witness: the channel selection step, where the choice used to be, is rendered.
+    expect(within(dialog).getByRole('button', { name: /Communication channel/ })).toHaveTextContent(
+      'Ops Teams'
+    )
+    expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument()
+    expect(within(dialog).queryByText('Reply in thread')).not.toBeInTheDocument()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }))
+
+    await waitFor(() => expect(mocks.createLinkSession).toHaveBeenCalledTimes(1))
+    expect(mocks.createLinkSession.mock.calls[0]).toStrictEqual([
+      { medium: 'teams', targetId: 'teams-target-1', providerWorkspaceId: 'tenant-fixture-1' },
+    ])
   })
 })
 

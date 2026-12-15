@@ -62,5 +62,4 @@ export type CreateWorkflowApprovalMediumLinkSessionInput = {
   medium: 'slack' | 'teams'
   targetId: string
   providerWorkspaceId?: string | null
-  replyInThreads?: boolean
 }
