@@ -36,7 +36,7 @@ send to link your account.
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
    the `groups` entries if only public channels are in play.
 
-   > **Apps installed before v0.13.0 (2026-11-29).** The app manifest gained
+   > **Apps installed before v0.13.0 (2026-12-08).** The app manifest gained
    > `assistant:write` in that release. An app created from an older manifest
    > does not have the scope, so Slack refuses every status call: a run answered
    > in a thread shows no progress. The answer still arrives, and channel-reader
