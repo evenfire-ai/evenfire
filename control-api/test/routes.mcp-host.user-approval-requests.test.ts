@@ -2676,7 +2676,8 @@ describe('User Approval Request Routes', () => {
           providerWorkspaceId: 'tenant-1',
           providerChannelId: 'conversation-1',
         } as never,
-      })
+        replyInThreads: false,
+      } as never)
       vi.mocked(
         workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
       ).mockResolvedValueOnce(target as never)
