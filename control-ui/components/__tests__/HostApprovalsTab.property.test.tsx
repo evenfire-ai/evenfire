@@ -4243,6 +4243,10 @@ function checkS12(w: World): void {
  */
 function checkS13(w: World): void {
   const schema = loadHostCrdApprovalSchema(w.crd)
+  // S13strict: strict field validation is control-api's (B0), and here the
+  // fake's model of it (fakeControlApi `undeclaredApprovalPaths`). No
+  // control-ui change can make this clause fail; only a change of the fake's
+  // strict model can. It pins that the suite's older-CRD runs refuse.
   if (!w.ignoresStrict) {
     for (const entry of w.fake.log) {
       const owner = w.owners.get(entry.seq)
@@ -5203,6 +5207,13 @@ class ReleaseHold extends Command {
  * Host-changed notice that tab fires when its run settles, which loads this
  * tab again. That tab shows the outcome itself, so it owes no toast here, and
  * its outcome is not this instance's: it moves no card base (F3, F4, F5a, F5b).
+ *
+ * Its limits: no component is rendered for that tab, so nothing of its own
+ * screen is checked (result, toast, card), and it shares this document's
+ * module state (the running-switch map, the run counts, the raising-saves
+ * count), as a second instance in the same browser tab does. It is not a
+ * second browser tab: those have separate module state, and F16 and E25
+ * stay out of the model.
  */
 class SwitchElsewhere extends Command {
   constructor(readonly agent: Agent) {
