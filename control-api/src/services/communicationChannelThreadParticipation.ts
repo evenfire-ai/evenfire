@@ -2,7 +2,8 @@ import type { DbClient } from '../db.js'
 
 /**
  * The thread participation of External channels' Slack bots (table
- * `communication_channel_thread_participation`, migration 0167).
+ * `communication_channel_thread_participation`, migration
+ * COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION).
  *
  * The state of channel A in a thread (conversation, root) is computed on every
  * read from the rows of that thread:
