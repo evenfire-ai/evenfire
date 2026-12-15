@@ -11,6 +11,7 @@ import { CommunicationChannelConversationsTable } from '@components/Communicatio
 import type { CommunicationChannelConversation } from '@components/CommunicationChannelConversations/types'
 import { CommunicationChannelIdentity } from '@components/CommunicationChannelIdentity'
 import { CommunicationChannelProviderSetup } from '@components/CommunicationChannelProviderSetup'
+import { CommunicationChannelCredentialsBadge } from '@components/CommunicationChannelsTable'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
@@ -39,11 +40,17 @@ import {
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
+  type CommunicationChannelCondition,
   type CommunicationChannelItem,
   slackWebhookUrlForChannelName,
   teamsWebhookUrlForChannelName,
 } from '@lib/communicationChannels'
 import { teamsAppNameError } from '@lib/teamsSetup'
+import {
+  SlackEmailPermissionNotice,
+  type SlackEmailPermissionView,
+  readSlackEmailPermissionState,
+} from './SlackEmailPermissionNotice'
 
 type ChannelProvider = CommunicationChannelProvider
 type DraftState = CommunicationChannelDraftState
@@ -76,6 +83,19 @@ function extractChannel(response: unknown, name: string): CommunicationChannelIt
 const CREDENTIALS_SHAPE_ERROR = 'The credentials response did not list the stored keys.'
 /** Same, when the request threw something that is not an Error. */
 const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
+/** Reasons shown under "cannot verify" when the permission read itself failed. */
+const SLACK_EMAIL_PERMISSION_SHAPE_ERROR = 'The permission response did not carry a state.'
+const SLACK_EMAIL_PERMISSION_REQUEST_ERROR = 'The permission request failed.'
+
+/** Copy of the "Confirmed conversations" panel and its Delete confirm. */
+const CONFIRMED_CONVERSATIONS_SUBTITLE =
+  'Conversations are connected from Profile UI and can be removed here.'
+const SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE =
+  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
+const DELETE_CONVERSATION_MESSAGE =
+  'Delete this confirmed conversation from the communication channel?'
+const SLACK_DELETE_CONVERSATION_MESSAGE =
+  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
 
 /**
  * Key names from `GET .../credentials`, or `undefined` when the answer is not
@@ -125,11 +145,27 @@ export default function EditCommunicationChannelPage() {
   const [credentialKeysError, setCredentialKeysError] = useState('')
   // Drops a stale credentials response when the read is retried or `name` changes.
   const credentialsRequestId = useRef(0)
+  // Whether the Slack app holds users:read.email. Read once per load, only for
+  // a stored Slack channel; its own state, so a failure never fails the page.
+  const [slackEmailPermission, setSlackEmailPermission] = useState<SlackEmailPermissionView>({
+    kind: 'none',
+  })
+  const slackEmailPermissionRequestId = useRef(0)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [saveRefreshPending, setSaveRefreshPending] = useState(false)
+  // The channel's status conditions, kept apart from `item`: the status poll
+  // must never rebuild the draft, the step or the provider tab, which `load()`
+  // resets. `statusError` is set while the newest status read has failed.
+  const [statusConditions, setStatusConditions] = useState<
+    CommunicationChannelCondition[] | undefined
+  >(undefined)
+  const [statusError, setStatusError] = useState('')
+  // Counts the polls that brought a status, so a page load that answers after
+  // one of them does not replace it with an older status.
+  const statusPollsApplied = useRef(0)
 
   function backToChannels() {
     router.push(CONTROL_ROUTES.externalChannels.root)
@@ -163,11 +199,39 @@ export default function EditCommunicationChannelPage() {
     }
   }, [])
 
+  // One auth.test per call on the server, so it runs once per page load and
+  // never from the channels table. A failed read is shown as "cannot verify"
+  // with its reason, never as granted.
+  const loadSlackEmailPermission = useCallback(async (channelName: string) => {
+    const id = ++slackEmailPermissionRequestId.current
+    setSlackEmailPermission({ kind: 'none' })
+    try {
+      const response = await apiGet(
+        `/api/v1/admin/communication-channels/${encodeURIComponent(channelName)}/slack-email-permission`
+      )
+      if (id !== slackEmailPermissionRequestId.current) return
+      const state = readSlackEmailPermissionState(response)
+      setSlackEmailPermission(
+        state
+          ? { kind: 'answered', state }
+          : { kind: 'failed', reason: SLACK_EMAIL_PERMISSION_SHAPE_ERROR }
+      )
+    } catch (error) {
+      // An expired session: the app is already redirecting (as above).
+      if (id !== slackEmailPermissionRequestId.current || isSilentApiError(error)) return
+      setSlackEmailPermission({
+        kind: 'failed',
+        reason: error instanceof Error ? error.message : SLACK_EMAIL_PERMISSION_REQUEST_ERROR,
+      })
+    }
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     async function load() {
       setLoading(true)
       setLoadError('')
+      const pollsAppliedAtStart = statusPollsApplied.current
       try {
         const [channelResponse, hostsResponse] = await Promise.all([
           apiGet(`/api/v1/admin/communication-channels/${encodeURIComponent(name)}`).catch(
@@ -191,6 +255,10 @@ export default function EditCommunicationChannelPage() {
           ? hostsResponse
           : hostsResponse.items || hostsResponse.hosts || []
         setItem(nextItem)
+        if (pollsAppliedAtStart === statusPollsApplied.current) {
+          setStatusConditions(nextItem.status?.conditions)
+          setStatusError('')
+        }
         const nextDraft = createCommunicationChannelDraft(nextItem)
         setDraft(nextDraft)
         setSavedDraft(nextDraft)
@@ -198,6 +266,14 @@ export default function EditCommunicationChannelPage() {
         setSaveRefreshPending(false)
         setActiveTab(communicationChannelInitialTab(nextItem))
         setHosts(nextHosts)
+        // Keyed on the stored channel, not the draft: editing the draft never
+        // re-reads it or hides its answer.
+        if (hasSlackSpecConfig(nextDraft)) {
+          void loadSlackEmailPermission(name)
+        } else {
+          slackEmailPermissionRequestId.current += 1
+          setSlackEmailPermission({ kind: 'none' })
+        }
       } catch (error) {
         if (isSilentApiError(error)) return
         if (!cancelled) {
@@ -213,7 +289,48 @@ export default function EditCommunicationChannelPage() {
     return () => {
       cancelled = true
     }
-  }, [name, loadCredentialKeys])
+  }, [name, loadCredentialKeys, loadSlackEmailPermission])
+
+  // Every 10 s, re-read the channel for its status conditions only. The poll
+  // passes a signal: `apiGet` shares an in-flight read only between reads
+  // without one, so the read after a save never gets a poll's older answer.
+  // A tick that finds the previous poll still pending does nothing.
+  useEffect(() => {
+    if (!name) return
+    const controller = new AbortController()
+    let pending = false
+    async function pollStatus() {
+      if (pending) return
+      pending = true
+      try {
+        const response = await apiGet(
+          `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
+          {},
+          { signal: controller.signal }
+        )
+        if (controller.signal.aborted) return
+        const polled = extractChannel(response, name)
+        if (!polled) {
+          setStatusError(`Communication channel ${name} was not found.`)
+          return
+        }
+        statusPollsApplied.current += 1
+        setStatusConditions(polled.status?.conditions)
+        setStatusError('')
+      } catch (error) {
+        // A silent error is an expired session: the app is already redirecting.
+        if (controller.signal.aborted || isSilentApiError(error)) return
+        setStatusError(error instanceof Error ? error.message : 'The status request failed.')
+      } finally {
+        pending = false
+      }
+    }
+    const timer = setInterval(() => void pollStatus(), 10_000)
+    return () => {
+      clearInterval(timer)
+      controller.abort()
+    }
+  }, [name])
 
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeTab], [activeTab])
   const validCredentialChannelTypes = useMemo<ChannelType[]>(() => {
@@ -500,7 +617,10 @@ export default function EditCommunicationChannelPage() {
     if (!draft || saving) return
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
-      message: 'Delete this confirmed conversation from the communication channel?',
+      message:
+        conversation.provider === 'slack'
+          ? SLACK_DELETE_CONVERSATION_MESSAGE
+          : DELETE_CONVERSATION_MESSAGE,
       confirmLabel: 'Delete conversation',
       tone: 'danger',
     })
@@ -557,6 +677,20 @@ export default function EditCommunicationChannelPage() {
               {hasSlackSpecConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
                 <SlackReplyToAllWarning />
               ) : null}
+              <SlackEmailPermissionNotice view={slackEmailPermission} />
+              <p className="cu-muted">
+                Credentials:{' '}
+                {statusError ? (
+                  <span
+                    className="cu-connector-badge cu-connector-badge--status-unknown"
+                    title={statusError}
+                  >
+                    Status unavailable
+                  </span>
+                ) : (
+                  <CommunicationChannelCredentialsBadge conditions={statusConditions} />
+                )}
+              </p>
               <CreateStepFlow
                 ariaLabel="Channel details steps"
                 currentStep={step}
@@ -642,7 +776,9 @@ export default function EditCommunicationChannelPage() {
                       <div>
                         <p className="cu-section-title">Confirmed conversations</p>
                         <p className="cu-muted">
-                          Conversations are connected from Profile UI and can be removed here.
+                          {activeTab === 'slack'
+                            ? SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE
+                            : CONFIRMED_CONVERSATIONS_SUBTITLE}
                         </p>
                       </div>
                     </div>

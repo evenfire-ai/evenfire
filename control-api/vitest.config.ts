@@ -20,9 +20,10 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    globalSetup: ['test/setupRunJwtTestKeys.ts'],
     setupFiles: [
       '../scripts/testing/bind-loopback-in-tests.mjs',
-      'test/jwtKeys.setup.ts',
+      'test/setupUnitJwtTestKeys.ts',
       'test/realPostgres.requirement.ts',
     ],
     // Control API route suites mock shared modules, env-backed config, and

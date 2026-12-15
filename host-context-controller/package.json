@@ -20,7 +20,7 @@
     "mcp",
     "host-context-controller"
   ],
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MPL-2.0",
   "dependencies": {
     "@clerum/codex-catalog-projection": "file:../packages/codex-catalog-projection",
     "@clerum/image-policy": "file:../packages/image-policy",
@@ -34,6 +34,7 @@
   "devDependencies": {
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^20.10.0",
+    "fast-check": "^4.9.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.3.0",
     "vitest": "^4.0.18",

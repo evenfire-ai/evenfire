@@ -24,6 +24,7 @@ caveats over absolute language.
 | First-party Airtable/Mongo MCP images                   | Upstream images + platform packaging                                                                           |
 | Audit-logging for external-rest-api if still future     | Only what the code ships today                                                                                 |
 | “Source-available” / “not open source” / Apache-2.0     | MPL-2.0 since 2026-07-13 — OSI-approved, file-level copyleft                                                   |
+| A contributor grant that relicenses this repository as proprietary | Files in this repository stay MPL-2.0. No CLA is in force. See [CLA.md](../../CLA.md)              |
 | Stale test counts from service READMEs                  | Recount or use conservative aggregates                                                                         |
 
 ## Always state (when relevant)
