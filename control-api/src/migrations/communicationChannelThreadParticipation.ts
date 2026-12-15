@@ -29,8 +29,18 @@ export async function applyCommunicationChannelThreadParticipation(
       PRIMARY KEY (communication_channel_ref, conversation_id, thread_root_id)
     )
   `)
+  // The control-api runtime role reads, inserts and marks rows shared; no role
+  // deletes a row (rows never expire), and the other runtime roles get nothing.
   await db.query(`
     CREATE INDEX IF NOT EXISTS idx_cctp_conversation_thread_root
-      ON communication_channel_thread_participation (conversation_id, thread_root_id)
+      ON communication_channel_thread_participation (conversation_id, thread_root_id);
+    REVOKE ALL PRIVILEGES ON TABLE communication_channel_thread_participation FROM PUBLIC;
+    REVOKE ALL PRIVILEGES ON TABLE communication_channel_thread_participation
+      FROM trace_maintenance_runtime, workflow_recipes_runtime;
+    GRANT SELECT, INSERT, UPDATE ON TABLE communication_channel_thread_participation
+      TO control_api_runtime;
+    REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER
+      ON TABLE communication_channel_thread_participation
+      FROM control_api_runtime;
   `)
 }
