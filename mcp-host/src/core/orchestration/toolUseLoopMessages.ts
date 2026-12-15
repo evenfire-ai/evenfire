@@ -285,3 +285,35 @@ export function appendToolResults(
     })
   }
 }
+
+/**
+ * The batch results a resume appends after its frozen messages. A suspension
+ * inside a resumed turn freezes messages that already hold the earlier batch;
+ * when the turn has attachments, its `completed_results` keep that batch too,
+ * to carry the attachments through a cold restart. Appending those again
+ * would add tool results that answer no open call (independent review round
+ * 2, P1). They carry `answeredInSnapshot`, since a tool-call id cannot tell
+ * the batches apart: some drivers restart ids on every response (round 3,
+ * A-1). Approvals saved before that mark existed still go through the id
+ * filter, which separates batches only when ids stay unique across responses.
+ * A pre-mark row whose ids restart still appends the earlier batch (round 4,
+ * A-4), the same as before the mark.
+ */
+export function unansweredBatchResults(
+  snapshot: ChatMessage[],
+  results: ToolResult[]
+): ToolResult[] {
+  const current = results.filter(result => result.answeredInSnapshot !== true)
+  let callIndex = snapshot.length - 1
+  while (callIndex >= 0) {
+    const message = snapshot[callIndex]!
+    if (message.role === 'assistant' && (message.tool_calls?.length ?? 0) > 0) break
+    callIndex -= 1
+  }
+  if (callIndex < 0) return current
+  const open = new Set(snapshot[callIndex]!.tool_calls!.map(call => call.id))
+  for (const message of snapshot.slice(callIndex + 1)) {
+    if (message.role === 'tool' && message.tool_call_id) open.delete(message.tool_call_id)
+  }
+  return current.filter(result => open.has(result.tool_call_id))
+}
