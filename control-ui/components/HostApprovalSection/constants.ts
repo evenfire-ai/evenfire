@@ -440,6 +440,13 @@ export const BLOCK_CREATED_SAVE_AGAIN_TEXT =
 export const RECONFIRM_NOT_SENT_MESSAGE =
   "The save was not sent: this agent's approval settings changed while it was saving, so its changes need confirming again. Make the changes again and save."
 
+/**
+ * The lead of a 422 shown field by field (spec section 6.4 step 11). The
+ * Modes and channels card and the tab's root toasts use it too (section 6.9
+ * step 11).
+ */
+export const SAVE_REFUSED_TEXT = 'The save was refused:'
+
 export const LOOSENING_DIALOG_TITLE = 'Confirm looser approval'
 export const LOOSENING_DIALOG_DESCRIPTION =
   'This save loosens approval on this agent. Check each change before you save.'

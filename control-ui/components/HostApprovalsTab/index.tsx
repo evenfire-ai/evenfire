@@ -33,6 +33,7 @@ import {
   MODES_SAVED_TOAST,
   NOT_THIS_AGENT_MESSAGE,
   PER_TOOL_SECTION_ID,
+  RETRY_LABEL,
   TOOLS_SAVED_TOAST,
   cardContinuationToast,
   continuationToast,
@@ -96,7 +97,7 @@ function LoadErrorBanner({ message, pending, onRetry }: LoadErrorBannerProps) {
         variant="ghost"
         onClick={pending ? undefined : onRetry}
       >
-        Retry
+        {RETRY_LABEL}
       </Button>
     </div>
   )

@@ -24,6 +24,7 @@ import {
   NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
   RECONFIRM_NOT_SENT_MESSAGE,
+  SAVE_REFUSED_TEXT,
   UNSAVED_CHANGES_TEXT,
   looseningItemText,
 } from './constants'
@@ -717,7 +718,7 @@ function OutcomeMessage({
     case 'refused':
       body = (
         <>
-          <p className="cu-host-approval-section__message-text">The save was refused:</p>
+          <p className="cu-host-approval-section__message-text">{SAVE_REFUSED_TEXT}</p>
           <ul className="cu-host-approval-section__message-list">
             {outcome.errors.map(({ field, message: text }) => (
               <li key={`${field} ${text}`}>{field ? `${field}: ${text}` : text}</li>

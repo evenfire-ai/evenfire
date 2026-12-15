@@ -3,6 +3,7 @@ import {
   CLUSTER_DEFAULT_TEXT,
   FIRST_SAVE_POLICY_OPTIONS,
   RECONFIRM_NOT_SENT_MESSAGE,
+  SAVE_REFUSED_TEXT,
 } from '@components/HostApprovalSection/constants'
 import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
 import type {
@@ -364,8 +365,8 @@ export const LOWERED_TO_MANUAL_SENTENCE = 'Approvals that chats already gave app
 export const LEFT_ALLOW_ALL_SENTENCE =
   'In Telegram, Slack and Teams, calls that Allow all refused now ask in the chat.'
 
-/** The lead of a 422 shown field by field (spec section 6.9 step 11), as the per-tool section words it. */
-export const SAVE_REFUSED_TEXT = 'The save was refused:'
+/** The lead of a 422 shown field by field (spec section 6.9 step 11): the per-tool section's own. */
+export { SAVE_REFUSED_TEXT }
 
 /** One field of a refused save: `field: message`, or the message alone without a field. */
 export function refusedFieldText({ field, message }: { field: string; message: string }): string {
@@ -383,7 +384,10 @@ export function storedNowText(fields: readonly string[], live: Record<string, un
   return `Stored now: ${fields.map(field => `${field}: ${storedNowValue(live[field])}`).join('; ')}`
 }
 
-/** The card's error banner offers it after an `error`, while its edit session is open. */
+/**
+ * The tab's load banner offers it after a failed load; the card's error
+ * banner offers it after an `error`, while its edit session is open.
+ */
 export const RETRY_LABEL = 'Retry'
 
 // ── Set to Manual now ──────────────────────────────────────────────────────
@@ -594,7 +598,7 @@ function stopReason(
     case 'unsupported':
       return fieldsUnsupportedMessage(outcome.fields)
     case 'refused':
-      return `The save was refused: ${outcome.errors
+      return `${SAVE_REFUSED_TEXT} ${outcome.errors
         .map(({ field, message }) => (field ? `${field}: ${message}` : message))
         .join('; ')}`
     case 'error':
