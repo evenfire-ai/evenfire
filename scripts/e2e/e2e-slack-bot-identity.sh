@@ -440,12 +440,17 @@ cleanup() {
     # channels reference, so once the lane's channels are gone it is the pre-run
     # value: wait for that value before waiting for the rollout. The wait is
     # measured with SECONDS, so a sleep that a signal ends early does not
-    # shorten it, and it never runs past cleanup's budget. A read that its cap
-    # ends (status 124, with its "exceeded" line in cleanup.log) is one poll with
-    # no answer: the wait reads again until its own bound. The file is not read
-    # after such a read, since an ended call can leave it empty or partial, so
-    # `current` keeps the value of the last read that answered. A read that
-    # fails with any other status ends the wait at once.
+    # shorten it, and it never runs past cleanup's budget. cleanup_step returns
+    # 124 for a read that its limit (the cap or what is left of cleanup's budget)
+    # ends, with an "exceeded" line in cleanup.log, and for a read it does not
+    # start because cleanup's budget is spent, with a "no budget left" line.
+    # Neither gives an answer, so the file is not read after either: an ended
+    # call can leave it empty or partial, and `current` keeps the value of the
+    # last read that answered. After such a read the wait reads again until its
+    # own bound. A spent budget means that bound has passed too, since the bound
+    # is never later than cleanup's deadline, so the wait ends at once with its
+    # did-not-return line. A read that fails with any other status ends the wait
+    # at once.
     revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
     loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
     if [ "$loop_end" -gt "$cleanup_deadline" ]; then
