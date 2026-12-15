@@ -16,6 +16,7 @@ import type {
   CommunicationChannelSpec,
   ProviderTargetIdentity,
 } from './types'
+import { hasSlackChannelConfig } from './workflowApprovalProviderChannels'
 
 type ChannelType = ChannelAdapter['channelType']
 
@@ -53,12 +54,6 @@ export function providerTargetFromChannel(
   const communicationChannelNamespace = channelCRD.namespace?.trim()
   if (!hostRef || !communicationChannelName || !communicationChannelNamespace) return null
   return { hostRef, communicationChannelNamespace, communicationChannelName }
-}
-
-export function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.slack && spec.slack.length > 0) return true
-  const settings = spec.slackSettings
-  return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
 }
 
 export function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {

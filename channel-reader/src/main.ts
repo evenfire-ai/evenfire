@@ -5,7 +5,6 @@ import {
   type PlannedAdapter,
   adapterPlansEqual,
   channelsByAdapterMedium,
-  hasSlackChannelConfig,
   hasTeamsChannelConfig,
   planAdapters,
   providerTargetFromChannel,
@@ -51,6 +50,7 @@ import { createProgressStream } from './progressClient'
 import { formatFinalMessage, formatProgressUpdate } from './progressFormatter'
 import {
   type ChannelReaderRuntimeSource,
+  type CronResultOrigin,
   type MessageResponse,
   RPCClient,
   type ShellAction,
@@ -82,6 +82,11 @@ import {
   parseWorkflowApprovalDecisionCallback,
   parseWorkflowApprovalDecisionCommand,
 } from './workflowApprovalDecision'
+import {
+  type NotificationPollTarget,
+  buildNotificationPollTargets,
+  hasSlackChannelConfig,
+} from './workflowApprovalProviderChannels'
 
 // Only import k8s client in production mode
 let CommunicationChannelWatcher: typeof import('./k8sClient').CommunicationChannelWatcher
@@ -262,10 +267,13 @@ const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
+// Slack: one notice for every sender without a linked account here (no matching
+// email, not linked, or removed); it names no email address. Teams links only
+// through Connect Microsoft Teams, so its notice says that.
 const UNRESOLVED_NOTICE_COPY =
-  "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-  'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-  'If you think you should already have access, contact your admin.'
+  "I can't accept messages from this Slack account. Contact your organization's admin. " +
+  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
   'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
@@ -784,16 +792,53 @@ function toolApprovalMessageOptions(
 }
 
 /**
- * The mcp-host session a message belongs to: the four fields rpcClient sends
- * with it, from which `MessageHandler` (mcp-host/src/messageHandler.ts) builds
- * its session key with `serializeSessionKey` (mcp-host/src/session/types.ts).
- * That key always has four parts, `<sender>:<channelType>:<channelId>:<threadId>`,
- * with `default` for an empty channel id or thread id. Only the grouping
- * matters here, not the string; tests/contracts/mcp-host-session-key-vectors.json
- * pins the cases both sides must group alike.
+ * The CommunicationChannel part of a message's mcp-host session: `ns/name` of
+ * its `providerIdentity.providerTarget` on Slack, Teams and Telegram when the
+ * target's hostRef, namespace and name are all non-blank; '' otherwise.
+ */
+function mcpHostSessionChannelRefOf(msg: Message): string {
+  if (
+    msg.channelType !== 'slack' &&
+    msg.channelType !== 'teams' &&
+    msg.channelType !== 'telegram'
+  ) {
+    return ''
+  }
+  const target = msg.providerIdentity?.providerTarget
+  const hostRef = target?.hostRef?.trim()
+  const namespace = target?.communicationChannelNamespace?.trim()
+  const name = target?.communicationChannelName?.trim()
+  if (!hostRef || !namespace || !name) return ''
+  return `${namespace}/${name}`
+}
+
+/**
+ * The mcp-host session a message belongs to, grouped by five fields: sender,
+ * channel type, channel id, thread id, and the CommunicationChannel ref of
+ * its `providerTarget`. This follows the mcp-host session key: the four
+ * fields rpcClient sends, with `|cc=<namespace>/<name>` added to the session
+ * channel id on Slack, Teams and Telegram when the message's `providerTarget`
+ * has a non-blank hostRef, namespace and name. Two bots (two
+ * CommunicationChannels) in one conversation are then two sessions for one
+ * sender. Only the grouping matters here, not the string;
+ * tests/contracts/mcp-host-session-key-vectors.json pins pairs both sides must
+ * group alike.
+ *
+ * One difference: mcp-host strips a Teams `;messageid=` suffix from the
+ * channel id before it adds `|cc=` (`normalizeSessionChannelId` in
+ * mcp-host/src/session/types.ts). This function groups on the raw
+ * `msg.channelId` and does not strip it, so two Teams messages whose
+ * conversation ids differ only in that suffix share one mcp-host session but
+ * are two groups here. The vectors file has no such pair.
  */
 function mcpHostSessionOf(msg: Message): string {
-  return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
+  return JSON.stringify([
+    msg.sender,
+    msg.channelType,
+    msg.channelId,
+    msg.threadId ?? '',
+    mcpHostSessionChannelRefOf(msg),
+  ])
 }
 
 /** The prompt for a send answered with a waiting approval; `msg` is the message it answers. */
@@ -1052,6 +1097,28 @@ export class ChannelReader {
   private adapterKeysByRuntimeChannel: Map<string, string> = new Map()
   /** Default adapter route key by provider, read only by runtime-source (cron) delivery. */
   private defaultAdapterKeyByChannelType: Map<ChannelType, string> = new Map()
+  /**
+   * The workflow approval poll targets, built once per initializeAdapters run
+   * from the adapters and bindings that run set up, and again by each
+   * `applyServedPlan`, which changes the bindings of the same adapters.
+   * shutdownAdapters replaces the array with an empty one before it disconnects
+   * any adapter.
+   */
+  private notificationPollTargets: readonly NotificationPollTarget[] = []
+  /**
+   * Incremented by every shutdownAdapters call, before its first await. An
+   * initializeAdapters run installs its poll targets only if no shutdown began
+   * since the run started, so a run that a shutdown overtook (a stop during a
+   * connect) leaves the list empty.
+   *
+   * Accepted window: when stop()'s shutdownAdapters begins while restart() is
+   * still in its credential reads, its queue drain or its own shutdownAdapters,
+   * before restart's initializeAdapters captures this value, that run is not overtaken. It can
+   * install targets before stop's shutdown clears the adapter maps, and the
+   * loop's pollCycle can claim through them until the process exits. A claim
+   * sent then is retried by control-api 30 s later, at the cost of one attempt.
+   */
+  private notificationPollTargetsGeneration = 0
   /** Last full Slack conversation scan by CommunicationChannel target key. */
   private lastSlackVerificationScanAtByTarget: Map<string, number> = new Map()
   private handoffServer: http.Server | null = null
@@ -1077,8 +1144,7 @@ export class ChannelReader {
       rpcClient: this.rpcClient,
       notificationDeliveryClient: this.notificationDeliveryClient,
       getChannels: () => this.channels,
-      getBoundAdapterForChannel: (medium, channelRef) =>
-        this.adapterForCommunicationChannelRef(medium, channelRef),
+      getNotificationPollTargets: () => this.notificationPollTargets,
       sendReply: async (message, content) => {
         await this.sendReply(message, content)
       },
@@ -1207,60 +1273,77 @@ export class ChannelReader {
    * adapters were built from; it holds credentials.
    */
   async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<AdapterPlan> {
+    const generation = this.notificationPollTargetsGeneration
     console.log('[Main] Initializing channel adapters...')
+    this.notificationPollTargets = []
     this.clearAdapterRoutes()
 
-    for (const channel of this.channels) {
-      this.validateChannelConfig(channel)
-    }
-
-    const plan = planAdapters(this.channels, resolved)
-    const { channelCounts } = plan
-    console.log(`[Main] needsTelegram: ${channelCounts.telegram > 0}`)
-    console.log(`[Main] needsEmail: ${channelCounts.email > 0}`)
-    console.log(`[Main] needsSlack: ${channelCounts.slack > 0}`)
-    console.log(`[Main] needsTeams: ${channelCounts.teams > 0}`)
-    this.logAdapterPlanProblems(plan)
-
-    if (Object.values(channelCounts).every(count => count === 0)) {
-      console.warn(
-        '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
-      )
-      return plan
-    }
-
-    for (const [channelType, label] of [
-      ['telegram', 'Telegram'],
-      ['slack', 'Slack'],
-      ['teams', 'Teams'],
-    ] as const) {
-      const count = plan.adapters.filter(planned => planned.channelType === channelType).length
-      if (count > 1) {
-        console.log(
-          `[Main] Initializing ${count} ${label} adapters from CommunicationChannel credentials`
-        )
+    // The poll targets are built in `finally`, so the early returns below and a
+    // connect that throws part-way still build them from the channels bound so
+    // far. A run overtaken by shutdownAdapters installs nothing.
+    try {
+      for (const channel of this.channels) {
+        this.validateChannelConfig(channel)
       }
-    }
 
-    for (const planned of plan.adapters) {
-      // The email channels get their route once the mailbox is connected, the
-      // other media before the connect.
-      if (planned.channelType !== 'email') this.routeToPlannedAdapter(plan, planned)
-      const adapter = this.adapters.get(planned.key) ?? this.newAdapter(planned.channelType)
-      await adapter.connect(planned.connect)
-      this.adapters.set(planned.key, adapter)
-      if (planned.channelType === 'email') this.routeToPlannedAdapter(plan, planned)
-    }
+      const plan = planAdapters(this.channels, resolved)
+      const { channelCounts } = plan
+      console.log(`[Main] needsTelegram: ${channelCounts.telegram > 0}`)
+      console.log(`[Main] needsEmail: ${channelCounts.email > 0}`)
+      console.log(`[Main] needsSlack: ${channelCounts.slack > 0}`)
+      console.log(`[Main] needsTeams: ${channelCounts.teams > 0}`)
+      this.logAdapterPlanProblems(plan)
 
-    if (this.adapters.size === 0) {
-      console.warn(
-        '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
-      )
+      if (Object.values(channelCounts).every(count => count === 0)) {
+        console.warn(
+          '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
+        )
+        return plan
+      }
+
+      for (const [channelType, label] of [
+        ['telegram', 'Telegram'],
+        ['slack', 'Slack'],
+        ['teams', 'Teams'],
+      ] as const) {
+        const count = plan.adapters.filter(planned => planned.channelType === channelType).length
+        if (count > 1) {
+          console.log(
+            `[Main] Initializing ${count} ${label} adapters from CommunicationChannel credentials`
+          )
+        }
+      }
+
+      for (const planned of plan.adapters) {
+        // The email channels get their route once the mailbox is connected, the
+        // other media before the connect.
+        if (planned.channelType !== 'email') this.routeToPlannedAdapter(plan, planned)
+        const adapter = this.adapters.get(planned.key) ?? this.newAdapter(planned.channelType)
+        await adapter.connect(planned.connect)
+        this.adapters.set(planned.key, adapter)
+        if (planned.channelType === 'email') this.routeToPlannedAdapter(plan, planned)
+      }
+
+      if (this.adapters.size === 0) {
+        console.warn(
+          '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
+        )
+        return plan
+      }
+
+      console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
       return plan
+    } finally {
+      if (this.notificationPollTargetsGeneration === generation) this.installPollTargets()
     }
+  }
 
-    console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
-    return plan
+  /** Builds the workflow approval poll targets of the running channels and their adapters. */
+  private installPollTargets(): void {
+    this.notificationPollTargets = buildNotificationPollTargets(
+      this.channels,
+      (medium, channelRef) => this.adapterForCommunicationChannelRef(medium, channelRef)
+    )
   }
 
   /** Empties the route maps of the adapter set and its record of missing adapters. */
@@ -1321,6 +1404,11 @@ export class ChannelReader {
    * Shutdown all channel adapters.
    */
   async shutdownAdapters(): Promise<void> {
+    // One synchronous step before any await: an in-flight poll stops at its
+    // next target, and an initializeAdapters run that started earlier installs
+    // no targets.
+    this.notificationPollTargetsGeneration += 1
+    this.notificationPollTargets = []
     console.log('[Main] Shutting down channel adapters...')
 
     await Promise.all([...new Set(this.adapters.values())].map(adapter => adapter.disconnect()))
@@ -1380,11 +1468,14 @@ export class ChannelReader {
   }
 
   /**
-   * The initialized adapter bound to this CommunicationChannel, or undefined.
-   * Never another channel's adapter: the medium's default adapter belongs to
-   * another channel and would send with that channel's bot. The first miss of
-   * a pair is logged once per adapter set; callers skip, or refuse the handoff
-   * and log it (`refuseHandoffWithoutAdapter`).
+   * The initialized adapter bound to this CommunicationChannel, or undefined;
+   * never the medium's default adapter, for every medium. The default adapter
+   * belongs to another channel: it would send with another channel's bot, and a
+   * Slack workflow approval claim, which takes its workspace from the adapter
+   * that polls it, would claim with another channel's workspace. The first miss
+   * of a pair is logged once per adapter set; callers skip, leave the channel
+   * out of the poll targets, or refuse the handoff and log it
+   * (`refuseHandoffWithoutAdapter`).
    */
   private adapterForCommunicationChannelRef(
     channelType: ChannelType,
@@ -1474,6 +1565,22 @@ export class ChannelReader {
       )
     }
     return this.adapterForChannelType(source.channelType)
+  }
+
+  /**
+   * The adapter that delivers a cron result: the origin's CommunicationChannel
+   * adapter when the origin names one (no default, as adapterForMessage), else
+   * the runtime-channel lookup.
+   */
+  private adapterForCronOrigin(origin: CronResultOrigin): ChannelAdapter | undefined {
+    const target = origin.providerTarget
+    if (target?.communicationChannelNamespace && target.communicationChannelName) {
+      return this.adapterForCommunicationChannelRef(origin.channelType, {
+        namespace: target.communicationChannelNamespace,
+        name: target.communicationChannelName,
+      })
+    }
+    return this.adapterForRuntimeSource(origin)
   }
 
   private slackReplyInThreads(
@@ -2433,7 +2540,16 @@ export class ChannelReader {
       // the channel its remaining providers.
       emailGroups: if (spec.email?.length) {
         const adapter = this.adapterForChannel('email', channelCRD)
-        if (!adapter) break emailGroups
+        if (!adapter) {
+          console.warn(
+            '[Main] Skipping Email groups for ' +
+              channelCRD.namespace +
+              '/' +
+              channelCRD.name +
+              ': no email adapter; other providers on this channel still poll'
+          )
+          break emailGroups
+        }
         for (const group of spec.email) {
           const allowedSenders = new Set(group.emails)
           const messages = await adapter.fetchMessages(group.channelId, allowedSenders)
@@ -4245,8 +4361,10 @@ export class ChannelReader {
   /**
    * Poll mcp-host for pending cron task results and deliver them to channels.
    * Cron tasks bypass the approval gate, so mcp-host only emits completed
-   * results. One that fails is logged and tried again by a later poll; the
-   * results behind it are delivered in this one.
+   * results. A result whose origin names its CommunicationChannel goes out only
+   * through that channel's adapter; any other result through the adapter of its
+   * runtime channel or the medium's default. One that fails is logged and tried
+   * again by a later poll; the results behind it are delivered in this one.
    */
   private async pollCronResults(): Promise<void> {
     let results: CronResult[]
@@ -4259,30 +4377,43 @@ export class ChannelReader {
     }
     for (const result of results) {
       try {
-        await this.deliverCronResult(result)
+        if (!(await this.deliverCronResult(result))) continue
       } catch (err) {
         // The result stays unacknowledged, so mcp-host offers it again.
-        logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
+        logCaughtError('error', 'cron_result_deliver_failed', err, {
+          cronResultId: result.id,
+          channelType: result.origin.channelType,
+        })
+        continue
       }
+      try {
+        await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
+      } catch (err) {
+        // The conversation has the result, and mcp-host offers it again.
+        logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
+        continue
+      }
+      this.cronResultAttempts.delete(result.id)
+      console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
     }
   }
 
   /**
-   * Deliver one scheduled result and acknowledge it once its conversation shows
-   * something of it. Throws when nothing was posted or the acknowledge failed;
-   * the result is then tried again, CRON_RESULT_RETRY_MS later at the earliest.
+   * Deliver one scheduled result. Returns whether to acknowledge it: false when
+   * this poll makes no attempt. Throws when nothing was posted; the result is
+   * then tried again, CRON_RESULT_RETRY_MS later at the earliest.
    */
-  private async deliverCronResult(result: CronResult): Promise<void> {
+  private async deliverCronResult(result: CronResult): Promise<boolean> {
     const now = Date.now()
     const lastAttemptAt = this.cronResultAttempts.get(result.id)
-    if (lastAttemptAt !== undefined && now - lastAttemptAt < CRON_RESULT_RETRY_MS) return
+    if (lastAttemptAt !== undefined && now - lastAttemptAt < CRON_RESULT_RETRY_MS) return false
 
-    const adapter = this.adapterForRuntimeSource(result.origin)
+    const adapter = this.adapterForCronOrigin(result.origin)
     if (!adapter) {
       console.warn(
         `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
       )
-      return
+      return false
     }
 
     this.cronResultAttempts.set(result.id, now)
@@ -4309,9 +4440,7 @@ export class ChannelReader {
         )
         break
     }
-    await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
-    this.cronResultAttempts.delete(result.id)
-    console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
+    return true
   }
 
   /**
@@ -4331,8 +4460,11 @@ export class ChannelReader {
     }
     if (!result.attachments?.length) return
     try {
-      await adapter.sendMessage(channelId, '', undefined, result.attachments)
+      await adapter.sendMessage(channelId, '', undefined, result.attachments, {
+        runId: result.id,
+      })
     } catch (err) {
+      if (!outcome.posted) throw err
       // The text is in the channel: another attempt would post it a second time.
       logCaughtError('error', 'attachment_delivery_failed', err, logFields)
     }
@@ -4564,6 +4696,7 @@ export class ChannelReader {
     this.channels = channels
     this.clearAdapterRoutes()
     for (const planned of plan.adapters) this.routeToPlannedAdapter(plan, planned)
+    this.installPollTargets()
     for (const [key, chatIds] of droppedChats) {
       const adapter = this.adapters.get(key)
       if (adapter instanceof TelegramAdapter) adapter.dropChats(chatIds)

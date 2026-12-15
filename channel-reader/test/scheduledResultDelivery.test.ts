@@ -257,6 +257,20 @@ describe('scheduled results on Slack', () => {
     expect(h.acknowledged()).toEqual(['result-1'])
   })
 
+  it('a result with no text whose attachment fails is not acknowledged', async () => {
+    const h = await setup([scheduled('slack', '', { attachments: [PHOTO] })])
+    h.sendMessage.mockRejectedValueOnce(slackRefusal())
+    await h.poll()
+
+    expect(h.sendMessage.mock.calls.map(call => call.slice(1))).toEqual([
+      ['', undefined, [PHOTO], { runId: 'result-1' }],
+    ])
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+    expect(logged('cron_result_deliver_failed')).toMatchObject([
+      { cronResultId: 'result-1', channelType: 'slack' },
+    ])
+  })
+
   it.each(['internal_error', 'channel_not_found'])(
     'a result that cannot be posted (%s) is not acknowledged',
     async code => {
@@ -266,7 +280,7 @@ describe('scheduled results on Slack', () => {
 
       expect(slackPosts()[0]).toBe('All good.')
       expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
-      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+      expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'result-1' }])
     }
   )
 
@@ -380,7 +394,7 @@ describe('what counts as posted', () => {
       expect(medium === 'teams' ? teamsPosts : telegramPosts()).toEqual(['All good.'])
       expect(h.sendMessage).toHaveBeenCalledTimes(1)
       expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
-      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+      expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'result-1' }])
     }
   )
 
@@ -438,7 +452,7 @@ describe('one failed result', () => {
       expect(posts[0]).toBe('first')
       expect(posts.at(-1)).toBe('second')
       expect(h.acknowledged()).toEqual(['behind'])
-      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'refused' }])
+      expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'refused' }])
     }
   )
 })

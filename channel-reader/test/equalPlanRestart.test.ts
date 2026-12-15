@@ -284,6 +284,38 @@ describe('a channel change that needs no other connection', () => {
     await world.loop.end()
   })
 
+  it('claims workflow approvals for the conversations of the new set', async () => {
+    const world = await running([TG, MS])
+    const claims = () =>
+      (
+        world.reader as unknown as {
+          notificationPollTargets: Array<{
+            adapter: FakeAdapter
+            claim: { medium: string; providerChannelIds: string[] }
+          }>
+        }
+      ).notificationPollTargets.map(({ adapter, claim }) => ({ adapter, ...claim }))
+    const telegram = world.before.get('telegram:channels/tg')!
+    const teams = world.before.get('teams:channels/ms')!
+    expect(claims()).toMatchObject([
+      { medium: 'telegram', providerChannelIds: ['chat-tg'] },
+      { medium: 'teams', providerChannelIds: ['19:ms@thread.v2'] },
+    ])
+
+    fireWatch([withSpec(TG, { telegram: [telegramChat('chat-tg'), telegramChat('chat-new')] }), MS])
+    await world.loop.cycle()
+
+    expectKept(world)
+    const after = claims()
+    expect(after.map(claim => claim.providerChannelIds)).toEqual([
+      ['chat-tg', 'chat-new'],
+      ['19:ms@thread.v2'],
+    ])
+    expect(after[0]!.adapter).toBe(telegram)
+    expect(after[1]!.adapter).toBe(teams)
+    await world.loop.end()
+  })
+
   it('forgets only the Telegram chat that was removed', async () => {
     const both = withSpec(TG, { telegram: [telegramChat('chat-tg'), telegramChat('chat-old')] })
     const world = await running([both])

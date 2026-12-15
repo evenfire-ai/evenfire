@@ -1,0 +1,103 @@
+{
+  "description": "Answers of the control-api resolve route (POST /workflow-approval-mediums/resolve) for one request each, recorded from the live route by control-api/test/externalChannelIdentity.resolveRoute.realPostgres.integration.test.ts, which fails when the route answers differently. cases is sorted by case; each entry is { case, status, body }, with status the HTTP status and body the JSON body. The user ids are the fixed ids of the recording test: memberU is 0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01, memberV is 0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d02.",
+  "cases": [
+    {
+      "case": "bot token without the email lookup scope",
+      "status": 403,
+      "body": {
+        "error": "lookup_permission_missing"
+      }
+    },
+    {
+      "case": "caller that does not own the receiving host",
+      "status": 403,
+      "body": {
+        "error": "communication_channel_access_denied"
+      }
+    },
+    {
+      "case": "code link by another user after the owner unlinked the key",
+      "status": 200,
+      "body": {
+        "userId": "0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d02"
+      }
+    },
+    {
+      "case": "first email match",
+      "status": 200,
+      "body": {
+        "userId": "0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01"
+      }
+    },
+    {
+      "case": "key disabled by a user unlink of an account row",
+      "status": 404,
+      "body": {
+        "error": "medium_account_not_found"
+      }
+    },
+    {
+      "case": "key disabled by an admin removal",
+      "status": 404,
+      "body": {
+        "error": "medium_account_not_found"
+      }
+    },
+    {
+      "case": "matched user without access to the receiving channel",
+      "status": 403,
+      "body": {
+        "error": "communication_channel_access_denied"
+      }
+    },
+    {
+      "case": "new user created with the address of a deleted user",
+      "status": 200,
+      "body": {
+        "userId": "0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d02"
+      }
+    },
+    {
+      "case": "sender whose email matches no user",
+      "status": 404,
+      "body": {
+        "error": "medium_account_not_found"
+      }
+    },
+    {
+      "case": "slack lookup provider failure",
+      "status": 502,
+      "body": {
+        "error": "email_lookup_failed"
+      }
+    },
+    {
+      "case": "teams sender with an account row only in another conversation",
+      "status": 404,
+      "body": {
+        "error": "medium_account_not_found"
+      }
+    },
+    {
+      "case": "teams sender with no account row",
+      "status": 404,
+      "body": {
+        "error": "medium_account_not_found"
+      }
+    },
+    {
+      "case": "trace binding naming another host than the caller",
+      "status": 403,
+      "body": {
+        "error": "trace_binding_host_mismatch"
+      }
+    },
+    {
+      "case": "trace binding naming another host than the caller, repeated",
+      "status": 403,
+      "body": {
+        "error": "trace_binding_host_mismatch"
+      }
+    }
+  ]
+}

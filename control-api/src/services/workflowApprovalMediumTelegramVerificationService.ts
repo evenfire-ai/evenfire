@@ -2,8 +2,8 @@ import { randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { pool } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
-import { K8sNotFoundError } from './resourceService.js'
 import {
   type VerifiedMediumAccount,
   createChallengeCodeHash,
@@ -270,22 +270,12 @@ export async function userCanAccessTelegramCommunicationChannel(params: {
   channelName: string
   channelNamespace: string
 }): Promise<boolean> {
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      params.channelName,
-      params.channelNamespace
-    )) as CommunicationChannelResource
-  } catch (error) {
-    // Only a missing channel means "not linked". Any other read failure (a
-    // 5xx, a timeout, a namespace outside the allowed set) propagates to the
-    // route's error handler, which answers 500,
-    // or the Kubernetes 4xx status when the error carries one
-    // (`http/errorHandler.ts`), instead of reporting the target as unlinked.
-    if (error instanceof K8sNotFoundError) return false
-    throw error
-  }
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
   const access = await loadTelegramTargetAccess(params.userId)

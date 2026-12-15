@@ -1653,7 +1653,7 @@ describe('Slack answers sent by the reader as Markdown blocks', () => {
     // The answer and then the error text were tried.
     expect(h.posts().map(post => post.text)).toEqual(['A short report.', runErrorText(true)])
     expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
-    expect(jsonLines(errors, 'cron_poll_failed')).toHaveLength(1)
+    expect(jsonLines(errors, 'cron_result_deliver_failed')).toHaveLength(1)
     expect(jsonLines(errors, 'slack_api_error')).toContainEqual(
       expect.objectContaining({ cronResultId: 'cron-result-1' })
     )
