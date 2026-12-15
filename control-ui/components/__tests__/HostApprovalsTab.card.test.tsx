@@ -3695,12 +3695,24 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           openEdit()
           fireEvent.click(radio('Auto'))
           fireEvent.click(radio('Nobody (Desktop only)'))
+          // As in the first case: the notice load is held, so what shows
+          // comes from the switch's own write.
+          const noticeLoad = fake.hold({ method: 'GET', path: FOO_DETAIL })
           await clickSetToManual()
           await switchEnded()
 
+          expect(
+            detailLoads(fake).map(entry => entry.delivered),
+            'the first load, and the held notice load'
+          ).toEqual([true, false])
           expect(screen.queryByText(INHERITING_BANNER_TEXT)).toBeNull()
           expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
           expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          // Save waits for the newest load.
+          await act(async () => {
+            noticeLoad.deliverNow()
+          })
+          await settle()
           await clickSave()
           expect(cardDialog(), 'no longer a first save, and nothing rises').toBeNull()
           await waitFor(() => expect(editButton()).not.toBeNull())
