@@ -507,6 +507,12 @@ export class ResourceService {
     options?: {
       /** The intended `spec.approval` change, kept on the intent event. */
       approvalChangeSummary?: string
+      /**
+       * Runs after the host-intent append and immediately before the apiserver
+       * create. The Host route uses it to prove the carrier session still holds
+       * the model advisory lock. A rejection skips the create.
+       */
+      beforeKubernetesWrite?: () => Promise<void>
     }
   ): Promise<unknown> {
     // Namespaces are determined by the HTTP layer from server-side config; the
@@ -552,6 +558,9 @@ export class ResourceService {
 
     let created: unknown
     try {
+      // Last await before the create. The intent append uses another pool, so
+      // the carrier can hit idle_in_transaction_session_timeout while it runs.
+      await options?.beforeKubernetesWrite?.()
       created = await this.customApi.createNamespacedCustomObject({
         group: CLERUM_GROUP,
         version: CLERUM_VERSION,
@@ -634,6 +643,12 @@ export class ResourceService {
       preReadCurrent?: MutableResourceSnapshot
       /** The intended `spec.approval` change, kept on the intent event. */
       approvalChangeSummary?: string
+      /**
+       * Runs after the host-intent append and immediately before the first
+       * apiserver replace. The Host route uses it to prove the carrier session
+       * still holds the model advisory lock. A rejection skips the replace.
+       */
+      beforeKubernetesWrite?: () => Promise<void>
     }
   ): Promise<unknown> {
     const ns = this.resolveNamespace(plural, namespace)
@@ -733,6 +748,9 @@ export class ResourceService {
 
       let replaced: unknown
       try {
+        // Attempt 1 only. The intent append uses another pool and can outlive
+        // the carrier idle timeout; a later attempt is a separate check.
+        if (attempt === 1) await options?.beforeKubernetesWrite?.()
         replaced = await this.customApi.replaceNamespacedCustomObject({
           group: CLERUM_GROUP,
           version: CLERUM_VERSION,

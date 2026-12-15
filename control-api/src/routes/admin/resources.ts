@@ -917,17 +917,16 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             hostWarnings.push(...cappingWarnings)
-            // The session can already be gone (idle timeout during the secret
-            // read). Do not dispatch the Host write after that.
-            await assertCarrierTransactionAlive(db)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
-            // happens only after the CR is durable.
+            // happens only after the CR is durable. The alive check runs inside
+            // the write, after the host-intent append.
             return gateway.createResource(plural, body, ns, {
               approvalChangeSummary: buildApprovalChangeSummary({
                 before: undefined,
                 after: hostSpec.approval,
                 host: body.metadata?.name,
               }),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
             })
           })
         } catch (err) {
@@ -1200,11 +1199,12 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             hostWarnings.push(...cappingWarnings)
-            await assertCarrierTransactionAlive(db)
             // `fresh` was read under this lock. Reuse it so the version rule
-            // sees the same spec the warnings were built from.
+            // sees the same spec the warnings were built from. The alive check
+            // runs inside the write, after the host-intent append.
             return gateway.updateResource(plural, req.params.name, body, ns, {
               ...(fresh ? { preReadCurrent: fresh } : {}),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
               // The summary uses the spec read under the lock, the same one the
               // warnings used. Only a versioned PUT can change spec.approval.
               // A version-less PUT records no summary.

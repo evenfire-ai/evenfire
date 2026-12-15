@@ -1154,7 +1154,10 @@ describe('routes/resources', () => {
             spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
           })
         expect(res.status).not.toBe(201)
-        expect(hostWrites(create)).toHaveLength(0)
+        // The write method runs so it can append the host intent and then
+        // check the carrier. The check rejects, so the Host is not stored.
+        expect(hostWrites(create)).toHaveLength(1)
+        expect(dbHarness.query).toHaveBeenCalledWith('SELECT 1')
         await expect(
           gateway.getResource('hosts', 'agent-dead', config.hostsNamespace)
         ).rejects.toThrow('not found')

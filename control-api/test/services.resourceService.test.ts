@@ -7,6 +7,7 @@ import {
   setAdministrativeOperationService,
 } from '../src/services/resourceService.js'
 import { runWithAdministrativeRequestContext } from '../src/services/tracing/adminOperationContext.js'
+import type { ControlApiAdministrativeOperationService } from '../src/services/tracing/adminOperationService.js'
 
 function makeNotFoundError(): Error & { statusCode: number } {
   const err = new Error('not found') as Error & { statusCode: number }
@@ -221,6 +222,98 @@ describe('ResourceService.updateResource', () => {
     const secondReplace = customApi.replaceNamespacedCustomObject.mock.calls[1][0]
     expect(firstReplace.body.metadata.resourceVersion).toBe('10')
     expect(secondReplace.body.metadata.resourceVersion).toBe('11')
+  })
+})
+
+describe('ResourceService host writes check the carrier after the intent append', () => {
+  function hostApi() {
+    return {
+      createNamespacedCustomObject: vi.fn().mockResolvedValue({
+        metadata: { name: 'host-a', namespace: 'mcp-host', generation: 1, resourceVersion: '1' },
+      }),
+      replaceNamespacedCustomObject: vi.fn(),
+      getNamespacedCustomObject: vi.fn().mockResolvedValue({
+        metadata: { name: 'host-a', namespace: 'mcp-host', resourceVersion: '4', generation: 2 },
+        spec: { contextRef: 'c1' },
+      }),
+      listNamespacedCustomObject: vi.fn(),
+    }
+  }
+
+  async function withIntent(order: string[], work: () => Promise<void>): Promise<void> {
+    setAdministrativeOperationService({
+      persistHostIntent: async () => {
+        order.push('intent')
+        return {
+          operationId: 'op-1',
+          action: 'create' as const,
+          targetRef: 'mcp-host/host-a',
+          namespace: 'mcp-host',
+          operatorSub: 'operator-1',
+          requestId: 'req-1',
+        }
+      },
+      persistHostOutcome: async () => {
+        order.push('outcome')
+      },
+    } as unknown as ControlApiAdministrativeOperationService)
+    try {
+      await runWithAdministrativeRequestContext(
+        { operatorSub: 'operator-1', requestId: 'req-1' },
+        work
+      )
+    } finally {
+      setAdministrativeOperationService(null)
+    }
+  }
+
+  it('does not create a Host when the carrier dies during the intent append', async () => {
+    const order: string[] = []
+    const customApi = hostApi()
+    const service = new ResourceService(customApi as never, 'control-plane', { hosts: 'mcp-host' })
+
+    await withIntent(order, async () => {
+      await expect(
+        service.createResource(
+          'hosts',
+          { metadata: { name: 'host-a' }, spec: { contextRef: 'c1' } },
+          'mcp-host',
+          {
+            beforeKubernetesWrite: async () => {
+              order.push('alive')
+              throw new Error('carrier connection terminated')
+            },
+          }
+        )
+      ).rejects.toThrow('carrier connection terminated')
+    })
+
+    expect(order).toEqual(['intent', 'alive', 'outcome'])
+    expect(customApi.createNamespacedCustomObject).not.toHaveBeenCalled()
+  })
+
+  it('does not replace a Host when the carrier dies during the intent append', async () => {
+    const order: string[] = []
+    const customApi = hostApi()
+    const service = new ResourceService(customApi as never, 'control-plane', { hosts: 'mcp-host' })
+
+    await withIntent(order, async () => {
+      await expect(
+        service.updateResource('hosts', 'host-a', { spec: { contextRef: 'c1' } }, 'mcp-host', {
+          preReadCurrent: {
+            metadata: { resourceVersion: '4', generation: 2 },
+            spec: { contextRef: 'c1' },
+          },
+          beforeKubernetesWrite: async () => {
+            order.push('alive')
+            throw new Error('carrier connection terminated')
+          },
+        })
+      ).rejects.toThrow('carrier connection terminated')
+    })
+
+    expect(order).toEqual(['intent', 'alive', 'outcome'])
+    expect(customApi.replaceNamespacedCustomObject).not.toHaveBeenCalled()
   })
 })
 
