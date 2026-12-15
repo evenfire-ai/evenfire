@@ -185,42 +185,18 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
   })
 
   afterAll(async () => {
-    // Drop the database whatever a test body left behind: a database that
-    // survives keeps grants to the shared runtime role, and every later file
-    // that drops that role then fails in its beforeAll. Every teardown error
-    // is still reported. Terminating a backend whose client is still checked
-    // out (a run a hung test left parked) makes pg emit 57P01 on a client with
-    // no listener; that unhandled error is reported by the run and is not
-    // silenced here (see endPoolAndWaitForClients).
-    const errors: unknown[] = []
     try {
-      try {
-        await endPoolAndWaitForClients(dbPool)
-      } catch (err) {
-        errors.push(err)
-      }
+      await endPoolAndWaitForClients(dbPool)
       if (adminPool) {
-        try {
-          await adminPool.query(
-            `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-              WHERE datname = $1 AND pid <> pg_backend_pid()`,
-            [database]
-          )
-          await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
-        } catch (err) {
-          errors.push(err)
-        }
+        await adminPool.query(
+          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE datname = $1 AND pid <> pg_backend_pid()`,
+          [database]
+        )
+        await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
       }
     } finally {
-      // Collected, not dropped: thrown below with the other teardown errors.
-      await adminPool?.end().catch(err => {
-        errors.push(err)
-      })
-    }
-    if (errors.length === 1) throw errors[0]
-    if (errors.length > 1) {
-      const messages = errors.map(err => (err instanceof Error ? err.message : String(err)))
-      throw new AggregateError(errors, `teardown failed: ${messages.join('; ')}`)
+      await adminPool?.end()
     }
   })
 
@@ -396,14 +372,16 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
       }>
       expect(served.find(e => e.model === 'claude-opus-4-6')?.imageInput?.state).toBe('supported')
     } finally {
-      // Leave no parked transaction or publication for the next test. Stop
-      // first so a failure path cannot re-arm a publication nobody awaits.
+      // Release run A and the parked retry, and wait for both, so no
+      // transaction stays parked for the next test. Stop first so a failure
+      // path cannot re-arm the retry. A retry already running A's publisher
+      // (stored by A's failed publication) is not awaited; it ends by itself.
       retry.stop()
       releaseRetry.resolve()
       releaseCommit.resolve()
       await runA
-      // The retry records its own outcome; this only waits for its client and
-      // lock to be released.
+      // The gated publisher's last call records its own outcome; this only
+      // waits for its client and lock to be released.
       await inFlight?.then(
         () => undefined,
         () => undefined
