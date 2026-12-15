@@ -89,10 +89,13 @@ export async function createEditorProducerComposition(options: {
   name: string
   text: string
   version?: number
+  restA?: string
   /** Further readable files in the same drive, each with its own storage row. */
   extraFiles?: Array<{ resourceId: string; name: string; text: string }>
 }) {
-  const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
+  const { service, runtimeConfig, restA } = await createNativeCommitTestHarness({
+    restA: options.restA,
+  })
   const state = service as unknown as {
     sessionToken: string
     me: ReturnType<typeof testSessionMe>

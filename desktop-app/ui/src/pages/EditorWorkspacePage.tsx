@@ -56,13 +56,17 @@ type EditorWorkspacePageProps = {
   subscribe(listener: () => void): () => void
   snapshot(): number
   hasCloseDecisionHold?(): boolean
+  isFileWatchRejected?(): boolean
   eligibilityRevision(): number
   save(intent?: 'ordinary' | 'recovery'): void
   retry(): void
   resolveConflict(receipt: object): void
 }
 
-function saveMessage(result: ReturnType<DocumentEditorEntry['reader']['saveResult']>): string {
+function saveMessage(
+  result: ReturnType<DocumentEditorEntry['reader']['saveResult']>,
+  needsCheckAfterUnknownSave: boolean
+): string {
   if (result === 'saving') return 'Saving…'
   if (!result) return ''
   switch (result.kind) {
@@ -77,7 +81,9 @@ function saveMessage(result: ReturnType<DocumentEditorEntry['reader']['saveResul
     case 'refused':
       return 'The server denied this Save. Your draft is still available.'
     case 'unknown':
-      return 'The Save result is unknown. Check the file before trying again.'
+      return needsCheckAfterUnknownSave
+        ? 'The Save result is unknown. Check the file before trying again.'
+        : 'The Save result is unknown.'
     case 'no_launch':
       return 'Save could not be started.'
     case 'stale':
@@ -103,6 +109,7 @@ export function EditorWorkspacePage({
   subscribe,
   snapshot,
   hasCloseDecisionHold,
+  isFileWatchRejected,
   eligibilityRevision,
   save,
   retry,
@@ -300,6 +307,7 @@ export function EditorWorkspacePage({
 
   const conflictObservation = reader.conflictObservation()
   const saveResult = reader.saveResult()
+  const needsCheckAfterUnknownSave = () => reader.hasUnresolvedText() || reader.mayStillChange()
   const conflictVersion =
     conflictObservation?.version ??
     (saveResult &&
@@ -598,21 +606,39 @@ export function EditorWorkspacePage({
     advanceInteraction()
     setPreviewing(false)
   }
-  const needsRetry = () => reader.status() === 'retryable' || reader.status() === 'inconclusive'
   const canRequestObservation = () =>
     isCurrent() &&
     !hasCloseDecisionHold?.() &&
     !reader.hasActiveSave() &&
     !reader.captureComposition() &&
     reader.status() !== 'loading'
-  const hasRestrictedConflict = () => {
+  const contextualObservationLabel = () => {
     const result = reader.saveResult()
-    return (
-      reader.sourceRestrictionState() !== null && result !== 'saving' && result?.kind === 'conflict'
+    if (
+      reader.sourceRestrictionState() !== null &&
+      result &&
+      result !== 'saving' &&
+      result.kind === 'conflict'
     )
+      return 'Fetch current version'
+    if (
+      (result &&
+        result !== 'saving' &&
+        (result.kind === 'success_unverified' ||
+          (result.kind === 'unknown' && needsCheckAfterUnknownSave()))) ||
+      isFileWatchRejected?.()
+    )
+      return 'Check file'
+    const status = reader.status()
+    return status === 'retryable' || status === 'inconclusive' ? 'Retry' : null
   }
-  const requestContextualObservation = (needed: () => boolean) => {
-    const eligible = () => canRequestObservation() && !reader.hasConflictDecisionOpen() && needed()
+  const requestContextualObservation = (
+    label: NonNullable<ReturnType<typeof contextualObservationLabel>>
+  ) => {
+    const eligible = () =>
+      canRequestObservation() &&
+      !reader.hasConflictDecisionOpen() &&
+      contextualObservationLabel() === label
     if (!eligible()) return
     const source = textarea.current
     const focusTarget =
@@ -633,21 +659,19 @@ export function EditorWorkspacePage({
       {requestedObservation && readStatus === 'loading' ? 'Checking the current file version…' : ''}
     </p>
   )
-  const restrictedConflict = hasRestrictedConflict()
+  const observationLabel = contextualObservationLabel()
   const observationAction = !conflictDecisionOpen &&
     !sourceReplacementReceipt &&
-    (restrictedConflict || needsRetry()) && (
+    observationLabel && (
       <div>
         <Button
           color="neutral"
           variant="outline"
           size="sm"
-          onClick={() =>
-            requestContextualObservation(restrictedConflict ? hasRestrictedConflict : needsRetry)
-          }
+          onClick={() => requestContextualObservation(observationLabel)}
           disabled={!canRequestObservation()}
         >
-          {restrictedConflict ? 'Fetch current version' : 'Retry'}
+          {observationLabel}
         </Button>
       </div>
     )
@@ -742,7 +766,7 @@ export function EditorWorkspacePage({
             before editing.
           </p>
         )}
-        {saveResult && <p role="status">{saveMessage(saveResult)}</p>}
+        {saveResult && <p role="status">{saveMessage(saveResult, needsCheckAfterUnknownSave())}</p>}
         {observationAction}
         {observationAnnouncement}
       </section>
@@ -830,7 +854,7 @@ export function EditorWorkspacePage({
             onCompositionEnd={event => onCompositionEnd(event.currentTarget.value, event.data)}
           />
         </div>
-        {saveResult && <p role="status">{saveMessage(saveResult)}</p>}
+        {saveResult && <p role="status">{saveMessage(saveResult, needsCheckAfterUnknownSave())}</p>}
         {writeRestriction.active && (
           <p role="status">
             Editing is paused because write access could not be confirmed. Attempt Save may modify

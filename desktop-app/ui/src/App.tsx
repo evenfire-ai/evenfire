@@ -370,6 +370,7 @@ export function App() {
     editorPresentationMountRef.current = new EditorPresentationMount()
   const editorPresentationMount = editorPresentationMountRef.current
   const editorSignalsRevisionRef = React.useRef(0)
+  const editorWatchSignalListeners = React.useRef(new Set<() => void>())
   const editorCloseDecisionRevision = React.useRef(0)
   const holdEditorCloseDecision = React.useCallback(
     (workspaceId: string, entryId: string) => {
@@ -799,7 +800,10 @@ export function App() {
       }
       const unsubscribeOwner = editorOwner.subscribe(notify)
       const unsubscribeQueries = queryClient.getQueryCache().subscribe(notify)
+      const watchListeners = editorWatchSignalListeners.current
+      watchListeners.add(notify)
       return () => {
+        watchListeners.delete(notify)
         unsubscribeQueries()
         unsubscribeOwner()
       }
@@ -2210,6 +2214,11 @@ export function App() {
     previewSessionScope,
     previewSessionGeneration,
   ])
+  const editorWatchSessionKeyRef = React.useRef(gfsWatchSessionKey)
+  editorWatchSessionKeyRef.current = gfsWatchSessionKey
+  React.useLayoutEffect(() => {
+    for (const notify of editorWatchSignalListeners.current) notify()
+  }, [gfsWatchSessionKey])
   React.useEffect(
     () => () => {
       for (const timer of previewRetryTimersRef.current.values()) {
@@ -2275,18 +2284,33 @@ export function App() {
   const watchEditorUri = watchEditorEntry
     ? `gfs://${watchEditorEntry.key.drive}/${watchEditorEntry.key.resourceId.replace(/-/g, '').toLowerCase()}`
     : null
-  const editorWatchSequenceRef = React.useRef(new WeakMap<object, number>())
+  const editorWatchState = React.useRef(
+    new WeakMap<
+      EditorEntry<DocumentEditorEntry>,
+      { sequence: number; rejectedSession: string | null }
+    >()
+  )
   const deliverEditorWatch = React.useCallback(
-    (key: string) => {
+    (key: string, rejected: boolean) => {
+      if (editorWatchSessionKeyRef.current !== gfsWatchSessionKey) return
       for (const entry of editorEntriesByWatchKey.get(key) ?? []) {
-        const sequence = editorWatchSequenceRef.current.get(entry) ?? 0
+        const previous = editorWatchState.current.get(entry)
+        const sequence = previous?.sequence ?? 0
         if (sequence >= Number.MAX_SAFE_INTEGER) continue
         const next = sequence + 1
-        editorWatchSequenceRef.current.set(entry, next)
+        const wasRejected = previous?.rejectedSession === gfsWatchSessionKey
+        editorWatchState.current.set(entry, {
+          sequence: next,
+          rejectedSession: rejected ? gfsWatchSessionKey : null,
+        })
+        const signal = editorSignalsRevisionRef.current
         editorOwner.deliverWatch(entry.workspaceId, entry.id, entry.key, next)
+        if (wasRejected !== rejected && editorSignalsRevisionRef.current === signal) {
+          for (const notify of editorWatchSignalListeners.current) notify()
+        }
       }
     },
-    [editorEntriesByWatchKey, editorOwner]
+    [editorEntriesByWatchKey, editorOwner, gfsWatchSessionKey]
   )
   const gfsWatchKeys = React.useMemo(
     () =>
@@ -2395,13 +2419,13 @@ export function App() {
         case 'resync':
           for (const uri of fileUrisOfWatchEvent(event)) invalidateTabReference(uri)
           for (const key of event.keys) {
-            deliverEditorWatch(key)
+            deliverEditorWatch(key, false)
             reactToGfsWatchKey(key)
           }
           return
         case 'rejected':
           for (const key of event.keys) {
-            deliverEditorWatch(key)
+            deliverEditorWatch(key, true)
             reactToGfsWatchKey(key)
           }
           return
@@ -2568,6 +2592,9 @@ export function App() {
         subscribe={subscribeEditorSignals}
         snapshot={editorSignalsSnapshot}
         hasCloseDecisionHold={editorOwner.hasCloseDecisionHold}
+        isFileWatchRejected={() =>
+          editorWatchState.current.get(entry)?.rejectedSession === editorWatchSessionKeyRef.current
+        }
         eligibilityRevision={editorAuthorityRevision}
         save={save}
         retry={() => {

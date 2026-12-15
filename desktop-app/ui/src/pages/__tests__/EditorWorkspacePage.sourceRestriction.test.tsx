@@ -24,7 +24,7 @@ afterEach(async () => {
   await cleanupNativeCommitTestHarness()
 })
 
-async function openEditor(text: string, name = 'note.md') {
+async function openEditor(text: string, name = 'note.md', isFileWatchRejected?: () => boolean) {
   const resourceId = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
   const composition = await createEditorProducerComposition({ resourceId, name, text })
   const owner = new EditorDocumentOwner()
@@ -108,6 +108,7 @@ async function openEditor(text: string, name = 'note.md') {
       subscribe={owner.subscribe}
       snapshot={owner.getSnapshot}
       hasCloseDecisionHold={owner.hasCloseDecisionHold}
+      isFileWatchRejected={isFileWatchRejected}
       eligibilityRevision={() => 0}
       save={save}
       retry={() => reader.startReload()}
@@ -251,10 +252,115 @@ it.each(['note.md', 'note.txt'])('removes only the standalone header Reload for 
   await openEditor('accepted source', name)
   const header = within(screen.getByRole('banner'))
   expect(header.getByRole('button', { name: 'Save' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
   if (name.endsWith('.md')) expect(header.getByRole('button', { name: 'Preview' })).toBeTruthy()
   else expect(header.queryByRole('button', { name: 'Preview' })).toBeNull()
   expect(header.queryByRole('button', { name: /^Reload$/ })).toBeNull()
 })
+
+it('Zach R5-M2: healthy Markdown Preview keeps the approved header and layout', async () => {
+  await openEditor('accepted source')
+  expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+  const header = within(screen.getByRole('banner'))
+  expect(header.getByRole('button', { name: 'Edit' })).toBeTruthy()
+  expect(header.getByRole('button', { name: 'Save' })).toBeTruthy()
+  expect(header.queryByRole('button', { name: 'Reload' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+})
+
+it('Zach R5-M2: Markdown Preview can Check file after lost Save and a failed check', async () => {
+  const { reader, editor, composition, read } = await openEditor('a\nb')
+  composition.server.setSaveMode('lost')
+  fireEvent.change(editor, { target: { value: 'accepted draft' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(reader.saveResult()).toMatchObject({ kind: 'unknown' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+  expect(screen.queryByRole('textbox')).toBeNull()
+  const fetch = composition.fetcher.getMockImplementation()!
+  composition.fetcher.mockImplementation(async (input, init) => {
+    const url = String(input)
+    if (!new URL(url).pathname.endsWith('/gfs/resolve')) {
+      composition.fetcher.mockImplementation(fetch)
+      const unavailable = new Response(null, { status: 503 })
+      Object.defineProperty(unavailable, 'url', { value: url })
+      return unavailable
+    }
+    return fetch(input, init)
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+  await waitFor(() => expect(reader.status()).toBe('retryable'))
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+  expect(read).toHaveBeenCalledTimes(2)
+  fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+  await waitFor(() => expect(reader.hasUnresolvedText()).toBe(false))
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+  expect(screen.getByText('The Save result is unknown.')).toBeTruthy()
+  expect(reader.hasConflictChoice()).toBe(false)
+  expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'accepted draft')
+})
+
+it('Zach R5-M2: a Check file click rechecks its reason after focus moves', async () => {
+  let rejected = true
+  const { editor, composition, read } = await openEditor('a\nb', 'note.md', () => rejected)
+  const action = screen.getByRole('button', { name: 'Check file' })
+  action.focus()
+  editor.addEventListener(
+    'focus',
+    () => {
+      rejected = false
+    },
+    { once: true }
+  )
+  fireEvent.click(action)
+  expect(document.activeElement).toBe(editor)
+  expect(rejected).toBe(false)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+})
+
+it.each(['authority loss', 'later explicit Save'] as const)(
+  'Zach R5-M2: a held Check file respects %s',
+  async transition => {
+    const { reader, editor, access, composition, holdNextRead, read } = await openEditor(
+      'a\nb',
+      'note.md',
+      () => true
+    )
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    const held = holdNextRead()
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+      expect(await held.arrived).toMatchObject({ kind: 'content', version: 1 })
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(editor.value).toBe('accepted draft')
+      expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+      if (transition === 'authority loss') {
+        access.read = false
+        access.expose = false
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        await waitFor(() => expect(reader.saveResult()).toMatchObject({ kind: 'saved' }))
+        expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+      }
+      await act(async () => held.release())
+      if (transition === 'authority loss') {
+        expect(screen.queryByRole('textbox')).toBeNull()
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+        expect(composition.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+      } else {
+        expect(reader.status()).toBe('inconclusive')
+        expect(reader.view()).toMatchObject({ text: 'accepted draft', verifiedFloor: 2 })
+        expect(reader.hasConflictChoice()).toBe(false)
+      }
+    } finally {
+      held.release()
+    }
+  }
+)
 
 it.each([false, true])(
   'offers contextual Retry only after a failed retained observation (write restricted=%s)',
@@ -346,6 +452,8 @@ it.each([
       expect.objectContaining({ ifMatch: 1 }),
     ])
     expect(screen.queryByText('Loading the current server version before you choose.')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(screen.getAllByRole('button', { name: 'Fetch current version' })).toHaveLength(1)
     const workspace = screen.getByRole('region', { name: 'note.md editor' })
     expect(within(workspace).getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(true)
     expect(editor.disabled).toBe(false)

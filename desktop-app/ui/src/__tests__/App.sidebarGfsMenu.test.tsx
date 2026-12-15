@@ -39,16 +39,20 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
+import { type WatchServerLike, newWatchHarness } from '@/gfs/__fixtures__/mainWatchHarness'
 import {
   appServiceAffordanceProducer,
   heldPermissionResponse,
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
 import { GfsClient } from '../../../src/gfs/uriHandler.js'
+import type { GfsWatchEvent } from '../../../src/types.js'
 import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../testSupport/appService.nativeCommitTestHarness'
 import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'
+import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import {
   type ChromiumFocusShim,
@@ -410,6 +414,236 @@ describe('App sidebar GFS resource menu', () => {
     vi.unstubAllGlobals()
     uninstallMockClerum()
     await cleanupNativeCommitTestHarness()
+  })
+
+  async function openRecoveryEditor() {
+    const name = 'notes.txt'
+    const { bridge } = installBridge(undefined, true, name)
+    const producer = await createEditorProducerComposition({
+      resourceId: NOTES_ID,
+      name,
+      text: 'accepted\nbase',
+      restA: 'https://service.example.test',
+    })
+    const state = producer.state as typeof producer.state & { sessionGenerationValue: number }
+    state.me = { ...state.me, ...SIGNED_IN_USER, role: 'member' }
+    state.sandboxUiSessionEpoch = 1
+    state.sessionGenerationValue = 1
+    bridge.auth.getSessionState = vi.fn(producer.session)
+    bridge.auth.getSessionGeneration = vi.fn(async () => state.sessionGenerationValue)
+    let notifySessionCleared: (() => void) | undefined
+    bridge.auth.onSessionCleared = vi.fn((listener: () => void) => {
+      notifySessionCleared = listener
+      return vi.fn()
+    })
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    bridge.window = {
+      getControlsState: vi.fn(async () => ({ isMaximized: false, isFullScreen: false })),
+      onControlsStateChange: vi.fn(() => vi.fn()),
+      getVisibility: vi.fn(async () => ({ visible: true, focused: true })),
+      onVisibilityChange: vi.fn(() => vi.fn()),
+      showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+    }
+    let notifyWatch: ((event: GfsWatchEvent) => void) | undefined
+    bridge.gfsWatch = {
+      open: vi.fn(async (listener: (event: GfsWatchEvent) => void) => {
+        notifyWatch = listener
+        return { setSubscriptions: vi.fn(async () => ({})), close: vi.fn(async () => {}) }
+      }),
+    }
+    const read = vi.fn(producer.bridge.editorRead)
+    const save = vi.fn(producer.bridge.editorSave)
+    Object.assign(bridge.gfs, {
+      editorRead: read,
+      editorSave: save,
+      editorResolve: producer.bridge.editorResolve,
+    })
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    await flushFrames()
+    const menu = await openRowMenu(name)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    const editor = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: `Edit ${name}` })
+    expect(editor.value).toBe('accepted\nbase')
+    const entry = editorDocumentOwner(document).getLiveEntryForLifecycle(
+      read.mock.calls[0]![0].workspace.workspaceIncarnation,
+      read.mock.calls[0]![0].entryIncarnation
+    )!
+    const deliverWatchEvents = (watchEvents: GfsWatchEvent[]) =>
+      act(() => {
+        if (!notifyWatch) throw new Error('App did not register its watch listener')
+        for (const event of watchEvents) notifyWatch(event)
+      })
+    const publishNextSession = async () => {
+      if (!notifySessionCleared) throw new Error('App did not register its session listener')
+      state.sessionGenerationValue += 1
+      await act(async () => notifySessionCleared?.())
+      await waitFor(() =>
+        expect(editorDocumentOwner(document).getWorkspace()?.workspace.generationFloor).toBe(
+          state.sessionGenerationValue
+        )
+      )
+    }
+    return {
+      producer,
+      editor,
+      reader: entry.value.reader,
+      read,
+      save,
+      entry,
+      deliverWatchEvents,
+      publishNextSession,
+    }
+  }
+
+  it.each([
+    ['lost', 'matching'],
+    ['lost', 'foreign'],
+    ['accepted without verification', 'matching'],
+    ['accepted without verification', 'foreign'],
+  ] as const)(
+    'Zach R5-M2: Check file after %s reads %s bytes without a write or consent',
+    async (scenario, bytes) => {
+      const { producer, editor, reader, read, save } = await openRecoveryEditor()
+      const accepted = 'accepted\nlocal'
+      if (scenario === 'lost') {
+        producer.server.setSaveMode('lost')
+      } else {
+        const fetch = producer.fetcher.getMockImplementation()!
+        let staleContent: Response | null = null
+        producer.fetcher.mockImplementation(async (input, init) => {
+          const url = String(input)
+          if (init?.method === 'PUT') {
+            const response = await fetch(input, init)
+            const body = await response.json()
+            delete body.data.version
+            const incomplete = Response.json(body, { status: response.status })
+            Object.defineProperty(incomplete, 'url', { value: url })
+            return incomplete
+          }
+          if (!new URL(url).pathname.endsWith('/gfs/resolve') && staleContent) {
+            const response = staleContent
+            staleContent = null
+            return response
+          }
+          return fetch(input, init)
+        })
+        const initial = producer.requests.find(request => !request.route.endsWith('/gfs/resolve'))!
+        staleContent = await fetch(new URL(initial.route, producer.restA))
+      }
+      fireEvent.change(editor, { target: { value: accepted } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      const result = scenario === 'lost' ? 'unknown' : 'success_unverified'
+      await waitFor(() => expect(reader.saveResult()).toEqual({ kind: result }))
+      expect(reader.status()).toBe('ready')
+      expect(editor.value).toBe(accepted)
+      expect(producer.server.current()).toEqual({ version: 2, text: accepted })
+      expect(save).toHaveBeenCalledTimes(1)
+      const reads = read.mock.calls.length
+      if (bytes === 'foreign') producer.server.externalWrite('foreign\nupdate')
+      fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(reads + 1))
+      await waitFor(() => expect(reader.status()).toBe('ready'))
+      expect(editor.value).toBe(accepted)
+      expect(reader.hasConflictChoice()).toBe(false)
+      expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+      expect(reader.view()).toMatchObject({ verifiedFloor: bytes === 'foreign' ? 3 : 2 })
+      if (scenario === 'lost' && bytes === 'matching') {
+        expect(reader.hasUnresolvedText()).toBe(false)
+        expect(reader.mayStillChange()).toBe(false)
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+        expect(screen.getByText('The Save result is unknown.')).toBeTruthy()
+      } else {
+        expect(reader.hasUnresolvedText()).toBe(true)
+        const dialog = screen.getByRole('dialog', { name: 'Resolve file change' })
+        expect(within(dialog).getByRole('button', { name: 'Continue editing' })).toBeTruthy()
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+      }
+    }
+  )
+
+  it('Zach R5-M2: a degraded watch still needs a Check file after its fallback read succeeds', async () => {
+    vi.doMock('electron', () => ({ app: { isReady: () => false, isPackaged: false } }))
+
+    const watch = await newWatchHarness()
+    const key = mainDriveKey('file', NOTES_ID)
+    await watch.start()
+    let rejected: GfsWatchEvent[]
+    let resync: GfsWatchEvent[]
+    let otherRejection: GfsWatchEvent[]
+    try {
+      await watch.login()
+      await watch.subscribe([key])
+      const start = watch.owner().events.length
+      const server = watch.server as WatchServerLike & { getPolicy: () => unknown }
+      server.getPolicy = () => ({ kind: 'error', status: 403, code: 'gfs_operator_link_invalid' })
+      server.frame({ type: 'stream.closing', reason: 'reauthorize' })
+      await watch.settle()
+      await watch.fireNext()
+      rejected = watch.owner().events.slice(start)
+      expect(rejected).toContainEqual({ type: 'rejected', keys: [key] })
+      server.getPolicy = () => ({ kind: 'ready' })
+      const recover = watch.owner().events.length
+      await watch.fireNext()
+      resync = watch.owner().events.slice(recover)
+      expect(resync).toContainEqual({ type: 'resync', keys: [key] })
+      const other = mainDriveKey('file', REPORTS_ID)
+      await watch.subscribe([other])
+      const unrelated = watch.owner().events.length
+      server.getPolicy = () => ({ kind: 'error', status: 403, code: 'gfs_operator_link_invalid' })
+      server.frame({ type: 'stream.closing', reason: 'reauthorize' })
+      await watch.settle()
+      await watch.fireNext()
+      otherRejection = watch.owner().events.slice(unrelated)
+      expect(otherRejection).toContainEqual({ type: 'rejected', keys: [other] })
+    } finally {
+      await watch.stop()
+    }
+    const { producer, editor, reader, read, entry, deliverWatchEvents, publishNextSession } =
+      await openRecoveryEditor()
+    deliverWatchEvents(otherRejection)
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(read).toHaveBeenCalledTimes(1)
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    deliverWatchEvents(rejected)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(editor.value).toBe('accepted draft')
+    expect(reader.hasConflictChoice()).toBe(false)
+    expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+    expect(screen.getByRole('button', { name: 'Check file' })).toBeTruthy()
+    deliverWatchEvents(resync)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(editor.value).toBe('accepted draft')
+
+    deliverWatchEvents(rejected)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(5))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(screen.getByRole('button', { name: 'Check file' })).toBeTruthy()
+    await publishNextSession()
+    await flushFrames()
+    await waitFor(() => expect(screen.queryByText('Loading session…')).toBeNull())
+    const tabs = within(screen.getByRole('toolbar', { name: 'Workspace tabs' }))
+    const user = userEvent.setup()
+    await user.click(tabs.getByRole('button', { name: 'New chat' }))
+    await user.click(tabs.getByRole('button', { name: 'Editor' }))
+    const concealed = screen.queryByRole('region', { name: 'Editor unavailable' })
+    if (concealed) await user.click(within(concealed).getByRole('button', { name: 'Retry' }))
+    const returned = await screen.findByRole('textbox', { name: 'Edit notes.txt' })
+    expect(returned).toHaveProperty('value', 'accepted draft')
+    expect(
+      editorDocumentOwner(document).getLiveEntryForLifecycle(entry.workspaceId, entry.id)
+    ).toBe(entry)
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
   })
 
   it('presents the admitted editor from an open Apps picker', async () => {
