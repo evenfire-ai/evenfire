@@ -627,11 +627,14 @@ The save reads the Host again and writes only the settings you changed, with
 the version it read. If one of the card's settings changed since you pressed
 **Edit**, nothing is saved and the card says so; **Cancel** shows the latest
 values. A save that raises something also needs the agent's spec to be
-unchanged since **Edit**. If anything changed it, **Set to Manual now**
-included, nothing is saved and the dialog shows again, with a line above it
-that says so, for you to confirm. With an active Telegram, Slack or Teams
-channel, a save that lowers those chats is stored, and the card shows a
-notice that they will show approval cards again (see [Kill switch](#kill-switch)).
+unchanged since **Edit**, apart from this page's own **Set to Manual now**
+and per-tool saves, which the card takes into account. If anything else
+changed it, for example **Set to Manual now** pressed in another browser tab
+or by another admin, nothing is saved and the dialog shows again, with a
+line above its table that says so, for you to confirm. With an active
+Telegram, Slack or Teams channel, a save that lowers those chats is stored,
+and the card shows a notice that they will show approval cards again (see
+[Kill switch](#kill-switch)).
 
 **On an agent with no approval settings of its own** no policy is chosen, and
 the group reads "Set by the cluster default (not shown here). Choose one to
