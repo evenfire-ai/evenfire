@@ -4203,8 +4203,6 @@ export function useAgentChatController({
         if (wakeScopeAtSend !== undefined) {
           hostWakeRef.current?.noteHostAlive(sendAgent, wakeScopeAtSend)
         }
-        // A successful send creates or updates the durable server session. Do not
-        // let the short-lived sidebar cache hide that new catalog state.
         if (!sendStillAuthorized()) return
         const responseRecord = response as Record<string, unknown>
         const ackOk = !responseRecord.error && responseRecord.success !== false
