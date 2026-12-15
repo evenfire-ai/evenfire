@@ -735,6 +735,15 @@ function teamsChannelThreadHandoff(
   }
 }
 
+/** The same message of the thread, its conversation id without the `;messageid=` suffix. */
+function withoutMessageIdSuffix(handoff: TeamsMessageHandoff): TeamsMessageHandoff {
+  return {
+    ...handoff,
+    providerConversationId: handoff.providerChannelId,
+    providerThreadRootId: handoff.providerReplyToMessageId,
+  }
+}
+
 // ── S11: a new prompt retires the earlier entries of its session ─────────────
 
 /**
@@ -813,6 +822,26 @@ const SESSION_CASES: SessionCase[] = [
         'teams-user-1'
       ),
     typeCommand: h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve')),
+    press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
+  },
+  {
+    // The second prompt and the typed command arrive with the conversation id
+    // of the channel alone; mcp-host strips the suffix, so it is one session.
+    name: 'Teams channel thread, with and without the ;messageid= suffix',
+    trigger: (h, n) => {
+      const handoff = teamsChannelThreadHandoff(`trigger-${n}`, `run tool ${n}`)
+      return triggerWaiting(
+        h,
+        () => h.reader.handleTeamsHandoff(n === 1 ? handoff : withoutMessageIdSuffix(handoff)),
+        `task-${n}`,
+        `approval-${n}`,
+        'teams-user-1'
+      )
+    },
+    typeCommand: h =>
+      h.reader.handleTeamsHandoff(
+        withoutMessageIdSuffix(teamsChannelThreadHandoff('command', '/approve'))
+      ),
     press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
   },
   {
@@ -1956,7 +1985,11 @@ function vectorChannels(pair: SessionKeyVectors['pairs'][number]): Communication
   for (const fields of [pair.a, pair.b]) {
     const name = fields.providerTarget?.communicationChannelName
     if (!name) continue
-    if (fields.channelType !== 'slack' && fields.channelType !== 'telegram') {
+    if (
+      fields.channelType !== 'slack' &&
+      fields.channelType !== 'teams' &&
+      fields.channelType !== 'telegram'
+    ) {
       throw new Error(`no fake channel for a vector of type ${fields.channelType}`)
     }
     channels.set(name, adapterTestChannel(fields.channelType, name))

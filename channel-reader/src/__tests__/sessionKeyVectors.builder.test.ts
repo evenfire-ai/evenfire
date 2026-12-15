@@ -14,8 +14,8 @@ import type {
 } from '../types'
 
 /**
- * The CommunicationChannel pairs of tests/contracts/mcp-host-session-key-vectors.json,
- * built through channel-reader's own producers instead of by hand: two
+ * The Slack and Telegram CommunicationChannel pairs of
+ * tests/contracts/mcp-host-session-key-vectors.json, built through channel-reader's own producers instead of by hand: two
  * CommunicationChannel CRDs of one Host go through the adapter sync
  * (`initializeAdapters`), whose targets come from the CRDs, and each message is
  * built by the producer of its medium. The five session fields of every built
@@ -206,8 +206,12 @@ const SESSION_KEY_VECTORS = JSON.parse(
   )
 ) as SessionKeyVectors
 
+// The Teams pair is built by its producer in pendingApprovalStore.test.ts
+// ("Teams channel thread, with and without the ;messageid= suffix").
 const CC_PAIRS = SESSION_KEY_VECTORS.pairs.filter(
-  pair => pair.a.providerTarget !== undefined || pair.b.providerTarget !== undefined
+  pair =>
+    pair.a.channelType !== 'teams' &&
+    (pair.a.providerTarget !== undefined || pair.b.providerTarget !== undefined)
 )
 
 /**
@@ -437,7 +441,7 @@ async function messageThrough(
     : telegramMessageThrough(h, cc, 700 + side, taskId, requestId)
 }
 
-describe('the CommunicationChannel pairs of the shared session vectors, built by the channel-reader producers', () => {
+describe('the Slack and Telegram CommunicationChannel pairs of the shared session vectors, built by the channel-reader producers', () => {
   it('the file has CommunicationChannel pairs, each with a route here', () => {
     expect(CC_PAIRS.length).toBeGreaterThan(0)
     expect(CC_PAIRS.some(pair => !pair.sameSession)).toBe(true)
