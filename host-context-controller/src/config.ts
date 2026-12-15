@@ -32,9 +32,10 @@ export interface Config {
   // Kubernetes namespace where rpc-proxy runs (for L2 egress NetworkPolicy generation)
   rpcProxyNamespace: string
 
-  // Protocol implemented by the Host image HCC reconciles. Production
-  // rollback sets legacy-headers before Proxy rollback.
-  hostRpcProxyEdgeProtocol: 'legacy-headers' | 'dedicated-header-v1'
+  // RPC Proxy -> MCP Host edge protocol of the Host image HCC reconciles. The
+  // only supported value is signed-assertion-v1: the Host verifies an edge
+  // assertion signed by control-api on every rpc-proxy request.
+  hostRpcProxyEdgeProtocol: 'signed-assertion-v1'
 
   // Kubernetes namespace where per-Host channel-reader Deployments live
   channelsNamespace: string
@@ -174,6 +175,14 @@ export interface Config {
   // Injected into mcp-host pods as MCP_HOST_GATEWAY_URL. Per the architecture
   // diagram this is the "nginx (only /mcp-host)" allowlist-proxy.
   mcpHostGatewayUrl: string
+
+  // profile-ui origin forwarded to 1st-party mcp-host pods as
+  // MCP_HOST_PROFILE_UI_BASE_URL, and whether a loopback origin may be used.
+  // HCC only forwards both values and validates neither: checking the origin,
+  // and refusing a loopback one unless the flag reaches it too, is left to the
+  // consumer in the pod.
+  mcpHostProfileUiBaseUrl: string | undefined
+  mcpHostAllowLoopbackProfileUi: boolean
 
   // Periodic Host fullReconcile interval (seconds). Guards against silent
   // event drops on long K8s watch disconnects. 0 disables.
@@ -722,14 +731,11 @@ export const config: Config = {
 
   // rpc-proxy namespace
   rpcProxyNamespace: getEnv('CONTEXT_MAPPER_RPC_PROXY_NAMESPACE', 'rpc-proxy')!,
-  hostRpcProxyEdgeProtocol: (() => {
-    const protocol = getEnv('CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL', 'legacy-headers')
-    if (protocol !== 'legacy-headers' && protocol !== 'dedicated-header-v1') {
-      throw new Error(
-        'CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL must be legacy-headers or dedicated-header-v1'
-      )
+  hostRpcProxyEdgeProtocol: ((): 'signed-assertion-v1' => {
+    if (getEnv('CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL') !== 'signed-assertion-v1') {
+      throw new Error('CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL must be signed-assertion-v1')
     }
-    return protocol
+    return 'signed-assertion-v1'
   })(),
 
   // Per-Host channel-reader Deployments namespace
@@ -965,6 +971,11 @@ export const config: Config = {
     'MCP_HOST_GATEWAY_URL',
     'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092'
   )!,
+  mcpHostProfileUiBaseUrl: getEnv('HCC_MCP_HOST_PROFILE_UI_BASE_URL')?.trim() || undefined,
+  // Exactly "true", surrounding whitespace ignored: the flag lets loopback
+  // links out of the cluster, so a looser spelling must not turn it on.
+  mcpHostAllowLoopbackProfileUi:
+    getEnv('HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI')?.trim() === 'true',
 
   // Periodic Host resync (default 5 min). 0 disables watches-only self-heal
   // for runtime-auth degraded mcp-host pods; use only for diagnostic runs.

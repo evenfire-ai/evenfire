@@ -6,6 +6,7 @@
  * singleton on the AgentStateMachine.
  */
 import { randomUUID } from 'node:crypto'
+import { quotePromptValue } from '@clerum/gfs-interaction-policy'
 import { snapshotTaskTokenBaseline } from '../budget/taskBrake'
 import type { TaskTokenBaseline } from '../budget/taskBrake'
 import { BRIDGE_TOOL_NAMES } from '../capabilities/toolCatalogTools'
@@ -16,6 +17,22 @@ import { maybeWrapHookedLlmPort } from '../core/adapters/hookedLlmPort'
 import { AdapterStaticContext, LlmPortAdapter } from '../core/adapters/llmPortAdapter'
 import { CompositeToolRegistry, McpToolRegistryAdapter } from '../core/adapters/toolRegistryAdapter'
 import {
+  type ApprovalConfigSnapshot,
+  type ApprovalMode,
+  readChannelCap,
+  readModeCeiling,
+  requestedApprovalMode,
+} from '../core/approval/approvalMode'
+import type { ApprovalModeInputs } from '../core/approval/gateCause'
+import { approvalLogId } from '../core/approval/grantMemory'
+import type { ShellAction } from '../core/approval/shellCard'
+import {
+  type ShellClassifierCaller,
+  classifierServingPair,
+  classifyToolCall,
+  classifierAvailable as isClassifierAvailable,
+} from '../core/approval/shellClassifier'
+import {
   AttachmentReadLedger,
   mergeAttachmentReadLedgerSnapshots,
   readAttachmentReadLedgerSnapshot,
@@ -23,6 +40,7 @@ import {
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
+import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
 import { LlmError, LlmErrorCode } from '../core/errors'
 import { ApprovalController } from '../core/extensions/approvalController'
@@ -48,6 +66,7 @@ import { DefaultLoopController } from '../core/orchestration/loopConfig'
 import { NativeToolPresentationController } from '../core/orchestration/nativeToolPresentationController'
 import type { SpilloverResolver } from '../core/orchestration/spilloverResolver'
 import { StubSpilloverResolver } from '../core/orchestration/spilloverResolver'
+import { approvedToolResultTransform } from '../core/orchestration/toolCallPolicy'
 import {
   resolveToolPresentation,
   selectDeferredNatives,
@@ -68,6 +87,7 @@ import {
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
   type PreparedGfsFile,
+  type TurnContextFolderTools,
   attachedFilesForTurnContext,
   attachedImagesForTurnContext,
   buildTurnContextBlock,
@@ -106,13 +126,30 @@ import type {
   LoopResult,
   MessageContentPart,
   PendingApproval,
+  ResumeSourceMessage,
   ToolDefinition,
   ToolResult,
+  TraceContextV1,
 } from '../core/types'
 import { ApprovalExpiredError } from '../core/types'
 import { prependTextToParts, textContentFromParts } from '../core/types'
 import type { UsageContext } from '../core/types'
-import { GFS_SAVE_ATTACHMENT_TOOL } from '../internalTools/gfs'
+import {
+  type HydratedChannelAttachment,
+  attachmentOnlyUserInputMarker,
+  buildAttachmentOnlyConfirmationReply,
+  createRetainedAttachmentByteLoader,
+  hydrateActiveChannelAttachments,
+  metadataAttachmentsFromHydrated,
+  turnContextFilesFromHydrated,
+  turnContextImagesFromHydrated,
+} from '../internalTools/channelAttachmentHydration'
+import type { ChannelAttachmentStore } from '../internalTools/channelAttachmentStore'
+import {
+  GFS_SAVE_ATTACHMENT_TOOL,
+  GFS_TOOLS_WITHOUT_WEB_LINKS,
+  GFS_TOOL_NAMES,
+} from '../internalTools/gfs'
 import type { GfsDownloadStore } from '../internalTools/gfsDownloadStore'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../llm'
@@ -137,13 +174,31 @@ import {
   withRuntimeActionAuthorityForLlmPort,
   withRuntimeActionAuthorityForToolRegistry,
 } from '../runtime/actionAuthority'
-import { resolveCronTaskSessionKey, serializeSessionKey } from '../session'
+import type { IncomingMessage } from '../server/types'
+import {
+  resolveCanonicalSessionKey,
+  resolveCronTaskSessionKey,
+  serializeSessionKey,
+} from '../session'
+import { sessionChannelIdFor } from '../session/types'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
+import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
+import {
+  type ChannelIdentityScopedRecord,
+  classifyAuthorizationFailureDetailed,
+  communicationChannelRefForIdentity,
+  isExternalChannelType,
+  logResolveFailure,
+  workspaceOrTargetKeyForIdentity,
+} from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
 import type { CronScheduler } from './cronScheduler'
-import { referencedFilesForTurnContext } from './fileReferenceResolver'
+import {
+  referencedFilesForTurnContext,
+  referencedFoldersForTurnContext,
+} from './fileReferenceResolver'
 import {
   gfsManagedWorkspaceExecution,
   gfsStoreCallerIdentity,
@@ -163,7 +218,26 @@ import { TaskExecutionBudget, TaskLimitError } from './taskExecutionBudget'
 import { TurnTimingRecorder } from './turnTiming'
 import type { AgentConfig, ExecutorFailoverSupport } from './types'
 
+// The tools that take a referenced folder as `parentResourceId`.
+// clerum__gfs_copy needs gfs.write too, which always registers create_file.
+const FOLDER_WRITE_TOOLS = [
+  'clerum__gfs_create_file',
+  'clerum__gfs_create_file_from_workspace',
+  'clerum__gfs_create_folder',
+  GFS_SAVE_ATTACHMENT_TOOL,
+] as const
+const GFS_LIST_TOOL = 'clerum__gfs_list'
+const GFS_STAT_TOOL = 'clerum__gfs_stat'
+
 export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'failed'
+
+/**
+ * Issue #1640 (R1-H2, owner decision D9) — how many retained channel images
+ * from earlier turns a turn sends as pixels, newest first, besides the images
+ * of the current message. Older ones stay listed as `retained_image` lines and
+ * get a text notice saying they are not attached to the turn.
+ */
+export const CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS = 2
 
 /**
  * R2 — the serialized session key a task runs under. Extracted so the agent's
@@ -172,16 +246,9 @@ export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'f
  * agree with the key `cronDispatch.ts` enqueued under.
  */
 export function resolveTaskSessionKey(task: Task): string {
-  const msg = task.sourceMessage
   const cronSession = task.source === 'cron' ? resolveCronTaskSessionKey(task) : undefined
-  return serializeSessionKey(
-    cronSession ?? {
-      userId: msg?.sender || 'anonymous',
-      channelType: msg?.channelType || 'internal',
-      channelId: msg?.channelId || 'default',
-      threadId: msg?.threadId,
-    }
-  )
+  if (cronSession) return serializeSessionKey(cronSession)
+  return resolveCanonicalSessionKey(task.sourceMessage)
 }
 
 /**
@@ -200,6 +267,18 @@ export function resolveTaskSessionKey(task: Task): string {
  */
 export function executionModeForSource(source: TaskSource): 'interactive' | 'unattended' {
   return source === 'channel' ? 'interactive' : 'unattended'
+}
+
+/**
+ * Failures that stop a turn at a limit rather than on a fault. Work the turn
+ * already finished is still delivered: a document split into parts must not
+ * lose part one because part two hit the limit.
+ */
+function endsAtTurnLimit(error: unknown): boolean {
+  return (
+    error instanceof TaskLimitError ||
+    (error instanceof LlmError && error.code === LlmErrorCode.OutputTruncated)
+  )
 }
 
 /**
@@ -225,6 +304,13 @@ export interface TaskExecutorDeps {
   gfsDownloadStore?: GfsDownloadStore
   /** Trusted caller workspace root, separate from memory-tool availability. */
   gfsCallerWorkspacePath?: string
+  /** Issue #1640 (X3/X10) — Host-owned PVC store for retained channel attachments. */
+  channelAttachmentStore?: ChannelAttachmentStore
+  /** Optional injectable live channel caller context resolver (defaults to `resolveProviderWorkflowCallerContext`). */
+  resolveChannelCallerContext?: (
+    message: IncomingMessage,
+    traceContext?: TraceContextV1 | null
+  ) => Promise<WorkflowCallerContext | null>
   config: AgentConfig
   modelName: string
   /**
@@ -235,6 +321,11 @@ export interface TaskExecutorDeps {
    */
   contextWindowTokens?: number
   approvalConfig: ApprovalConfig | undefined
+  /**
+   * Live approval snapshot. Interactive tasks read tools, the live set, the
+   * ceiling and the channel cap (switch and approver policy) through this.
+   */
+  approvalConfigProvider: () => ApprovalConfigSnapshot
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null
@@ -300,6 +391,13 @@ export interface TaskExecutorDeps {
    */
   failover?: ExecutorFailoverSupport
 
+  /**
+   * Dedicated shell classifier. When it returns a caller, auto judges shell
+   * with that provider instead of the chat or failover pair. Null keeps the
+   * chat pair. The session read must use the same pair.
+   */
+  shellClassifierProvider?: () => ShellClassifierCaller | null
+
   /** Live, service-authenticated checkpoint for v2 runtime effects. */
   actionAuthorityCheckpoint?: RuntimeActionCheckpoint
   /**
@@ -324,6 +422,8 @@ interface TaskToolRegistry {
   /** Natives hidden from `tools[]` by native `auto`; empty in `direct`. */
   discoverableNatives: ToolDefinition[]
   bridge?: LoopConfig['bridge']
+  /** Exact internal membership from the task's completed native registration. */
+  nativeNames: ReadonlySet<string>
 }
 
 /**
@@ -397,6 +497,9 @@ export class TaskExecutor {
   private workflowCallerContextOverride: WorkflowCallerContext | null | undefined
   private workflowAccessDeniedResponse: string | null = null
   private workflowAccessDeniedReason: ProviderWorkflowAccessDenialReason | null = null
+  private resolvedLinkedUserId: string | undefined
+  private hydratedChannelAttachments: HydratedChannelAttachment[] = []
+  private identityAbortReason: 'identity_revoked' | 'identity_changed' | null = null
   private currentTurnToolNames = new Set<string>()
   private gfsRetentionOwnerSettlement: Promise<void> | undefined
   /**
@@ -414,6 +517,13 @@ export class TaskExecutor {
     this.task = task
     this.taskId = task.id
     this.deps = deps
+    const initialLinkedUserId =
+      task.admittedLinkedUserId?.trim() ||
+      task.sourceMessage?.admittedLinkedUserId?.trim() ||
+      undefined
+    if (initialLinkedUserId) {
+      this.resolvedLinkedUserId = initialLinkedUserId
+    }
     this.executionBudget = new TaskExecutionBudget(
       deps.config.maxTaskDuration,
       deps.config.maxToolCallsPerTask
@@ -460,8 +570,51 @@ export class TaskExecutor {
     return this.conversation?.session_key ?? this.conversation?.user_id
   }
 
+  get conversationId(): string | undefined {
+    return this.conversation?.id
+  }
+
   get sourceTask(): Task {
     return this.task
+  }
+
+  /** Issue #1640 (X11) — identity scope for `reconcileChannelIdentity`. */
+  get identityScope(): ChannelIdentityScopedRecord {
+    const msg = this.task.sourceMessage
+    const identity = msg?.providerIdentity
+    return {
+      medium:
+        identity?.medium ?? (isExternalChannelType(msg?.channelType) ? msg?.channelType : null),
+      workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity) ?? null,
+      providerUserId: identity?.providerUserId ?? msg?.sender ?? null,
+      providerChannelId: identity?.providerChannelId ?? msg?.channelId ?? null,
+      communicationChannelRef: communicationChannelRefForIdentity(identity),
+      linkedUserId:
+        this.resolvedLinkedUserId ??
+        this.task.admittedLinkedUserId ??
+        msg?.admittedLinkedUserId ??
+        null,
+    }
+  }
+
+  /**
+   * Issue #1640 (X11, R85) — abort this executor due to channel identity
+   * revocation or unlink->relink. Unlike ordinary cancellation, identity-abort
+   * skips `cancelTurn` / `persistTurnCancel` (never resurrecting an ended
+   * session back to `'idle'`) and suppresses response/error disclosure.
+   * It writes no lifecycle transition: the reconcile that calls it does.
+   */
+  abortForIdentity(reason: 'identity_revoked' | 'identity_changed'): void {
+    const suspended = this.state === 'waiting_approval'
+    this.identityAbortReason = reason
+    if (!this.abortController.signal.aborted) {
+      this.abortController.abort(new Error(reason))
+    }
+    if (suspended) {
+      // A suspended run has already returned, so its finally block will not
+      // re-enter. Join owner release and completion explicitly, as abort() does.
+      void this.settleGfsRetentionOwner().then(() => this.resolveCompletion?.())
+    }
   }
 
   /** The AbortSignal for this executor's loop. Used by Task 3 tests. */
@@ -471,12 +624,27 @@ export class TaskExecutor {
 
   async rehydrateWaitingApproval(sessionKey: string, approval: PendingApproval): Promise<void> {
     const message = this.task.sourceMessage
+    // `AgentStateMachine.bootstrap` converts the persisted row's `linkedUserId`
+    // into `admittedLinkedUserId` on the task and the message; it is the only
+    // reader of the persisted spelling (X111).
+    const persistedLinkedUserId =
+      this.task.admittedLinkedUserId?.trim() || message?.admittedLinkedUserId?.trim() || undefined
+    if (persistedLinkedUserId) {
+      this.resolvedLinkedUserId = persistedLinkedUserId
+    }
     this.conversation = await this.deps.conversationManager.getOrCreate(sessionKey, {
       userId: message?.sender,
       channelType: message?.channelType,
-      channelId: message?.channelId,
+      // Columns are written only when this creates the row; a stored row (an
+      // old-format key included) is loaded as is under the stored `sessionKey`.
+      channelId: sessionChannelIdFor(
+        message?.channelType,
+        message?.channelId,
+        message?.providerIdentity?.providerTarget
+      ),
       threadId: message?.threadId,
       source: message?.channelType,
+      ...(persistedLinkedUserId ? { linkedUserId: persistedLinkedUserId } : {}),
     })
     if (
       this.conversation.pending_approval?.request_id !== approval.request_id ||
@@ -515,27 +683,62 @@ export class TaskExecutor {
       this.executionBudget.start(this.abortController)
       this.turnTiming = new TurnTimingRecorder(this.task.createdAt)
 
-      // 1. Resolve session key, get/create conversation
+      // 1. Resolve session key and run the pre-session channel identity gate
+      // BEFORE `getOrCreate` / `startTurn` (`X10`: R76, R88). The gate never
+      // rotates the session (owner decision D1).
       // INVARIANT: for source==='cron' this MUST produce the same session key that
       // cronDispatch.ts enqueued the task under (both call resolveCronTaskSessionKey).
-      // A divergence would run the task in a different session than it was queued in.
       const msg = this.task.sourceMessage
       const cronSession =
         this.task.source === 'cron' ? resolveCronTaskSessionKey(this.task) : undefined
       const sessionKey = resolveTaskSessionKey(this.task)
       logger.debug({ taskId: this.taskId }, 'Session resolved')
 
+      const isExternalChannelMsg =
+        this.task.source !== 'cron' && msg !== undefined && isExternalChannelType(msg.channelType)
+      const hasChannelAttachmentIds = (msg?.channelAttachmentIds?.length ?? 0) > 0
+      const hasAttachmentIngestErrors = (msg?.attachmentIngestErrors?.length ?? 0) > 0
+      const rawUserInput = msg?.content || this.task.conversationHistory[0]?.content || ''
+
+      if (isExternalChannelMsg && (msg.providerIdentity || hasChannelAttachmentIds)) {
+        const preSessionOutcome = await withAbort(
+          () => this.resolveExternalChannelPreSessionIdentity(msg, sessionKey),
+          this.abortController.signal
+        )
+        if (preSessionOutcome.kind === 'complete_without_session') {
+          await this.completeWithoutSession(preSessionOutcome.content)
+          return
+        }
+        if (preSessionOutcome.kind === 'transient_error') {
+          this.state = 'failed'
+          this.deps.onFail(this.task, {
+            code: 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE',
+            message: 'Unable to verify sender identity right now. Please try again.',
+            retryable: true,
+            provider: 'unknown',
+          })
+          return
+        }
+      }
+
       const sessionLoadStart = Date.now()
       this.conversation = await this.deps.conversationManager.getOrCreate(sessionKey, {
         userId: cronSession?.userId ?? msg?.sender,
         channelType: cronSession?.channelType ?? msg?.channelType,
-        channelId: cronSession?.channelId ?? msg?.channelId,
+        channelId:
+          cronSession?.channelId ??
+          sessionChannelIdFor(
+            msg?.channelType,
+            msg?.channelId,
+            msg?.providerIdentity?.providerTarget
+          ),
         threadId: cronSession?.threadId ?? msg?.threadId,
         source: cronSession?.channelType ?? msg?.channelType,
         // R2 — record the effective model served (resolved by the agent from the
         // session's saved selection before this executor was built) in the
         // `sessions.model` telemetry column at INSERT time.
         model: this.deps.modelName,
+        ...(this.resolvedLinkedUserId ? { linkedUserId: this.resolvedLinkedUserId } : {}),
       })
       if (this.task.traceContext?.origin === 'channel_event' && !this.task.traceContext.sessionId) {
         this.task.traceContext = {
@@ -543,35 +746,52 @@ export class TaskExecutor {
           sessionId: this.conversation.id,
         }
       }
-      const userInput = msg?.content || this.task.conversationHistory[0]?.content || ''
-      // Auto-title (spec 15): on turn 1 only, derive the server-authoritative
-      // session title. Security order is FIXED (§5): redact the FULL input with
-      // the operator secret list FIRST, then collapse+truncate — truncating
-      // first would split a secret across the cut and defeat the literal match.
-      // `sanitizeFreeformContent` (not `sanitizeOutput`) so we don't emit a log
-      // line per turn. Applies to channel sessions too (same sanitization).
-      //
-      // "Turn 1" gate: `turns.length === 0` is a RAM proxy for the durable
-      // turn-1 signal. It MUST stay in lock-step with the durable write gate in
-      // `SqliteConversationStore.persistTurnStart` (`turnNumber === 1`): if this
-      // set a RAM title on a turn the durable write skips, the memory store would
-      // project a title the SQLite store does not, breaking dual-store parity.
-      // The two agree today because a fresh session starts at `turns.length === 0`
-      // AND `nextTurnNumber === 1`, and a cold-load rehydrates both together.
-      // They would diverge only if compaction/LRU/paginated cold-load ever shrank
-      // `turns` without resetting the durable `turnNumber` — none of which exist
-      // yet. If any is enabled, gate this on the durable turn number instead
-      // (there is no clean durable turn-1 value at this call site today: the
-      // count lives in each store, so plumbing it up would change the
-      // ConversationStore contract — hence the proxy).
-      const derivedTitle =
-        this.conversation.turns.length === 0
-          ? deriveAutoTitle(
-              this.responseSafety.sanitizeFreeformContent(userInput, {
-                secretWarning: 'Potential secret detected in session title',
-              }).content
-            )
-          : ''
+
+      const isChannelAttachmentOnly =
+        this.task.source === 'channel' &&
+        isExternalChannelMsg &&
+        rawUserInput.trim().length === 0 &&
+        (hasChannelAttachmentIds || hasAttachmentIngestErrors)
+
+      // Issue #1640 (X9/X10): hydrate active retained channel attachments BEFORE
+      // `startTurn()` transitions `sessions.state` to `'processing'` so a fresh
+      // turn never resurrects already-expired attachments (`expires_at < now`)
+      // that have not yet been swept, while mid-turn reads and `resumeAfterApproval()`
+      // still honor the `sessions.state = 'processing'` pin (`R36`, `R87`).
+      if (isExternalChannelMsg && this.resolvedLinkedUserId) {
+        this.hydratedChannelAttachments = await withAbort(
+          () =>
+            hydrateActiveChannelAttachments({
+              conversationStore: this.deps.conversationManager.getStore(),
+              sessionKey,
+              linkedUserId: this.resolvedLinkedUserId!,
+              currentTurnAttachmentIds: msg?.channelAttachmentIds,
+            }),
+          this.abortController.signal
+        )
+      }
+
+      const currentReceived = this.hydratedChannelAttachments.filter(item => item.isCurrentTurn)
+      const persistedUserInput = isChannelAttachmentOnly
+        ? attachmentOnlyUserInputMarker(currentReceived.length)
+        : rawUserInput
+
+      // Auto-title (spec 15): derive the title from the first turn's non-empty
+      // text. #1640 R32 / X114: on external channels only, where attachment-only
+      // turns exist, a later non-empty text turn titles a session whose
+      // `conversation.title == null`. Attachment-only turns never derive a title.
+      const shouldDeriveTitle =
+        !isChannelAttachmentOnly &&
+        rawUserInput.trim().length > 0 &&
+        (this.conversation.turns.length === 0 ||
+          (isExternalChannelMsg && this.conversation.title == null))
+      const derivedTitle = shouldDeriveTitle
+        ? deriveAutoTitle(
+            this.responseSafety.sanitizeFreeformContent(rawUserInput, {
+              secretWarning: 'Potential secret detected in session title',
+            }).content
+          )
+        : ''
       // Empty first input (or whitespace-only) → no title; let the client keep
       // its placeholder rather than persisting an empty string via COALESCE.
       const autoTitle = derivedTitle.length > 0 ? derivedTitle : undefined
@@ -581,7 +801,7 @@ export class TaskExecutor {
       // run()'s catch as a clean task failure.
       await this.deps.conversationManager.startTurn(
         this.conversation,
-        userInput,
+        persistedUserInput,
         this.taskId,
         this.task.traceContext ?? null,
         autoTitle
@@ -598,9 +818,21 @@ export class TaskExecutor {
 
       await withAbort(() => this.prepareChannelWorkflowCallerContext(), this.abortController.signal)
       this.enqueueGovernedRunEvent('run_start', `task:${this.taskId}:start`)
-      if (this.workflowAccessDeniedResponse && looksLikeWorkflowAccessRequest(userInput)) {
+      if (this.workflowAccessDeniedResponse && looksLikeWorkflowAccessRequest(rawUserInput)) {
         this.logProviderWorkflowAccessDenied('request')
         await this.completeWithStaticResponse(this.workflowAccessDeniedResponse)
+        return
+      }
+
+      // Issue #1640 (X9): deterministic early exit for attachment-only channel
+      // turns — ZERO LLM calls, ZERO tool executions.
+      if (isChannelAttachmentOnly) {
+        const confirmation = buildAttachmentOnlyConfirmationReply({
+          received: currentReceived,
+          ingestErrors: msg?.attachmentIngestErrors,
+          priorImagePixelLimit: CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS,
+        })
+        await this.completeWithStaticResponse(confirmation)
         return
       }
 
@@ -644,6 +876,13 @@ export class TaskExecutor {
         logger.info({ taskId: this.taskId }, 'Task cancelled')
       }
     } catch (error) {
+      if (this.identityAbortReason !== null) {
+        logger.info(
+          { taskId: this.taskId, reason: this.identityAbortReason },
+          'Task unwound cleanly after channel identity abort'
+        )
+        return
+      }
       if (
         this.abortController.signal.aborted &&
         !(this.abortController.signal.reason instanceof TaskLimitError)
@@ -674,7 +913,7 @@ export class TaskExecutor {
         'Task failed'
       )
       this.state = 'failed'
-      if (error instanceof TaskLimitError && this.completedAttachments.length > 0) {
+      if (endsAtTurnLimit(error) && this.completedAttachments.length > 0) {
         this.deps.onFail(this.task, taskError, [...this.completedAttachments])
       } else {
         this.deps.onFail(this.task, taskError)
@@ -690,7 +929,15 @@ export class TaskExecutor {
   /**
    * Resume execution after approval was granted.
    */
-  async resumeAfterApproval(alwaysApprove: boolean, userId?: string): Promise<void> {
+  async resumeAfterApproval(
+    alwaysApprove: boolean,
+    userId?: string,
+    shell?: {
+      shellAction?: ShellAction
+      effectiveMode: ApprovalMode
+      surface: 'desktop' | 'channel'
+    }
+  ): Promise<void> {
     if (this.state !== 'waiting_approval' || !this.conversation) {
       throw new Error(`Cannot resume: executor state is ${this.state}`)
     }
@@ -732,7 +979,7 @@ export class TaskExecutor {
         this.legacyApprovalBudget = false
         return
       }
-      await this.deps.conversationManager.approve(this.conversation, alwaysApprove, userId)
+      await this.deps.conversationManager.approve(this.conversation, alwaysApprove, userId, shell)
       if (approvalBeforeResolution?.tool_call_id) {
         this.approvedToolCorrelation = {
           toolCallId: approvalBeforeResolution.tool_call_id,
@@ -740,6 +987,30 @@ export class TaskExecutor {
         }
       }
       this.currentTurnToolNames.clear()
+
+      // Issue #1640 (X10/X11, R38/R87): hydrate active retained channel attachments
+      // after `approve()` sets `sessions.state = 'processing'` so resumed
+      // `clerum__attachment_read` / `clerum__document_read` / `clerum__gfs_save_attachment`
+      // tools see retained attachments on both warm and cold restarts.
+      const resumeMsg = this.task.sourceMessage
+      if (
+        this.task.source !== 'cron' &&
+        resumeMsg &&
+        isExternalChannelType(resumeMsg.channelType) &&
+        this.resolvedLinkedUserId &&
+        this.sessionKey
+      ) {
+        this.hydratedChannelAttachments = await withAbort(
+          () =>
+            hydrateActiveChannelAttachments({
+              conversationStore: this.deps.conversationManager.getStore(),
+              sessionKey: this.sessionKey!,
+              linkedUserId: this.resolvedLinkedUserId!,
+              currentTurnAttachmentIds: resumeMsg.channelAttachmentIds,
+            }),
+          this.abortController.signal
+        )
+      }
 
       const approval = this.conversation.pending_approval
 
@@ -868,11 +1139,12 @@ export class TaskExecutor {
         resolvedCompletedResults
       )
       // The frozen request: its messages plus the batch results before this call.
+      // The result gets the same post_tool_use redaction as a call the loop admits.
       const toolResult = await executeSingleTool(
         suspendedCall,
         loopConfig,
         undefined,
-        undefined,
+        approvedToolResultTransform(suspendedCall, loopConfig),
         requestImageUsage(approval.context_snapshot, batchResults)
       )
       collectToolAttachments([toolResult], this.completedAttachments)
@@ -997,6 +1269,13 @@ export class TaskExecutor {
         logger.info({ taskId: this.taskId }, 'Task cancelled')
       }
     } catch (error) {
+      if (this.identityAbortReason !== null) {
+        logger.info(
+          { taskId: this.taskId, reason: this.identityAbortReason },
+          'Task unwound cleanly after channel identity abort'
+        )
+        return
+      }
       if (
         this.legacyApprovalBudget &&
         !this.abortController.signal.aborted &&
@@ -1042,7 +1321,7 @@ export class TaskExecutor {
         'Resume failed'
       )
       this.state = 'failed'
-      if (error instanceof TaskLimitError && this.completedAttachments.length > 0) {
+      if (endsAtTurnLimit(error) && this.completedAttachments.length > 0) {
         this.deps.onFail(this.task, taskError, [...this.completedAttachments])
       } else {
         this.deps.onFail(this.task, taskError)
@@ -1328,27 +1607,67 @@ export class TaskExecutor {
           contentParts: sourceMessageAttachments,
         }
       }
+    } else if (lastMessage?.role === 'user' && this.hydratedChannelAttachments.length > 0) {
+      const channelImageParts = await this.buildChannelRetainedImageContentParts(
+        lastMessage.content
+      )
+      if (channelImageParts) {
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          content: textContentFromParts(channelImageParts.parts),
+          contentParts: channelImageParts.parts,
+          ...(channelImageParts.hasImageParts ? { imageOrigin: 'channel_retained' as const } : {}),
+        }
+      }
     }
     // T2.2 — when the prompt cache is on, the volatile per-turn metadata
     // (date, channel, sender, cron) moves out of the (now byte-stable) system
     // prompt and into a `<turn-context>` block prepended to the LAST user
     // message of the turn. Only the first user message of the turn gets it;
     // `tool` messages keep their content untouched.
-    // #666 — the block is also the only carrier of the `attached_file` and
-    // `referenced_file` lines, so a message with file attachments or resolved
-    // file references gets it with the cache off too; the attachment
-    // condition also registers `clerum__attachment_read`.
+    // #666 / #1640 — the block is also the only carrier of the `attached_file`,
+    // `retained_file`, `attached_image`, `retained_image`, `referenced_file`,
+    // and `referenced_folder` lines, so a message with file attachments,
+    // retained channel attachments, or resolved file/location references gets
+    // it with the cache off too.
     const hasFileAttachments =
       this.task.sourceMessage?.attachments?.some(attachment => attachment.kind === 'file') === true
+    const hasChannelAttachments = this.hydratedChannelAttachments.length > 0
     const hasFileReferences = (this.task.sourceMessage?.fileReferenceResolutions?.length ?? 0) > 0
+    const hasLocationReferences =
+      (this.task.sourceMessage?.locationReferenceResolutions?.length ?? 0) > 0
     const promptAssemblyStart = Date.now()
     const loopConfig = await withAbort(() => this.buildLoopConfig(), this.abortController.signal)
     const promptAssemblyMs = Date.now() - promptAssemblyStart
     // The save instruction follows the registry that was actually built, so it
     // appears exactly when the model can call the tool.
     const saveAvailable = loopConfig.toolRegistry.get(GFS_SAVE_ATTACHMENT_TOOL) !== null
-    if (appConfig.promptCacheEnabled || hasFileAttachments || hasFileReferences || saveAvailable) {
-      this.prependTurnContextBlock(messages, saveAvailable)
+    // The folder instruction follows the same registry: a Host with gfs.read
+    // and no gfs.write resolves the folder but has no tool that writes into it.
+    const folderTools: TurnContextFolderTools = {
+      write: FOLDER_WRITE_TOOLS.some(name => loopConfig.toolRegistry.get(name) !== null),
+      list: loopConfig.toolRegistry.get(GFS_LIST_TOOL) !== null,
+    }
+    const gfsTools = GFS_TOOL_NAMES.some(name => loopConfig.toolRegistry.get(name) !== null)
+    const gfsStatLinkLookup =
+      loopConfig.toolRegistry.get(GFS_STAT_TOOL) !== null &&
+      [...GFS_TOOLS_WITHOUT_WEB_LINKS].some(name => loopConfig.toolRegistry.get(name) !== null)
+    // With a profile-ui base and GFS tools, the block carries the EvenDrive
+    // link instruction even when the turn holds nothing else. Reference lines
+    // that carry a link already bring the block through the reference checks.
+    if (
+      appConfig.promptCacheEnabled ||
+      hasFileAttachments ||
+      hasChannelAttachments ||
+      hasFileReferences ||
+      hasLocationReferences ||
+      saveAvailable ||
+      (appConfig.profileUiBaseUrl && gfsTools)
+    ) {
+      this.prependTurnContextBlock(messages, saveAvailable, folderTools, {
+        gfsTools,
+        gfsStatLinkLookup,
+      })
     }
     if (this.turnTiming) {
       // buildLoopConfig assembles the tool registry (MCP schemas) and the
@@ -1370,10 +1689,20 @@ export class TaskExecutor {
    * no human user text we inject a synthetic `<cron task>` placeholder so the
    * wire shape stays consistent (P1-004 §5.5).
    */
-  private prependTurnContextBlock(messages: ChatMessage[], saveAvailable: boolean): void {
+  private prependTurnContextBlock(
+    messages: ChatMessage[],
+    saveAvailable: boolean,
+    folderTools: TurnContextFolderTools,
+    gfs: { gfsTools: boolean; gfsStatLinkLookup: boolean }
+  ): void {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
       if (m.role !== 'user') continue
+      const attachedFiles = [
+        ...attachedFilesForTurnContext(this.task.sourceMessage?.attachments),
+        ...turnContextFilesFromHydrated(this.hydratedChannelAttachments),
+      ]
+      const channelImages = turnContextImagesFromHydrated(this.hydratedChannelAttachments)
       const block = buildTurnContextBlock({
         date: new Date(),
         channel: {
@@ -1386,14 +1715,22 @@ export class TaskExecutor {
               scheduledFor: new Date().toISOString(),
             }
           : undefined,
-        attachedFiles: attachedFilesForTurnContext(this.task.sourceMessage?.attachments),
+        attachedFiles,
+        channelImages,
+        attachmentIngestErrors: this.task.sourceMessage?.attachmentIngestErrors,
         attachmentSave: saveAvailable
           ? { images: attachedImagesForTurnContext(this.task.sourceMessage?.attachments) }
           : undefined,
         referencedFiles: referencedFilesForTurnContext(
           this.task.sourceMessage?.fileReferenceResolutions
         ),
+        referencedFolders: referencedFoldersForTurnContext(
+          this.task.sourceMessage?.locationReferenceResolutions
+        ),
+        folderTools,
         preparedGfsFiles: this.preparedGfsFiles,
+        profileUiBaseUrl: appConfig.profileUiBaseUrl,
+        ...gfs,
       })
       const isCron = this.task.cronJobId !== undefined
       if (m.contentParts && m.contentParts.length > 0) {
@@ -1457,6 +1794,15 @@ export class TaskExecutor {
             timestamp: new Date(),
           })
         }
+        // Issue #1640 (R79/R85): suppress completion persistence and response
+        // disclosure if an identity abort fired while the loop was finishing.
+        if (this.identityAbortReason !== null) {
+          logger.info(
+            { taskId: this.taskId, reason: this.identityAbortReason },
+            'Suppressing response commit and disclosure after channel identity abort'
+          )
+          break
+        }
         // D3 — awaited durability barrier: the turn must be durable BEFORE the
         // client ACK (responseCallback). On a rejected write, follow the
         // need_approval pattern below: fail the turn and rethrow so run()'s
@@ -1467,8 +1813,13 @@ export class TaskExecutor {
         try {
           await this.deps.conversationManager.completeTurn(this.conversation!, content)
         } catch (err) {
-          await this.deps.conversationManager.failTurn(this.conversation!)
+          if (this.identityAbortReason === null) {
+            await this.deps.conversationManager.failTurn(this.conversation!)
+          }
           throw err
+        }
+        if (this.identityAbortReason !== null) {
+          break
         }
         if (this.task.responseCallback) {
           await this.task.responseCallback({
@@ -1482,6 +1833,13 @@ export class TaskExecutor {
       }
 
       case 'need_approval': {
+        if (this.identityAbortReason !== null) {
+          logger.info(
+            { taskId: this.taskId, reason: this.identityAbortReason },
+            'Suppressing approval suspension after channel identity abort'
+          )
+          break
+        }
         // C15/C16 — every pause (first, legacy re-pause, connect re-pause)
         // funnels through here, so the turn's attachment read ledger is stamped
         // inside the existing `task_budget` JSON column. Compaction cannot
@@ -1491,10 +1849,13 @@ export class TaskExecutor {
           ...this.executionBudget.pause(),
           attachmentReadLedger,
         }
-        // #666 R4-M2 — persist the sanitized source message so a cold restart
-        // rebuilds the file-reference pins and attachment metadata. The inline
-        // bytes (dataBase64) never persist.
-        result.approval.sourceMessage = sourceMessageForResume(this.task.sourceMessage)
+        // #666 R4-M2 / #1640 X11 — persist the sanitized source message
+        // (including linkedUserId, allowlisted providerIdentity, and
+        // channelAttachmentIds) so warm/cold resume can verify live identity
+        // and load retained bytes from ChannelAttachmentStore.
+        result.approval.sourceMessage = sourceMessageForResume(this.task.sourceMessage, {
+          linkedUserId: this.resolvedLinkedUserId,
+        })
         // Durable write FIRST: under sqlite/dual the suspend can reject. We
         // must not tell the client "suspended" (SSE) or register the approval
         // before the durable state lands — otherwise a rejected write leaves a
@@ -1507,9 +1868,16 @@ export class TaskExecutor {
             result.approval
           )
         } catch (err) {
-          if (!result.approval.replaces_request_id)
+          if (!result.approval.replaces_request_id && this.identityAbortReason === null)
             await this.deps.conversationManager.failTurn(this.conversation!)
           throw err
+        }
+        if (this.identityAbortReason !== null) {
+          logger.info(
+            { taskId: this.taskId, reason: this.identityAbortReason },
+            'Suppressing approval registration after channel identity abort'
+          )
+          break
         }
         if (result.approval.replaces_request_id) this.legacyApprovalBudget = false
         const reporter = progressReporterRegistry.get(this.taskId)
@@ -1517,13 +1885,19 @@ export class TaskExecutor {
           // U5 — carry the reason (+ mcpServerName for connect_required)
           // so the desktop distinguishes an OAuth-consent suspension from the
           // default HITL gate. Absent reason → 'approval_required' (back-compat).
+          const wire = pendingApprovalWireFields(result.approval)
+          const capturedDisplayName =
+            this.task.source === 'channel' && this.task.sourceMessage?.channelType === 'rpc'
+              ? pendingApprovalDisplayNameOverride(result.approval)
+              : undefined
           reporter.emitSuspended(
-            getDisplayName(result.approval.tool_name),
+            capturedDisplayName ?? getDisplayName(result.approval.tool_name),
             result.approval.request_id,
             {
               reason: result.approval.reason ?? 'approval_required',
               mcpServerName: result.approval.mcpServerName,
-              alwaysApproveAllowed: pendingApprovalWireFields(result.approval).alwaysApproveAllowed,
+              alwaysApproveAllowed: wire.alwaysApproveAllowed,
+              shellCard: wire.shellCard,
               toolName: result.approval.tool_name,
               parameters: result.approval.parameters,
             }
@@ -1535,6 +1909,17 @@ export class TaskExecutor {
       }
 
       case 'cancelled': {
+        // Issue #1640 (X11, R85): identity-abort MUST skip `cancelTurn` /
+        // `persistTurnCancel` so `state = 'idle'` is NEVER written back onto
+        // an ended session (avoiding resurrection or UNIQUE collision against
+        // User B's fresh session).
+        if (this.identityAbortReason !== null) {
+          logger.info(
+            { taskId: this.taskId, reason: this.identityAbortReason },
+            'Task cancelled for channel identity change; skipping cancelTurn'
+          )
+          break
+        }
         // Release the conversation turn lock AND scrub the cancelled user_input from
         // LLM history so it does not leak into the next turn (BUG-9).
         // cancelTurn sets a synthetic assistant response on the current turn so that
@@ -1564,6 +1949,115 @@ export class TaskExecutor {
     }
   }
 
+  /**
+   * Issue #1640 (X10, R76/R78/R88) — pre-session fail-closed completion helper.
+   * Delivers a static response and terminal progress event WITHOUT calling
+   * `getOrCreate`, `startTurn`, `completeTurn`, or touching SQLite `sessions`,
+   * `messages`, or `messages_fts`.
+   */
+  private async completeWithoutSession(rawContent: string): Promise<void> {
+    this.abortController.signal.throwIfAborted()
+    this.executionBudget.assertTime()
+    this.ensureProgressReporter()
+    const sanitized = this.responseSafety.sanitizeAssistantResponse(rawContent)
+    const content = sanitized.content
+    this.executionBudget.pause()
+    this.task.result = {
+      response: content,
+      model: this.deps.modelName,
+      toolsUsed: [],
+    }
+    if (this.task.responseCallback) {
+      await this.task.responseCallback({ response: content })
+    }
+    this.state = 'completed'
+    logger.info({ taskId: this.taskId }, 'Completed without session')
+    this.deps.onComplete(this.task)
+  }
+
+  private async resolveExternalChannelPreSessionIdentity(
+    msg: IncomingMessage,
+    sessionKey: string
+  ): Promise<
+    | { kind: 'proceed' }
+    | { kind: 'complete_without_session'; content: string }
+    | { kind: 'transient_error' }
+  > {
+    if (!msg.providerIdentity) {
+      this.setProviderWorkflowAccessDenied(msg, 'missing_provider_identity')
+      if ((msg.channelAttachmentIds?.length ?? 0) > 0) {
+        this.logProviderWorkflowAccessDenied('request')
+        return { kind: 'complete_without_session', content: this.workflowAccessDeniedResponse! }
+      }
+      return { kind: 'proceed' }
+    }
+
+    const resolveCaller =
+      this.deps.resolveChannelCallerContext ??
+      ((message: IncomingMessage, traceContext?: TraceContextV1 | null) =>
+        resolveProviderWorkflowCallerContext(message, key => process.env[key], traceContext))
+
+    let context: WorkflowCallerContext | null
+    try {
+      context = await resolveCaller(msg, this.task.traceContext)
+    } catch (error) {
+      const detailed = classifyAuthorizationFailureDetailed(error)
+      if (detailed === 'account_unresolved' || detailed === 'channel_access_denied') {
+        this.setProviderWorkflowAccessDenied(msg, 'unverified_provider_identity')
+        this.logProviderWorkflowAccessDenied('request')
+        return { kind: 'complete_without_session', content: this.workflowAccessDeniedResponse! }
+      }
+      logResolveFailure(detailed, msg.providerIdentity, {
+        fields: { taskId: this.taskId, err: error },
+        message: 'Transient error resolving external channel identity before session load',
+      })
+      return { kind: 'transient_error' }
+    }
+
+    const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
+    if (!liveLinkedUserId) {
+      this.setProviderWorkflowAccessDenied(msg, 'unverified_provider_identity')
+      const existingSession = await this.deps.conversationManager.getSessionByKeyAsync(sessionKey)
+      const strictUnresolved =
+        Boolean(this.task.admittedLinkedUserId?.trim() || msg.admittedLinkedUserId?.trim()) ||
+        (msg.channelAttachmentIds?.length ?? 0) > 0 ||
+        (msg.attachmentIngestErrors?.length ?? 0) > 0 ||
+        this.deps.channelAttachmentStore !== undefined ||
+        Boolean(existingSession?.linked_user_id)
+      if (strictUnresolved) {
+        this.logProviderWorkflowAccessDenied('request')
+        return { kind: 'complete_without_session', content: this.workflowAccessDeniedResponse! }
+      }
+      return { kind: 'proceed' }
+    }
+
+    this.workflowAccessDeniedResponse = null
+    this.workflowAccessDeniedReason = null
+    this.workflowCallerContextOverride = context
+
+    // R88: verify queued task's admitted linkedUserId still matches live identity.
+    const admittedLinkedUserId =
+      this.task.admittedLinkedUserId?.trim() || msg.admittedLinkedUserId?.trim() || undefined
+    if (admittedLinkedUserId && liveLinkedUserId !== admittedLinkedUserId) {
+      logger.warn(
+        { taskId: this.taskId, sessionKey },
+        'Queued task linked user no longer matches live channel identity; failing closed without session'
+      )
+      return {
+        kind: 'complete_without_session',
+        content:
+          'Your channel account link changed while this message was queued. Please resend your message.',
+      }
+    }
+
+    // The session stays keyed by sender and CommunicationChannel, and the
+    // workspace and GFS caller root by (sender, medium) (an owner decision): a
+    // linked-id change neither rotates the session nor moves the workspace.
+    // The verified id scopes linked data (attachments, search).
+    this.resolvedLinkedUserId = liveLinkedUserId
+    return { kind: 'proceed' }
+  }
+
   private async completeWithStaticResponse(rawContent: string): Promise<void> {
     this.abortController.signal.throwIfAborted()
     this.executionBudget.assertTime()
@@ -1583,14 +2077,18 @@ export class TaskExecutor {
       })
     }
     // D3 — same barrier-before-ACK contract as handleLoopResult 'response'.
+    if (this.identityAbortReason !== null) return
     this.executionBudget.assertTime()
     this.executionBudget.pause()
     try {
       await this.deps.conversationManager.completeTurn(this.conversation!, content)
     } catch (err) {
-      await this.deps.conversationManager.failTurn(this.conversation!)
+      if (this.identityAbortReason === null) {
+        await this.deps.conversationManager.failTurn(this.conversation!)
+      }
       throw err
     }
+    if (this.identityAbortReason !== null) return
     this.task.result = {
       response: content,
       model: this.deps.modelName,
@@ -1735,7 +2233,13 @@ export class TaskExecutor {
       }
     }
 
-    const { registry, loopController, bridge, discoverableNatives } = await this.buildToolRegistry()
+    const {
+      registry,
+      loopController,
+      bridge,
+      discoverableNatives,
+      nativeNames = new Set<string>(),
+    } = await this.buildToolRegistry()
     const applicableToolCounters = registry
       .listDefinitions()
       .some(tool => tool.name === 'clerum__attachment_read')
@@ -1855,6 +2359,7 @@ export class TaskExecutor {
       // surrounding code already accesses `this.conversation!`.
       conversation: this.conversation!,
       loopController,
+      isVerifiedInternalTool: toolName => nativeNames.has(toolName),
       contextManager,
       progressReporter,
       maxIterations: this.executionBudget.remainingIterations,
@@ -1862,6 +2367,12 @@ export class TaskExecutor {
       toolProgressInterval: appConfig.nativeTool.toolProgressInterval,
     })
     loopConfig.abortSignal = this.abortController.signal
+    loopConfig.providerName = this.deps.llmProvider.getProviderType()
+    // Only a wrapped port reports the served pair's model, so only then may the
+    // provider come from the engine.
+    if (effectiveLlmPort !== llmPort) {
+      loopConfig.servedProviderName = () => this.deps.failover?.engine.servedBy()?.provider
+    }
     loopConfig.visualInput = {
       budget: this.executionBudget.visualInputs,
       resolveCapability: signal =>
@@ -1878,12 +2389,21 @@ export class TaskExecutor {
     loopConfig.guardrails = buildToolLaneGuardrail(this.deps.guardrailsConfig)
     // §6.3: a run with no human to answer an approval must fail safe to deny.
     loopConfig.executionMode = executionModeForSource(this.task.source)
+    if (appConfig.enableApproval && this.task.source !== 'cron') {
+      loopConfig.approvalMode = this.approvalModeInputs(conversation)
+    }
     loopConfig.skipContextManager =
       opts?.skipContextManager ?? this.conversation?.pending_approval !== undefined
     // T1.5 — pass the storage + taskId down so `executeSingleTool` can persist
     // oversized outputs and stamp `spillover_ref` on the result.
     loopConfig.spilloverStorage = this.deps.spilloverStorage
     loopConfig.taskId = this.taskId
+    if (this.resolvedLinkedUserId) {
+      loopConfig.spilloverScope = {
+        linkedUserId: this.resolvedLinkedUserId,
+        sessionKey: this.sessionKey ?? null,
+      }
+    }
     // C15/C16 — the exact synchronous measurement the bounded native readers
     // use for a result: the full tool message (framing + the larger applicable
     // provider/BPE estimate), never a content-only shortcut.
@@ -2130,10 +2650,11 @@ export class TaskExecutor {
    * - task.source = 'channel'  → source_kind = 'channel', sender + channel_type from sourceMessage
    * - task.source = 'cron'     → source_kind = 'cron', cron_job_id from task.cronJobId
    * - task.source = 'internal' → source_kind = 'desktop'
+   * - any other source         → source_kind = 'unknown'
    * Workflow-recipe LLM calls go through workflowService and are tagged
    * separately at that call site.
    */
-  private buildDefaultUsageContext(): UsageContext | undefined {
+  private buildDefaultUsageContext(): UsageContext {
     const t = this.task
     if (t.source === 'channel') {
       if (t.sourceMessage?.channelType === 'rpc') {
@@ -2268,6 +2789,9 @@ export class TaskExecutor {
         : '',
       memoryGuidance: hasMemoryTools ? MEMORY_GUIDANCE_TEXT : '',
     })
+    if (this.identityAbortReason !== null) {
+      return parts
+    }
     this.deps.promptCache.set(sessionKey, {
       parts,
       dailyLogSnapshot,
@@ -2343,6 +2867,98 @@ export class TaskExecutor {
     }
   }
 
+  private approvalSnapshot(): ApprovalConfigSnapshot {
+    return this.deps.approvalConfigProvider()
+  }
+
+  /** Live membership for clerum__gfs_download. Undefined means the set is empty. */
+  private liveApprovalTools(gfsWorkspace: unknown): ReadonlySet<string> | undefined {
+    const tools = this.approvalSnapshot().effective?.tools
+    if (
+      !gfsWorkspace ||
+      !appConfig.enableApproval ||
+      this.task.source !== 'channel' ||
+      tools?.shell_exec === false
+    ) {
+      return undefined
+    }
+    return new Set(['clerum__gfs_download'])
+  }
+
+  /**
+   * The model serving this turn. Failover's sticky pair wins; otherwise the
+   * Host primary that this task was built with.
+   */
+  private classifierCaller(): ShellClassifierCaller {
+    const dedicated = this.deps.shellClassifierProvider?.() ?? null
+    if (dedicated) return dedicated
+    const primaryProvider = this.deps.llmProvider.getProviderType()
+    const primaryModel = this.deps.modelName
+    const served = this.deps.failover?.engine.servedBy()
+    const pair = classifierServingPair({ primaryProvider, primaryModel, served })
+    if (!served?.fallback) {
+      return {
+        provider: this.deps.llmProvider,
+        providerType: pair.providerType,
+        modelName: pair.modelName,
+      }
+    }
+    const entry = this.deps.failover!.policy.fallbacks.find(
+      item => item.provider === served.provider
+    )
+    const built = entry
+      ? this.deps.failover!.buildProvider({ ...entry, model: served.model })
+      : null
+    if (!built) {
+      return { provider: this.deps.llmProvider, providerType: 'unknown', modelName: pair.modelName }
+    }
+    return { provider: built, providerType: built.getProviderType(), modelName: pair.modelName }
+  }
+
+  private approvalModeInputs(conversation: Conversation): ApprovalModeInputs {
+    return {
+      storedMode: () =>
+        requestedApprovalMode(conversation.channel_type ?? undefined, conversation.approval_mode),
+      ceiling: () =>
+        readModeCeiling(this.approvalSnapshot(), conversation.channel_type ?? undefined),
+      channelCap: () =>
+        readChannelCap(
+          this.approvalSnapshot(),
+          conversation.channel_type ?? undefined,
+          conversation.user_id
+        ),
+      channelType: () => conversation.channel_type ?? undefined,
+      statelessLifecycle: () => appConfig.statelessLifecycle,
+      classifierAvailable: args => {
+        const caller = this.classifierCaller()
+        return isClassifierAvailable(caller.providerType, caller.modelName, args)
+      },
+      approvalTools: () => this.approvalSnapshot().effective?.tools,
+      classify: (call, description) => {
+        const caller = this.classifierCaller()
+        // `setUsageReporter` sets the reporter and the static context
+        // together. Without both, usage reporting is not wired, and the call
+        // reports nothing rather than billing a placeholder Host.
+        const reporter = this.deps.usageReporter
+        const staticContext = this.deps.usageStaticContext
+        return classifyToolCall({
+          toolName: call.name,
+          description,
+          args: call.arguments,
+          provider: caller.provider,
+          providerType: caller.providerType,
+          modelName: caller.modelName,
+          taskSignal: this.abortController.signal,
+          usage:
+            reporter && staticContext
+              ? { reporter, context: this.buildDefaultUsageContext(), staticContext }
+              : undefined,
+          sessionLogId: approvalLogId(conversation.id),
+        })
+      },
+    }
+  }
+
   private async createToolRegistry(): Promise<TaskToolRegistry> {
     const workflowCallerContext =
       this.workflowCallerContextOverride === undefined
@@ -2380,6 +2996,21 @@ export class TaskExecutor {
           retentionOwnerId: this.taskId,
         })
       : false
+    const channelAttachments =
+      this.hydratedChannelAttachments.length > 0 &&
+      this.resolvedLinkedUserId &&
+      this.deps.channelAttachmentStore &&
+      this.sessionKey
+        ? {
+            attachments: metadataAttachmentsFromHydrated(this.hydratedChannelAttachments),
+            loadBytes: createRetainedAttachmentByteLoader({
+              channelAttachmentStore: this.deps.channelAttachmentStore,
+              conversationStore: this.deps.conversationManager.getStore(),
+              sessionKey: this.sessionKey,
+              linkedUserId: this.resolvedLinkedUserId,
+            }),
+          }
+        : undefined
     const nativeRegistry = new NativeToolRegistry(
       appConfig.nativeTool,
       this.conversation!.id,
@@ -2400,6 +3031,15 @@ export class TaskExecutor {
           this.deps.failover?.contextWindowForPair,
           appConfig.contextMaxTokens
         ),
+        ...(channelAttachments ? { channelAttachments } : {}),
+        ...(this.resolvedLinkedUserId
+          ? {
+              channelScope: {
+                linkedUserId: this.resolvedLinkedUserId,
+                sessionKey: this.sessionKey,
+              },
+            }
+          : {}),
       },
       this.deps.spilloverStorage,
       this.deps.sessionSearchService,
@@ -2461,7 +3101,9 @@ export class TaskExecutor {
     const approvalGate = approvalApplies
       ? new UnifiedApprovalGateController(
           compositeRegistry,
-          this.deps.approvalConfig,
+          interactiveApprovalApplies
+            ? () => this.approvalSnapshot().effective
+            : this.deps.approvalConfig,
           nativeRegistry,
           // Cron×stateless: forces HITL approval for cron_manage create/enable on
           // stateless hosts regardless of the per-tool approval override.
@@ -2473,20 +3115,23 @@ export class TaskExecutor {
           }
         )
       : null
+    const liveApprovalTools = interactiveApprovalApplies
+      ? () => this.liveApprovalTools(gfsWorkspace)
+      : gfsWorkspace &&
+          appConfig.enableApproval &&
+          this.task.source === 'channel' &&
+          this.deps.approvalConfig?.tools?.shell_exec !== false
+        ? new Set(['clerum__gfs_download'])
+        : undefined
     const innerController = approvalGate
       ? new ApprovalController(this.conversation!, approvalGate, {
           honorDenials: !cronManageGateApplies,
           toolRegistry: compositeRegistry,
-          liveApprovalTools:
-            gfsWorkspace &&
-            appConfig.enableApproval &&
-            this.task.source === 'channel' &&
-            this.deps.approvalConfig?.tools?.shell_exec !== false
-              ? new Set(['clerum__gfs_download'])
-              : undefined,
+          liveApprovalTools,
           // The same gate's forced approvals (stateless cron create/enable) run
           // before any stored approval, so none of them can cover such a call.
           forcedApprovalGate: approvalGate,
+          modeAware: interactiveApprovalApplies,
         })
       : new DefaultLoopController()
 
@@ -2541,6 +3186,7 @@ export class TaskExecutor {
         // Native `auto` only: MCP presentation is unchanged (no MCP decision on
         // this path) but the bridge serves natives and keeps MCP tools callable.
         bridge,
+        nativeNames,
       }
     }
 
@@ -2572,6 +3218,7 @@ export class TaskExecutor {
       loopController: withNativePresentation(loopController),
       discoverableNatives,
       bridge,
+      nativeNames,
     }
   }
 
@@ -2602,12 +3249,12 @@ export class TaskExecutor {
       return null
     }
 
+    const resolveCaller =
+      this.deps.resolveChannelCallerContext ??
+      ((m: IncomingMessage, traceContext?: TraceContextV1 | null) =>
+        resolveProviderWorkflowCallerContext(m, key => process.env[key], traceContext))
     try {
-      const context = await resolveProviderWorkflowCallerContext(
-        message,
-        key => process.env[key],
-        this.task.traceContext
-      )
+      const context = await resolveCaller(message, this.task.traceContext)
       if (context) {
         this.workflowAccessDeniedResponse = null
         this.workflowAccessDeniedReason = null
@@ -2615,10 +3262,10 @@ export class TaskExecutor {
         return context
       }
     } catch (error) {
-      logger.warn(
-        { taskId: this.taskId, err: error },
-        'Provider workflow identity resolution failed'
-      )
+      logResolveFailure(classifyAuthorizationFailureDetailed(error), message.providerIdentity, {
+        fields: { taskId: this.taskId, err: error },
+        message: 'Provider workflow identity resolution failed',
+      })
     }
     this.setProviderWorkflowAccessDenied(message, 'unverified_provider_identity')
     return null
@@ -2715,5 +3362,128 @@ export class TaskExecutor {
     // Reading sourceMessage again would overwrite text already assembled above.
     const userText = messageContent.trim() ? messageContent : 'User attached image(s).'
     return [{ type: 'text', text: userText }, ...imageParts]
+  }
+
+  /**
+   * Issue #1640 (X10/X12, R1-H2) — project the current-turn PNG/JPEG channel
+   * images plus the `CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS` most recent retained
+   * images into the last user message as `imageOrigin: 'channel_retained'`.
+   * Every listed image is joined to the model by its attachment id: an older
+   * retained image with valid framing is not loaded and gets one "not attached
+   * to this turn" notice that carries its id; every other listed image gets a
+   * `[Channel image id=... name=... follows]` label followed by exactly one
+   * part, the image or a notice. Only `visual_valid === 1` images whose PVC
+   * bytes pass SHA-256 verification become `type: 'image'` parts;
+   * framing-invalid (`visual_valid === 0`, inside or outside the pixel window)
+   * or integrity-failed images degrade to deterministic text notices before
+   * reaching provider dispatch.
+   */
+  private async buildChannelRetainedImageContentParts(
+    messageContent: string
+  ): Promise<{ parts: MessageContentPart[]; hasImageParts: boolean } | null> {
+    const allImageItems = this.hydratedChannelAttachments.filter(item => item.isImage)
+    if (allImageItems.length === 0) return null
+    // Hydration order is `created_at ASC, attachment_id ASC`, so the tail of the
+    // prior images is the newest. The loop below keeps that order, so the parts
+    // of one image stay together and the provider trim (oldest first) still
+    // demotes the oldest prior image first. A current-turn image sorts before
+    // prior ones only when its row is older than them (a turn that waited behind
+    // newer rows, see `hydrateActiveChannelAttachments`).
+    const keptPriorImages = new Set(
+      allImageItems.filter(item => !item.isCurrentTurn).slice(-CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+    )
+
+    // Same provenance identity as the Desktop path (`buildSourceMessageContentParts`):
+    // the channel's delivery id, or the task id when the source carries none. An id
+    // the shared contract does not accept fails its projection check; it is not
+    // rewritten here.
+    const messageId = this.task.sourceMessage?.messageId?.trim() || this.task.id
+    const bindSource = this.providerChainRequiresImageSourceIdentity()
+    const loader =
+      this.deps.channelAttachmentStore && this.resolvedLinkedUserId && this.sessionKey
+        ? createRetainedAttachmentByteLoader({
+            channelAttachmentStore: this.deps.channelAttachmentStore,
+            conversationStore: this.deps.conversationManager.getStore(),
+            sessionKey: this.sessionKey,
+            linkedUserId: this.resolvedLinkedUserId,
+          })
+        : null
+
+    const parts: MessageContentPart[] = [
+      {
+        type: 'text',
+        text: messageContent.trim() ? messageContent : 'User attached image(s).',
+      },
+    ]
+    let hasImageParts = false
+
+    for (const item of allImageItems) {
+      const mimeType: 'image/jpeg' | 'image/png' =
+        item.fileReference.class === 'png' ? 'image/png' : 'image/jpeg'
+      const idAndName = `id=${quotePromptValue(item.row.attachment_id)} name=${quotePromptValue(item.fileReference.name)}`
+      const inPixelWindow = item.isCurrentTurn || keptPriorImages.has(item)
+      if (!inPixelWindow && item.row.visual_valid === 1) {
+        // No bytes are read for an image outside the pixel window. A resent
+        // copy is a current-turn row, which is always inside it.
+        parts.push({
+          type: 'text',
+          text: `[Channel image ${idAndName} is not attached to this turn. The user can send it again together with their question.]`,
+        })
+        continue
+      }
+      // Every other listed image: its label first, then exactly one part.
+      parts.push({ type: 'text', text: `[Channel image ${idAndName} follows]` })
+      if (item.row.visual_valid !== 1) {
+        parts.push({
+          type: 'text',
+          text: buildChannelImageDemotionNotice(
+            {
+              type: 'image',
+              mimeType,
+              data: '',
+              filename: item.fileReference.name,
+            },
+            'image_framing_invalid'
+          ),
+        })
+        continue
+      }
+      if (!loader) {
+        parts.push({
+          type: 'text',
+          text: `[Channel image ${quotePromptValue(item.fileReference.name)} retained in storage could not be loaded because the channel attachment store is unavailable.]`,
+        })
+        continue
+      }
+      const loaded = await loader(item.row.attachment_id)
+      if (!loaded.ok) {
+        parts.push({
+          type: 'text',
+          text: `[Channel image ${quotePromptValue(item.fileReference.name)} could not be loaded from storage (${loaded.code}).]`,
+        })
+        continue
+      }
+      hasImageParts = true
+      parts.push({
+        type: 'image',
+        mimeType,
+        data: loaded.bytes.toString('base64'),
+        ...(item.row.width !== null ? { width: item.row.width } : {}),
+        ...(item.row.height !== null ? { height: item.row.height } : {}),
+        filename: item.fileReference.name,
+        visualValid: true,
+        ...(bindSource
+          ? {
+              source: {
+                kind: 'attachment' as const,
+                attachmentId: item.row.attachment_id,
+                messageId,
+              },
+            }
+          : {}),
+      })
+    }
+
+    return { parts, hasImageParts }
   }
 }

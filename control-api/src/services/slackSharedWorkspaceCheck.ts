@@ -1,0 +1,251 @@
+import { safeErrorLogMessage } from '../http/errorHandler.js'
+import type { K8sGateway } from '../k8s.js'
+import { rootLogger } from '../observability/logger.js'
+import { slackAuthTest } from './slackAuthTest.js'
+import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificationService.js'
+
+/**
+ * Slack bot identity and the startup report of the shared-workspace mention
+ * rule.
+ *
+ * Several of our Slack apps can sit in one Slack workspace. When they do, each
+ * of them receives every message of a channel they share, so every one of them
+ * must reply only when it is mentioned; otherwise one human message is answered
+ * by several bots. control-api does not refuse a save that breaks the rule: it
+ * reports the violations once at start, in the log. The workspace of a channel
+ * is the `team_id` Slack's `auth.test` returns for the channel's bot token, and
+ * its app is the bot `user_id` it returns: channels that share one bot token
+ * are one app and do not break the rule against each other. The
+ * stored `slackSettings.workspaceId` is not used for this rule: it is filled in
+ * only after a conversation is verified, and it can be absent or stale.
+ */
+
+export const slackSharedWorkspaceLogger = rootLogger.child({ module: 'slack-shared-workspace' })
+const log = slackSharedWorkspaceLogger
+
+type CommunicationChannel = {
+  metadata?: { name?: string; namespace?: string }
+  spec?: Record<string, unknown>
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function isNotFound(err: unknown): boolean {
+  const e = err as {
+    statusCode?: number
+    code?: number
+    httpStatus?: number
+    response?: { statusCode?: number; status?: number }
+  }
+  return (
+    (e?.statusCode ??
+      e?.httpStatus ??
+      e?.code ??
+      e?.response?.statusCode ??
+      e?.response?.status) === 404
+  )
+}
+
+/**
+ * The `slack-bot-token` of a stored channel's credentials Secret, for the
+ * startup report. Null when there is no Secret name, the Secret does not
+ * exist, or it holds no token; the report then counts the channel as
+ * unreadable with `slack_bot_token_missing`. Any other read failure is thrown.
+ */
+async function readSlackBotToken(
+  gateway: K8sGateway,
+  secretName: string | null,
+  namespace: string
+): Promise<string | null> {
+  if (!secretName) return null
+  let secret: { data?: Record<string, string> }
+  try {
+    secret = (await gateway.getSecret(secretName, namespace)) as typeof secret
+  } catch (err) {
+    if (isNotFound(err)) return null
+    throw err
+  }
+  const encoded = secret.data?.['slack-bot-token']
+  if (!encoded) return null
+  return nonEmptyString(Buffer.from(encoded, 'base64').toString('utf8'))
+}
+
+function credentialsSecretRefName(spec: Record<string, unknown> | undefined): string | null {
+  return nonEmptyString(recordValue(spec?.credentialsSecretRef)?.name)
+}
+
+function repliesOnlyWhenMentioned(spec: Record<string, unknown> | undefined): boolean {
+  return recordValue(spec?.slackSettings)?.replyOnlyWhenMentioned === true
+}
+
+function isSlackChannel(spec: Record<string, unknown> | undefined): boolean {
+  return hasSlackProviderEnabled({ spec } as Parameters<typeof hasSlackProviderEnabled>[0])
+}
+
+type SlackChannel = { ref: string; name: string; namespace: string; spec: Record<string, unknown> }
+
+/** The Slack channels of a CommunicationChannel list, in every namespace. */
+function slackChannelsOf(channels: unknown[]): SlackChannel[] {
+  const slack: SlackChannel[] = []
+  for (const raw of channels) {
+    const channel = raw as CommunicationChannel
+    const name = nonEmptyString(channel.metadata?.name)
+    const namespace = nonEmptyString(channel.metadata?.namespace)
+    if (!name || !namespace || !isSlackChannel(channel.spec)) continue
+    slack.push({ ref: `${namespace}/${name}`, name, namespace, spec: channel.spec ?? {} })
+  }
+  return slack
+}
+
+/**
+ * The workspace of a channel's bot token and the bot user it authenticates
+ * as. The user id identifies the Slack app: channels that share one bot token
+ * are one app.
+ */
+type ChannelWorkspace =
+  | { ok: true; teamId: string; userId: string }
+  | { ok: false; providerError: string }
+
+async function workspaceOfToken(botToken: string | null): Promise<ChannelWorkspace> {
+  if (!botToken) return { ok: false, providerError: 'slack_bot_token_missing' }
+  const result = await slackAuthTest(botToken)
+  if (!result.ok) return result
+  if (!result.teamId) return { ok: false, providerError: 'missing_team_id' }
+  if (!result.userId) return { ok: false, providerError: 'missing_user_id' }
+  return { ok: true, teamId: result.teamId, userId: result.userId }
+}
+
+async function workspaceOfStoredChannel(
+  gateway: K8sGateway,
+  channel: { namespace: string; spec: Record<string, unknown> }
+): Promise<ChannelWorkspace> {
+  const token = await readSlackBotToken(
+    gateway,
+    credentialsSecretRefName(channel.spec),
+    channel.namespace
+  )
+  return workspaceOfToken(token)
+}
+
+function storedWorkspaceId(spec: Record<string, unknown>): string | null {
+  const settingsWorkspace = nonEmptyString(recordValue(spec.slackSettings)?.workspaceId)
+  if (settingsWorkspace) return settingsWorkspace
+  for (const group of Array.isArray(spec.slack) ? spec.slack : []) {
+    const workspaceId = nonEmptyString(recordValue(group)?.workspaceId)
+    if (workspaceId) return workspaceId
+  }
+  return null
+}
+
+/**
+ * Startup report of the shared-workspace mention rule on the stored state,
+ * over every workspace. It only writes log lines and never rejects: start it
+ * without awaiting it. `auth.test` runs only when some Slack channel does not
+ * reply only when mentioned, once per Slack channel. No line carries a token.
+ */
+export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): Promise<void> {
+  let channels: unknown[]
+  try {
+    channels = await gateway.listResource('communicationchannels', '*')
+  } catch (err) {
+    log.error(
+      { event: 'slack_shared_workspace_startup_list_failed', err: safeErrorLogMessage(err) },
+      'Slack shared-workspace check skipped: listing CommunicationChannels failed'
+    )
+    return
+  }
+  const slackChannels = slackChannelsOf(channels)
+  let unreadableChannels = 0
+  let violatingChannels = 0
+  let workspaceMismatches = 0
+
+  if (slackChannels.some(channel => !repliesOnlyWhenMentioned(channel.spec))) {
+    const byWorkspace = new Map<string, Array<{ channel: SlackChannel; userId: string }>>()
+    for (const channel of slackChannels) {
+      let workspace: ChannelWorkspace
+      try {
+        workspace = await workspaceOfStoredChannel(gateway, channel)
+      } catch (err) {
+        unreadableChannels += 1
+        log.error(
+          {
+            event: 'slack_shared_workspace_startup_channel_unreadable',
+            channel: channel.ref,
+            err: safeErrorLogMessage(err),
+          },
+          'Slack shared-workspace check could not read the workspace of a channel'
+        )
+        continue
+      }
+      if (!workspace.ok) {
+        unreadableChannels += 1
+        log.error(
+          {
+            event: 'slack_shared_workspace_startup_auth_test_failed',
+            channel: channel.ref,
+            providerError: workspace.providerError,
+          },
+          'Slack shared-workspace check could not read the workspace of a channel'
+        )
+        continue
+      }
+      const stored = storedWorkspaceId(channel.spec)
+      if (stored && stored !== workspace.teamId) {
+        workspaceMismatches += 1
+        log.error(
+          {
+            event: 'slack_shared_workspace_startup_workspace_mismatch',
+            channel: channel.ref,
+            storedWorkspaceId: stored,
+            workspace: workspace.teamId,
+          },
+          'Slack channel stores another workspace than its bot token belongs to'
+        )
+      }
+      byWorkspace.set(workspace.teamId, [
+        ...(byWorkspace.get(workspace.teamId) ?? []),
+        { channel, userId: workspace.userId },
+      ])
+    }
+    for (const [workspace, members] of byWorkspace) {
+      // Channels of one Slack app (one bot user) do not break the rule
+      // against each other: only another app in the workspace does.
+      if (new Set(members.map(member => member.userId)).size < 2) continue
+      for (const { channel, userId } of members) {
+        if (repliesOnlyWhenMentioned(channel.spec)) continue
+        violatingChannels += 1
+        log.error(
+          {
+            event: 'slack_shared_workspace_violation',
+            name: channel.name,
+            namespace: channel.namespace,
+            workspace,
+            conflictingChannels: members
+              .filter(peer => peer.userId !== userId)
+              .map(peer => peer.channel.ref),
+          },
+          'Slack channel shares its workspace with another Slack app but does not reply only when mentioned'
+        )
+      }
+    }
+  }
+
+  log.info(
+    {
+      event: 'slack_shared_workspace_startup_check',
+      slackChannels: slackChannels.length,
+      unreadableChannels,
+      violatingChannels,
+      workspaceMismatches,
+    },
+    'Slack shared-workspace check finished'
+  )
+}

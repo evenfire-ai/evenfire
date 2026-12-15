@@ -11,9 +11,10 @@
  *
  * The decorator chain:
  *   ApprovalController (denial re-ask, re-ask for tools that start other tools
- *     while a denial is active, forced approval, live tools → delegate, exact
- *     auto_approved_tools / task_approved_tools name, then a one-shot of the
- *     same tool call id and arguments)
+ *     while a denial is active, forced approval, live tools → delegate, an
+ *     auto_approved_tools / task_approved_tools grant of the tool or of a tool
+ *     whose grant covers it (grantNames), then a one-shot of the same tool
+ *     call id and arguments)
  *     └─ UnifiedApprovalGateController (MCP tool? → suspend. Native requiresApproval? → suspend. Else → "proceed")
  *
  * A "*" entry or an MCP server prefix in auto_approved_tools does not
@@ -22,6 +23,8 @@
  */
 import { randomUUID } from 'node:crypto'
 import { logger } from '../../logger'
+import type { GateCause } from '../approval/gateCause'
+import { grantNames } from '../approval/nativeApprovalCause'
 import { hasActiveDenials, isDenied } from '../conversation/denialPolicy'
 import { LoopController, ToolRegistry } from '../interfaces'
 import { ChatMessage, PendingApproval, ToolDefinition } from '../types'
@@ -29,17 +32,20 @@ import type { Conversation } from '../types'
 import { oneShotMatches } from './approvalMatch'
 
 /**
- * Native tools whose approval is scoped to the tool itself. A plain approval
- * stores the name in `task_approved_tools`, so the tool runs without a new card
+ * Native tools whose approval is scoped to the tool itself. In manual (and for
+ * `cron_manage` in every mode), a plain approval stores the name in
+ * `task_approved_tools`, so the tool runs without a new card
  * for the rest of the current task, including after resumes; the next user
  * message starts a new task and asks again. An "always" approval stores it in
  * `auto_approved_tools`, which covers later tasks while the conversation stays
- * in memory. Neither survives a cold resume.
+ * in memory. Neither survives a cold resume. Outside manual, approving a card
+ * covers that one call and stores no grant.
  */
 export const SESSION_SCOPED_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
   'shell_exec',
   'http_request',
   'cron_manage',
+  'git_read',
 ])
 
 /**
@@ -59,9 +65,14 @@ export interface ApprovalControllerOptions {
   honorDenials?: boolean
   toolRegistry?: ToolRegistry
   /** Tools that always consult the delegate for every model-generated call. */
-  liveApprovalTools?: ReadonlySet<string>
+  liveApprovalTools?: ReadonlySet<string> | (() => ReadonlySet<string> | undefined)
   /** Forced approvals ask on every call, before any stored approval. */
   forcedApprovalGate?: ForcedApprovalGate
+  /**
+   * When the approval mode is set, name grants are read by `decideApproval`
+   * instead of this gate. One-shot matches stay here.
+   */
+  modeAware?: boolean
 }
 
 /** cron_manage actions that start or schedule autonomous work. */
@@ -87,16 +98,17 @@ function reaskDescription(toolName: string, reask: 'denied' | 'denials_active'):
 }
 
 /**
- * Decorator that honors a denial, a forced approval, live tools, then an exact
- * allowlisted name, then a one-shot pending approval, before delegating.
+ * Decorator that honors a denial, a forced approval, live tools, then a name
+ * grant (grantNames), then a one-shot pending approval, before delegating.
  */
 export class ApprovalController implements LoopController {
   private readonly conversation: Conversation
   private readonly delegate: LoopController
   private readonly honorDenials: boolean
   private readonly toolRegistry?: ToolRegistry
-  private readonly liveApprovalTools: ReadonlySet<string>
+  private readonly readLiveApprovalTools: () => ReadonlySet<string>
   private readonly forcedApprovalGate: ForcedApprovalGate | undefined
+  private readonly modeAware: boolean
 
   constructor(
     conversation: Conversation,
@@ -107,8 +119,13 @@ export class ApprovalController implements LoopController {
     this.delegate = delegate
     this.honorDenials = options?.honorDenials !== false
     this.toolRegistry = options?.toolRegistry
-    this.liveApprovalTools = options?.liveApprovalTools ?? new Set<string>()
+    const live = options?.liveApprovalTools
+    this.readLiveApprovalTools =
+      typeof live === 'function'
+        ? () => live() ?? new Set<string>()
+        : () => live ?? new Set<string>()
     this.forcedApprovalGate = options?.forcedApprovalGate
+    this.modeAware = options?.modeAware === true
   }
 
   shouldAccept(content: string, iteration: number): boolean {
@@ -121,9 +138,10 @@ export class ApprovalController implements LoopController {
 
   /**
    * Order: denial re-ask, re-ask for tools that start other tools while a
-   * denial is active, forced approval, live tools, exact allowlisted name
-   * (auto_approved_tools / task_approved_tools), one-shot of the same tool call
-   * id and arguments, otherwise the delegate.
+   * denial is active, forced approval, live tools, a name grant of the tool or
+   * of a tool whose grant covers it (auto_approved_tools / task_approved_tools,
+   * grantNames), one-shot of the same tool call id and arguments, otherwise
+   * the delegate.
    *
    * A forced approval (cron×stateless create/enable) always suspends: no stored
    * approval covers it, and the approved frozen call runs directly on resume.
@@ -136,7 +154,7 @@ export class ApprovalController implements LoopController {
     toolName: string,
     params: Record<string, unknown>,
     toolCallId?: string
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval } {
+  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause } {
     if (this.honorDenials && isDenied(this.conversation, toolName)) {
       logger.info(
         { event: 'approval_reask_required', toolName },
@@ -163,21 +181,27 @@ export class ApprovalController implements LoopController {
     // The approved frozen call executes directly in resumeAfterApproval.
     // Every model-generated live call needs a new delegate decision; retained
     // snapshot data and persistent approvals cannot authorize another invocation.
-    if (this.liveApprovalTools.has(toolName)) {
+    if (this.readLiveApprovalTools().has(toolName)) {
       const decision = this.delegate.beforeTool(toolName, params, toolCallId)
       return typeof decision === 'object'
         ? {
             ...decision,
+            cause: 'live',
             approval: { ...decision.approval, authorization_scope: 'exact_invocation' },
           }
         : decision
     }
 
-    // Exact-name grants: "always" approvals, then this task's plain
-    // session-scoped approvals.
+    // Name grants: "always" approvals, then this task's plain session-scoped
+    // approvals, of the tool or of a tool whose grant covers it
+    // (`grantNames`). A mode-aware admission reads them in the table.
     if (
-      this.conversation.auto_approved_tools.has(toolName) ||
-      this.conversation.task_approved_tools?.has(toolName) === true
+      !this.modeAware &&
+      grantNames(toolName).some(
+        name =>
+          this.conversation.auto_approved_tools.has(name) ||
+          this.conversation.task_approved_tools?.has(name) === true
+      )
     ) {
       return 'proceed'
     }
@@ -202,7 +226,7 @@ export class ApprovalController implements LoopController {
     params: Record<string, unknown>,
     toolCallId: string | undefined,
     reask: 'denied' | 'denials_active'
-  ): 'skip' | { type: 'suspend'; approval: PendingApproval } {
+  ): 'skip' | { type: 'suspend'; approval: PendingApproval; cause: 'denied' | 'denials_active' } {
     const decision = this.delegate.beforeTool(toolName, params, toolCallId)
     if (decision === 'skip') return decision
     const approval =
@@ -211,6 +235,7 @@ export class ApprovalController implements LoopController {
         : decision.approval
     return {
       type: 'suspend',
+      cause: reask,
       approval: {
         ...approval,
         reask,

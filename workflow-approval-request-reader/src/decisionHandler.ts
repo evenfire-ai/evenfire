@@ -1,3 +1,10 @@
+import {
+  SLACK_ANY_MENTION_SOURCE,
+  ownMentionLengthAt,
+  withoutLeadingOwnMention,
+} from './slackMention.js'
+import { isToolApprovalActionValue } from './toolApprovalAction.js'
+
 export type ApprovalDecision = 'approve' | 'deny'
 export type ApprovalMedium = 'telegram' | 'slack' | 'teams'
 
@@ -36,6 +43,42 @@ export type ReaderEnrollmentCommand = {
   serviceUrl?: string | null
 }
 
+export type ProviderAttachmentDownloadRef =
+  | {
+      provider: 'slack'
+      fileId: string
+      urlPrivateDownload?: string | null
+      urlPrivate?: string | null
+      fileAccess?: string | null
+      isExternal?: boolean
+    }
+  | {
+      provider: 'teams'
+      mode: 'file_download_info'
+      downloadUrl: string
+      uniqueId?: string | null
+    }
+  | {
+      provider: 'teams'
+      mode: 'inline_content'
+      contentUrl: string
+      serviceUrl: string
+    }
+
+export type ProviderAttachmentDescriptorV1 = {
+  providerAttachmentId: string
+  filename: string | null
+  declaredMediaType: string | null
+  reportedSizeBytes: number | null
+  downloadRef: ProviderAttachmentDownloadRef
+}
+
+export type ProviderAttachmentExtractionError = {
+  filename: string | null
+  code: string
+  message: string
+}
+
 export type ReaderMessageCommand = {
   content: string
   workflowRunId?: string
@@ -46,10 +89,14 @@ export type ReaderMessageCommand = {
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId?: string | null
+  providerThreadRootId?: string | null
   providerReplyToMessageId?: string | null
   providerEventId: string
   providerMessageTs: string
   threadTs?: string | null
+  slackEventKind?: 'event_callback' | 'block_actions'
+  attachments?: ProviderAttachmentDescriptorV1[]
+  attachmentErrors?: ProviderAttachmentExtractionError[]
   providerChannelType?: string | null
   serviceUrl?: string | null
 }
@@ -77,7 +124,14 @@ export type ReaderTeamsFileConsentCommand = {
 }
 
 export type SlackMessageNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention is ever removed. */
+  botUserId: string
   stripLeadingMention?: boolean
+}
+
+export type SlackEnrollmentNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention may lead a verify command. */
+  botUserId: string
 }
 
 const APPROVAL_COMMAND_RE =
@@ -89,8 +143,6 @@ const COMPACT_APPROVAL_COMMAND_RE =
   /^(a|d):([A-Za-z0-9_-]{22}):(~[0-9a-f]{16}|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::([0-9a-f]{16}))?$/i
 const WORKFLOW_RESULT_RUN_ACTION_RE =
   /^workflow_result_run:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
-const WORKFLOW_RESULT_ACTION_RE = /^workflow_result:([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
-const TOOL_APPROVAL_ACTION_RE = /^tool:[ald]:[A-Za-z0-9_-]{16}$/
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -195,6 +247,127 @@ function teamsReplyToMessageId(payload: unknown): string {
   )
 }
 
+function teamsThreadRootId(payload: unknown): string {
+  return teamsConversationMessageId(payload) || teamsActivityId(payload)
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+const TEAMS_FILE_TYPE_TO_MEDIA_TYPE: Record<string, string> = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+  xml: 'application/xml',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  zip: 'application/zip',
+}
+
+function teamsDeclaredMediaTypeFromFileType(fileType: string): string | null {
+  const normalized = fileType.trim().replace(/^\.+/, '').toLowerCase()
+  if (!normalized) return null
+  if (normalized.includes('/')) return normalized
+  return TEAMS_FILE_TYPE_TO_MEDIA_TYPE[normalized] ?? null
+}
+
+function deterministicTeamsAttachmentId(activityId: string, index: number): string {
+  return `teams:${activityId}:${index}`
+}
+
+function extractTeamsAttachments(
+  payload: unknown,
+  activityId: string,
+  serviceUrl: string
+): {
+  attachments: ProviderAttachmentDescriptorV1[]
+  attachmentErrors: ProviderAttachmentExtractionError[]
+} {
+  const body = asRecord(payload)
+  if (asString(body.type) !== 'message') {
+    return { attachments: [], attachmentErrors: [] }
+  }
+  const rawAttachments = Array.isArray(body.attachments) ? body.attachments : []
+  const attachments: ProviderAttachmentDescriptorV1[] = []
+  const attachmentErrors: ProviderAttachmentExtractionError[] = []
+
+  for (let index = 0; index < rawAttachments.length; index += 1) {
+    const att = asRecord(rawAttachments[index])
+    const rawContentType = asString(att.contentType)
+    const baseContentType = rawContentType.split(';')[0].trim().toLowerCase()
+    if (baseContentType === 'text/html') continue
+
+    const filename = typeof att.name === 'string' && att.name.trim().length > 0 ? att.name : null
+
+    if (baseContentType === 'application/vnd.microsoft.teams.file.download.info') {
+      const content = asRecord(att.content)
+      const downloadUrl = asString(content.downloadUrl)
+      if (!downloadUrl || !isHttpUrl(downloadUrl)) {
+        attachmentErrors.push({
+          filename,
+          code: 'provider_scope_unsupported',
+          message: 'Microsoft Teams did not provide a downloadable file URL for this attachment.',
+        })
+        continue
+      }
+      const uniqueId = asString(content.uniqueId) || null
+      attachments.push({
+        providerAttachmentId: uniqueId || deterministicTeamsAttachmentId(activityId, index),
+        filename,
+        declaredMediaType: teamsDeclaredMediaTypeFromFileType(asString(content.fileType)),
+        reportedSizeBytes: null,
+        downloadRef: {
+          provider: 'teams',
+          mode: 'file_download_info',
+          downloadUrl,
+          uniqueId,
+        },
+      })
+      continue
+    }
+
+    const contentUrl = asString(att.contentUrl)
+    if (contentUrl && isHttpUrl(contentUrl)) {
+      attachments.push({
+        providerAttachmentId: deterministicTeamsAttachmentId(activityId, index),
+        filename,
+        declaredMediaType: rawContentType || null,
+        reportedSizeBytes: null,
+        downloadRef: {
+          provider: 'teams',
+          mode: 'inline_content',
+          contentUrl,
+          serviceUrl,
+        },
+      })
+      continue
+    }
+
+    attachmentErrors.push({
+      filename,
+      code: 'provider_scope_unsupported',
+      message: 'Microsoft Teams did not provide a downloadable content URL for this attachment.',
+    })
+  }
+
+  return { attachments, attachmentErrors }
+}
+
 function teamsServiceUrl(payload: unknown): string {
   return asString(asRecord(payload).serviceUrl)
 }
@@ -226,6 +399,7 @@ function teamsMessageIdentity(payload: unknown): {
   userId: string
   channelId: string
   conversationId: string
+  threadRootId: string
   replyToMessageId: string
   text: string
   activityId: string
@@ -242,14 +416,14 @@ function teamsMessageIdentity(payload: unknown): {
   const userId = teamsUserId(payload)
   const channelId = teamsProviderChannelId(payload)
   const conversationId = teamsConversationId(payload)
+  const threadRootId = teamsThreadRootId(payload)
   const replyToMessageId = teamsReplyToMessageId(payload)
   const actionValue = teamsActionValue(payload)
   const text =
     type === 'invoke' ||
     parseApprovalCommand(actionValue) ||
     WORKFLOW_RESULT_RUN_ACTION_RE.test(actionValue) ||
-    WORKFLOW_RESULT_ACTION_RE.test(actionValue) ||
-    TOOL_APPROVAL_ACTION_RE.test(actionValue)
+    isToolApprovalActionValue(actionValue)
       ? actionValue
       : teamsText(payload)
   const activityId = teamsActivityId(payload)
@@ -270,6 +444,7 @@ function teamsMessageIdentity(payload: unknown): {
     userId,
     channelId,
     conversationId,
+    threadRootId,
     replyToMessageId,
     text,
     activityId,
@@ -281,21 +456,87 @@ function teamsMessageIdentity(payload: unknown): {
   }
 }
 
-function slackMessageIdentity(payload: unknown): {
+/** One forwarded message inside a Slack message: an attachment with `is_share: true`. */
+type SlackSharedMessage = { authorName: string; authorId: string; text: string }
+
+/**
+ * The shared messages a Slack event carries, in attachment order. A share whose text is
+ * empty after trimming is dropped: it carries no content, so it neither makes an event a
+ * message nor renders a block.
+ */
+function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage[] {
+  const attachments = Array.isArray(event.attachments) ? event.attachments : []
+  return attachments
+    .map(asRecord)
+    .filter(attachment => attachment.is_share === true)
+    .map(attachment => ({
+      authorName: asString(attachment.author_name),
+      authorId: asString(attachment.author_id),
+      text: asString(attachment.text),
+    }))
+    .filter(share => share.text.trim() !== '')
+}
+
+function extractSlackAttachments(event: Record<string, unknown>): ProviderAttachmentDescriptorV1[] {
+  const rawFiles = Array.isArray(event.files) ? event.files : []
+  const attachments: ProviderAttachmentDescriptorV1[] = []
+  for (const rawFile of rawFiles) {
+    const file = asRecord(rawFile)
+    const fileId = asString(file.id)
+    if (!fileId) continue
+    const filename = asString(file.name) || asString(file.title) || null
+    const declaredMediaType = asString(file.mimetype) || null
+    const reportedSizeBytes =
+      typeof file.size === 'number' && Number.isFinite(file.size) && file.size >= 0
+        ? file.size
+        : null
+    attachments.push({
+      providerAttachmentId: fileId,
+      filename,
+      declaredMediaType,
+      reportedSizeBytes,
+      downloadRef: {
+        provider: 'slack',
+        fileId,
+        urlPrivateDownload: asString(file.url_private_download) || null,
+        urlPrivate: asString(file.url_private) || null,
+        fileAccess: asString(file.file_access) || null,
+        isExternal: Boolean(file.is_external),
+      },
+    })
+  }
+  return attachments
+}
+
+// Subtypes a Slack post may carry and still be read. A thread reply also sent to the
+// channel (`thread_broadcast`) is a message; enrollment keeps reading only plain posts and
+// file shares.
+const SLACK_MESSAGE_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast'])
+const SLACK_ENROLLMENT_SUBTYPES: ReadonlySet<string> = new Set(['file_share'])
+
+function slackMessageIdentity(
+  payload: unknown,
+  admittedSubtypes: ReadonlySet<string>
+): {
   teamId: string
   userId: string
   channelId: string
+  /** The top-level text: the comment of a forward, empty when none was typed. */
   text: string
+  shares: SlackSharedMessage[]
   eventId: string
-  threadTs?: string | null
+  threadTs: string | null
   ts: string
+  eventType: 'message' | 'app_mention'
+  attachments: ProviderAttachmentDescriptorV1[]
 } | null {
   const body = asRecord(payload)
   if (asString(body.type) !== 'event_callback') return null
   const event = slackEvent(payload)
   const eventType = asString(event.type)
   if (eventType !== 'message' && eventType !== 'app_mention') return null
-  if (asString(event.subtype) || asString(event.bot_id)) return null
+  const subtype = asString(event.subtype)
+  if ((subtype && !admittedSubtypes.has(subtype)) || asString(event.bot_id)) return null
 
   const teamId = asString(body.team_id) || asString(event.team)
   const userId = asString(event.user)
@@ -303,16 +544,32 @@ function slackMessageIdentity(payload: unknown): {
   const text = asString(event.text)
   const ts = asString(event.ts)
   const eventId = asString(event.client_msg_id) || ts || asString(body.event_id)
-  if (!teamId || !userId || !channelId || !text || !eventId) return null
+  // A forward without a comment has an empty top-level text; its content is the share.
+  // Shares with empty text are already dropped, so they never make the event usable.
+  const shares = slackSharedMessages(event)
+  const attachments = extractSlackAttachments(event)
+  if (!teamId || !userId || !channelId || !eventId) return null
+  if (!text && shares.length === 0 && attachments.length === 0) return null
   return {
     teamId,
     userId,
     channelId,
     text,
+    shares,
     eventId,
     ts,
     threadTs: asString(event.thread_ts) || null,
+    eventType,
+    attachments,
   }
+}
+
+/**
+ * True when the payload is a Slack message the reader matches against the target
+ * bot's mentions: the only payloads for which control-api must read the bot's user id.
+ */
+export function slackEventReadsBotUserId(payload: unknown): boolean {
+  return slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES) !== null
 }
 
 function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
@@ -322,8 +579,8 @@ function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
   const runMatch = raw.match(WORKFLOW_RESULT_RUN_ACTION_RE)
-  const legacyMatch = raw.match(WORKFLOW_RESULT_ACTION_RE)
-  if (!runMatch && !legacyMatch) return null
+  if (!runMatch) return null
+  const workflowRunId = runMatch[1].toLowerCase()
 
   const user = asRecord(body.user)
   const team = asRecord(body.team)
@@ -342,19 +599,18 @@ function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
   const providerEventPart =
     asString(body.trigger_id) ||
     asString(action.action_ts) ||
-    `${providerUserId}:workflow_result:${(runMatch?.[1] || legacyMatch?.[1] || '').toLowerCase()}`
+    `${providerUserId}:workflow_result:${workflowRunId}`
   return {
     medium: 'slack',
-    content: runMatch
-      ? 'Download the completed workflow result'
-      : `download result ${legacyMatch![1].toLowerCase()}`,
-    ...(runMatch ? { workflowRunId: runMatch[1].toLowerCase() } : {}),
+    content: 'Download the completed workflow result',
+    workflowRunId,
     providerUserId,
     providerWorkspaceId,
     providerChannelId,
     providerEventId: `slack:${providerWorkspaceId}:${providerChannelId}:${providerEventPart}`,
     providerMessageTs,
     threadTs: asString(message.thread_ts) || asString(container.thread_ts) || null,
+    slackEventKind: 'block_actions',
   }
 }
 
@@ -364,7 +620,7 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   const actions = Array.isArray(body.actions) ? body.actions : []
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
-  if (!TOOL_APPROVAL_ACTION_RE.test(raw)) return null
+  if (!isToolApprovalActionValue(raw)) return null
 
   const user = asRecord(body.user)
   const team = asRecord(body.team)
@@ -391,21 +647,49 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
     providerEventId: `slack:${providerWorkspaceId}:${providerChannelId}:${providerEventPart}`,
     providerMessageTs,
     threadTs: asString(message.thread_ts) || asString(container.thread_ts) || null,
+    slackEventKind: 'block_actions',
   }
 }
 
-function stripLeadingSlackMention(text: string): string {
-  return text.replace(/^<@[A-Z0-9]+>\s*/i, '').trim()
+/** The first line of a forwarded block: the author label when the share carries one. */
+function slackShareHeader(share: SlackSharedMessage): string {
+  const label =
+    share.authorName && share.authorId
+      ? `${share.authorName} (${share.authorId})`
+      : share.authorName || share.authorId
+  return label ? `Forwarded message from ${label}:` : 'Forwarded message:'
 }
 
+/**
+ * Removes a leading mention of the target's own bot (`<@ID>` or `<@ID|label>`); any
+ * other leading mention stays.
+ */
+function stripLeadingSlackMention(text: string, botUserId: string): string {
+  return withoutLeadingOwnMention(text, botUserId).trim()
+}
+
+/**
+ * The content handed off for a Slack message: the comment (the top-level text), then a
+ * blank line and one block per forwarded message with text, in order, separated by blank
+ * lines. Without a comment the content is the blocks alone. A block's header names the
+ * author as `name (id)`, or whichever of the two the share carries, and drops the label
+ * when it carries neither.
+ */
 function slackMessageContent(
   payload: unknown,
   text: string,
-  options: SlackMessageNormalizeOptions = {}
+  shares: SlackSharedMessage[],
+  options: SlackMessageNormalizeOptions
 ): string {
-  return asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
-    ? stripLeadingSlackMention(text)
-    : text.trim()
+  const comment =
+    asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
+      ? stripLeadingSlackMention(text, options.botUserId)
+      : text.trim()
+  if (shares.length === 0) return comment
+  const forwarded = shares
+    .map(share => `${slackShareHeader(share)}\n${share.text}`)
+    .join('\n\n')
+  return comment ? `${comment}\n\n${forwarded}` : forwarded
 }
 
 function parseApprovalCommand(value: unknown): {
@@ -564,22 +848,40 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
   }
 }
 
-export function normalizeSlackEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
-  const body = asRecord(payload)
-  const message = slackMessageIdentity(payload)
-  if (message) {
-    const match = message.text.match(/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+(\d{6})$/i)
-    if (!match) return null
-    return {
-      medium: 'slack',
-      nonce: match[1],
-      providerUserId: message.userId,
-      providerWorkspaceId: message.teamId,
-      providerChannelId: message.channelId,
-      providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
-    }
+/**
+ * A `verify <code>` command in a Slack `message` or `app_mention` event with no
+ * subtype or a file share (`SLACK_ENROLLMENT_SUBTYPES`). Null for every other
+ * payload, a thread reply also sent to the channel (`thread_broadcast`) included.
+ */
+export function normalizeSlackEventEnrollment(
+  payload: unknown,
+  options: SlackEnrollmentNormalizeOptions
+): ReaderEnrollmentCommand | null {
+  const message = slackMessageIdentity(payload, SLACK_ENROLLMENT_SUBTYPES)
+  if (!message) return null
+  // A verify command may start with the target's own mention (`<@ID>` or
+  // `<@ID|label>`), never another one's.
+  const ownMentionLength = ownMentionLengthAt(message.text, 0, options.botUserId)
+  const command =
+    ownMentionLength > 0 ? message.text.slice(ownMentionLength).trimStart() : message.text
+  const match = command.match(/^\/?verify\s+(\d{6})$/i)
+  if (!match) return null
+  return {
+    medium: 'slack',
+    nonce: match[1],
+    providerUserId: message.userId,
+    providerWorkspaceId: message.teamId,
+    providerChannelId: message.channelId,
+    providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
   }
+}
 
+/**
+ * A click on a `workflow_approval_link:<code>` action. It reads no mention, so it needs
+ * no bot user id. The server calls it only for payloads without message identity.
+ */
+export function normalizeSlackActionEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
+  const body = asRecord(payload)
   const actions = Array.isArray(body.actions) ? body.actions : []
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
@@ -632,20 +934,37 @@ export function normalizeSlackUrlVerification(payload: unknown): string | null {
   return asString(body.challenge) || null
 }
 
-export function normalizeSlackMessage(
-  payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
-): ReaderMessageCommand | null {
+/**
+ * A tool approval or download click (`block_actions`). It reads no mention, so it
+ * needs no bot user id.
+ */
+export function normalizeSlackActionMessage(payload: unknown): ReaderMessageCommand | null {
   const toolApprovalAction = slackToolApprovalActionIdentity(payload)
   if (toolApprovalAction) return toolApprovalAction
-  const downloadAction = slackDownloadActionIdentity(payload)
-  if (downloadAction) return downloadAction
+  return slackDownloadActionIdentity(payload)
+}
 
-  const message = slackMessageIdentity(payload)
+/** A `verify <code>` command, bare or behind a leading mention of any user, labelled or not. */
+const SLACK_VERIFY_COMMAND_RE = new RegExp(
+  `^(?:${SLACK_ANY_MENTION_SOURCE}\\s*)?\\/?verify\\s+\\d{6}$`,
+  'i'
+)
+
+/**
+ * A Slack message (a payload with message identity, see `slackEventReadsBotUserId`)
+ * to hand to the agent. Null for every other payload and for a `verify <code>`
+ * command, bare or behind a leading mention of any user: behind the target's own
+ * mention it is enrolment, behind anyone else's it is not ours.
+ */
+export function normalizeSlackEventMessage(
+  payload: unknown,
+  options: SlackMessageNormalizeOptions
+): ReaderMessageCommand | null {
+  const message = slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES)
   if (!message) return null
-  if (/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
-  const content = slackMessageContent(payload, message.text, options)
-  if (!content) return null
+  if (SLACK_VERIFY_COMMAND_RE.test(message.text)) return null
+  const content = slackMessageContent(payload, message.text, message.shares, options)
+  if (!content && message.attachments.length === 0) return null
   return {
     medium: 'slack',
     content,
@@ -655,6 +974,8 @@ export function normalizeSlackMessage(
     providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
     providerMessageTs: message.ts,
     threadTs: message.threadTs,
+    slackEventKind: 'event_callback',
+    ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
   }
 }
 
@@ -662,18 +983,16 @@ function teamsDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
   const identity = teamsMessageIdentity(payload)
   if (!identity) return null
   const runMatch = identity.text.match(WORKFLOW_RESULT_RUN_ACTION_RE)
-  const legacyMatch = identity.text.match(WORKFLOW_RESULT_ACTION_RE)
-  if (!runMatch && !legacyMatch) return null
+  if (!runMatch) return null
   return {
     medium: 'teams',
-    content: runMatch
-      ? 'Download the completed workflow result'
-      : `download result ${legacyMatch![1].toLowerCase()}`,
-    ...(runMatch ? { workflowRunId: runMatch[1].toLowerCase() } : {}),
+    content: 'Download the completed workflow result',
+    workflowRunId: runMatch[1].toLowerCase(),
     providerUserId: identity.userId,
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerConversationId: identity.conversationId,
+    providerThreadRootId: identity.threadRootId,
     providerReplyToMessageId: identity.replyToMessageId,
     providerChannelType: identity.conversationType ?? null,
     providerEventId: teamsProviderEventId(identity),
@@ -690,8 +1009,13 @@ export function normalizeTeamsMessage(payload: unknown): ReaderMessageCommand | 
   if (!identity) return null
   if (parseApprovalCommand(identity.text)) return null
   if (/^\/?verify\s+\d{6}$/i.test(identity.text)) return null
+  const { attachments, attachmentErrors } = extractTeamsAttachments(
+    payload,
+    identity.activityId,
+    identity.serviceUrl
+  )
   const content = identity.text.trim()
-  if (!content) return null
+  if (!content && attachments.length === 0 && attachmentErrors.length === 0) return null
   return {
     medium: 'teams',
     content,
@@ -699,11 +1023,14 @@ export function normalizeTeamsMessage(payload: unknown): ReaderMessageCommand | 
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerConversationId: identity.conversationId,
+    providerThreadRootId: identity.threadRootId,
     providerReplyToMessageId: identity.replyToMessageId,
     providerChannelType: identity.conversationType ?? null,
     providerEventId: teamsProviderEventId(identity),
     providerMessageTs: identity.activityId,
     serviceUrl: identity.serviceUrl,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(attachmentErrors.length > 0 ? { attachmentErrors } : {}),
   }
 }
 
@@ -773,7 +1100,7 @@ export function normalizeProviderEnrollment(
     case 'telegram':
       return normalizeTelegramEnrollment(payload)
     case 'slack':
-      return normalizeSlackEnrollment(payload)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsEnrollment(payload)
     default:
@@ -799,12 +1126,11 @@ export function normalizeProviderDecision(
 
 export function normalizeProviderMessage(
   medium: string,
-  payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
+  payload: unknown
 ): ReaderMessageCommand | null {
   switch (medium.toLowerCase()) {
     case 'slack':
-      return normalizeSlackMessage(payload, options)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsMessage(payload)
     default:

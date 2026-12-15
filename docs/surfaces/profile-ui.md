@@ -36,7 +36,13 @@ GET /api/v1/invitations/token/:token` before it renders.
    Profile UI then shows a password-updated screen with no session and a link to
    the ordinary login. Password reset (`POST
 /api/v1/invitations/password-reset`) follows the same post-password
-   contract.
+   contract. With member sign-in (OIDC) on, the page also offers "Continue with
+   …", never beside the password form or on a password reset whose preview
+   loaded. When the preview could not load, the link's purpose is unknown, so a
+   reset link shows the button too; control-api then starts that sign-in without
+   the invitation, because only a pending member invitation is carried into a
+   sign-in. The button posts the invitation token to `/api/oidc/start`, which
+   starts the provider sign-in with it, or without it if it is malformed.
 5. **The person signs in with the new password** and lands on the profile home.
    Profile UI offers a Download Evenfire link — not an automatic handoff. The
    member installs the [Desktop App](desktop-app.md) themselves and completes
@@ -44,11 +50,21 @@ GET /api/v1/invitations/token/:token` before it renders.
 6. **The Desktop App completes the handoff later**, from its own sign-in
    screen: entering the invited email there makes the Desktop App look up
    the invitation profile and open Profile UI's `/desktop-setup?email=...`
-   in the system browser. The member enters their password once more;
-   Profile UI exchanges it for a short-lived authorization token
-   (`external-rest-api POST /api/v1/invitations/desktop-authorization`) and
-   hands it back to the installed app through the `evenfire://desktop-setup`
-   deep link.
+   in the system browser. The member's signed-in Profile UI session is the
+   authority: Profile UI requests a short-lived authorization token for it
+   (`external-rest-api POST /api/v1/invitations/desktop-authorization`, which
+   takes no password) and hands it back to the installed app through the
+   `evenfire://desktop-setup` deep link.
+7. **With member sign-in (OIDC) on, the Desktop App can sign in through the
+   browser instead.** It opens Profile UI's
+   `/desktop-login#challenge=…&state=…`; the values travel only in the URL
+   fragment, which the browser never sends to a server. The page removes them
+   from the address bar once it has read them, and keeps them in that tab's
+   history entry so a reload or Back still works. The member presses the page's
+   "Continue with …" button and signs in at the configured provider, and
+   Profile UI returns the result to the app through the
+   `evenfire://desktop-login` deep link. This sign-in neither uses an existing
+   Profile UI session nor creates one.
 
 Steps 1–4 above don't need a deployed sibling service for this: self-hosted
 control-api can send the invitation email and validate the token itself via
@@ -66,7 +82,12 @@ for what breaks without it.
 - `/channels/[network]` — Social channels and provider connect/verification
   for Telegram, Slack, and Teams.
 - `/settings` → `/settings/profile`; `/settings/approval-channels` — preferred
-  approval-channel settings.
+  approval-channel settings, and the plugin notification fallback control
+  (**Also send plugin notifications to my external channel**), which is off by
+  default. The **Approval channels** tab is shown only when the user has at least
+  one approval channel target; without one, the page redirects to
+  `/settings/profile` and the Desktop App setting is the only way to turn the
+  fallback on.
 - `/members`, `/members/[userId]`, and `/members/invite` — team membership
   management.
 - `/connected-accounts` — linked-account preferences.
@@ -76,6 +97,11 @@ for what breaks without it.
 - `/invitations/[token]` and `/forgot-password` — reachable without a
   session.
 - `/desktop-setup` — the Desktop App handoff, above.
+- `/open/apps/<namespace>/<name>` and `/open/files?uri=…` — browser landing
+  pages for shared app and EvenDrive links; they hand the link to the Desktop
+  App as `evenfire://app/…` or `evenfire://files?uri=…`.
+- `/desktop-login` — the Desktop App's browser sign-in (step 7 above),
+  reachable without a session.
 
 ## Sign-out
 

@@ -8,6 +8,8 @@ import {
   AccessCatalog,
   AgentWithMcpServers,
   ApprovalDecisionResult,
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
   ChatAuthorityScope,
   ChatDeleteFence,
   ChatDeleteResult,
@@ -33,6 +35,7 @@ import {
   HostRuntimeStatus,
   HostStatusStreamEvent,
   LoginBackendHint,
+  LoginMethodsAnswer,
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
@@ -92,6 +95,13 @@ declare global {
         deleteRuntimeConfig: (optionId: string) => Promise<DesktopRuntimeConfigState>
         googleLogin: (idToken: string) => Promise<SessionState>
         passwordLogin: (email: string, password: string) => Promise<PasswordLoginResult>
+        getLoginMethods: () => Promise<LoginMethodsAnswer>
+        startBrowserSignIn: () => Promise<BrowserSignInStartResult>
+        cancelBrowserSignIn: () => Promise<BrowserSignInSnapshot>
+        getBrowserSignInState: () => Promise<BrowserSignInSnapshot>
+        acknowledgeBrowserSignInResult: (attemptId: number) => Promise<BrowserSignInSnapshot>
+        /** `auth:browserSignInResult`: every snapshot change, in the shape the state read returns. */
+        onBrowserSignInChanged: (callback: (snapshot: BrowserSignInSnapshot) => void) => () => void
         diagnoseLoginBackend: () => Promise<LoginBackendHint | null>
         probeLocalhostReachable: () => Promise<boolean>
         openDeploymentDocs: () => Promise<{ opened: true }>
@@ -177,7 +187,10 @@ declare global {
         >
         download: (
           uri: string,
-          options?: { maxBytes?: number; signal?: AbortSignal }
+          options?: {
+            maxBytes?: number
+            subscribeAbort?: (onAbort: () => void) => (() => void) | null
+          }
         ) => Promise<{
           resource: {
             drive: string
@@ -243,7 +256,7 @@ declare global {
           resourceId: string,
           drive?: string,
           cursor?: string,
-          options?: { signal?: AbortSignal }
+          options?: { subscribeAbort?: (onAbort: () => void) => (() => void) | null }
         ) => Promise<{
           items: Array<{
             resourceId: string
@@ -281,7 +294,10 @@ declare global {
             jobId: string,
             name: string,
             uri: string,
-            options?: { maxBytes?: number; signal?: AbortSignal }
+            options?: {
+              maxBytes?: number
+              subscribeAbort?: (onAbort: () => void) => (() => void) | null
+            }
           ) => Promise<{ name: string; bytes: number }>
           finish: (
             jobId: string,
@@ -544,10 +560,9 @@ declare global {
       }
       notificationPreferences: {
         get: () => Promise<import('./types').UserNotificationPreferences>
-        update: (payload: {
-          preferredMedium: 'telegram' | 'slack' | null
-          channelFallbackEnabled: boolean
-        }) => Promise<import('./types').UserNotificationPreferences>
+        update: (
+          payload: import('./types').UpdateNotificationPreferencesInput
+        ) => Promise<import('./types').UserNotificationPreferences>
       }
       socialChannels: {
         getSummary: () => Promise<ExternalChannelsSummary>
@@ -628,7 +643,11 @@ declare global {
           taskId: string,
           toolCallId: string,
           hostRefs?: string[],
-          options?: { teamId?: string | null; alwaysApprove?: boolean }
+          options?: {
+            teamId?: string | null
+            alwaysApprove?: boolean
+            shellAction?: 'once' | 'command' | 'shell'
+          }
         ) => Promise<ApprovalDecisionResult>
         denyToolCall: (
           hostRef: string,
@@ -705,6 +724,21 @@ declare global {
           chatId: string,
           title: string
         ) => Promise<{ title: string }>
+        /**
+         * Stores the session approval mode. A 400, 401 or 404 leaves the mode
+         * unchanged. Any other failure is not proof of what the server stored.
+         */
+        setApprovalMode: (
+          hostRef: string,
+          agent: string,
+          chatId: string,
+          mode: 'manual' | 'auto' | 'allow_all'
+        ) => Promise<{
+          approvalMode: 'manual' | 'auto' | 'allow_all'
+          modeCeiling: 'manual' | 'auto' | 'allow_all'
+          channelCap: 'manual' | 'auto' | 'allow_all'
+          effectiveApprovalMode: 'manual' | 'auto' | 'allow_all'
+        }>
         getTokenMetadata: () => Promise<TokenMetadata>
         // U5 (mcp-oauth reactive consent): "Connect <server>" for a task
         // suspended with `connect_required`. Host-bound to that conversation.

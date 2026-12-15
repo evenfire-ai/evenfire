@@ -21,6 +21,7 @@
       "source_paths": [
         "control-api/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
@@ -53,7 +54,7 @@
       "name": "external-rest-api",
       "path": "external-rest-api",
       "rooted": true,
-      "source_paths": ["external-rest-api/**", "packages/jwt-key-policy/**"],
+      "source_paths": ["external-rest-api/**", "packages/jwt-key-policy/**", "packages/desktop-app-links/**"],
       "published": true,
       "deployed_to_minikube": true
     },
@@ -83,7 +84,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -100,7 +102,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -117,7 +120,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -134,7 +138,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": false
@@ -188,6 +193,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -211,6 +217,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -233,6 +240,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -256,6 +264,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",

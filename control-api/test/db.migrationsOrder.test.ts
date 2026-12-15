@@ -118,6 +118,14 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
       ...PR2_MIGRATION_VERSIONS,
       '0157_governed_trace_retention_indexed',
       '0158_governed_trace_retention_hardening',
+      '0159_oidc_member_links',
+      '0160_oidc_desktop_sign_in',
+      '0161_notification_channel_fallback_default_off',
+      '0162_notification_preferred_medium_allows_teams',
+      '0163_external_channel_identities',
+      '0164_delivery_claimed_medium',
+      '0165_external_channel_remembered_senders',
+      '0166_workflow_approval_link_code_unique',
     ])
   })
 

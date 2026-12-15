@@ -1,7 +1,13 @@
-import { type ReactNode, useLayoutEffect } from 'react'
+import { type ReactNode, StrictMode, Suspense, useLayoutEffect } from 'react'
 import { vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
+import type { TaskTracker } from '@contexts/AgentTaskTrackerContext'
+import { useAgentTaskTracker } from '@contexts/AgentTaskTrackerContext'
 import { act, renderHook } from '@testing-library/react'
+import {
+  isComposerDraftOwnerActiveForAgent,
+  syncComposerDraftOwners,
+} from '../../../../lib/composerDraftStore'
 import type { HostAuthorityHoldKind } from '../../../../lib/hostAuthorityStore'
 import type { Tone } from '../../../../uiTypes'
 import { useAgentChatController } from '../../useAgentChatController'
@@ -9,6 +15,7 @@ import type { PushToastOptions } from '../../useToastController'
 import { type HarnessHostAuthority, useHarnessHostAuthority } from './hostAuthorityHarness'
 
 type ControllerParams = Parameters<typeof useAgentChatController>[0]
+let controllerDraftOwnerSequence = 0
 
 export interface RenderControllerResult {
   result: ReturnType<
@@ -16,7 +23,9 @@ export interface RenderControllerResult {
   >['result']
   rerender: (props?: Partial<ControllerParams>) => void
   unmount: () => void
+  tracker: TaskTracker
   params: Partial<ControllerParams>
+  draftOwnerId: string
   /**
    * The mount's Host authority, from the production store factory. Only
    * meaningful when the test did not override the authority params.
@@ -40,6 +49,10 @@ export interface RenderControllerResult {
 }
 
 export interface RenderControllerOptions {
+  /** Mount under React.StrictMode for updater replay assertions. */
+  strictMode?: boolean
+  /** Catch a test's intentional render suspension without replacing the hook. */
+  suspenseBoundary?: boolean
   /** Observe committed controller state before its passive effects synchronize refs. */
   onLayoutCommit?: (controller: ReturnType<typeof useAgentChatController>) => void
   /** Called with the controller's return value on every render, for frame-level assertions. */
@@ -92,6 +105,8 @@ export function renderController(
   }
 
   let authority: HarnessHostAuthority | null = null
+  let taskTracker: TaskTracker | undefined
+  const draftOwnerId = `controller-harness-blank-${++controllerDraftOwnerSequence}`
   const currentAuthority = (): HarnessHostAuthority => {
     if (!authority) throw new Error('controller is not mounted')
     return authority
@@ -113,6 +128,14 @@ export function renderController(
         hostAuthorityRevision: hostAuthority.revision,
         ...p,
       } as ControllerParams)
+      taskTracker = useAgentTaskTracker()
+      useLayoutEffect(() => {
+        syncComposerDraftOwners(
+          [draftOwnerId],
+          [],
+          new Map([[draftOwnerId, p.selectedAgent ?? null]])
+        )
+      }, [draftOwnerId, p.selectedAgent])
       options.onRender?.(controller)
       useLayoutEffect(() => {
         options.onLayoutCommit?.(controller)
@@ -120,15 +143,37 @@ export function renderController(
         controller.activeChatId,
         controller.chatMessages,
         controller.chatMessagesLoading,
+        controller.handleSendAgentMessage,
         options.onLayoutCommit,
       ])
-      return controller
+      return {
+        ...controller,
+        // Direct hook characterizations have no mounted ComposerPanel to pass
+        // its exact blank birth. Supply the same live owner precondition at
+        // this boundary; integrated App tests exercise the real Navigation and
+        // ComposerPanel handoff.
+        handleSendAgentMessage: (text: string, workspaceTabId?: string | null) => {
+          if (workspaceTabId !== undefined || controller.activeChatId) {
+            return controller.handleSendAgentMessage(text, workspaceTabId)
+          }
+          if (!isComposerDraftOwnerActiveForAgent(draftOwnerId, p.selectedAgent ?? '')) {
+            return Promise.resolve()
+          }
+          return controller.handleSendAgentMessage(text, draftOwnerId)
+        },
+      }
     },
     {
       initialProps: params,
-      wrapper: ({ children }: { children: ReactNode }) => (
-        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
-      ),
+      wrapper: ({ children }: { children: ReactNode }) => {
+        const content = options.suspenseBoundary ? (
+          <Suspense fallback={null}>{children}</Suspense>
+        ) : (
+          children
+        )
+        const provider = <AgentTaskTrackerProvider>{content}</AgentTaskTrackerProvider>
+        return options.strictMode ? <StrictMode>{provider}</StrictMode> : provider
+      },
     }
   )
 
@@ -137,7 +182,9 @@ export function renderController(
     rerender: (props?: Partial<ControllerParams>) =>
       utils.rerender({ ...params, ...(props ?? {}) }),
     unmount: utils.unmount,
+    tracker: taskTracker!,
     params,
+    draftOwnerId,
     hostAuthority: {
       hold: (agentRef, kind) =>
         act(() => {

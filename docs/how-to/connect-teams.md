@@ -296,6 +296,20 @@ The full error goes to the logs, not to chat.
 
 ## Approvals over Teams
 
+A Teams session runs at `allow_all` unless the Host ceiling or that sender's
+Teams cap is lower (see
+[Configure approvals](configure-approvals.md#approval-modes)). At `allow_all`
+it has no approval step: a guardrail `ask` and a `cron_manage` `create` or
+`enable` on a stateless Host are refused, and every other tool call runs with
+no approval message.
+
+In Teams the approval mode is fixed. A message that is exactly
+`approval-mode manual`, `approval-mode auto` or `approval-mode allow-all` is
+not sent to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap.
+
 When a workflow needs a decision, an approval card arrives in the conversation.
 Choosing an option records the decision and the agent continues.
 

@@ -7,7 +7,14 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
-import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
+import {
+  SLACK_BOT_USER_ID_MAX_ENTRIES,
+  SLACK_BOT_USER_ID_TTL_MS,
+  createSlackBotUserIdCache,
+  slackAuthTest,
+} from '../../services/slackAuthTest.js'
+import { matchSlackButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
+import { type SlackTargetIdParts, tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
 /**
@@ -138,21 +145,23 @@ function safeEqual(a: string, b: string): boolean {
   return aBuf.length === bBuf.length && timingSafeEqual(aBuf, bBuf)
 }
 
+/** A Slack request timestamp within 300 seconds of now, on either side. */
+function isFreshSlackTimestamp(timestamp: string): boolean {
+  const requestTime = Number(timestamp)
+  return (
+    timestamp !== '' &&
+    Number.isFinite(requestTime) &&
+    Math.abs(Date.now() / 1000 - requestTime) <= 300
+  )
+}
+
 function verifySlackSignature(params: {
   signingSecret: string
   timestamp: string
   signature: string
   rawBody: Buffer
 }): boolean {
-  const requestTime = Number(params.timestamp)
-  if (
-    !params.timestamp ||
-    !Number.isFinite(requestTime) ||
-    !params.signature ||
-    Math.abs(Date.now() / 1000 - requestTime) > 300
-  ) {
-    return false
-  }
+  if (!params.signature || !isFreshSlackTimestamp(params.timestamp)) return false
   const expected = `v0=${createHmac('sha256', params.signingSecret)
     .update(`v0:${params.timestamp}:${params.rawBody.toString('utf8')}`)
     .digest('hex')}`
@@ -234,6 +243,26 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+type SlackWebApiAnswer = { ok?: boolean; ts?: string; error?: string }
+
+/**
+ * The JSON object of a Slack Web API answer, or null when the body is not a
+ * JSON object. For a 2xx answer that is a provider answer without Slack's
+ * verdict (a proxy's HTML page, an empty body); the caller answers it as a
+ * failure. For a non-2xx answer the status already says failure, so any error
+ * while reading the body is dropped. Any other error is thrown.
+ */
+async function slackWebApiAnswer(response: Response): Promise<SlackWebApiAnswer | null> {
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch (err) {
+    if (err instanceof SyntaxError || !response.ok) return null
+    throw err
+  }
+  return asRecord(parsed) as SlackWebApiAnswer | null
+}
+
 function recordString(record: Record<string, unknown> | null, key: string): string | null {
   const value = record?.[key]
   return typeof value === 'string' && value.trim() ? value.trim() : null
@@ -253,10 +282,12 @@ function slackWorkspaceIdFromPayload(payload: unknown): string | null {
   )
 }
 
-async function resolveSlackTarget(gateway: K8sGateway, targetId: string) {
-  const target = tryDecodeSlackTargetId(targetId)
-  if (!target) return { ok: false as const, status: 400, error: 'invalid_target_id' }
-
+/**
+ * Reads a Slack target's CommunicationChannel and its credentials Secret. The
+ * caller decodes the target id first and answers 400 `invalid_target_id`
+ * itself, before any read.
+ */
+async function resolveSlackTarget(gateway: K8sGateway, target: SlackTargetIdParts) {
   const channel = (await gateway.getResource(
     'communicationchannels',
     target.name,
@@ -345,6 +376,8 @@ async function fetchTeamsBotAccessToken(params: {
       body,
     }
   )
+  // A body that is not JSON reads as {}: it has no access_token, so the check
+  // below answers the exchange as failed. Dropping the parse error fails closed.
   const tokenBody = (await response.json().catch(() => ({}))) as {
     access_token?: string
     error?: string
@@ -412,6 +445,11 @@ function teamsConversationRepliesInThreads(
 
 export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
+  const slackBotUserIds = createSlackBotUserIdCache({
+    ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+    maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+    authTest: slackAuthTest,
+  })
 
   router.get(
     '/internal/workflow-approval-reader/channel-ref',
@@ -632,17 +670,41 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     requireInternalService('workflow-approval-reader'),
     async (req, res, next) => {
       try {
-        const resolved = await resolveSlackTarget(gateway, String(req.params.targetId || ''))
-        if (!resolved.ok) {
-          res.status(resolved.status).json({ error: resolved.error })
+        const target = tryDecodeSlackTargetId(String(req.params.targetId || ''))
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
           return
         }
 
+        // The request's own fields and its freshness are checked before the
+        // target's two K8s reads, so an incomplete or stale request costs no
+        // read. The signature itself needs the target's signing secret and is
+        // checked after the reads.
         const timestamp = String(req.body?.timestamp || '').trim()
         const signature = String(req.body?.signature || '').trim()
         const rawBodyBase64 = String(req.body?.rawBodyBase64 || '').trim()
-        if (!timestamp || !signature || !rawBodyBase64) {
+        // The reader decides whether this request reads the bot's user id. A
+        // request without the field (a reader that predates it) reads none.
+        const botIdentityField: unknown = req.body?.botIdentity
+        const botIdentity =
+          botIdentityField === undefined
+            ? 'not_required'
+            : botIdentityField === 'required' || botIdentityField === 'not_required'
+              ? botIdentityField
+              : null
+        if (!timestamp || !signature || !rawBodyBase64 || !botIdentity) {
           res.status(400).json({ error: 'invalid_signature_payload' })
+          return
+        }
+        // verifySlackSignature applies the same check again after the reads.
+        if (!isFreshSlackTimestamp(timestamp)) {
+          res.status(401).json({ error: 'invalid_provider_signature' })
+          return
+        }
+
+        const resolved = await resolveSlackTarget(gateway, target)
+        if (!resolved.ok) {
+          res.status(resolved.status).json({ error: resolved.error })
           return
         }
 
@@ -676,7 +738,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
         const providerWorkspaceId = configuredWorkspaceId ?? requestWorkspaceId
 
-        res.status(200).json({
+        const verified = {
           ok: true,
           hostRef: resolved.hostRef,
           communicationChannelRef: resolved.communicationChannelRef,
@@ -686,7 +748,30 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           replyInThreads: resolved.channel.spec?.slackSettings?.replyInThreads === true,
           channelName: resolved.channelName,
           channelNamespace: resolved.channelNamespace,
-        })
+        }
+        if (botIdentity === 'not_required') {
+          res.status(200).json(verified)
+          return
+        }
+
+        // The reader accepts only a mention of this target's own bot, so a
+        // request whose handling reads the bot's user id needs it. A target
+        // whose identity cannot be read is refused; there is no fallback
+        // identity. The id is read through a cache per bot token (10 minutes,
+        // successful reads only).
+        const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
+        if (!botToken) {
+          res.status(409).json({ error: 'slack_bot_token_missing' })
+          return
+        }
+        const identity = await slackBotUserIds.resolve(botToken)
+        if (!identity.ok) {
+          res
+            .status(502)
+            .json({ error: 'slack_auth_test_failed', providerError: identity.providerError })
+          return
+        }
+        res.status(200).json({ ...verified, botUserId: identity.userId })
       } catch (err) {
         next(err)
       }
@@ -699,7 +784,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     requireInternalService('workflow-approval-reader'),
     async (req, res, next) => {
       try {
-        const resolved = await resolveSlackTarget(gateway, String(req.params.targetId || ''))
+        const target = tryDecodeSlackTargetId(String(req.params.targetId || ''))
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
+          return
+        }
+        const resolved = await resolveSlackTarget(gateway, target)
         if (!resolved.ok) {
           res.status(resolved.status).json({ error: resolved.error })
           return
@@ -729,15 +819,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_send_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }
@@ -754,7 +840,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     requireInternalService('workflow-approval-reader'),
     async (req, res, next) => {
       try {
-        const resolved = await resolveSlackTarget(gateway, String(req.params.targetId || ''))
+        const target = tryDecodeSlackTargetId(String(req.params.targetId || ''))
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
+          return
+        }
+        const resolved = await resolveSlackTarget(gateway, target)
         if (!resolved.ok) {
           res.status(resolved.status).json({ error: resolved.error })
           return
@@ -786,15 +877,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_update_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }
@@ -874,6 +961,30 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         if (approvalRow.isExpired) {
           deny('approval_expired')
           return
+        }
+
+        // A Slack request whose binding carries its CommunicationChannel
+        // ref is decided through the clicker's identity (the same predicate as
+        // the strict decision path, advisory here: no lock, no host check).
+        if (medium === 'slack') {
+          const slackMatch = await matchSlackButtonDecisionIdentity({
+            db: pool,
+            approvalRequestId,
+            providerUserId,
+            providerWorkspaceId: providerWorkspaceId || null,
+            channelAlias,
+            gateway,
+            lockIdentity: false,
+            allowedHostRefs: null,
+          })
+          if (slackMatch.status === 'refused') {
+            deny(slackMatch.reason)
+            return
+          }
+          if (slackMatch.status === 'accepted') {
+            res.status(200).json({ canApprove: true })
+            return
+          }
         }
 
         // 2. Verified account must exist for this provider identity.

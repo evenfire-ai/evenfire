@@ -6,6 +6,7 @@
  * only a notice that the next attach, removing a file, a send or an agent
  * change clears.
  */
+import { StrictMode, useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { COMPOSER_MAX_ATTACHMENTS, COMPOSER_MAX_FILE_BYTES } from '@constants/attachments'
@@ -69,6 +70,51 @@ function image(index: number): ComposerImageAttachment {
 }
 
 describe('useComposerAttachments — documents (#678)', () => {
+  it('certifies only the committed cleared snapshot for each selected-agent transition', async () => {
+    const layoutReadiness: boolean[] = []
+    const hook = renderHook(
+      (props: { agent: string | null }) => {
+        const attachments = useComposerAttachments({
+          selectedAgent: props.agent,
+          clearSendError: vi.fn(),
+        })
+        useLayoutEffect(() => {
+          layoutReadiness.push(attachments.composerAttachmentResetReady)
+        }, [props.agent])
+        return attachments
+      },
+      {
+        initialProps: { agent: 'agent-a' as string | null },
+        wrapper: ({ children }) => <StrictMode>{children}</StrictMode>,
+      }
+    )
+    renderedHooks.push(hook.result)
+
+    await waitFor(() => expect(hook.result.current.composerAttachmentResetReady).toBe(true))
+    act(() => hook.result.current.handleAddComposerImageAttachments([image(71)]))
+    expect(hook.result.current.composerImageAttachments).toHaveLength(1)
+    const committedTransitions = layoutReadiness.length
+    hook.rerender({ agent: 'agent-a' })
+    expect(hook.result.current.composerAttachmentResetReady).toBe(true)
+    expect(hook.result.current.composerImageAttachments).toHaveLength(1)
+    expect(layoutReadiness).toHaveLength(committedTransitions)
+
+    hook.rerender({ agent: 'agent-b' })
+    expect(layoutReadiness.at(-1)).toBe(false)
+    await waitFor(() => expect(hook.result.current.composerAttachmentResetReady).toBe(true))
+    expect(hook.result.current.composerImageAttachments).toEqual([])
+
+    hook.rerender({ agent: null })
+    expect(layoutReadiness.at(-1)).toBe(false)
+    await waitFor(() => expect(hook.result.current.composerAttachmentResetReady).toBe(true))
+
+    hook.rerender({ agent: 'agent-a' })
+    expect(layoutReadiness.at(-1)).toBe(false)
+    await waitFor(() => expect(hook.result.current.composerAttachmentResetReady).toBe(true))
+    expect(layoutReadiness.filter(value => !value).length).toBeGreaterThanOrEqual(4)
+    expect(hook.result.current.composerAttachmentResetReady).toBe(true)
+  })
+
   it('shows a file as reading at once and as ready once it is read and hashed', async () => {
     const { result, clearSendError } = render()
     const file = textFile('notes.txt', 'hello')

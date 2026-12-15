@@ -1,8 +1,11 @@
 import type { ReaderConfig } from './config.js'
-import { fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
+import { fetchAndReadWithTimeout, fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
 
 const log = readerLogger.child({ module: 'control-api-client' })
+
+/** The `outcome` of a `slack_verify_duration` record. */
+type SlackVerifyOutcome = 'ok' | 'refused_target' | 'refused' | 'deadline' | 'timeout' | 'error'
 
 export type CanApproveResult = {
   canApprove: boolean
@@ -13,7 +16,18 @@ export type ChannelRefResult =
   | { ok: true; communicationChannelRef: string }
   | { ok: false; error: string }
 
-export type SlackTargetVerificationResult =
+/**
+ * Whether control-api must read the target bot's Slack user id for this request.
+ * Only a payload that the reader matches against the bot's mentions needs it.
+ */
+export type SlackBotIdentityRequest = 'required' | 'not_required'
+
+/**
+ * The verified target. `botUserId` is the target bot's Slack user id, the id inside
+ * its `<@…>` mentions: a string when the request asked for it (`required`), `null`
+ * when it did not (`not_required`).
+ */
+export type SlackTargetVerificationResult<BotUserId extends string | null = string | null> =
   | {
       ok: true
       hostRef: string
@@ -23,6 +37,7 @@ export type SlackTargetVerificationResult =
       replyInThreads?: boolean
       channelName: string
       channelNamespace: string
+      botUserId: BotUserId
     }
   | { ok: false; status?: number; error: string }
 
@@ -86,7 +101,8 @@ export async function canApprove(
   )
   url.searchParams.set('medium', params.medium)
   url.searchParams.set('providerUserId', params.providerUserId)
-  if (params.providerWorkspaceId) url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
+  if (params.providerWorkspaceId)
+    url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)
   url.searchParams.set('channelAlias', params.channelAlias)
 
@@ -111,6 +127,7 @@ export async function canApprove(
     return { canApprove: false, reason: 'consulta_error' }
   }
 
+  // An unparseable body reads as {}: canApprove is then not true, so the consulta refuses.
   const body = (await response.json().catch(() => ({}))) as Partial<CanApproveResult>
   if (!response.ok) {
     log.warn('control-api can-approve consulta non-2xx', {
@@ -137,7 +154,8 @@ export async function resolveCommunicationChannelRef(
   const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
   const url = new URL('/api/v1/internal/workflow-approval-reader/channel-ref', base)
   url.searchParams.set('medium', params.medium)
-  if (params.providerWorkspaceId) url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
+  if (params.providerWorkspaceId)
+    url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)
 
   let response: Response
@@ -161,6 +179,7 @@ export async function resolveCommunicationChannelRef(
     return { ok: false, error: 'channel_ref_resolve_error' }
   }
 
+  // An unparseable body reads as {}: it has no communicationChannelRef, so the resolve fails.
   const body = (await response.json().catch(() => ({}))) as {
     communicationChannelRef?: string
     error?: string
@@ -174,79 +193,173 @@ export async function resolveCommunicationChannelRef(
     return { ok: false, error: body.error ?? 'channel_ref_resolve_failed' }
   }
   const ref = body.communicationChannelRef?.trim()
-  return ref ? { ok: true, communicationChannelRef: ref } : { ok: false, error: 'channel_ref_missing' }
+  return ref
+    ? { ok: true, communicationChannelRef: ref }
+    : { ok: false, error: 'channel_ref_missing' }
 }
 
+type SlackTargetVerificationParams = {
+  targetId: string
+  timestamp: string
+  signature: string
+  rawBody: Buffer
+  botIdentity: SlackBotIdentityRequest
+  /**
+   * The longest the verification may take, response body read included. A value of 0
+   * or less sends no request and returns the timeout result.
+   */
+  waitMs: number
+}
+
+/**
+ * Asks control-api to check a Slack request's signature against the target's signing
+ * secret. `botIdentity` is sent in the body: with `required` control-api also reads the
+ * bot's user id and the result carries it; with `not_required` it does not, and the
+ * result carries `botUserId: null`.
+ */
+export function verifySlackTargetSignature(
+  cfg: ReaderConfig,
+  params: SlackTargetVerificationParams & { botIdentity: 'required' }
+): Promise<SlackTargetVerificationResult<string>>
+export function verifySlackTargetSignature(
+  cfg: ReaderConfig,
+  params: SlackTargetVerificationParams & { botIdentity: 'not_required' }
+): Promise<SlackTargetVerificationResult<null>>
 export async function verifySlackTargetSignature(
   cfg: ReaderConfig,
-  params: {
-    targetId: string
-    timestamp: string
-    signature: string
-    rawBody: Buffer
-  }
+  params: SlackTargetVerificationParams
 ): Promise<SlackTargetVerificationResult> {
   if (!cfg.controlApiBaseUrl || !cfg.controlApiToken) {
     return { ok: false, status: 503, error: 'control_api_not_configured' }
   }
-  const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
-  const url = new URL(
-    `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(params.targetId)}/verify-signature`,
-    base
-  )
-
-  let response: Response
+  // P-504: one duration record per verify call that passed the configured check. The
+  // `finally` covers the URL build, so a throw there is recorded with `outcome: error`.
+  const startedAt = Date.now()
+  let outcome: SlackVerifyOutcome = 'error'
+  let refusal: { status: number; error?: string } | null = null
   try {
-    response = await fetchWithTimeout(
-      url.toString(),
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-service-token': 'workflow-approval-reader',
-          Authorization: `Bearer ${cfg.controlApiToken}`,
-        },
-        body: JSON.stringify({
-          timestamp: params.timestamp,
-          signature: params.signature,
-          rawBodyBase64: params.rawBody.toString('base64'),
-        }),
-      },
-      cfg.controlApiTimeoutMs
+    const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
+    const url = new URL(
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(params.targetId)}/verify-signature`,
+      base
     )
-  } catch (err) {
-    log.error('control-api slack target signature verify error', {
-      error: timeoutErrorName(err),
-      targetId: params.targetId,
-    })
-    return { ok: false, status: 504, error: 'slack_target_verify_error' }
-  }
 
-  const body = (await response.json().catch(() => ({}))) as Partial<
-    Extract<SlackTargetVerificationResult, { ok: true }>
-  > & { error?: string }
-  if (!response.ok || body.ok !== true) {
-    log.warn('control-api slack target signature verify non-2xx', {
-      status: response.status,
-      targetId: params.targetId,
-      error: body.error,
-    })
-    return {
-      ok: false,
-      status: response.status,
-      error: body.error ?? 'slack_target_verify_failed',
+    if (params.waitMs <= 0) {
+      log.error('control-api slack target signature verify error', {
+        error: 'slack_ack_deadline',
+        targetId: params.targetId,
+      })
+      outcome = 'deadline'
+      return { ok: false, status: 504, error: 'slack_target_verify_error' }
     }
-  }
 
-  return {
-    ok: true,
-    hostRef: String(body.hostRef || ''),
-    communicationChannelRef: String(body.communicationChannelRef || ''),
-    providerWorkspaceId: String(body.providerWorkspaceId || ''),
-    replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
-    replyInThreads: body.replyInThreads === true,
-    channelName: String(body.channelName || ''),
-    channelNamespace: String(body.channelNamespace || ''),
+    type VerifyBody = Partial<Extract<SlackTargetVerificationResult, { ok: true }>> & {
+      error?: string
+      providerError?: string
+    }
+    let response: Response
+    let body: VerifyBody
+    try {
+      ;({ response, body } = await fetchAndReadWithTimeout(
+        url.toString(),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-service-token': 'workflow-approval-reader',
+            Authorization: `Bearer ${cfg.controlApiToken}`,
+          },
+          body: JSON.stringify({
+            timestamp: params.timestamp,
+            signature: params.signature,
+            rawBodyBase64: params.rawBody.toString('base64'),
+            botIdentity: params.botIdentity,
+          }),
+        },
+        params.waitMs,
+        async (received, signal) => ({
+          response: received,
+          // A body that is not JSON reads as empty, as before; an abort of the body read
+          // is the timeout and reaches the catch below.
+          body: (await received.json().catch(err => {
+            if (signal.aborted) throw err
+            return {}
+          })) as VerifyBody,
+        })
+      ))
+    } catch (err) {
+      if (timeoutErrorName(err) === 'AbortError') outcome = 'timeout'
+      log.error('control-api slack target signature verify error', {
+        error: timeoutErrorName(err),
+        targetId: params.targetId,
+      })
+      return { ok: false, status: 504, error: 'slack_target_verify_error' }
+    }
+    if (!response.ok || body.ok !== true) {
+      log.warn('control-api slack target signature verify non-2xx', {
+        status: response.status,
+        targetId: params.targetId,
+        error: body.error,
+        providerError: body.providerError,
+      })
+      outcome = 'refused'
+      refusal = { status: response.status }
+      return {
+        ok: false,
+        status: response.status,
+        error: body.error ?? 'slack_target_verify_failed',
+      }
+    }
+
+    const target = {
+      hostRef: readString(body.hostRef),
+      communicationChannelRef: readString(body.communicationChannelRef),
+      providerWorkspaceId: readString(body.providerWorkspaceId),
+      replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
+      replyInThreads: body.replyInThreads === true,
+      channelName: readString(body.channelName),
+      channelNamespace: readString(body.channelNamespace),
+    }
+    // Checked before the identity request is looked at, so every Slack payload needs them.
+    const incomplete = refuseIncompleteTarget('control-api slack target signature verify', params.targetId, {
+      hostRef: target.hostRef,
+      communicationChannelRef: target.communicationChannelRef,
+    })
+    if (incomplete) {
+      outcome = 'refused_target'
+      refusal = { status: incomplete.status, error: incomplete.error }
+      return incomplete
+    }
+
+    // A request that did not ask for the identity does not read one, whatever the body holds.
+    if (params.botIdentity === 'not_required') {
+      outcome = 'ok'
+      return { ok: true, ...target, botUserId: null }
+    }
+
+    // The mention checks compare against this id. Without it the reader cannot tell
+    // which mentions address this target, so it refuses instead of guessing.
+    const botUserId = typeof body.botUserId === 'string' ? body.botUserId.trim() : ''
+    if (!botUserId) {
+      log.error('control-api slack target signature verify returned no bot user id', {
+        targetId: params.targetId,
+      })
+      outcome = 'refused_target'
+      refusal = { status: 502, error: 'slack_bot_user_id_missing' }
+      return { ok: false, status: 502, error: 'slack_bot_user_id_missing' }
+    }
+
+    outcome = 'ok'
+    return { ok: true, ...target, botUserId }
+  } finally {
+    log.info('slack_verify_duration', {
+      targetId: params.targetId,
+      botIdentity: params.botIdentity,
+      outcome,
+      durationMs: Date.now() - startedAt,
+      waitMs: params.waitMs,
+      ...refusal,
+    })
   }
 }
 
@@ -286,6 +399,7 @@ export async function resolveTeamsTarget(
     return { ok: false, status: 504, error: 'teams_target_resolve_error' }
   }
 
+  // An unparseable body reads as {}: ok is then not true, so the request is refused below (the log line says non-2xx for a 2xx without ok too).
   const body = (await response.json().catch(() => ({}))) as Partial<
     Extract<TeamsTargetResolveResult, { ok: true }>
   > & { error?: string }
@@ -302,17 +416,58 @@ export async function resolveTeamsTarget(
     }
   }
 
-  return {
-    ok: true,
-    hostRef: String(body.hostRef || ''),
-    communicationChannelRef: String(body.communicationChannelRef || ''),
-    providerWorkspaceId: String(body.providerWorkspaceId || body.tenantId || ''),
-    appId: String(body.appId || ''),
-    appName: String(body.appName || ''),
-    tenantId: String(body.tenantId || body.providerWorkspaceId || ''),
+  const target = {
+    hostRef: readString(body.hostRef),
+    communicationChannelRef: readString(body.communicationChannelRef),
+    providerWorkspaceId: readString(body.providerWorkspaceId),
+    appId: readString(body.appId),
+    appName: readString(body.appName),
+    tenantId: readString(body.tenantId),
     replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
-    channelName: String(body.channelName || ''),
-    channelNamespace: String(body.channelNamespace || ''),
+    channelName: readString(body.channelName),
+    channelNamespace: readString(body.channelNamespace),
+  }
+  // `appId` is not checked here. control-api answers an empty one with `409 teams_target_not_ready`;
+  // a 200 without one is refused by this package's handler with `409 teams_app_id_missing`.
+  const incomplete = refuseIncompleteTarget('control-api teams target resolve', params.targetId, {
+    hostRef: target.hostRef,
+    communicationChannelRef: target.communicationChannelRef,
+    providerWorkspaceId: target.providerWorkspaceId,
+  })
+  if (incomplete) return incomplete
+
+  return { ok: true, ...target }
+}
+
+/** A response field as a trimmed string; anything that is not a string reads as empty. */
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * Refuses a control-api 200 whose target lacks a field the reader acts on. The ref is
+ * checked first and keeps its own code; every other field shares one code. The missing
+ * field names go to the log only.
+ *
+ * This is hardening against a control-api that breaks its own contract: its routes never
+ * send such a 200. A Slack target without `hostRef` or a credentials Secret is answered
+ * `409 slack_target_not_ready`, a Teams target without a tenant `409 teams_target_not_ready`,
+ * and the ref is always built.
+ */
+function refuseIncompleteTarget(
+  operation: string,
+  targetId: string,
+  required: Record<string, string>
+): { ok: false; status: 502; error: string } | null {
+  const missing = Object.keys(required).filter(field => !required[field])
+  if (missing.length === 0) return null
+  log.error(`${operation} returned an incomplete target`, { targetId, missing })
+  return {
+    ok: false,
+    status: 502,
+    error: missing.includes('communicationChannelRef')
+      ? 'channel_ref_missing'
+      : 'control_api_target_incomplete',
   }
 }
 
@@ -356,12 +511,14 @@ async function postProviderTargetProxy(
     ts?: string | null
     id?: string | null
     error?: string
+    providerError?: string
   }
   if (!response.ok || responseBody.ok === false) {
     log.warn(`control-api ${provider} target proxy non-2xx`, {
       status: response.status,
       path,
       error: responseBody.error,
+      providerError: responseBody.providerError,
     })
     return {
       ok: false,
@@ -445,9 +602,7 @@ export function sendTeamsTargetMessage(
     )}/send-message`,
     {
       conversationId: params.conversationId,
-      ...(params.threadConversationId
-        ? { threadConversationId: params.threadConversationId }
-        : {}),
+      ...(params.threadConversationId ? { threadConversationId: params.threadConversationId } : {}),
       ...(params.replyToId ? { replyToId: params.replyToId } : {}),
       serviceUrl: params.serviceUrl,
       text: params.text,

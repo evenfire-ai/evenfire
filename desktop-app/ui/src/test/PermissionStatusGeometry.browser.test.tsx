@@ -676,13 +676,17 @@ describe('EvenDrive permission status Chromium geometry and accessibility', () =
           )
         }
       }
+      // Rename stays aria-disabled until the resource's permission check
+      // settles, and Enter on it does nothing then. Right after the goto that
+      // check can still be running, so press Rename only once it is enabled.
+      const enabledRename = page.getByRole('menuitem', { name: 'Rename', disabled: false })
       await rootOptions.press('Enter')
-      await page.getByRole('menuitem', { name: 'Rename' }).press('Enter')
+      await enabledRename.press('Enter')
       await assertRenameGeometry('folder-active', 'Reports')
       await crumbEditor.press('Escape')
       const rowOptions = page.getByRole('button', { name: 'Options for Financial' })
       await rowOptions.press('Enter')
-      await page.getByRole('menuitem', { name: 'Rename' }).press('Enter')
+      await enabledRename.press('Enter')
       await page.getByRole('textbox', { name: 'New name' }).waitFor()
       await rowOptions.press('Enter')
       await page.getByRole('menuitem', { name: 'Open folder' }).press('Enter')

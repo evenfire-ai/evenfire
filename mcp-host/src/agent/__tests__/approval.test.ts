@@ -321,6 +321,69 @@ describe('AgentStateMachine -- approval handling', () => {
     )
   })
 
+  it('AP-01 · a denial from another user, channel type or channel is refused and leaves the approval pending', async () => {
+    ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      type: 'need_approval',
+      approval: {
+        request_id: 'req-1',
+        tool_name: 'shell_exec',
+        parameters: { command: 'rm -rf /' },
+        description: 'Dangerous command',
+        tool_call_id: 'tc_1',
+        context_snapshot: [],
+      },
+    })
+
+    const task = createTestTask('user-1')
+    await agent.executeTask(task)
+    expect(agent.getState()).toBe('waiting_approval')
+
+    // Channel arguments on every row: the binding check skips the channel
+    // comparisons when both are undefined.
+    const refusals = [
+      {
+        userId: 'other-user',
+        channelType: 'telegram',
+        channelId: 'test-channel',
+        error: 'Approval decision does not match the originating user',
+      },
+      {
+        userId: 'user-1',
+        channelType: 'slack',
+        channelId: 'test-channel',
+        error: 'Approval decision does not match the originating channel type',
+      },
+      {
+        userId: 'user-1',
+        channelType: 'telegram',
+        channelId: 'other-channel',
+        error: 'Approval decision does not match the originating channel',
+      },
+    ]
+    for (const refusal of refusals) {
+      await expect(
+        agent.handleDenial(refusal.userId, 'req-1', refusal.channelType, refusal.channelId)
+      ).resolves.toEqual({
+        success: false,
+        error: refusal.error,
+      })
+      expect(agent.getState()).toBe('waiting_approval')
+      expect(agent.getPendingApprovals().map(approval => approval.requestId)).toContain('req-1')
+    }
+    expect(task.responseCallback).not.toHaveBeenCalledWith(
+      expect.objectContaining({ response: expect.stringContaining('denied') })
+    )
+
+    // Liveness witness: the originating user on the originating channel denies.
+    await expect(
+      agent.handleDenial('user-1', 'req-1', 'telegram', 'test-channel')
+    ).resolves.toEqual({ success: true })
+    expect(agent.getState()).toBe('idle')
+    expect(task.responseCallback).toHaveBeenCalledWith(
+      expect.objectContaining({ response: expect.stringContaining('denied') })
+    )
+  })
+
   it('reports a denial that could not be saved instead of acknowledging it', async () => {
     ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       type: 'need_approval',

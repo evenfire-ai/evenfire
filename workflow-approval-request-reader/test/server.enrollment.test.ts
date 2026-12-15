@@ -14,18 +14,12 @@ vi.mock('../src/channelReaderClient.js', () => ({
 }))
 
 vi.mock('../src/controlApiClient.js', () => ({
-  verifySlackTargetSignature: vi.fn().mockResolvedValue({
-    ok: true,
-    hostRef: 'sandbox-recipes/figure-d-recipe',
-    communicationChannelRef: 'channels/slack-app',
-    providerWorkspaceId: 'T123',
-    channelName: 'slack-app',
-    channelNamespace: 'channels',
-  }),
+  verifySlackTargetSignature: vi.fn(),
 }))
 
 let createServer: (cfg: ReaderConfig) => http.Server
 let handoffSlackEnrollmentToChannelReader: ReturnType<typeof vi.fn>
+let handoffSlackMessageToChannelReader: ReturnType<typeof vi.fn>
 let submitMcpHostDecision: ReturnType<typeof vi.fn>
 let submitMcpHostEnrollment: ReturnType<typeof vi.fn>
 let verifySlackTargetSignature: ReturnType<typeof vi.fn>
@@ -86,7 +80,8 @@ async function postWebhook(
 describe('workflow approval request reader enrollment callbacks', () => {
   beforeAll(async () => {
     ;({ createServer } = await import('../src/server.js'))
-    ;({ handoffSlackEnrollmentToChannelReader } = await import('../src/channelReaderClient.js'))
+    ;({ handoffSlackEnrollmentToChannelReader, handoffSlackMessageToChannelReader } =
+      await import('../src/channelReaderClient.js'))
     ;({ submitMcpHostDecision, submitMcpHostEnrollment } = await import('../src/mcpHostClient.js'))
     ;({ verifySlackTargetSignature } = await import('../src/controlApiClient.js'))
   })
@@ -94,14 +89,18 @@ describe('workflow approval request reader enrollment callbacks', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(handoffSlackEnrollmentToChannelReader).mockResolvedValue({ ok: true })
-    vi.mocked(verifySlackTargetSignature).mockResolvedValue({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    // Like control-api, the bot user id comes back only when the reader asks for it.
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (_cfg: unknown, params: { botIdentity: string }) => ({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+        botUserId: params.botIdentity === 'required' ? 'UAPP' : null,
+      })
+    )
   })
 
   it('confirms Telegram /start link sessions through mcp-host', async () => {
@@ -162,6 +161,7 @@ describe('workflow approval request reader enrollment callbacks', () => {
         targetId: SLACK_TARGET_ID,
         timestamp,
         signature: 'v0=signature',
+        botIdentity: 'not_required',
       })
     )
     expect(handoffSlackEnrollmentToChannelReader).toHaveBeenCalledWith(
@@ -179,7 +179,8 @@ describe('workflow approval request reader enrollment callbacks', () => {
         providerChannelId: 'D123',
       }),
       null,
-      null
+      null,
+      expect.any(Number)
     )
     expect(submitMcpHostEnrollment).not.toHaveBeenCalled()
     expect(submitMcpHostDecision).not.toHaveBeenCalled()
@@ -193,6 +194,7 @@ describe('workflow approval request reader enrollment callbacks', () => {
       providerWorkspaceId: 'T123',
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UBOT888',
       replyOnlyWhenMentioned: true,
     })
     const body = JSON.stringify({
@@ -221,6 +223,10 @@ describe('workflow approval request reader enrollment callbacks', () => {
     )
 
     expect(response.status).toBe(200)
+    expect(verifySlackTargetSignature).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ targetId: SLACK_TARGET_ID, botIdentity: 'required' })
+    )
     await vi.waitFor(() => {
       expect(handoffSlackEnrollmentToChannelReader).toHaveBeenCalledWith(
         expect.any(Object),
@@ -238,10 +244,73 @@ describe('workflow approval request reader enrollment callbacks', () => {
           providerChannelId: 'C123',
         }),
         '1710000000.000001',
-        null
+        null,
+        expect.any(Number)
       )
     })
     expect(submitMcpHostEnrollment).not.toHaveBeenCalled()
     expect(submitMcpHostDecision).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      kind: 'enrollment',
+      text: 'verify 123456',
+      handoff: () => handoffSlackEnrollmentToChannelReader,
+      logged: 'channel',
+      ids: { providerChannelId: 'D123' },
+    },
+    {
+      kind: 'message',
+      text: 'hello',
+      handoff: () => handoffSlackMessageToChannelReader,
+      logged: 'event',
+      ids: { providerEventId: 'slack:T123:D123:1710000000.000001' },
+    },
+  ])('logs the target and the $logged when the $kind hand-off throws', async row => {
+    vi.mocked(row.handoff()).mockRejectedValueOnce(new TypeError('detail that is not logged'))
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const response = await postWebhook(
+        baseConfig,
+        'slack',
+        JSON.stringify({
+          type: 'event_callback',
+          team_id: 'T123',
+          event_id: 'Ev123',
+          event: {
+            type: 'message',
+            channel_type: 'im',
+            user: 'U123',
+            channel: 'D123',
+            text: row.text,
+            ts: '1710000000.000001',
+          },
+        }),
+        {
+          'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+          'x-slack-signature': 'v0=signature',
+        },
+        SLACK_TARGET_ID
+      )
+
+      expect(response).toEqual({ status: 200, body: { ok: true } })
+      expect(row.handoff()).toHaveBeenCalledTimes(1)
+      const logged = consoleError.mock.calls.map(([line]) => JSON.parse(String(line)))
+      expect(logged).toEqual([
+        {
+          ts: expect.any(String),
+          level: 'error',
+          svc: 'workflow-approval-request-reader',
+          module: 'server',
+          msg: `slack ${row.kind} handoff crashed`,
+          targetId: SLACK_TARGET_ID,
+          ...row.ids,
+          error: 'TypeError',
+        },
+      ])
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 })

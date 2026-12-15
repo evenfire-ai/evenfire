@@ -21,8 +21,77 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | Field                          | Type     | Required | Description                                                                                                                                                                                                                                                            |
 | ------------------------------ | -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.hostRef`                 | string   | yes      | Reference to the Host this channel configuration belongs to. The channel-reader uses this to filter which channels it processes.                                                                                                                                       |
-| `spec.credentialsSecretRef`    | object   | no       | Reference (`{ name }`) to a Secret in the `channels` namespace holding provider credentials for this channel — keyed by type: `telegram-bot-token`, `slack-bot-token`, `slack-signing-secret`, `teams-app-password`, `email-username`, `email-password`. Auto-created as `cc-<ccname>-credentials` when set via the Control UI; raw YAML may point at a shared Secret. |
+| `spec.credentialsSecretRef`    | object   | no       | Reference (`{ name }`) to a Secret in the `channels` namespace holding provider credentials for this channel — keyed by type: `telegram-bot-token`, `slack-bot-token`, `slack-signing-secret`, `teams-app-password`, `email-username`, `email-password`. Must name the channel's own Secret, `cc-<ccname>-credentials`, which is auto-created when credentials are set via the Control UI. See [Credentials Secret name](#credentials-secret-name). |
 | `spec.access`                  | object   | no       | Users and teams allowed to connect conversations to this channel: `access.users[]` and `access.teams[]` (string lists). The Control UI restricts these to principals that already have access to `hostRef`.                                                            |
+
+#### Credentials Secret name
+
+A channel must name its own Secret, `cc-<ccname>-credentials`. Two channels
+cannot share one.
+
+- host-context-controller (HCC) grants the Host's channel-reader `get` on that
+  name only. For a channel that names another Secret, HCC grants nothing and
+  writes the `SecretResolved` condition with status `False` and reason
+  `ReaderAccessNotGranted`.
+- control-api answers 400 to a create or an update whose
+  `spec.credentialsSecretRef` names another Secret, and to an update without a
+  ref when the stored one names another Secret. The credentials routes
+  (`PUT` and key `DELETE`) answer 409 with code
+  `communication_channel_credentials_secret_ref_foreign`. Deleting the channel
+  leaves the other Secret in place.
+- The Host's channel-reader refuses a channel that names another Secret, also
+  when that Secret belongs to another channel of the Host. It does not read the
+  Secret and leaves the channel out, so the agent neither receives nor answers
+  messages on that channel.
+- control-api does not refuse a stored reference to another Secret. Until you
+  repair it, control-api still reads that Secret, for example to send approval
+  notifications and to check Slack signatures.
+
+To repair a channel that names another Secret, create its own Secret first and
+then point the channel at it. The steps are the same before and after the
+upgrade to this release. Do not delete the channel to repair it: an earlier
+control-api also deletes the Secret that the channel names, even when other
+channels use it.
+
+1. Copy the provider credentials into the channel's own Secret. Leave out of the
+   list the keys of providers that this channel does not use:
+
+   ```bash
+   KCTX='<kubectl context of the cluster>'
+   NAMESPACE='channels'   # the namespace of the CommunicationChannel
+   CHANNEL='<ccname>'
+   OTHER_SECRET='<name in spec.credentialsSecretRef>'
+   kubectl --context "$KCTX" -n "$NAMESPACE" get secret "$OTHER_SECRET" -o json \
+     | jq --arg name "cc-$CHANNEL-credentials" '{apiVersion, kind, type: "Opaque",
+         metadata: {name: $name, namespace: .metadata.namespace},
+         data: (.data | with_entries(select(.key | IN(
+           "telegram-bot-token", "slack-bot-token", "slack-signing-secret",
+           "teams-app-password", "email-username", "email-password"))))}' \
+     | kubectl --context "$KCTX" create -f -
+   ```
+
+   If `kubectl create` answers `AlreadyExists`, the channel already has its own
+   Secret. Whether you copied it or it already existed, check before step 2 that
+   the Secret holds the channel's provider keys with their current values: a
+   Secret without them leaves the channel without credentials. If the other
+   Secret does not exist, create `cc-<ccname>-credentials` (type `Opaque`) with
+   the channel's provider keys instead of copying it.
+
+2. Point the channel at its own Secret:
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NAMESPACE" patch communicationchannels.clerum.io "$CHANNEL" \
+     --type merge -p "{\"spec\":{\"credentialsSecretRef\":{\"name\":\"cc-$CHANNEL-credentials\"}}}"
+   ```
+
+The other Secret stays in place. The edit page in Control UI cannot make this
+repair, because it sends the stored reference back.
+
+A channel with a dot in its name cannot be repaired: the CRD accepts no dot in
+`spec.credentialsSecretRef.name`, so step 2 is refused. Delete that channel with
+`kubectl`, which leaves the Secret it names in place, and create it again under a
+name without a dot. The Slack and Teams webhook URLs contain the channel name, so
+copy the new URL into the provider's settings.
 
 ### Telegram
 
@@ -36,7 +105,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.telegram[].handle`                 | string                              | no       | Telegram username/handle captured at setup (no secrets).                                                                                                                                                                                                                                     |
 | `spec.telegram[].confirmedByUserId`      | string                              | no       | Clerum user ID that confirmed this conversation. Required for workflow approval authorization (see the upgrade note below).                                                                                                                                                                  |
 | `spec.telegram[].confirmedAt`            | string (date-time)                  | no       | Time this conversation was confirmed.                                                                                                                                                                                                                                                        |
-| `spec.telegram[].replyOnlyWhenMentioned` | boolean                             | no       | If `true`, in groups and supergroups the bot only processes messages that @mention the bot, use a `text_mention` entity for the bot, or reply to the bot. Private chats are unaffected. `/approve` and `/deny` commands are always accepted from verified users after backend authorization. |
+| `spec.telegram[].replyOnlyWhenMentioned` | boolean                             | no       | If `true`, in groups and supergroups the bot only processes messages that @mention the bot, use a `text_mention` entity for the bot, or reply to the bot. Private chats are unaffected. Typed approval commands (`/approve`, `/approve always`, `/deny`, and the workflow forms `/approve <recipe>` and `/deny <recipe>`) are not filtered by this flag. In groups and supergroups a typed approval command decides when its text names this bot, whatever this flag says, for example `/approve@<bot username>`. A command that names no bot gets a notice and decides nothing; sending it as a reply to a message, the bot's own included, does not address the bot. `/approve@<another bot>` is ignored, and a message that starts with another bot's mention is an ordinary message, not an approval command. Private chats need no addressing. |
 
 #### Telegram global settings
 
@@ -44,7 +113,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | ---------------------------------------------- | ------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.telegramSettings`                        | object  | no       | Global Telegram bot behavior for conversations confirmed later.                                                                    |
 | `spec.telegramSettings.botHandle`              | string  | no       | Public Telegram bot handle (pattern `^@?[A-Za-z0-9_]{5,32}$`) shown to users during setup. Not a secret — the token stays in the credentials Secret. |
-| `spec.telegramSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, group and supergroup messages must mention or reply to the bot.                                                         |
+| `spec.telegramSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, group and supergroup messages must mention or reply to the bot. Typed approval commands follow the rule described for `spec.telegram[].replyOnlyWhenMentioned`. |
 
 ### Email
 
@@ -65,7 +134,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.slack[].title`                  | string   | no                         | Slack conversation title captured at setup.                                                                                                                                                                                                           |
 | `spec.slack[].userIds`                | string[] | yes for workflow approvals | Allowed Slack user IDs for this group (e.g. `U0123456789`). Workflow approval decisions use this stable identity.                                                                                                                                     |
 | `spec.slack[].userNames`              | string[] | legacy                     | Legacy allowed Slack usernames for non-workflow chat filtering. Usernames are not accepted as workflow approval identity.                                                                                                                             |
-| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | If `true`, only process messages that include an app mention of this bot (`<@USER_ID>`). Non-approval messages are dropped until Slack `auth.test` returns a bot `user_id`. `/approve` and `/deny` commands are always accepted from allowed senders. |
+| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | Not read for Slack apps. Slack messages arrive through `workflow-approval-request-reader`, which takes this setting from `spec.slackSettings.replyOnlyWhenMentioned`. |
 
 > **Schema constraint (`anyOf`).** `channelId` alone is not a valid Slack group.
 > Every `slack[]` entry must additionally supply **either** `userIds` **and**
@@ -80,8 +149,8 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.slackSettings`                        | object  | no       | Public Slack app metadata and global bot behavior for conversations confirmed later. App secrets stay in `credentialsSecretRef`. |
 | `spec.slackSettings.workspaceId`            | string  | no       | Slack workspace/team ID (pattern `^T[A-Z0-9]+$`) used while conversations are confirmed.                          |
 | `spec.slackSettings.botHandle`              | string  | no       | Slack App name shown to users during setup.                                                                       |
-| `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, process Slack messages only when the app is mentioned.                                                 |
-| `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. |
+| `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, a message in a channel or group DM is processed only when it mentions the app; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels and group DMs, whatever this flag says. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere. |
+| `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. If `false` or unset, responses are posted at the top level, except that the agent's replies to a message sent inside a thread (in any conversation other than a one-to-one direct message) are posted in that thread. |
 
 ### Microsoft Teams
 
@@ -128,6 +197,43 @@ but they do not verify users for workflow approvals. Users who previously relied
 on `userIds` for Telegram approvals must re-verify the relevant conversation
 after this change so the CommunicationChannel receives a `confirmedByUserId`
 entry for that user.
+
+## Status
+
+host-context-controller (HCC) writes the status.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `status.conditions[]` | object[] | Standard conditions with `type`, `status`, `reason`, `message` and `lastTransitionTime`. HCC writes one type, `SecretResolved`. It carries no `observedGeneration`. |
+
+`SecretResolved` says whether the channel-reader of the channel's Host can read
+the channel's credentials Secret. Control UI shows it as the Credentials badge.
+
+| `status` | `reason` | Meaning |
+|----------|----------|---------|
+| `True` | `SecretFound` | The channel's own Secret exists and the reader is granted `get` on it. |
+| `True` | `NoSecretRef` | The channel names no Secret, so the reader needs none. |
+| `False` | `SecretNotFound` | The channel names its own Secret, and that Secret does not exist. |
+| `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)). |
+| `Unknown` | `ReaderNotReconciled` | The channel moved to another Host or now names its own Secret, and HCC could not set up the reader of its Host. The HCC log has the error; the Host resource does not show it. |
+
+The stored condition stays as it is while HCC has not synced its list of
+CommunicationChannels, and when a Host reconcile ends before the channel-reader
+step, for example because the Host's own Secret is missing. In those two cases a
+channel with no condition yet gets none, and a channel whose reference or Host
+has just changed keeps the old verdict.
+
+A Host reconcile can also reach the channel-reader step and fail there: it
+cannot apply the reader's ServiceAccount, Role or RoleBinding, read the
+credentials Secrets or apply the channel-reader Deployment. A channel that names
+its own Secret then keeps a stored condition that is about the same Host and
+Secret. Any other stored condition becomes `Unknown`, and a channel with no
+condition yet gets none.
+
+While the Host has no channel-reader Deployment, a change
+to a credentials Secret writes nothing; the next Host reconcile that reaches the
+channel-reader step writes the condition. HCC does not write to a channel whose
+Host does not exist.
 
 ## Additional Printer Columns
 

@@ -10,7 +10,12 @@ import type {
 } from '../../../src/types'
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '../constants/navigation'
 import { pickLatestAgent } from '../lib/agents'
+import {
+  isComposerDraftOwnerAttachmentLive,
+  isComposerDraftOwnerHandoffActive,
+} from '../lib/composerDraftStore'
 import { toPrettyJson } from '../lib/format'
+import { gfsSessionScope } from '../lib/gfsSessionAuthority'
 import {
   type HostAuthorityHoldKind,
   type HostAuthorityStore,
@@ -394,8 +399,64 @@ export function useAppController() {
     },
     [hostAuthority]
   )
+  const resolveComposerAttachmentOwnerId = useCallback(
+    (agentRef: string | null, chatId: string | null) => {
+      const unresolvedOwner = JSON.stringify(['unresolved-workspace-composer', agentRef, chatId])
+      const matchesComposer = (tab: (typeof nav.workspaceTabs.tabs)[number]) =>
+        tab.kind === 'chat' &&
+        (tab.chat?.agentRef ?? null) === agentRef &&
+        (tab.chat?.chatId ?? null) === chatId
+      if (nav.navItem === DESKTOP_ROUTES.chat) {
+        if (!nav.activeTab) return null
+        if (!matchesComposer(nav.activeTab)) {
+          const activeBlankOwner =
+            nav.activeTab.kind === 'chat' &&
+            nav.activeTab.chat?.chatId == null &&
+            nav.activeTab.chat?.agentRef === agentRef
+              ? nav.activeTab.draftOwnerId
+              : null
+          if (chatId && activeBlankOwner && isComposerDraftOwnerHandoffActive(activeBlankOwner))
+            return activeBlankOwner
+          if (chatId && activeBlankOwner) return null
+          return unresolvedOwner
+        }
+        if (
+          nav.activeTab.draftOwnerId &&
+          (!chatId || isComposerDraftOwnerAttachmentLive(nav.activeTab.draftOwnerId))
+        )
+          return nav.activeTab.draftOwnerId
+        return chatId ? null : unresolvedOwner
+      }
+      const matchingTabs = nav.workspaceTabs.tabs.filter(matchesComposer)
+      const drawerTab =
+        matchingTabs.find(tab => tab.id === nav.lastActiveChatTabId) ?? matchingTabs[0]
+      if (
+        drawerTab?.draftOwnerId &&
+        (!chatId || isComposerDraftOwnerAttachmentLive(drawerTab.draftOwnerId))
+      )
+        return drawerTab.draftOwnerId
+      if (!drawerTab && chatId) {
+        const activeBlank = nav.workspaceTabs.tabs.find(
+          tab =>
+            tab.kind === 'chat' &&
+            tab.chat?.chatId == null &&
+            tab.chat?.agentRef === agentRef &&
+            tab.draftOwnerId &&
+            isComposerDraftOwnerHandoffActive(tab.draftOwnerId)
+        )
+        if (activeBlank?.kind === 'chat' && activeBlank.draftOwnerId)
+          return activeBlank.draftOwnerId
+      }
+      return drawerTab ? (chatId ? null : unresolvedOwner) : null
+    },
+    [nav.activeTab, nav.lastActiveChatTabId, nav.navItem, nav.workspaceTabs.tabs]
+  )
   const chat = useAgentChatController({
     selectedAgent: nav.selectedAgent,
+    resolveComposerOwnerId: resolveComposerAttachmentOwnerId,
+    getComposerOwnerAgent: nav.getComposerOwnerAgent,
+    isComposerOwnerLive: nav.isComposerOwnerLive,
+    liveComposerOwnerIds: nav.liveComposerOwnerIds,
     agentNames: agentsData.agentNames,
     currentUserId: auth.me?.id,
     currentTeamId,
@@ -416,8 +477,27 @@ export function useAppController() {
     isHostAccessBlocked,
     getHostAuthorityEpoch,
     hostAuthorityRevision,
+    isCurrentBlankDraftOwner: nav.isCurrentBlankDraftOwner,
+    publishFirstSendChat: nav.publishFirstSendChat,
     chatAuthorityTeamId: principalTeamId,
   })
+  const handleSendAgentMessage = useCallback(
+    async (text: string, workspaceTabId?: string | null) => {
+      if (
+        nav.selectedAgent &&
+        chat.isChatProjectionCurrent(nav.selectedAgent, null) &&
+        (!workspaceTabId || !nav.isCurrentBlankDraftOwner(workspaceTabId, nav.selectedAgent))
+      )
+        return
+      await chat.handleSendAgentMessage(text, workspaceTabId)
+    },
+    [
+      chat.handleSendAgentMessage,
+      chat.isChatProjectionCurrent,
+      nav.isCurrentBlankDraftOwner,
+      nav.selectedAgent,
+    ]
+  )
 
   // §4.7.4: the ONE central approval-decision function, bound to the chat
   // controller's FSM store. All four surfaces (desktop notification, in-app bell,
@@ -433,6 +513,7 @@ export function useAppController() {
             window.clerum.rpc.approveToolCall(t.agentRef, t.taskId, t.requestId, [t.agentRef], {
               teamId: t.teamId ?? undefined,
               alwaysApprove: t.alwaysApprove === true,
+              ...(t.shellAction ? { shellAction: t.shellAction } : {}),
             }),
           deny: t =>
             window.clerum.rpc.denyToolCall(
@@ -565,9 +646,14 @@ export function useAppController() {
 
   const getCatalogRefreshPromise = useCallback(() => {
     if (!catalogRefreshPromiseRef.current) {
-      catalogRefreshPromiseRef.current = window.clerum.access.refreshCatalog().finally(() => {
+      const refreshPromise = window.clerum.access.refreshCatalog().finally(() => {
         catalogRefreshPromiseRef.current = null
       })
+      // Keep the shared producer marked as observed while React Query's
+      // downstream error handler attaches. Callers still receive this same
+      // rejecting promise, so refresh state and awaited tasks retain the error.
+      void refreshPromise.catch(() => undefined)
+      catalogRefreshPromiseRef.current = refreshPromise
     }
     return catalogRefreshPromiseRef.current
   }, [])
@@ -935,7 +1021,11 @@ export function useAppController() {
             // Scope this refresh to the replacement session's existing query
             // keys. Other cached principals/environments must not refetch
             // under the newly published main-process session.
-            const currentGfsSessionScope = `${auth.runtimeConfigState?.envKey ?? ''}:${sessionState.me.id}:${sessionState.me.teamId ?? ''}`
+            const currentGfsSessionScope = gfsSessionScope({
+              isAuthenticated: true,
+              me: sessionState.me,
+              runtimeConfigState: auth.runtimeConfigState,
+            })
             await queryClient.invalidateQueries({
               queryKey: desktopQueryKeys.gfsRoot,
               predicate: query =>
@@ -1146,6 +1236,7 @@ export function useAppController() {
         // with the live app on the `apps` route and needs to swap the shared
         // <ChatPage>'s conversation in place, so it must not navigate away.
         keepNavItem?: boolean
+        workspaceTabId?: string
         navigationIntentAlreadyStarted?: boolean
       } = {}
     ) => {
@@ -1154,9 +1245,9 @@ export function useAppController() {
       // Fast path — ONLY when we are already on the chat route. `switchToChat`
       // sets the active chat imperatively and leaves no pending selection behind,
       // which is safe exactly while the agent-selection effect
-      // (useAgentChatController, deps [currentTeamId, navItem, selectedAgent])
+      // (useAgentChatController, deps [currentTeamId, isChatRoute, selectedAgent])
       // is NOT about to re-run. Coming from any other route the `setNavItem`
-      // below flips `navItem`, that effect re-runs, finds no pending selection
+      // below enters the chat route, that effect re-runs, finds no pending selection
       // and takes its reset branch (activeChatId -> null) — which would blank the
       // just-opened session into the "new chat" empty state for a frame and then
       // auto-select the most recent chat instead of the requested one. So from
@@ -1168,10 +1259,11 @@ export function useAppController() {
       // when the route is changing to (or staying on) a non-chat route (the app
       // drawer). The pending selection is what survives a route change — but it is
       // only replayed when the agent-selection effect re-runs (deps include
-      // `navItem`/`selectedAgent`). When `keepNavItem` selects a chat of the
-      // ALREADY-selected agent WITHOUT a route change (drawer reopen / switcher),
-      // neither dep changes, the effect never replays, and the pending selection
-      // is left stuck loading. That case gets an imperative `switchToChat` below.
+      // `isChatRoute`/`selectedAgent`, so a move between two non-chat routes does
+      // not re-run it). When `keepNavItem` selects a chat of the ALREADY-selected
+      // agent without crossing the chat route (drawer reopen / switcher), neither
+      // dep changes, the effect never replays, and the pending selection is left
+      // stuck loading. That case gets an imperative `switchToChat` below.
       if (
         targetChatId &&
         nav.selectedAgent === agentName &&
@@ -1203,6 +1295,15 @@ export function useAppController() {
         return
       }
       const shouldSelectLatest = targetChatId ? false : options.selectLatest !== false
+      if (options.keepNavItem && !targetChatId) {
+        // The drawer needs an exact blank-chat placement even while the app tab
+        // remains active. Register it before publishing the agent selection so
+        // composer drafts bind to the live workspace owner from the first render.
+        const prepared = nav.prepareDrawerBlankChatTab(agentName, options.workspaceTabId)
+        if (options.workspaceTabId && !prepared) return
+      } else if (options.keepNavItem && targetChatId) {
+        nav.rememberDrawerChatBinding(agentName, targetChatId)
+      }
       const pendingSelectionOptions: {
         selectLatest: boolean
         suppressAutoSelect: boolean
@@ -1261,6 +1362,8 @@ export function useAppController() {
       fullSetStatus,
       nav.activateChatTab,
       nav.navItem,
+      nav.prepareDrawerBlankChatTab,
+      nav.rememberDrawerChatBinding,
       nav.selectedAgent,
       nav.setSelectedAgent,
       nav.setSelectedAgentRoute,
@@ -1364,10 +1467,10 @@ export function useAppController() {
         }
 
         // Same imperative-fast-path guard as handleSelectChatAgent: `switchToChat`
-        // leaves no pending selection, so it only survives while the route (and
-        // hence the agent-selection effect's deps) does not change. Opening a
-        // notification from the Apps embed / a workspace / settings flips
-        // `navItem` below, re-running that effect into its reset branch — the
+        // leaves no pending selection, so it only survives while the agent-selection
+        // effect does not re-run. Opening a notification from the Apps embed / a
+        // workspace / settings enters the chat route below, which flips that
+        // effect's `isChatRoute` dep and re-runs it into its reset branch — the
         // conversation would blank to the "new chat" empty state and then land on
         // the most recent chat instead of the notification's. From another route
         // we fall through to the pending-selection path, which replays the
@@ -1630,6 +1733,7 @@ export function useAppController() {
     availableTeamIds,
     teamDirectoryHydrated: teamsData.teamDirectoryHydrated,
     authenticatedPrincipalIdentity,
+    authorityScope,
     email: auth.email,
     password: auth.password,
     desktopSetupAuthorizationToken: auth.desktopSetupAuthorizationToken,
@@ -1650,6 +1754,9 @@ export function useAppController() {
     showRuntimeConfigSelector: auth.showRuntimeConfigSelector,
     dependencyHealth: auth.dependencyHealth,
     hasDependencyOutage: auth.hasDependencyOutage,
+    loginScreen: auth.loginScreen,
+    browserSignIn: auth.browserSignIn,
+    refreshLoginMethods: auth.refreshLoginMethods,
     setBooting: auth.setBooting,
     setEmail: auth.setEmail,
     setPassword: auth.setPassword,
@@ -1675,6 +1782,8 @@ export function useAppController() {
     handleConfirmDesktopEnvironmentSwitchConfirmation:
       auth.handleConfirmDesktopEnvironmentSwitchConfirmation,
     handleOpenDesktopRelease: auth.handleOpenDesktopRelease,
+    handleStartBrowserSignIn: auth.handleStartBrowserSignIn,
+    handleCancelBrowserSignIn: auth.handleCancelBrowserSignIn,
     setDesktopEnvironmentSetupComplete: auth.setDesktopEnvironmentSetupComplete,
     handleLogout,
 
@@ -1689,12 +1798,15 @@ export function useAppController() {
     // Universal tab store (single writer; App composes the strip/reveal/reconcile
     // over these — `navItem` above is its read-only projection).
     workspaceTabs: nav.workspaceTabs,
+    getWorkspaceTabs: nav.getWorkspaceTabs,
     setWorkspaceTabs: nav.setWorkspaceTabs,
     captureWorkspaceNavigation: nav.captureWorkspaceNavigation,
     restoreWorkspaceNavigation: nav.restoreWorkspaceNavigation,
     navigationIntentSequence: nav.navigationIntentSequence,
     beginUserNavigationIntent: nav.beginUserNavigationIntent,
+    invalidateComposerViewIntent: chat.invalidateComposerViewIntent,
     isNavigationIntentCurrent: nav.isNavigationIntentCurrent,
+    isChatProjectionCurrent: chat.isChatProjectionCurrent,
     activeWorkspaceTab: nav.activeTab,
     nextWorkspaceTabId: nav.nextWorkspaceTabId,
     appsPickerActive: nav.appsPickerActive,
@@ -1702,9 +1814,9 @@ export function useAppController() {
     clearAppsPicker: nav.clearAppsPicker,
     activateWorkspaceChatTab: nav.activateChatTab,
     lastActiveChatTabId: nav.lastActiveChatTabId,
+    rememberDrawerChatTab: nav.rememberDrawerChatTab,
     openFilesSection: nav.openFilesSection,
     openPreviewSection: nav.openPreviewSection,
-    beginGfsResourceNavigation: nav.beginGfsResourceNavigation,
     beginConfirmedGfsResourceNavigation: nav.beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent: nav.isGfsResourceNavigationCurrent,
     activateGfsResourceNavigation: nav.activateGfsResourceNavigation,
@@ -1765,6 +1877,7 @@ export function useAppController() {
     hasOlderMessages: chat.hasOlderMessages,
     olderMessagesLoading: chat.olderMessagesLoading,
     composerImageAttachments: chat.composerImageAttachments,
+    composerAttachmentOwnerKey: chat.composerAttachmentOwnerKey,
     composerFileAttachments: chat.composerFileAttachments,
     composerFileRefusals: chat.composerFileRefusals,
     composerReferenceAttachments: chat.composerReferenceAttachments,
@@ -1786,12 +1899,13 @@ export function useAppController() {
     handleSelectChat: chat.handleSelectChat,
     handleLoadOlderMessages: chat.handleLoadOlderMessages,
     loadMoreChatSessions: chat.loadMoreChatSessions,
-    handleSendAgentMessage: chat.handleSendAgentMessage,
+    handleSendAgentMessage,
     handleRetryFailedAgentSend: chat.handleRetryFailedAgentSend,
     handleRecoverFailedAgentSend: chat.handleRecoverFailedAgentSend,
     handleDiscardFailedAgentSend: chat.handleDiscardFailedAgentSend,
     clearComposerSendError: chat.clearComposerSendError,
     handleAddComposerImageAttachments: chat.handleAddComposerImageAttachments,
+    captureComposerImageReadOwner: chat.captureComposerImageReadOwner,
     handleUpdateComposerImageAttachment: chat.handleUpdateComposerImageAttachment,
     handleRemoveComposerImageAttachment: chat.handleRemoveComposerImageAttachment,
     handleAddComposerFiles: chat.handleAddComposerFiles,
@@ -1799,6 +1913,8 @@ export function useAppController() {
     handleAddComposerReferenceAttachments: chat.handleAddComposerReferenceAttachments,
     handleRemoveComposerReferenceAttachment: chat.handleRemoveComposerReferenceAttachment,
     handleClearComposerAttachments: chat.handleClearComposerAttachments,
+    addSuggestedFileReference: chat.addSuggestedFileReference,
+    addSuggestedLocationReference: chat.addSuggestedLocationReference,
     cancelTask: chat.cancelTask,
 
     // MCP Server

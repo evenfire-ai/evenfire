@@ -13,7 +13,6 @@ import {
   updateAdminUserContext,
 } from '../../services/directory/index.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
-import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
   preferVerifiedMediumAccount,
@@ -26,21 +25,13 @@ async function userExists(userId: string): Promise<boolean> {
   return Boolean(await getAdminUserContext(userId))
 }
 
-function mediumLifecycleStatus(error: string): number {
-  if (error === 'unsupported_medium') return 400
-  if (error === 'telegram_target_required') return 400
-  if (error === 'slack_workspace_id_required') return 400
-  if (error === 'invalid_provider_workspace_id') return 400
-  return 500
-}
-
 export function createAdminUsersRouter(gateway: K8sGateway): Router {
   const router = Router()
 
   router.get('/admin/users', async (req, res, next) => {
     try {
       const q = String(req.query.q || '')
-      res.status(200).json({ items: await listUsers(q) })
+      res.status(200).json({ items: await listUsers(q, { includeRetired: true }) })
     } catch (error) {
       next(error)
     }
@@ -93,38 +84,6 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
       next(error)
     }
   })
-
-  router.post(
-    '/admin/users/:userId/workflow-approval-mediums/link-sessions',
-    async (req, res, next) => {
-      try {
-        if (!(await userExists(req.params.userId))) {
-          res.status(404).json({ error: 'not_found' })
-          return
-        }
-        const result = await createMediumLinkSession({
-          userId: req.params.userId,
-          medium: String(req.body?.medium || '').trim(),
-          providerWorkspaceId: req.body?.providerWorkspaceId,
-        })
-        res.status(202).json({
-          linkSessionId: result.id,
-          nonce: result.nonce,
-          expiresAt: result.expiresAt,
-          deepLinkUrl: result.deepLinkUrl,
-        })
-      } catch (error) {
-        if (error instanceof Error) {
-          const status = mediumLifecycleStatus(error.message)
-          if (status !== 500) {
-            res.status(status).json({ error: error.message })
-            return
-          }
-        }
-        next(error)
-      }
-    }
-  )
 
   router.put(
     '/admin/users/:userId/workflow-approval-mediums/:accountId/preference',
@@ -181,6 +140,10 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         }
         if (result.error === 'no_accepted_invitation') {
           res.status(409).json({ error: 'no_accepted_invitation' })
+          return
+        }
+        if (result.error === 'oidc_linked') {
+          res.status(409).json({ error: 'oidc_linked' })
           return
         }
       }

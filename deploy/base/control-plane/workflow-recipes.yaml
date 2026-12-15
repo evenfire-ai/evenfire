@@ -121,6 +121,19 @@ spec:
               name: control-api-config
               key: CLERUM_REGISTRY_URL
               optional: true
+        # profile-ui origin for the EvenDrive web links of workflow pods
+        # (forwarded to workflow mcp-host pods as MCP_HOST_PROFILE_UI_BASE_URL).
+        # Same key invitations already send users to, read from the rendered
+        # ConfigMap at container start, so a later change to the key needs a
+        # WRC restart (which recreates the eager SDK mcp-host pods). Optional:
+        # without the key WRC forwards nothing, so the pods have no origin to
+        # build web links from.
+        - name: WRC_PROFILE_UI_BASE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: control-api-config
+              key: CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL
+              optional: true
         # Step output stored in WorkflowRecipe status is only a bounded preview.
         # Keep max_steps * preview_chars under the Kubernetes object budget
         # (etcd default ~1.5MiB; GKE API server request body commonly ~3MiB).

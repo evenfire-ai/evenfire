@@ -21,6 +21,7 @@ RUN npm ci && npm run build
 WORKDIR /app
 COPY packages/workflow-recipe-capability-policy ./packages/workflow-recipe-capability-policy
 COPY packages/image-policy ./packages/image-policy
+COPY packages/desktop-app-links/package.json packages/desktop-app-links/index.cjs packages/desktop-app-links/index.d.ts ./packages/desktop-app-links/
 COPY workflow-recipes/package.json workflow-recipes/package-lock.json ./workflow-recipes/
 WORKDIR /app/workflow-recipes
 RUN npm ci
@@ -50,6 +51,7 @@ RUN npm ci --omit=dev
 WORKDIR /app
 COPY packages/workflow-recipe-capability-policy ./packages/workflow-recipe-capability-policy
 COPY packages/image-policy ./packages/image-policy
+COPY packages/desktop-app-links/package.json packages/desktop-app-links/index.cjs packages/desktop-app-links/index.d.ts ./packages/desktop-app-links/
 
 COPY workflow-recipes/package.json workflow-recipes/package-lock.json ./workflow-recipes/
 WORKDIR /app/workflow-recipes

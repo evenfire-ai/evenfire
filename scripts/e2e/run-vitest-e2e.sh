@@ -19,6 +19,9 @@ DEFAULT_NODE_UNIT_VITEST_SUITES=(
   # Chat body budget parity (#678): compares rpc-proxy, mcp-host and composer
   # sources, so it needs no cluster either.
   integration/chat-body-budget-parity.test.ts
+  # E2E helper contract: stubs fetch and checks which edge each helper uses,
+  # so it needs no cluster.
+  helpers.test.ts
 )
 DEFAULT_CLUSTER_VITEST_SUITES=(
   gfsUploadProductMutation.test.ts
@@ -142,6 +145,13 @@ run_selected_vitest_suites() {
   for suite in "${default_suites[@]}"; do
     [[ -f "${suite}" ]] || die "Vitest suite not found: ${suite} (renamed or deleted?). A gate cannot pass over a suite that never ran."
   done
+  if [[ "${VITEST_SUITE_GROUP}" == "node-unit" ]]; then
+    # The default node-unit suites have isolated fixtures and use no cluster.
+    run_vitest_gate --fileParallelism \
+      "--maxWorkers=${VITEST_MAX_WORKERS:-2}" "--minWorkers=${VITEST_MIN_WORKERS:-1}" \
+      "${default_suites[@]}"
+    return
+  fi
   run_vitest_gate "${default_suites[@]}"
 }
 

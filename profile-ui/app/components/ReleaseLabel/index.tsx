@@ -11,7 +11,8 @@ import type { ReleaseIdentityState, ReleaseLabelProps } from './types'
 
 // The platform release the tenant is running, read from external-rest-api's
 // release manifest. This is deliberately NOT profile-ui's package version: that
-// number is a per-commit counter (scripts/precommit/bump-staged-package-versions.mjs)
+// number is a service counter (raised at release by
+// scripts/release/bump-service-counters.mjs, so it can repeat across releases)
 // and is not a release coordinate, so it can never be matched to a tag, a
 // release, or a docs page.
 //

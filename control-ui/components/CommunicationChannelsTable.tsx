@@ -1,6 +1,7 @@
 'use client'
 
 import { useMemo, useState } from 'react'
+import Image from 'next/image'
 import {
   DataTable,
   TableRow,
@@ -8,17 +9,24 @@ import {
   TableViewport,
   useTableSort,
 } from '@clerum/frontend-components'
+import { TabBar } from '@components/TabBar'
+import { CONTROL_ROUTES } from '@constants/routes'
 import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
   communicationChannelProviderLabel,
 } from '@lib/communicationChannelProviders'
-import type { CommunicationChannelItem } from '@lib/communicationChannels'
+import {
+  type CommunicationChannelCondition,
+  type CommunicationChannelItem,
+  communicationChannelCredentialsBadge,
+} from '@lib/communicationChannels'
 import { apiSend } from '../lib/api'
 import { useConfirmDialog } from './ConfirmDialog'
 import { RowActionsMenu } from './RowActionsMenu'
 import { SectionSearchInput } from './SectionSearchInput'
 import { IconBroadcast } from './Sidebar/icons'
+import { SlackReplyToAllWarning } from './SlackReplyToAllWarning'
 import { TableHeaderRow } from './TableHeaderRow'
 import type { TableHeaderColumn } from './TableHeaderRow/types'
 import { TablePanelHeader } from './TablePanelHeader'
@@ -34,10 +42,29 @@ function summary(item: CommunicationChannelItem): string {
   return `agent: ${agent} | telegram: ${tg}, slack: ${sl}, teams: ${tm}`
 }
 
+/** The reader-credentials state of one channel, as text in a toned badge. */
+export function CommunicationChannelCredentialsBadge({
+  conditions,
+}: {
+  conditions: CommunicationChannelCondition[] | undefined
+}) {
+  const badge = communicationChannelCredentialsBadge(conditions)
+  return (
+    <span
+      className={`cu-connector-badge cu-connector-badge--status-${badge.tone}`}
+      title={badge.title}
+    >
+      {badge.label}
+    </span>
+  )
+}
+
+type ChannelSortKey = 'name' | 'agent' | 'credentials'
+
 const COMMUNICATION_CHANNEL_COLUMNS: TableHeaderColumn[] = [
-  { key: 'name', label: 'Name', width: '50%' },
-  { key: 'agent', label: 'Agent', width: '22%' },
-  { key: 'type', label: 'Type', width: '16%' },
+  { key: 'name', label: 'Name' },
+  { key: 'agent', label: 'Agent' },
+  { key: 'credentials', label: 'Credentials' },
   { key: 'actions', width: '3.5rem', align: 'right', ariaLabel: 'Actions' },
 ]
 
@@ -93,7 +120,9 @@ export function CommunicationChannelsTable({
   onCreateChannel,
   onCopyChannel,
   onOpenChannel,
+  provider,
 }: {
+  provider?: CommunicationChannelProvider
   items: CommunicationChannelItem[]
   onChanged: () => Promise<void>
   loading?: boolean
@@ -118,9 +147,24 @@ export function CommunicationChannelsTable({
     [items]
   )
   const normalizedSearch = searchQuery.trim().toLowerCase()
+  const providerRows = useMemo(
+    () => (provider ? rows.filter(({ item }) => configuredProviders(item).has(provider)) : rows),
+    [rows, provider]
+  )
+  // Read before the search filter, so a search never hides a channel from the
+  // warning. A row without a name is named '-', as its table cell shows it.
+  const slackReplyToAllNames = useMemo(
+    () =>
+      provider === 'slack'
+        ? providerRows
+            .filter(({ item }) => item.spec?.slackSettings?.replyOnlyWhenMentioned !== true)
+            .map(({ item }) => item.metadata?.name || '-')
+        : [],
+    [providerRows, provider]
+  )
   const filteredRows = useMemo(() => {
-    if (!normalizedSearch) return rows
-    return rows.filter(({ item, key }) => {
+    if (!normalizedSearch) return providerRows
+    return providerRows.filter(({ item, key }) => {
       const spec = item.spec || {}
       const channelIds = [
         ...(spec.telegram || []).map(group => group.channelId || ''),
@@ -133,20 +177,15 @@ export function CommunicationChannelsTable({
         .toLowerCase()
         .includes(normalizedSearch)
     })
-  }, [normalizedSearch, rows])
-  const channelSort = useTableSort<(typeof filteredRows)[number], 'name' | 'agent' | 'type'>({
+  }, [normalizedSearch, providerRows])
+  const channelSort = useTableSort<(typeof filteredRows)[number], ChannelSortKey>({
     rows: filteredRows,
     defaultKey: 'name',
     identity: row => row.key,
     accessors: {
       name: row => row.item.metadata?.name,
       agent: row => row.item.spec?.hostRef,
-      type: row =>
-        COMMUNICATION_CHANNEL_PROVIDERS.filter(provider =>
-          configuredProviders(row.item).has(provider)
-        )
-          .map(communicationChannelProviderLabel)
-          .join(', '),
+      credentials: row => communicationChannelCredentialsBadge(row.item.status?.conditions).label,
     },
   })
   const columns = COMMUNICATION_CHANNEL_COLUMNS.map(column =>
@@ -155,7 +194,7 @@ export function CommunicationChannelsTable({
       : {
           ...column,
           activeDirection: channelSort.key === column.key ? channelSort.direction : null,
-          onSort: () => channelSort.sortBy(column.key as 'name' | 'agent' | 'type'),
+          onSort: () => channelSort.sortBy(column.key as ChannelSortKey),
         }
   )
 
@@ -237,10 +276,38 @@ export function CommunicationChannelsTable({
             />
           }
         />
+        {provider ? (
+          <div className="cu-card__body cu-card__body--auto cu-channel-provider-tabs">
+            <TabBar
+              ariaLabel="Channel providers"
+              activeValue={provider}
+              className="cu-tabs--flush"
+              options={COMMUNICATION_CHANNEL_PROVIDERS.map(value => ({
+                value,
+                href: CONTROL_ROUTES.externalChannels.provider(value),
+                label: (
+                  <span className="cu-channel-provider-tabs__label">
+                    <Image
+                      src={`/brand/${value}.svg`}
+                      alt=""
+                      width={16}
+                      height={16}
+                      aria-hidden="true"
+                    />
+                    {communicationChannelProviderLabel(value)}
+                  </span>
+                ),
+              }))}
+            />
+          </div>
+        ) : null}
         {error ? (
           <div className="cu-banner cu-banner--error" role="alert">
             {error}
           </div>
+        ) : null}
+        {slackReplyToAllNames.length > 0 ? (
+          <SlackReplyToAllWarning channelNames={slackReplyToAllNames} />
         ) : null}
         <TableViewport className="cu-table-wrap">
           <DataTable className="eft-table cu-table cu-table--header-band cu-external-channels-table">
@@ -265,10 +332,6 @@ export function CommunicationChannelsTable({
                 channelSort.sortedRows.map(({ key, item }) => {
                   const name = item.metadata?.name || '-'
                   const spec = item.spec || {}
-                  const configuredProviderTypes = configuredProviders(item)
-                  const providerTypes = COMMUNICATION_CHANNEL_PROVIDERS.filter(provider =>
-                    configuredProviderTypes.has(provider)
-                  )
                   return (
                     <TableRow
                       key={key}
@@ -281,7 +344,9 @@ export function CommunicationChannelsTable({
                         <span className="cu-table__cell-muted">{spec.hostRef || '-'}</span>
                       </td>
                       <td>
-                        {providerTypes.map(communicationChannelProviderLabel).join(', ') || '-'}
+                        <CommunicationChannelCredentialsBadge
+                          conditions={item.status?.conditions}
+                        />
                       </td>
                       <td className="cu-table__cell-actions">
                         <div className="cu-table-actions">

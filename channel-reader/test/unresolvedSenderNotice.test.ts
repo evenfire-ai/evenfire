@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ChannelReader, type ChannelReaderOptions, UNRESOLVED_NOTICE_GLOBAL_CAP } from '../src/main'
+import {
+  AUTHORIZATION_UNAVAILABLE_NOTICE,
+  ChannelReader,
+  type ChannelReaderOptions,
+  UNRESOLVED_NOTICE_GLOBAL_CAP,
+} from '../src/main'
 import { RPCClient } from '../src/rpcClient'
 import type { ChannelAdapter, Message } from '../src/types'
 
@@ -44,7 +49,7 @@ describe('authorizeProviderMessage response shape', () => {
   // the assertion would hold with the `!response.ok` guard deleted. Only a
   // parseable `reason: 'unresolved'` on a non-2xx proves the status is what
   // suppresses the reason.
-  it('returns no reason when the response is not ok, so callers stay silent', async () => {
+  it('returns reason error when the response is not ok, so callers allow retries', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -53,10 +58,13 @@ describe('authorizeProviderMessage response shape', () => {
       )
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({ authorized: false })
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'error',
+    })
   })
 
-  it('returns no reason when the request throws', async () => {
+  it('returns reason error when the request throws', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
@@ -64,30 +72,32 @@ describe('authorizeProviderMessage response shape', () => {
       })
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({ authorized: false })
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'error',
+    })
   })
 
-  it('omits the reason when an older mcp-host returns only authorized', async () => {
+  it('returns reason error when an older mcp-host returns only authorized false', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(JSON.stringify({ authorized: false })))
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({ authorized: false })
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'error',
+    })
   })
 
-  it('drops an unrecognized reason value instead of passing it through', async () => {
+  it('maps an unrecognized reason value to error instead of passing it through', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(JSON.stringify({ authorized: false, reason: 'banana' })))
     )
     const client = new RPCClient('http://mcp-host.test')
     const result = await client.authorizeProviderMessage(identity as never)
-    expect(result).toEqual({ authorized: false })
-    // toEqual alone would not catch a `reason: undefined` key surviving the
-    // whitelist check, since it treats an undefined-valued key as absent.
-    // Assert the key itself is gone.
-    expect('reason' in result).toBe(false)
+    expect(result).toEqual({ authorized: false, reason: 'error' })
   })
 })
 
@@ -195,7 +205,7 @@ function buildReader(options: BuildReaderOptions = {}) {
     }
   }
 
-  // Deliberately NOT wrapped in `.catch()`: sendUnresolvedSenderNotice has to
+  // Deliberately NOT wrapped in `.catch()`: deliverSenderNotice has to
   // contain a throwing adapter itself, so an escaped throw must surface here as a
   // rejected promise rather than being absorbed by the harness.
   const deliver = async (
@@ -330,24 +340,34 @@ describe('unresolved sender notice', () => {
     expect(sendEphemeral).toHaveBeenCalledTimes(2)
   })
 
-  it('never sends on reason error', async () => {
-    const { deliver, sendEphemeral } = buildReader({ reason: 'error' })
+  it('sends the authorization-unavailable text, never the unresolved one, on reason error', async () => {
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ reason: 'error' })
     await deliver('C1', 'U1')
-    expect(sendEphemeral).not.toHaveBeenCalled()
+    // The message reached authorization, so the notice is the reason's doing.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
   })
 
-  it('never sends when the reason is absent', async () => {
-    const { deliver, sendEphemeral } = buildReader({ reason: undefined })
+  it('sends the authorization-unavailable text, never the unresolved one, when the reason is absent', async () => {
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ reason: undefined })
     await deliver('C1', 'U1')
-    expect(sendEphemeral).not.toHaveBeenCalled()
+    // The message reached authorization, so the notice is the reason's doing.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
   })
 
   it('never sends for email, the one medium the guard excludes', async () => {
     // Slack, Teams, and Telegram all send now (Telegram via sendMessage, asserted
     // below), so this can no longer be phrased as "non-Slack" -- email is the
-    // only medium sendUnresolvedSenderNotice's top guard still drops.
-    const { deliver, sendEphemeral, sendMessage } = buildReader({ medium: 'email' })
+    // only medium senderNoticeTarget's top guard still drops.
+    const { authorizeProviderMessage, deliver, sendEphemeral, sendMessage } = buildReader({
+      medium: 'email',
+    })
     await deliver('C1', 'U1')
+    // Witness: the message was refused, so the notice guard ran. A real email
+    // message carries no providerIdentity and is never authorized; this fixture
+    // gives it one to reach the guard.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
     expect(sendMessage).not.toHaveBeenCalled()
   })
@@ -604,12 +624,53 @@ describe('unresolved notice link', () => {
     await deliver('C1', 'U1')
     const text = sendEphemeral.mock.calls[0][2]
     expect(text).toBe(
-      "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-        'If you think you should already have access, contact your admin.'
+      "I can't accept messages from this Slack account. Contact your organization's admin. " +
+        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'profile: Social channels > Slack.'
     )
     expect(text).not.toContain('undefined')
     // No profile URL configured means no dangling path fragment either.
     expect(text).not.toContain('/channels')
+  })
+})
+
+// Every refused sender of a medium gets the same notice. The Slack copy names no
+// email address; the Teams copy points to Connect Microsoft Teams.
+describe('unresolved sender notice copy', () => {
+  const slackCopy =
+    "I can't accept messages from this Slack account. Contact your organization's admin. " +
+    'If you use Evenfire with a different email, link this account from your Evenfire ' +
+    'profile: Social channels > Slack.'
+  const teamsCopy =
+    "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
+    'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+    'If you think you should already have access, contact your admin.'
+
+  it('sends the Slack copy once, with no email address in it', async () => {
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({
+      medium: 'slack',
+      profileUiUrl: undefined,
+    })
+    await deliver('C1', 'U1')
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendEphemeral).toHaveBeenCalledTimes(1)
+    const text = String(sendEphemeral.mock.calls[0][2])
+    expect(text).toBe(slackCopy)
+    expect(text).not.toContain('@')
+  })
+
+  it('sends the Teams copy once: the Connect Microsoft Teams text, no email', async () => {
+    const { deliver, sendMessage, authorizeProviderMessage } = buildReader({
+      medium: 'teams',
+      profileUiUrl: undefined,
+    })
+    await deliver('C1', 'U1')
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    const text = String(sendMessage.mock.calls[0][1])
+    expect(text).toBe(teamsCopy)
+    expect(text).not.toMatch(/email/i)
+    expect(text).not.toContain('Slack')
+    expect(text).not.toContain('@')
   })
 })

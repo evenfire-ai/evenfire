@@ -181,8 +181,10 @@ beforeEach(async () => {
   renameIpcBehaviour = new Map()
   clockOffset = 0
   agentListVariant = 0
-  const realNow = Date.now.bind(Date)
-  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset)
+  // Stands still except for `clockOffset`: on a slow machine a running clock
+  // expires the 5s catalog cache by itself.
+  const startedAt = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => startedAt + clockOffset)
   gatePatch(Promise.resolve())
   wireStore(clerum, store)
 })

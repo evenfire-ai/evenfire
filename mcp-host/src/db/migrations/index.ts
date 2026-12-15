@@ -16,6 +16,9 @@ import * as sessionModelSelectionRevision from './015-session-model-selection-re
 import * as pendingApprovalAuthorizationScope from './016-pending-approval-authorization-scope'
 import * as sessionParentIndex from './017-session-parent-index'
 import * as sessionDeniedTools from './018-session-denied-tools'
+import * as sessionsApprovalMode from './019-sessions-approval-mode'
+import * as conversationAttachments from './020-conversation-attachments'
+import * as clearCancelledEndStamps from './021-clear-cancelled-end-stamps'
 
 /**
  * Ordered list of migrations. New migrations append; never reorder or rename.
@@ -45,4 +48,7 @@ export const migrations: Array<{
   pendingApprovalAuthorizationScope,
   sessionParentIndex,
   sessionDeniedTools,
+  sessionsApprovalMode,
+  conversationAttachments,
+  clearCancelledEndStamps,
 ]

@@ -19,9 +19,9 @@ export async function expectDesktopWorkflowCompletionNotificationOpensResults(
     .first()
   await expect(completionItem).toBeVisible({ timeout: 45_000 })
   await expect(completionItem).toContainText('Results are ready')
-  const openButton = completionItem.getByRole('button', { name: 'Open' })
-  await expect(openButton).toBeEnabled()
-  await humanClick(openButton)
+  const title = completionItem.getByRole('button', { name: 'Workflows' })
+  await expect(title).toBeEnabled()
+  await humanClick(title)
 
   const detailCard = await selectWorkflow(page, recipeName, 'sandbox-recipes')
   const row = detailCard.getByTestId('workflow-run-row').filter({ hasText: shortRunId(runId) })

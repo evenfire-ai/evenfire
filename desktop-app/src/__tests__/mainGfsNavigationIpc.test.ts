@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '@clerum/desktop-app-links'
-import { buildGfsResourceDeepLink } from '../gfsDeepLinks.js'
+import {
+  buildDesktopSetupDeepLink,
+  buildGfsResourceDeepLink,
+  buildSandboxUiDeepLink,
+  parseSandboxUiDeepLink,
+} from '@clerum/desktop-app-links'
 
 type MainEvent = {
   senderFrame: { url: string }
@@ -22,6 +26,7 @@ const harness = vi.hoisted(() => {
     invalidateSandboxUiSession: null as null | (() => void),
     sessionCleared: null as null | (() => void),
     parseSandboxUiDeepLink: vi.fn(() => null),
+    parseGfsResourceDeepLink: vi.fn(),
     registeredLogout: null as null | (() => Promise<unknown>),
     createWindow: null as null | ((options?: Record<string, unknown>) => Record<string, any>),
   }
@@ -155,13 +160,17 @@ vi.mock('../protocolLaunchArgs.js', async importOriginal => {
   const original = await importOriginal<typeof import('../protocolLaunchArgs.js')>()
   return { ...original, shouldRegisterOsProtocols: vi.fn(() => false) }
 })
+// Passthrough spy: every test keeps the real resource parser; the spy only witnesses which raw
+// URLs main routed to the resource handler.
+vi.mock('@clerum/desktop-app-links', async importOriginal => {
+  const actual = await importOriginal<typeof import('@clerum/desktop-app-links')>()
+  harness.parseGfsResourceDeepLink.mockImplementation(actual.parseGfsResourceDeepLink)
+  return { ...actual, parseGfsResourceDeepLink: harness.parseGfsResourceDeepLink }
+})
 vi.mock('../sandboxUiDeepLinks.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../sandboxUiDeepLinks.js')>()
   return { ...actual, parseSandboxUiDeepLink: harness.parseSandboxUiDeepLink }
 })
-vi.mock('../sandboxUiProtocolWindowPolicy.js', () => ({
-  shouldAcceptSandboxUiProtocolLink: vi.fn(() => true),
-}))
 vi.mock('../sandboxUiSessionRefresh.js', () => ({ notifySandboxUiHostResumed: vi.fn() }))
 vi.mock('../shortcutRouter.js', () => ({ wireHostDesktopShortcutRouting: vi.fn() }))
 vi.mock('../systemIcon.js', () => ({
@@ -348,6 +357,64 @@ describe('main.ts GFS navigation-generation composition', () => {
       ([channel]) => channel === 'auth:sessionCleared'
     )
     expect(notices).toEqual([['auth:sessionCleared']])
+  })
+
+  it('lets invalid App and resource protocol links reach main without any window or renderer effect', () => {
+    const mainWindow = harness.windows[0]
+    const ownContents = mainWindow?.webContents
+    if (!mainWindow || !ownContents)
+      throw new Error('main.ts did not create the owning BrowserWindow')
+    const openUrl = harness.appListeners.get('open-url')
+    if (!openUrl) throw new Error('main.ts did not register the OS deep-link route')
+    const listAppLinks = registeredHandler(
+      harness.handleHandlers,
+      'sandboxUi:listPendingDeepLinks'
+    ) as (event: MainEvent) => { links: unknown[] }
+    const listGfsLinks = registeredHandler(harness.handleHandlers, 'gfs:listPendingDeepLinks') as (
+      event: MainEvent
+    ) => { links: unknown[] }
+    const invalidAppLinks = [
+      'evenfire://app/sandbox-recipes/task-board/',
+      'evenfire://app/sandbox-recipes/task-board?path=%2Fsafe%2F..%2Fadmin',
+      'evenfire://app/sandbox-recipes/task-board?team=other%2Fteam',
+      'evenfire://app:444/sandbox-recipes/task-board',
+    ]
+    const invalidResourceLinks = [
+      'evenfire://files',
+      'evenfire://files?uri=gfs%3A%2F%2Fmain%2Fshort',
+    ]
+    const appBefore = listAppLinks(ipcEvent(ownContents)).links
+    const gfsBefore = listGfsLinks(ipcEvent(ownContents)).links
+    ownContents.send.mockClear()
+    mainWindow.focus.mockClear()
+    mainWindow.show.mockClear()
+    harness.parseSandboxUiDeepLink.mockClear()
+    harness.parseSandboxUiDeepLink.mockImplementation(parseSandboxUiDeepLink)
+    harness.parseGfsResourceDeepLink.mockClear()
+
+    try {
+      for (const rawUrl of [...invalidAppLinks, ...invalidResourceLinks]) {
+        openUrl({ preventDefault: vi.fn() }, rawUrl)
+      }
+
+      expect(harness.parseSandboxUiDeepLink.mock.calls.map(([rawUrl]) => rawUrl)).toEqual(
+        invalidAppLinks
+      )
+      expect(harness.parseGfsResourceDeepLink.mock.calls.map(([rawUrl]) => rawUrl)).toEqual(
+        invalidResourceLinks
+      )
+      const deepLinkSends = ownContents.send.mock.calls.filter(
+        ([channel]) => channel === 'sandboxUi:deepLink' || channel === 'gfs:deepLink'
+      )
+      expect(deepLinkSends).toEqual([])
+      expect(harness.windows).toHaveLength(1)
+      expect(mainWindow.focus).not.toHaveBeenCalled()
+      expect(mainWindow.show).not.toHaveBeenCalled()
+      expect(listAppLinks(ipcEvent(ownContents)).links).toEqual(appBefore)
+      expect(listGfsLinks(ipcEvent(ownContents)).links).toEqual(gfsBefore)
+    } finally {
+      harness.parseSandboxUiDeepLink.mockReturnValue(null)
+    }
   })
 
   it('keeps post-invalidation App and resource links above the main queue reset floors', () => {
@@ -593,6 +660,38 @@ describe('main.ts GFS navigation-generation composition', () => {
     } finally {
       process.argv = originalArgv
       harness.parseSandboxUiDeepLink.mockReturnValue(null)
+    }
+  })
+
+  it('warns with only the host when a pre-ready deep link overflows the pending queue', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await importMainWithFreshHarness()
+      const openUrl = harness.appListeners.get('open-url')
+      if (!openUrl) throw new Error('main.ts did not register the OS deep-link route')
+      // main.ts relies on the router's default capacity of 20 pending links; one more evicts one.
+      const links = Array.from({ length: 21 }, (_, index) =>
+        buildDesktopSetupDeepLink({
+          email: `user${index}@example.com`,
+          authorizationToken: `SECRET123-${index}`,
+        })
+      )
+      warn.mockClear()
+
+      for (const link of links) openUrl({ preventDefault: vi.fn() }, link)
+
+      const dropWarnings = warn.mock.calls.filter(
+        ([message]) =>
+          typeof message === 'string' && message.startsWith('[Desktop] Dropped a pending deep link')
+      )
+      expect(dropWarnings).toEqual([
+        ['[Desktop] Dropped a pending deep link (queue full):', 'desktop-setup'],
+      ])
+      const loggedText = warn.mock.calls.flat().map(String).join('\n')
+      expect(loggedText).not.toContain('SECRET123')
+      for (const link of links) expect(loggedText).not.toContain(link)
+    } finally {
+      warn.mockRestore()
     }
   })
 

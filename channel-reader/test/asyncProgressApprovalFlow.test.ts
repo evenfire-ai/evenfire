@@ -164,7 +164,6 @@ describe('async progress flow — SSE-driven approval', () => {
     stream.fireSuspended({
       taskId: 'task-async-1',
       requestId: 'approval-async-1',
-      toolName: 'mcp-tavily-remote__tavily_research',
       displayName: 'Mcp-tavily-remote · tavily_research',
       reason: 'approval_required',
     })
@@ -215,7 +214,10 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(r => r.content)).toContain('Approved. Processing...')
+    // A typed command's confirmation names the tool with the event's displayName.
+    expect(sentReplies.map(r => r.content)).toContain(
+      'Approved `Mcp-tavily-remote · tavily_research`. Processing...'
+    )
     expect(stream.closed).toBe(false)
 
     // 3. SSE eventually fires terminal: completed. channel-reader fetches the final
@@ -299,14 +301,15 @@ describe('async progress flow — SSE-driven approval', () => {
     stream.fireSuspended({
       taskId: 'task-fallback-1',
       requestId: 'approval-fallback-1',
-      toolName: 'http_request',
       displayName: 'HTTP · http_request',
       reason: 'approval_required',
     })
     await vi.advanceTimersByTimeAsync(20)
 
     await reader.handleMessages([makeMessage('/approve', 'msg-approve-fallback')])
-    expect(sentReplies.map(r => r.content)).toContain('Approved. Processing...')
+    expect(sentReplies.map(r => r.content)).toContain(
+      'Approved `HTTP · http_request`. Processing...'
+    )
 
     const attachment: import('../src/types').Attachment = {
       id: 'artifact-1',
@@ -444,7 +447,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-reask-1',
       requestId: 'approval-reask-1',
-      toolName: 'shell_exec',
       displayName: 'Shell',
       reason: 'approval_required',
     })
@@ -471,10 +473,8 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(reply => reply.content)).toContain('Approved. Processing...')
-    expect(sentReplies.map(reply => reply.content)).not.toContain(
-      'Approved (always for this tool). Processing...'
-    )
+    expect(sentReplies.map(reply => reply.content)).toContain('Approved `Shell`. Processing...')
+    expect(sentReplies.some(reply => reply.content.includes('(always for this tool)'))).toBe(false)
   })
 
   it('omits Slack Always approve when the Host cannot store a grant', async () => {
@@ -524,7 +524,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-slack-reask-1',
       requestId: 'approval-slack-reask-1',
-      toolName: 'shell_exec',
       displayName: 'Shell',
       reason: 'approval_required',
     })
@@ -588,7 +587,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-teams-reask-1',
       requestId: 'approval-teams-reask-1',
-      toolName: 'shell_exec',
       displayName: 'Shell',
       reason: 'approval_required',
     })
@@ -876,13 +874,12 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-poll-reask-1',
       requestId: 'approval-poll-1',
-      toolName: 'http_request',
       displayName: 'HTTP · http_request',
       reason: 'approval_required',
     })
     await vi.advanceTimersByTimeAsync(20)
     await reader.handleMessages([makeMessage('/approve', 'msg-poll-approve-1')])
-    expect(sentReplies).toContain('Approved. Processing...')
+    expect(sentReplies).toContain('Approved `HTTP · http_request`. Processing...')
 
     // SSE stays silent; the polling fallback finds a second, exact-invocation card.
     rpcClient.getTaskResult.mockResolvedValue({
@@ -914,9 +911,13 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    // One plain acknowledgement per approval: the second card was answered too.
-    expect(sentReplies.filter(reply => reply === 'Approved. Processing...')).toHaveLength(2)
-    expect(sentReplies).not.toContain('Approved (always for this tool). Processing...')
+    // One acknowledgement without a grant per approval: the second card was
+    // answered too. The second card came from the task result, which carries
+    // no display name, so its confirmation names no tool.
+    expect(sentReplies.filter(reply => reply.startsWith('Approved'))).toEqual([
+      'Approved `HTTP · http_request`. Processing...',
+      'Approved. Processing...',
+    ])
 
     streamCalls[0].fireTerminal({ taskId: 'task-poll-reask-1', status: 'cancelled' })
   }
@@ -970,7 +971,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-always-1',
       requestId: 'approval-always-1',
-      toolName: 'http_request',
       displayName: 'HTTP · http_request',
       reason: 'approval_required',
     })
@@ -984,7 +984,9 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies).toContain('Approved (always for this tool). Processing...')
+    expect(sentReplies).toContain(
+      'Approved `HTTP · http_request` (always for this tool). Processing...'
+    )
     streamCalls[0].fireTerminal({ taskId: 'task-always-1', status: 'cancelled' })
   })
 
@@ -1036,7 +1038,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-slack-button-1',
       requestId: 'approval-slack-button-1',
-      toolName: 'http_request',
       displayName: 'HTTP search',
       reason: 'approval_required',
     })
@@ -1064,6 +1065,93 @@ describe('async progress flow — SSE-driven approval', () => {
       ],
     })
     streamCalls[0].fireTerminal({ taskId: 'task-slack-button-1', status: 'cancelled' })
+  })
+
+  it('renders a shell card keyboard with once, command, and shell instead of tool:l', async () => {
+    streamCalls.length = 0
+    const editMessage = vi.fn<ChannelAdapter['editMessage']>(async () => undefined)
+    const adapter: ChannelAdapter = {
+      channelType: 'telegram',
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'tg-status-shell-1'),
+      editMessage,
+    }
+    const rpcClient = {
+      healthCheck: vi.fn(async () => true),
+      sendMessage: vi.fn(async () => ({
+        success: true,
+        status: 'pending' as const,
+        taskId: 'task-shell-keyboard-1',
+      })),
+      getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
+      getTaskResult: vi.fn(async () => ({
+        success: true,
+        status: 'waiting_approval' as const,
+        approval: {
+          taskId: 'task-shell-keyboard-1',
+          requestId: 'approval-shell-keyboard-1',
+          userId: '516801777',
+          notification:
+            'Tool `shell_exec` requires approval. Parameters: {"command":"ls"}. Reply /approve or /deny to this message.',
+          shellCard: { channelCommandOffered: true, desktopCommandOffered: false },
+        },
+      })),
+      sendApproval: vi.fn(async () => ({ success: true })),
+      sendDenial: vi.fn(),
+      sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
+      getCronResults: vi.fn(async () => []),
+      acknowledgeCronResult: vi.fn(),
+    }
+    const reader = new ChannelReader({
+      rpcClient,
+      adapters: new Map([['telegram', adapter]]),
+      channels: [makeChannel()],
+      sleep: async () => undefined,
+    })
+
+    await reader.handleMessages([makeMessage('ls', 'msg-shell-keyboard')])
+    streamCalls[0].fireSuspended({
+      taskId: 'task-shell-keyboard-1',
+      requestId: 'approval-shell-keyboard-1',
+      displayName: 'Shell',
+      reason: 'approval_required',
+      shellCard: { channelCommandOffered: true, desktopCommandOffered: false },
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const approvalEdit = editMessage.mock.calls.find(call => call[2].includes('{"command":"ls"}'))
+    expect(approvalEdit?.[2]).toContain('/approve allows this command once.')
+    expect(approvalEdit?.[3]?.telegramInlineKeyboard).toEqual([
+      [
+        expect.objectContaining({
+          text: 'Allow once',
+          callbackData: expect.stringMatching(/^tool:a:/),
+        }),
+        expect.objectContaining({ text: 'Deny', callbackData: expect.stringMatching(/^tool:d:/) }),
+      ],
+      [
+        expect.objectContaining({
+          text: 'Allow this command',
+          callbackData: expect.stringMatching(/^tool:c:/),
+        }),
+      ],
+      [
+        expect.objectContaining({
+          text: 'Always allow shell',
+          callbackData: expect.stringMatching(/^tool:s:/),
+        }),
+      ],
+    ])
+    const callbacks = (approvalEdit?.[3]?.telegramInlineKeyboard ?? []).flatMap(row =>
+      row.map(button => button.callbackData)
+    )
+    expect(callbacks.some(callback => callback.startsWith('tool:l:'))).toBe(false)
+    for (const callback of callbacks) {
+      expect(Buffer.byteLength(callback, 'utf8')).toBeLessThanOrEqual(64)
+    }
+    streamCalls[0].fireTerminal({ taskId: 'task-shell-keyboard-1', status: 'cancelled' })
   })
 
   it('routes a Teams tool button through the original runtime conversation', async () => {
@@ -1112,7 +1200,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-teams-button-1',
       requestId: 'approval-teams-button-1',
-      toolName: 'http_request',
       displayName: 'HTTP search',
       reason: 'approval_required',
     })
@@ -1146,13 +1233,14 @@ describe('async progress flow — SSE-driven approval', () => {
       'approval-teams-button-1',
       false,
       'teams',
-      '19:channel-1@thread.tacv2;messageid=root-post-1'
+      '19:channel-1@thread.tacv2;messageid=root-post-1',
+      { shellAction: 'once' }
     )
     expect(editMessage).toHaveBeenCalledWith(
       '19:channel-1@thread.tacv2;messageid=root-post-1',
       'teams-status-1',
       'Approved. Processing...',
-      undefined
+      { runId: 'task-teams-button-1' }
     )
     streamCalls[0].fireTerminal({ taskId: 'task-teams-button-1', status: 'cancelled' })
   })
@@ -1290,7 +1378,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireSuspended({
       taskId: 'task-deny-1',
       requestId: 'approval-deny-1',
-      toolName: 'x',
       displayName: 'X',
       reason: 'approval_required',
     })
@@ -1304,6 +1391,6 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(r => r.content)).toContain('Denied. The tool will not be executed.')
+    expect(sentReplies.map(r => r.content)).toContain('Denied `X`. The tool will not be executed.')
   })
 })
