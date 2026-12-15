@@ -64,6 +64,7 @@ import type {
   ModesCardMessage,
   ModesCardProps,
   ModesCardSaveRun,
+  ModesCardSwitchEvent,
 } from './types'
 import { useModesCard } from './useModesCard'
 
@@ -323,6 +324,18 @@ function messageBody(
  *   success as the read view of that edit session only, with the notice of
  *   step 10 under the title until the next Edit; and every other outcome in
  *   its error banner, which takes the focus, with the draft kept.
+ *
+ * **"Set to Manual now" of this tab** (spec section 6.3 B1, D5, D5s). A run
+ * that stored Manual or found it reaches the card as a switch event, in the
+ * render that brings its stored Host as new data, and the card takes each
+ * event once, by its number; one it mounts with is not new. With no save
+ * running, an open confirmation dialog closes, and a card in Edit moves its
+ * base and draft to the outcome (`applySwitchOutcome`) and shows the
+ * outcome's notice. A card in the read view takes nothing from it. While a
+ * save runs, the save keeps the input it captured at Save, and the card
+ * holds the event: once the save has settled, either way, the same rule
+ * applies if the card is still in Edit. A failed run sends no event, so the
+ * card never says that Manual was set after one.
  */
 export function ModesCard({
   host,
@@ -331,6 +344,7 @@ export function ModesCard({
   loadPending,
   ownBlockCreations,
   headingRef,
+  switchEvent,
   onSettled,
 }: ModesCardProps) {
   const titleId = useId()
@@ -340,6 +354,29 @@ export function ModesCard({
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<ModesCardMessage | null>(null)
   const [dialog, setDialog] = useState<ModesCardDialogState | null>(null)
+
+  // The switch events this card has taken, by number: one it mounts with is
+  // not new. An event that comes while a save runs is held until the save has
+  // settled (D5s). Both are taken while rendering, after the hook has taken
+  // the event's stored Host as new data, so no frame shows that data without
+  // the event's notice. The tab unmounts the card when it shows another agent,
+  // so every event a card takes is of its own agent.
+  const [switchTaken, setSwitchTaken] = useState(switchEvent?.seq ?? 0)
+  const [heldSwitch, setHeldSwitch] = useState<ModesCardSwitchEvent | null>(null)
+  const newSwitch = switchEvent !== null && switchEvent.seq !== switchTaken ? switchEvent : null
+  if (newSwitch !== null) setSwitchTaken(newSwitch.seq)
+  if (saving) {
+    if (newSwitch !== null) setHeldSwitch(newSwitch)
+  } else {
+    const due = newSwitch ?? heldSwitch
+    if (due !== null) {
+      if (heldSwitch !== null) setHeldSwitch(null)
+      // D5: the admin never confirms a dialog that lists a raise the draft no
+      // longer holds. The dialog gives the focus back to its opener.
+      if (dialog !== null) setDialog(null)
+      card.applySwitchOutcome(due.stored, due.created, due.kind)
+    }
+  }
   // Step 10's notice: in this component, not the card's state, so no load
   // clears it; the next Edit does.
   const [notice, setNotice] = useState<readonly string[]>([])

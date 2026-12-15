@@ -45,6 +45,7 @@ import type {
   LoadErrorBannerProps,
   LoadResult,
   ModesCardSettleInfo,
+  ModesCardSwitchEvent,
 } from './types'
 
 /** A new view of `host`: a new display state, loading its first load. */
@@ -57,6 +58,7 @@ function viewOf(host: string): ApprovalsTabView {
     loadPending: true,
     loadError: null,
     switchResult: null,
+    switchEvent: null,
   }
 }
 
@@ -155,7 +157,11 @@ function ModesCardSkeleton() {
  * shows in the tab, and the switch's own read or write seeds the settings
  * group of the display state it shows now; a failure also goes to the root
  * toast. Otherwise the outcome goes to the root toast, naming the agent.
- * Every run that ends fires the Host-changed notice.
+ * Every run that ends fires the Host-changed notice. A run that stored Manual
+ * or found it also reaches the Modes and channels card of this tab as a
+ * switch event (`switchEvent`, spec section 6.3 B1), which the card applies
+ * to an open edit; a run that created the block counts as this tab's
+ * block-creating write. A failed run reaches the card as neither.
  *
  * **Another agent.** A kept instance given another agent starts a new view in
  * the same render, so nothing of the previous agent shows; the section ends its
@@ -168,9 +174,13 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // Whether this instance has shown an agent's settings. From then on the
   // per-tool section stays mounted, so a save in flight keeps its section.
   const [shownOnce, setShownOnce] = useState(false)
-  // Block-creating writes of this tab instance: the card's first saves. The
-  // card counts from the value it mounts with, so the count never resets.
+  // Block-creating writes of this tab instance: the card's first saves and the
+  // switch runs that created the block. The card counts from the value it
+  // mounts with, so the count never resets.
   const [ownBlockCreations, setOwnBlockCreations] = useState(0)
+  // The number of the last switch event (`ApprovalsTabView.switchEvent`): one
+  // count for the instance, so no two events of it share a number.
+  const switchEventsRef = useRef(0)
   if (view.host !== host) setView(viewOf(host))
 
   // The tab drops the section while the agent it shows has nothing to show and
@@ -416,9 +426,29 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         const seeded =
           outcome.kind !== 'failed' && current.state.applyWrite(['settings'], outcome.stored)
         const shownNow = shownOf(current.state)
+        // A run that stored Manual or found it reaches this tab's card as a
+        // switch event, in the same render as its seed (spec section 6.3 B1,
+        // D5); a failed one does not. A run that created the block is this
+        // tab's block-creating write (section 6.9).
+        let switchEvent: ModesCardSwitchEvent | null = null
+        if (outcome.kind !== 'failed') {
+          switchEventsRef.current += 1
+          switchEvent = {
+            seq: switchEventsRef.current,
+            stored: outcome.stored,
+            kind: outcome.kind,
+            created: outcome.kind === 'saved' && outcome.created,
+          }
+          if (switchEvent.created) setOwnBlockCreations(count => count + 1)
+        }
         setView(shown =>
           shown.state === current.state
-            ? { ...shown, ...(seeded ? shownNow : {}), switchResult: outcome }
+            ? {
+                ...shown,
+                ...(seeded ? shownNow : {}),
+                switchResult: outcome,
+                ...(switchEvent === null ? {} : { switchEvent }),
+              }
             : shown
         )
         // A failure always also goes to the root toast. In this tab, which
@@ -515,9 +545,10 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           load that lands keeps its result and its focus. */}
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
       {view.snapshot !== null && view.settingsSource !== null ? (
-        // The card's own first save counts as this tab's block-creating write.
-        // The switch's and the per-tool save's outcomes reach it as new data
-        // (`stored`, `source`) only.
+        // The card's own first saves and the switch runs that created the
+        // block count as this tab's block-creating writes. A switch outcome
+        // also reaches it as `switchEvent`; the per-tool save's reach it as
+        // new data (`stored`, `source`) only.
         <ModesCard
           headingRef={headingRef}
           host={view.host}
@@ -526,7 +557,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           ownToolsWrite={null}
           source={view.settingsSource}
           stored={view.snapshot}
-          switchEvent={null}
+          switchEvent={view.switchEvent}
           onSettled={handleCardSettled}
         />
       ) : view.loadPending ? (

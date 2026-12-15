@@ -124,6 +124,7 @@ describe('useModesCard — new data', () => {
       editing: false,
       editSession: 0,
       changedElsewhere: false,
+      switchNotice: null,
     })
     expect(result.current.isDirty).toBe(false)
   })
@@ -473,7 +474,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
         channels: { slack: { approvers: ['U2'] } },
       })
     )
-    act(() => result.current.applySwitchOutcome(outcome, false))
+    act(() => result.current.applySwitchOutcome(outcome, false, 'saved'))
 
     expect(result.current.state.base).toEqual({
       block: { ...block, modeCeiling: 'manual' },
@@ -491,14 +492,14 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
 
     const another = renderCard(propsOf(shown))
     // Outside Edit the outcome changes nothing.
-    act(() => another.result.current.applySwitchOutcome(outcome, false))
+    act(() => another.result.current.applySwitchOutcome(outcome, false, 'saved'))
     expect(another.result.current.state.base).toEqual({
       block: undefined,
       blockExists: false,
       generation: 3,
     })
     act(() => another.result.current.edit())
-    act(() => another.result.current.applySwitchOutcome(outcome, false))
+    act(() => another.result.current.applySwitchOutcome(outcome, false, 'saved'))
     expect(another.result.current.state.base).toEqual({
       block: { modeCeiling: 'manual' },
       blockExists: false,
@@ -508,12 +509,110 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
 
     const created = renderCard(propsOf(shown))
     act(() => created.result.current.edit())
-    act(() => created.result.current.applySwitchOutcome(outcome, true))
+    act(() => created.result.current.applySwitchOutcome(outcome, true, 'saved'))
     expect(created.result.current.state.base).toEqual({
       block: { modeCeiling: 'manual' },
       blockExists: true,
       generation: 5,
     })
+  })
+
+  it('applySwitchOutcome after a created block, on a clean card the late-answer window left inheriting: the base exists and a draft with no policy takes the stored one (O-1, Task 15 review carry)', () => {
+    // The switch created { modeCeiling: manual } at generation 4. A load of
+    // generation 5, where the block is gone again, landed first, so the
+    // clean card reseeded as inheriting with no policy chosen.
+    const tab = tabWith('foo', 3)
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    act(() => result.current.edit())
+    const created = at(4, host('foo', { modeCeiling: 'manual' }))
+    expect(tab.applyLoad(tab.startLoad(), at(5, host('foo')))).toBe(true)
+    expect(tab.applyWrite(['settings'], created)).toBe(true)
+    rerender(propsOf(view(tab), 1))
+    expect(result.current.state.base.blockExists).toBe(false)
+    expect(result.current.state.draft.policy).toBeNull()
+
+    act(() => result.current.applySwitchOutcome(created, true, 'saved'))
+
+    expect(result.current.state.base).toEqual({
+      block: { modeCeiling: 'manual' },
+      blockExists: true,
+      generation: 4,
+    })
+    expect(result.current.state.draft.policy, '"Everyone", the stored policy (none)').toBe(
+      'channel_users'
+    )
+    expect(result.current.state.draft.highestMode).toBe('manual')
+    expect(result.current.saveInput?.policy).toBe('channel_users')
+    expect(result.current.state.switchNotice).toBe('saved')
+
+    // Partner: when another writer created the block, nothing of it moves.
+    const another = renderCard(propsOf(view(tabWith('foo', 3))))
+    act(() => another.result.current.edit())
+    act(() => another.result.current.applySwitchOutcome(created, false, 'saved'))
+    expect(another.result.current.state.base.blockExists).toBe(false)
+    expect(another.result.current.state.draft.policy).toBeNull()
+  })
+
+  it("applySwitchOutcome after a created block moves the base's defaultPolicy to the stored one (none) and keeps a chosen policy in the draft (§6.9)", () => {
+    // The card opened on a block with "Nobody (Desktop only)"; another writer
+    // then removed the block, and this tab's switch created a new one.
+    const block = { modeCeiling: 'auto', defaultPolicy: 'cli_only' }
+    const { result } = renderCard(propsOf(view(tabWith('foo', 4, block))))
+    act(() => result.current.edit())
+    act(() => result.current.setSwitch('slack', false))
+
+    act(() =>
+      result.current.applySwitchOutcome(
+        at(6, host('foo', { modeCeiling: 'manual' })),
+        true,
+        'saved'
+      )
+    )
+
+    expect(result.current.state.base).toEqual({
+      block: { modeCeiling: 'manual' },
+      blockExists: true,
+      generation: 6,
+    })
+    expect(result.current.state.draft.policy, 'the chosen policy stays').toBe('cli_only')
+    expect(result.current.isDirty).toBe(true)
+    expect(result.current.saveInput?.policy).toBe('cli_only')
+  })
+
+  it('the card holds one notice: a switch outcome replaces "changed elsewhere", data from elsewhere replaces the switch\'s, and an edit ends either', () => {
+    const tab = tabWith('foo', 4, { modeCeiling: 'auto' })
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    act(() => result.current.edit())
+
+    // Another writer's load changes what the clean card showed.
+    rerender(propsOf(load(tab, at(5, host('foo', { modeCeiling: 'allow_all' })))))
+    expect(result.current.state.changedElsewhere).toBe(true)
+    expect(result.current.state.switchNotice).toBeNull()
+
+    // This tab's switch: its stored Host as new data, then its outcome.
+    const switched = at(6, host('foo', { modeCeiling: 'manual' }))
+    expect(tab.applyWrite(['settings'], switched)).toBe(true)
+    rerender(propsOf(view(tab)))
+    act(() => result.current.applySwitchOutcome(switched, false, 'saved'))
+    expect(result.current.state.changedElsewhere).toBe(false)
+    expect(result.current.state.switchNotice).toBe('saved')
+
+    // The notice load brings the same values: the notice stays.
+    rerender(propsOf(load(tab, at(6, host('foo', { modeCeiling: 'manual' })))))
+    expect(result.current.state.switchNotice).toBe('saved')
+
+    // Another writer's load again.
+    rerender(propsOf(load(tab, at(7, host('foo', { modeCeiling: 'auto' })))))
+    expect(result.current.state.changedElsewhere).toBe(true)
+    expect(result.current.state.switchNotice).toBeNull()
+
+    const found = at(8, host('foo', { modeCeiling: 'manual' }))
+    act(() => result.current.applySwitchOutcome(found, false, 'already'))
+    expect(result.current.state.changedElsewhere).toBe(false)
+    expect(result.current.state.switchNotice).toBe('already')
+    act(() => result.current.setSwitch('slack', false))
+    expect(result.current.state.changedElsewhere).toBe(false)
+    expect(result.current.state.switchNotice).toBeNull()
   })
 
   it('applyOwnToolsWrite moves the generation only from an equal read generation (D3g)', () => {

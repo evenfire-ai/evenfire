@@ -74,6 +74,7 @@ import {
   MAY_RUN_ABOVE_MANUAL_LABEL,
   MODES_CARD_TITLE,
   MODES_SAVED_TOAST,
+  MODE_LABELS,
   NOW_COLUMN_LABEL,
   POLICY_CHOICES,
   RESULT_LABEL,
@@ -84,6 +85,7 @@ import {
   RETRY_LABEL,
   SAVE_LABEL,
   SAVE_REFUSED_TEXT,
+  SWITCH_NOTICES,
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
@@ -141,6 +143,7 @@ import { seedHost } from '../../test/fixtures/approvalSection'
 import { materializeHostResource } from '../../test/fixtures/contextResource'
 import {
   type FakeControlApi,
+  type FakeHold,
   type FakeLogEntry,
   type HostObject,
   createFakeControlApi,
@@ -2807,6 +2810,544 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(within(card()).getAllByRole('radio').length).toBeGreaterThan(0)
         view.unmount()
       })
+    })
+  })
+
+  // ── "Set to Manual now" and the card in one tab (§6.3 B1, D5, D5s) ─────────
+
+  describe('the switch and the card in one tab (§6.3 B1, D5, D5s)', () => {
+    /** The card of the tab rendered in `root`, by its heading. */
+    function cardIn(root: HTMLElement): HTMLElement {
+      return within(root).getByRole('region', { name: MODES_CARD_TITLE })
+    }
+
+    /** Presses "Set to Manual now" of the tab rendered in `root`, inside act. */
+    async function pressSwitchIn(root: HTMLElement): Promise<void> {
+      const button = within(root).getByRole('button', {
+        name: /^(Set to Manual now|Setting Manual…)$/,
+      })
+      await act(async () => {
+        fireEvent.click(button)
+      })
+    }
+
+    /** The switch's result in the tab rendered in `root`, or null. */
+    function switchResultIn(root: HTMLElement): HTMLElement | null {
+      return root.querySelector<HTMLElement>('.cu-host-approvals-tab__switch-result')
+    }
+
+    /** Waits for this tab's switch run to end, then for the loads it starts. */
+    async function switchEnded(): Promise<void> {
+      await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+      await settle()
+    }
+
+    /** The two notices of the card's edit view that shows: each switch notice and "changed elsewhere". */
+    function editNotices(root: HTMLElement = card()): string[] {
+      return [CHANGED_ELSEWHERE_TEXT, SWITCH_NOTICES.saved, SWITCH_NOTICES.already].filter(
+        text => within(root).queryByText(text) !== null
+      )
+    }
+
+    /** foo's tab, and a second instance of it in the same document, both loaded. */
+    async function twoTabs(approval: Block) {
+      const fake = tabFake(approval)
+      const first = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const second = renderSecondApprovalsTab(fake, 'foo')
+      await waitFor(() => expect(cardIn(second.container)).toBeVisible())
+      await settle()
+      return { fake, first, second, firstCard: cardIn(first.container) }
+    }
+
+    it("the switch's notices on the card are spec §6.3 B1's", () => {
+      expect(SWITCH_NOTICES).toEqual({
+        saved: 'Highest mode was set to Manual just now.',
+        already: 'Highest mode is Manual.',
+      })
+    })
+
+    describe('U4 (B1d, L7, D5) a dirty card in Edit: the switch moves the base and draft to Manual', () => {
+      // The draft also turns Slack's switch off, so the card stays dirty after the switch.
+      it('no dialog: the card says so, and the next Save sends Manual with Slack off and asks nothing', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        fireEvent.click(channelSwitch('slack'))
+        await clickSetToManual()
+        await switchEnded()
+
+        expect(
+          writes(fake).map(entry => [entry.applied, sent(entry)]),
+          "the switch's PUT"
+        ).toEqual([[true, { modeCeiling: 'manual' }]])
+        expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+        expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft').toEqual(['Manual'])
+        expect(channelSwitch('slack').checked, 'every other draft value stays').toBe(false)
+        expect(shownDirty()).toBe(true)
+
+        // The base is Manual too: the Save raises nothing, so it asks nothing and lands.
+        await clickSave()
+        expect(cardDialog()).toBeNull()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { modeCeiling: 'manual' }],
+          [true, { modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }],
+        ])
+        expect(storedApproval(fake)).toEqual(sent(writes(fake)[1]))
+        tab.unmount()
+      })
+
+      it('dialog open: the dialog closes, the card is still in Edit at Manual with the notice, and the next Save sends Manual', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        fireEvent.click(channelSwitch('slack'))
+        // The switch's read waits while the admin opens the dialog.
+        const switchRead = fake.hold({ method: 'GET', path: FOO })
+        await clickSetToManual()
+        await act(async () => {
+          await switchRead.arrived
+        })
+        await clickSave()
+        expect(shownDialog()).toBeVisible()
+
+        await act(async () => {
+          switchRead.deliverNow()
+        })
+        await switchEnded()
+
+        expect(cardDialog(), 'the dialog closed').toBeNull()
+        expect(editButton(), 'the card is still in Edit').toBeNull()
+        expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+        expect(channelSwitch('slack').checked).toBe(false)
+
+        await clickSave()
+        expect(cardDialog()).toBeNull()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { modeCeiling: 'manual' }],
+          [true, { modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }],
+        ])
+        tab.unmount()
+      })
+    })
+
+    it('U4a (B1d, D5) "Already Manual": the draft takes Manual, the card says "Highest mode is Manual.", and Save raises nothing', async () => {
+      const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+      openEdit()
+      fireEvent.click(radio('Auto'))
+      fireEvent.click(channelSwitch('slack'))
+      await clickSetToManual()
+      await switchEnded()
+
+      expect(writes(fake), 'the switch found Manual and wrote nothing').toEqual([])
+      expect(reads(fake), "the switch's read").toHaveLength(1)
+      expect(editNotices()).toEqual([SWITCH_NOTICES.already])
+      expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+
+      await clickSave()
+      expect(cardDialog()).toBeNull()
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+        [true, { modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }],
+      ])
+      tab.unmount()
+    })
+
+    it('U4b (B1d, D5) the switch writes Manual into a block another writer created: the card keeps "no block", and its next Save stops at the inheritance check', async () => {
+      const { fake, tab } = await showTab(undefined)
+      openEdit()
+      fireEvent.click(radio('Nobody (Desktop only)'))
+      expect(shownDirty()).toBe(true)
+      // Another writer creates a block that holds none of the card's settings.
+      fake.writeExternal('foo', spec => {
+        spec.approval = { tools: { http_request: false } }
+      })
+      await clickSetToManual()
+      await switchEnded()
+
+      expect(
+        writes(fake).map(entry => [entry.applied, sent(entry)]),
+        "the switch's PUT, into the other writer's block"
+      ).toEqual([[true, { tools: { http_request: false }, modeCeiling: 'manual' }]])
+      expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+      expect(checkedIn(HIGHEST_MODE_LABEL), "the card's highest mode").toEqual(['Manual'])
+      expect(checkedIn(WHO_CAN_RAISE_LABEL), 'the chosen policy stays').toEqual([
+        'Nobody (Desktop only)',
+      ])
+
+      // Still a first save for the card: it asks, then stops at the inheritance check.
+      await clickSave()
+      expect(shownDialog()).toBeVisible()
+      await confirmDialog()
+      await waitFor(() => expect(cardMessage()).not.toBeNull())
+      expect(cardMessage()?.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+      expect(writes(fake), "no card PUT: the switch's only").toHaveLength(1)
+      expect(storedApproval(fake)).toEqual({
+        tools: { http_request: false },
+        modeCeiling: 'manual',
+      })
+      tab.unmount()
+    })
+
+    it("U4r (B1d, D5) another admin's change to Slack's listed people survives this admin's switch, and the next Save stops as a conflict", async () => {
+      const block = {
+        modeCeiling: 'auto',
+        defaultPolicy: 'designated_approvers',
+        channels: { slack: { approvers: ['U0AAA1111'] } },
+      }
+      const theirs = { ...block, channels: { slack: { approvers: ['U0BBB2222'] } } }
+      const { fake, tab } = await showTab(block)
+      openEdit()
+      fireEvent.click(channelSwitch('telegram'))
+      fake.writeExternal('foo', spec => {
+        spec.approval = theirs
+      })
+      await clickSetToManual()
+      await switchEnded()
+      expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+
+      await clickSave()
+      if (cardDialog()) await confirmDialog()
+      await waitFor(() => expect(cardMessage()).not.toBeNull())
+      expect(cardMessage()?.textContent).toBe(CARD_CONFLICT_MESSAGE)
+      // The other admin's block as the CRD stored it (Slack's switch defaulted), at Manual.
+      const switched = {
+        ...theirs,
+        modeCeiling: 'manual',
+        channels: { slack: { allowModeChange: true, approvers: ['U0BBB2222'] } },
+      }
+      expect(
+        writes(fake).map(entry => sent(entry)),
+        "the switch's PUT only"
+      ).toEqual([switched])
+      expect(storedApproval(fake), "the other admin's list survives").toEqual(switched)
+      tab.unmount()
+    })
+
+    describe('a save running when the switch runs (B1f, D5s)', () => {
+      /**
+       * Base Manual, draft Auto. The save's first PUT meets a status bump and
+       * answers 409; this tab's switch starts while the retry waits at its read,
+       * and its own read is held. Returns once the retry has stopped.
+       */
+      async function saveStoppedBySwitch(fake: FakeControlApi): Promise<FakeHold> {
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        await clickSave()
+        const firstPut = fake.hold({ method: 'PUT', path: FOO })
+        const retryRead = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        await confirmDialog()
+        await act(async () => {
+          await firstPut.arrived
+        })
+        fake.bumpVersion('foo', 'status')
+        await act(async () => {
+          firstPut.deliverNow()
+          await retryRead.arrived
+        })
+        const switchRead = fake.hold({ method: 'GET', path: FOO })
+        await clickSetToManual()
+        await act(async () => {
+          await switchRead.arrived
+        })
+        await act(async () => {
+          retryRead.deliverNow()
+        })
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        return switchRead
+      }
+
+      it('U24 a switch run still going when the retry reaches its PUT stops the raise; once both have ended the card reads "Highest mode is Manual."', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        const switchRead = await saveStoppedBySwitch(fake)
+
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft is still Auto').toEqual(['Auto'])
+        expect(
+          writes(fake).map(entry => entry.response?.status),
+          "the first PUT only: none after the switch's read arrived"
+        ).toEqual([409])
+        expect(editNotices()).toEqual([])
+
+        // The switch's read finds Manual.
+        await act(async () => {
+          switchRead.deliverNow()
+        })
+        await switchEnded()
+        expect(editNotices()).toEqual([SWITCH_NOTICES.already])
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+        expect(cardMessage()?.textContent, 'the stop stays').toBe(SWITCH_RAN_MESSAGE)
+        expect(writes(fake), 'the switch found Manual').toHaveLength(1)
+        tab.unmount()
+      })
+
+      it('U24f the same with a switch run that fails: the switch-ran stop shows, and the card never says Manual was set', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        const switchRead = await saveStoppedBySwitch(fake)
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+
+        await act(async () => {
+          switchRead.respondWith(PUT_403.status, PUT_403.body)
+        })
+        await switchEnded()
+        // The run ended, on its read's 403.
+        expect(reads(fake).map(entry => entry.response?.status)).toEqual([200, 200, 403])
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(editNotices()).toEqual([])
+        expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft stays Auto').toEqual(['Auto'])
+        expect(writes(fake)).toHaveLength(1)
+        tab.unmount()
+      })
+
+      it('D5s a switch run that ends while the save runs leaves the card as it was; the rule applies once the save has settled, in Edit', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        await clickSave()
+        const cardRead = fake.hold({ method: 'GET', path: FOO })
+        await confirmDialog()
+        await act(async () => {
+          await cardRead.arrived
+        })
+        // This tab's switch runs, finds Manual and ends while the save waits at its read.
+        await clickSetToManual()
+        await switchEnded()
+        expect(
+          reads(fake).map(entry => entry.delivered),
+          "the card's read, then the switch's"
+        ).toEqual([false, true])
+        expect(checkedIn(HIGHEST_MODE_LABEL), "the running save's draft").toEqual(['Auto'])
+        expect(editNotices()).toEqual([])
+
+        await act(async () => {
+          cardRead.deliverNow()
+        })
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(editNotices()).toEqual([SWITCH_NOTICES.already])
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+        expect(writes(fake), 'no PUT').toEqual([])
+        tab.unmount()
+      })
+
+      it('D5s partner: a save that lands closes the card, and the switch that ended meanwhile shows no notice', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+        // The save's write lands; its answer waits while this tab's switch
+        // reads that write and writes Manual over it.
+        act(() => put.applyNow())
+        await waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+        await clickSetToManual()
+        await switchEnded()
+        expect(editButton(), 'the save still runs').toBeNull()
+
+        await act(async () => {
+          put.deliverNow()
+        })
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        await settle()
+        expect(editNotices()).toEqual([])
+        expect(rowValue(HIGHEST_MODE_LABEL), "the switch's Manual").toBe(MODE_LABELS.manual)
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }],
+          [true, { modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }],
+        ])
+        tab.unmount()
+      })
+    })
+
+    it('U3 (B1c, characterization) a switch run in a second instance that finds Manual writes nothing; the raise from a Manual base lands after its dialog listed it', async () => {
+      const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'manual' })
+      fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(within(firstCard).getByRole('radio', { name: 'Auto' }))
+      await pressSwitchIn(second.container)
+      await waitFor(() => expect(switchResultIn(second.container)).not.toBeNull())
+      await settle()
+      expect(writes(fake), 'the switch found Manual and wrote nothing').toEqual([])
+      expect(reads(fake), "the switch's read").toHaveLength(1)
+
+      await act(async () => {
+        fireEvent.click(within(firstCard).getByRole('button', { name: SAVE_LABEL }))
+      })
+      const channels = ['rpc', 'telegram', 'slack', 'teams'] as const
+      expect(dialogRows()).toEqual(
+        channels.map((channel, index) => ({
+          channel: ['Desktop', 'Telegram', 'Slack', 'Teams'][index],
+          now: resultLineOf({ modeCeiling: 'manual' }, channel).text,
+          after: resultLineOf({ modeCeiling: 'auto' }, channel).text,
+          added: null,
+        }))
+      )
+      await confirmDialog()
+      await waitFor(() =>
+        expect(within(firstCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+      )
+      expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+        [true, { modeCeiling: 'auto' }],
+      ])
+      first.unmount()
+      second.unmount()
+    })
+
+    it("U2 (B1b, D3) a dirty card: a switch run in a second instance and the load it causes do not move the card's base, and Save stops as a conflict", async () => {
+      const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'auto' })
+      fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(
+        within(firstCard).getByRole('checkbox', { name: `Slack ${MAY_RUN_ABOVE_MANUAL_LABEL}` })
+      )
+      const loadsBefore = detailLoads(fake).length
+      await pressSwitchIn(second.container)
+      await waitFor(() => expect(switchResultIn(second.container)).not.toBeNull())
+      await settle()
+      expect(
+        writes(fake).map(entry => [entry.applied, sent(entry)]),
+        "the switch's PUT"
+      ).toEqual([[true, { modeCeiling: 'manual' }]])
+      expect(
+        detailLoads(fake)
+          .slice(loadsBefore)
+          .map(entry => entry.delivered),
+        'the notice loads both instances'
+      ).toEqual([true, true])
+      expect(editNotices(firstCard), "the other instance's switch is not this card's").toEqual([])
+
+      await act(async () => {
+        fireEvent.click(within(firstCard).getByRole('button', { name: SAVE_LABEL }))
+      })
+      if (cardDialog()) await confirmDialog()
+      const banner = await waitFor(() => {
+        const node = firstCard.querySelector<HTMLElement>('.cu-host-approvals-tab__card-message')
+        expect(node).not.toBeNull()
+        return node as HTMLElement
+      })
+      expect(banner.textContent).toBe(CARD_CONFLICT_MESSAGE)
+      expect(writes(fake), "no card PUT: the switch's only").toHaveLength(1)
+      first.unmount()
+      second.unmount()
+    })
+
+    describe('the card has one notice (Task 13 review carry)', () => {
+      it('this tab\'s switch on a clean open card shows the switch\'s notice, not "changed elsewhere"', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        expect(shownDirty()).toBe(false)
+        await clickSetToManual()
+        await switchEnded()
+
+        expect(writes(fake).map(entry => sent(entry))).toEqual([{ modeCeiling: 'manual' }])
+        expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+        expect(shownDirty()).toBe(false)
+        tab.unmount()
+      })
+
+      it('partner: the same switch run from a second instance says "changed elsewhere" on the clean open card', async () => {
+        const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'auto' })
+        fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+        await pressSwitchIn(second.container)
+        await waitFor(() => expect(switchResultIn(second.container)).not.toBeNull())
+        await settle()
+
+        expect(writes(fake).map(entry => sent(entry))).toEqual([{ modeCeiling: 'manual' }])
+        expect(editNotices(firstCard)).toEqual([CHANGED_ELSEWHERE_TEXT])
+        expect(
+          within(firstCard).getByRole('radio', { name: 'Manual' }).checked,
+          'the clean card shows the latest'
+        ).toBe(true)
+        first.unmount()
+        second.unmount()
+      })
+
+      it("decided, spec silent (owner ruling pending): another writer's change that comes inside this tab's switch's own stored Host shows on a clean card with the switch's notice only", async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        // Another writer turns Slack's switch off; no load brings it before the switch.
+        fake.writeExternal('foo', spec => {
+          spec.approval = { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }
+        })
+        await clickSetToManual()
+        await switchEnded()
+
+        expect(
+          writes(fake).map(entry => sent(entry)),
+          "the switch's PUT carries their change"
+        ).toEqual([{ modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }])
+        expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+        expect(
+          channelSwitch('slack').checked,
+          "the clean card shows the other writer's value"
+        ).toBe(false)
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+        tab.unmount()
+      })
+
+      it('the later notice replaces the earlier: "changed elsewhere", then the switch; then "changed elsewhere" again', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        // Another writer turns Slack's switch off, and its load reaches the clean card.
+        fake.writeExternal('foo', spec => {
+          spec.approval = { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }
+        })
+        await act(async () => {
+          notifyHostChanged('foo')
+        })
+        await settle()
+        expect(editNotices()).toEqual([CHANGED_ELSEWHERE_TEXT])
+
+        await clickSetToManual()
+        await switchEnded()
+        expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+
+        fake.writeExternal('foo', spec => {
+          spec.approval = { modeCeiling: 'manual', channels: { teams: { allowModeChange: false } } }
+        })
+        await act(async () => {
+          notifyHostChanged('foo')
+        })
+        await settle()
+        expect(editNotices()).toEqual([CHANGED_ELSEWHERE_TEXT])
+        expect(channelSwitch('teams').checked, 'the card shows the latest').toBe(false)
+        tab.unmount()
+      })
+    })
+
+    it('Task 15 review carry: after this tab\'s switch creates the block, an open card checks "Everyone" and drops the inheriting prompt (§6.9, O-1)', async () => {
+      const { fake, tab } = await showTab(undefined)
+      openEdit()
+      fireEvent.click(radio('Auto'))
+      fireEvent.click(channelSwitch('slack'))
+      expect(within(group(WHO_CAN_RAISE_LABEL)).getByText(INHERITED_POLICY_TEXT)).toBeVisible()
+      expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual([])
+      await clickSetToManual()
+      await switchEnded()
+
+      expect(
+        writes(fake).map(entry => [entry.applied, sent(entry)]),
+        'the block it created'
+      ).toEqual([[true, { modeCeiling: 'manual' }]])
+      expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
+      expect(within(group(WHO_CAN_RAISE_LABEL)).queryByText(INHERITED_POLICY_TEXT)).toBeNull()
+      expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+      expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+
+      // No longer a first save: Slack off raises nothing, so it asks nothing.
+      await clickSave()
+      expect(cardDialog()).toBeNull()
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+        [true, { modeCeiling: 'manual' }],
+        [true, { modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }],
+      ])
+      tab.unmount()
     })
   })
 })

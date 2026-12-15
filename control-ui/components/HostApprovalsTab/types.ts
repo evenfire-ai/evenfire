@@ -65,6 +65,13 @@ export interface ApprovalsTabView {
    * from the next press until that run settles.
    */
   switchResult: OffSwitchOutcome | null
+  /**
+   * The last "Set to Manual now" run of this tab that stored Manual or found
+   * it while the tab showed this agent, as the Modes and channels card takes
+   * it (spec section 6.3 B1, D5). Null until one does; a failed run leaves it
+   * as it was.
+   */
+  switchEvent: ModesCardSwitchEvent | null
 }
 
 /** A load's end, as the tab applies it. */
@@ -158,6 +165,13 @@ export type ModesCardState = {
   editSession: number
   /** §6.9 card state: an open, clean card that took different values says so. */
   changedElsewhere: boolean
+  /**
+   * §6.3 B1 (D5): a switch run of this tab moved the open card's highest mode;
+   * the kind of its outcome picks the notice (`SWITCH_NOTICES`). The card has
+   * one notice: this and `changedElsewhere` are never both set, and the later
+   * event's notice replaces the earlier one. An edit of the draft ends either.
+   */
+  switchNotice: 'saved' | 'already' | null
 }
 
 /** What the tab passes the card. */
@@ -166,7 +180,10 @@ export type ModesCardInput = {
   stored: HostResource | null
   /** `view().settingsSource`, from the same `view()` call as `stored`. */
   source: ApprovalDisplayView['settingsSource']
-  /** Block-creating writes of this tab instance so far: the card's own first saves. */
+  /**
+   * Block-creating writes of this tab instance so far: the card's own first
+   * saves and the "Set to Manual now" runs that created the block.
+   */
   ownBlockCreations: number
 }
 
@@ -209,8 +226,11 @@ export type ModesCard = {
   setSwitch(channel: MessagingChannel, on: boolean): void
   setListedText(channel: MessagingChannel, text: string): void
   unblock(channel: MessagingChannel): void
-  /** A switch outcome of this instance (D5): the ceiling and generation, and existence when created. */
-  applySwitchOutcome(stored: HostResource, created: boolean): void
+  /**
+   * A switch outcome of this instance (D5): the ceiling and generation, and
+   * existence and the stored policy when created, with the notice of `kind`.
+   */
+  applySwitchOutcome(stored: HostResource, created: boolean, kind: 'saved' | 'already'): void
   /** This instance's per-tool save answered by its PUT (D3g). */
   applyOwnToolsWrite(readGeneration: number | undefined, generation: number | undefined): void
   /** A raise-guard stop (§6.9 step 6): the stop's read generation becomes the base's. */
@@ -327,7 +347,10 @@ export type ModesCardProps = {
   source: ApprovalDisplayView['settingsSource']
   /** The tab's newest load has not settled: the Save release. */
   loadPending: boolean
-  /** Block-creating writes of this tab instance so far: the card's own first saves. */
+  /**
+   * Block-creating writes of this tab instance so far: the card's own first
+   * saves and the "Set to Manual now" runs that created the block.
+   */
   ownBlockCreations: number
   /** The card's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>

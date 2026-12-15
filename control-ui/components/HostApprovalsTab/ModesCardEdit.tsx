@@ -35,6 +35,7 @@ import {
   MAY_RUN_ABOVE_MANUAL_LABEL,
   POLICY_CHOICES,
   SAVE_LABEL,
+  SWITCH_NOTICES,
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
@@ -357,16 +358,25 @@ export function ModesCardEdit({ card, loadPending, saving, onSave, onCancel }: M
   const { state, isDirty, saveInput, draftBlock } = card
   const { base, draft } = state
   const saveDisabled = !state.editing || !isDirty || saveInput === null || loadPending || saving
+  // The card's state holds one of them at most (`useModesCard`); each shows
+  // as its own paragraph, so the view never hides one behind the other.
+  const notices = [
+    ...(state.changedElsewhere ? [CHANGED_ELSEWHERE_TEXT] : []),
+    ...(state.switchNotice === null ? [] : [SWITCH_NOTICES[state.switchNotice]]),
+  ]
   return (
     <>
       {/* Mounted with the edit view and empty until it has a notice, so the
-          notice is announced when it appears. */}
+          notice is announced when it appears: "changed elsewhere", or the
+          switch's (`switchNotice`). */}
       <div
         aria-live="polite"
-        className={state.changedElsewhere ? 'cu-banner cu-banner--info' : undefined}
+        className={notices.length === 0 ? undefined : 'cu-banner cu-banner--info'}
         role="status"
       >
-        {state.changedElsewhere ? CHANGED_ELSEWHERE_TEXT : null}
+        {notices.map(text => (
+          <p key={text}>{text}</p>
+        ))}
       </div>
       <HighestModeGroup card={card} saving={saving} />
       <PolicyGroup card={card} saving={saving} />

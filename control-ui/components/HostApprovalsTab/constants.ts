@@ -847,3 +847,15 @@ export const LISTED_ID_HINTS: Record<MessagingChannel, string> = {
  */
 export const CHANGED_ELSEWHERE_TEXT =
   'These settings were just changed elsewhere. The card shows the latest.'
+
+/**
+ * Shown while the card is open in Edit after a "Set to Manual now" run of
+ * this tab moved its highest mode (spec section 6.3 B1, D5;
+ * `ModesCardState.switchNotice`), for each way the run ended: it stored
+ * Manual, or found it ("Already Manual"). It takes the place of
+ * `CHANGED_ELSEWHERE_TEXT`; the two never show together.
+ */
+export const SWITCH_NOTICES: Readonly<Record<'saved' | 'already', string>> = {
+  saved: 'Highest mode was set to Manual just now.',
+  already: 'Highest mode is Manual.',
+}

@@ -17,7 +17,13 @@
  * After Edit the base moves only through this instance's own writes: a switch
  * outcome, a block-creating write, a raise-guard stop, and a per-tool save
  * answered by its PUT. In one render the new data is taken first, then the
- * rule for a block-creating write, which changes only a card still dirty.
+ * rule for a block-creating write, which changes only a card still dirty;
+ * the card applies a switch outcome after both (`applySwitchOutcome`).
+ *
+ * The card in Edit has one notice: "changed elsewhere" for new data that
+ * changed a clean card and came with no write of this tab, or the switch's
+ * own notice after a switch outcome. The later of the two replaces the
+ * earlier, and an edit of the draft ends either.
  */
 import { useCallback, useMemo, useState } from 'react'
 import type { HostResource } from '@lib/api'
@@ -113,7 +119,15 @@ function settledOn(
   editSession: number
 ): ModesCardState {
   const base = baseOf(stored, source)
-  return { stored, base, draft: draftOf(base), editing, editSession, changedElsewhere: false }
+  return {
+    stored,
+    base,
+    draft: draftOf(base),
+    editing,
+    editSession,
+    changedElsewhere: false,
+    switchNotice: null,
+  }
 }
 
 type ListedLists = Record<MessagingChannel, ListedPeopleState>
@@ -245,7 +259,8 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
  * that changes no entry, such as the line the admin just started. Otherwise
  * it takes the new draft, and says so when it is open, unless the data comes
  * with a write of this instance (`ownWrite`): that change is not from
- * elsewhere (spec section 6.9). A dirty card updates `stored` only.
+ * elsewhere (spec section 6.9). Saying so replaces a switch notice. A dirty
+ * card updates `stored` only.
  */
 function takeData(
   held: Held,
@@ -264,11 +279,22 @@ function takeData(
     return {
       ...held,
       source,
-      card: { ...next, draft: card.draft, changedElsewhere: card.changedElsewhere },
+      card: {
+        ...next,
+        draft: card.draft,
+        changedElsewhere: card.changedElsewhere,
+        switchNotice: card.switchNotice,
+      },
     }
   }
-  const changedElsewhere = card.changedElsewhere || (card.editing && !ownWrite)
-  return { ...held, source, card: { ...next, changedElsewhere } }
+  if (card.editing && !ownWrite) {
+    return { ...held, source, card: { ...next, changedElsewhere: true, switchNotice: null } }
+  }
+  return {
+    ...held,
+    source,
+    card: { ...next, changedElsewhere: card.changedElsewhere, switchNotice: card.switchNotice },
+  }
 }
 
 /**
@@ -326,12 +352,17 @@ function advance(held: Held, input: ModesCardInput): Held {
     : { ...next, creations: input.ownBlockCreations }
 }
 
-/** An edit of the draft, while in Edit; it ends the changed-elsewhere notice. */
+/** An edit of the draft, while in Edit; it ends the card's notice, either kind. */
 function withDraft(held: Held, change: (draft: CardDraft) => CardDraft): Held {
   if (!held.card.editing) return held
   return {
     ...held,
-    card: { ...held.card, draft: change(held.card.draft), changedElsewhere: false },
+    card: {
+      ...held.card,
+      draft: change(held.card.draft),
+      changedElsewhere: false,
+      switchNotice: null,
+    },
   }
 }
 
@@ -343,6 +374,19 @@ function withChannel(
   return {
     ...draft,
     channels: { ...draft.channels, [channel]: { ...draft.channels[channel], ...change } },
+  }
+}
+
+/** Sets `key` of `block` to `from`'s, or removes it when `from` has none. */
+function copyKey(
+  block: Record<string, unknown>,
+  from: Record<string, unknown> | undefined,
+  key: string
+): void {
+  if (from !== undefined && Object.prototype.hasOwnProperty.call(from, key)) {
+    block[key] = from[key]
+  } else {
+    delete block[key]
   }
 }
 
@@ -433,36 +477,48 @@ export function useModesCard(input: ModesCardInput): ModesCard {
 
   /**
    * A switch outcome of this instance, success or "Already Manual" (spec
-   * section 6.3 B1, D5): the base takes the outcome's `modeCeiling` and
-   * generation, and the block's existence only when this run created it; the
-   * draft's highest mode becomes the outcome's (Manual). Every other base
-   * setting and draft value stays.
+   * section 6.3 B1, D5), while in Edit: the base takes the outcome's
+   * `modeCeiling` and generation, and the draft's highest mode becomes the
+   * outcome's (Manual). When this run created the block, the base takes the
+   * block's existence and the outcome's `defaultPolicy` (none), and a draft
+   * with no policy chosen takes the stored one, "Everyone" (spec section 6.9,
+   * "When a write of this instance creates the block"; O-1). When another
+   * writer created the block, the base keeps "no block", so the next Save
+   * stops at the inheritance check. Every other base setting and draft value
+   * stays. The card shows the notice of `kind` in place of any earlier one.
    */
-  const applySwitchOutcome = useCallback((outcome: HostResource, created: boolean) => {
-    setHeld(previous =>
-      withBase(previous, card => {
-        const outcomeBlock = approvalBlockOf(outcome)
-        const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
-        if (
-          outcomeBlock !== undefined &&
-          Object.prototype.hasOwnProperty.call(outcomeBlock, 'modeCeiling')
-        ) {
-          block.modeCeiling = outcomeBlock.modeCeiling
-        } else {
-          delete block.modeCeiling
-        }
-        return {
-          ...card,
-          base: {
-            block,
-            blockExists: created ? true : card.base.blockExists,
-            generation: generationOf(outcome),
-          },
-          draft: { ...card.draft, highestMode: cardSettingsOf(outcomeBlock).highestMode },
-        }
-      })
-    )
-  }, [])
+  const applySwitchOutcome = useCallback(
+    (outcome: HostResource, created: boolean, kind: 'saved' | 'already') => {
+      setHeld(previous =>
+        withBase(previous, card => {
+          const outcomeBlock = approvalBlockOf(outcome)
+          const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
+          copyKey(block, outcomeBlock, 'modeCeiling')
+          if (created) copyKey(block, outcomeBlock, 'defaultPolicy')
+          const policy =
+            created && card.draft.policy === null
+              ? policyChoiceOf(cardSettingsOf(outcomeBlock).policy)
+              : card.draft.policy
+          return {
+            ...card,
+            base: {
+              block,
+              blockExists: created ? true : card.base.blockExists,
+              generation: generationOf(outcome),
+            },
+            draft: {
+              ...card.draft,
+              highestMode: cardSettingsOf(outcomeBlock).highestMode,
+              policy,
+            },
+            changedElsewhere: false,
+            switchNotice: kind,
+          }
+        })
+      )
+    },
+    []
+  )
 
   /**
    * This instance's per-tool save, answered by its PUT (spec section 6.9, card
