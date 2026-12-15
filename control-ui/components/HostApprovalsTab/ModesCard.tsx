@@ -313,8 +313,8 @@ function messageBody(
  * Its heading takes the focus from code only, after a Retry that loads, so
  * keyboard users are not dropped to the page body. Edit opens the edit view
  * (`ModesCardEdit`) on an edit session of the card's state; the heading stays
- * in both views. Cancel, and a save that closes the edit view, give the focus
- * to Edit.
+ * in both views. Cancel, and a success that closes the edit view, give the
+ * focus to Edit.
  *
  * **Save** (spec section 6.9). Save takes the block the Result lines show
  * (`draftBlock`, the save's own build) and its lines from the base
@@ -334,7 +334,10 @@ function messageBody(
  *   root toast. The card that ran it, still showing its agent, then shows a
  *   success as the read view of that edit session only, with the notice of
  *   step 10 under the title until the next Edit; and every other outcome in
- *   its error banner, which takes the focus, with the draft kept. A stop at
+ *   its error banner, which takes the focus. A save that may not have applied
+ *   (`maybe`) closes that edit session, as its base is no longer known, and
+ *   the next Edit starts from what the tab loads (B1 Ruling 63); every other
+ *   stop keeps the draft. A stop at
  *   the inheritance check after a block-creating write of this tab since Save
  *   (`ownBlockCreations` above the count taken at Save, read at each render)
  *   says to save again (step 3); the hook applies that write's rule once the
@@ -508,6 +511,15 @@ export function ModesCard({
         return
       case 'generation_moved':
         return
+      case 'maybe':
+        // The write may have landed, so this edit session's base is no longer
+        // known: close it rather than let Save retry from it, as the per-tool
+        // section does. The next Edit starts from what the tab loads, so a
+        // first save that did land is not stopped as created elsewhere
+        // (B1 Ruling 63). The banner takes the focus.
+        card.close(run.editSession)
+        setMessage({ outcome, retry: false, creationsAtSave: run.creationsAtSave })
+        return
       case 'error':
         // Nothing was written. Retry, offered while this edit session is the
         // open one, is Save: it saves the draft as it is when pressed.
@@ -520,7 +532,6 @@ export function ModesCard({
       case 'not_stored':
       case 'unsupported':
       case 'refused':
-      case 'maybe':
       case 'gave_up':
         setMessage({ outcome, retry: false, creationsAtSave: run.creationsAtSave })
         return

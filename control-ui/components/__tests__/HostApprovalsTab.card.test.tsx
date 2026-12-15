@@ -2228,19 +2228,6 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
-      it('maybe: the save may not have applied', async () => {
-        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
-        const put = fake.hold({ method: 'PUT', path: FOO })
-        void put.arrived.then(() => put.respondWith(DETAIL_500.status, DETAIL_500.body))
-        const banner = await stopWith(() => fireEvent.click(radio('Manual')))
-
-        expect(banner.textContent).toBe('The save may not have applied. Reload to check.')
-        expect(banner).toHaveFocus()
-        expectEditKept()
-        expect(reads(fake), 'the fresh read and the re-read').toHaveLength(2)
-        tab.unmount()
-      })
-
       it("reconfirm (row B5): the dialog asks again with the lines and the cells of the write's own pair", async () => {
         // No scenario reaches it (step 4 leaves the lines unchanged; spec row
         // B5, hardening), so the save answers it here. Its pair differs from
@@ -2401,6 +2388,100 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
         expect(writes(fake), 'no card PUT').toEqual([])
         expect(reads(fake), "the card's two reads and the switch's").toHaveLength(3)
+        tab.unmount()
+      })
+    })
+
+    describe('B1 Ruling 63: a save that may not have applied leaves Edit, as the per-tool section does (§6.9 step 13)', () => {
+      const MAYBE = 'The save may not have applied. Reload to check.'
+
+      /**
+       * Holds the save's PUT and its re-read: the PUT is applied but its
+       * answer is lost, and the re-read fails too, so the save ends `maybe`.
+       * The save's fresh read is the next GET of foo; its re-read is the second.
+       */
+      function loseAnswerAndReread(fake: FakeControlApi): void {
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        void put.arrived.then(() => put.dropResponse())
+        const reread = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        void reread.arrived.then(() => reread.dropResponse())
+      }
+
+      it('maybe on a first save whose PUT landed: the card leaves Edit with the message, its read view loads the stored block, and the next Edit and Save land with no "created elsewhere"', async () => {
+        const { fake, tab } = await showTab(undefined)
+        expect(screen.getByText(INHERITING_BANNER_TEXT)).toBeVisible()
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        fireEvent.click(radio('Everyone'))
+        await clickSave()
+        loseAnswerAndReread(fake)
+        const loadsBefore = detailLoads(fake).length
+        await confirmDialog()
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        await settle()
+
+        expect(cardMessage()?.textContent).toBe(MAYBE)
+        expect(cardMessage()).toHaveFocus()
+        expect(editButton(), 'out of Edit').not.toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
+        expect(storedApproval(fake), 'the write landed').toEqual({
+          defaultPolicy: 'channel_users',
+          modeCeiling: 'auto',
+        })
+        expect(detailLoads(fake).length, 'a load after the outcome').toBeGreaterThan(loadsBefore)
+        expect(screen.queryByText(INHERITING_BANNER_TEXT), 'the load shows the block').toBeNull()
+        expect(rowValue('Highest mode')).toBe('Auto')
+        expect(tab.toasts(), 'no toast: the card shows the outcome').toEqual([])
+
+        // The next Edit starts from the block the load shows: Manual lowers
+        // only, so nothing asks, and the save lands on that base.
+        openEdit()
+        expect(cardMessage(), 'Edit clears the message').toBeNull()
+        fireEvent.click(radio('Manual'))
+        await saveThrough()
+        expect(cardMessage(), 'no stop').toBeNull()
+        expect(screen.queryByText(APPROVAL_CREATED_ELSEWHERE_MESSAGE)).toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+          [true, { defaultPolicy: 'channel_users', modeCeiling: 'manual' }],
+        ])
+        expect(rowValue('Highest mode')).toBe('Manual')
+        tab.unmount()
+      })
+
+      it('partner: maybe on a save over settings of its own, whose PUT landed, leaves Edit too, and the read view loads what is stored', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Manual'))
+        loseAnswerAndReread(fake)
+        await clickSave()
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        await settle()
+
+        expect(cardMessage()?.textContent).toBe(MAYBE)
+        expect(cardMessage()).toHaveFocus()
+        expect(editButton(), 'out of Edit').not.toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
+        expect(storedApproval(fake), 'the write landed').toEqual({ modeCeiling: 'manual' })
+        expect(rowValue('Highest mode')).toBe('Manual')
+        tab.unmount()
+      })
+
+      it('maybe: the save may not have applied', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        void put.arrived.then(() => put.respondWith(DETAIL_500.status, DETAIL_500.body))
+        openEdit()
+        fireEvent.click(radio('Manual'))
+        await clickSave()
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        await settle()
+        const banner = cardMessage() as HTMLElement
+
+        expect(banner.textContent).toBe('The save may not have applied. Reload to check.')
+        expect(banner).toHaveFocus()
+        expect(editButton(), 'out of Edit').not.toBeNull()
+        expect(reads(fake), 'the fresh read and the re-read').toHaveLength(2)
         tab.unmount()
       })
     })
