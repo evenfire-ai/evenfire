@@ -869,7 +869,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       })
     })
 
-    it("a PUT built on a read with no block whose answer was lost, then a Manual read: saved and created (the run's last PUT decides)", async () => {
+    it('a PUT built on a read with no block whose answer was lost, then a read of exactly { modeCeiling: manual }: saved and created', async () => {
       const fake = createFake(undefined)
       const put = fake.hold({ method: 'PUT', path: FOO })
       const switching = setManualNow('foo')
@@ -883,6 +883,57 @@ describe('Set to Manual now (spec §6.3)', () => {
       // A lost answer carries no warning to show.
       expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: true }))
     })
+
+    // After a lost answer the run cannot tell its own write from another
+    // writer's. A block that holds more than the switch writes is not the
+    // run's alone, so `created` is false: a wrong true would move the card's
+    // base past the other writer's change, while false only makes the card's
+    // next Save stop at "created elsewhere" (spec §6.3 B1, §6.9 step 3).
+    it.each([
+      [
+        'the PUT got a 500 and stored nothing; another writer created a Manual block with tools',
+        (put: ReturnType<FakeControlApi['hold']>, fake: FakeControlApi) => {
+          put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
+          fake.writeExternal('foo', spec => {
+            spec.approval = { modeCeiling: 'manual', tools: { http_request: false } }
+          })
+        },
+        [[false, true, 500]],
+        { modeCeiling: 'manual', tools: { http_request: false } },
+      ],
+      [
+        'the PUT stored the block, its answer was lost, and another writer then added a policy',
+        async (put: ReturnType<FakeControlApi['hold']>, fake: FakeControlApi) => {
+          put.dropResponse()
+          await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+          fake.writeExternal('foo', spec => {
+            spec.approval = { ...(spec.approval as object), defaultPolicy: 'cli_only' }
+          })
+        },
+        [[true, false, 200]],
+        { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+      ],
+    ])(
+      'carry 4: after a lost answer, a Manual read holding more than { modeCeiling: manual } is saved, not created: %s',
+      async (_name, between, putLog, stored) => {
+        const fake = createFake(undefined)
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const switching = setManualNow('foo')
+        await put.arrived
+        await between(put, fake)
+        const outcome = await drive(switching)
+
+        expect(
+          writes(fake).map(entry => [entry.applied, entry.delivered, entry.response?.status])
+        ).toEqual(putLog)
+        expect(sentApproval(writes(fake)[0]), 'the PUT was built on a read with no block').toEqual({
+          modeCeiling: 'manual',
+        })
+        expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
+        expect(storedApproval(fake)).toEqual(stored)
+        expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: false }))
+      }
+    )
 
     it('a block that went away after a PUT that may have landed: the next PUT creates it, saved and created', async () => {
       const fake = createFake({ modeCeiling: 'auto' })

@@ -1224,8 +1224,12 @@ export const EMPTY_BLOCK_NO_VERSION_ERROR =
  *   read with no `spec.approval`, so this run created the block (spec §6.3
  *   B1). When another writer created the block first and the run wrote
  *   Manual into it, it is false. After a lost answer the run cannot tell its
- *   own write from another's: its last PUT decides, as it decides `saved`
- *   over `already`.
+ *   own write from another's: it is true only when its last PUT was built on
+ *   a read with no block and the read that decided finds exactly the block
+ *   that PUT writes, `{ modeCeiling: 'manual' }` (`isSwitchBlock`). A block
+ *   that holds more is not the run's alone, so it is false: the card's base
+ *   then keeps "no block", and its next Save stops at the inheritance check
+ *   instead of passing over another writer's change (§6.9 step 3).
  * - `already`: the run's read found the ceiling Manual, and no attempt of
  *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
@@ -1502,7 +1506,10 @@ async function offSwitchAttempt(
     // Manual, so such a raise meets a 409 and its retry stops at the card's
     // switch check. No wait is needed here.
     if (run.mayHaveWritten) {
-      return { kind: 'saved', stored: fresh, warnings: [], created: run.lastPutNoBlock }
+      // `created` after a lost answer: only a block that is exactly the one
+      // the no-block PUT writes can be this run's own.
+      const created = run.lastPutNoBlock && isSwitchBlock(fresh.spec.approval)
+      return { kind: 'saved', stored: fresh, warnings: [], created }
     }
     // D5w (spec §6.3 B1, row B1g): never "already" while a raise of this
     // page was in flight when the read was sent, or is now. That raise can
@@ -1709,6 +1716,19 @@ function sawPruning(run: OffSwitchRun): boolean {
   return (
     run.prunedAnswer ||
     (base !== undefined && run.lastEmptyRead !== undefined && run.lastEmptyRead >= base.read)
+  )
+}
+
+/**
+ * A raw `spec.approval` that is exactly the block the switch's PUT writes on
+ * an agent with no block, `{ modeCeiling: 'manual' }` (spec §6.3 B1). The CRD
+ * defaults nothing at that level, so a stored copy of it holds no other key.
+ */
+function isSwitchBlock(approval: unknown): boolean {
+  return (
+    isPlainObject(approval) &&
+    Object.keys(approval).length === 1 &&
+    approval.modeCeiling === 'manual'
   )
 }
 
