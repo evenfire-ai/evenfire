@@ -3153,9 +3153,13 @@ body.sidebar-resizing {
   overflow: hidden;
 }
 
-.editor-loading-header {
-  display: flex;
-  align-items: center;
+.editor-loading-header > .chat-skeleton-line {
+  max-inline-size: 100%;
+  align-self: center;
+}
+
+.editor-loading-header > .editor-header-actions {
+  visibility: hidden;
 }
 
 .editor-loading-toolbar .chat-skeleton-line {
@@ -10472,12 +10476,8 @@ button.page-breadcrumb-link:hover:enabled {
   font-size: var(--font-size-xs);
 }
 
-.ui-button--sm,
-.editor-loading-header {
-  min-height: 30px;
-}
-
 .ui-button--sm {
+  min-height: 30px;
   padding: 0 var(--space-1-5);
   font-size: var(--font-size-sm);
 }
