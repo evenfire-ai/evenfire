@@ -25,6 +25,7 @@ import { CommandPalette } from '@components/CommandPalette'
 import { Button, StatusBanner, ToastStack } from '@components/Common'
 import { CompactNavigationToggle } from '@components/CompactNavigationToggle'
 import { ConfirmDialog } from '@components/ConfirmDialog'
+import { EditorLoadingSkeleton } from '@components/EditorLoadingSkeleton'
 import { GfsActionHost } from '@components/GfsActionHost'
 import { useGfsActionOverlay } from '@components/GfsActionHost/overlay'
 import { GfsImagePreview } from '@components/GfsImagePreview'
@@ -5700,9 +5701,9 @@ export function App() {
                                           (activeEditorEntry &&
                                           activeEditorBinding?.isCurrent() &&
                                           activeEditorEntry.value.reader.status() === 'loading' ? (
-                                            <section className="page" aria-label="Editor">
-                                              <p role="status">Loading editor…</p>
-                                            </section>
+                                            <EditorLoadingSkeleton
+                                              name={activeEditorBinding.name}
+                                            />
                                           ) : (
                                             <section
                                               className="page"

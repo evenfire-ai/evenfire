@@ -9,6 +9,7 @@ import React, {
 } from 'react'
 import { Button } from '@components/Common/Button'
 import { useDialogFocusBoundary } from '@components/DialogFocus/useDialogFocusBoundary'
+import { EditorMarkdownToolbarPlaceholder } from '@components/EditorLoadingSkeleton'
 import { EditorMarkdownPreview } from '@components/EditorMarkdownPreview'
 import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
 import type { EditorSourceRestriction } from '@lib/editor/entry'
@@ -697,7 +698,7 @@ export function EditorWorkspacePage({
           </div>
         </header>
         {markdown && (
-          <Suspense fallback={null}>
+          <Suspense fallback={<EditorMarkdownToolbarPlaceholder />}>
             <EditorMarkdownToolbar
               disabled={editingDisabled}
               onCommand={command => void applyCommand(command)}

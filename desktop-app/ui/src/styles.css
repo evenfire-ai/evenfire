@@ -3153,6 +3153,19 @@ body.sidebar-resizing {
   overflow: hidden;
 }
 
+.editor-loading-header {
+  display: flex;
+  align-items: center;
+}
+
+.editor-loading-toolbar .chat-skeleton-line {
+  width: var(--space-2);
+}
+
+.editor-loading-skeleton {
+  padding: var(--space-3);
+}
+
 .editor-markdown-source textarea {
   display: block;
   width: 100%;
@@ -10459,8 +10472,12 @@ button.page-breadcrumb-link:hover:enabled {
   font-size: var(--font-size-xs);
 }
 
-.ui-button--sm {
+.ui-button--sm,
+.editor-loading-header {
   min-height: 30px;
+}
+
+.ui-button--sm {
   padding: 0 var(--space-1-5);
   font-size: var(--font-size-sm);
 }

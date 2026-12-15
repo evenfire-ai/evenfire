@@ -59,7 +59,13 @@ import {
 import { type PointerDriver, createPointerDriver } from './__fixtures__/pointerDriver'
 
 // The real App: real SidebarNav, FileExplorerTree, GfsActionHost, FilesPage
-// and SandboxUiPage. Only `window.clerum.*` is stubbed.
+// and SandboxUiPage. Tests control the bridge and, where needed, import timing.
+
+const toolbarLoad = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined }))
+vi.mock('@components/EditorMarkdownToolbar', async importOriginal => {
+  await toolbarLoad.wait
+  return importOriginal()
+})
 
 const frames: FrameRequestCallback[] = []
 let compact = false
@@ -140,7 +146,11 @@ async function flushFrames() {
   }
 }
 
-function installBridge(desktopEnvironmentHandoffProducer?: any, editorReady = false) {
+function installBridge(
+  desktopEnvironmentHandoffProducer?: any,
+  editorReady = false,
+  notesName = 'notes.txt'
+) {
   const { handle } = installAppControllerClerum({
     agentNames: ['agent-x'],
     desktopEnvironmentHandoffProducer,
@@ -229,7 +239,7 @@ function installBridge(desktopEnvironmentHandoffProducer?: any, editorReady = fa
   }
   bridge.pluginSdk = { onOpenGfsResource: vi.fn(() => vi.fn()) }
   // The listing follows what the rename receipt says the server now holds.
-  const notes = { name: 'notes.txt', version: 3 }
+  const notes = { name: notesName, version: 3 }
   bridge.gfs = {
     ...(bridge.gfs ?? {}),
     listAccessible: vi.fn(async () =>
@@ -712,40 +722,91 @@ describe('App sidebar GFS resource menu', () => {
     }
   )
 
-  it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
-    const { bridge } = installBridge(undefined, true)
-    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
-    let releaseContent!: () => void
-    producer.setHold(
-      new Promise<void>(resolve => {
-        releaseContent = resolve
+  it.each(['notes.txt', 'notes.md'])(
+    'opens an editor for %s and preserves its draft on reopening',
+    async name => {
+      const { bridge } = installBridge(undefined, true, name)
+      const producer = await createEditorMainProducerFixture(NOTES_ID, name)
+      let releaseToolbar!: () => void
+      if (name === 'notes.md') {
+        toolbarLoad.wait = new Promise<void>(resolve => (releaseToolbar = resolve))
+      }
+      let releaseContent!: () => void
+      producer.setHold(
+        new Promise<void>(resolve => {
+          releaseContent = resolve
+        })
+      )
+      bridge.auth.getSessionState = vi.fn(async () => producer.session)
+      bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+        producer.runtimeConfig.getDesktopRuntimeConfigState()
+      )
+      Object.assign(bridge.gfs, producer.bridge)
+      renderApp()
+      await waitForShell()
+      openExplorer()
+      const menu = await openRowMenu(name)
+      const permissionCalls = bridge.gfs.affordances.mock.calls.length
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+      const loading = await screen.findByText('Loading editor…')
+      expect(loading.getAttribute('role')).toBe('status')
+      expect(loading.closest('section')?.querySelector('.editor-loading-skeleton')).toBeTruthy()
+      const placeholders = loading.closest('section')?.querySelector('.editor-loading-toolbar')
+      if (name === 'notes.md') expect(placeholders?.children.length).toBeGreaterThan(0)
+      else expect(placeholders).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+      let editor: HTMLElement
+      try {
+        await act(async () => releaseContent())
+        editor = await screen.findByRole('textbox', { name: `Edit ${name}` })
+        if (name === 'notes.md') {
+          expect(
+            editor.closest('section')?.querySelector('.editor-loading-toolbar')?.children.length
+          ).toBe(placeholders?.children.length)
+          expect(screen.queryByRole('group', { name: 'Markdown formatting' })).toBeNull()
+        }
+      } finally {
+        if (name === 'notes.md') releaseToolbar()
+        toolbarLoad.wait = undefined
+      }
+      expect(editor).toHaveProperty('value', producer.text)
+      expect(screen.queryByText('Loading editor…')).toBeNull()
+      if (name === 'notes.md') {
+        const toolbar = await screen.findByRole('group', { name: 'Markdown formatting' })
+        expect(within(toolbar).getAllByRole('button')).toHaveLength(placeholders!.children.length)
+      }
+      expect(bridge.gfs.affordances).toHaveBeenCalledTimes(permissionCalls)
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      fireEvent.change(editor, { target: { value: 'my draft' } })
+      const reopened = await openRowMenu(name)
+      fireEvent.click(within(reopened).getByRole('menuitem', { name: 'Edit' }))
+      expect(await screen.findByDisplayValue('my draft')).toBeTruthy()
+      expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+
+      const owner = editorDocumentOwner(document)
+      const workspace = owner.getWorkspace()!
+      const request = producer.bridge.editorRead.mock.calls[0]![0]
+      const entry = workspace.registry.getById(
+        request.workspace.workspaceIncarnation,
+        request.entryIncarnation
+      )
+      if (!entry) throw new Error('expected the active editor entry')
+      let releaseObservation!: () => void
+      producer.setHold(new Promise<void>(resolve => (releaseObservation = resolve)))
+      act(() => {
+        expect(owner.deliverWatch(entry.workspaceId, entry.id, entry.key, 1)).toBe(true)
       })
-    )
-    bridge.auth.getSessionState = vi.fn(async () => producer.session)
-    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
-      producer.runtimeConfig.getDesktopRuntimeConfigState()
-    )
-    Object.assign(bridge.gfs, producer.bridge)
-    renderApp()
-    await waitForShell()
-    openExplorer()
-    const menu = await openRowMenu('notes.txt')
-    const permissionCalls = bridge.gfs.affordances.mock.calls.length
-    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
-    expect(await screen.findByText('Loading editor…')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
-    await act(async () => releaseContent())
-    const editor = await screen.findByRole('textbox', { name: /Edit notes.txt/ })
-    expect(editor).toHaveProperty('value', producer.text)
-    expect(bridge.gfs.affordances).toHaveBeenCalledTimes(permissionCalls)
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    fireEvent.change(editor, { target: { value: 'my draft' } })
-    const reopened = await openRowMenu('notes.txt')
-    fireEvent.click(within(reopened).getByRole('menuitem', { name: 'Edit' }))
-    expect(await screen.findByDisplayValue('my draft')).toBeTruthy()
-    expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
-  })
+      await waitFor(() => expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(2))
+      expect(entry.value.reader.status()).toBe('loading')
+      expect(screen.getByRole('textbox', { name: `Edit ${name}` })).toBe(editor)
+      expect(editor).toHaveProperty('value', 'my draft')
+      expect(screen.queryByText('Loading editor…')).toBeNull()
+      await act(async () => releaseObservation())
+      await waitFor(() => expect(entry.value.reader.status()).toBe('ready'))
+      expect(editor).toHaveProperty('value', 'my draft')
+    }
+  )
 
   it('opens the editor from the File View title menu', async () => {
     const { bridge } = installBridge(undefined, true)
