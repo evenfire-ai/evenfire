@@ -463,7 +463,7 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves all four routes: they share the `medium-resolve:<caller>` bucket.
+  // serves all five routes: they share the `medium-resolve:<caller>` bucket.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
