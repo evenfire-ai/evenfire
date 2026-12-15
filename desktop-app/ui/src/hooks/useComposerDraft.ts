@@ -1,38 +1,44 @@
-import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useContext, useEffect, useSyncExternalStore } from 'react'
 import { ChatComposerStateContext } from '../contexts/ChatComposerStateContext/context'
 import {
   cancelPendingResourceComposerPrefill,
   claimPendingResourceComposerPrefill,
+  completeComposerDraftHandoff,
   getComposerDraft,
   getComposerDraftOwnerConflict,
+  getComposerDraftScopeGeneration,
   setComposerDraft,
   subscribeComposerDraft,
+  subscribeComposerDraftScope,
 } from '../lib/composerDraftStore'
 
 export type ComposerDraftWriteResult =
   | { accepted: true }
-  | { accepted: false; reason: 'owned-by-another-tab'; ownerTabId: string | null }
+  | { accepted: false; reason: 'stale-owner'; ownerTabId: string | null }
 
 /**
- * Subscribes to the per-chat composer draft and keeps a rejected keystroke in
- * transient component state until the owner scope changes or the write succeeds.
+ * Subscribes to the exact composer draft cell. Rejected writes never create a
+ * hook-local fallback, so the store remains the sole source of displayed text.
  */
 export function useComposerDraft(
   chatId: string | null,
   agentRef?: string,
-  workspaceTabId?: string | null
+  workspaceTabId?: string | null,
+  requiresWorkspaceOwner = false
 ): readonly [string, (value: string) => ComposerDraftWriteResult, string | null] {
   const composerState = useContext(ChatComposerStateContext)
-  const destinationTabId =
-    workspaceTabId === undefined ? (composerState?.workspaceChatTabId ?? null) : workspaceTabId
-  const draftScope = JSON.stringify([chatId, agentRef ?? null, destinationTabId])
-  const [transientDraft, setTransientDraft] = useState<{ scope: string; value: string } | null>(
-    null
+  const draftScope = useSyncExternalStore(
+    subscribeComposerDraftScope,
+    getComposerDraftScopeGeneration
   )
+  const destinationTabId =
+    workspaceTabId === undefined
+      ? (composerState?.composerDraftOwnerId ?? composerState?.workspaceChatTabId ?? null)
+      : workspaceTabId
   useEffect(() => {
-    setTransientDraft(null)
     if (!destinationTabId) return
     if (chatId) {
+      completeComposerDraftHandoff(destinationTabId, chatId, agentRef ?? '')
       cancelPendingResourceComposerPrefill(destinationTabId)
       return
     }
@@ -48,22 +54,27 @@ export function useComposerDraft(
     [agentRef, chatId, destinationTabId]
   )
   const draft = useSyncExternalStore(subscribe, () =>
-    getComposerDraft(chatId, agentRef, destinationTabId)
+    requiresWorkspaceOwner && !chatId && !destinationTabId
+      ? ''
+      : getComposerDraft(chatId, agentRef, destinationTabId)
   )
   const ownerConflictTabId = useSyncExternalStore(subscribe, getOwnerConflict, getOwnerConflict)
   const setDraft = useCallback(
     (value: string): ComposerDraftWriteResult => {
+      if (draftScope !== getComposerDraftScopeGeneration()) {
+        return { accepted: false, reason: 'stale-owner', ownerTabId: null }
+      }
+      if (requiresWorkspaceOwner && !chatId && !destinationTabId) {
+        return { accepted: false, reason: 'stale-owner', ownerTabId: null }
+      }
       if (setComposerDraft(chatId, value, agentRef, destinationTabId)) {
-        setTransientDraft(null)
         return { accepted: true }
       }
 
       const ownerTabId = getComposerDraftOwnerConflict(chatId, agentRef, destinationTabId)
-      setTransientDraft({ scope: draftScope, value })
-      return { accepted: false, reason: 'owned-by-another-tab', ownerTabId }
+      return { accepted: false, reason: 'stale-owner', ownerTabId }
     },
-    [agentRef, chatId, destinationTabId, draftScope]
+    [agentRef, chatId, destinationTabId, draftScope, requiresWorkspaceOwner]
   )
-  const visibleDraft = transientDraft?.scope === draftScope ? transientDraft.value : draft
-  return [visibleDraft, setDraft, ownerConflictTabId] as const
+  return [draft, setDraft, ownerConflictTabId] as const
 }

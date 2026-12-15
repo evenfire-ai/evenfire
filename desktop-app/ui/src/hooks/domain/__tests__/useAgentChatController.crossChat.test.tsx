@@ -9,11 +9,15 @@
 import React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useAgentChatController } from '@hooks/domain/useAgentChatController'
 import { useToastController } from '@hooks/domain/useToastController'
 import { useComposerDraft } from '@hooks/useComposerDraft'
-import { getComposerDraft, resetComposerDraftStore } from '@lib/composerDraftStore'
+import {
+  getComposerDraft,
+  resetComposerDraftStore,
+  syncComposerDraftOwners,
+} from '@lib/composerDraftStore'
 import type { TaskProgressStreamEvent } from '../../../../../src/types'
 import { useHarnessHostAuthority } from './__fixtures__/hostAuthorityHarness'
 import {
@@ -26,6 +30,9 @@ import {
 } from './__fixtures__/ipcErrors'
 
 type ProgressHandler = (event: TaskProgressStreamEvent) => void | Promise<void>
+let blankOwnerSequence = 0
+let revokeHarnessHostAccess: ((agentRef: string) => void) | null = null
+let setHarnessAuthentication: React.Dispatch<React.SetStateAction<boolean>> | null = null
 // Record every hold the controller requests; the hold itself goes through the
 // production store (useHarnessHostAuthority), so epochs are real.
 const revokedAgents = new Set<string>()
@@ -175,7 +182,14 @@ function AgentChatHarness() {
   const [selectionState, setSelectionState] = React.useState('idle')
   const [sendState, setSendState] = React.useState('idle')
   const [selectedAgent, setSelectedAgent] = React.useState('trader')
+  const [isAuthenticated, setIsAuthenticated] = React.useState(true)
+  setHarnessAuthentication = setIsAuthenticated
+  const [blankOwnerId] = React.useState(() => `cross-chat-blank-${++blankOwnerSequence}`)
+  React.useLayoutEffect(() => {
+    syncComposerDraftOwners([blankOwnerId], [], new Map([[blankOwnerId, selectedAgent]]))
+  }, [blankOwnerId, selectedAgent])
   const hostAuthority = useHarnessHostAuthority(recordHold)
+  revokeHarnessHostAccess = hostAuthority.onHostAccessRevoked
   const { pushToast } = useToastController()
   const vm = useAgentChatController({
     selectedAgent,
@@ -184,7 +198,7 @@ function AgentChatHarness() {
     chatAuthorityTeamId: 'team-1',
     currentEnvironmentKey: 'env-test',
     currentTeamName: 'Team One',
-    isAuthenticated: true,
+    isAuthenticated,
     loadMenuData: true,
     navItem: 'chat',
     onHostAccessRevoked: hostAuthority.onHostAccessRevoked,
@@ -203,7 +217,11 @@ function AgentChatHarness() {
 
   // Drafts moved out of the controller into the composer draft store,
   // keyed per chat — subscribe the same way ComposerPanel does.
-  const [draft, setDraft] = useComposerDraft(vm.activeChatId)
+  const [draft, setDraft] = useComposerDraft(
+    vm.activeChatId,
+    selectedAgent,
+    vm.activeChatId ? undefined : blankOwnerId
+  )
 
   return (
     <div>
@@ -244,7 +262,9 @@ function AgentChatHarness() {
         type="button"
         onClick={() => {
           setSendState('pending')
-          void vm.handleSendAgentMessage('hello').then(() => setSendState('settled'))
+          void vm
+            .handleSendAgentMessage(draft || 'hello', vm.activeChatId ? undefined : blankOwnerId)
+            .then(() => setSendState('settled'))
         }}
       >
         Send message
@@ -280,6 +300,8 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    revokeHarnessHostAccess = null
+    setHarnessAuthentication = null
     uncertainAgents.clear()
     resetComposerDraftStore()
     revokedAgents.clear()
@@ -386,6 +408,46 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
       data: { status: 'completed' },
     } as TaskProgressStreamEvent)
     await waitFor(() => expect(progressHandlers.size).toBe(0))
+  })
+
+  it('submits the existing trimmed payload from the exact blank composer value', async () => {
+    const { invokeHostMessage, upsertMessages } = installClerumHarness()
+    render(
+      <AgentTaskTrackerProvider>
+        <AgentChatHarness />
+      </AgentTaskTrackerProvider>
+    )
+
+    const exactEditorText = '  hello from the blank  '
+    fireEvent.change(screen.getByTestId('draft-input'), { target: { value: exactEditorText } })
+    expect(getDraftInputValue()).toBe(exactEditorText)
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(invokeHostMessage).toHaveBeenCalledOnce())
+    const staged = upsertMessages.mock.calls[0]?.[2]?.[0] as { content?: string } | undefined
+    expect(staged?.content).toBe('hello from the blank')
+    expect(invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      content: 'hello from the blank',
+    })
+  })
+
+  it('keeps whitespace-only blank input and preserves existing Send admission', async () => {
+    const { invokeHostMessage, upsertMessages } = installClerumHarness()
+    render(
+      <AgentTaskTrackerProvider>
+        <AgentChatHarness />
+      </AgentTaskTrackerProvider>
+    )
+
+    const exactEditorText = ' \t  '
+    fireEvent.change(screen.getByTestId('draft-input'), { target: { value: exactEditorText } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(screen.getByTestId('send-state').textContent).toBe('settled'))
+    expect(getDraftInputValue()).toBe(exactEditorText)
+    expect(window.clerum.chat.create).not.toHaveBeenCalled()
+    expect(upsertMessages).not.toHaveBeenCalled()
+    expect(invokeHostMessage).not.toHaveBeenCalled()
   })
 
   it('keeps an outgoing message visible across a Host switch while its POST is pending', async () => {
@@ -517,6 +579,63 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
       expect(screen.getByTestId('chat-message-count').textContent).toBe('1')
       expect(getDraftInputValue()).toBe('unsent draft')
       expect(screen.getByRole('button', { name: `Select chat ${firstChatId}` })).toBeTruthy()
+    }
+  )
+
+  it.each(['Host access revocation', 'authentication setup loss'] as const)(
+    'does not promote or send a held blank after %s',
+    async loss => {
+      const { invokeHostMessage } = installClerumHarness()
+      const createChat = vi.mocked(window.clerum.chat.create).getMockImplementation()
+      if (!createChat) throw new Error('Expected the real ChatStore create producer')
+      let releaseCreate!: () => void
+      const heldCreate = new Promise<void>(resolve => {
+        releaseCreate = resolve
+      })
+      let signalCreated!: () => void
+      const createCompleted = new Promise<void>(resolve => {
+        signalCreated = resolve
+      })
+      let createdChatId = ''
+      vi.mocked(window.clerum.chat.create).mockImplementation(async (agentRef, chatId) => {
+        const meta = await createChat(agentRef, chatId)
+        createdChatId = meta.id
+        signalCreated()
+        await heldCreate
+        return meta
+      })
+      render(
+        <AgentTaskTrackerProvider>
+          <AgentChatHarness />
+        </AgentTaskTrackerProvider>
+      )
+
+      const acceptedText = `preserve before ${loss}`
+      fireEvent.change(screen.getByTestId('draft-input'), { target: { value: acceptedText } })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      await createCompleted
+
+      try {
+        act(() => {
+          if (loss === 'Host access revocation') {
+            revokeHarnessHostAccess?.('trader')
+          } else {
+            setHarnessAuthentication?.(false)
+          }
+        })
+        await act(async () => releaseCreate())
+
+        await waitFor(() => expect(screen.getByTestId('send-state').textContent).toBe('settled'))
+        expect(createdChatId).not.toBe('')
+        expect(screen.getByTestId('active-chat-id').textContent).toBe('')
+        expect(invokeHostMessage).not.toHaveBeenCalled()
+        if (loss === 'Host access revocation') {
+          expect(getDraftInputValue()).toBe(acceptedText)
+          expect(revokedAgents.has('trader')).toBe(true)
+        }
+      } finally {
+        releaseCreate()
+      }
     }
   )
 
@@ -678,13 +797,13 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
     fireEvent.change(screen.getByTestId('draft-input'), {
       target: { value: 'draft to clear on delete' },
     })
-    expect(getComposerDraft(deletedChatId)).toBe('draft to clear on delete')
+    expect(getComposerDraft(deletedChatId, 'trader')).toBe('draft to clear on delete')
 
     fireEvent.click(screen.getByRole('button', { name: `Delete chat ${deletedChatId}` }))
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: `Select chat ${deletedChatId}` })).toBeNull()
     )
-    expect(getComposerDraft(deletedChatId)).toBe('')
+    expect(getComposerDraft(deletedChatId, 'trader')).toBe('')
     const writesBeforeLateAck = appendMessages.mock.calls.length
 
     finishInvoke({ taskId: 'late-deleted-task', status: 'pending' })
@@ -693,7 +812,7 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('latest-list-ids').textContent).not.toContain(deletedChatId)
     )
-    expect(getComposerDraft(deletedChatId)).toBe('')
+    expect(getComposerDraft(deletedChatId, 'trader')).toBe('')
     expect(appendMessages.mock.calls.length).toBe(writesBeforeLateAck)
 
     const survivingChatId = screen.getByTestId('active-chat-id').textContent || ''

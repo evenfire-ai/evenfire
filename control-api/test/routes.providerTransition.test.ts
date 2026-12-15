@@ -95,7 +95,7 @@ describe('admin communicationchannels — provider transition validation (#312)'
         spec: {
           hostRef: 'h1',
           slackSettings: { botHandle: 'Jose Bot' },
-          credentialsSecretRef: { name: 'shared-secret' },
+          credentialsSecretRef: { name: 'cc-jose-slack-credentials' },
         },
       })
 

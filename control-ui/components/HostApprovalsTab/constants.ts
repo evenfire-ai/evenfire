@@ -1,0 +1,417 @@
+import {
+  FIRST_SAVE_POLICY_OPTIONS,
+  RECONFIRM_NOT_SENT_MESSAGE,
+} from '@components/HostApprovalSection/constants'
+import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
+import type { EffectiveApproval } from '@lib/approvalEffective'
+import {
+  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  type OffSwitchOutcome,
+  TOOLS_CHANGED_MESSAGE,
+  type ToolsSaveOutcome,
+  notStoredMessage,
+} from '@lib/hostApprovalSave'
+import type { ContinuationToast, FailedOffSwitch } from './types'
+
+/** Shown while the agent has no `spec.approval` of its own. */
+export const INHERITING_BANNER_TEXT =
+  'This agent has no approval settings of its own. It uses the cluster default, which this page cannot show. Your first save here replaces it for this agent.'
+
+/** What the manifest banner says of the values when only the manifest's existence is known (server-side apply). */
+export const MANIFEST_VALUES_NOT_SHOWN = 'set by a manifest (values not shown)'
+
+/** The longest values text the manifest banner shows; a larger block ends in an ellipsis. */
+export const MANIFEST_VALUES_CAP = 200
+
+/**
+ * The manifest banner. `values` is the manifest's approval values as text
+ * (see `manifestValuesText`), or null when the manifest left none to read
+ * (server-side apply): that sentence says the values are not shown.
+ */
+export function manifestBannerText(values: string | null): string {
+  if (values === null) {
+    return `A deployment manifest also sets these settings. The next deploy puts them back; they are ${MANIFEST_VALUES_NOT_SHOWN}. Change the manifest too.`
+  }
+  return `A deployment manifest also sets these settings. The next deploy puts back: ${values}. Change the manifest too.`
+}
+
+/** The status the tab shows while it loads an agent with nothing to show yet. */
+export const LOADING_LABEL = 'Loading approval settings'
+
+/** The tab's banner for its newest load's failure, followed by Retry. */
+export function loadErrorText(message: string): string {
+  return `Could not load the approval settings: ${message}`
+}
+
+/** A load whose answer holds no Host of the agent asked for: shown like a failed load. */
+export const NOT_THIS_AGENT_MESSAGE = "the answer did not hold this agent's settings."
+
+// ── Approval modes ─────────────────────────────────────────────────────────
+
+export const APPROVAL_MODES_TITLE = 'Approval modes'
+export const HIGHEST_MODE_LABEL = 'Highest mode'
+
+export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
+  manual: 'Manual',
+  auto: 'Auto',
+  allow_all: 'Allow all',
+}
+
+/**
+ * The Highest mode row of an agent that stores no `modeCeiling` (or no
+ * approval settings): mcp-host reads it per channel.
+ */
+export const CEILING_NOT_SET_TEXT =
+  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
+
+/** The first note under `CEILING_NOT_SET_TEXT`. */
+export const CEILING_NOT_SET_NOTE =
+  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
+
+/**
+ * What Allow all lets run in a Telegram, Slack or Teams session, where there
+ * is no approval step.
+ */
+export const FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION =
+  "Telegram, Slack and Teams: gated calls run with no card, including tools set to Required. There is no approval step, so a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused."
+
+/** Auto's description in the Approval modes view. */
+export const AUTO_DESCRIPTION =
+  'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address.'
+
+/**
+ * Allow all's description in the Approval modes view. Telegram, Slack and
+ * Teams have no approval step at Allow all; Desktop and email keep the cards
+ * of cron_manage and guardrail 'ask' rules.
+ */
+export const ALLOW_ALL_DESCRIPTION =
+  "Gated calls run with no card, including tools set to Required. In Desktop and email, cron_manage asks whenever Manual would and guardrail 'ask' rules still ask. Telegram, Slack and Teams have no approval step, so there a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused. For single-user agents."
+
+/**
+ * Manual's description. `skip` is the Skip list; the tools that never ask
+ * follow it in a list, from the same mcp-host producer fixture as the off
+ * switch's message.
+ */
+export function manualDescription(skip: string): string {
+  return `Gated tool calls ask, except tools set to Skip (${skip}), tools that never ask (listed below), and approvals chats already gave.`
+}
+
+/** The Skip list of an agent with approval settings and no Skip override. */
+export const NO_SKIP_TEXT = 'none'
+
+/**
+ * The Skip list of an agent with no approval settings of its own: mcp-host
+ * then reads the tools from the cluster default.
+ */
+export const CLUSTER_DEFAULT_SKIP_TEXT = 'any the cluster default sets to Skip, not shown here'
+
+export function neverAskSummary(count: number): string {
+  return `Tools that never ask (${count})`
+}
+
+/** The shell judge row; shown only in Auto and Allow all. */
+export const JUDGE_LABEL = 'Shell judge'
+export const JUDGE_NOTE = 'Which model judges shell commands in Auto.'
+/** The judge row's model when `shellClassifierModel` is absent. */
+export const JUDGE_DEFAULT_MODEL = 'default'
+
+/**
+ * `allowModeChange` per channel. Telegram, Slack and Teams sessions do not
+ * change modes: on, they run at Allow all up to the highest mode; off caps
+ * them at Manual. On email it lets a session store a mode above Manual.
+ */
+export const CHANNEL_SWITCHES_LABEL = 'Channels that may run above Manual'
+/** Desktop chats may run above Manual in any case, up to the highest mode. */
+export const DESKTOP_SWITCH_TEXT = 'Desktop always'
+
+/** The channel order of the tab's layout. */
+export const CHANNEL_ORDER = ['telegram', 'slack', 'teams', 'email'] as const
+
+export const CHANNEL_LABELS: Readonly<Record<(typeof CHANNEL_ORDER)[number], string>> = {
+  telegram: 'Telegram',
+  slack: 'Slack',
+  teams: 'Teams',
+  email: 'Email',
+}
+
+/**
+ * The channel rows read the agent's approval settings for each channel type,
+ * not the channels connected to it: a type with no entry still takes its
+ * default, as mcp-host reads it.
+ */
+export const CHANNEL_SETTINGS_NOTE =
+  'Settings for each channel type, whether or not this agent has that channel connected.'
+
+export function onOff(value: boolean): string {
+  return value ? 'on' : 'off'
+}
+
+// ── Who can run above Manual from a channel ──────────────────────────────
+
+/**
+ * The policy, and under `designated_approvers` each channel's `approvers`
+ * and `enabled`, decide whose channel sessions may run above Manual: a
+ * Telegram, Slack or Teams session at Allow all, or an email session that
+ * stored a higher mode (mcp-host approverPolicy.ts). mcp-host reads
+ * `approvers` and `enabled` under no other policy. Neither decides who answers
+ * an approval card.
+ */
+export const WHO_CAN_RAISE_TITLE = 'Who can run above Manual from a channel'
+export const POLICY_LABEL = 'Policy'
+export const DESIGNATED_APPROVERS_LABEL = 'Listed approvers only'
+/**
+ * The row that stands for every channel's `approvers`: on an inheriting
+ * agent, and under any policy but `designated_approvers`.
+ */
+export const LISTED_PEOPLE_LABEL = 'Listed people'
+/** Under any policy but `designated_approvers`, which alone reads the listed people. */
+export const LISTED_PEOPLE_UNUSED_TEXT = `Used only when the policy is "${DESIGNATED_APPROVERS_LABEL}".`
+/** On an inheriting agent, the row that stands for every channel's `enabled`. */
+export const LISTED_PEOPLE_BLOCKS_LABEL = 'Blocks for listed people'
+/** Under `designated_approvers`: what the channel rows list, and for whom. */
+export const LISTED_PEOPLE_NOTE =
+  "Sessions of the people listed for a channel type may run above Manual where that channel allows it, unless that type is blocked for listed people. Everyone else's sessions there run at Manual."
+/** A channel's `enabled: false` under `designated_approvers`: its listed people run at Manual too. */
+export const BLOCKED_FOR_LISTED_TEXT = 'Blocked for listed people'
+export const NO_APPROVERS_TEXT = 'No approvers listed'
+/** An email approver is matched on the From address. */
+export const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
+
+function firstSavePolicyLabel(value: FirstSavePolicy): string {
+  // Both policies have an option. Were one dropped, the raw value shows: a
+  // wrong label never stands in for it.
+  return FIRST_SAVE_POLICY_OPTIONS.find(option => option.value === value)?.label ?? value
+}
+
+/**
+ * The policy as an admin reads it, with the first-save dialog's labels. An
+ * unknown value runs every channel session at Manual in mcp-host, as
+ * `cli_only` does (lib/approvalEffective).
+ */
+export function policyText(policy: EffectiveApproval['policy']): string {
+  if (typeof policy === 'object') {
+    return `Unknown policy "${policy.unknown}": nobody (Desktop only)`
+  }
+  if (policy === 'designated_approvers') return DESIGNATED_APPROVERS_LABEL
+  return firstSavePolicyLabel(policy === 'open' ? 'channel_users' : 'cli_only')
+}
+
+// ── Set to Manual now ──────────────────────────────────────────────────────
+
+export const SET_MANUAL_LABEL = 'Set to Manual now'
+/** The switch's text in every tab of the agent while a run goes on. */
+export const SETTING_MANUAL_LABEL = 'Setting Manual…'
+
+/** The static line under the switch. */
+export const APPROVALS_OFF_NOTE =
+  'Has no effect if your platform team turned approvals off for the cluster.'
+export const HOW_TO_CHANGE_LABEL = 'How to change these'
+
+/**
+ * The approvals how-to, which keeps these anchors. The
+ * link is on `main`, as `TEAMS_SETUP_GUIDE_URL` is (app/constants/teams.ts).
+ */
+const APPROVALS_HOW_TO_URL =
+  'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/configure-approvals.md'
+/** "How to change these": the how-to's Approval modes section, which sets each of them on the Host. */
+export const HOW_TO_CHANGE_URL = `${APPROVALS_HOW_TO_URL}#approval-modes`
+/** The how-to's kill-switch section, which says what the switch does not stop. */
+export const KILL_SWITCH_HOW_TO_URL = `${APPROVALS_HOW_TO_URL}#kill-switch`
+
+/** The per-tool section's anchor, which the switch's message links to. */
+export const PER_TOOL_SECTION_ID = 'approval-per-tool-overrides'
+
+// The switch's success message, in the order it reads. The tab puts the
+// lists between these parts and links two of them.
+export const MANUAL_SAVED_TEXT = 'Manual is saved.'
+/** Only for "Already Manual": no attempt of the run may have written. */
+export const ALREADY_MANUAL_TEXT = 'It was already Manual.'
+export const APPLIED_AT_NEXT_CALL_TEXT = 'Running chats apply it at their next tool call.'
+export const STILL_RUNNING_TEXT = 'Still running without a card'
+export const SKIP_TOOLS_TEXT = 'tools set to Skip'
+/**
+ * The success message's never-ask list is "listed below", in the read view's
+ * disclosure, as for the Manual row: about 50 tools, each with its
+ * conditions, do not read well inline.
+ */
+export const NEVER_ASK_LISTED_BELOW_TEXT = 'tools that never ask (listed below)'
+export const CHATS_ALREADY_GAVE_TEXT =
+  "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec, http_request and git_read, in chats that were already in Manual (a shell approval also covers git_read); cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule)."
+export const NO_EFFECT_WHEN_OFF_TEXT =
+  'This has no effect if your platform team turned approvals off for the cluster.'
+
+/** `text` ending its own sentence: a full stop is added only when it has none. */
+function asSentence(text: string): string {
+  return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+/**
+ * control-api's warning on a lower ceiling while a Telegram, Slack or Teams
+ * channel of the agent is active, or while it could not check whether one is,
+ * as the switch's result and toast show it: its own message, ending its
+ * sentence.
+ */
+export function ceilingWarningText(message: string): string {
+  return asSentence(message)
+}
+
+/** A failed switch that sent nothing that may have stored Manual. */
+const MANUAL_NOT_SAVED_TEXT = 'Manual was not saved.'
+/**
+ * A failed switch that may have stored Manual: after a PUT whose answer was
+ * lost, timed out, a server error or a 2xx with no Host, or a run that threw,
+ * whose progress the tab cannot know. The message does not say Manual was not
+ * saved, and asks for a reload, which shows the stored ceiling.
+ */
+const MANUAL_MAY_HAVE_SAVED_TEXT = 'Manual may have been saved. Reload to check.'
+
+/** A failed switch with its last error, in the tab that ran it. It names no agent: only a continuation does. */
+export function offSwitchFailedText(outcome: FailedOffSwitch): string {
+  const lead = outcome.mayHaveSaved ? MANUAL_MAY_HAVE_SAVED_TEXT : MANUAL_NOT_SAVED_TEXT
+  return `${lead} ${asSentence(outcome.message)}`
+}
+
+/** What comes before the how-to's kubectl command. */
+export const OFF_SWITCH_FALLBACK_INTRO = 'To set Manual by hand, run:'
+
+// ── Toasts ─────────────────────────────────────────────────────────────────
+
+/**
+ * The success toast of a save in the tab that ran it. It names no agent: the
+ * tab shows it. Only a continuation's toast names the agent, so a save that
+ * reports in the tab after the tab is gone cannot pass for a continuation.
+ */
+export const TOOLS_SAVED_TOAST = 'Per-tool overrides saved.'
+
+/**
+ * How long a per-tool continuation's warning or error, and a failed switch's
+ * toast in the tab that ran it, stay: longer than Toast's default success, to be read. A
+ * switch's failure continuation stays longer still (below).
+ */
+export const CONTINUATION_PROBLEM_DURATION_MS = 8000
+
+/**
+ * How long the root toast of a switch that failed after its tab was left
+ * stays. It carries the kubectl fallback, which no tab shows
+ * then, so it stays long enough to copy; Toast has no persistent mode.
+ */
+export const SWITCH_FAILURE_CONTINUATION_DURATION_MS = 30_000
+
+/**
+ * How long the root toast of a switch that saved Manual, or found it, after
+ * its tab was left stays. It carries the success message's caveat on what
+ * still runs without a card and, on an agent a manifest sets, the manifest
+ * warning, which Toast's 3.5 s default leaves no time to read.
+ */
+export const SWITCH_SUCCESS_CONTINUATION_DURATION_MS = 15_000
+
+function problem(message: string, tone: 'warning' | 'error' = 'error'): ContinuationToast {
+  return { message, options: { tone, durationMs: CONTINUATION_PROBLEM_DURATION_MS } }
+}
+
+/** Why a save that stopped wrote nothing, as the section words it. */
+function stopReason(
+  outcome: Extract<
+    ToolsSaveOutcome,
+    { kind: 'conflict' | 'created_elsewhere' | 'refused' | 'error' | 'gave_up' }
+  >
+): string {
+  switch (outcome.kind) {
+    case 'conflict':
+      return TOOLS_CHANGED_MESSAGE
+    case 'created_elsewhere':
+      return APPROVAL_CREATED_ELSEWHERE_MESSAGE
+    case 'refused':
+      return `The save was refused: ${outcome.errors
+        .map(({ field, message }) => (field ? `${field}: ${message}` : message))
+        .join('; ')}`
+    case 'error':
+    case 'gave_up':
+      return outcome.message
+  }
+}
+
+/**
+ * The root toast for a save whose tab unmounted or now shows another agent:
+ * every outcome, named after the agent.
+ */
+export function continuationToast(host: string, outcome: ToolsSaveOutcome): ContinuationToast {
+  switch (outcome.kind) {
+    case 'saved':
+      return {
+        message: `Per-tool overrides saved for agent ${host}.`,
+        options: { tone: 'success' },
+      }
+    case 'maybe':
+      return problem(`Per-tool overrides for agent ${host}: ${outcome.message}`, 'warning')
+    case 'reconfirm':
+      return problem(`Per-tool overrides for agent ${host}: ${RECONFIRM_NOT_SENT_MESSAGE}`)
+    case 'not_stored':
+      return problem(`Per-tool overrides for agent ${host}: ${notStoredMessage(outcome.fields)}`)
+    default:
+      return problem(`Per-tool overrides for agent ${host} were not saved. ${stopReason(outcome)}`)
+  }
+}
+
+/**
+ * A failed switch always also goes to the root toast. In the tab that ran it,
+ * which shows the failure itself, the toast names no agent.
+ */
+export function offSwitchFailedToast(outcome: FailedOffSwitch): ContinuationToast {
+  return problem(offSwitchFailedText(outcome))
+}
+
+/**
+ * The success message's caveat, short for a toast: what Manual still lets run
+ * without a card, every kind the message lists, and where the agent's tools
+ * are listed. A success never reads as "nothing runs unattended now".
+ */
+export const SWITCH_TOAST_STILL_RUNNING_TEXT = `${STILL_RUNNING_TEXT}: ${SKIP_TOOLS_TEXT}, tools that never ask, approvals chats already gave and scheduled tasks; the agent's Approvals tab lists the tools.`
+
+/**
+ * The root toast for a switch whose tab unmounted or now shows another
+ * agent: every outcome, named after the agent. A success says
+ * what still runs without a card, and adds the manifest warning
+ * (`switchManifestWarning`) when a manifest sets the agent's settings, so it
+ * stays longer than other successes (`SWITCH_SUCCESS_CONTINUATION_DURATION_MS`).
+ * A failure carries the kubectl fallback, since no tab shows it, and stays
+ * longer than other problems (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`).
+ */
+export function offSwitchContinuationToast(
+  host: string,
+  outcome: OffSwitchOutcome,
+  manifestWarning: string | null
+): ContinuationToast {
+  const after = [SWITCH_TOAST_STILL_RUNNING_TEXT, ...(manifestWarning ? [manifestWarning] : [])]
+  switch (outcome.kind) {
+    case 'saved':
+      return {
+        message: [
+          `Manual is saved for agent ${host}.`,
+          APPLIED_AT_NEXT_CALL_TEXT,
+          ...(outcome.ceilingWarning ? [ceilingWarningText(outcome.ceilingWarning)] : []),
+          ...after,
+        ].join(' '),
+        options: { tone: 'success', durationMs: SWITCH_SUCCESS_CONTINUATION_DURATION_MS },
+      }
+    case 'already':
+      return {
+        message: [
+          `Manual is saved for agent ${host}.`,
+          ALREADY_MANUAL_TEXT,
+          APPLIED_AT_NEXT_CALL_TEXT,
+          ...after,
+        ].join(' '),
+        options: { tone: 'success', durationMs: SWITCH_SUCCESS_CONTINUATION_DURATION_MS },
+      }
+    case 'failed': {
+      const lead = outcome.mayHaveSaved
+        ? `Manual may have been saved for agent ${host}. Reload to check.`
+        : `Manual was not saved for agent ${host}.`
+      return {
+        message: `${lead} ${asSentence(outcome.message)} ${OFF_SWITCH_FALLBACK_INTRO} ${outcome.fallback}`,
+        options: { tone: 'error', durationMs: SWITCH_FAILURE_CONTINUATION_DURATION_MS },
+      }
+    }
+  }
+}

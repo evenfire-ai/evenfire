@@ -357,6 +357,21 @@ export type RespondResult =
       provider_continuation?: ProviderContinuation
       usage?: TokenUsage
     }
+  | {
+      /**
+       * The provider stopped at its output limit while emitting tool calls, so
+       * at least the last call's arguments may be partial. The loop decides
+       * whether to ask the model to recover or to end the turn.
+       */
+      type: 'truncated_tool_calls'
+      calls: ToolCall[]
+      content?: string
+      reasoning_content?: string | null
+      usage?: TokenUsage
+      usage_reported?: boolean
+      /** Model that produced the response, for diagnostics. */
+      model?: string
+    }
   | { type: 'need_approval'; approval: PendingApproval }
   | { type: 'error'; error: Error }
 
@@ -521,6 +536,15 @@ export interface Conversation {
    * so a cold resume asks again. Absent until the first such approval.
    */
   task_approved_tools?: Set<string>
+  /**
+   * Typed git shell commands this task already redirected to `git_read`
+   * (trimmed, whitespace collapsed). Sending the same command again takes the
+   * normal path. Cleared
+   * with `task_approved_tools`; ephemeral, so a cold resume may redirect once more.
+   */
+  task_git_redirected?: Set<string>
+  /** A redirect happened; the next model turn's batch is counted for compliance. */
+  git_redirect_pending?: boolean
   /**
    * Guardrail doom-loop counter (spec §6.4) — tracks consecutive identical
    * `(resolved tool, effective-input)` tool calls across turns within a task.

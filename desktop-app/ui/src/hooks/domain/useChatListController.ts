@@ -152,7 +152,7 @@ export interface ChatListControllerHost {
     event: SessionFsmEvent,
     observeUnreadClear?: ObserveUnreadClear
   ) => void
-  clearComposerDraft: (chatId: string) => void
+  discardComposerDraft: (agentRef: string, chatId: string) => void
   getActiveChatId: () => string | null
   /** True while a chat switch is unconfirmed: its history is loading, or a remembered transcript is shown before its last-active write settles. */
   getChatSwitchInFlight: () => boolean
@@ -1690,7 +1690,7 @@ export function useChatListController({
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
       setLatestCatalogMutationRevision(value => value + 1)
       chatStore.clearCachedRemoteData()
-      host.current?.clearComposerDraft(chatId)
+      host.current?.discardComposerDraft(agentRef, chatId)
       removeLatestChatSession(agentRef, chatId)
       if (result.cleanupPending) {
         host.current?.pushToast(
