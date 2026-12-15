@@ -30,7 +30,7 @@ send to link your account.
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
    | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
-   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required) |
+   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack                               |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
@@ -386,8 +386,13 @@ rejected by the CRD's `anyOf`. See the
 
 ## Turn on email linking
 
-Every Slack channel requires the `users:read.email` bot scope. With it, a
-message links its Slack sender to an Evenfire user, with no code, when both of
+Turn on email linking only in Slack workspaces that your company administers:
+it trusts the emails that the workspace reports (see the end of this section).
+For any other workspace, leave the `users:read.email` scope out, as described in
+[Workspaces your company does not administer](#workspaces-your-company-does-not-administer).
+
+Email linking requires the `users:read.email` bot scope. With it, a message
+links its Slack sender to an Evenfire user, with no code, when both of
 these hold:
 
 - the sender's Slack email equals the email of exactly one active Evenfire user;
@@ -428,7 +433,9 @@ Email linking trusts the email that Slack reports for the account. Whoever
 controls that email in your Slack workspace, its Owners and Admins, SCIM
 provisioning, or the SAML identity provider that manages its accounts, can
 link a Slack account to the Evenfire user with the same email. Guests, bots
-and deactivated accounts are never linked by email.
+and deactivated accounts are never linked by email. In a workspace that another
+company administers, its Owners and Admins can do so without being
+administrators of your Evenfire.
 
 A link persists until it is removed. Evenfire does not check the email again,
 so a link stays when the Slack email changes later. The person removes their
@@ -459,6 +466,22 @@ For each Slack app:
 5. Reload the channel's edit page: the error about `users:read.email` is gone.
    Then send the app a test DM from a Slack account whose email is an Evenfire
    user's email, and check that the app answers.
+
+### Workspaces your company does not administer
+
+Leave `users:read.email` out of the Slack app of such a workspace: remove it
+from the manifest before you create the app, or under **OAuth & Permissions →
+Bot Token Scopes**, and reinstall the app. Nobody is linked by email there, and
+each person links with a code
+([Confirm your Slack identity](#confirm-your-slack-identity)), which does not
+need the scope. A channel without the scope also behaves differently in these
+ways:
+
+- the edit page keeps showing the error about `users:read.email`;
+- a sender who is not linked gets "Messages and button clicks sent here are not
+  reaching the assistant right now.", which does not mention the code, so tell
+  people to link first;
+- a pending task of a user you retire is not ended through that channel.
 
 ### Before upgrading: Slack accounts linked to two users
 
