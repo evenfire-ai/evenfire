@@ -580,6 +580,21 @@ async function readStatelessSessionIds(
   }, HOST_REF)
 }
 
+// rpc-proxy's availability answers for a read that reaches a cold host, as the
+// main-process RpcProxyClient projects them for listSessions/getHostModels
+// (`<op> failed (<status>): <body excerpt>`): the held read's 503
+// `{code:'host_waking'|'host_draining'}`, and the pre-wake 502
+// `{error:'Upstream host unavailable'}` / 504 `{error:'Gateway Timeout'}` of a
+// read that arrives before any wake it could ride (respondUpstreamUnavailable).
+const HOST_AVAILABILITY_REJECTION =
+  /\((?:502|503|504)\): \{"(?:code":"host_(?:waking|draining)"|error":"(?:Upstream host unavailable|Gateway Timeout)")/
+
+// A read during a cold wake either succeeds or gets one of those answers; null
+// is success. A 401/403 or any other error is not an availability answer.
+function isColdReadOutcome(error: string | null): boolean {
+  return error === null || HOST_AVAILABILITY_REJECTION.test(error)
+}
+
 // Loads the host-level model list through the wake-capable RPC (`GET …/models`,
 // now `host:session:read` + `host:wake:write`). A structured error surfaces a
 // wake 403; a `null` model list is a legitimate compat outcome, not a failure.
@@ -865,14 +880,18 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
     probeStatelessHostModels(appPage),
     sendButton.click(),
   ])
+  // A read of the cold burst can reach the proxy before any wake it could ride,
+  // or outlast the wake hold: rpc-proxy's availability answer is the contract
+  // then, not a failure. A 403 or any other error still fails the burst, and the
+  // same reads must succeed once the host has answered the send (below).
   expect(
-    sessionsDuringColdWake.error,
+    isColdReadOutcome(sessionsDuringColdWake.error),
     `[stateless-wake] concurrent listSessions during the COLD wake must not 403/fail — ${sessionsDuringColdWake.error}`
-  ).toBeNull()
+  ).toBe(true)
   expect(
-    modelsDuringColdWake.error,
+    isColdReadOutcome(modelsDuringColdWake.error),
     `[stateless-wake] concurrent getHostModels during the COLD wake must not 403/fail — ${modelsDuringColdWake.error}`
-  ).toBeNull()
+  ).toBe(true)
 
   // Authoritative cold/warm classification from the app's own wake response
   // (control-api Postgres-backed). 'wake-requested' (202) proves the host was
@@ -913,6 +932,21 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // the visible-waking-state retry paths; its return value is intentionally NOT the
   // mode oracle — the wake status above is authoritative.
   await resolveWakeOutcome(appPage, markerA)
+  // The host has answered the send, so it is up: the burst's reads now succeed.
+  // Polled (bounded) so a read still settling behind the proof of life is not a
+  // false red; a persistent failure, 403 included, still fails with its message.
+  await expect
+    .poll(async () => (await readStatelessSessionIds(appPage)).error, {
+      message: '[stateless-wake] listSessions after the COLD wake must succeed',
+      timeout: TURN_TIMEOUT,
+    })
+    .toBeNull()
+  await expect
+    .poll(async () => (await probeStatelessHostModels(appPage)).error, {
+      message: '[stateless-wake] getHostModels after the COLD wake must succeed',
+      timeout: TURN_TIMEOUT,
+    })
+    .toBeNull()
   // Scenario 4 is the runtime proof of THIS PR's core contract — a CONCURRENT
   // session/model/message burst against a SUSPENDED host (the wake-displacement
   // fix). A warm burst proves nothing about it, so fail loud rather than record a
