@@ -94,7 +94,9 @@ export type WorkflowApprovalUserBoundNotificationDelivery = (
 const SUPPORTED_DELIVERY_MEDIA = new Set(['telegram', 'slack', 'teams'])
 const MAX_PROVIDER_CHANNEL_IDS = 100
 
-function normalizeMedium(value: unknown): NotificationDeliveryMedium | null {
+export function normalizeNotificationDeliveryMedium(
+  value: unknown
+): NotificationDeliveryMedium | null {
   const medium = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return SUPPORTED_DELIVERY_MEDIA.has(medium) ? (medium as NotificationDeliveryMedium) : null
 }
@@ -112,6 +114,11 @@ function normalizeProviderChannelIds(values: unknown): string[] {
     throw new Error('provider_channel_id_limit_exceeded')
   }
   return unique
+}
+
+function normalizeCommunicationChannelRef(value: unknown): string | null {
+  const normalized = typeof value === 'string' ? value.trim() : ''
+  return normalized ? normalized : null
 }
 
 function normalizeHostRef(value: unknown): string {
@@ -135,7 +142,7 @@ export async function claimUserBoundNotificationDeliveries(params: {
   limit?: unknown
   db?: DbClient
 }): Promise<WorkflowApprovalUserBoundNotificationDelivery[]> {
-  const medium = normalizeMedium(params.medium)
+  const medium = normalizeNotificationDeliveryMedium(params.medium)
   if (!medium) {
     throw new Error('unsupported_notification_medium')
   }
@@ -154,6 +161,9 @@ export async function claimUserBoundNotificationDeliveries(params: {
            FROM workflow_approval_medium_accounts wama
           WHERE wama.medium = $1
             AND wama.disabled_at IS NULL
+            -- A projected row (written by resolve) is never a
+            -- user's default delivery target.
+            AND NOT wama.projected
             AND wama.provider_channel_id IS NOT NULL
             AND wama.provider_channel_id <> ''
             AND ($3::text IS NULL OR wama.provider_workspace_id = $3)
@@ -162,6 +172,7 @@ export async function claimUserBoundNotificationDeliveries(params: {
                     FROM workflow_approval_medium_accounts preferred
                    WHERE preferred.user_id = wama.user_id
                      AND preferred.disabled_at IS NULL
+                     AND NOT preferred.projected
                      AND (
                           preferred.updated_at > wama.updated_at
                           OR (
@@ -346,15 +357,25 @@ export async function claimNotificationDeliveries(params: {
   hostRef?: unknown
   providerChannelIds?: unknown
   providerWorkspaceId?: unknown
+  communicationChannelRef?: unknown
   limit?: unknown
   db?: DbClient
 }): Promise<ClaimedNotificationDelivery[]> {
-  const medium = normalizeMedium(params.medium)
+  const medium = normalizeNotificationDeliveryMedium(params.medium)
   if (!medium) {
     throw new Error('unsupported_notification_medium')
   }
-  const providerChannelIds = normalizeProviderChannelIds(params.providerChannelIds)
-  if (providerChannelIds.length === 0) {
+  // Slack pollers claim per CommunicationChannel: the poll carries the
+  // channel's `ns/name` ref and the adapter's workspace, never a conversation
+  // list. Teams and Telegram keep polling by conversation ids.
+  const communicationChannelRef =
+    medium === 'slack' ? normalizeCommunicationChannelRef(params.communicationChannelRef) : null
+  if (medium === 'slack' && !communicationChannelRef) {
+    throw new Error('communication_channel_ref_required')
+  }
+  const providerChannelIds =
+    medium === 'slack' ? [] : normalizeProviderChannelIds(params.providerChannelIds)
+  if (medium !== 'slack' && providerChannelIds.length === 0) {
     throw new Error('provider_channel_id_required')
   }
   const hostRef = normalizeHostRef(params.hostRef)
@@ -369,14 +390,16 @@ export async function claimNotificationDeliveries(params: {
 
   const run = async (db: DbClient) => {
     const result = await db.query(
-      `WITH candidates AS (
+      `WITH candidate_rows AS (
          SELECT nd.id,
                 wama.medium,
                 wama.provider_user_id,
                 wama.provider_workspace_id,
                 war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
                 CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
-                nd.created_at
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
            FROM notification_deliveries nd
            JOIN workflow_approval_medium_accounts wama
              ON (
@@ -400,6 +423,7 @@ export async function claimNotificationDeliveries(params: {
             AND war.status = 'pending'
             AND (war.expires_at IS NULL OR war.expires_at > NOW())
           WHERE nd.event_type = 'approval.requested'
+            AND $1 <> 'slack'
             AND nd.status IN ('queued', 'retrying')
             AND nd.next_attempt_at <= NOW()
             AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
@@ -423,7 +447,9 @@ export async function claimNotificationDeliveries(params: {
                   ELSE wama.provider_channel_id
                 END AS provider_channel_id,
                 CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
-                nd.created_at
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
            FROM notification_deliveries nd
            JOIN workflow_approval_medium_accounts wama
              ON (
@@ -447,6 +473,7 @@ export async function claimNotificationDeliveries(params: {
             AND wr.approval_request_id::text = nd.payload->>'approvalRequestId'
             AND wr.phase = nd.payload->>'phase'
           WHERE nd.event_type = 'workflow.run.completed'
+            AND $1 <> 'slack'
             AND nd.status IN ('queued', 'retrying')
             AND nd.next_attempt_at <= NOW()
             AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
@@ -475,7 +502,9 @@ export async function claimNotificationDeliveries(params: {
                 wama.provider_workspace_id,
                 war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
                 CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
-                nd.created_at
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
            FROM notification_deliveries nd
            JOIN workflow_approval_requests war
              ON war.id::text = nd.payload->>'approvalRequestId'
@@ -497,6 +526,7 @@ export async function claimNotificationDeliveries(params: {
              ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
             AND wati.trigger_caller_key = $3
           WHERE nd.event_type = 'approval.updated'
+            AND $1 <> 'slack'
             AND nd.status IN ('queued', 'retrying')
             AND nd.next_attempt_at <= NOW()
             AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
@@ -513,11 +543,279 @@ export async function claimNotificationDeliveries(params: {
                   OR wama.provider_channel_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}'
                 )
         UNION ALL
+         -- Slack conversational approvals. The binding names the origin
+         -- conversation, its workspace and the CommunicationChannel that
+         -- triggered the run; the approver is matched through an active
+         -- external channel identity in that workspace, not through a
+         -- per-conversation account row. Only the poller of the binding's
+         -- CommunicationChannel claims it.
+         SELECT nd.id,
+                i.medium,
+                i.provider_account_id AS provider_user_id,
+                i.provider_scope_id AS provider_workspace_id,
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
+                CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
+                nd.created_at,
+                i.created_at AS pick_created_at,
+                i.id AS pick_id
+           FROM notification_deliveries nd
+           JOIN workflow_approval_trigger_intents wati
+             ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wati.trigger_caller_key = $3
+           JOIN workflow_approval_requests war
+             ON war.id::text = nd.payload->>'approvalRequestId'
+            AND war.status = 'pending'
+            AND (war.expires_at IS NULL OR war.expires_at > NOW())
+           JOIN external_channel_identities i
+             ON (
+                  i.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = i.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND i.medium = 'slack'
+            AND i.disabled_at IS NULL
+            AND i.provider_scope_id = $5
+          WHERE nd.event_type = 'approval.requested'
+            AND $1 = 'slack'
+            AND nd.status IN ('queued', 'retrying')
+            AND nd.next_attempt_at <= NOW()
+            AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NOT NULL
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' = $6::text
+        UNION ALL
+         SELECT nd.id,
+                i.medium,
+                i.provider_account_id AS provider_user_id,
+                i.provider_scope_id AS provider_workspace_id,
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
+                CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
+                nd.created_at,
+                i.created_at AS pick_created_at,
+                i.id AS pick_id
+           FROM notification_deliveries nd
+           JOIN workflow_approval_trigger_intents wati
+             ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wati.trigger_caller_key = $3
+           JOIN workflow_runs wr
+             ON wr.run_id::text = nd.payload->>'workflowRunId'
+            AND wr.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wr.phase = nd.payload->>'phase'
+           JOIN workflow_approval_requests war
+             ON war.id::text = nd.payload->>'approvalRequestId'
+           JOIN external_channel_identities i
+             ON (
+                  i.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = i.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND i.medium = 'slack'
+            AND i.disabled_at IS NULL
+            AND i.provider_scope_id = $5
+          WHERE nd.event_type = 'workflow.run.completed'
+            AND $1 = 'slack'
+            AND nd.status IN ('queued', 'retrying')
+            AND nd.next_attempt_at <= NOW()
+            AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
+            AND wr.phase IN ('Succeeded', 'Failed', 'Canceled')
+            AND nd.payload->>'providerMedium' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NOT NULL
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' = $6::text
+        UNION ALL
+         SELECT nd.id,
+                i.medium,
+                i.provider_account_id AS provider_user_id,
+                i.provider_scope_id AS provider_workspace_id,
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
+                CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
+                nd.created_at,
+                i.created_at AS pick_created_at,
+                i.id AS pick_id
+           FROM notification_deliveries nd
+           JOIN workflow_approval_trigger_intents wati
+             ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wati.trigger_caller_key = $3
+           JOIN workflow_approval_requests war
+             ON war.id::text = nd.payload->>'approvalRequestId'
+           JOIN external_channel_identities i
+             ON (
+                  i.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = i.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND i.medium = 'slack'
+            AND i.disabled_at IS NULL
+            AND i.provider_scope_id = $5
+          WHERE nd.event_type = 'approval.updated'
+            AND $1 = 'slack'
+            AND nd.status IN ('queued', 'retrying')
+            AND nd.next_attempt_at <= NOW()
+            AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
+            AND war.status IN ('approved', 'denied', 'cancelled', 'expired', 'consumed')
+            AND nd.payload->>'status' IN ('approved', 'denied', 'cancelled', 'expired', 'consumed')
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NOT NULL
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' = $6::text
+        UNION ALL
+         -- Slack compatibility: a binding written before the binding carried
+         -- its CommunicationChannel ref matches an active account row of the
+         -- audience in the binding conversation, verified through the polled
+         -- CommunicationChannel, with the base expiry checks.
+         SELECT nd.id,
+                wama.medium,
+                wama.provider_user_id,
+                wama.provider_workspace_id,
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
+                CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
+           FROM notification_deliveries nd
+           JOIN workflow_approval_trigger_intents wati
+             ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wati.trigger_caller_key = $3
+           JOIN workflow_approval_requests war
+             ON war.id::text = nd.payload->>'approvalRequestId'
+            AND war.status = 'pending'
+            AND (war.expires_at IS NULL OR war.expires_at > NOW())
+           JOIN workflow_approval_medium_accounts wama
+             ON (
+                  wama.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = wama.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND wama.medium = 'slack'
+            AND wama.disabled_at IS NULL
+            AND wama.provider_workspace_id = $5
+          WHERE nd.event_type = 'approval.requested'
+            AND $1 = 'slack'
+            AND nd.status IN ('queued', 'retrying')
+            AND nd.next_attempt_at <= NOW()
+            AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+            AND wama.provider_channel_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}'
+            AND wama.communication_channel_ref = $6::text
+        UNION ALL
+         SELECT nd.id,
+                wama.medium,
+                wama.provider_user_id,
+                wama.provider_workspace_id,
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
+                CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
+           FROM notification_deliveries nd
+           JOIN workflow_approval_trigger_intents wati
+             ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wati.trigger_caller_key = $3
+           JOIN workflow_runs wr
+             ON wr.run_id::text = nd.payload->>'workflowRunId'
+            AND wr.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wr.phase = nd.payload->>'phase'
+           JOIN workflow_approval_requests war
+             ON war.id::text = nd.payload->>'approvalRequestId'
+           JOIN workflow_approval_medium_accounts wama
+             ON (
+                  wama.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = wama.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND wama.medium = 'slack'
+            AND wama.disabled_at IS NULL
+            AND wama.provider_workspace_id = $5
+          WHERE nd.event_type = 'workflow.run.completed'
+            AND $1 = 'slack'
+            AND nd.status IN ('queued', 'retrying')
+            AND nd.next_attempt_at <= NOW()
+            AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
+            AND wr.phase IN ('Succeeded', 'Failed', 'Canceled')
+            AND nd.payload->>'providerMedium' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+            AND wama.provider_channel_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}'
+            AND wama.communication_channel_ref = $6::text
+        UNION ALL
+         SELECT nd.id,
+                wama.medium,
+                wama.provider_user_id,
+                wama.provider_workspace_id,
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' AS provider_channel_id,
+                CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
+           FROM notification_deliveries nd
+           JOIN workflow_approval_trigger_intents wati
+             ON wati.approval_request_id::text = nd.payload->>'approvalRequestId'
+            AND wati.trigger_caller_key = $3
+           JOIN workflow_approval_requests war
+             ON war.id::text = nd.payload->>'approvalRequestId'
+           JOIN workflow_approval_medium_accounts wama
+             ON (
+                  wama.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = wama.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND wama.medium = 'slack'
+            AND wama.disabled_at IS NULL
+            AND wama.provider_workspace_id = $5
+          WHERE nd.event_type = 'approval.updated'
+            AND $1 = 'slack'
+            AND nd.status IN ('queued', 'retrying')
+            AND nd.next_attempt_at <= NOW()
+            AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
+            AND war.status IN ('approved', 'denied', 'cancelled', 'expired', 'consumed')
+            AND nd.payload->>'status' IN ('approved', 'denied', 'cancelled', 'expired', 'consumed')
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+            AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+            AND wama.provider_channel_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}'
+            AND wama.communication_channel_ref = $6::text
+        UNION ALL
          -- Case 2: workflow-recipe approval WITHOUT a conversational origin
          -- channel (no providerBinding) — e.g. a recipe triggered by schedule
          -- or UI that requests approval mid-run. Routes to the user's preferred
          -- delivery instance (strict) or the most-recently-verified default.
-         -- Telegram-only: Slack routing is not fully developed yet, and a
+         -- Telegram-only: Slack is claimed only through a conversational
+         -- binding (the identity and compatibility branches above), and a
          -- Telegram approval WITHOUT a binding matches no other branch, so this
          -- does not overlap or change the conversational case 1.
          SELECT nd.id,
@@ -526,7 +824,9 @@ export async function claimNotificationDeliveries(params: {
                 wama.provider_workspace_id,
                 wama.provider_channel_id AS provider_channel_id,
                 CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
-                nd.created_at
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
            FROM notification_deliveries nd
            JOIN workflow_approval_medium_accounts wama
              ON (
@@ -569,6 +869,7 @@ export async function claimNotificationDeliveries(params: {
                       FROM workflow_approval_medium_accounts wama2
                      WHERE wama2.user_id = wama.user_id
                        AND wama2.disabled_at IS NULL
+                       AND NOT wama2.projected
                      ORDER BY wama2.verified_at DESC
                      LIMIT 1
                   )
@@ -584,7 +885,9 @@ export async function claimNotificationDeliveries(params: {
                 wama.provider_workspace_id,
                 wama.provider_channel_id AS provider_channel_id,
                 CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
-                nd.created_at
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
            FROM notification_deliveries nd
            JOIN workflow_approval_medium_accounts wama
              ON (
@@ -627,6 +930,7 @@ export async function claimNotificationDeliveries(params: {
                       FROM workflow_approval_medium_accounts wama2
                      WHERE wama2.user_id = wama.user_id
                        AND wama2.disabled_at IS NULL
+                       AND NOT wama2.projected
                      ORDER BY wama2.verified_at DESC
                      LIMIT 1
                   )
@@ -645,7 +949,9 @@ export async function claimNotificationDeliveries(params: {
                 wama.provider_workspace_id,
                 wama.provider_channel_id AS provider_channel_id,
                 CASE nd.priority WHEN 'high' THEN 0 ELSE 1 END AS sort_priority,
-                nd.created_at
+                nd.created_at,
+                wama.created_at AS pick_created_at,
+                wama.id AS pick_id
            FROM notification_deliveries nd
            JOIN workflow_approval_medium_accounts wama
              ON wama.user_id::text = nd.audience->>'userId'
@@ -660,13 +966,23 @@ export async function claimNotificationDeliveries(params: {
             AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
             AND unp.channel_fallback_enabled IS TRUE
             AND wama.provider_channel_id IS NOT NULL
-            AND wama.provider_channel_id = ANY($2::text[])
+            -- Slack: code-confirmed conversations of the polled
+            -- CommunicationChannel only; a projected row (written by resolve
+            -- before any code confirm) never receives a plugin notification.
+            AND (
+                  CASE
+                    WHEN $1 = 'slack'
+                      THEN wama.communication_channel_ref = $6::text AND NOT wama.projected
+                    ELSE wama.provider_channel_id = ANY($2::text[])
+                  END
+                )
             -- Preference precedence: a preferred instance (account id) wins and
             -- is STRICT — only that account matches; if it is disabled the
             -- disabled_at filter above drops every row (no fallback). Otherwise
-            -- the preferred medium, when the user has an active account of that
-            -- medium (a stored medium with no active account is skipped), then
-            -- the medium of the most-recently-verified active account.
+            -- the preferred medium, when the user has an active, code-confirmed
+            -- (not projected) account of that medium (a stored medium with no
+            -- such account is skipped), then the medium of the
+            -- most-recently-verified active, code-confirmed account.
             AND (
               CASE
                 WHEN unp.preferred_account_id IS NOT NULL
@@ -678,6 +994,7 @@ export async function claimNotificationDeliveries(params: {
                      WHERE wama3.user_id = wama.user_id
                        AND wama3.medium = unp.preferred_medium
                        AND wama3.disabled_at IS NULL
+                       AND NOT wama3.projected
                      LIMIT 1
                   ),
                   (
@@ -685,12 +1002,29 @@ export async function claimNotificationDeliveries(params: {
                       FROM workflow_approval_medium_accounts wama2
                      WHERE wama2.user_id = wama.user_id
                        AND wama2.disabled_at IS NULL
+                       AND NOT wama2.projected
                      ORDER BY wama2.verified_at DESC
                      LIMIT 1
                   )
                 )
               END
             )
+       ),
+       candidates AS (
+         -- Slack: one row per delivery, the oldest matching
+         -- identity (account row in the compatibility and plugin branches),
+         -- so LIMIT counts deliveries and the returned providerUserId is
+         -- stable. Teams and Telegram keep the base rows.
+         (
+           SELECT DISTINCT ON (cr.id) cr.*
+             FROM candidate_rows cr
+            WHERE $1 = 'slack'
+            ORDER BY cr.id ASC, cr.pick_created_at ASC, cr.pick_id ASC
+         )
+         UNION ALL
+         SELECT cr.*
+           FROM candidate_rows cr
+          WHERE $1 <> 'slack'
        ),
        locked AS (
          SELECT nd.id,
@@ -710,7 +1044,15 @@ export async function claimNotificationDeliveries(params: {
          UPDATE notification_deliveries nd
             SET status = 'retrying',
                 attempts = nd.attempts + 1,
-                next_attempt_at = NOW() + INTERVAL '30 seconds'
+                next_attempt_at = NOW() + INTERVAL '30 seconds',
+                -- Record what this claim claimed through: ack and fail accept
+                -- only that medium, and for a Slack plugin delivery only that
+                -- CommunicationChannel. A re-claim overwrites both together.
+                claimed_medium = $1::text,
+                claimed_communication_channel_ref = CASE
+                  WHEN $1 = 'slack' AND nd.event_type = 'plugin_workload_sdk.notification' THEN $6::text
+                  ELSE NULL
+                END
            FROM locked c
           WHERE nd.id = c.id
       RETURNING nd.id,
@@ -725,7 +1067,7 @@ export async function claimNotificationDeliveries(params: {
        SELECT *
          FROM claimed
         ORDER BY attempts ASC`,
-      [medium, providerChannelIds, hostRef, limit, providerWorkspaceId]
+      [medium, providerChannelIds, hostRef, limit, providerWorkspaceId, communicationChannelRef]
     )
     return result.rows as ClaimedNotificationDelivery[]
   }

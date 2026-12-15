@@ -2,8 +2,8 @@ import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
-import { K8sNotFoundError } from './resourceService.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
@@ -315,22 +315,12 @@ export async function userCanAccessSlackCommunicationChannel(params: {
   channelName: string
   channelNamespace: string
 }): Promise<boolean> {
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      params.channelName,
-      params.channelNamespace
-    )) as CommunicationChannelResource
-  } catch (error) {
-    // Only a missing channel means "not linked". Any other read failure (a
-    // 5xx, a timeout, a namespace outside the allowed set) propagates to the
-    // route's error handler, which answers 500,
-    // or the Kubernetes 4xx status when the error carries one
-    // (`http/errorHandler.ts`), instead of reporting the target as unlinked.
-    if (error instanceof K8sNotFoundError) return false
-    throw error
-  }
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
   const access = await loadSlackTargetAccess(params.userId)
@@ -468,16 +458,19 @@ export async function removeSlackAssociations(params: {
   }
 }
 
+/**
+ * The Profile targets of each Slack account: the target of the account's
+ * External channel (`communication_channel_ref`), when the user can still see
+ * it. A row the email link projected carries no provider user in the
+ * channel's `spec.slack[].userIds`, so the ref, not that list, decides; a
+ * deleted channel leaves no target.
+ */
 export async function attachSlackTargetsToAccounts(
   gateway: K8sGateway,
   userId: string,
   accounts: VerifiedMediumAccount[]
 ): Promise<Array<VerifiedMediumAccount & { targets?: SlackApprovalTarget[] }>> {
   const targets = await listSlackApprovalTargets({ gateway, userId })
-  const channels = (await gateway.listResource(
-    'communicationchannels',
-    '*'
-  )) as CommunicationChannelResource[]
   const targetByName = new Map(
     targets.items.map(target => [`${target.channelNamespace}/${target.channelName}`, target])
   )
@@ -490,24 +483,12 @@ export async function attachSlackTargetsToAccounts(
     ) {
       return account.medium === 'slack' ? { ...account, targets: [] } : account
     }
-    const matched: SlackApprovalTarget[] = []
-    for (const channel of channels) {
-      const key = `${optionalString(channel.metadata?.namespace)}/${optionalString(channel.metadata?.name)}`
-      const target = targetByName.get(key)
-      if (!target) continue
-      if (account.communicationChannelRef && account.communicationChannelRef !== key) continue
-      const groups = normalizeSlackGroups(channel.spec?.slack)
-      const group = groups.find(
-        group =>
-          optionalString(group.channelId) === account.providerChannelId &&
-          optionalString(group.workspaceId) === account.providerWorkspaceId &&
-          (group.userIds ?? []).includes(account.providerUserId)
-      )
-      if (group) matched.push(target)
-    }
+    const target = account.communicationChannelRef
+      ? targetByName.get(account.communicationChannelRef)
+      : undefined
     return {
       ...account,
-      targets: matched,
+      targets: target ? [target] : [],
     }
   })
 }

@@ -34,7 +34,7 @@ import {
 import { logger } from '../logger'
 import type { TaskError } from '../queue/types'
 import type { IncomingMessage, MessageResponse, SetModelResult } from '../server/types'
-import { normalizeSessionChannelId, resolveCanonicalSessionKey } from '../session/types.js'
+import { resolveCanonicalSessionKey, sessionChannelIdFor } from '../session/types.js'
 import type { FileReferenceGfsAccess } from './fileReferenceGfsGate'
 import {
   type FileReferenceCheckFailure,
@@ -395,9 +395,10 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           const { conversation } = await manager.getOrCreateDetailed(key, {
             userId: normalizedMessage.sender,
             channelType: normalizedMessage.channelType,
-            channelId: normalizeSessionChannelId(
+            channelId: sessionChannelIdFor(
               normalizedMessage.channelType,
-              normalizedMessage.channelId
+              normalizedMessage.channelId,
+              normalizedMessage.providerIdentity?.providerTarget
             ),
             threadId: normalizedMessage.threadId,
             source: normalizedMessage.channelType,

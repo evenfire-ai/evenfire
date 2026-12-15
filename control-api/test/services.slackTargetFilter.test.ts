@@ -211,7 +211,7 @@ describe('listSlackApprovalTargets Secret filtering', () => {
     expect(targets.items.map(target => target.channelName)).toEqual(['agent-a-slack'])
   })
 
-  it('warns with the Secret ref and the cause when a target is dropped for an unreadable Secret', async () => {
+  it('logs the namespace, Secret name, status and error name when a target is dropped for an unreadable Secret', async () => {
     // Failing open is right here, but silence is not: RBAC drift is a real
     // condition on these clusters, and without this line a target disappears
     // from the picker with nothing anywhere to say why.
@@ -219,9 +219,13 @@ describe('listSlackApprovalTargets Secret filtering', () => {
     const gateway = new MockGateway('channels')
     await seedSlackChannel(gateway, { name: 'agent-a-unreadable' })
 
-    const targets = await listSlackApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
+    const targets = await listSlackApprovalTargets({
+      gateway: gateway as never,
+      userId: 'user-1',
+    })
 
     expect(targets.items).toEqual([])
+    expect(readSecretRefs()).toEqual(['channels/agent-a-unreadable-credentials'])
     expect(slackLog.warn).toHaveBeenCalledTimes(1)
     expect(slackLog.warn).toHaveBeenCalledWith(
       {
