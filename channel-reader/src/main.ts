@@ -1816,9 +1816,12 @@ export class ChannelReader {
       }
     }
 
+    const text =
+      attachments.length > 0 ? '' : result.response || 'No workflow result file is available.'
     await adapter.sendMessage(
       replyChannelId,
-      attachments.length > 0 ? '' : result.response || 'No workflow result file is available.',
+      // Slack reads mention markup in plain text: a result must not notify anyone.
+      message.channelType === 'slack' ? escapeSlackText(text) : text,
       replyTarget,
       attachments
     )
