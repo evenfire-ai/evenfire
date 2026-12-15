@@ -29,6 +29,7 @@ import { logger } from '../../logger'
 import { MessageQueue } from '../../queue'
 import { SUB_AGENTS_DISABLED } from '../../subAgents/config'
 import { HELPER_PROMPT_STATEMENTS } from '../../subAgents/helperPrompt'
+import type { HelperModelGate } from '../../subAgents/modelGate'
 import { VISUAL_INPUT_LIMITS, VisualInputBudget } from '../../visualInput/policy'
 import { CALLER_OUTPUTS_DIR } from '../../workspace/callerOutputs'
 import { ScopedWorkspace } from '../../workspace/scopedWorkspace'
@@ -851,12 +852,18 @@ describe('helper sub-agents stage 1', () => {
       await enableGfs()
       const savedPresentation = appConfig.codexToolPresentation
       appConfig.codexToolPresentation = 'direct'
-      const readsDone: Array<{ helper: string; at: number }> = []
-      const order = readsInOrder()
-      const lookSlowly = async () => {
-        await new Promise(resolve => setTimeout(resolve, 600))
-        return 'looked'
-      }
+      // One append-only log of what happened, in order. Each step waits on an
+      // event, never on the clock, so the order below holds under any load.
+      const log: string[] = []
+      let firstImageEntered!: () => void
+      const firstImage = new Promise<void>(resolve => {
+        firstImageEntered = resolve
+      })
+      let secondImageAsked!: () => void
+      const secondImageRequest = new Promise<void>(resolve => {
+        secondImageAsked = resolve
+      })
+      let textCallBesideImage: { model: number; image: number } | undefined
       try {
         harness = createSubAgentHarness({
           channelType: 'rpc',
@@ -870,16 +877,57 @@ describe('helper sub-agents stage 1', () => {
               'images seen',
             ],
             helpers: {
-              'HK-v1': [read('v-1', ridOne), lookSlowly],
-              'HK-v2': [order.readAfterFirst('v-2', ridTwo), lookSlowly],
+              'HK-v1': [
+                read('v-1', ridOne),
+                async () => {
+                  log.push('v1 image call enters')
+                  firstImageEntered()
+                  // Held until the second helper asks the gate for its image call.
+                  await secondImageRequest
+                  // Gives an image call the gate failed to hold the time to
+                  // enter, so the order below would show it. With the gate
+                  // working, the order does not depend on this wait.
+                  await new Promise(resolve => setTimeout(resolve, 50))
+                  log.push('v1 image call leaves')
+                  return 'looked'
+                },
+              ],
+              'HK-v2': [
+                async () => {
+                  // The first read is done (its image call runs), so the GFS
+                  // store's one download per caller is free again.
+                  await firstImage
+                  textCallBesideImage = {
+                    model: harness!.counters.modelInFlight,
+                    image: harness!.counters.imageInFlight,
+                  }
+                  log.push('v2 text call')
+                  return read('v-2', ridTwo)
+                },
+                () => {
+                  log.push('v2 image call enters')
+                  return 'looked'
+                },
+              ],
             },
           },
         })
         await harness.gfsStore!.initialize()
-        order.watch(harness)
+        const gate = (harness.agent as unknown as { helperModelGate: HelperModelGate })
+          .helperModelGate
+        const run = gate.run.bind(gate)
+        let imageRequests = 0
+        vi.spyOn(gate, 'run').mockImplementation(((fn, opts) => {
+          if (opts.carriesImage) {
+            imageRequests += 1
+            log.push(`image call ${imageRequests} asks the gate`)
+            if (imageRequests === 2) secondImageAsked()
+          }
+          return run(fn, opts)
+        }) as HelperModelGate['run'])
         harness.agent.getCoreEvents().on('tool:completed', event => {
           if (event.data.toolName === 'clerum__gfs_read') {
-            readsDone.push({ helper: String(event.data.helper), at: Date.now() })
+            log.push(`read by ${String(event.data.helper)} done`)
           }
         })
         await harness.runTurn()
@@ -888,14 +936,22 @@ describe('helper sub-agents stage 1', () => {
       }
       expect(harness.spawnResult().results.map(r => r.status)).toEqual(['completed', 'completed'])
       const imageCalls = harness.modelCalls.filter(c => c.role === 'helper' && c.carriesImage)
-      expect(imageCalls.map(c => c.key).sort()).toEqual(['HK-v1', 'HK-v2'])
+      expect(imageCalls.map(c => c.key)).toEqual(['HK-v1', 'HK-v2'])
       expect(harness.counters.peakImageInFlight).toBe(1)
-      // The second helper had its image before the first image call ended,
-      // and its own image call entered only after that call's 600 ms.
-      expect(readsDone).toHaveLength(2)
-      expect(new Set(readsDone.map(r => r.helper)).size).toBe(2)
-      expect(readsDone[1].at).toBeLessThan(imageCalls[0].at + 500)
-      expect(imageCalls[1].at - imageCalls[0].at).toBeGreaterThanOrEqual(590)
+      // A non-image call ran beside the first image call.
+      expect(textCallBesideImage).toEqual({ model: 2, image: 1 })
+      // The second helper read its image while the first image call ran, and
+      // its own image call entered only after the first one left.
+      expect(log).toEqual([
+        'read by 1-0 done',
+        'image call 1 asks the gate',
+        'v1 image call enters',
+        'v2 text call',
+        'read by 1-1 done',
+        'image call 2 asks the gate',
+        'v1 image call leaves',
+        'v2 image call enters',
+      ])
     })
 
     it('helper classifier denials and repeated calls leave parent counters unchanged and the parent next shell call is classified as before', async () => {
