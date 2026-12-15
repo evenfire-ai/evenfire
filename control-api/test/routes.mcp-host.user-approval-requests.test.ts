@@ -2639,9 +2639,8 @@ describe('User Approval Request Routes', () => {
         .set('Authorization', `Bearer ${auth}`)
         .send(slackBody)
 
-      // A Slack answer keeps its earlier shape.
       expect(res.status).toBe(200)
-      expect(res.body).toEqual({ ok: true, account: { id: 'a1' }, replyInThreads: null })
+      expect(res.body).toEqual({ ok: true, account: { id: 'a1' } })
       expect(
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).toHaveBeenCalledWith(

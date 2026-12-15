@@ -1344,15 +1344,7 @@ export function createUserApprovalRequestsRoutes(
               })
             }
           }
-          // A Slack answer keeps its earlier shape; link sessions no longer
-          // carry a reply-in-thread choice.
-          return res
-            .status(200)
-            .json(
-              medium === 'slack'
-                ? { ok: true, account: result.account, replyInThreads: null }
-                : { ok: true, account: result.account }
-            )
+          return res.status(200).json({ ok: true, account: result.account })
         } catch (err) {
           next(err)
         }
