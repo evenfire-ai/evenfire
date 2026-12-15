@@ -20,6 +20,8 @@ import {
   challengeExpirationLabel,
   challengeRemainingSeconds,
   channelTableRows,
+  listApprovalChannelTargets,
+  listWorkflowApprovalMediums,
   listWorkflowApprovalMediumsAndIdentities,
   preferredAccountOptionLabel,
   removeWorkflowApprovalMediumIdentity,
@@ -500,3 +502,54 @@ test('removeWorkflowApprovalMediumIdentity deletes the identity by its encoded i
     globalThis.fetch = previousFetch
   }
 })
+
+async function withListAnswer(body: string, run: () => Promise<void>): Promise<{ calls: number }> {
+  const previousFetch = globalThis.fetch
+  const seen = { calls: 0 }
+  globalThis.fetch = (async () => {
+    seen.calls += 1
+    return new Response(body, { status: 200 })
+  }) as typeof fetch
+  try {
+    await run()
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+  return seen
+}
+
+const listsWithItems = [
+  {
+    name: 'listApprovalChannelTargets',
+    read: () => listApprovalChannelTargets(),
+    message: 'Approval channel targets were not returned',
+  },
+  {
+    name: 'listWorkflowApprovalMediums',
+    read: () => listWorkflowApprovalMediums(),
+    message: 'Approval channel accounts were not returned',
+  },
+] as const
+
+for (const list of listsWithItems) {
+  test(`${list.name} refuses an answer without items`, async () => {
+    const seen = await withListAnswer(JSON.stringify({}), async () => {
+      await assert.rejects(list.read(), { message: list.message })
+    })
+    assert.equal(seen.calls, 1)
+  })
+
+  test(`${list.name} refuses an empty answer`, async () => {
+    const seen = await withListAnswer('', async () => {
+      await assert.rejects(list.read(), { message: list.message })
+    })
+    assert.equal(seen.calls, 1)
+  })
+
+  test(`${list.name} returns an empty items array as an empty list`, async () => {
+    const seen = await withListAnswer(JSON.stringify({ items: [] }), async () => {
+      assert.deepEqual(await list.read(), [])
+    })
+    assert.equal(seen.calls, 1)
+  })
+}

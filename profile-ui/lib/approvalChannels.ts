@@ -228,10 +228,16 @@ export function challengeCountdownLabel(remainingSeconds: number): string {
 }
 
 export async function listApprovalChannelTargets(): Promise<ApprovalChannelTarget[]> {
-  const response = (await apiGet('/api/v1/workflow-approval-mediums/targets')) as {
-    items?: ApprovalChannelTarget[]
+  const response = (await apiGet('/api/v1/workflow-approval-mediums/targets')) as
+    | {
+        items?: ApprovalChannelTarget[]
+      }
+    | undefined
+  // The answer always carries an `items` array; a missing one is a contract failure.
+  if (!Array.isArray(response?.items)) {
+    throw new Error('Approval channel targets were not returned')
   }
-  return Array.isArray(response.items) ? response.items : []
+  return response.items
 }
 
 export async function createWorkflowApprovalMediumChallenge(
@@ -259,10 +265,16 @@ export async function listWorkflowApprovalMediums(
 ): Promise<WorkflowApprovalMediumAccount[]> {
   const response = (await apiGet('/api/v1/workflow-approval-mediums', {
     includeDisabled: options.includeDisabled ? 'true' : undefined,
-  })) as {
-    items?: WorkflowApprovalMediumAccount[]
+  })) as
+    | {
+        items?: WorkflowApprovalMediumAccount[]
+      }
+    | undefined
+  // The answer always carries an `items` array; a missing one is a contract failure.
+  if (!Array.isArray(response?.items)) {
+    throw new Error('Approval channel accounts were not returned')
   }
-  return Array.isArray(response.items) ? response.items : []
+  return response.items
 }
 
 /**
