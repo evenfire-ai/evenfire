@@ -950,10 +950,22 @@ export function useAgentChatController({
       telemetry: (event, data) => console.log(`[telemetry] ${event}`, data),
     })
   }
-  const reconcileChat = useCallback(
-    (chatKey: string, args: ReconcileChatArgs) => reconcileChatRef.current!(chatKey, args),
-    []
-  )
+  // The gate lives on a ref so its single-flight map survives re-renders. The
+  // value handed to the app shell has to be that same gate: `isInFlight` and
+  // `supersede` are properties of the function, and an approval follow-up uses
+  // them to drop a read that started before the host confirmed the decision.
+  const reconcileChat = useMemo(() => {
+    const gate = ((chatKey: string, args: ReconcileChatArgs) =>
+      reconcileChatRef.current!(chatKey, args)) as ReconcileChat
+    gate.isInFlight = chatKey => reconcileChatRef.current?.isInFlight(chatKey) ?? false
+    gate.supersede = chatKey => {
+      reconcileChatRef.current?.supersede(chatKey)
+    }
+    gate.reset = () => {
+      reconcileChatRef.current?.reset()
+    }
+    return gate
+  }, [])
 
   // GAP-D1 (§4.5-4): OS sleep/resume or screen-unlock leaves SSE sockets dead
   // before the 30s watchdog or the bridge reconnect notices. On the `system:resume`

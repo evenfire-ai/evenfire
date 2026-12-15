@@ -62,6 +62,15 @@ function progressEntry(
 }
 
 describe('approval settlement across views', () => {
+  it('the chat gate exposes the single-flight queries the approval follow-up uses', async () => {
+    const rendered = renderController()
+    await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
+    const key = makeTaskKey('agent-x', 'not-open')
+    expect(rendered.result.current.reconcileChat.isInFlight(key)).toBe(false)
+    rendered.result.current.reconcileChat.supersede(key)
+    expect(rendered.result.current.reconcileChat.isInFlight(key)).toBe(false)
+  })
+
   it('a denial clears the gate and the running badge before the stream terminal, including a later open of the same chat', async () => {
     clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-deny' })
     clerum.rpc.getTaskResult.mockResolvedValue({ response: DENIAL })
