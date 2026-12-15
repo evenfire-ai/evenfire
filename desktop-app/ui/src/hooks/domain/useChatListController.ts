@@ -77,7 +77,7 @@ const CATALOG_OFFLINE_TOAST = 'Chat list is offline. Showing saved chats.'
  *
  * The controller is the SINGLE owner of the lists' state and exposes semantic
  * imperative operations. The few parent-side concerns the CRUD needs
- * (switchToChat, scrollChatToBottom, dispatchSession, clearComposerDraft, the
+ * (switchToChat, scrollChatToBottom, dispatchSession, discardComposerDraft, the
  * live active chat) are injected through a stable `host` ref the parent fills
  * each render.
  */
