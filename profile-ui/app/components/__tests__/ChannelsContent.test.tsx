@@ -217,16 +217,17 @@ describe('Social channels section header', () => {
 })
 
 describe('Linked identities without a conversation', () => {
-  const teamsIdentity: WorkflowApprovalMediumIdentity = {
-    id: 'identity-teams-1',
-    medium: 'teams',
-    providerWorkspaceId: 'tenant-fixture-1',
-    createdAt: '2026-12-01T10:00:00.000Z',
-  }
+  // The only producer of identities writes Slack identities with UUID ids.
   const slackIdentity: WorkflowApprovalMediumIdentity = {
-    id: 'identity-slack-1',
+    id: '6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c',
     medium: 'slack',
     providerWorkspaceId: 'workspace-fixture-1',
+    createdAt: '2026-12-01T10:00:00.000Z',
+  }
+  const otherSlackIdentity: WorkflowApprovalMediumIdentity = {
+    id: '7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
+    medium: 'slack',
+    providerWorkspaceId: 'workspace-fixture-2',
     createdAt: '2026-12-02T10:00:00.000Z',
   }
 
@@ -234,27 +235,36 @@ describe('Linked identities without a conversation', () => {
     profileAccess.targets = [target('teams-1', 'teams'), target('slack-1', 'slack')]
     mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
       accounts: [],
-      identities: [teamsIdentity, slackIdentity],
+      identities: [slackIdentity, otherSlackIdentity],
     })
   })
 
   it('lists the identities of the current medium with medium, workspace and date', async () => {
-    render(<ChannelsContent activeChannel="teams" />)
+    const view = render(<ChannelsContent activeChannel="slack" />)
 
     const heading = await screen.findByRole('heading', {
       name: 'Linked identities without a conversation',
     })
     const table = heading.closest('.settings-social-channel-content')!.querySelector('table')!
-    const row = within(table).getByRole('cell', { name: 'tenant-fixture-1' }).closest('tr')!
-    expect(within(row).getByRole('cell', { name: 'Microsoft Teams' })).toBeInTheDocument()
+    const row = within(table).getByRole('cell', { name: 'workspace-fixture-1' }).closest('tr')!
+    expect(within(row).getByRole('cell', { name: 'Slack' })).toBeInTheDocument()
     expect(
       within(row).getByRole('cell', {
-        name: new Date(teamsIdentity.createdAt).toLocaleDateString(),
+        name: new Date(slackIdentity.createdAt).toLocaleDateString(),
       })
     ).toBeInTheDocument()
-    // Witness for the absence below: the list read ran once and returned both identities.
-    expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(1)
-    expect(within(table).queryByText('workspace-fixture-1')).not.toBeInTheDocument()
+    expect(within(table).getByRole('cell', { name: 'workspace-fixture-2' })).toBeInTheDocument()
+    view.unmount()
+
+    render(<ChannelsContent activeChannel="teams" />)
+
+    // Witness for the absence below: the Teams tab finished its load, and both list reads
+    // ran and returned the two Slack identities.
+    await screen.findByTestId('channel-panel')
+    expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
+    expect(
+      screen.queryByRole('heading', { name: 'Linked identities without a conversation' })
+    ).not.toBeInTheDocument()
   })
 
   it('removes an identity after confirmation and reloads the list', async () => {
@@ -262,38 +272,37 @@ describe('Linked identities without a conversation', () => {
     mocks.removeWorkflowApprovalMediumIdentity.mockImplementation(async () => {
       mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
         accounts: [],
-        identities: [slackIdentity],
+        identities: [otherSlackIdentity],
       })
     })
-    render(<ChannelsContent activeChannel="teams" />)
+    render(<ChannelsContent activeChannel="slack" />)
 
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'Actions for Microsoft Teams identity in tenant-fixture-1',
+        name: 'Actions for Slack identity in workspace-fixture-1',
       })
     )
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
 
     await waitFor(() =>
-      expect(
-        screen.queryByRole('heading', { name: 'Linked identities without a conversation' })
-      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('cell', { name: 'workspace-fixture-1' })).not.toBeInTheDocument()
     )
+    expect(screen.getByRole('cell', { name: 'workspace-fixture-2' })).toBeInTheDocument()
     expect(mocks.confirm).toHaveBeenCalledTimes(1)
-    expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith('identity-teams-1')
+    expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith(slackIdentity.id)
     expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
-    expect(mocks.showToast).toHaveBeenCalledWith('Microsoft Teams identity removed.', {
+    expect(mocks.showToast).toHaveBeenCalledWith('Slack identity removed.', {
       tone: 'success',
     })
   })
 
   it('keeps the identity when the confirmation is declined', async () => {
     mocks.confirm.mockResolvedValue(false)
-    render(<ChannelsContent activeChannel="teams" />)
+    render(<ChannelsContent activeChannel="slack" />)
 
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'Actions for Microsoft Teams identity in tenant-fixture-1',
+        name: 'Actions for Slack identity in workspace-fixture-1',
       })
     )
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
@@ -302,7 +311,7 @@ describe('Linked identities without a conversation', () => {
     await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
     expect(mocks.removeWorkflowApprovalMediumIdentity).not.toHaveBeenCalled()
     expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(1)
-    expect(screen.getByRole('cell', { name: 'tenant-fixture-1' })).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: 'workspace-fixture-1' })).toBeInTheDocument()
   })
 
   it('shows the error of a failed removal and keeps the identity listed', async () => {
@@ -310,18 +319,18 @@ describe('Linked identities without a conversation', () => {
     mocks.removeWorkflowApprovalMediumIdentity.mockRejectedValue(
       new Error('404 Not Found - identity_not_found')
     )
-    render(<ChannelsContent activeChannel="teams" />)
+    render(<ChannelsContent activeChannel="slack" />)
 
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'Actions for Microsoft Teams identity in tenant-fixture-1',
+        name: 'Actions for Slack identity in workspace-fixture-1',
       })
     )
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
 
     expect(await screen.findByText('404 Not Found - identity_not_found')).toBeInTheDocument()
-    expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith('identity-teams-1')
+    expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith(slackIdentity.id)
     expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(1)
-    expect(screen.getByRole('cell', { name: 'tenant-fixture-1' })).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: 'workspace-fixture-1' })).toBeInTheDocument()
   })
 })

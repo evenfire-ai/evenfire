@@ -405,9 +405,9 @@ test('lifecycle: preferredAccountOptionLabel handles telegram with and without a
 })
 
 const linkedIdentity: WorkflowApprovalMediumIdentity = {
-  id: 'identity-teams-1',
-  medium: 'teams',
-  providerWorkspaceId: 'tenant-fixture-1',
+  id: '6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c',
+  medium: 'slack',
+  providerWorkspaceId: 'workspace-fixture-1',
   createdAt: '2026-12-01T10:00:00.000Z',
 }
 
