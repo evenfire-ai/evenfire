@@ -283,7 +283,7 @@ const HOST_MODEL_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.model
 // Spec 15 Fase B — explicit user rename. A dedicated WRITE scope, distinct from
 // `host:session:read` (so a read/navigation token can never rename), and
 // DELIBERATELY NOT wake-eligible: it carries no HOST_WAKE_SCOPE. Rename is
-// optimistic local-first and reconciles on the next listSessions poll, and
+// optimistic local-first and reconciles on the next session catalog read, and
 // rpc-proxy's PATCH route is non-wake too — granting wake here would turn a
 // rename into a cheap "wake my pod" primitive. Kept OUT of
 // HOST_FINITE_OPERATION_SCOPES (whose every entry carries wake, asserted by

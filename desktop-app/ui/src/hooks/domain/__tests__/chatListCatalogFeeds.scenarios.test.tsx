@@ -508,7 +508,7 @@ describe('rename rollback writes only a persistable title', () => {
   })
 })
 
-describe('rename rollback target (D-42)', () => {
+describe('rename rollback target across catalog pages', () => {
   /** An index whose rename IPC writes through, so a confirmed rename lands. */
   function statefulIndex(title: string) {
     const index = localIndex([{ id: 'c1', title }])
@@ -825,7 +825,7 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-describe('the list against its local index (C2 · máscara y DEC-7)', () => {
+describe('the list against its local index and its mask', () => {
   it('S-6b: a chat the index knows as old, with newer activity on the server, takes its catalog place', async () => {
     clerum.chat.getIndex.mockResolvedValue({
       ...localIndex([]),
@@ -999,7 +999,7 @@ describe('the list against its local index (C2 · máscara y DEC-7)', () => {
   })
 })
 
-describe('the facade across selections (C2 · auto-select)', () => {
+describe('the facade across selections (auto-select)', () => {
   it('S-38: an agent reselected within 30 s shows its rows at once and sends no head', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'a-1', T), dbRow(A, 'a-2', T - 1000)])
     const view = renderController({ selectedAgent: A, agentNames: [A, B] })
@@ -1081,7 +1081,7 @@ describe('the facade across selections (C2 · auto-select)', () => {
   })
 })
 
-describe('opening and hydrating (C9)', () => {
+describe('opening and hydrating', () => {
   it('S-41: opening an old local chat with newer server activity and a new title keeps it on top with that title', async () => {
     clerum.chat.getIndex.mockImplementation((agentRef: string) => clerum.readIndex(agentRef))
     await clerum.chat.create(A, 'y', {
@@ -1135,7 +1135,7 @@ describe('opening and hydrating (C9)', () => {
   })
 })
 
-describe('opened rows after a failed head (C2 · fila 5)', () => {
+describe('opened rows after a failed head', () => {
   it('S-100: once the agent head publishes, an opened chat beyond its first page leaves the list unless it is the open one', async () => {
     const ofX = rowsOf(A, 130, T)
     clerum.catalogServer.setRows(ofX)
@@ -1181,7 +1181,7 @@ describe('opened rows after a failed head (C2 · fila 5)', () => {
   })
 })
 
-describe('S-168: the cooldown auto-select judges the selection its caller made (C2 · r16d)', () => {
+describe('S-168: the cooldown auto-select judges the selection its caller made', () => {
   /** Agent A: server session s-1 a day old, and a New chat D started here. */
   function agentWithDraft() {
     const now = Date.now()

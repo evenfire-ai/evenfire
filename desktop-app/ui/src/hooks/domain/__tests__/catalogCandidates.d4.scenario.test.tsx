@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /**
- * D-4: opening a catalog session hydrates it into the local index with the
- * server's activity as `updatedAt`. Opening is not activity of this device
- * (L1, E20), so once the index is read again (restart, new scope) that entry
- * must not count as a local candidate (DEC-7): a head that does not list the
+ * Opening a catalog session hydrates it into the local index with the
+ * server's activity as `updatedAt`. Opening is not activity of this device,
+ * so once the index is read again (restart, new scope) that entry must not
+ * count as a local candidate: a head that does not list the
  * session takes it out of the list, and a team switch never brings another
  * team's sessions into the new team's list.
  *

@@ -1111,7 +1111,6 @@ export function App() {
       options: {
         selectLatest?: boolean
         chatId?: string
-        isRemote?: boolean
         title?: string
         wake?: boolean
       } = {}

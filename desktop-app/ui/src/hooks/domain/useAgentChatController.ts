@@ -1857,7 +1857,6 @@ export function useAgentChatController({
       },
       shouldAutoSelectLatest: () => navItem === DESKTOP_ROUTES.chat,
       pushToast,
-      agentDisplayName,
     }
   })
 
@@ -4208,8 +4207,6 @@ export function useAgentChatController({
         if (wakeScopeAtSend !== undefined) {
           hostWakeRef.current?.noteHostAlive(sendAgent, wakeScopeAtSend)
         }
-        // A successful send creates or updates the durable server session. Do not
-        // let the short-lived sidebar cache hide that new catalog state.
         if (!sendStillAuthorized()) return
         const responseRecord = response as Record<string, unknown>
         const ackOk = !responseRecord.error && responseRecord.success !== false
@@ -4933,7 +4930,6 @@ export function useAgentChatController({
         suppressAutoSelect?: boolean
         deferSwitch?: boolean
         title?: string
-        isRemote?: boolean
       } = {}
     ) => {
       if (isHostAccessBlocked(agentName) || (chatId && isChatDeleted(agentName, chatId))) return
@@ -4988,7 +4984,6 @@ export function useAgentChatController({
         chatId: chatId!,
       }
       if (options.title) specificSelection.title = options.title
-      if (options.isRemote !== undefined) specificSelection.isRemote = options.isRemote
       writePendingSelection(agentName, specificSelection)
       activeChatVisibilityRef.current = {
         ...activeChatVisibilityRef.current,
