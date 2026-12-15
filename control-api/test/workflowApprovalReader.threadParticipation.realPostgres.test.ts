@@ -1,0 +1,558 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
+import { createApp } from '../src/app.js'
+import { config } from '../src/config.js'
+import { type DbClient, initDb } from '../src/db.js'
+import { type FakeSlackWebApi, startFakeSlackWebApi } from './helpers/fakeSlackWebApi.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import {
+  BOT_A,
+  BOT_B,
+  CHANNEL,
+  OTHER_PERSON,
+  PERSON,
+  type SlackApp,
+  type SlackAppSettings,
+  nextTs,
+  seedSlackApp,
+  slackEdit,
+  slackMessage,
+  verifiedBody,
+  verifySlackEvent,
+} from './helpers/slackVerifyHarness.js'
+import { MockGateway } from './mockGateway.js'
+import './realPostgres.requirement.ts'
+
+// C6 S3 (X3, X4, X7, X12) and the route half of S4 (X5, X6): the verify route's
+// participation work on real PostgreSQL, with the store's statements counted
+// (K-1: at most one insert, exactly one state read, at most one update; none
+// without `opensThread`, for a DM, a bot post, or a failed auth.test) and the
+// Slack users.info calls counted (K-2).
+
+const routeTestState = vi.hoisted(() => ({
+  databasePool: null as unknown,
+  statements: [] as string[],
+}))
+
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const testPool = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        const target = routeTestState.databasePool
+        if (!target || typeof target !== 'object') {
+          throw new Error('realpg_test_database_pool_not_bound')
+        }
+        const value = Reflect.get(target, property, target)
+        if (property === 'query' && typeof value === 'function') {
+          return (text: unknown, ...rest: unknown[]) => {
+            if (
+              typeof text === 'string' &&
+              text.includes('communication_channel_thread_participation')
+            ) {
+              routeTestState.statements.push(text.trim().split(/\s+/)[0].toUpperCase())
+            }
+            return value.call(target, text, ...rest)
+          }
+        }
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
+  )
+  return {
+    ...actual,
+    pool: testPool,
+    corePool: testPool,
+    rateLimitPool: testPool,
+    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
+      actual.withTransaction(work, testPool as unknown as Pool),
+  }
+})
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+type Row = { ref: string; shared: boolean }
+
+describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
+  let adminPool: Pool
+  let pool: Pool
+  let fake: FakeSlackWebApi
+  let previousSlackApiRoot: string
+  let gateway: MockGateway
+  let app: ReturnType<typeof createApp>
+  let appA: SlackApp
+  let appB: SlackApp
+  const database = `thread_route_${randomBytes(6).toString('hex')}`
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    routeTestState.databasePool = pool
+    await initDb({ connect: () => pool.connect() })
+    fake = await startFakeSlackWebApi()
+    previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = fake.baseUrl
+  })
+
+  afterAll(async () => {
+    config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+    await fake?.close()
+    try {
+      if (pool) await endPoolAndWaitForClients(pool)
+      await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  beforeEach(async () => {
+    routeTestState.databasePool = pool
+    fake.reset()
+    gateway = new MockGateway('channels')
+    app = createApp(gateway as never)
+    appA = await seedSlackApp(gateway, fake, 'slack-a', BOT_A)
+    appB = await seedSlackApp(gateway, fake, 'slack-b', BOT_B)
+    fake.user(appA.token, BOT_B, { kind: 'user', isBot: true })
+    fake.user(appB.token, BOT_A, { kind: 'user', isBot: true })
+    fake.user(appA.token, PERSON, { kind: 'user', isBot: false })
+    routeTestState.statements.length = 0
+  })
+
+  async function rows(threadRootId: string): Promise<Row[]> {
+    const result = await pool.query<Row>(
+      `SELECT communication_channel_ref AS ref, shared_since IS NOT NULL AS shared
+         FROM communication_channel_thread_participation
+        WHERE conversation_id = $1 AND thread_root_id = $2
+        ORDER BY communication_channel_ref`,
+      [CHANNEL, threadRootId]
+    )
+    return result.rows
+  }
+
+  /** One verify call; returns the response and the store statements it made. */
+  async function verify(slackApp: SlackApp, payload: unknown, opensThread?: unknown) {
+    routeTestState.statements.length = 0
+    const response = await verifySlackEvent(app, slackApp, payload, { opensThread })
+    return { response, statements: [...routeTestState.statements] }
+  }
+
+  function reply(root: string, text: string, parentUserId?: string) {
+    return slackMessage({ ts: nextTs(), threadTs: root, text, parentUserId })
+  }
+
+  /** Opens a thread A follows alone and returns its root. */
+  async function soleThread(): Promise<string> {
+    const root = nextTs()
+    const { response } = await verify(
+      appA,
+      slackMessage({ ts: root, text: `<@${BOT_A}> start` }),
+      true
+    )
+    expect(response.body.threadState).toBe('sole')
+    return root
+  }
+
+  describe('opensThread', () => {
+    it('true with a mention of A: one insert, one read, sole', async () => {
+      const root = nextTs()
+      const { response, statements } = await verify(
+        appA,
+        slackMessage({ ts: root, text: `<@${BOT_A}> hello` }),
+        true
+      )
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({
+        ...verifiedBody(appA),
+        botUserId: BOT_A,
+        threadState: 'sole',
+      })
+      expect(statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+    })
+
+    it('false with only A mentioned: the reader value stands, read only, none', async () => {
+      const root = nextTs()
+      const { response, statements } = await verify(
+        appA,
+        slackMessage({ ts: root, text: `<@${BOT_A}> hello` }),
+        false
+      )
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('none')
+      expect(statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([])
+    })
+
+    it('absent: the base answer and no statement', async () => {
+      const root = nextTs()
+      const { response, statements } = await verify(
+        appA,
+        slackMessage({ ts: root, text: `<@${BOT_A}> hello` })
+      )
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({ ...verifiedBody(appA), botUserId: BOT_A })
+      expect(statements).toEqual([])
+      expect(await rows(root)).toEqual([])
+      expect(fake.authTestCalls()).toHaveLength(1)
+    })
+
+    it('non-boolean: 400 and no statement', async () => {
+      const root = nextTs()
+      const payload = slackMessage({ ts: root, text: `<@${BOT_A}> hello` })
+      const { response, statements } = await verify(appA, payload, 'yes')
+      expect(response.status).toBe(400)
+      expect(response.body).toEqual({ error: 'invalid_signature_payload' })
+      expect(statements).toEqual([])
+      const accepted = await verify(appA, payload, true)
+      expect(accepted.statements).toEqual(['INSERT', 'SELECT'])
+    })
+  })
+
+  describe('first-post author (X4)', () => {
+    it.each([
+      {
+        name: 'parent_user_id is A',
+        payload: (root: string) => reply(root, 'what changed?', BOT_A),
+        expected: 'sole',
+        statements: ['INSERT', 'SELECT'],
+      },
+      {
+        name: 'root.user is A',
+        payload: (root: string) =>
+          slackMessage({ ts: nextTs(), threadTs: root, text: 'what changed?', rootUser: BOT_A }),
+        expected: 'sole',
+        statements: ['INSERT', 'SELECT'],
+      },
+      {
+        name: 'neither (R57)',
+        payload: (root: string) => reply(root, 'what changed?'),
+        expected: 'none',
+        statements: ['SELECT'],
+      },
+      {
+        name: 'another id',
+        payload: (root: string) => reply(root, 'what changed?', PERSON),
+        expected: 'none',
+        statements: ['SELECT'],
+      },
+    ])('$name', async ({ payload, expected, statements }) => {
+      const root = nextTs()
+      const result = await verify(appA, payload(root), true)
+      expect(result.response.status).toBe(200)
+      expect(result.response.body.threadState).toBe(expected)
+      expect(result.statements).toEqual(statements)
+      expect(await rows(root)).toHaveLength(expected === 'none' ? 0 : 1)
+    })
+  })
+
+  describe('failures', () => {
+    it('a database that cannot be reached is 502, never none', async () => {
+      const broken = new Pool({ connectionString: databaseUrl(adminUrl!, `${database}_missing`) })
+      routeTestState.databasePool = broken
+      try {
+        const { response, statements } = await verify(
+          appA,
+          slackMessage({ ts: nextTs(), text: `<@${BOT_A}> hello` }),
+          true
+        )
+        expect(response.status).toBe(502)
+        expect(response.body).toEqual({ error: 'slack_thread_participation_failed' })
+        // Liveness: the insert was attempted.
+        expect(statements).toEqual(['INSERT'])
+      } finally {
+        routeTestState.databasePool = pool
+        await broken.end()
+      }
+    })
+
+    it('R96: a failing auth.test is 502 before any statement', async () => {
+      fake.authTestError(appA.token, 'invalid_auth')
+      const root = nextTs()
+      const { response, statements } = await verify(
+        appA,
+        slackMessage({ ts: root, text: `<@${BOT_A}> hello` }),
+        true
+      )
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({
+        error: 'slack_auth_test_failed',
+        providerError: 'invalid_auth',
+      })
+      expect(fake.authTestCalls()).toHaveLength(1)
+      expect(statements).toEqual([])
+      expect(await rows(root)).toEqual([])
+    })
+  })
+
+  it.each([
+    { name: 'true', settings: { replyInThreads: true, replyOnlyWhenMentioned: true } },
+    { name: 'false', settings: { replyInThreads: false, replyOnlyWhenMentioned: true } },
+    { name: 'unset', settings: { replyOnlyWhenMentioned: true } },
+  ])(
+    'R42, R43: replyInThreads $name writes the same row',
+    async ({ settings }: { settings: SlackAppSettings }) => {
+      const slackApp = await seedSlackApp(gateway, fake, 'slack-threads', 'U0BOTD00004', settings)
+      const root = nextTs()
+      const { response, statements } = await verify(
+        slackApp,
+        slackMessage({ ts: root, text: '<@U0BOTD00004> hello' }),
+        true
+      )
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('sole')
+      expect(statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: slackApp.ref, shared: false }])
+    }
+  )
+
+  it.each([
+    { name: 'bare', text: `<@${BOT_B}>` },
+    { name: 'command form', text: `<@${BOT_B}> run weekly-report` },
+    { name: 'verify', text: `<@${BOT_B}> verify 482913` },
+  ])(
+    'R91: under a post by A, a $name mention of B with opensThread false writes A row, shared',
+    async ({ text }) => {
+      const root = nextTs()
+      const { response, statements } = await verify(appA, reply(root, text, BOT_A), false)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('shared')
+      expect(statements).toEqual(['INSERT', 'SELECT', 'UPDATE'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(fake.usersInfoCalls(BOT_B)).toHaveLength(1)
+    }
+  )
+
+  it('R50: a bare <@A> <@B> writes both rows, shared for both', async () => {
+    const root = nextTs()
+    const both = slackMessage({ ts: root, text: `<@${BOT_A}> <@${BOT_B}>` })
+    const first = await verify(appA, both, true)
+    expect(first.response.body.threadState).toBe('shared')
+    expect(first.statements).toEqual(['INSERT', 'SELECT', 'UPDATE'])
+    const second = await verify(appB, both, true)
+    expect(second.response.body.threadState).toBe('shared')
+    expect(second.statements).toEqual(['INSERT', 'SELECT'])
+    expect(await rows(root)).toEqual([
+      { ref: appA.ref, shared: true },
+      { ref: appB.ref, shared: false },
+    ])
+  })
+
+  it('R16: a file-only reply in a thread A follows alone is a person message, sole', async () => {
+    const root = await soleThread()
+    const fileOnly = slackMessage({
+      ts: nextTs(),
+      threadTs: root,
+      text: '',
+      subtype: 'file_share',
+      files: [{ id: 'F0FIXTURE01' }],
+      parentUserId: PERSON,
+    })
+    const { response, statements } = await verify(appA, fileOnly, true)
+    expect(response.body.threadState).toBe('sole')
+    expect(statements).toEqual(['SELECT'])
+  })
+
+  it('R24: a thread_broadcast reply in a thread A follows alone is sole', async () => {
+    const root = await soleThread()
+    const broadcast = slackMessage({
+      ts: nextTs(),
+      threadTs: root,
+      text: 'sharing with the channel',
+      subtype: 'thread_broadcast',
+      rootUser: PERSON,
+    })
+    const { response, statements } = await verify(appA, broadcast, true)
+    expect(response.body.threadState).toBe('sole')
+    expect(statements).toEqual(['SELECT'])
+  })
+
+  describe('edits and bot posts (X12)', () => {
+    it('an edit that adds a mention of A is read from event.message and inserts', async () => {
+      const root = nextTs()
+      const edit = slackEdit({
+        ts: nextTs(),
+        threadTs: root,
+        text: `<@${BOT_A}> please look`,
+        previousText: 'please look',
+        parentUserId: PERSON,
+      })
+      const { response, statements } = await verify(appA, edit, true)
+      expect(response.body.threadState).toBe('sole')
+      expect(statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+    })
+
+    it.each([
+      {
+        name: 'an edit with the text unchanged',
+        payload: (root: string) =>
+          slackEdit({
+            ts: nextTs(),
+            threadTs: root,
+            text: `<@${BOT_A}> <@${BOT_B}> look`,
+            previousText: `<@${BOT_A}> <@${BOT_B}> look`,
+            parentUserId: PERSON,
+          }),
+      },
+      {
+        name: 'a bot post',
+        payload: (root: string) =>
+          slackMessage({
+            ts: nextTs(),
+            threadTs: root,
+            text: `<@${BOT_A}> <@${BOT_B}> look`,
+            botId: 'B0FIXTURE02',
+            user: BOT_B,
+          }),
+      },
+      {
+        name: 'a bot edit',
+        payload: (root: string) =>
+          slackEdit({
+            ts: nextTs(),
+            threadTs: root,
+            text: `<@${BOT_A}> <@${BOT_B}> look`,
+            previousText: 'look',
+            botId: 'B0FIXTURE02',
+            user: BOT_B,
+          }),
+      },
+    ])('$name changes no row and makes no statement', async ({ payload }) => {
+      const root = await soleThread()
+      const before = await rows(root)
+      const { response, statements } = await verify(appA, payload(root), true)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('none')
+      expect(statements).toEqual([])
+      // Liveness: the route read A's id for this request.
+      expect(response.body.botUserId).toBe(BOT_A)
+      expect(await rows(root)).toEqual(before)
+      expect(fake.usersInfoCalls()).toHaveLength(0)
+    })
+  })
+
+  describe('naming rule (X5, X6 through the route)', () => {
+    it('a person named in a sole thread stays sole; a second message makes no call', async () => {
+      const root = await soleThread()
+      const first = await verify(appA, reply(root, `<@${PERSON}> what do you think?`, PERSON), true)
+      expect(first.response.body.threadState).toBe('sole')
+      expect(first.statements).toEqual(['SELECT'])
+      expect(fake.usersInfoCalls(PERSON)).toHaveLength(1)
+      const second = await verify(appA, reply(root, `<@${PERSON}> ping`, PERSON), true)
+      expect(second.response.body.threadState).toBe('sole')
+      expect(fake.usersInfoCalls(PERSON)).toHaveLength(1)
+    })
+
+    it.each([
+      { name: 'user_not_found', answer: { kind: 'error' as const, error: 'user_not_found' } },
+      { name: 'user_not_visible', answer: { kind: 'error' as const, error: 'user_not_visible' } },
+    ])('$name is not a bot: sole', async ({ answer }) => {
+      fake.user(appA.token, OTHER_PERSON, answer)
+      const root = await soleThread()
+      const { response, statements } = await verify(
+        appA,
+        reply(root, `<@${OTHER_PERSON}> hi`, PERSON),
+        true
+      )
+      expect(response.body.threadState).toBe('sole')
+      expect(statements).toEqual(['SELECT'])
+      expect(fake.usersInfoCalls(OTHER_PERSON)).toHaveLength(1)
+    })
+
+    it('@here, @channel and a subteam make no users.info call', async () => {
+      const root = await soleThread()
+      const { response } = await verify(
+        appA,
+        reply(root, '<!here> <!channel> <!subteam^S0FIXTURE1> heads up', PERSON),
+        true
+      )
+      expect(response.body.threadState).toBe('sole')
+      // Liveness: the state was read.
+      expect(routeTestState.statements).toEqual(['SELECT'])
+      expect(fake.usersInfoCalls()).toHaveLength(0)
+    })
+
+    it.each([
+      {
+        name: 'a timeout',
+        answer: { kind: 'user' as const, isBot: true, delayMs: 1500 },
+        error: 'timeout',
+      },
+      { name: 'HTTP 500', answer: { kind: 'status' as const, status: 500 }, error: 'http_500' },
+      { name: 'a rate limit', answer: { kind: 'status' as const, status: 429 }, error: 'http_429' },
+      {
+        name: 'ok:false invalid_auth',
+        answer: { kind: 'error' as const, error: 'invalid_auth' },
+        error: 'invalid_auth',
+      },
+      { name: 'a network error', answer: { kind: 'destroy' as const }, error: 'network_error' },
+    ])('$name is 502, never "not a bot", and shares nothing', async ({ answer, error }) => {
+      fake.user(appA.token, OTHER_PERSON, answer)
+      const root = await soleThread()
+      const { response, statements } = await verify(
+        appA,
+        reply(root, `<@${OTHER_PERSON}> hi`, PERSON),
+        true
+      )
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error: 'slack_users_info_failed', providerError: error })
+      expect(statements).toEqual(['SELECT'])
+      expect(fake.usersInfoCalls(OTHER_PERSON)).toHaveLength(1)
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+    })
+
+    it('after a 502, the ids that answered stay cached and only the failed one is asked again', async () => {
+      fake.user(appA.token, OTHER_PERSON, { kind: 'destroy' })
+      const root = await soleThread()
+      const text = `<@${PERSON}> <@${OTHER_PERSON}> thoughts?`
+      const failed = await verify(appA, reply(root, text, PERSON), true)
+      expect(failed.response.status).toBe(502)
+      expect(fake.usersInfoCalls(PERSON)).toHaveLength(1)
+      expect(fake.usersInfoCalls(OTHER_PERSON)).toHaveLength(1)
+      fake.user(appA.token, OTHER_PERSON, { kind: 'user', isBot: false })
+      const retried = await verify(appA, reply(root, text, PERSON), true)
+      expect(retried.response.body.threadState).toBe('sole')
+      expect(fake.usersInfoCalls(PERSON)).toHaveLength(1)
+      expect(fake.usersInfoCalls(OTHER_PERSON)).toHaveLength(2)
+      await verify(appA, reply(root, text, PERSON), true)
+      expect(fake.usersInfoCalls()).toHaveLength(3)
+    })
+
+    it('several ids are asked in parallel and one bot shares the thread', async () => {
+      const root = await soleThread()
+      const { response, statements } = await verify(
+        appA,
+        reply(root, `<@${PERSON}> <@${BOT_B}> both of you`, PERSON),
+        true
+      )
+      expect(response.body.threadState).toBe('shared')
+      expect(statements).toEqual(['SELECT', 'UPDATE'])
+      expect(fake.usersInfoCalls(PERSON)).toHaveLength(1)
+      expect(fake.usersInfoCalls(BOT_B)).toHaveLength(1)
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+    })
+
+    it('no users.info call when A has no row or the thread is already shared', async () => {
+      const none = await verify(appA, reply(nextTs(), `<@${BOT_B}> hi`, PERSON), true)
+      expect(none.response.body.threadState).toBe('none')
+      expect(none.statements).toEqual(['SELECT'])
+      const root = await soleThread()
+      await verify(appA, reply(root, `<@${BOT_B}> hi`, PERSON), true)
+      expect(fake.usersInfoCalls()).toHaveLength(1)
+      const shared = await verify(appA, reply(root, `<@${PERSON}> hi`, PERSON), true)
+      expect(shared.response.body.threadState).toBe('shared')
+      expect(shared.statements).toEqual(['SELECT'])
+      expect(fake.usersInfoCalls()).toHaveLength(1)
+    })
+  })
+})
