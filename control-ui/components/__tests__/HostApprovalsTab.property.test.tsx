@@ -418,7 +418,12 @@ type View = {
    * switch run that created the block, a card first save and a per-tool first
    * save (spec §6.9, "When a write of this instance creates the block"; S11, S12).
    */
-  creations: Array<{ kind: 'switch' | 'card' | 'save'; settleLogLen: number; settleStep: number }>
+  creations: Array<{
+    kind: 'switch' | 'card' | 'save'
+    owner: Owner
+    settleLogLen: number
+    settleStep: number
+  }>
   /**
    * The answers this instance's own writes seeded the settings group with in
    * this view (the switch, card saves, per-tool first saves), from the log:
@@ -1956,7 +1961,12 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
       // while a card save runs), then this save's own answer (D3g).
       const host = loggedAnswer(w, { kind: 'save', id: save.id }, outcome.stored as HostObject)
       if (save.press.firstSavePolicy !== undefined) {
-        view.creations.push({ kind: 'save', settleLogLen: write.settleLogLen, settleStep: w.step })
+        view.creations.push({
+          kind: 'save',
+          owner: { kind: 'save', id: save.id },
+          settleLogLen: write.settleLogLen,
+          settleStep: w.step,
+        })
         if (host) cardCreation(w, view, host)
       }
       cardOwnToolsWrite(w, view, save)
@@ -2031,6 +2041,7 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         if (outcome.kind === 'saved' && outcome.created) {
           view.creations.push({
             kind: 'switch',
+            owner: { kind: 'switch', id: record.id },
             settleLogLen: write.settleLogLen,
             settleStep: w.step,
           })
@@ -2371,7 +2382,12 @@ function settleCardSave(w: World, save: CardSaveRecord): void {
     seedSettings(view, write)
     recordSettingsSeed(w, view, { kind: 'card', id: save.id }, outcome.stored as HostObject)
     if (!save.press.base.exists) {
-      view.creations.push({ kind: 'card', settleLogLen: write.settleLogLen, settleStep: w.step })
+      view.creations.push({
+        kind: 'card',
+        owner: { kind: 'card', id: save.id },
+        settleLogLen: write.settleLogLen,
+        settleStep: w.step,
+      })
     }
     // L6: the card's notice shows each approval warning's sentence (§6.9 step 10).
     const notice = Array.from(
@@ -4144,13 +4160,23 @@ function checkS12(w: World): void {
         continue
       }
       if (put.applied || applyEvent(w, put) !== undefined) {
+        // From the creating write's apply, not its settle: a removal can land
+        // between the two.
+        const appliedAt =
+          w.timeline.find(
+            event =>
+              event.owner?.kind === created.owner.kind &&
+              event.owner.id === created.owner.id &&
+              blockOf(event.before) === undefined &&
+              blockOf(event.after) !== undefined
+          )?.step ?? created.settleStep
         const removedSince = w.timeline.some(
           event =>
             event.agent === save.agent &&
             event.owner?.kind !== 'switch' &&
             event.owner?.kind !== 'card' &&
             event.owner?.kind !== 'save' &&
-            event.step > created.settleStep &&
+            event.step > appliedAt &&
             event.step < arrived &&
             blockOf(event.before) !== undefined &&
             blockOf(event.after) === undefined
@@ -6533,6 +6559,30 @@ const PINS = {
       ? null
       : 'no per-tool first save stored its policy after another writer removed the block this tab created'
   },
+  // As above, with the removal between the switch PUT's apply and its answer.
+  perToolFirstSaveRemovedBeforeAnswer: (w: World) => {
+    const record = w.switches.find(item => item.outcome?.kind === 'saved' && item.outcome.created)
+    const put = record ? writesOf(w, { kind: 'switch', id: record.id })[0] : undefined
+    const applied = put ? applyEvent(w, put)?.step : undefined
+    const removal = w.timeline.find(
+      event =>
+        event.kind === 'external' &&
+        blockOf(event.before) !== undefined &&
+        blockOf(event.after) === undefined
+    )
+    const save = w.saves.find(
+      item =>
+        item.outcome?.kind === 'saved' && policyOf(blockOf(item.outcome.stored)) === 'cli_only'
+    )
+    return record?.settleStep !== undefined &&
+      applied !== undefined &&
+      removal !== undefined &&
+      removal.step > applied &&
+      removal.step < record.settleStep &&
+      save !== undefined
+      ? null
+      : 'no first save stored its policy after a removal between the switch PUT and its answer'
+  },
   // B8 (U12i), S3card's no false success: an apiserver that ignores strict
   // field validation prunes the card's ceiling, and the save is not stored.
   cardPrunedNotStored: (w: World) => {
@@ -7518,6 +7568,34 @@ const EXAMPLES: Example[] = [
       new PerToolFirstSave('cli_only', 1),
       new SetToManual(false),
       new Step(4),
+      new External('alpha', { kind: 'remove' }),
+      new UntilSettled(16),
+      new UntilSettled(16),
+    ],
+  ],
+  // As above, with the outside removal between the switch PUT's apply and its
+  // answer: S12removedSince's window opens at the creating write's apply.
+  [
+    scriptedScheduler([
+      'arrival GET alpha #5',
+      'delivery GET alpha #5',
+      'apply PUT alpha #6',
+      'arrival GET alpha #4',
+      'delivery PUT alpha #6',
+      'delivery GET alpha #4',
+    ]),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 50,
+      pin: 'perToolFirstSaveRemovedBeforeAnswer',
+    },
+    [
+      new Step(4),
+      new PerToolFirstSave('cli_only', 1),
+      new SetToManual(false),
+      new Step(3),
       new External('alpha', { kind: 'remove' }),
       new UntilSettled(16),
       new UntilSettled(16),
