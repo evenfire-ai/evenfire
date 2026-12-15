@@ -1187,9 +1187,20 @@ function channelUncheckedWarning(channel: FixedModeChannel): ApprovalChannelsUnc
   }
 }
 
+/**
+ * How long the CommunicationChannel list may run before a capping write
+ * continues with `approval_channels_unchecked`. The list runs before the model
+ * lock, so this bound does not hold that lock or a carrier connection.
+ */
+export const HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS = 10_000
+
 /** The one gateway read `hasActiveFixedModeChannel` needs. */
 export interface CommunicationChannelLister {
-  listResource(plural: 'communicationchannels', namespace: string): Promise<unknown[]>
+  listResource(
+    plural: 'communicationchannels',
+    namespace: string,
+    signal?: AbortSignal
+  ): Promise<unknown[]>
 }
 
 /**
@@ -1202,14 +1213,18 @@ export interface CommunicationChannelLister {
  * namespace whose list fails, while a named namespace lets the error reach the
  * caller. `hostApprovalCappingWarnings` then accepts the write with
  * `ApprovalChannelsUncheckedWarning` for each checked change, instead of
- * reading a failed list as no active channel.
+ * reading a failed list as no active channel. `signal` aborts that list; the
+ * Host routes pass a timeout, and a timeout is the same failed list.
  */
 export async function hasActiveFixedModeChannel(
   gateway: CommunicationChannelLister,
   namespace: string,
-  hostName: string
+  hostName: string,
+  signal?: AbortSignal
 ): Promise<boolean> {
-  const items = await gateway.listResource('communicationchannels', namespace)
+  const items = signal
+    ? await gateway.listResource('communicationchannels', namespace, signal)
+    : await gateway.listResource('communicationchannels', namespace)
   return items.some(item => {
     if (!isPlainObject(item) || !isPlainObject(item.spec)) return false
     const spec = item.spec

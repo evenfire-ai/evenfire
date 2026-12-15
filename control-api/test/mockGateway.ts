@@ -1,3 +1,7 @@
+import {
+  ApprovalRequiresVersionError,
+  approvalBlocksEqual,
+} from '../src/services/hostApprovalRules.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 import {
   type SecretConstraintOptions,
@@ -362,6 +366,17 @@ export class MockGateway {
     const existing = this.store[plural].get(this.key(name, ns))
     if (!existing) {
       throw new K8sNotFoundError(`${plural}/${name} not found`)
+    }
+    // Same version rule as ResourceService.updateResource: a Host write whose
+    // spec.approval differs from the stored block must carry the stored
+    // resourceVersion. Checked before the store is replaced, so a refusal
+    // leaves the Host unchanged.
+    if (
+      plural === 'hosts' &&
+      !approvalBlocksEqual(body.spec.approval, existing.spec.approval) &&
+      !body.metadata?.resourceVersion
+    ) {
+      throw new ApprovalRequiresVersionError(name)
     }
     if (body.metadata?.uid !== undefined) {
       this.assertResourcePrecondition(name, existing, body.metadata)

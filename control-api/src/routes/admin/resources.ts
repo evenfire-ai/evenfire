@@ -3,6 +3,7 @@ import { config } from '../../config.js'
 import {
   type DbClient,
   advisoryLockModelNames,
+  assertCarrierTransactionAlive,
   boundCarrierTransactionIdleTimeout,
   pool,
   withTransaction,
@@ -53,6 +54,7 @@ import {
 import { enumerateHostModelReferences } from './hostModelReferences.js'
 import { validateHostSecretRef } from './hostSecrets.js'
 import {
+  HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS,
   type HostWriteWarning,
   createHostValidationDeps,
   hasActiveFixedModeChannel,
@@ -602,6 +604,30 @@ export function createAdminResourcesRouter(
   const oauthEncryptionKey = deriveOAuthEncryptionKey(config.oauthEncryptionKey)
   const oauthDb: DbClient = deps.oauthDb ?? { query: (text, values) => pool.query(text, values) }
 
+  // The channel list decides capping warnings and must finish before the model
+  // lock. A list inside the lock can outlive idle_in_transaction_session_timeout:
+  // Postgres drops the lock, a concurrent disable can commit, and the Host write
+  // would still go out. A failed or timed-out list is the same unchecked warning
+  // as before, and the write runs only while the carrier session is still alive.
+  function approvalCappingWarningsForHost(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string
+  ) {
+    return hostApprovalCappingWarnings({
+      incoming: hostSpec,
+      stored,
+      hostName,
+      hasActiveFixedModeChannel: name =>
+        hasActiveFixedModeChannel(
+          gateway,
+          config.communicationChannelsNamespace,
+          name,
+          AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
+        ),
+    })
+  }
+
   // Middleware: enforce namespace per resource type and audit any injection attempt.
   // Uses enforceNamespace() consistently with all other admin routers.
   router.use(RESOURCE_PATTERN, (req: Request, _res: Response, next: NextFunction) => {
@@ -811,6 +837,13 @@ export function createAdminResourcesRouter(
       if (plural === 'hosts' && body.spec) {
         const hostSpec = body.spec
         let created: unknown
+        // Before the lock. Create compares with the unset spec. A failed or
+        // timed-out list gives each capping change approval_channels_unchecked.
+        const cappingWarnings = await approvalCappingWarningsForHost(
+          hostSpec,
+          undefined,
+          body.metadata.name
+        )
         try {
           created = await withTransaction(async db => {
             // Bound idle-in-transaction tenancy first (the lock is held across the
@@ -833,25 +866,10 @@ export function createAdminResourcesRouter(
             // (spec issue → secretRef issue) is byte-identical to before.
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            // Telegram, Slack and Teams sessions run at allow_all: while one of
-            // those channels is active, a spec that would cap them is written
-            // with approval_ceiling_lowered, approval_policy_restricted or
-            // approval_channel_capped, one per change. Create compares with the
-            // unset spec. A failed channel list gives each change
-            // approval_channels_unchecked instead.
-            hostWarnings.push(
-              ...(await hostApprovalCappingWarnings({
-                incoming: hostSpec,
-                stored: undefined,
-                hostName: body.metadata.name,
-                hasActiveFixedModeChannel: hostName =>
-                  hasActiveFixedModeChannel(
-                    gateway,
-                    config.communicationChannelsNamespace,
-                    hostName
-                  ),
-              }))
-            )
+            hostWarnings.push(...cappingWarnings)
+            // The session can already be gone (idle timeout during the secret
+            // read). Do not dispatch the Host write after that.
+            await assertCarrierTransactionAlive(db)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
             // happens only after the CR is durable.
             return gateway.createResource(plural, body, ns, {
@@ -1085,6 +1103,14 @@ export function createAdminResourcesRouter(
         const storedHostSpec: Record<string, unknown> | undefined =
           recordValue(ratchetCurrent?.spec) ?? undefined
         let updated: unknown
+        // Before the lock, against the stored spec. Only a change for the worse
+        // gets a capping warning, so a Host already capped re-saves unchanged,
+        // with no warning and no channel list.
+        const cappingWarnings = await approvalCappingWarningsForHost(
+          hostSpec,
+          storedHostSpec,
+          req.params.name
+        )
         try {
           updated = await withTransaction(async db => {
             await boundCarrierTransactionIdleTimeout(db)
@@ -1106,24 +1132,8 @@ export function createAdminResourcesRouter(
             if (issue) throw new HostSpecInvalidError(issue)
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            // Same capping check as create, against the stored spec: only a
-            // change for the worse gets approval_ceiling_lowered,
-            // approval_policy_restricted, approval_channel_capped or
-            // approval_channels_unchecked, so a Host already capped re-saves
-            // unchanged, with no warning.
-            hostWarnings.push(
-              ...(await hostApprovalCappingWarnings({
-                incoming: hostSpec,
-                stored: storedHostSpec,
-                hostName: req.params.name,
-                hasActiveFixedModeChannel: hostName =>
-                  hasActiveFixedModeChannel(
-                    gateway,
-                    config.communicationChannelsNamespace,
-                    hostName
-                  ),
-              }))
-            )
+            hostWarnings.push(...cappingWarnings)
+            await assertCarrierTransactionAlive(db)
             return gateway.updateResource(plural, req.params.name, body, ns, {
               // The summary is computed from the read the write is
               // based on. Only a versioned PUT can change spec.approval (the

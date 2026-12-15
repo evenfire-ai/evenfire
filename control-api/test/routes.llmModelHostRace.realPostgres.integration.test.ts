@@ -90,16 +90,20 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
     pool: import('../src/db.js').DbClient
     createAllowedModel: typeof import('../src/services/llmAllowedModels.js').createAllowedModel
     MockGateway: typeof import('./mockGateway.js').MockGateway
+    idleTimeoutMs: number
   }
   let BarrierGatewayClass: new (ns?: string) => BarrierGatewayShape
 
   interface BarrierGatewayShape {
     blockHostCreate: boolean
     blockHostList: boolean
+    blockChannelList: boolean
     hostCreateEntered: ReturnType<typeof deferred>
     releaseHostCreate: ReturnType<typeof deferred>
     hostListEntered: ReturnType<typeof deferred>
     releaseHostList: ReturnType<typeof deferred>
+    channelListEntered: ReturnType<typeof deferred>
+    releaseChannelList: ReturnType<typeof deferred>
     listResource: (plural: string, ns?: string) => Promise<unknown[]>
   }
 
@@ -133,16 +137,20 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
       pool: dbMod.pool,
       createAllowedModel: allowlistMod.createAllowedModel,
       MockGateway,
+      idleTimeoutMs: dbMod.HOST_MODEL_WRITE_CARRIER_IDLE_TIMEOUT_MS,
     }
 
     // A gateway that can park Host create / Host list on a barrier the test drives.
     class BarrierGateway extends MockGateway {
       blockHostCreate = false
       blockHostList = false
+      blockChannelList = false
       hostCreateEntered = deferred()
       releaseHostCreate = deferred()
       hostListEntered = deferred()
       releaseHostList = deferred()
+      channelListEntered = deferred()
+      releaseChannelList = deferred()
 
       override async createResource(
         plural: Parameters<InstanceType<typeof MockGateway>['createResource']>[0],
@@ -160,6 +168,11 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
         plural: Parameters<InstanceType<typeof MockGateway>['listResource']>[0],
         namespace?: string
       ): Promise<unknown[]> {
+        if (plural === 'communicationchannels' && this.blockChannelList) {
+          this.channelListEntered.resolve()
+          await this.releaseChannelList.promise
+          throw new Error('communicationchannels list failed')
+        }
         if (plural === 'hosts' && this.blockHostList) {
           this.hostListEntered.resolve()
           await this.releaseHostList.promise
@@ -286,4 +299,38 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
     const hosts = await gateway.listResource('hosts', mod.config.hostsNamespace)
     expect(hosts).toHaveLength(0)
   }, 30_000)
+
+  it('a delayed failing channel list cannot leave a Host pointing at a model disabled during the wait', async () => {
+    const id = await seedEnabledModel()
+    const gateway = new BarrierGatewayClass()
+    gateway.blockChannelList = true
+    const app = mod.createApp(gateway)
+
+    const hostDone = request(app)
+      .post('/api/v1/admin/hosts')
+      .set('Cookie', COOKIE)
+      .send({
+        metadata: { name: 'race-host-channel' },
+        spec: {
+          model: { provider: PROVIDER, name: MODEL },
+          approval: { modeCeiling: 'manual' },
+        },
+      })
+    await gateway.channelListEntered.promise
+
+    const disableDone = request(app)
+      .put(`/api/v1/admin/llm-models/${id}`)
+      .set('Cookie', COOKIE)
+      .send({ enabled: false })
+
+    // Longer than the carrier idle timeout, so a list that still holds the
+    // model lock loses that lock before the list fails.
+    await new Promise(resolve => setTimeout(resolve, mod.idleTimeoutMs + 750))
+    gateway.releaseChannelList.resolve()
+    await Promise.all([hostDone, disableDone])
+
+    expect((await modelRow(id))?.enabled).toBe(false)
+    const hosts = await gateway.listResource('hosts', mod.config.hostsNamespace)
+    expect(hosts).toHaveLength(0)
+  }, 45_000)
 })
