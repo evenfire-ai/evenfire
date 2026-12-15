@@ -819,7 +819,9 @@ kubectl -n <namespace> patch host <name> --type=json \
 
 The `test` operation makes kubectl refuse the patch unless the stored block
 is still exactly `{}`, so it does not delete settings another writer has
-stored since. If the page showed the older-CRD message after a request
+stored since. Neither the page nor this command can tell an empty block
+another writer stored at the same moment from the button's own; removing
+that one leaves the agent as it was when you pressed the button. If the page showed the older-CRD message after a request
 that got no answer, reload it: control-api can still apply that request
 later and leave the empty block, and the page then shows the agent with
 approval settings of its own. Upgrade the CRD again, then set the ceiling.
