@@ -142,19 +142,16 @@ describe('POST /v1/runtime/provider-messages/authorize answer', () => {
       name: 'a sender whose account is not linked',
       error: new WorkflowBrokerRequestError(404, 'medium_account_not_found', 'not found'),
       body: '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}',
-      reason: 'unresolved',
     },
     {
       name: 'a linked sender without access to the channel',
       error: new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied'),
       body: '{"authorized":false,"reason":"unresolved","noticeReason":"missing_channel_grant"}',
-      reason: 'unresolved',
     },
     {
       name: 'a failed access check',
       error: new WorkflowBrokerRequestError(500, null, 'boom'),
       body: '{"authorized":false,"reason":"error"}',
-      reason: 'error',
     },
   ]
 
@@ -176,7 +173,7 @@ describe('POST /v1/runtime/provider-messages/authorize answer', () => {
 
     await expect(
       new RPCClient(baseUrl).authorizeProviderMessage(providerIdentity)
-    ).resolves.toMatchObject({ authorized: false, reason: refusal.reason })
+    ).resolves.toEqual(JSON.parse(refusal.body))
     expect(resolveProviderWorkflowCallerContext).toHaveBeenCalledTimes(1)
   })
 })
