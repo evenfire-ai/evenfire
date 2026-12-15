@@ -1229,7 +1229,10 @@ export const EMPTY_BLOCK_NO_VERSION_ERROR =
  *   that PUT writes, `{ modeCeiling: 'manual' }` (`isSwitchBlock`). A block
  *   that holds more is not the run's alone, so it is false: the card's base
  *   then keeps "no block", and its next Save stops at the inheritance check
- *   instead of passing over another writer's change (§6.9 step 3).
+ *   instead of passing over another writer's change (§6.9 step 3). When
+ *   another writer stored exactly `{ modeCeiling: 'manual' }` after the lost
+ *   answer, it is still true. That is harmless: the block is the one this run
+ *   writes, so the card's base takes nothing another writer changed.
  * - `already`: the run's read found the ceiling Manual, and no attempt of
  *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
