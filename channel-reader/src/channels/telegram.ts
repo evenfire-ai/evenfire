@@ -383,7 +383,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
       // Set up error handler
       bot.catch(err => {
-        console.error('[Telegram] Bot error:', err.message)
+        logCaughtError('error', 'telegram_bot_error', err)
       })
 
       // Await until long-polling setup succeeds (getMe + deleteWebhook + onStart). The

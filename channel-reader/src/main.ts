@@ -1907,10 +1907,7 @@ export class ChannelReader {
         try {
           await job()
         } catch (err) {
-          console.error(
-            `[Main] Unhandled error in conversation FIFO worker (${key}):`,
-            err instanceof Error ? err.message : err
-          )
+          logCaughtError('error', 'conversation_worker_failed', err, { conversationKey: key })
         }
       }
     } finally {
@@ -2205,10 +2202,7 @@ export class ChannelReader {
         handoff.providerReplyToMessageId || undefined
       )
     } catch (error) {
-      console.error(
-        '[Teams] Workflow result upload failed:',
-        error instanceof Error ? error.message : error
-      )
+      logCaughtError('error', 'teams_workflow_result_upload_failed', error)
       await adapter.sendMessage(
         handoff.providerConversationId,
         'Teams could not upload the workflow result file. Try the download again.',
@@ -3136,11 +3130,7 @@ export class ChannelReader {
       // Contain the failure HERE: this runs inside the per-message loop in
       // handleMessages, so an adapter that throws would abort the rest of the
       // batch over a notice that is best-effort by design.
-      console.warn(
-        `[Main] Could not send ${noticeName} notice to ${userId} in ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
+      logCaughtError('warn', 'sender_notice_failed', error, { noticeName, userId, channelId })
       return 'send_failed'
     }
   }

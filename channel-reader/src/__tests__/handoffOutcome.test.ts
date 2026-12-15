@@ -957,11 +957,18 @@ describe('jobs of one sender run in order', () => {
     expect(shown()).toEqual([TASK_RESPONSE, TASK_RESPONSE])
     expect(host.taskResultCount).toBe(2)
     const error = vi.mocked(console.error)
-    const workerLines = error.mock.calls.filter(call =>
-      String(call[0]).includes('Unhandled error in conversation FIFO worker')
-    )
+    // T-LOG-2: one structured worker line, with the job's error message.
+    const workerLines = error.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.startsWith('{'))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(line => line.msg === 'conversation_worker_failed')
     expect(workerLines).toHaveLength(1)
-    expect(workerLines[0]?.[1]).toBe('chat.update failed')
+    expect(workerLines[0]).toMatchObject({
+      level: 'error',
+      msg: 'conversation_worker_failed',
+      message: 'chat.update failed',
+    })
 
     // The repeated click was refused at accept, before the second chat
     // message's job ran, and no job logged it as a duplicate.

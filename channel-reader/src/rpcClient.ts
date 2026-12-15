@@ -513,7 +513,7 @@ export class RPCClient {
             },
           }
         }
-        console.error('[RPC] Attachment ingest network error:', error)
+        logCaughtError('error', 'attachment_ingest_network_error', error)
         return {
           ok: false,
           error: {

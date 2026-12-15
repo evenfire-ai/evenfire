@@ -1000,7 +1000,7 @@ describe('channel-reader inbound state model (X302, X305)', () => {
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -1726,7 +1726,7 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717)', () =>
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -2207,7 +2207,7 @@ describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
