@@ -1919,7 +1919,7 @@ export function offSwitchFallback(name: string, namespace: string | undefined): 
  * the read, `add` would replace the whole block, while the merge patch sets
  * only `modeCeiling` and keeps the rest.
  */
-export function offSwitchNoBlockFallback(name: string, namespace: string | undefined): string {
+function offSwitchNoBlockFallback(name: string, namespace: string | undefined): string {
   return `kubectl ${kubectlTarget(name, namespace)} ${CREATE_BLOCK_PATCH}`
 }
 
@@ -1933,7 +1933,7 @@ export function offSwitchNoBlockFallback(name: string, namespace: string | undef
  * reload first: when the agent shows no approval settings of its own, there
  * is nothing to remove.
  */
-export function offSwitchRemoveBlockFallback(name: string, namespace: string | undefined): string {
+function offSwitchRemoveBlockFallback(name: string, namespace: string | undefined): string {
   return `kubectl ${kubectlTarget(name, namespace)} ${REMOVE_BLOCK_PATCH}`
 }
 
@@ -1944,7 +1944,7 @@ export function offSwitchRemoveBlockFallback(name: string, namespace: string | u
  * (`offSwitchRemoveBlockFallback`). `kubectlTarget` keeps the name and
  * namespace to Kubernetes names, so the patch at the end tells them apart.
  */
-export type OffSwitchCommand = 'add_ceiling' | 'create_block' | 'remove_block'
+type OffSwitchCommand = 'add_ceiling' | 'create_block' | 'remove_block'
 
 export function offSwitchCommandOf(command: string): OffSwitchCommand {
   if (command.endsWith(` ${REMOVE_BLOCK_PATCH}`)) return 'remove_block'
