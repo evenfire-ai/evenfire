@@ -223,7 +223,7 @@ describe('FilePreviewPage in-place reload', () => {
     )
   })
 
-  it('remounts the body on a manual refresh', async () => {
+  it('refreshes the body in place on a manual refresh', async () => {
     const { pending } = stubGfs()
     const titlebar = document.createElement('div')
     document.body.appendChild(titlebar)
@@ -233,8 +233,7 @@ describe('FilePreviewPage in-place reload', () => {
 
     fireEvent.click(within(titlebar).getByRole('button', { name: 'Refresh' }))
 
-    expect(await screen.findByText('Loading preview…')).toBeTruthy()
-    expect(screen.queryByRole('heading', { name: 'Version 3', level: 1 })).toBeNull()
+    expect(screen.getByRole('heading', { name: 'Version 3', level: 1 })).toBeTruthy()
     await waitFor(() => expect(pending).toHaveLength(2))
     await act(async () => pending[1]!.resolve(await markdownDownload('# Version 4')))
     expect(await screen.findByRole('heading', { name: 'Version 4', level: 1 })).toBeTruthy()

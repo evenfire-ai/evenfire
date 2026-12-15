@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Spec 140 A6 scenario tests T-R1…T-R9: one per A3 row, against the real
+// Spec 140 A6 scenario tests T-R1…T-R9: one per render A3 row, against the real
 // MermaidDiagram + gfsMermaid adapter with only the `mermaid` module faked.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
@@ -69,7 +69,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('MermaidDiagram (spec 140 A3 rows)', () => {
+describe('MermaidDiagram (spec 140 render A3 rows)', () => {
   it('renders the diagram as an inert, explicitly sized image inside the diagram surface', async () => {
     const { container } = render(<MermaidDiagram source={A} />)
     // While rendering, the fence shows exactly as before (contract 2).
@@ -111,33 +111,11 @@ describe('MermaidDiagram (spec 140 A3 rows)', () => {
     })
   })
 
-  it('keeps Tab and Shift+Tab focus inside the fullscreen viewer', async () => {
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        observe() {}
-        disconnect() {}
-      }
-    )
+  it('exposes the ready diagram through a named keyboard-operable preview opener', async () => {
     const { getByRole } = render(<MermaidDiagram source={A} />)
     await flush()
 
-    fireEvent.click(getByRole('button', { name: 'Open Mermaid diagram fullscreen' }))
-    const dialog = getByRole('dialog')
-    const focusable = Array.from(
-      dialog.querySelectorAll<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
-      )
-    )
-    const first = focusable[0]!
-    const last = focusable[focusable.length - 1]!
-
-    expect(document.activeElement).toBe(getByRole('button', { name: 'Close diagram preview' }))
-    first.focus()
-    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true })
-    expect(document.activeElement).toBe(last)
-    fireEvent.keyDown(last, { key: 'Tab' })
-    expect(document.activeElement).toBe(first)
+    expect(getByRole('button', { name: 'Open Mermaid diagram preview' })).toBeTruthy()
   })
 
   it('T-R1: a source change while Mermaid loads renders only the new source', async () => {

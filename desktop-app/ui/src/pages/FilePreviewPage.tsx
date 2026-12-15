@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Button, EmptyState, PermissionStatusIndicator, StatusBanner } from '@components/Common'
 import { GfsImagePreviewBody } from '@components/GfsImagePreview'
@@ -79,6 +79,7 @@ export function FilePreviewPage({
   const queryClient = useQueryClient()
   const ctrl = useGfsBrowserController()
   const [reloadToken, setReloadToken] = useState(0)
+  const [manualRefreshToken, setManualRefreshToken] = useState(0)
   const [denied, setDenied] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [copyContentReady, setCopyContentReady] = useState(false)
@@ -93,6 +94,7 @@ export function FilePreviewPage({
     sessionScope: ctrl.sessionScope,
     sessionGeneration: ctrl.sessionGeneration,
   }
+  const bodyKey = JSON.stringify([gfsUri, ctrl.sessionScope, ctrl.sessionGeneration, reloadToken])
   const capturedSessionScope = ctrl.sessionScope
   const capturedSessionGeneration = ctrl.sessionGeneration
   const handlePreviewAuthorityFailure = useCallback(
@@ -134,10 +136,16 @@ export function FilePreviewPage({
     if (accessRevoked) setReloadToken(token => token + 1)
   }, [accessRevoked])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     refreshRequestRef.current += 1
     setRefreshing(false)
-  }, [capturedSessionGeneration, capturedSessionScope, gfsUri])
+    copyContentRef.current = null
+    setCopyContentReady(false)
+    return () => {
+      refreshRequestRef.current += 1
+      copyContentRef.current = null
+    }
+  }, [bodyKey])
 
   const handleDownloadError = useCallback(
     (error: unknown) => {
@@ -170,6 +178,7 @@ export function FilePreviewPage({
     try {
       await window.clerum.gfs.resolve(gfsUri)
       if (
+        refreshRequestRef.current !== requestId ||
         !isGfsSessionAuthorityCurrent(
           scope,
           generation,
@@ -179,11 +188,12 @@ export function FilePreviewPage({
       )
         return
       setDenied(null)
-      setReloadToken(token => token + 1)
+      setManualRefreshToken(token => token + 1)
       pushToast?.('EvenDrive refreshed', 'success')
     } catch (error) {
       const message = toMessage(error)
       if (
+        refreshRequestRef.current !== requestId ||
         !isGfsSessionAuthorityCurrent(
           scope,
           generation,
@@ -343,7 +353,6 @@ export function FilePreviewPage({
   // (fail-closed); an unavailable verdict needs no key of its own, because the
   // empty state below replaces the body and unmounts it. A newer server version
   // only changes `contentVersion`, which the body re-downloads in place.
-  const bodyKey = `${gfsUri}:${reloadToken}`
   const permissionLabel = previewResourceActions.pendingPermissionLabel
   const permissionProgress = (
     <PermissionStatusIndicator active={permissionLabel !== null} label={permissionLabel ?? ''} />
@@ -408,6 +417,7 @@ export function FilePreviewPage({
                   key={bodyKey}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
+                  manualRefreshToken={manualRefreshToken}
                   fileName={fileName}
                   gfsUri={gfsUri}
                   onDownloadError={handleDownloadError}

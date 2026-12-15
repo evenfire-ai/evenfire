@@ -16411,11 +16411,7 @@ pre {
   background: transparent;
 }
 
-.da-gfs-markdown-preview-dialog__body:has(.da-gfs-mermaid-viewer) {
-  overflow: hidden;
-}
-
-.da-gfs-mermaid-viewer__dialog {
+.da-gfs-mermaid-viewer__region {
   min-width: 0;
   min-height: 0;
   display: grid;
@@ -16530,6 +16526,11 @@ pre {
   background: var(--diagram-surface);
   cursor: auto;
   user-select: none;
+}
+
+.da-gfs-mermaid-viewer__viewport:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.85);
+  outline-offset: -2px;
 }
 
 .da-gfs-mermaid-viewer__viewport.is-zoomed {

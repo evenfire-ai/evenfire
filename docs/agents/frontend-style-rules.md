@@ -84,11 +84,18 @@ during that live render are bounded by the renderer CSP and, for `file:` URLs
 that name a host (UNC/SMB on Windows), by the Desktop main-process file-host
 request guard, which is the control. A locked Mermaid configuration
 (`securityLevel: 'strict'`, `htmlLabels: false`, theme/CSS/font keys in
-`secure`) and a gate that never renders a fence carrying its own settings
-(`%%{…}%%` directive or front matter) are defence in depth. A gated fence, or
-one that cannot render, stays the `pre` > `code` source with a note. The Control UI preview is
-unchanged. The behavior is covered by the GfsMarkdownPreview test suites in both
-applications. This exception is scoped to these preview components only.
+`secure`) and a conservative gate for `%%{`, `}%%`, or front matter are defence
+in depth; marker text in a label can also be refused. A gated fence, or one
+that cannot render, stays the `pre` > `code` source with a note. The Desktop
+preview has one viewer per accepted Markdown document: a named, programmatically
+focusable nonmodal region portaled inside its preview pane. While open, only the
+covered `.da-gfs-preview-content` subtree is inert; normal Tab order continues
+across the application, viewer keys are handled only inside the region, and
+explicit close restores focus to its opener when it remains usable and focus
+stayed with the viewer. Other application controls and dialog semantics are
+unchanged. The Control UI preview is unchanged. The behavior is covered by the
+GfsMarkdownPreview test suites in both applications. This exception is scoped
+to these preview components only.
 
 ## Types, constants, and imports
 

@@ -12,6 +12,8 @@ export type GfsMarkdownPreviewBodyProps = {
    * re-downloads in place, keeping the current content until the new one lands.
    */
   contentVersion?: number
+  /** Bumped for a user requested refresh while retaining accepted content. */
+  manualRefreshToken?: number
   fileName: string
   gfsUri: string
   onDownloadError?: (error: unknown) => void
@@ -27,6 +29,15 @@ export type GfsMarkdownPreviewBodyProps = {
 export type GfsMermaidDiagramProps = {
   /** Text of the fence, exactly as it appears inside `pre > code`. */
   source: string
+  onOpenViewer?: (source: string, image: HTMLImageElement, opener: HTMLButtonElement) => void
+}
+
+export type GfsMermaidViewerSelection = {
+  source: string
+  src: string
+  opener: HTMLButtonElement
+  covered: HTMLElement
+  pane: HTMLElement
 }
 
 /**

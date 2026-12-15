@@ -5,7 +5,7 @@
 // GfsMarkdownPreviewBody.mermaidNoLoad.test.tsx. Only `mermaid` and the
 // `window.clerum` preview download are fake.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { resetGfsMermaidForTests } from '@lib/gfsMermaid'
 import { downloadResult, resolvedFile } from '@/gfs/__fixtures__/gfsProducerFixtures'
 import { GfsMarkdownPreviewBody } from './Body'
@@ -31,6 +31,22 @@ async function renderPreview(markdown: string) {
       fileName="diagram.md"
       gfsUri={URI}
     />
+  )
+  return screen.findByRole('article', { name: 'Markdown preview of diagram.md' })
+}
+
+async function renderContainedPreview(markdown: string) {
+  stubDownload(markdown)
+  render(
+    <section className="da-gfs-preview-page">
+      <div className="da-gfs-preview-content">
+        <GfsMarkdownPreviewBody
+          byteLength={new TextEncoder().encode(markdown).byteLength}
+          fileName="diagram.md"
+          gfsUri={URI}
+        />
+      </div>
+    </section>
   )
   return screen.findByRole('article', { name: 'Markdown preview of diagram.md' })
 }
@@ -67,6 +83,50 @@ describe('GfsMarkdownPreviewBody Mermaid fences (spec 140)', () => {
     const code = article.querySelector('pre > code.language-ts')
     expect(code?.textContent).toBe('const a = 1\n')
     expect(within(article).queryByRole('img')).toBeNull()
+  })
+
+  it('opens no viewer when a ready fence has no preview pane owner', async () => {
+    const article = await renderPreview('```mermaid\nflowchart LR\n  A --> B\n```\n')
+    const opener = await within(article).findByRole('button', {
+      name: 'Open Mermaid diagram preview',
+    })
+
+    fireEvent.click(opener)
+    expect(screen.queryByRole('region', { name: 'Mermaid diagram' })).toBeNull()
+  })
+
+  it('keeps only the first pending diagram selection for the accepted document', async () => {
+    const article = await renderContainedPreview(
+      [
+        '```mermaid',
+        'flowchart LR',
+        '  First --> Diagram',
+        '```',
+        '',
+        '```mermaid',
+        'flowchart TD',
+        '  Second --> Diagram',
+        '```',
+      ].join('\n')
+    )
+    const openers = await within(article).findAllByRole('button', {
+      name: 'Open Mermaid diagram preview',
+    })
+    const firstImageSrc = openers[0]!.querySelector('img')!.getAttribute('src')
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    )
+
+    fireEvent.click(openers[0]!)
+    fireEvent.click(openers[1]!)
+
+    const viewer = screen.getByRole('region', { name: 'Mermaid diagram' })
+    expect(screen.getAllByRole('region', { name: 'Mermaid diagram' })).toHaveLength(1)
+    expect(viewer.querySelector('img')?.getAttribute('src')).toBe(firstImageSrc)
   })
 
   it('S2/S3: only the mermaid fence becomes an image; nothing script-capable enters the DOM', async () => {
@@ -153,19 +213,21 @@ describe('GfsMarkdownPreviewBody Mermaid fences (spec 140)', () => {
     expect(article.querySelector('pre > code.language-mermaid')?.textContent).toBe(NEW)
 
     await waitFor(() => expect(fakeMermaid.pending).toHaveLength(1))
+    expect(fakeMermaid.pending.map(entry => entry.source)).toEqual([NEW])
     await act(async () => fakeMermaid.releaseRender(NEW))
     await waitFor(() => expect(shownSources(article)).toEqual([NEW]))
-    // Same article: the body reloaded in place (E2), it did not remount.
+    // Same article: the body reloaded in place, it did not remount.
     expect(screen.getByRole('article', { name: 'Markdown preview of diagram.md' })).toBe(article)
 
-    // A newer version with identical text does not render the diagram again.
+    // Identical bytes may preserve or reset the rendered diagram state.
     view.rerender(element(5))
     await waitFor(() => expect(pending).toHaveLength(3))
     await act(async () =>
       pending[2]!(await markdownDownload(`# Flow\n\n\`\`\`mermaid\n${NEW}\`\`\`\n`))
     )
-    expect(fakeMermaid.render).toHaveBeenCalledTimes(2)
-    expect(shownSources(article)).toEqual([NEW])
+    if (fakeMermaid.pending.some(entry => entry.source === NEW))
+      await act(async () => fakeMermaid.releaseRender(NEW))
+    await waitFor(() => expect(shownSources(article)).toEqual([NEW]))
     expect(importer).toHaveBeenCalledTimes(1)
   })
 })

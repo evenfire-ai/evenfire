@@ -123,7 +123,19 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
 
       const article = page.getByRole('article', { name: 'Markdown preview of diagram.md' })
       const images = article.getByRole('img', { name: 'Mermaid diagram' })
-      await expect.poll(() => images.count(), { timeout: 30_000 }).toBe(2)
+      await page.waitForTimeout(1_000)
+      const initialCount = await images.count()
+      if (initialCount !== 2)
+        throw new Error(
+          JSON.stringify({
+            body: await page.locator('#root').innerText(),
+            html: await page.locator('#root').innerHTML(),
+            pageErrors,
+            csp: await page.evaluate(
+              () => (window as unknown as { __cspViolations: string[] }).__cspViolations
+            ),
+          })
+        )
       await article.getByText('Diagram could not be rendered.').waitFor()
 
       const shown = await images.evaluateAll(elements =>
@@ -177,6 +189,226 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
         )
       ).toEqual([])
       expect(pageErrors).toEqual([])
+
+      await page.evaluate(() => {
+        const pane = document.querySelector<HTMLElement>('.da-gfs-preview-page')!
+        pane.style.position = 'fixed'
+        pane.style.left = '320px'
+        pane.style.top = '12px'
+        pane.style.width = '280px'
+        pane.style.height = '220px'
+        pane.style.flex = 'none'
+        const scroller = document.querySelector<HTMLElement>(
+          '.da-gfs-markdown-preview-dialog__body'
+        )!
+        scroller.scrollTop = scroller.scrollHeight
+      })
+      const pane = page.locator('.da-gfs-preview-page')
+      const paneBounds = await pane.boundingBox()
+      if (!paneBounds) throw new Error('preview pane has no browser bounds')
+      const scroller = page.locator('.da-gfs-markdown-preview-dialog__body')
+      const retainedScroll = await scroller.evaluate(element => element.scrollTop)
+      expect(retainedScroll).toBeGreaterThan(0)
+
+      const openers = article.getByRole('button', { name: 'Open Mermaid diagram preview' })
+      await openers.first().scrollIntoViewIfNeeded()
+      await openers.first().click()
+      const articleScrollBeforeViewer = await scroller.evaluate(element => element.scrollTop)
+      const viewer = page.getByRole('region', { name: 'Mermaid diagram' })
+      const closeButton = page.getByRole('button', { name: 'Close diagram preview' })
+      await viewer.waitFor()
+      expect(await closeButton.evaluate(element => document.activeElement === element)).toBe(true)
+      expect(await viewer.getAttribute('aria-modal')).toBeNull()
+      const viewerBounds = await page.locator('.da-gfs-mermaid-viewer').boundingBox()
+      const paneInnerBounds = await pane.evaluate(element => {
+        const node = element as HTMLElement
+        const rect = node.getBoundingClientRect()
+        return {
+          x: rect.x + node.clientLeft,
+          y: rect.y + node.clientTop,
+          width: node.clientWidth,
+          height: node.clientHeight,
+        }
+      })
+      expect(viewerBounds).toEqual(paneInnerBounds)
+      expect(
+        await page
+          .locator('.da-gfs-preview-content')
+          .evaluate(element => (element as HTMLElement).inert)
+      ).toBe(true)
+      const lateControl = await page.evaluate(() => {
+        const button = document.createElement('button')
+        button.textContent = 'Late preview control'
+        document.querySelector('.da-gfs-preview-content')!.append(button)
+        button.focus()
+        return {
+          inertOwner:
+            button.closest('.da-gfs-preview-content') ===
+            document.querySelector('.da-gfs-preview-content'),
+          focused: document.activeElement === button,
+        }
+      })
+      expect(lateControl).toEqual({ inertOwner: true, focused: false })
+
+      const outsideButton = page.getByRole('button', { name: 'Application action' })
+      await page.keyboard.press('Tab')
+      expect(
+        await page.evaluate(() =>
+          (document.activeElement as HTMLElement | null)?.getAttribute('aria-label')
+        )
+      ).toBe(
+        'Diagram canvas. Scroll to move around the diagram, hold Shift while scrolling for horizontal movement, and drag to pan.'
+      )
+      await page.keyboard.press('Tab')
+      expect(
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.outerHTML)
+      ).toContain('app-outside')
+      await page.keyboard.press('Shift+Tab')
+      expect(
+        await page.evaluate(() =>
+          (document.activeElement as HTMLElement | null)?.getAttribute('aria-label')
+        )
+      ).toBe(
+        'Diagram canvas. Scroll to move around the diagram, hold Shift while scrolling for horizontal movement, and drag to pan.'
+      )
+      await page.keyboard.press('Shift+Tab')
+      expect(await closeButton.evaluate(element => document.activeElement === element)).toBe(true)
+      await outsideButton.click()
+      expect(await page.evaluate(() => window.__outsideControlClicks)).toBe(1)
+      const outsideInput = page.getByRole('textbox', { name: 'Application text field' })
+      await outsideInput.fill('')
+      await outsideInput.pressSequentially('-+0')
+      expect(await outsideInput.inputValue()).toBe('-+0')
+      await outsideInput.press('Escape')
+      await viewer.waitFor()
+      await closeButton.evaluate(element => (element as HTMLButtonElement).click())
+      await expect.poll(() => viewer.count()).toBe(0)
+      expect(await outsideInput.evaluate(element => document.activeElement === element)).toBe(true)
+      await openers.first().click()
+      await viewer.waitFor()
+
+      await page.getByRole('button', { name: '100%' }).click()
+      const zoomSlider = page.getByRole('slider', { name: 'Diagram zoom level' })
+      await expect.poll(() => zoomSlider.getAttribute('aria-valuetext')).toBe('100%')
+      const zoomIn = page.getByRole('button', { name: 'Zoom in' })
+      for (let index = 0; index < 6 && !(await zoomIn.isDisabled()); index += 1)
+        await zoomIn.click()
+      const viewport = page.getByRole('region', { name: /Diagram canvas/ })
+      const canPan = await viewport.evaluate(element => {
+        const node = element as HTMLElement
+        return node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight
+      })
+      expect(canPan).toBe(true)
+      const viewportBounds = await viewport.boundingBox()
+      if (!viewportBounds) throw new Error('diagram canvas has no browser bounds')
+      await page.mouse.move(viewportBounds.x + 250, viewportBounds.y + 150)
+      await page.mouse.down()
+      await page.mouse.move(viewportBounds.x + 80, viewportBounds.y + 100)
+      await page.mouse.up()
+      const moved = await viewport.evaluate(element => {
+        const node = element as HTMLElement
+        return node.scrollLeft > 0 || node.scrollTop > 0
+      })
+      expect(moved).toBe(true)
+      await page.keyboard.press('Escape')
+      await expect.poll(() => viewer.count()).toBe(0)
+      await page.mouse.up()
+      await openers.first().click()
+      await viewer.waitFor()
+      expect(
+        await page
+          .locator('.da-gfs-mermaid-viewer__viewport')
+          .evaluate(element => element.classList.contains('is-dragging'))
+      ).toBe(false)
+
+      await page.getByRole('button', { name: 'Fit' }).click()
+      await zoomSlider.focus()
+      const focusedSliderBeforeResize = await page.evaluate(() =>
+        document.activeElement?.getAttribute('aria-label')
+      )
+      await page.locator('.da-gfs-mermaid-viewer__viewport img').dispatchEvent('load')
+      expect(await scroller.evaluate(element => element.scrollTop)).toBe(articleScrollBeforeViewer)
+      await page.setViewportSize({ width: 1100, height: 760 })
+      await page.waitForTimeout(50)
+      expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe(
+        focusedSliderBeforeResize
+      )
+      await page.setViewportSize({ width: 1280, height: 900 })
+      await page.waitForTimeout(50)
+
+      const firstOpener = openers.first()
+      await closeButton.focus()
+      expect(await closeButton.evaluate(element => document.activeElement === element)).toBe(true)
+      await closeButton.click()
+      const restoredFocus = await firstOpener.evaluate(element => ({
+        focused: document.activeElement === element,
+        connected: element.isConnected,
+        inert: element.closest('[inert]') !== null,
+      }))
+      expect(restoredFocus).toEqual({
+        focused: true,
+        connected: true,
+        inert: false,
+      })
+      expect(await viewer.count()).toBe(0)
+
+      await firstOpener.click()
+      await viewer.waitFor()
+      const reopenedViewport = page.getByRole('region', { name: /Diagram canvas/ })
+      await page.getByRole('button', { name: '100%' }).click()
+      const reopenedZoomIn = page.getByRole('button', { name: 'Zoom in' })
+      for (let index = 0; index < 6 && !(await reopenedZoomIn.isDisabled()); index += 1)
+        await reopenedZoomIn.click()
+      await page.evaluate(() => {
+        const original = HTMLElement.prototype.setPointerCapture
+        Object.defineProperty(window, '__originalSetPointerCapture', { value: original })
+        HTMLElement.prototype.setPointerCapture = () => {
+          throw new DOMException('Capture failed', 'NotFoundError')
+        }
+      })
+      const failedCaptureBounds = await reopenedViewport.boundingBox()
+      if (!failedCaptureBounds) throw new Error('diagram canvas has no browser bounds')
+      await page.mouse.move(failedCaptureBounds.x + 30, failedCaptureBounds.y + 30)
+      await page.mouse.down()
+      expect(
+        await reopenedViewport.evaluate(element => element.classList.contains('is-dragging'))
+      ).toBe(false)
+      await page.mouse.up()
+      await page.evaluate(() => {
+        HTMLElement.prototype.setPointerCapture = (
+          window as unknown as {
+            __originalSetPointerCapture: typeof HTMLElement.prototype.setPointerCapture
+          }
+        ).__originalSetPointerCapture
+      })
+      await page.getByRole('button', { name: 'Close diagram preview' }).click()
+      await expect.poll(() => viewer.count()).toBe(0)
+
+      await firstOpener.click()
+      await viewer.waitFor()
+      const replacement = [
+        '# Replacement',
+        '',
+        '\`\`\`mermaid',
+        'flowchart TD',
+        '  New --> Document',
+        '\`\`\`',
+      ].join('\n')
+      await page.evaluate(markdown => window.__replaceGfsMarkdownPreview?.(markdown), replacement)
+      await expect.poll(() => article.getByRole('img', { name: 'Mermaid diagram' }).count()).toBe(1)
+      await expect.poll(() => viewer.count()).toBe(0)
+      expect(await article.locator('pre > code.language-mermaid').count()).toBe(0)
+
+      const nativeLimitSource = 'x'.repeat(50_001)
+      const nativeLimitMessage = await page.evaluate(async source => {
+        const uri = await window.__gfsMermaidRenderToDataUri?.(source)
+        if (!uri?.startsWith('data:image/svg+xml;charset=utf-8,')) return null
+        const markup = decodeURIComponent(uri.slice('data:image/svg+xml;charset=utf-8,'.length))
+        return new DOMParser().parseFromString(markup, 'image/svg+xml').documentElement.textContent
+      }, nativeLimitSource)
+      expect(nativeLimitMessage?.replace(/\s+/g, '').toLowerCase()).toContain(
+        'maximumtextsizeindiagramexceeded'
+      )
     } finally {
       await browser?.close()
       await vite.close()
