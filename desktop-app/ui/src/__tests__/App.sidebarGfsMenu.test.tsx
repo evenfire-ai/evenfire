@@ -465,7 +465,7 @@ describe('App sidebar GFS resource menu', () => {
     fireEvent.change(editor, { target: { value: 'accepted editor draft' } })
     expect(editor.value).toBe('accepted editor draft')
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
-    expect(screen.getByRole('button', { name: 'Reload' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /^Reload$/ })).toBeNull()
     editor.focus()
     editor.setSelectionRange(2, 9)
     fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
@@ -571,7 +571,7 @@ describe('App sidebar GFS resource menu', () => {
     fireEvent.change(editor, { target: { value: 'accepted editor draft' } })
     expect(editor.value).toBe('accepted editor draft')
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
-    expect(screen.getByRole('button', { name: 'Reload' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /^Reload$/ })).toBeNull()
     fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
     await waitFor(() => expect(editor.isConnected).toBe(false))
     act(() => {
@@ -600,7 +600,7 @@ describe('App sidebar GFS resource menu', () => {
         finishReload = resolve
       })
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    act(() => expect(admitted!.value.reader.startReload()).toBe('started'))
     await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
     fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
     await waitFor(() => expect(returned.isConnected).toBe(false))
@@ -672,7 +672,19 @@ describe('App sidebar GFS resource menu', () => {
       fireEvent.change(editor, { target: { value: 'accepted draft' } })
       expect(editor.value).toBe('accepted draft')
       invalidContent = true
-      fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+      const watchOwner = editorDocumentOwner(document)
+      const watchWorkspace = watchOwner.getWorkspace()!
+      const readRequest = producer.bridge.editorRead.mock.calls[0]![0]
+      const watchedEntry = watchWorkspace.registry.getById(
+        readRequest.workspace.workspaceIncarnation,
+        readRequest.entryIncarnation
+      )
+      if (!watchedEntry) throw new Error('expected the active editor entry')
+      act(() => {
+        expect(
+          watchOwner.deliverWatch(watchedEntry.workspaceId, watchedEntry.id, watchedEntry.key, 1)
+        ).toBe(true)
+      })
       await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
       await waitFor(() => expect(editor.value).toBe('accepted draft'))
       expect(editor.readOnly).toBe(true)

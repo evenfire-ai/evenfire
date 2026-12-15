@@ -117,6 +117,7 @@ export function EditorWorkspacePage({
   const sourceRestriction = reader.sourceRestrictionState()
   const markdown = /\.(?:md|markdown)$/i.test(name)
   const [previewing, setPreviewing] = useState(false)
+  const [requestedObservation, setRequestedObservation] = useState(false)
   const [commandIssue, setCommandIssue] = useState(false)
   const [capabilitiesReady, setCapabilitiesReady] = useState(false)
   const [dismissedConflict, setDismissedConflict] = useState<{
@@ -131,6 +132,7 @@ export function EditorWorkspacePage({
     interactionRevision.current += 1
   }
   const textarea = useRef<HTMLTextAreaElement | null>(null)
+  const previewEditButton = useRef<HTMLButtonElement | null>(null)
   const conflictDialog = useRef<HTMLElement | null>(null)
   const acceptedNativeInput = useRef<{
     text: string
@@ -354,6 +356,11 @@ export function EditorWorkspacePage({
     if (conflictDecisionOpen || sourceRestriction !== null) setPreviewing(false)
   }, [conflictDecisionOpen, sourceRestriction])
 
+  const readStatus = reader.status()
+  useLayoutEffect(() => {
+    if (requestedObservation && readStatus !== 'loading') setRequestedObservation(false)
+  }, [requestedObservation, readStatus])
+
   if (!visible || projection.kind !== 'visible' || view.kind !== 'visible') {
     return (
       <section
@@ -563,6 +570,41 @@ export function EditorWorkspacePage({
     advanceInteraction()
     setPreviewing(false)
   }
+  const needsRetry = () => reader.status() === 'retryable' || reader.status() === 'inconclusive'
+  const canRequestObservation = () =>
+    isCurrent() &&
+    !hasCloseDecisionHold?.() &&
+    !reader.hasActiveSave() &&
+    !reader.captureComposition() &&
+    reader.status() !== 'loading'
+  const retryObservation = () => {
+    const eligible = () =>
+      canRequestObservation() && !reader.hasConflictDecisionOpen() && needsRetry()
+    if (!eligible()) return
+    const focusTarget = textarea.current ?? previewEditButton.current
+    focusTarget?.focus()
+    if (!eligible()) return
+    setRequestedObservation(true)
+    retry()
+  }
+  const observationAnnouncement = (
+    <p className="visually-hidden" role="status">
+      {requestedObservation && readStatus === 'loading' ? 'Checking the current file version…' : ''}
+    </p>
+  )
+  const retryAction = !conflictDecisionOpen && needsRetry() && (
+    <div>
+      <Button
+        color="neutral"
+        variant="outline"
+        size="sm"
+        onClick={retryObservation}
+        disabled={!canRequestObservation()}
+      >
+        Retry
+      </Button>
+    </div>
+  )
   const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     const inConflictDialog = Boolean(
       event.target instanceof Element && event.target.closest('[data-conflict-decision]')
@@ -625,7 +667,13 @@ export function EditorWorkspacePage({
         <header className="editor-header">
           <h2 title={name}>{name}</h2>
           <div className="editor-header-actions">
-            <Button onClick={editSource} color="neutral" variant="outline" size="sm">
+            <Button
+              ref={previewEditButton}
+              onClick={editSource}
+              color="neutral"
+              variant="outline"
+              size="sm"
+            >
               Edit
             </Button>
             {saveAction}
@@ -649,6 +697,8 @@ export function EditorWorkspacePage({
           </p>
         )}
         {saveResult && <p role="status">{saveMessage(saveResult)}</p>}
+        {retryAction}
+        {observationAnnouncement}
       </section>
     )
   }
@@ -687,15 +737,6 @@ export function EditorWorkspacePage({
                 Preview
               </Button>
             )}
-            <Button
-              onClick={retry}
-              color="neutral"
-              variant="outline"
-              size="sm"
-              disabled={!isCurrent() || reader.hasActiveSave() || conflictDecisionOpen}
-            >
-              Reload
-            </Button>
             {saveAction}
           </div>
         </header>
@@ -751,6 +792,8 @@ export function EditorWorkspacePage({
           </p>
         )}
         {sourceRestriction && <p role="status">{sourceRestrictionMessage(sourceRestriction)}</p>}
+        {retryAction}
+        {observationAnnouncement}
         {compositionOutstanding && !composition.current && (
           <p role="status">
             An earlier text composition is still being retained. Use Close Editor to abandon it

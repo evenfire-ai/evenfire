@@ -24,7 +24,6 @@ export function EditorLoadingSkeleton({ name }: { name: string }) {
         {/* The hidden labels keep the same wrapping as the loaded controls. */}
         <div className="editor-header-actions">
           {markdown && <span className="ui-button ui-button--sm">Preview</span>}
-          <span className="ui-button ui-button--sm">Reload</span>
           <span className="ui-button ui-button--sm">Save</span>
         </div>
       </div>

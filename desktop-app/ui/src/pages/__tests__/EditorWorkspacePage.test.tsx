@@ -479,7 +479,7 @@ it('edits source through the Markdown editor, previews the accepted draft, and c
       within(editHeader)
         .getAllByRole('button')
         .map(button => button.textContent)
-    ).toEqual(['Preview', 'Reload', 'Save'])
+    ).toEqual(['Preview', 'Save'])
     const formatting = await screen.findByRole('group', { name: 'Markdown formatting' })
     expect(editHeader.nextElementSibling).toBe(formatting)
     expect(within(formatting).getAllByRole('button')).toHaveLength(20)
@@ -634,7 +634,9 @@ it('retains accepted text, disables ordinary editing and exposes an explicit rec
       text: 'accepted work',
       revision: 1,
     })
-    expect((screen.getByRole('button', { name: 'Bold' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((await screen.findByRole<HTMLButtonElement>('button', { name: 'Bold' })).disabled).toBe(
+      true
+    )
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
     const recovery = screen.getByRole('button', {
       name: 'Attempt Save (may modify file)',
@@ -723,7 +725,7 @@ it('restores a same-turn rejected textarea mutation before recovery can re-enabl
       within(header)
         .getAllByRole('button')
         .map(button => button.textContent)
-    ).toEqual(['Reload', 'Save'])
+    ).toEqual(['Save'])
     expect(screen.queryByRole('group', { name: 'Markdown formatting' })).toBeNull()
     input.setSelectionRange(3, 3)
     fireEvent.select(input)
@@ -879,7 +881,9 @@ it('keeps a concealed composition inert after fresh proof until deliberate aband
     expect((screen.getByRole('button', { name: 'Preview' }) as HTMLButtonElement).disabled).toBe(
       true
     )
-    expect((screen.getByRole('button', { name: 'Bold' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((await screen.findByRole<HTMLButtonElement>('button', { name: 'Bold' })).disabled).toBe(
+      true
+    )
     fireEvent.keyDown(recoveredTextarea, { key: 'b', ctrlKey: true })
     fireEvent.change(recoveredTextarea, {
       target: { value: 'accepted draft stale' },
@@ -1500,7 +1504,7 @@ it('shows the exact current server content before offering Continue or Reload af
     expect(background.getAttribute('aria-hidden')).toBe('true')
     const backgroundButtons = Array.from(background.querySelectorAll('button'))
     expect(backgroundButtons.every(button => button.disabled)).toBe(true)
-    fireEvent.click(backgroundButtons.find(button => button.textContent === 'Reload')!)
+    expect(backgroundButtons.some(button => button.textContent === 'Reload')).toBe(false)
     fireEvent.click(backgroundButtons.find(button => button.textContent === 'Preview')!)
     expect(retry).not.toHaveBeenCalled()
     expect(screen.getByRole('dialog', { name: 'Resolve file change' })).toBe(dialog)
@@ -1970,7 +1974,7 @@ it.each([
       const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
       fireEvent.change(editor, { target: { value: 'accepted draft' } })
       expect(editor.value).toBe('accepted draft')
-      fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+      act(() => expect(reader.deliver(1)).toBe(true))
       await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
       const restriction = reader.sourceRestrictionState()!
       expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
@@ -2307,7 +2311,7 @@ it('R7 readiness: restriction clearing restores accepted input', async () => {
     const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
     fireEvent.change(editor, { target: { value: 'accepted draft' } })
     expect(editor.value).toBe('accepted draft')
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    act(() => expect(reader.deliver(1)).toBe(true))
     await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
     const restriction = reader.sourceRestrictionState()!
     expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
@@ -2420,7 +2424,7 @@ it('R7 readiness: source clearing does not bypass a write restriction', async ()
     const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
     fireEvent.change(editor, { target: { value: 'accepted draft' } })
     expect(editor.value).toBe('accepted draft')
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    act(() => expect(reader.deliver(1)).toBe(true))
     await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
     const restriction = reader.sourceRestrictionState()!
     expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
