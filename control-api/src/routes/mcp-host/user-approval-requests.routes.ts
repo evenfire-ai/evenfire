@@ -9,7 +9,6 @@ import {
 } from '../../middleware/rateLimitMiddleware.js'
 import {
   createCommunicationChannelOwnerCache,
-  readCommunicationChannelOrNull,
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
@@ -1167,25 +1166,20 @@ export function createUserApprovalRequestsRoutes(
           const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
           if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
-          const [refNamespace, refName] = communicationChannelRef.split('/')
-          if (!refNamespace || !refName) {
-            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
-          }
 
           // A code is confirmed only through the Host that owns its channel.
-          const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
-            gateway,
-            channelNamespace: refNamespace,
-            channelName: refName,
-          })
-          if (!channel) {
+          const owner = await readCommunicationChannelOwner({ gateway, communicationChannelRef })
+          if (owner.kind === 'malformed') {
+            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
+          }
+          if (owner.kind === 'not_found') {
             return res.status(404).json({ ok: false, error: 'communication_channel_not_found' })
           }
-          const ownerHost =
-            typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
-          if (!ownerHost || !caller.claims.hostRefs.includes(ownerHost)) {
+          if (owner.kind === 'no_owner' || !caller.claims.hostRefs.includes(owner.owner)) {
             return res.status(403).json({ ok: false, error: 'channel_host_not_allowed' })
           }
+          // The reader accepted the ref as exactly `namespace/name`.
+          const [refNamespace, refName] = communicationChannelRef.split('/') as [string, string]
           if (
             !(await enforceLinkSessionConfirmAttempts(
               req,
