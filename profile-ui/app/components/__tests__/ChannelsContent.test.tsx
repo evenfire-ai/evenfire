@@ -296,6 +296,44 @@ describe('Linked identities without a conversation', () => {
     })
   })
 
+  it('disables Remove while its request is in flight', async () => {
+    mocks.confirm.mockResolvedValue(true)
+    let finishRemoval: () => void = () => {
+      throw new Error('the removal request was not started')
+    }
+    mocks.removeWorkflowApprovalMediumIdentity.mockImplementation(
+      () =>
+        new Promise<void>(resolve => {
+          finishRemoval = () => {
+            mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+              accounts: [],
+              identities: [otherSlackIdentity],
+            })
+            resolve()
+          }
+        })
+    )
+    render(<ChannelsContent activeChannel="slack" />)
+
+    const actionsName = 'Actions for Slack identity in workspace-fixture-1'
+    fireEvent.click(await screen.findByRole('button', { name: actionsName }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
+
+    // Witness: the removal request is in flight when the disabled state is read.
+    await waitFor(() => expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('button', { name: actionsName })).toBeDisabled()
+
+    finishRemoval()
+
+    await waitFor(() =>
+      expect(screen.queryByRole('cell', { name: 'workspace-fixture-1' })).not.toBeInTheDocument()
+    )
+    expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
+    expect(
+      screen.getByRole('button', { name: 'Actions for Slack identity in workspace-fixture-2' })
+    ).toBeEnabled()
+  })
+
   it('keeps the identity when the confirmation is declined', async () => {
     mocks.confirm.mockResolvedValue(false)
     render(<ChannelsContent activeChannel="slack" />)
