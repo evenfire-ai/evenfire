@@ -370,6 +370,27 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ).resolves.toBe(true)
       await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toEqual([])
     })
+
+    it('a list holds only Slack identities; an active Teams identity of the person is not listed', async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'teams', 'tenant-fixture-1', 'teams-user-fixture-1', 'code')`,
+        [ana]
+      )
+      expect((await identities()).filter(row => row.active)).toHaveLength(2)
+
+      // The Slack identity in the same answer is the witness that the list was read.
+      await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toMatchObject([
+        { id: identityId, medium: 'slack' },
+      ])
+      const listed = await request(adminApp())
+        .get(`/admin/users/${ana}/workflow-approval-mediums`)
+        .expect(200)
+      expect(listed.body.identities).toMatchObject([{ id: identityId, medium: 'slack' }])
+      expect(listed.body.identities).toHaveLength(1)
+    })
   })
 
   describe('delete by identity id', () => {
@@ -435,7 +456,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ])
     })
 
-    it('an account row of the key written after the list was read stays active', async () => {
+    it('an account row of the key written after the list was read refuses the delete', async () => {
       const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
       await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toMatchObject([
         { id: identityId },
@@ -453,12 +474,43 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
       await expect(
         disableIdentityByIdForUser({ userId: ana, identityId, reason: 'user_unlink' })
-      ).resolves.toBe(true)
+      ).rejects.toThrow('identity_has_account')
 
       expect((await identities())[0]).toMatchObject({
         id: identityId,
-        disabled_reason: 'user_unlink',
-        active: false,
+        disabled_reason: null,
+        active: true,
+      })
+      expect(await accountSnapshot()).toEqual(rowsBefore)
+      // The key keeps resolving to the person.
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+    })
+
+    it("the administrator's delete of an identity whose key has an account row written after the list was read answers 409", async () => {
+      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
+      const listed = await request(adminApp())
+        .get(`/admin/users/${ana}/workflow-approval-mediums`)
+        .expect(200)
+      expect(listed.body.identities).toMatchObject([{ id: identityId }])
+
+      const refB = addChannel('slack-b', [ana])
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+      const projectedId = await accountIdOn(ana, refB)
+      const rowsBefore = await accountSnapshot()
+      expect(rowsBefore.find(row => row.id === projectedId)).toMatchObject({
+        projected: true,
+        disabled_at: null,
+      })
+
+      const response = await request(adminApp())
+        .delete(`/admin/users/${ana}/workflow-approval-mediums/identities/${identityId}`)
+        .expect(409)
+
+      expect(response.body).toEqual({ error: 'identity_has_account' })
+      expect((await identities())[0]).toMatchObject({
+        id: identityId,
+        disabled_reason: null,
+        active: true,
       })
       expect(await accountSnapshot()).toEqual(rowsBefore)
     })
@@ -601,7 +653,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       expect((await identities()).map(row => row.active)).toEqual([false])
     })
 
-    it("the person's delete leaves active an account row of the key written after the list was read", async () => {
+    it("the person's delete of an identity whose key has an account row written after the list was read answers 409", async () => {
       const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
       const listed = await request(personApp(ana))
         .get('/external/workflow-approval-mediums')
@@ -617,14 +669,15 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         disabled_at: null,
       })
 
-      await request(personApp(ana))
+      const response = await request(personApp(ana))
         .delete(`/external/workflow-approval-mediums/identities/${identityId}`)
-        .expect(204)
+        .expect(409)
 
+      expect(response.body).toEqual({ error: 'identity_has_account' })
       expect((await identities())[0]).toMatchObject({
         id: identityId,
-        disabled_reason: 'user_unlink',
-        active: false,
+        disabled_reason: null,
+        active: true,
       })
       expect(await accountSnapshot()).toEqual(rowsBefore)
     })

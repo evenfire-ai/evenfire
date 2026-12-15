@@ -2595,6 +2595,39 @@ describe('User Approval Request Routes', () => {
       ).toHaveBeenCalledTimes(1)
     })
 
+    it('answers 400 invalid_communication_channel_ref to a ref that is not exactly namespace/name and reads no channel', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const channelReads = vi.spyOn(gateway, 'getResource')
+      const communicationChannelReads = () =>
+        channelReads.mock.calls.filter(([plural]) => plural === 'communicationchannels')
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+        .set('Authorization', `Bearer ${auth}`)
+        .send({ ...slackBody, communicationChannelRef: 'channels/cc-a/extra' })
+
+      expect(res.status).toBe(400)
+      expect(res.body).toEqual({ ok: false, error: 'invalid_communication_channel_ref' })
+      expect(communicationChannelReads()).toEqual([])
+      expect(
+        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+      ).not.toHaveBeenCalled()
+      expect(confirmSenderKeys).toEqual([])
+
+      // Witness: the same body with `channels/cc-a` reads the channel and reaches the confirm.
+      vi.mocked(
+        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+      ).mockResolvedValueOnce({ ok: false, error: 'link_session_not_found' })
+      await request(app)
+        .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+        .set('Authorization', `Bearer ${auth}`)
+        .send(slackBody)
+      expect(communicationChannelReads()).toEqual([['communicationchannels', 'cc-a', 'channels']])
+      expect(
+        workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+      ).toHaveBeenCalledTimes(1)
+    })
+
     it('passes the reader channel ref to channel-scoped link-session confirmation', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
@@ -2606,9 +2639,8 @@ describe('User Approval Request Routes', () => {
         .set('Authorization', `Bearer ${auth}`)
         .send(slackBody)
 
-      // A Slack answer keeps its earlier shape.
       expect(res.status).toBe(200)
-      expect(res.body).toEqual({ ok: true, account: { id: 'a1' }, replyInThreads: null })
+      expect(res.body).toEqual({ ok: true, account: { id: 'a1' } })
       expect(
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).toHaveBeenCalledWith(
@@ -2644,7 +2676,8 @@ describe('User Approval Request Routes', () => {
           providerWorkspaceId: 'tenant-1',
           providerChannelId: 'conversation-1',
         } as never,
-      })
+        replyInThreads: false,
+      } as never)
       vi.mocked(
         workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
       ).mockResolvedValueOnce(target as never)

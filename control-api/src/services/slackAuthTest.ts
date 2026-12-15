@@ -124,8 +124,9 @@ function grantedScopes(headers: Headers): string[] | null {
 /**
  * One `auth.test` call for a bot token. No retry and no cache here: the
  * startup check calls it once per channel, the verify-signature route calls it
- * through `createSlackBotUserIdCache`, and the sender resolve and the
- * permission route call it once per request. Errors as `callSlack`.
+ * through `createSlackBotUserIdCache`, and the sender resolve, the
+ * permission route and the link-session issuance for a channel without a
+ * configured workspace call it once per request. Errors as `callSlack`.
  */
 export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
   const answer = await callSlack(botToken, 'auth.test')
