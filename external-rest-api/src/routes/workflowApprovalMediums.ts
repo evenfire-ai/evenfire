@@ -53,7 +53,6 @@ export function createWorkflowApprovalMediumsRouter(): Router {
         }
         const result = await createWorkflowApprovalMediumLinkSession(sessionToken, {
           medium,
-          providerWorkspaceId: optionalString(body.providerWorkspaceId),
           targetId: optionalString(body.targetId),
         })
         res.status(202).json(result)

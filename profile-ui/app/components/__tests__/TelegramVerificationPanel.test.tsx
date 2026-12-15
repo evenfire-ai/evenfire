@@ -511,7 +511,7 @@ describe('TelegramVerificationPanel Teams link session', () => {
 
     await waitFor(() => expect(mocks.createLinkSession).toHaveBeenCalledTimes(1))
     expect(mocks.createLinkSession.mock.calls[0]).toStrictEqual([
-      { medium: 'teams', targetId: 'teams-target-1', providerWorkspaceId: 'tenant-fixture-1' },
+      { medium: 'teams', targetId: 'teams-target-1' },
     ])
   })
 })

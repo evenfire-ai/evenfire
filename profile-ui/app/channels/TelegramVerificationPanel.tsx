@@ -252,11 +252,9 @@ export function TelegramVerificationPanel({
     setError('')
     try {
       if (medium === 'slack' || medium === 'teams') {
-        const target = targets.find(item => item.id === targetId)
         const session = await createWorkflowApprovalMediumLinkSession({
           medium,
           targetId,
-          providerWorkspaceId: target?.providerWorkspaceId ?? null,
         })
         setNowMs(Date.now())
         setPending(session)

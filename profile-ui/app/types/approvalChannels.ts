@@ -73,5 +73,4 @@ export type CreateWorkflowApprovalMediumChallengeInput =
 export type CreateWorkflowApprovalMediumLinkSessionInput = {
   medium: 'slack' | 'teams'
   targetId: string
-  providerWorkspaceId?: string | null
 }

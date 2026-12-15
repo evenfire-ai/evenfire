@@ -54,21 +54,22 @@ describe('routes/workflowApprovalMediums', () => {
     const res = await request(makeApp())
       .post('/workflow-approval-mediums/link-sessions')
       .set('Authorization', 'Bearer session-token')
-      .send({ medium: 'telegram' })
+      .send({ medium: 'telegram', providerWorkspaceId: 'workspace-fixture-1' })
       .expect(202)
 
     expect(res.body).toMatchObject({
       linkSessionId: 'session-1',
       deepLinkUrl: 'https://t.me/clerum_approval_bot?start=nonce-123',
     })
-    expect(serviceMock.createWorkflowApprovalMediumLinkSession).toHaveBeenCalledWith(
+    // control-api takes the workspace from the target, so a sent workspace id is not forwarded.
+    expect(serviceMock.createWorkflowApprovalMediumLinkSession).toHaveBeenCalledTimes(1)
+    expect(serviceMock.createWorkflowApprovalMediumLinkSession.mock.calls[0]).toStrictEqual([
       'session-token',
       {
         medium: 'telegram',
-        providerWorkspaceId: null,
         targetId: null,
-      }
-    )
+      },
+    ])
   })
 
   it('creates a first-party delivered challenge for a third-party medium identity', async () => {
