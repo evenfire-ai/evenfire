@@ -1,0 +1,208 @@
+// @vitest-environment jsdom
+import React from 'react'
+import { afterEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { EditorDocumentOwner } from '@lib/editor/documentOwner'
+import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
+import type { EditorEntry } from '@lib/editor/registry.types'
+import { cleanupNativeCommitTestHarness } from '../../../../testSupport/appService.nativeCommitTestHarness.js'
+import { createEditorProducerComposition } from '../../../../testSupport/editorProducerComposition.js'
+import { EditorWorkspacePage } from '../EditorWorkspacePage'
+
+const commandLoader = vi.hoisted(() => ({
+  load: null as (() => Promise<unknown>) | null,
+}))
+vi.mock('@lib/editor/markdownCommands', () => ({
+  loadMarkdownCommands: () =>
+    commandLoader.load?.() ?? import('../../lib/editor/markdownCommandsCatalog'),
+}))
+
+const owners: EditorDocumentOwner[] = []
+
+afterEach(async () => {
+  cleanup()
+  commandLoader.load = null
+  for (const owner of owners.splice(0)) owner.destroy()
+  await cleanupNativeCommitTestHarness()
+})
+
+async function openEditor(text: string, name = 'note.md') {
+  const resourceId = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+  const composition = await createEditorProducerComposition({ resourceId, name, text })
+  const owner = new EditorDocumentOwner()
+  owners.push(owner)
+  owner.publish((await composition.session()) as never, owner.capture())
+  const { workspace, registry } = owner.getWorkspace()!
+  const identity = workspace.identity
+  let entryId = ''
+  const read = vi.fn(async (budget: { remainingMs: number; wallCutoffMs: number }) => {
+    const result = await composition.bridge.editorRead({
+      workspace: identity,
+      entryIncarnation: entryId,
+      requestId: crypto.randomUUID(),
+      drive: 'main',
+      resourceId,
+      uri: composition.uri,
+      ...budget,
+    })
+    return result
+  })
+  let nextSequence = 1
+  const admitted = owner.admitReadEntry(
+    identity.workspaceIncarnation,
+    registry.begin()!,
+    { drive: 'main', resourceId },
+    () => true,
+    {
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    }
+  )
+  if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+  entryId = admitted.entry.id
+  const reader = admitted.entry.value.reader
+  const save = (intent?: 'ordinary' | 'recovery') =>
+    reader.startSave({
+      intent,
+      budgetMs: 5000,
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      send: (snapshot, budget) =>
+        composition.bridge.editorSave({
+          workspace: identity,
+          entryIncarnation: entryId,
+          requestId: crypto.randomUUID(),
+          drive: 'main',
+          resourceId,
+          text: snapshot.text,
+          codec: snapshot.codec,
+          ifMatch: snapshot.ifMatch,
+          ...budget,
+        }),
+    })
+  await act(async () => {
+    reader.start()
+  })
+  await waitFor(() => expect(reader.view()).toMatchObject({ kind: 'visible' }))
+  render(
+    <EditorWorkspacePage
+      entry={admitted.entry as EditorEntry<DocumentEditorEntry>}
+      name={name}
+      isCurrent={() => true}
+      subscribe={owner.subscribe}
+      snapshot={owner.getSnapshot}
+      hasCloseDecisionHold={owner.hasCloseDecisionHold}
+      eligibilityRevision={() => 0}
+      save={save}
+      retry={() => reader.startReload()}
+      resolveConflict={receipt => {
+        reader.continueObserved(receipt, () => true)
+      }}
+    />
+  )
+  const editor = screen.getByRole<HTMLTextAreaElement>('textbox', { name: `Edit ${name}` })
+  function startObservation(next: string) {
+    const before = read.mock.calls.length
+    composition.server.externalWrite(next)
+    act(() => {
+      expect(reader.deliver(nextSequence++)).toBe(true)
+    })
+    return before
+  }
+  async function observe(next: string) {
+    const before = startObservation(next)
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(before + 1)
+      expect(reader.status()).not.toBe('loading')
+    })
+  }
+  return { reader, editor, observe }
+}
+
+it('Zach R4-L2: restricted formatting never reaches the native replacement API', async () => {
+  const { reader, editor, observe } = await openEditor('a\nb')
+  const replace = vi.spyOn(editor, 'setRangeText')
+  try {
+    const bold = await screen.findByRole<HTMLButtonElement>('button', { name: 'Bold' })
+    editor.focus()
+    editor.setSelectionRange(0, 1)
+    fireEvent.click(bold)
+    await waitFor(() => expect(editor.value).toBe('**a**\nb'))
+    expect(replace).toHaveBeenCalledTimes(1)
+    await observe('bad\r\nmix\nfile')
+    expect(reader.sourceRestrictionState()).toBe('unsupported_newlines')
+    expect(bold.disabled).toBe(true)
+    editor.focus()
+    editor.setSelectionRange(2, 3)
+    replace.mockClear()
+    await act(async () => {
+      fireEvent.keyDown(editor, {
+        key: 'b',
+        ...(navigator.platform.toLowerCase().includes('mac')
+          ? { metaKey: true }
+          : { ctrlKey: true }),
+      })
+      await new Promise(done => setTimeout(done, 0))
+    })
+    expect(editor.value).toBe('**a**\nb')
+    expect(reader.view()).toMatchObject({ kind: 'visible', text: '**a**\nb' })
+    expect(replace).not.toHaveBeenCalled()
+  } finally {
+    replace.mockRestore()
+  }
+})
+
+it.each([
+  ['retained restriction', false],
+  ['cleared restriction', true],
+] as const)(
+  'Zach R4-L2: a held command expires across %s on the same textarea',
+  async (_name, clear) => {
+    const { reader, editor, observe } = await openEditor('a\nb')
+    const bold = await screen.findByRole<HTMLButtonElement>('button', { name: 'Bold' })
+    const catalog = await import('../../lib/editor/markdownCommandsCatalog')
+    let release!: () => void
+    const held = new Promise<void>(resolve => (release = resolve))
+    commandLoader.load = vi.fn(async () => {
+      await held
+      return catalog
+    })
+    const replace = vi.spyOn(editor, 'setRangeText')
+    try {
+      editor.focus()
+      editor.setSelectionRange(0, 1)
+      fireEvent.click(bold)
+      expect(commandLoader.load).toHaveBeenCalledOnce()
+      await observe('bad\r\nmix\nfile')
+      expect(reader.sourceRestrictionState()).toBe('unsupported_newlines')
+      expect(editor.readOnly).toBe(true)
+      if (clear) {
+        await observe('a\nb')
+        expect(reader.sourceRestrictionState()).toBeNull()
+        expect(editor.readOnly).toBe(false)
+        expect(bold.disabled).toBe(false)
+      }
+      expect(screen.getByRole('textbox', { name: 'Edit note.md' })).toBe(editor)
+      expect(reader.view()).toMatchObject({ kind: 'visible', text: 'a\nb', revision: 0 })
+      await act(async () => release())
+      expect.soft(replace).not.toHaveBeenCalled()
+      expect(reader.view()).toMatchObject({ kind: 'visible', text: 'a\nb', revision: 0 })
+      expect(editor.value).toBe('a\nb')
+      replace.mockClear()
+      if (!clear) await observe('a\nb')
+      editor.setSelectionRange(0, 1)
+      fireEvent.click(bold)
+      await waitFor(() => expect(editor.value).toBe('**a**\nb'))
+      expect(replace).toHaveBeenCalledOnce()
+    } finally {
+      release()
+      replace.mockRestore()
+    }
+  }
+)

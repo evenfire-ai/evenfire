@@ -518,33 +518,27 @@ export function EditorWorkspacePage({
   }
   const applyCommand = async (command: MarkdownCommand) => {
     const element = textarea.current
-    if (
-      !element ||
-      !input.current ||
-      composition.current ||
-      compositionOutstanding ||
-      rejectedComposition.current ||
-      writeRestriction.active ||
-      conflictDecisionOpen ||
-      !isCurrent()
-    )
-      return
+    const mount = input.current
+    if (!element || !mount) return
+    const canExecute = () =>
+      textarea.current === element &&
+      input.current === mount &&
+      !composition.current &&
+      !compositionOutstanding &&
+      !rejectedComposition.current &&
+      !reader.writeRestrictionState().active &&
+      !reader.sourceRestrictionState() &&
+      !conflictDecisionOpen &&
+      isCurrent() &&
+      mount.isCurrent()
+    if (!canExecute()) return
     setCommandIssue(false)
     try {
       await executeMarkdownCommand({
         textarea: element,
         command,
         current: () => reader.view(),
-        canExecute: () =>
-          Boolean(
-            input.current &&
-            !composition.current &&
-            !compositionOutstanding &&
-            !rejectedComposition.current &&
-            !writeRestriction.active &&
-            !conflictDecisionOpen &&
-            isCurrent()
-          ),
+        canExecute,
         interactionRevision: () => interactionRevision.current,
       })
     } catch {

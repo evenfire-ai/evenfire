@@ -550,6 +550,7 @@ export class EditorEntryReadOwner {
     canAccept: () => boolean,
     eligibilityRevision: () => number
   ): {
+    isCurrent: () => boolean
     accept: (revision: number, text: string) => boolean
     beginComposition: () => {
       commit: (revision: number, text: string) => boolean
@@ -634,6 +635,7 @@ export class EditorEntryReadOwner {
       return true
     }
     return {
+      isCurrent: () => this.inputToken === token,
       accept: (revision, text) => accept(revision, text, null),
       beginComposition: () => {
         const current = this.draft
