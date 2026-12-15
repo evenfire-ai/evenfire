@@ -30,10 +30,21 @@
 # the lane's two apps; file downloads still go to Slack. Another Slack channel
 # bound to the same Host sends its bot token to the fake pod, which refuses it
 # without logging it, and that channel has no connected adapter until cleanup.
-# While control-api points at the fake, its Slack startup check, its sender email
-# lookup and its approval notifications can send there the bot token of a Slack
-# channel bound to any Host. The preconditions do not look for other Slack
-# channels.
+# While control-api points at the fake, each Slack call it makes through that
+# setting goes there with the bot token of the Slack channel the call is for,
+# which can be a channel bound to any Host. Those calls are:
+#   - the shared-workspace check at every control-api start (auth.test for each
+#     Slack channel whose bot token it reads, when some Slack channel does not
+#     reply only when mentioned);
+#   - the approval reader's verify-signature route (auth.test, for a request
+#     that needs the bot's user id and finds none cached);
+#   - the sender email lookup (auth.test, then users.info);
+#   - the admin slack-email-permission route (auth.test);
+#   - the approval reader's send-message and update-message routes of a Slack
+#     target (chat.postMessage and chat.update);
+#   - the approval notification delivery worker (conversations.open and
+#     chat.postMessage).
+# The preconditions do not look for other Slack channels.
 #
 # Email link: the fixture's human (workspace.humanUserId) has the email of
 # workspace.users, which must belong to exactly one active Evenfire user (the T2
