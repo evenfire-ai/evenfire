@@ -594,7 +594,7 @@ function onDispatch(real: Real, d: Dispatch) {
     real.fsmModel.delete(d.key)
     return
   }
-  // A snapshot older than a local send is dropped as obsolete: it is no local life (D-20).
+  // A snapshot older than a local send is dropped as obsolete: it is no local life.
   const obsolete =
     event.type === 'SERVER_SNAPSHOT' &&
     event.snapshotEpoch != null &&
