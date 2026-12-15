@@ -1,5 +1,6 @@
 import type { ExecutionContext, Safety, Tool } from '../core/interfaces'
 import { SPAWN_AGENT_TOOL_NAME } from '../core/orchestration/toolUseLoopMessages'
+import { isInternalGeneratedArtifactAttachment } from '../core/tools/generatedArtifactAttachments'
 import type { Attachment, ToolOutput } from '../core/types'
 import { logger } from '../logger'
 import type { HelperCapacity } from './capacity'
@@ -268,8 +269,11 @@ export class SpawnAgentTool implements Tool {
       return emptyResult(task.label, 'refused', HOST_CAP_TEXT)
     })
     const all = [...settled, ...refused]
+    // The same filter runHelper builds `files` from, so the reply carries
+    // exactly the files each result lists; the parent's collection checks it
+    // once more.
     const attachments: Attachment[] = all.flatMap(result =>
-      result.attachments.filter(attachment => attachment.kind === 'file')
+      result.attachments.filter(isInternalGeneratedArtifactAttachment)
     )
     const results = all.map(({ attachments: _internal, ...visible }) => visible)
     const sanitized = deps.safety.sanitizeOutput(this.name(), JSON.stringify({ results }))

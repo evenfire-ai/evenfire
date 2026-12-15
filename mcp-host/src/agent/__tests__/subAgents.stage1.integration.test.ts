@@ -1865,6 +1865,47 @@ describe('helper sub-agents stage 1', () => {
     ).toEqual(['h1-summary.pdf', 'h2-summary.pdf'])
   })
 
+  it('[26] a helper that gets an MCP image and generates a PDF lists only the PDF in files, the one file that reaches the reply', async () => {
+    const png = images[ridOne].toString('base64')
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      imageInput: true,
+      mcpTools: [{ name: 'jira__screenshot', server: 'jira' }],
+      mcpCall: name => ({
+        toolName: name,
+        result: { content: [{ type: 'image', mimeType: 'image/png', data: png }] },
+        isError: false,
+      }),
+      script: {
+        parent: [spawnCall([{ task: 'HK-mix capture and report', label: 'mix' }]), 'reported'],
+        helpers: {
+          'HK-mix': [
+            [
+              { id: 'shot', name: 'jira__screenshot', arguments: { query: 'board' } },
+              {
+                id: 'doc',
+                name: 'clerum__generate_pdf',
+                arguments: { filename: 'report.pdf', title: 'Board', body: '# Board\n\nFixture.' },
+              },
+            ],
+            'captured and reported',
+          ],
+        },
+      },
+    })
+    await harness.runTurn()
+    expect(harness.toolSpy('jira__screenshot').count).toBe(1)
+    // The helper's loop did take the MCP image in: its next request carries it.
+    const helperCalls = harness.modelCalls.filter(c => c.key === 'HK-mix')
+    expect(helperCalls.at(-1)!.carriesImage).toBe(true)
+    const [result] = harness.spawnResult().results
+    expect(result.status).toBe('completed')
+    expect(result.files).toEqual(['h1-report.pdf'])
+    expect(harness.replies).toEqual(['reported'])
+    expect(harness.replyAttachments[0].map(a => a.filename)).toEqual(['h1-report.pdf'])
+  })
+
   it('[27] helper usage recorded on the parent with source_kind/user/team, not unknown', async () => {
     const helperUsage = { input_tokens: 1234, output_tokens: 56, total_tokens: 1290 }
     harness = createSubAgentHarness({

@@ -6,6 +6,7 @@ import {
   appendToolResults,
   unansweredBatchResults,
 } from '../core/orchestration/toolUseLoopMessages'
+import { isInternalGeneratedArtifactAttachment } from '../core/tools/generatedArtifactAttachments'
 import type { ChatMessage, LoopResult, PendingApproval, ToolResult } from '../core/types'
 import { logger } from '../logger'
 import {
@@ -186,6 +187,12 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
     'Helper finished'
   )
 
+  // Only generator files reach the parent's reply: the spawn and the parent's
+  // attachment collection keep exactly this set. MCP images and workflow
+  // results a helper collected are not delivered, so `files` must not list
+  // them, and both fields come from the one filtered array.
+  const delivered = loop.files.filter(isInternalGeneratedArtifactAttachment)
+
   return {
     label: input.label,
     status: outcome.status,
@@ -195,8 +202,8 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
     needs_approval: needsApproval,
     ...(omitted > 0 ? { needs_approval_omitted: omitted } : {}),
     denied: [],
-    files: loop.files.map(f => f.filename ?? f.artifactName ?? f.id),
-    attachments: [...loop.files],
+    files: delivered.map(f => f.filename ?? f.artifactName ?? f.id),
+    attachments: delivered,
   }
 }
 

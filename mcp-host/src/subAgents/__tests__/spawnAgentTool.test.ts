@@ -9,6 +9,10 @@ import { executeSingleTool } from '../../core/orchestration/toolUseLoop'
 import { BasicSafety } from '../../core/safety/safety'
 import { DefaultToolOutputProcessor } from '../../core/safety/toolOutputProcessor'
 import { SpilloverStorage } from '../../core/spillover'
+import {
+  INTERNAL_GENERATED_ARTIFACT_LANE,
+  INTERNAL_GENERATED_ARTIFACT_PRODUCER,
+} from '../../core/tools/generatedArtifactAttachments'
 import { knownNativeToolNames } from '../../core/tools/nativeToolRegistry'
 import type { Attachment } from '../../core/types'
 import { HelperCapacity } from '../capacity'
@@ -351,15 +355,28 @@ describe('SpawnAgentTool.execute', () => {
     expect(parse(out.content).results).toHaveLength(1)
   })
 
-  it('strips attachments from the JSON and returns only file attachments', async () => {
-    const file = { id: 'f1', kind: 'file', filename: 'h1-a.txt' } as Attachment
+  it('strips attachments from the JSON and returns only generated-artifact attachments', async () => {
+    const generated: Attachment = {
+      id: 'f1',
+      kind: 'file',
+      mimeType: 'application/pdf',
+      encoding: 'base64',
+      dataBase64: 'JVBERi0=',
+      filename: 'h1-a.pdf',
+      sourceTool: 'clerum__generate_pdf',
+      lane: INTERNAL_GENERATED_ARTIFACT_LANE,
+      artifactFormat: 'pdf',
+      producer: INTERNAL_GENERATED_ARTIFACT_PRODUCER,
+    }
+    // A file with no generator provenance, as a forged sourceTool would give.
+    const unproven = { ...generated, id: 'f2', producer: undefined } as Attachment
     const image = { id: 'i1', kind: 'image' } as Attachment
     const { tool } = make({
-      startHelper: async task => result(task.label, { attachments: [file, image] }),
+      startHelper: async task => result(task.label, { attachments: [generated, unproven, image] }),
     })
     const out = await tool.execute(tasks(1), ctx())
     expect(out.content).not.toContain('attachments')
-    expect(out.attachments).toEqual([file])
+    expect(out.attachments).toEqual([generated])
   })
 })
 
