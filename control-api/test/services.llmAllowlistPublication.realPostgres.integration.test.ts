@@ -194,26 +194,28 @@ describeRealPostgres('allowlist ConfigMap publication on real PostgreSQL', () =>
     // silenced here (see endPoolAndWaitForClients).
     const errors: unknown[] = []
     try {
-      await endPoolAndWaitForClients(dbPool)
-    } catch (err) {
-      errors.push(err)
-    }
-    if (adminPool) {
       try {
-        await adminPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-            WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [database]
-        )
-        await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+        await endPoolAndWaitForClients(dbPool)
       } catch (err) {
         errors.push(err)
       }
-    }
-    try {
-      await adminPool?.end()
-    } catch (err) {
-      errors.push(err)
+      if (adminPool) {
+        try {
+          await adminPool.query(
+            `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+              WHERE datname = $1 AND pid <> pg_backend_pid()`,
+            [database]
+          )
+          await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+        } catch (err) {
+          errors.push(err)
+        }
+      }
+    } finally {
+      // Collected, not dropped: thrown below with the other teardown errors.
+      await adminPool?.end().catch(err => {
+        errors.push(err)
+      })
     }
     if (errors.length === 1) throw errors[0]
     if (errors.length > 1) {
