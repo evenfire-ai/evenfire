@@ -350,15 +350,15 @@ export async function resolveSlackCommunicationChannelTarget(params: {
 
 /**
  * Stores the confirmed conversation on the channel. The item built here keeps the
- * `confirmedAt` of the stored item when it has one, and returns no mutation when
- * it equals the stored item apart from `confirmedAt` and the settings are equal.
- * That skip never applies to an item read from a cluster: the `spec.slack[]` item
- * schema (charts/clerum-crds/crds/communicationchannel.yaml) does not declare
- * `confirmedByUserId` or `confirmedAt`, so the API server prunes both. The stored
- * item never carries `confirmedByUserId`, never equals the item built here, and a
- * replace is sent on every confirmation. When the confirmation changes none of the
- * declared fields (`userIds`, `title`, `conversationType`, the settings'
- * `workspaceId`), that replace leaves the stored spec unchanged once pruned.
+ * `confirmedAt` of the stored item when it has one. The function returns no
+ * mutation when the built item equals the stored one apart from `confirmedAt` and
+ * the settings are equal. That skip never applies to an item read from a cluster:
+ * the `spec.slack[]` item schema (charts/clerum-crds/crds/communicationchannel.yaml)
+ * does not declare `confirmedByUserId` or `confirmedAt`, so the API server prunes
+ * both. The stored item never carries `confirmedByUserId`, never equals the item
+ * built here, and a replace is sent on every confirmation. When those two fields
+ * are the only difference from the stored spec, that replace leaves the stored
+ * spec unchanged once pruned.
  */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
