@@ -1356,6 +1356,114 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
+  it('hands_off_a_teams_channel_root_post_and_its_replies_with_and_without_the_messageid_suffix', async () => {
+    const handoff = await startHandoffReceiver()
+    const server = createServer(makeConfig(handoff.urlTemplate))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const channelActivity = (
+      conversationId: string,
+      id: string,
+      text: string,
+      replyToId?: string
+    ) => ({
+      type: 'message',
+      id,
+      ...(replyToId ? { replyToId } : {}),
+      text,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: { id: conversationId, conversationType: 'channel', tenantId: 'tenant-1' },
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
+    })
+    const bodyOf = (providerMessageId: string) => {
+      const bodies = handoff.received
+        .map(item => item.body)
+        .filter(body => body.providerMessageId === providerMessageId)
+      expect(bodies).toHaveLength(1)
+      return bodies[0]
+    }
+
+    try {
+      for (const activity of [
+        channelActivity('19:channel-1@thread.tacv2', 'root-post-1', 'run tool 1'),
+        channelActivity(
+          '19:channel-1@thread.tacv2;messageid=root-post-1',
+          'reply-1',
+          'run tool 2',
+          'root-post-1'
+        ),
+        channelActivity('19:channel-1@thread.tacv2', 'reply-2', 'run tool 3', 'root-post-1'),
+      ]) {
+        const res = await postWebhook(
+          server,
+          'teams',
+          TEAMS_TARGET_ID,
+          JSON.stringify(activity),
+          TEAMS_HEADERS
+        )
+        expect(res).toEqual({ status: 200, body: { ok: true } })
+      }
+      await waitForCount(handoff.received, 3)
+      expect(handoff.received.map(item => item.path)).toEqual([
+        '/internal/teams/handoff',
+        '/internal/teams/handoff',
+        '/internal/teams/handoff',
+      ])
+
+      const common = {
+        kind: 'teams.message',
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: '19:channel-1@thread.tacv2',
+        providerChannelType: 'channel',
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        providerTarget: {
+          hostRef: 'host-1',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'teams-bot',
+        },
+      }
+      // The root post, its conversation id without the ;messageid= suffix.
+      expect(bodyOf('root-post-1')).toEqual({
+        ...common,
+        content: 'run tool 1',
+        providerConversationId: '19:channel-1@thread.tacv2',
+        providerThreadRootId: 'root-post-1',
+        providerReplyToMessageId: 'root-post-1',
+        providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:root-post-1',
+        providerMessageId: 'root-post-1',
+      })
+      // A reply whose conversation id carries the suffix: the root comes from it.
+      expect(bodyOf('reply-1')).toEqual({
+        ...common,
+        content: 'run tool 2',
+        providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+        providerThreadRootId: 'root-post-1',
+        providerReplyToMessageId: 'root-post-1',
+        providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:reply-1',
+        providerMessageId: 'reply-1',
+      })
+      // A reply without the suffix: its thread root is its own id, not replyToId,
+      // as channel-reader's session thread rule requires ("NEVER
+      // providerReplyToMessageId", channel-reader/src/main.ts teamsMessageFromHandoff).
+      expect(bodyOf('reply-2')).toEqual({
+        ...common,
+        content: 'run tool 3',
+        providerConversationId: '19:channel-1@thread.tacv2',
+        providerThreadRootId: 'reply-2',
+        providerReplyToMessageId: 'root-post-1',
+        providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:reply-2',
+        providerMessageId: 'reply-2',
+      })
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await handoff.close()
+    }
+  })
+
   it('uses_versioned_v1_handoff_discriminants_and_fails_closed_on_skew', async () => {
     // Simulate an older channel-reader pod that ONLY accepts legacy 'slack.message'
     // and 'teams.message', rejecting v1 attachment discriminants with 400.
