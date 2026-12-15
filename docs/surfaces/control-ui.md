@@ -49,9 +49,11 @@ five steps live together.
 
 3. **Gate it** — the **Approvals** tab of the agent page
    (`components/HostApprovalsTab`, route `/agents/<name>/approval-settings`).
-   It reads every approval setting of the agent (highest mode, shell judge,
-   channel switches, approver policy, per-tool overrides) and has a
-   **Set to Manual now** button that lowers the ceiling. Its per-tool
+   Its **Modes and channels** card shows and edits the highest mode, who can
+   run above Manual from a channel, and each channel type's switch and listed
+   people, with a Result line for each kind of chat and a confirmation dialog
+   for any change that lets chats run at a higher mode; it also shows the
+   shell judge. A **Set to Manual now** button lowers the ceiling. Its per-tool
    editor, `HostApprovalSection` (`components/HostApprovalSection`), has three
    settings — **Default / Required / Skip** — and a confirmation dialog that
    lists every change that loosens approval (for example, setting
@@ -73,7 +75,7 @@ five steps live together.
    on context). See
    [Configure approvals](../how-to/configure-approvals.md).
 
-   ![Control UI Approvals tab of an agent: Set to Manual now, the approval modes with the highest mode and the channels that may run above Manual, who can run above Manual from a channel, and per-tool overrides with http_request set to Skip and shell_exec Required](../assets/control-ui-approvals-tab.webp)
+   ![Control UI Approvals tab of an agent: Set to Manual now with the How approvals work link, the Modes and channels card in its read view with the highest mode, who can run above Manual from a channel and a Result line for Desktop, Telegram, Slack, Teams and Email, and per-tool overrides with http_request set to Skip and shell_exec Required](../assets/control-ui-approvals-tab.webp)
    _Local cluster, demo agent._
 
 4. **Constrain it** — `EgressEditor` (`components/EgressEditor.tsx`, model in
