@@ -5,8 +5,12 @@
 import type { MessagingChannel } from '@lib/approvalEffective'
 import { LISTED_ID_HINTS, LISTED_ID_REPEAT_ERROR, LISTED_ID_SPACES_ERROR } from './constants'
 
-/** Whitespace, or a Unicode format or separator character. */
-const SPACE_OR_INVISIBLE = /[\s\p{Cf}\p{Z}]/u
+/**
+ * Whitespace, or a Unicode format, separator, control or default-ignorable
+ * character (spec section 6.2). U+2800 (braille blank, category So) is in
+ * none of those and stays allowed.
+ */
+const SPACE_OR_INVISIBLE = /[\s\p{Cc}\p{Cf}\p{Z}\p{Default_Ignorable_Code_Point}]/u
 
 function isAscii(entry: string): boolean {
   for (const char of entry) {

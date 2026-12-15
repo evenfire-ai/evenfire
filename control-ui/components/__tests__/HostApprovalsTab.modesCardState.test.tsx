@@ -931,6 +931,34 @@ describe('parseListedPeople', () => {
     expect(parseListedPeople('123 456', 'telegram').entries).toEqual(['123 456'])
   })
 
+  it.each([
+    ['a control character', 'U1\u0001X'],
+    ['a delete character', 'U1\u007fX'],
+    ['a C1 control character', 'U1\u0085X'],
+    ['a combining grapheme joiner', 'U1\u034fX'],
+    ['a variation selector', 'U1\ufe0fX'],
+    ['a supplementary variation selector', 'U1\u{e0100}X'],
+    ['a Hangul filler', 'U1\u3164X'],
+  ])('an entry with %s gets the error, at its own line', (_name, entry) => {
+    const parsed = parseListedPeople(`U0ABC123\n${entry}`, 'slack')
+    expect(parsed.errors).toEqual([{ line: 2, message: LISTED_ID_SPACES_ERROR }])
+    expect(parsed.entries).toEqual(['U0ABC123', entry])
+  })
+
+  it('a normal ID with a letter outside ASCII gets only the hint, not the error', () => {
+    expect(parseListedPeople('29:1ñandú', 'teams').errors).toEqual([])
+    expect(parseListedPeople('josé@example.com', 'email')).toEqual({
+      entries: ['josé@example.com'],
+      errors: [],
+      hints: [],
+    })
+    expect(parseListedPeople('ñandú', 'slack')).toEqual({
+      entries: ['ñandú'],
+      errors: [],
+      hints: [{ line: 1, message: LISTED_ID_HINTS.slack }],
+    })
+  })
+
   it('a repeated entry gets the error at the repeat', () => {
     expect(parseListedPeople('U1\nU2\nU1', 'slack')).toEqual({
       entries: ['U1', 'U2', 'U1'],
