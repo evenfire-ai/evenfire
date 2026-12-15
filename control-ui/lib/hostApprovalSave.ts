@@ -1894,7 +1894,7 @@ function kubectlTarget(name: string, namespace: string | undefined): string {
 /** The patches of the three commands, after `kubectl -n <namespace> patch host <name>`. */
 const ADD_CEILING_PATCH = `--type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 const CREATE_BLOCK_PATCH = `--type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
-const REMOVE_BLOCK_PATCH = `--type=json -p '[{"op":"remove","path":"/spec/approval"}]'`
+const REMOVE_BLOCK_PATCH = `--type=json -p '[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
 
 /**
  * Step 6: the how-to's command that lowers the ceiling by hand, with the
@@ -1927,7 +1927,9 @@ export function offSwitchNoBlockFallback(name: string, namespace: string | undef
  * The fallback of a run that may have left an empty `spec.approval` it could
  * not remove (spec §6.3 B1, "Empty settings remain"), with the same name and
  * namespace checks: it removes the block, so the cluster default applies
- * again. The tab shows it after its own intro, with a line that asks for a
+ * again. A `test` operation first makes kubectl refuse the patch unless the
+ * stored block is still exactly `{}`, so a block another writer has filled
+ * since is not deleted. The tab shows it after its own intro, with a line that asks for a
  * reload first: when the agent shows no approval settings of its own, there
  * is nothing to remove.
  */

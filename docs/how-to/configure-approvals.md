@@ -814,12 +814,12 @@ agent shows no approval settings of its own, there is nothing to remove."
 
 ```bash
 kubectl -n <namespace> patch host <name> --type=json \
-  -p '[{"op":"remove","path":"/spec/approval"}]'
+  -p '[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'
 ```
 
-The removal cannot tell an empty block another writer stored at the same
-moment from its own; removing that one leaves the agent as it was when you
-pressed the button. If the page showed the older-CRD message after a request
+The `test` operation makes kubectl refuse the patch unless the stored block
+is still exactly `{}`, so it does not delete settings another writer has
+stored since. If the page showed the older-CRD message after a request
 that got no answer, reload it: control-api can still apply that request
 later and leave the empty block, and the page then shows the agent with
 approval settings of its own. Upgrade the CRD again, then set the ceiling.

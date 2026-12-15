@@ -165,7 +165,7 @@ function noBlockFallback(namespace: string, name: string): string {
 // Spec §6.3 B1 ("Empty settings remain"), verbatim: the command that removes
 // an empty block the switch may have left behind.
 function removeBlockFallback(namespace: string, name: string): string {
-  return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"remove","path":"/spec/approval"}]'`
+  return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
 }
 
 /** `message` ending its own sentence, as the tab shows an error. */

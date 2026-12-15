@@ -97,7 +97,7 @@ const NO_BLOCK_FALLBACK = `kubectl -n mcp-host patch host foo --type=merge -p '{
 
 // Spec §6.3 B1 ("Empty settings remain"), verbatim: the command that removes
 // an empty block the switch may have left behind.
-const REMOVE_BLOCK_FALLBACK = `kubectl -n mcp-host patch host foo --type=json -p '[{"op":"remove","path":"/spec/approval"}]'`
+const REMOVE_BLOCK_FALLBACK = `kubectl -n mcp-host patch host foo --type=json -p '[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
 
 type SavedManual = Extract<OffSwitchOutcome, { kind: 'saved' }>
 

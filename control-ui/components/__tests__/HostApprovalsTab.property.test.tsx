@@ -2870,7 +2870,9 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
       // older-CRD 422 (§6.3) it stores nothing on that cluster either. Each
       // command keeps its own intro (§6.3 B1, D6c): the one that removes an
       // empty block never follows "To set Manual by hand, run:".
-      const command = outcome.fallback?.endsWith(`'[{"op":"remove","path":"/spec/approval"}]'`)
+      const command = outcome.fallback?.endsWith(
+        `'[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
+      )
         ? 'To remove the empty approval settings and go back to the cluster default, run: kubectl'
         : 'To set Manual by hand, run: kubectl'
       due.push({
