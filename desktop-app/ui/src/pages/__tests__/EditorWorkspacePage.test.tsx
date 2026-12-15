@@ -2763,6 +2763,7 @@ it('returns from restricted Preview to copyable source with status', async () =>
     const restored = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
     expect(restored.value).toBe('accepted draft')
     expect(restored.readOnly).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview' }).disabled).toBe(true)
     expect(restored.disabled).toBe(false)
     restored.setSelectionRange(0, restored.value.length)
     expect(restored.selectionEnd).toBe(restored.value.length)

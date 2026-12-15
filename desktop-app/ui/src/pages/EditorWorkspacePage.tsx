@@ -552,7 +552,14 @@ export function EditorWorkspacePage({
     }
   }
   const showPreview = () => {
-    if (!isCurrent() || compositionOutstanding || conflictDecisionOpen || !preview.current) return
+    if (
+      !isCurrent() ||
+      reader.sourceRestrictionState() ||
+      compositionOutstanding ||
+      conflictDecisionOpen ||
+      !preview.current
+    )
+      return
     const result = preview.current.activate()
     if (result !== 'started' && result !== 'already_active' && result !== 'failed_revision') return
     advanceInteraction()
@@ -677,6 +684,7 @@ export function EditorWorkspacePage({
                 size="sm"
                 disabled={
                   !isCurrent() ||
+                  sourceRestriction !== null ||
                   Boolean(composition.current) ||
                   compositionOutstanding ||
                   conflictDecisionOpen
