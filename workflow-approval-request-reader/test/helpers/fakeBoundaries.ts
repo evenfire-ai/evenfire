@@ -21,9 +21,10 @@ export type FakeSlackTarget = {
   /**
    * The bot's thread state control-api answers to a request that sends `opensThread`;
    * `none` when absent (no participation row), as for a thread the bot was never
-   * addressed in.
+   * addressed in. `omitted` answers without the field, as a control-api older than the
+   * reader does.
    */
-  threadState?: FakeThreadState
+  threadState?: FakeThreadState | 'omitted'
 }
 
 export type FakeTeamsTarget = {
@@ -106,7 +107,9 @@ export function slackVerifySuccessBody(
     channelName: target.name,
     channelNamespace: target.namespace,
     ...(botIdentity === 'required' ? { botUserId: target.botUserId } : {}),
-    ...(opensThreadSent ? { threadState: target.threadState ?? 'none' } : {}),
+    ...(opensThreadSent && target.threadState !== 'omitted'
+      ? { threadState: target.threadState ?? 'none' }
+      : {}),
   }
 }
 
@@ -155,8 +158,8 @@ export async function startFakeControlApi(params: {
   slackTargets: FakeSlackTarget[]
   teamsTargets?: FakeTeamsTarget[]
 }): Promise<FakeControlApi> {
-  const slackTargets = new Map(
-    params.slackTargets.map(target => [target.targetId, { ...target }] as const)
+  const slackTargets = new Map<string, FakeSlackTarget>(
+    params.slackTargets.map(target => [target.targetId, { ...target }])
   )
   const teamsTargets = new Map((params.teamsTargets ?? []).map(target => [target.targetId, target]))
   const slackOverrides = new Map<string, FakeResponse>()

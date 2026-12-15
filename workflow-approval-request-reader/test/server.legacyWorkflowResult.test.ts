@@ -44,7 +44,8 @@ const SLACK_TARGET: FakeSlackTarget = {
   replyOnlyWhenMentioned: true,
 }
 
-// A mention-only Teams target: in a channel, only a mention or a run-id click passes.
+// A Teams target: in a channel, only a mention or a run-id click passes, whatever the
+// stored option.
 const TEAMS_TARGET: FakeTeamsTarget = {
   targetId: 'teams:legacy-result',
   hostRef: 'host-teams-legacy-result',

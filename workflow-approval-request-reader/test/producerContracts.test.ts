@@ -45,6 +45,15 @@ function readBody(file: URL): Record<string, unknown> {
   return JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
 }
 
+/**
+ * The verify result the reader builds from a control-api body: every field but the
+ * stored `replyOnlyWhenMentioned`, which the reader no longer reads.
+ */
+function readTarget(body: Record<string, unknown>): Record<string, unknown> {
+  const { replyOnlyWhenMentioned: _notRead, ...target } = body
+  return target
+}
+
 const verifyRequest = {
   targetId: 'slack:target-a',
   timestamp: '1764500000',
@@ -86,9 +95,10 @@ describe('bodies exchanged with the real producers and consumers', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
     vi.stubGlobal('fetch', fetchMock)
 
+    // Without `opensThread` the request asks for no thread state, and the result has none.
     await expect(
       verifySlackTargetSignature(cfg(), { ...verifyRequest, botIdentity: 'required' })
-    ).resolves.toEqual(body)
+    ).resolves.toEqual({ ...readTarget(body), threadState: null })
     expect(fetchMock).toHaveBeenCalledOnce()
     const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
     expect(JSON.parse(String(init.body))).toMatchObject({ botIdentity: 'required' })
@@ -117,10 +127,10 @@ describe('bodies exchanged with the real producers and consumers', () => {
       const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
       vi.stubGlobal('fetch', fetchMock)
 
-      const { botUserId: _ignored, ...target } = body
+      const { botUserId: _ignored, ...target } = readTarget(body)
       await expect(
         verifySlackTargetSignature(cfg(), { ...verifyRequest, botIdentity: 'not_required' })
-      ).resolves.toEqual({ ...target, botUserId: null })
+      ).resolves.toEqual({ ...target, botUserId: null, threadState: null })
       expect(fetchMock).toHaveBeenCalledOnce()
       const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
       expect(JSON.parse(String(init.body))).toMatchObject({ botIdentity: 'not_required' })
@@ -169,7 +179,9 @@ describe('bodies exchanged with the real producers and consumers', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(resolveTeamsTarget(cfg(), { targetId: 'teams:target-a' })).resolves.toEqual(body)
+    await expect(resolveTeamsTarget(cfg(), { targetId: 'teams:target-a' })).resolves.toEqual(
+      readTarget(body)
+    )
     expect(fetchMock).toHaveBeenCalledOnce()
     const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
     expect(String(url)).toBe(
@@ -220,9 +232,12 @@ describe('bodies exchanged with the real producers and consumers', () => {
           },
         ],
       })
+      // The reader sends `opensThread` with every message, and control-api answers the
+      // thread state for it. The control-api fixture predates that field (control-api's
+      // package adds it), so the state a channel command gets is added here.
       controlApi.setSlackVerifyResponse('slack:target-a', {
         status: 200,
-        body: readBody(CONTROL_API_VERIFY_SIGNATURE_BODY),
+        body: { ...readBody(CONTROL_API_VERIFY_SIGNATURE_BODY), threadState: 'none' },
       })
       const channelReader = await startFakeChannelReader()
       const readerConfig: ReaderConfig = {
@@ -279,6 +294,8 @@ describe('bodies exchanged with the real producers and consumers', () => {
           {
             targetId: 'slack:target-a',
             botIdentity: 'required',
+            // A text approval command never opens a thread.
+            opensThread: false,
             timestamp: fixture.timestamp,
             signature: fixture.signature,
           },

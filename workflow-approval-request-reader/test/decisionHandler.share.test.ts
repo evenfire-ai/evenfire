@@ -286,7 +286,6 @@ describe('empty shares', () => {
           communicationChannelRef: 'channels/slack-share',
           providerWorkspaceId: SHARE_CAPTURE_TEAM_ID,
           replyInThreads: false,
-          replyOnlyWhenMentioned: false,
         } satisfies SlackTargetHandoffContext,
         command,
         false,
