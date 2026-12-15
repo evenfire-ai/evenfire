@@ -352,7 +352,7 @@ describe('Linked identities without a conversation', () => {
     expect(screen.getByRole('cell', { name: 'workspace-fixture-1' })).toBeInTheDocument()
   })
 
-  it('shows the error of a failed removal and keeps the identity listed', async () => {
+  it('shows the error of a removal that fails with a status other than 404 or 409 and keeps the identity listed', async () => {
     mocks.confirm.mockResolvedValue(true)
     mocks.removeWorkflowApprovalMediumIdentity.mockRejectedValue(
       Object.assign(new Error('500 Internal Server Error - internal_error'), { status: 500 })
