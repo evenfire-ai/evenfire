@@ -329,10 +329,11 @@ spec:
                         other session; a Host not read yet reads manual.
                         mcp-host reads this from the Host CR only (dev mode
                         reads CLERUM_APPROVAL_CONFIG). An older CRD prunes the
-                        field, which is the same as absent.
-                        control-api refuses a lower value while a Telegram,
-                        Slack or Teams channel of this Host is active; a direct
-                        write to the CR is not checked.
+                        field, which is the same as absent. While a
+                        Telegram, Slack or Teams channel of this Host is
+                        active, control-api accepts a lower value and answers
+                        with a warning that those sessions get approval cards
+                        again.
                     shellClassifierModel:
                       type: string
                       description: >-

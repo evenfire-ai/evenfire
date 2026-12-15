@@ -761,7 +761,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
-  it('keys_slack_webhook_dedupe_on_event_id_so_a_retry_is_dropped_and_a_distinct_event_is_forwarded', async () => {
+  // pr01-slack-accept-mark R6 (X5): the reader keeps no Slack dedupe state, so a repeated
+  // delivery is handed off with the same provider event id; channel-reader's accept mark
+  // decides it. A distinct event is handed off with its own id.
+  it('hands_off_a_repeated_slack_delivery_with_its_provider_event_id_and_a_distinct_event_with_its_own', async () => {
     verifySlackTargetSignature.mockImplementation(
       slackTargetAnswer({
         ok: true,
@@ -840,10 +843,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
 
       expect(res1).toEqual({ status: 200, body: { ok: true } })
       expect(res2).toEqual({ status: 200, body: { ok: true } })
-      expect(retryRes).toEqual({ status: 200, body: { ok: true, ignored: true } })
+      expect(retryRes).toEqual({ status: 200, body: { ok: true } })
 
-      await waitForCount(handoff.received, 2)
-      expect(handoff.received).toHaveLength(2)
+      await waitForCount(handoff.received, 3)
+      expect(handoff.received).toHaveLength(3)
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.message',
         slackEventKind: 'event_callback',
@@ -851,6 +854,14 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         content: 'summarize this',
       })
       expect(handoff.received[1]!.body).toMatchObject({
+        kind: 'slack.message',
+        providerEventId: handoff.received[0]!.body.providerEventId,
+        providerMessageTs: '1710000400.000001',
+      })
+      expect(handoff.received[2]!.body.providerEventId).not.toBe(
+        handoff.received[0]!.body.providerEventId
+      )
+      expect(handoff.received[2]!.body).toMatchObject({
         kind: 'slack.attachment-message.v1',
         slackEventKind: 'event_callback',
         providerMessageTs: '1710000400.000002',
@@ -1441,13 +1452,15 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         cfg,
         slackTarget,
         slackTextCmd,
-        false
+        false,
+        2500
       )
       const slackAttachRes = await handoffSlackMessageToChannelReader(
         cfg,
         slackTarget,
         slackAttachCmd,
-        false
+        false,
+        2500
       )
       const teamsTextRes = await handoffTeamsMessageToChannelReader(cfg, teamsTarget, teamsTextCmd)
       const teamsAttachRes = await handoffTeamsMessageToChannelReader(
@@ -1462,12 +1475,14 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         ok: false,
         status: 400,
         error: 'unsupported_handoff_kind',
+        retryable: false,
       })
       expect(teamsTextRes).toEqual({ ok: true })
       expect(teamsAttachRes).toEqual({
         ok: false,
         status: 400,
         error: 'unsupported_handoff_kind',
+        retryable: false,
       })
       expect(oldChannelReader.received.map(r => r.body.kind)).toEqual([
         'slack.message',
@@ -1535,7 +1550,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       })
 
       // #1699: an app_mention gives a command; it shares its post's provider event id with
-      // the message copy, and the reader's dedupe keeps one.
+      // the message copy. The reader hands off both copies, and channel-reader decides
+      // whether the event was already accepted.
       expect(appMentionCmd).toMatchObject({ content: 'check this' })
       expect('slackEventType' in appMentionCmd!).toBe(false)
       expect(plainMessageCmd).not.toBeNull()
@@ -1544,10 +1560,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect('slackEventType' in blockActionCmd!).toBe(false)
 
       expect(
-        await handoffSlackMessageToChannelReader(cfg, slackTarget, plainMessageCmd!, false)
+        await handoffSlackMessageToChannelReader(cfg, slackTarget, plainMessageCmd!, false, 2500)
       ).toEqual({ ok: true })
       expect(
-        await handoffSlackMessageToChannelReader(cfg, slackTarget, blockActionCmd!, false)
+        await handoffSlackMessageToChannelReader(cfg, slackTarget, blockActionCmd!, false, 2500)
       ).toEqual({ ok: true })
 
       expect(handoff.received).toHaveLength(2)
@@ -2036,6 +2052,127 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(sendSlackTargetMessage).not.toHaveBeenCalled()
       expect(sendTeamsTargetMessage).not.toHaveBeenCalled()
     } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await handoff.close()
+    }
+  })
+
+  // PR01 r8 S207 (R211 (b), X202): extension of T_BR17_a. The reader writes Slack's 200
+  // before it sends the upgrade notice, and each notice failure has its warn line.
+  it('notifies_user_on_unsupported_handoff_kind_during_rolling_upgrade_T_BR17_a: Slack is answered before the notice is sent', async () => {
+    const handoff = await startHandoffReceiver(() => ({
+      status: 400,
+      body: { ok: false, error: 'unsupported_handoff_kind' },
+    }))
+    const server = createServer(makeConfig(handoff.urlTemplate))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warnEntries = (message: string): Record<string, unknown>[] =>
+      warnSpy.mock.calls
+        .map(call => JSON.parse(String(call[0])) as Record<string, unknown>)
+        .filter(entry => entry.msg === message)
+    const fileMessage = (eventId: string, ts: string): string =>
+      JSON.stringify({
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: eventId,
+        event: {
+          type: 'message',
+          subtype: 'file_share',
+          user: 'U123',
+          channel: 'C123',
+          text: 'please check',
+          ts,
+          files: [{ id: `F_${eventId}`, name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
+        },
+      })
+    const expectedNotice =
+      'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
+
+    let releaseNotice!: (value: { ok: true }) => void
+    const noticeHeld = new Promise<{ ok: true }>(resolve => {
+      releaseNotice = resolve
+    })
+    try {
+      // 1) The notice send is held: Slack's answer is written while it is pending.
+      sendSlackTargetMessage.mockImplementationOnce(() => noticeHeld)
+      let noticeSettled = false
+      void noticeHeld.then(() => {
+        noticeSettled = true
+      })
+      const answer = await Promise.race([
+        postWebhook(
+          server,
+          'slack',
+          SLACK_TARGET_ID,
+          fileMessage('Ev-s207-held', '1710000910.000001'),
+          SLACK_HEADERS
+        ),
+        new Promise<'no answer'>(resolve => setTimeout(() => resolve('no answer'), 2000)),
+      ])
+      expect(answer).toEqual({ status: 200, body: { ok: true } })
+      expect(noticeSettled).toBe(false)
+      // Liveness witness: the notice send started for this delivery.
+      await vi.waitFor(() => expect(sendSlackTargetMessage).toHaveBeenCalledTimes(1))
+      releaseNotice({ ok: true })
+      await noticeHeld
+      expect(sendSlackTargetMessage).toHaveBeenCalledTimes(1)
+      expect(sendSlackTargetMessage).toHaveBeenCalledWith(expect.any(Object), {
+        targetId: SLACK_TARGET_ID,
+        channelId: 'C123',
+        text: `<@U123> ${expectedNotice}`,
+        threadTs: undefined,
+      })
+
+      // 2) A notice send that fails is logged with its status and error.
+      sendSlackTargetMessage.mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        error: 'slack_post_failed',
+      })
+      expect(
+        await postWebhook(
+          server,
+          'slack',
+          SLACK_TARGET_ID,
+          fileMessage('Ev-s207-failed', '1710000910.000002'),
+          SLACK_HEADERS
+        )
+      ).toEqual({ status: 200, body: { ok: true } })
+      await vi.waitFor(() =>
+        expect(warnEntries('slack attachment upgrade notice failed')).toHaveLength(1)
+      )
+      expect(warnEntries('slack attachment upgrade notice failed')[0]).toMatchObject({
+        status: 502,
+        error: 'slack_post_failed',
+      })
+
+      // 3) A notice send that throws is logged by the error's name.
+      sendSlackTargetMessage.mockRejectedValueOnce(new TypeError('socket hang up'))
+      expect(
+        await postWebhook(
+          server,
+          'slack',
+          SLACK_TARGET_ID,
+          fileMessage('Ev-s207-threw', '1710000910.000003'),
+          SLACK_HEADERS
+        )
+      ).toEqual({ status: 200, body: { ok: true } })
+      await vi.waitFor(() =>
+        expect(warnEntries('slack attachment upgrade notice threw')).toHaveLength(1)
+      )
+      expect(warnEntries('slack attachment upgrade notice threw')[0]).toMatchObject({
+        error: 'TypeError',
+      })
+      expect(sendSlackTargetMessage).toHaveBeenCalledTimes(3)
+      expect(handoff.received.map(item => item.body.kind)).toEqual([
+        'slack.attachment-message.v1',
+        'slack.attachment-message.v1',
+        'slack.attachment-message.v1',
+      ])
+    } finally {
+      releaseNotice({ ok: true })
+      server.closeAllConnections()
       await new Promise<void>(resolve => server.close(() => resolve()))
       await handoff.close()
     }

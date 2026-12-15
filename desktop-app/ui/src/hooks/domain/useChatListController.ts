@@ -114,7 +114,7 @@ export interface ChatListControllerHost {
   clearActiveChat: () => void
   scrollChatToBottom: () => void
   dispatchSession: (chatKey: string, event: SessionFsmEvent) => void
-  clearComposerDraft: (chatId: string) => void
+  discardComposerDraft: (agentRef: string, chatId: string) => void
   getActiveChatId: () => string | null
   /**
    * `${agentRef}:${chatId}` of the active chat, agent and chat read from one
@@ -1455,7 +1455,7 @@ export function useChatListController({
       const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
       deleted.add(chatId)
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
-      host.current?.clearComposerDraft(chatId)
+      host.current?.discardComposerDraft(agentRef, chatId)
       feeds.removeRow(agentRef, chatId)
       if (result.cleanupPending) {
         host.current?.pushToast(

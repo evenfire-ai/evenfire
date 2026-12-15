@@ -17,6 +17,11 @@ import {
   HOST_ACCESS_REVOKED_CODE,
   HOST_ACCESS_REVOKED_MESSAGE,
 } from '../../../../../src/upstreamErrors'
+import {
+  getComposerDraft,
+  resetComposerDraftStore,
+  setComposerDraft,
+} from '../../../lib/composerDraftStore'
 import { httpErrorStatus, isConfirmedHostAccessRevoked } from '../../../lib/format'
 import { localIndex } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
@@ -41,6 +46,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  resetComposerDraftStore()
   vi.restoreAllMocks()
   uninstallMockClerum()
 })
@@ -239,6 +245,7 @@ describe('cross-agent "Latest sessions" title merge (spec 15 §2.2)', () => {
 
 describe('confirmed deletion catalog protection', () => {
   it('keeps a deleted session out of selected-agent and cross-agent catalogs after reload', async () => {
+    expect(setComposerDraft('deleted-x', 'existing draft', 'agent-x')).toBe(true)
     clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
       agentRef === 'agent-y'
         ? localIndex([], ['deleted-y'])
@@ -258,6 +265,9 @@ describe('confirmed deletion catalog protection', () => {
     await waitFor(() => expect(result.current.latestChatSessionsLoading).toBe(false))
     expect(result.current.latestChatSessions.map(session => session.id)).not.toContain('deleted-x')
     expect(result.current.latestChatSessions.map(session => session.id)).not.toContain('deleted-y')
+    expect(getComposerDraft('deleted-x', 'agent-x')).toBe('existing draft')
+    expect(setComposerDraft('deleted-x', 'later edit', 'agent-x')).toBe(true)
+    expect(getComposerDraft('deleted-x', 'agent-x')).toBe('later edit')
   })
 })
 

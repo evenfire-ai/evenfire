@@ -47,9 +47,10 @@ describe('handleProviderMessageAuthorization', () => {
   })
 
   // A null context is not a thrown broker failure, so classifyAuthorizationFailure
-  // never sees it and its reason is hardcoded. 'error' keeps channel-reader silent:
-  // we have no 404/403 substantiating "this account is unlinked", so we must not
-  // claim it.
+  // never sees it and its reason is hardcoded. On 'error' channel-reader does not
+  // process the message and tries to tell the sender so, without saying they are
+  // unlinked: we have no 404/403 substantiating "this account is unlinked", so we
+  // must not claim it.
   it('reports a null caller context as authorized:false, reason:error', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
 

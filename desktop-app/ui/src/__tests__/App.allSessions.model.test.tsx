@@ -176,9 +176,13 @@ function normalize(m: Model) {
 
 /** The drawer shows `(selectedAgent, no chat)`: reuse the first blank, else append one. */
 function drawerBlank(m: Model) {
-  const blank = m.tabs.find(tab => tab.kind === 'blank')
+  const index = m.tabs.findIndex(tab => tab.kind === 'blank')
+  const blank = m.tabs[index]
   if (blank && blank.kind === 'blank') blank.agentRef = m.selectedAgent
   else m.tabs.push({ kind: 'blank', agentRef: m.selectedAgent })
+  // The drawer's blank becomes the last chat tab (prepareDrawerBlankChatTab
+  // remembers it), so a later "Chats" click focuses it.
+  m.lastChat = index >= 0 ? index : m.tabs.length - 1
 }
 
 function upsert(m: Model, match: (tab: MTab) => boolean, make: () => MTab) {
