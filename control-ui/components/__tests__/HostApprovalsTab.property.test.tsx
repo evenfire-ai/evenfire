@@ -640,8 +640,9 @@ type World = {
   /** The step each scheduled write reached its apply point (accepted or refused there). */
   appliedAt: Map<number, number>
   /**
-   * One clock over every request's send, arrival and delivery, and every card
-   * save's settle: it orders what a step's single number cannot.
+   * One clock over every request's send, arrival, delivery and client settle
+   * (its `fetch` settling in the client), and every card save's settle: it
+   * orders what a step's single number cannot.
    */
   tick: number
   sentTick: Map<number, number>
@@ -1493,6 +1494,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
           const settled = () => {
             at.clientSettledTick.set(entry.seq, (at.tick += 1))
           }
+          // Safe: every fetch call site awaits its fetch, so a rejection still reaches the caller.
           void response.then(settled, settled)
         }
         // The fake gives an armed hold to the first matching request after it.
@@ -4007,10 +4009,14 @@ function checkS4card(w: World): void {
  * The switch's read was sent while this raising card PUT was counted in
  * flight (spec §6.3 B1, D5w; B1 Ruling 11), with the window the product's
  * count has (`raisingSavesInFlight`, B1 Ruling 51): from just before the PUT
- * is sent until its answer settles, or, when step 13 decides instead (no
- * answer, a 5xx, a 2xx with no Host), until the step-13 re-read settles. Both
- * ends are where the client's `fetch` settled (`clientSettledTick`), never
- * the fake's delivery point, which a PUT the client gave up on still reaches.
+ * is sent until one of two ends. The window ends when the PUT's answer
+ * settles, if that answer decides the save; or, when step 13 decides instead
+ * (no answer, a 5xx, a 2xx with no Host), when the step-13 re-read settles.
+ * Either end is where the client's `fetch` settled (`clientSettledTick`),
+ * never the fake's delivery point, which a PUT the client gave up on still
+ * reaches. When the end it needs has no recorded settle (for example, no
+ * re-read was sent), the save's own settle (`save.settleTick`) ends the
+ * window; while the save still runs, nothing ends it.
  */
 function inFlightAtSend(
   w: World,
