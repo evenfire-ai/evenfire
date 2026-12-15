@@ -20,10 +20,12 @@ export interface SlackAnswerDelivery {
   /** Logs the failure: its reason reaches no chat. */
   onApiError: (err: unknown, op: 'chat.update' | 'chat.postMessage' | 'files.upload') => void
   /**
-   * True when the caller tries the whole answer again after an `'unposted'`
-   * result. A failure that leaves nothing of the answer in the conversation,
-   * with a code a later attempt can clear, then returns `'unposted'` at once
-   * and writes no error text.
+   * True to skip the error text when it would be the only thing written: a
+   * failure that leaves nothing of the answer in the conversation, with a code
+   * a later attempt can clear, then returns `'unposted'` at once. Only the
+   * scheduled-result delivery passes true, inside its silent-retry window. The
+   * run loop and the answer reply pass false; the run loop still retries after
+   * an `'unposted'` result, which it gets only when the error text also failed.
    */
   retryWhenNothingPosted: boolean
 }
