@@ -6,7 +6,10 @@
  * With `editMessageText` rejecting, every terminal text that the run must show
  * (the final answer, the error text, "Done.") is sent once as a new message
  * (S54), and the status message then points to it, on Teams too; a failed
- * progress edit is logged and the run goes on (S55). With the
+ * progress edit is logged and the run goes on (S55). A run whose status
+ * message could not be posted has no message to point from: on Teams,
+ * Telegram and Slack its answer and its attachments are posts of their own,
+ * and nothing is edited (S09, R186). With the
  * adapter disconnected no terminal text (the answer, the error text, "Done.")
  * is marked delivered: the edit and the send both throw telegram_not_connected,
  * result_poll_failed is logged, and the next poll reads the result again. The
@@ -19,7 +22,7 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runErrorText } from '../src/channels/slackText'
-import type { ChannelAdapter } from '../src/types'
+import type { Attachment, ChannelAdapter } from '../src/types'
 import {
   type ChannelReaderClass,
   type HostAnswer,
@@ -331,6 +334,48 @@ describe('telegram runs whose status edits fail', () => {
       expect(run.fake.lastApplied()?.content).toBe(ANSWER)
     })
   })
+
+  // T-S09-1 (R186): a run whose status message could not be posted has nothing
+  // to point from; its answer and its attachments are posts of their own.
+  describe.each(['teams', 'telegram', 'slack'] as const)(
+    'a run on %s whose status message could not be posted',
+    channelType => {
+      const ATTACHMENT: Attachment = {
+        id: 'artifact-1',
+        kind: 'file',
+        mimeType: 'application/pdf',
+        encoding: 'base64',
+        dataBase64: 'JVBERi0xLjQK',
+        filename: 'result.pdf',
+      }
+
+      it('posts its answer and then its attachments, and edits nothing', async () => {
+        const run = await startRun(ChannelReader, {
+          channelType,
+          beforeStart: fake => fake.failNextPost(new Error('socket hang up')),
+        })
+        run.host.answer = () =>
+          ({ ...completedAnswer(ANSWER), attachments: [ATTACHMENT] }) as HostAnswer
+
+        await vi.advanceTimersByTimeAsync(POLL)
+
+        const posts = vi.mocked(run.fake.adapter.sendMessage).mock.calls
+        // The failed status post, the answer, then the attachments.
+        expect(posts).toHaveLength(3)
+        expect(posts[1]?.[1]).toBe(ANSWER)
+        expect(posts[1]?.[3]).toBeUndefined()
+        expect(posts[2]?.[1]).toBe('')
+        expect(posts[2]?.[3]).toEqual([ATTACHMENT])
+        expect(run.fake.sent.map(sent => sent.content)).toEqual([ANSWER, ''])
+        expect(run.fake.edits).toEqual([])
+        expect(run.fake.adapter.editMessage).toHaveBeenCalledTimes(0)
+        expect(jsonLines(errors, 'status_edit_failed')).toEqual([])
+        expect(
+          textLines(logs, `Final result delivered for task ${TASK_ID} via ${channelType}`)
+        ).toBe(1)
+      })
+    }
+  )
 
   describe('with the adapter disconnected', () => {
     async function disconnectedRun() {

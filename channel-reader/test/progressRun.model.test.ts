@@ -44,9 +44,11 @@
  * snippet upload throws `slack_adapter_required` before any adapter call (R39),
  * and the model's answer plans no snippet.
  *
- * Those runs have a status message. The last `describe` runs the native mode:
- * one or two Slack runs in one thread, each with an adapter of its own so that
- * every status call and post has an owner. It checks L1, L3, L6, N3, K3 and K5.
+ * Those runs have a status message. The last `describe` runs the two modes
+ * whose prompt is a post of its own: native mode, and Slack bubble mode whose
+ * status post failed (it throws, or returns no message id). One or two runs,
+ * each with an adapter of its own so that every status call and post has an
+ * owner. It checks L1, L3, L6, N3, K3, K5, K7, K8 and R184.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -1908,7 +1910,9 @@ describe('progress run model', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Native mode: one or two Slack runs in one thread that shows Slack's status.
+// The modes whose prompt is a post of its own: native mode (one or two Slack
+// runs in one thread that shows Slack's status) and Slack bubble mode whose
+// status post failed, a run without a status message (X7).
 // ---------------------------------------------------------------------------
 
 const NATIVE_RUNS = 1500
@@ -1929,7 +1933,20 @@ const nativeWitness = {
   endedWithText: 0,
   /** Prompt posts whose notification carried mention markup, checked for R184. */
   mentionPrompts: 0,
+  /** Runs whose status post failed and that went on without a status message. */
+  runsWithoutStatusMessage: 0,
+  /** Prompts posted by runs without a status message. */
+  promptsPostedWithout: 0,
+  /** Terminal texts posted by runs without a status message. */
+  endedWithTextWithout: 0,
 }
+
+/**
+ * How a run shows itself: Slack's own status in a thread, or a status post that
+ * failed (it throws, or returns no message id), so the run has no status message.
+ */
+type NativeMode = 'native' | 'without-throw' | 'without-no-id'
+const NATIVE_MODES = ['native', 'without-throw', 'without-no-id'] as const
 
 /** The model's approval notification carries Slack mention markup (R184), built from synthetic ids. */
 const MODEL_MENTION_NOTIFICATION = `Approve? ${['!channel', '!here', '@U0FIXTURE2']
@@ -1944,6 +1961,13 @@ type NativeHostState =
 /** What the channel saw of one run. Each run has an adapter of its own, so every call has an owner. */
 interface NativeRunState {
   taskId: string
+  mode: NativeMode
+  /** The status post of a run without a status message was tried. */
+  statusPostTried: boolean
+  /** `run_start_failed` lines logged for this run (K8). */
+  runStartFailed: number
+  /** `status_edit_failed` lines logged for this run (K8: none). */
+  statusEditFailed: number
   adapter: ChannelAdapter
   stream: CapturedStream
   host: NativeHostState
@@ -1987,9 +2011,13 @@ function statusKey(status: RunStatus): string {
   return status.kind === 'step' ? `step:${status.text}` : status.kind
 }
 
-/** The adapter of one run. It checks N3, K3, L3 and the write order on every call. */
-function nativeAdapter(r: NativeReal, run: () => NativeRunState): ChannelAdapter {
-  return {
+/**
+ * The adapter of one run. It checks N3, K3, K7, L3 and the write order on every
+ * call. A run without a status message has no `setRunStatus`, and its first
+ * post, the status post, fails at once.
+ */
+function nativeAdapter(r: NativeReal, mode: NativeMode, run: () => NativeRunState): ChannelAdapter {
+  const adapter = {
     channelType: 'slack',
     connect: async () => undefined,
     disconnect: async () => undefined,
@@ -2005,6 +2033,13 @@ function nativeAdapter(r: NativeReal, run: () => NativeRunState): ChannelAdapter
       if (!options?.runId) return Promise.resolve('1710000000.900000')
       const n = run()
       if (options.runId !== n.taskId) r.problems.push(`${n.taskId}: post of ${options.runId}`)
+      if (n.mode !== 'native' && !n.statusPostTried) {
+        n.statusPostTried = true
+        if (hasButtons(options)) r.problems.push(`${n.taskId}: a prompt before the status post`)
+        return n.mode === 'without-throw'
+          ? Promise.reject(new Error('socket hang up'))
+          : Promise.resolve(undefined)
+      }
       if (hasButtons(options)) {
         // R184: the blocks carry the notification as it is; the plain text is escaped.
         if (RAW_MENTION.test(JSON.stringify(options.slackBlocks ?? []))) {
@@ -2027,7 +2062,11 @@ function nativeAdapter(r: NativeReal, run: () => NativeRunState): ChannelAdapter
         if (n.statusInFlight > 0 && n.lastStatus !== 'clear') {
           r.problems.push(`${n.taskId}: text over a status call in flight`)
         }
-        if ([...n.prompts.values()].some(p => p.inFlight > 0)) {
+        // R195: without a status message only the Slack answer waits for a
+        // prompt post in flight; another terminal text may land above it.
+        const waitsForPrompt =
+          n.mode === 'native' || content === ANSWER || options.slackMarkdown !== undefined
+        if (waitsForPrompt && [...n.prompts.values()].some(p => p.inFlight > 0)) {
           r.problems.push(`${n.taskId}: text above a prompt in flight`)
         }
         if (n.textsPosted > 0) r.problems.push(`${n.taskId}: a second terminal text`)
@@ -2038,6 +2077,10 @@ function nativeAdapter(r: NativeReal, run: () => NativeRunState): ChannelAdapter
       run().edits += 1
       return Promise.resolve()
     },
+  }
+  if (mode !== 'native') return adapter as unknown as ChannelAdapter
+  return {
+    ...adapter,
     setRunStatus: async (_channelId: string, threadTs: string, status: RunStatus) => {
       const n = run()
       if (threadTs !== THREAD_TS) r.problems.push(`${n.taskId}: status in ${threadTs}`)
@@ -2082,6 +2125,9 @@ async function nativePost(
   const fails = n.failPost
   n.failPost = false
   if (prompt) {
+    // K7: one prompt post in flight per request, and none after one returned an id.
+    if (prompt.inFlight > 0) r.problems.push(`K7 ${n.taskId}: two prompt posts in flight`)
+    if (prompt.posted > 0) r.problems.push(`K7 ${n.taskId}: a prompt post after one was posted`)
     prompt.attempts += 1
     prompt.inFlight += 1
   } else {
@@ -2097,6 +2143,7 @@ async function nativePost(
       if (prompt) {
         prompt.posted += 1
         nativeWitness.promptsPosted += 1
+        if (n.mode !== 'native') nativeWitness.promptsPostedWithout += 1
       } else {
         n.textsPosted += 1
       }
@@ -2130,7 +2177,7 @@ function nativeAnswer(n: NativeRunState): HostAnswer {
   }
 }
 
-async function setupNative(s: fc.Scheduler, count: number): Promise<NativeReal> {
+async function setupNative(s: fc.Scheduler, modes: NativeMode[]): Promise<NativeReal> {
   const r: NativeReal = {
     s,
     scheduled: true,
@@ -2140,8 +2187,8 @@ async function setupNative(s: fc.Scheduler, count: number): Promise<NativeReal> 
     problems: [],
   }
   currentNative = r
-  const adapters = Array.from({ length: count }, (_, i) =>
-    nativeAdapter(r, () => {
+  const adapters = modes.map((mode, i) =>
+    nativeAdapter(r, mode, () => {
       const run = r.runs[i]
       if (!run) throw new Error(`run ${i} called its channel before it started`)
       return run
@@ -2156,9 +2203,14 @@ async function setupNative(s: fc.Scheduler, count: number): Promise<NativeReal> 
     return nativeBoundary(r, 'read', () => answer)
   }
   for (const [i, adapter] of adapters.entries()) {
+    const mode = modes[i] as NativeMode
     const taskId = `task-native-${i}`
     const run = {
       taskId,
+      mode,
+      statusPostTried: false,
+      runStartFailed: 0,
+      statusEditFailed: 0,
       adapter,
       host: { kind: 'pending' },
       statusInFlight: 0,
@@ -2175,14 +2227,19 @@ async function setupNative(s: fc.Scheduler, count: number): Promise<NativeReal> 
     r.runs.push(run)
     r.ctx.rpc.sendMessage.mockResolvedValueOnce({ success: true, status: 'pending', taskId })
     const opened = streams.length
+    const message = { ...channelMessage('slack', `run ${i}`), messageId: `slack-msg-${i}` }
     void r.ctx.reader.handleMessageWithProgress(
-      { ...channelMessage('slack', `run ${i}`), threadId: THREAD_TS, messageId: `slack-msg-${i}` },
+      mode === 'native' ? { ...message, threadId: THREAD_TS } : message,
       adapter
     )
     await settle()
     const stream = streams[opened]
     if (!stream) throw new Error('the run did not open a progress stream')
     run.stream = stream
+    if (mode !== 'native') {
+      if (!run.statusPostTried) throw new Error(`${taskId} made no status post`)
+      nativeWitness.runsWithoutStatusMessage += 1
+    }
   }
   return r
 }
@@ -2202,11 +2259,20 @@ async function drainNative(r: NativeReal): Promise<void> {
 /** No held promise. The per-call checks have run; these need the end state. */
 function checkNativeAtRest(r: NativeReal): void {
   for (const n of r.runs) {
-    if (n.edits > 0) r.problems.push(`K5 ${n.taskId}: ${n.edits} edits`)
-    if (n.textsPosted > 0 && n.lastStatus !== 'clear') {
+    // K5 in native mode, K8 without a status message: no edit at all.
+    if (n.edits > 0) r.problems.push(`K5/K8 ${n.taskId}: ${n.edits} edits`)
+    if (n.statusEditFailed > 0) {
+      r.problems.push(`K8 ${n.taskId}: ${n.statusEditFailed} status_edit_failed lines`)
+    }
+    const startFailures = n.mode === 'native' ? 0 : 1
+    if (n.runStartFailed !== startFailures) {
+      r.problems.push(`K8 ${n.taskId}: run_start_failed ${n.runStartFailed}x`)
+    }
+    // L3 is native only: a run without a status message makes no status call.
+    if (n.mode === 'native' && n.textsPosted > 0 && n.lastStatus !== 'clear') {
       r.problems.push(`L3 ${n.taskId}: ended on ${n.lastStatus}`)
     }
-    if (n.stopped && n.lastStatus !== 'clear') {
+    if (n.mode === 'native' && n.stopped && n.lastStatus !== 'clear') {
       r.problems.push(`L3 ${n.taskId}: stopped on ${n.lastStatus}`)
     }
     for (const [id, prompt] of n.prompts) {
@@ -2316,9 +2382,10 @@ class NativeAct implements NativeCmd {
         const decide = r.ctx.reader.handleApprovalCommand as unknown as (
           ...args: unknown[]
         ) => Promise<void>
+        const press = channelMessage('slack', `/${this.kind}`)
         await decide.call(
           r.ctx.reader,
-          { ...channelMessage('slack', `/${this.kind}`), threadId: THREAD_TS },
+          n.mode === 'native' ? { ...press, threadId: THREAD_TS } : press,
           `/${this.kind}`,
           'neutral',
           entry.actionToken
@@ -2378,7 +2445,17 @@ describe('progress run model in native mode', () => {
     for (const key of Object.keys(nativeWitness) as Array<keyof typeof nativeWitness>) {
       nativeWitness[key] = 0
     }
-    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      // K8: the start failure is logged once per run, and no status edit fails.
+      const line = String(args[0])
+      const startFailed = line.includes('"run_start_failed"')
+      if (!startFailed && !line.includes('"status_edit_failed"')) return
+      const { taskId } = JSON.parse(line) as { taskId: string }
+      const run = currentNative?.runs.find(n => n.taskId === taskId)
+      if (!run) return
+      if (startFailed) run.runStartFailed += 1
+      else run.statusEditFailed += 1
+    })
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
       const line = String(args[0])
@@ -2401,7 +2478,7 @@ describe('progress run model in native mode', () => {
   })
 
   it.each(SEEDS)(
-    'keeps L1, L3, L6, N3, K3, K5 and R184 at rest with one and two runs in a thread (seed %i)',
+    'keeps L1, L3, L6, N3, K3, K5, K7, K8 and R184 at rest with one and two runs, native or without a status message (seed %i)',
     async seed => {
       let checked = 0
       const act = (index: number) =>
@@ -2418,14 +2495,15 @@ describe('progress run model in native mode', () => {
       await fc.assert(
         fc.asyncProperty(
           fc.scheduler(),
-          fc.constantFrom(1, 2),
+          fc.array(fc.constantFrom<NativeMode>(...NATIVE_MODES), { minLength: 1, maxLength: 2 }),
           fc.commands([act(0), act(1)], { maxCommands: 30, size: 'max' }),
-          async (s, count, cmds) => {
+          async (s, modes, cmds) => {
+            const count = modes.length
             streams.length = 0
             vi.clearAllTimers()
             let real: NativeReal | undefined
             await fc.asyncModelRun(async () => {
-              real = await setupNative(s, count)
+              real = await setupNative(s, modes)
               return { model: {}, real }
             }, cmds)
             if (!real) throw new Error('the model run did not set up')
@@ -2461,6 +2539,7 @@ describe('progress run model in native mode', () => {
                 r.problems.push(`L1 ${n.taskId}: no terminal text`)
               }
               if (n.textsPosted > 0) nativeWitness.endedWithText += 1
+              if (n.textsPosted > 0 && n.mode !== 'native') nativeWitness.endedWithTextWithout += 1
             }
             if (count === 2) nativeWitness.twoRunThreads += 1
             checkNativeAtRest(r)

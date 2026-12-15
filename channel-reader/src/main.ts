@@ -3577,7 +3577,9 @@ export class ChannelReader {
       msg.channelType === 'slack' && adapter.setRunStatus ? replyTarget : undefined
 
     // 2. Every other run posts a status message and keeps its id for editing.
-    // Without it the run goes on unseen: every later text edits this message.
+    // When that post throws or returns no id, the run goes on without a status
+    // message: its status edits do nothing, its terminal text is a new message
+    // and its approval prompt is a message of its own.
     let statusMessageId: string | undefined
     if (nativeThreadTs === undefined) {
       try {
@@ -3588,19 +3590,18 @@ export class ChannelReader {
           undefined,
           { runId: taskId }
         )
+        // An empty id is the same mode as a missing one.
+        if (!statusMessageId) {
+          statusMessageId = undefined
+          logCaughtError(
+            'error',
+            'run_start_failed',
+            new Error('the status message was posted without a message id'),
+            { taskId, channelType: msg.channelType }
+          )
+        }
       } catch (err) {
         logCaughtError('error', 'run_start_failed', err, { taskId, channelType: msg.channelType })
-        return 'ok'
-      }
-
-      if (!statusMessageId) {
-        logCaughtError(
-          'error',
-          'run_start_failed',
-          new Error('the status message was posted without a message id'),
-          { taskId, channelType: msg.channelType }
-        )
-        return 'ok'
       }
     }
 
@@ -3629,7 +3630,8 @@ export class ChannelReader {
       // 'final' writes a terminal text: always queued, a failure is rethrown.
       // 'status' is any other write: refused once the run's terminal text is
       // being written or was delivered, checked here at the call; a failure is
-      // logged and swallowed.
+      // logged and swallowed. A run without a status message has nothing to
+      // edit: its 'status' writes do nothing and log nothing.
       const editStatus = (
         content: string,
         kind: 'status' | 'final',
@@ -3638,6 +3640,7 @@ export class ChannelReader {
         if (kind === 'status' && (finalDelivered || terminalDeliveryStarted)) {
           return Promise.resolve()
         }
+        if (kind === 'status' && statusMessageId === undefined) return Promise.resolve()
         const operation = statusEditQueue.then(async () => {
           try {
             if (statusMessageId === undefined) throw new Error('run_without_status_message')
@@ -3661,7 +3664,8 @@ export class ChannelReader {
       ): Promise<string | undefined> =>
         adapter.sendMessage(responseChannelId, content, replyTarget, attachments, { runId: taskId })
 
-      // Native mode only. It sends nothing once a terminal text is being written.
+      // Native mode only; a run without a status message has none either. It
+      // sends nothing once a terminal text is being written.
       const nativeStatus =
         nativeThreadTs === undefined
           ? null
@@ -3671,11 +3675,14 @@ export class ChannelReader {
               isTerminal: () => finalDelivered || terminalDeliveryStarted,
               onFailure: err => logCaughtError('error', 'run_status_failed', err, { taskId }),
             })
-      // The prompt post in flight in native mode. Never rejects.
+      // The prompt post in flight, in native mode or in a run without a status
+      // message, where the prompt is a message of its own. Never rejects.
       let promptPost: Promise<void> = Promise.resolve()
 
       // A terminal text of a native run lands below a prompt that is being
       // posted, and after the status call in flight, which would show over it.
+      // A run without a status message does not wait here: only its Slack
+      // answer waits for the prompt post.
       const nativeThreadSettled = async (): Promise<void> => {
         await nativeStatus?.settled()
         await promptPost
@@ -3690,11 +3697,17 @@ export class ChannelReader {
 
       // A terminal text goes to the status message, or as a new message when
       // that edit fails; on Teams and Telegram the status message then points to
-      // it. A native run has no status message: it is posted in the thread.
-      // A failed send rejects; Telegram may already have sent some chunks.
+      // it. A native run and a run without a status message have no status
+      // message: the text is posted as a new message (in the thread, for a
+      // native run). A failed send rejects; Telegram may already have sent some
+      // chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
         if (nativeStatus) {
           await nativeThreadSettled()
+          await sendForRun(text)
+          return
+        }
+        if (statusMessageId === undefined) {
           await sendForRun(text)
           return
         }
@@ -3734,7 +3747,8 @@ export class ChannelReader {
       // True while a result poll loop runs. The loop clears it when it exits.
       let pollLoopActive = false
       let approvalPromptDelivered = false
-      // Native mode: the approval requests this run prompted. Each is posted once.
+      // Native mode and a run without a status message: the approval requests
+      // this run prompted. Each is posted once.
       const promptedRequestIds = new Set<string>()
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
@@ -3771,7 +3785,7 @@ export class ChannelReader {
       }): Promise<void> => {
         if (finalDelivered || terminalDeliveryStarted) return
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
-        if (nativeStatus) {
+        if (statusMessageId === undefined) {
           // A late read can report a request that was already decided.
           if (promptedRequestIds.has(params.requestId)) return
           promptedRequestIds.add(params.requestId)
@@ -3797,9 +3811,10 @@ export class ChannelReader {
           createdAt: new Date(),
           actionToken,
           ...lastingGrantState(params),
-          // The prompt is an edit of the status message, so a reply to the
-          // prompt is a reply to that message. A native run has the id of its
-          // prompt only once it is posted.
+          // With a status message, the prompt is an edit of it, so a reply to
+          // the prompt is a reply to that message. A native run and a run
+          // without a status message have the id of their prompt only once it
+          // is posted.
           ...(statusMessageId ? { promptMessageId: statusMessageId } : {}),
           ...(params.toolDisplayName ? { toolDisplayName: params.toolDisplayName } : {}),
           startResultPollingFallback,
@@ -3807,7 +3822,8 @@ export class ChannelReader {
             resetPollDeadline()
             acceptProgressUpdates = true
             // In native mode the posted confirmation is what the user sees; the
-            // status returns with the next step or heartbeat.
+            // status returns with the next step or heartbeat. A run without a
+            // status message has nothing to edit: editStatus does nothing.
             return nativeStatus ? Promise.resolve() : editStatus(content, 'status')
           },
         }
@@ -3821,7 +3837,7 @@ export class ChannelReader {
           params.shellCard,
           params.notificationRendered
         )
-        if (!nativeStatus) {
+        if (statusMessageId !== undefined) {
           await editStatus(notification, 'status', promptOptions)
           return
         }
@@ -3837,7 +3853,7 @@ export class ChannelReader {
             )
             if (!promptMessageId) throw new Error('the prompt was posted without a message id')
             entry.promptMessageId = promptMessageId
-            nativeStatus.clear()
+            nativeStatus?.clear()
           } catch (err) {
             logCaughtError('error', 'approval_prompt_failed', err, { taskId })
             // The next result read posts it again.
@@ -3921,7 +3937,7 @@ export class ChannelReader {
                       logFields: { taskId },
                     }),
                     taskId,
-                    ...(nativeStatus
+                    ...(statusMessageId === undefined
                       ? {}
                       : {
                           edit: (content: string, fallbackText?: string) =>
