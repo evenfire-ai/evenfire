@@ -853,7 +853,9 @@ export const CHANGED_ELSEWHERE_TEXT =
  * this tab moved its highest mode (spec section 6.3 B1, D5;
  * `ModesCardState.switchNotice`), for each way the run ended: it stored
  * Manual, or found it ("Already Manual"). It takes the place of
- * `CHANGED_ELSEWHERE_TEXT`; the two never show together.
+ * `CHANGED_ELSEWHERE_TEXT`, unless the run's stored Host brought a clean card
+ * another writer's change, which keeps that text (Ruling 37); the two never
+ * show together.
  */
 export const SWITCH_NOTICES: Readonly<Record<'saved' | 'already', string>> = {
   saved: 'Highest mode was set to Manual just now.',

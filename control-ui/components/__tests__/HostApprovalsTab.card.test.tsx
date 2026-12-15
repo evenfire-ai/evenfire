@@ -3267,27 +3267,63 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         second.unmount()
       })
 
-      it("decided, spec silent (owner ruling pending): another writer's change that comes inside this tab's switch's own stored Host shows on a clean card with the switch's notice only", async () => {
-        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
-        openEdit()
-        // Another writer turns Slack's switch off; no load brings it before the switch.
-        fake.writeExternal('foo', spec => {
-          spec.approval = { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }
-        })
-        await clickSetToManual()
-        await switchEnded()
+      describe("Ruling 37: another writer's change inside this tab's switch's own Host keeps \"changed elsewhere\"", () => {
+        it('saved: a policy change another writer made comes in the switch\'s answer; the clean card says "changed elsewhere" and no switch notice', async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+          openEdit()
+          // Another writer picks "Nobody (Desktop only)"; no load brings it before the switch.
+          fake.writeExternal('foo', spec => {
+            spec.approval = { modeCeiling: 'auto', defaultPolicy: 'cli_only' }
+          })
+          await clickSetToManual()
+          await switchEnded()
 
-        expect(
-          writes(fake).map(entry => sent(entry)),
-          "the switch's PUT carries their change"
-        ).toEqual([{ modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }])
-        expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
-        expect(
-          channelSwitch('slack').checked,
-          "the clean card shows the other writer's value"
-        ).toBe(false)
-        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
-        tab.unmount()
+          expect(
+            writes(fake).map(entry => sent(entry)),
+            "the switch's PUT carries their change"
+          ).toEqual([{ modeCeiling: 'manual', defaultPolicy: 'cli_only' }])
+          expect(editNotices()).toEqual([CHANGED_ELSEWHERE_TEXT])
+          expect(
+            checkedIn(WHO_CAN_RAISE_LABEL),
+            "the clean card shows the other writer's value"
+          ).toEqual(['Nobody (Desktop only)'])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          tab.unmount()
+        })
+
+        it('already: the read that found Manual brings another writer\'s policy change; the clean card says "changed elsewhere" and no switch notice', async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+          openEdit()
+          fake.writeExternal('foo', spec => {
+            spec.approval = { modeCeiling: 'manual', defaultPolicy: 'cli_only' }
+          })
+          await clickSetToManual()
+          await switchEnded()
+
+          expect(writes(fake), 'the switch found Manual and wrote nothing').toEqual([])
+          expect(reads(fake), "the switch's read").toHaveLength(1)
+          expect(editNotices()).toEqual([CHANGED_ELSEWHERE_TEXT])
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          tab.unmount()
+        })
+
+        it('partner: on an inheriting agent the switch creates the block; only the highest mode and the stored policy move, so the clean card shows the switch notice', async () => {
+          const { fake, tab } = await showTab(undefined)
+          openEdit()
+          expect(shownDirty()).toBe(false)
+          await clickSetToManual()
+          await switchEnded()
+
+          expect(
+            writes(fake).map(entry => sent(entry)),
+            'the block it created'
+          ).toEqual([{ modeCeiling: 'manual' }])
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          tab.unmount()
+        })
       })
 
       it('the later notice replaces the earlier: "changed elsewhere", then the switch; then "changed elsewhere" again', async () => {

@@ -23,7 +23,12 @@
  * The card in Edit has one notice: "changed elsewhere" for new data that
  * changed a clean card and came with no write of this tab, or the switch's
  * own notice after a switch outcome. The later of the two replaces the
- * earlier, and an edit of the draft ends either.
+ * earlier, and an edit of the draft ends either. A switch run's stored Host
+ * is its own fresh read, so it carries every change another writer made
+ * since the card's data: on a clean open card, the switch's notice takes the
+ * place of "changed elsewhere" only when that Host changed what the card
+ * showed in the highest mode alone, and in the stored policy when the run
+ * created the block (Ruling 37).
  */
 import { useCallback, useMemo, useState } from 'react'
 import type { HostResource } from '@lib/api'
@@ -50,14 +55,26 @@ import type {
   ModesCard,
   ModesCardInput,
   ModesCardState,
+  ModesCardSwitchEvent,
 } from './types'
 
 export type { CardDraft, ModesCardState } from './types'
 
 type Source = ModesCardInput['source']
 
-/** The card's state, the source that came with its `stored`, and the block creations taken. */
-type Held = { card: ModesCardState; source: Source; creations: number }
+/**
+ * The card's state, the source that came with its `stored`, the block
+ * creations taken, the number of the last switch event seen, and whether that
+ * event's stored Host brought a clean open card another writer's change
+ * (Ruling 37): its outcome then leaves "changed elsewhere" in place.
+ */
+type Held = {
+  card: ModesCardState
+  source: Source
+  creations: number
+  switchSeq: number
+  switchForeign: boolean
+}
 
 /** Telegram, email, Slack and Teams: the channels whose settings the card owns. */
 const MESSAGING_CHANNELS = Object.keys(cardSettingsOf(undefined).channels) as MessagingChannel[]
@@ -261,12 +278,20 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
  * with a write of this instance (`ownWrite`): that change is not from
  * elsewhere (spec section 6.9). Saying so replaces a switch notice. A dirty
  * card updates `stored` only.
+ *
+ * Data that comes with a switch event (`switchEvent`) is that run's stored
+ * Host. It is this tab's own only where it moved what the switch moves: the
+ * highest mode, and the policy a block the run created holds
+ * (`switchOnlyMoved`). Any other change in it is another writer's, so the
+ * open card says "changed elsewhere", and the event's outcome keeps that
+ * notice (`switchForeign`; Ruling 37).
  */
 function takeData(
   held: Held,
   stored: HostResource | null,
   source: Source,
-  ownWrite: boolean
+  ownWrite: boolean,
+  switchEvent: ModesCardSwitchEvent | null
 ): Held {
   const { card } = held
   const name = hostName(stored)
@@ -287,14 +312,39 @@ function takeData(
       },
     }
   }
-  if (card.editing && !ownWrite) {
-    return { ...held, source, card: { ...next, changedElsewhere: true, switchNotice: null } }
+  const elsewhere =
+    switchEvent === null
+      ? !ownWrite
+      : !switchOnlyMoved(draftOf(card.base), next.draft, switchEvent.created)
+  if (card.editing && elsewhere) {
+    return {
+      ...held,
+      source,
+      card: { ...next, changedElsewhere: true, switchNotice: null },
+      switchForeign: switchEvent !== null,
+    }
   }
   return {
     ...held,
     source,
     card: { ...next, changedElsewhere: card.changedElsewhere, switchNotice: card.switchNotice },
   }
+}
+
+/**
+ * Whether `after` differs from `before` only in what a switch run moves: the
+ * highest mode, and, when the run created the block, the policy that block
+ * holds (O-1).
+ */
+function switchOnlyMoved(before: CardDraft, after: CardDraft, created: boolean): boolean {
+  return sameDraft(
+    {
+      ...before,
+      highestMode: after.highestMode,
+      policy: created ? after.policy : before.policy,
+    },
+    after
+  )
 }
 
 /**
@@ -342,9 +392,16 @@ function advance(held: Held, input: ModesCardInput): Held {
   // A counter that moved says this render's data comes with this tab's own
   // block-creating write.
   const ownWrite = input.ownBlockCreations > held.creations
-  let next = held
+  // A switch event not seen yet comes in the render that brings its stored
+  // Host as new data; its outcome is applied after this (`applySwitchOutcome`).
+  const switchEvent =
+    input.switchEvent !== null && input.switchEvent.seq !== held.switchSeq
+      ? input.switchEvent
+      : null
+  let next =
+    switchEvent === null ? held : { ...held, switchSeq: switchEvent.seq, switchForeign: false }
   if (held.card.stored !== input.stored || !sameSource(held.source, input.source)) {
-    next = takeData(next, input.stored, input.source, ownWrite)
+    next = takeData(next, input.stored, input.source, ownWrite, switchEvent)
   }
   if (ownWrite) next = takeOwnBlockCreation(next)
   return next.creations === input.ownBlockCreations
@@ -400,18 +457,22 @@ function withBase(held: Held, change: (card: ModesCardState) => ModesCardState):
  * no frame shows the old data with the new input.
  */
 export function useModesCard(input: ModesCardInput): ModesCard {
-  const { stored, source, ownBlockCreations } = input
+  const { stored, source, ownBlockCreations, switchEvent } = input
   const [held, setHeld] = useState<Held>(() => ({
     card: settledOn(stored, source, false, 0),
     source,
     creations: ownBlockCreations,
+    // An event the card mounts with is not new.
+    switchSeq: switchEvent?.seq ?? 0,
+    switchForeign: false,
   }))
   if (
     held.card.stored !== stored ||
     !sameSource(held.source, source) ||
-    held.creations !== ownBlockCreations
+    held.creations !== ownBlockCreations ||
+    (switchEvent !== null && switchEvent.seq !== held.switchSeq)
   ) {
-    setHeld(previous => advance(previous, { stored, source, ownBlockCreations }))
+    setHeld(previous => advance(previous, { stored, source, ownBlockCreations, switchEvent }))
   }
 
   const edit = useCallback(() => {
@@ -485,12 +546,16 @@ export function useModesCard(input: ModesCardInput): ModesCard {
    * "When a write of this instance creates the block"; O-1). When another
    * writer created the block, the base keeps "no block", so the next Save
    * stops at the inheritance check. Every other base setting and draft value
-   * stays. The card shows the notice of `kind` in place of any earlier one.
+   * stays. The card shows the notice of `kind` in place of any earlier one,
+   * unless the run's stored Host brought another writer's change to the clean
+   * card (`switchForeign`, Ruling 37): "changed elsewhere" then stays, and the
+   * switch's notice does not show.
    */
   const applySwitchOutcome = useCallback(
     (outcome: HostResource, created: boolean, kind: 'saved' | 'already') => {
       setHeld(previous =>
-        withBase(previous, card => {
+        withBase({ ...previous, switchForeign: false }, card => {
+          const foreign = previous.switchForeign
           const outcomeBlock = approvalBlockOf(outcome)
           const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
           copyKey(block, outcomeBlock, 'modeCeiling')
@@ -511,8 +576,8 @@ export function useModesCard(input: ModesCardInput): ModesCard {
               highestMode: cardSettingsOf(outcomeBlock).highestMode,
               policy,
             },
-            changedElsewhere: false,
-            switchNotice: kind,
+            changedElsewhere: foreign && card.changedElsewhere,
+            switchNotice: foreign ? null : kind,
           }
         })
       )

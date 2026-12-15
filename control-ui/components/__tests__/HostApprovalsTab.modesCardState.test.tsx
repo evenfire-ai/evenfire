@@ -75,9 +75,13 @@ function tabWith(name: string, generation: number, approval?: Block): ApprovalTa
   return tab
 }
 
-/** What the tab passes the card for `shown`. */
-function propsOf(shown: ApprovalDisplayView, ownBlockCreations = 0): CardProps {
-  return { stored: shown.host, source: shown.settingsSource, ownBlockCreations }
+/** What the tab passes the card for `shown`; `switchEvent` comes with a switch run's stored Host. */
+function propsOf(
+  shown: ApprovalDisplayView,
+  ownBlockCreations = 0,
+  switchEvent: CardProps['switchEvent'] = null
+): CardProps {
+  return { stored: shown.host, source: shown.settingsSource, ownBlockCreations, switchEvent }
 }
 
 function renderCard(initial: CardProps) {
@@ -589,10 +593,11 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.state.changedElsewhere).toBe(true)
     expect(result.current.state.switchNotice).toBeNull()
 
-    // This tab's switch: its stored Host as new data, then its outcome.
+    // This tab's switch: its stored Host as new data with its event, then its
+    // outcome. Only the highest mode moved, so its notice takes the slot.
     const switched = at(6, host('foo', { modeCeiling: 'manual' }))
     expect(tab.applyWrite(['settings'], switched)).toBe(true)
-    rerender(propsOf(view(tab)))
+    rerender(propsOf(view(tab), 0, { seq: 1, stored: switched, kind: 'saved', created: false }))
     act(() => result.current.applySwitchOutcome(switched, false, 'saved'))
     expect(result.current.state.changedElsewhere).toBe(false)
     expect(result.current.state.switchNotice).toBe('saved')

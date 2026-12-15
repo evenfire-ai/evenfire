@@ -169,7 +169,9 @@ export type ModesCardState = {
    * §6.3 B1 (D5): a switch run of this tab moved the open card's highest mode;
    * the kind of its outcome picks the notice (`SWITCH_NOTICES`). The card has
    * one notice: this and `changedElsewhere` are never both set, and the later
-   * event's notice replaces the earlier one. An edit of the draft ends either.
+   * event's notice replaces the earlier one, except that a switch whose stored
+   * Host brought a clean card another writer's change leaves "changed
+   * elsewhere" (Ruling 37). An edit of the draft ends either.
    */
   switchNotice: 'saved' | 'already' | null
 }
@@ -185,6 +187,12 @@ export type ModesCardInput = {
    * saves and the "Set to Manual now" runs that created the block.
    */
   ownBlockCreations: number
+  /**
+   * The card's `switchEvent`. A new one comes in the render that brings its
+   * stored Host as new data, which tells this tab's own change from another
+   * writer's (Ruling 37); the card applies its outcome (`applySwitchOutcome`).
+   */
+  switchEvent: ModesCardSwitchEvent | null
 }
 
 /** One message of the "Listed people" parser, on its line (counted from 1, blank lines too). */

@@ -331,7 +331,9 @@ function messageBody(
  * event once, by its number; one it mounts with is not new. With no save
  * running, an open confirmation dialog closes, and a card in Edit moves its
  * base and draft to the outcome (`applySwitchOutcome`) and shows the
- * outcome's notice. A card in the read view takes nothing from it. While a
+ * outcome's notice; when the run's stored Host brought a clean card another
+ * writer's change, "changed elsewhere" shows instead (Ruling 37). A card in
+ * the read view takes nothing from it. While a
  * save runs, the save keeps the input it captured at Save, and the card
  * holds the event: once the save has settled, either way, the same rule
  * applies if the card is still in Edit. A failed run sends no event, so the
@@ -348,7 +350,7 @@ export function ModesCard({
   onSettled,
 }: ModesCardProps) {
   const titleId = useId()
-  const card = useModesCard({ stored, source, ownBlockCreations })
+  const card = useModesCard({ stored, source, ownBlockCreations, switchEvent })
   const { state, isDirty, saveInput } = card
   const { base, stored: shown, editing } = state
   const [saving, setSaving] = useState(false)
