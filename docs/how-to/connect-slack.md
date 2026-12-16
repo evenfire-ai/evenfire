@@ -210,8 +210,8 @@ settings are saved, before anything is written:
   settings again.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` carries Slack's error.
-- `503 slack_app_check_unavailable`: Slack did not answer the check. Nothing
-  was saved; try again.
+- `503 slack_app_check_unavailable`: Slack did not answer the check. This
+  request saved nothing; try again.
 
 The credential routes are not checked, so a sharing made there, or one older
 than the check, is reported in the control-api log instead. Each time
