@@ -175,6 +175,7 @@ describe('provider message authorization over the recorded resolve answers', () 
     ).resolves.toEqual({
       authorized: false,
       reason: 'unresolved',
+      noticeReason: 'no_match',
     })
 
     expectOneResolveRequest()
@@ -196,6 +197,7 @@ describe('provider message authorization over the recorded resolve answers', () 
     ).resolves.toEqual({
       authorized: false,
       reason: 'unresolved',
+      noticeReason: 'missing_channel_grant',
     })
 
     expectOneResolveRequest()

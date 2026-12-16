@@ -90,6 +90,39 @@ describe('RPCClient - sendMessage()', () => {
     expect(body.messageId).toBe('msg-1')
   })
 
+  it('logs an email it sends without its Message-ID', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      mockFetch.mockReturnValueOnce(
+        mockOkResponse({ success: true, status: 'completed', model: 'gpt-4' })
+      )
+
+      const client = new RPCClient('http://mcp-host:8080')
+      await client.sendMessage(
+        makeMessage({
+          channelType: 'email',
+          channelId: 'INBOX',
+          sender: 'sender-email-a@example.com',
+          messageId: 'fixture-message-77@example.com',
+        })
+      )
+
+      const lines = [log, warn, error].flatMap(spy =>
+        spy.mock.calls.map(call => call.map(String).join(' '))
+      )
+      // Liveness witness: sendMessage logged its send and called mcp-host once.
+      expect(lines).toContain('[RPC] Sending email message to mcp-host')
+      expect(mockFetch).toHaveBeenCalledOnce()
+      expect(lines.filter(line => line.includes('fixture-message-77@example.com'))).toEqual([])
+    } finally {
+      log.mockRestore()
+      warn.mockRestore()
+      error.mockRestore()
+    }
+  })
+
   it('forwards stable provider identity to mcp-host for channel workflow tools', async () => {
     mockFetch.mockReturnValueOnce(
       mockOkResponse({ success: true, status: 'completed', model: 'gpt-4' })
@@ -616,6 +649,48 @@ describe('RPCClient - read-side direct mcp-host calls', () => {
       'Failed to get task result: 401'
     )
     expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+// P03: a failed read of the scheduled results rejects, so the poll logs
+// cron_poll_failed instead of reading an empty list.
+describe('RPCClient - getCronResults() failures', () => {
+  const CRON_RESULTS_URL = 'http://mcp-host:8080/v1/runtime/cron/results'
+
+  it('rejects with the status when mcp-host answers 503 (T-P03-1)', async () => {
+    mockFetch.mockReturnValueOnce(mockErrorResponse(503))
+
+    const client = new RPCClient('http://mcp-host:8080')
+    await expect(client.getCronResults()).rejects.toThrow('cron results read failed: HTTP 503')
+    // Witness: the read was made.
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(mockFetch.mock.calls[0]![0]).toBe(CRON_RESULTS_URL)
+  })
+
+  it('rejects when the request itself fails (T-P03-2)', async () => {
+    mockFetch.mockRejectedValueOnce(new Error('connect ECONNREFUSED'))
+
+    const client = new RPCClient('http://mcp-host:8080')
+    await expect(client.getCronResults()).rejects.toThrow('connect ECONNREFUSED')
+    // Witness: the read was made.
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(mockFetch.mock.calls[0]![0]).toBe(CRON_RESULTS_URL)
+  })
+
+  it('rejects when a 200 answer is not JSON (T-P03-2)', async () => {
+    mockFetch.mockReturnValueOnce(
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.reject(new SyntaxError('Unexpected token < in JSON')),
+      })
+    )
+
+    const client = new RPCClient('http://mcp-host:8080')
+    await expect(client.getCronResults()).rejects.toThrow('Unexpected token < in JSON')
+    // Witness: the read was made.
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(mockFetch.mock.calls[0]![0]).toBe(CRON_RESULTS_URL)
   })
 })
 

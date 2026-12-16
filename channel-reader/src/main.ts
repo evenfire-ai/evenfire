@@ -1,6 +1,16 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import {
+  type AdapterPlan,
+  type PlannedAdapter,
+  adapterPlansEqual,
+  channelsByAdapterMedium,
+  hasTeamsChannelConfig,
+  planAdapters,
+  providerTargetFromChannel,
+  telegramChatsToDrop,
+} from './adapterPlan'
+import {
   TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
   type ToolApprovalDecision,
   parseApprovalTextCommand,
@@ -11,8 +21,13 @@ import {
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
-import { deliverSlackAnswer } from './channels/slackDelivery'
-import { channelRunErrorText } from './channels/slackText'
+import {
+  type SlackAnswerDelivery,
+  deliverSlackAnswer,
+  deliverSlackAnswerOutcome,
+} from './channels/slackDelivery'
+import { statusTextForSteps } from './channels/slackStatusText'
+import { escapeSlackText, runErrorText } from './channels/slackText'
 import { config } from './config'
 import {
   CredentialsResolver,
@@ -31,6 +46,7 @@ import {
   type TeamsMessageHandoff,
   createChannelReaderHandoffServer,
 } from './handoffServer'
+import { createNativeRunStatus } from './nativeRunStatus'
 import type { NotificationDeliveryClient } from './notificationDeliveryClient'
 import { createProgressStream } from './progressClient'
 import { formatFinalMessage, formatProgressUpdate } from './progressFormatter'
@@ -53,13 +69,13 @@ import {
   type ChannelAttachmentIngestMetadataV1,
   type ChannelAttachmentReceiptV1,
   CommunicationChannelCRD,
-  CommunicationChannelSpec,
   Message,
   ProgressStep,
   type ProviderAttachmentDescriptorV1,
   ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
+  type UnresolvedNoticeReason,
   normalizeSessionChannelId,
 } from './types'
 import { WorkflowApprovalCoordinator } from './workflowApprovalCoordinator'
@@ -133,8 +149,8 @@ interface PendingApprovalState {
   promptMessageId?: string
   /**
    * The tool's display name from mcp-host's `suspended` event, named in the
-   * decision confirmation. Absent on the synchronous paths, whose
-   * `waiting_approval` payload carries no tool name.
+   * decision confirmation. Absent when mcp-host answered the send itself with
+   * `waiting_approval`, which carries no tool name.
    */
   toolDisplayName?: string
   startResultPollingFallback?: () => void
@@ -180,6 +196,78 @@ const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
  * longer be decided: unknown, no longer waiting, or expired.
  */
 const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
+/**
+ * The code mcp-host sends when a denied call was cancelled and its request is
+ * used up, but the denial could not be stored.
+ */
+const DENIAL_NOT_SAVED_CODE = 'denial_not_saved'
+
+/** The reply to a tool decision that failed. The cause is logged, never shown. */
+function toolDecisionFailureText(code: string | undefined): string {
+  if (code === APPROVAL_NOT_PENDING_CODE) return 'This approval request is no longer pending.'
+  if (code === DENIAL_NOT_SAVED_CODE) {
+    return "The tool will not be executed, but I couldn't save your denial."
+  }
+  return "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
+}
+
+function logApprovalDecisionRefused(
+  result: { error?: string; code?: string },
+  requestId: string
+): void {
+  logCaughtError('warn', 'approval_decision_refused', result.error ?? 'no error message', {
+    requestId,
+    errorCode: result.code ?? null,
+  })
+}
+
+/** Log the error of an mcp-host answer. Its message reaches no chat. */
+function logHostRefusal(
+  level: 'error' | 'warn',
+  event: string,
+  error: { code?: string; message?: string; retryable?: boolean } | undefined,
+  fields: Record<string, string>
+): void {
+  logCaughtError(level, event, error?.message || 'no error message', {
+    ...fields,
+    errorCode: error?.code ?? null,
+    retryable: error?.retryable ?? null,
+  })
+}
+
+const WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT = 'Workflow result could not be downloaded.'
+
+/** mcp-host may have created the task: the answer was lost or asks for a retry. */
+const CREATE_UNCONFIRMED_TEXT =
+  "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
+const CREATE_REFUSED_TEXT =
+  "I couldn't process this message. If it keeps happening, contact your admin."
+const STILL_SYNCING_TEXT = 'Final response is still syncing.'
+const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
+// Sent after a failed attachment send, which may have delivered some of them
+// already (Telegram sends each photo and document on its own), and may carry
+// photos as well as documents.
+const ATTACHMENTS_FAILED_TEXT = 'One or more attachments could not be delivered.'
+/** Shortest time between two delivery attempts of one scheduled result. */
+const CRON_RESULT_RETRY_MS = 60 * 1000
+/** How long mcp-host keeps a scheduled result that nobody acknowledged. */
+const CRON_RESULT_ATTEMPT_TTL_MS = 30 * 60 * 1000
+/**
+ * How long a scheduled Slack result that posted nothing is retried without
+ * telling the channel. Well under the 30 minutes mcp-host keeps an
+ * unacknowledged result (CRON_RESULT_ATTEMPT_TTL_MS).
+ */
+const CRON_RESULT_SILENT_RETRY_MS = 10 * 60 * 1000
+/** The last delivery attempt of a scheduled result. */
+interface CronResultAttempt {
+  at: number
+  /**
+   * The delivery returned without throwing: what it posts is in the
+   * conversation (an email result posts nothing). Only the acknowledge is
+   * missing.
+   */
+  posted: boolean
+}
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -188,11 +276,26 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
  * retry of an event comes about 6 minutes after the first delivery.
  */
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
-/** One "you are not linked" notice per Slack user per conversation per day. */
+/**
+ * One unresolved-sender notice per day for each cause, app, user and
+ * conversation (see the key in sendUnresolvedSenderNotice).
+ */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
-// Slack: one notice for every refused sender (no matching email, not linked, or
-// removed); it names no email address. Teams links only through Connect
-// Microsoft Teams, so its notice says that.
+/** How long a notice that could not be sent holds back the next attempt. */
+const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
+/**
+ * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
+ * does for every `communication_channel_access_denied` of control-api: a known
+ * person without access to this conversation, or a Host or channel that does not
+ * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_TELEGRAM instead: there
+ * control-api can deny access after it found a linked account, so this text
+ * could tell a group that the sender's account is linked.
+ */
+const MISSING_CHANNEL_GRANT_NOTICE_COPY =
+  "You don't have access to me in this conversation. Ask your admin for access."
+// Slack: one notice for every sender without a linked account here (no matching
+// email, not linked, or removed); it names no email address. Teams links only
+// through Connect Microsoft Teams, so its notice says that.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
   'If you use Evenfire with a different email, link this account from your Evenfire ' +
@@ -261,7 +364,7 @@ const UNRESOLVED_NOTICE_COPY_TELEGRAM =
  */
 export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
 /**
- * Limiter key prefix for a provider identity with no workspace/tenant scope.
+ * Limiter key scope for a provider identity with no workspace/tenant scope.
  * Only Telegram ever reaches this: Slack and Teams identities always carry a
  * real workspaceId (senderNoticeTarget returns null otherwise), so this literal
  * can never collide with an actual workspace or tenant id.
@@ -349,6 +452,19 @@ class TransferSlots {
       return
     }
     this.available += 1
+  }
+}
+
+/** The thread root a Teams channel conversation id names in its `;messageid=` suffix. */
+function teamsConversationRootId(conversationId: string): string | undefined {
+  const match = /[;?&]messageid=([^;?&]+)/i.exec(conversationId)
+  const rawId = match?.[1]?.trim()
+  if (!rawId) return undefined
+  try {
+    return decodeURIComponent(rawId).trim() || undefined
+  } catch {
+    // Not percent-encoded: the id is used as it was sent.
+    return rawId
   }
 }
 
@@ -751,7 +867,7 @@ function mcpHostSessionOf(msg: Message): string {
   ])
 }
 
-/** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
+/** The prompt for a send answered with a waiting approval; `msg` is the message it answers. */
 function renderedApprovalPrompt(
   msg: Message,
   approval: {
@@ -764,7 +880,8 @@ function renderedApprovalPrompt(
   const shellCard = readShellCard(approval.shellCard)
   const notification = approvalPromptText(approval.notification, shellCard, msg)
   return {
-    notification,
+    // Slack reads mention markup in plain text; its blocks keep the notification as it is.
+    notification: msg.channelType === 'slack' ? escapeSlackText(notification) : notification,
     options: toolApprovalMessageOptions(
       msg.channelType,
       notification,
@@ -778,27 +895,6 @@ function renderedApprovalPrompt(
 
 function supportedTelegramOperationalChatType(value: unknown): TelegramProviderChatType | null {
   return value === 'private' || value === 'group' || value === 'supergroup' ? value : null
-}
-
-function providerTargetFromChannel(
-  channelCRD: CommunicationChannelCRD
-): ProviderTargetIdentity | null {
-  const hostRef = channelCRD.spec.hostRef?.trim()
-  const communicationChannelName = channelCRD.name?.trim()
-  const communicationChannelNamespace = channelCRD.namespace?.trim()
-  if (!hostRef || !communicationChannelName || !communicationChannelNamespace) return null
-  return { hostRef, communicationChannelNamespace, communicationChannelName }
-}
-
-function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.teams && spec.teams.length > 0) return true
-  const settings = spec.teamsSettings
-  return !!(
-    settings?.tenantId?.trim() ||
-    settings?.appId?.trim() ||
-    settings?.appName?.trim() ||
-    settings?.replyOnlyWhenMentioned !== undefined
-  )
 }
 
 type ChannelReaderRpcClient = Pick<
@@ -884,27 +980,6 @@ export class NoReadableChannelCredentialsError extends Error {
   }
 }
 
-/** The channels of a set that need an adapter of each medium. */
-function channelsByAdapterMedium(channels: CommunicationChannelCRD[]): {
-  telegram: CommunicationChannelCRD[]
-  email: CommunicationChannelCRD[]
-  slack: CommunicationChannelCRD[]
-  teams: CommunicationChannelCRD[]
-} {
-  return {
-    telegram: channels.filter(
-      c =>
-        (c.spec.telegram && c.spec.telegram.length > 0) ||
-        (c.spec.telegramSettings &&
-          typeof c.spec.telegramSettings === 'object' &&
-          !Array.isArray(c.spec.telegramSettings))
-    ),
-    email: channels.filter(c => c.spec.email && c.spec.email.length > 0),
-    slack: channels.filter(c => hasSlackChannelConfig(c.spec)),
-    teams: channels.filter(c => hasTeamsChannelConfig(c.spec)),
-  }
-}
-
 function communicationChannelSetKey(channel: CommunicationChannelCRD): string {
   return `${channel.namespace}/${channel.name}`
 }
@@ -920,6 +995,8 @@ function channelSetFingerprint(channels: CommunicationChannelCRD[]): string {
       .sort(([a], [b]) => a.localeCompare(b))
   )
 }
+
+type CronResult = Awaited<ReturnType<RPCClient['getCronResults']>>[number]
 
 export class ChannelReader {
   private watcher?: InstanceType<typeof CommunicationChannelWatcher>
@@ -941,6 +1018,11 @@ export class ChannelReader {
    * though the channel set already equals the candidate.
    */
   private adapterSwapComplete: boolean = true
+  /**
+   * What the connected adapters were built from; null while a swap runs, after
+   * one that failed and before the first one ends. Holds credentials: never log it.
+   */
+  private appliedAdapterPlan: AdapterPlan | null = null
   private rpcClient: ChannelReaderRpcClient
   private notificationDeliveryClient: NotificationDeliveryClient | null
   private sleepImpl: (ms: number) => Promise<void>
@@ -1007,11 +1089,15 @@ export class ChannelReader {
   private readonly attachmentTransferSlots = new TransferSlots(
     CHANNEL_ATTACHMENT_CONCURRENT_TRANSFERS
   )
-  /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
-  private unresolvedNoticesSent: Map<string, { seenAt: number }> = new Map()
+  /**
+   * Unresolved-sender notice attempts, keyed by cause + sending app + workspace +
+   * user + conversation. An entry holds back the next notice until `expiresAt`;
+   * from then on it counts as absent, and cleanupStaleApprovals removes it.
+   */
+  private unresolvedNoticesSent: Map<string, { expiresAt: number }> = new Map()
   /**
    * Whether the global-cap warning below has already logged for the current
-   * capped episode. Reset to false once cleanupStaleApprovals' TTL sweep drains
+   * capped episode. Reset to false once cleanupStaleApprovals' sweep drains
    * unresolvedNoticesSent back under UNRESOLVED_NOTICE_GLOBAL_CAP, so a later
    * trip into the cap logs again instead of staying silent forever.
    */
@@ -1023,6 +1109,15 @@ export class ChannelReader {
    * linked" notice for 24 hours, and the reverse.
    */
   private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
+  /**
+   * The last delivery attempt of each scheduled result, by result id: its time,
+   * and whether the delivery returned, so that a result whose acknowledge failed
+   * is acknowledged again and not posted again. A result missing from one poll
+   * answer keeps its entry: only an acknowledge deletes it, and
+   * cleanupStaleApprovals after CRON_RESULT_ATTEMPT_TTL_MS. A failed poll
+   * returns before any entry is read.
+   */
+  private cronResultAttempts: Map<string, CronResultAttempt> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
   /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
@@ -1033,8 +1128,10 @@ export class ChannelReader {
   private defaultAdapterKeyByChannelType: Map<ChannelType, string> = new Map()
   /**
    * The workflow approval poll targets, built once per initializeAdapters run
-   * from the adapters and bindings that run set up. shutdownAdapters replaces
-   * the array with an empty one before it disconnects any adapter.
+   * from the adapters and bindings that run set up, and again by each
+   * `applyServedPlan`, which changes the bindings of the same adapters.
+   * shutdownAdapters replaces the array with an empty one before it disconnects
+   * any adapter.
    */
   private notificationPollTargets: readonly NotificationPollTarget[] = []
   /**
@@ -1201,16 +1298,14 @@ export class ChannelReader {
    * Initialize channel adapters for the current channel set from credentials
    * that `prepareCredentials` resolved. If no channels are loaded yet (zero
    * CRDs match the hostRef filter), logs a warning and returns. The CRD
-   * watcher will trigger a restart when channels appear.
+   * watcher will trigger a restart when channels appear. Returns the plan the
+   * adapters were built from; it holds credentials.
    */
-  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<void> {
+  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<AdapterPlan> {
     const generation = this.notificationPollTargetsGeneration
     console.log('[Main] Initializing channel adapters...')
     this.notificationPollTargets = []
-    this.adapterKeysByCommunicationChannel.clear()
-    this.loggedMissingAdapters.clear()
-    this.adapterKeysByRuntimeChannel.clear()
-    this.defaultAdapterKeyByChannelType.clear()
+    this.clearAdapterRoutes()
 
     // The poll targets are built in `finally`, so the early returns below and a
     // connect that throws part-way still build them from the channels bound so
@@ -1220,267 +1315,118 @@ export class ChannelReader {
         this.validateChannelConfig(channel)
       }
 
-      const {
-        telegram: ccsWithTelegram,
-        email: ccsWithEmail,
-        slack: ccsWithSlack,
-        teams: ccsWithTeams,
-      } = channelsByAdapterMedium(this.channels)
+      const plan = planAdapters(this.channels, resolved)
+      const { channelCounts } = plan
+      console.log(`[Main] needsTelegram: ${channelCounts.telegram > 0}`)
+      console.log(`[Main] needsEmail: ${channelCounts.email > 0}`)
+      console.log(`[Main] needsSlack: ${channelCounts.slack > 0}`)
+      console.log(`[Main] needsTeams: ${channelCounts.teams > 0}`)
+      this.logAdapterPlanProblems(plan)
 
-      console.log(`[Main] needsTelegram: ${ccsWithTelegram.length > 0}`)
-      console.log(`[Main] needsEmail: ${ccsWithEmail.length > 0}`)
-      console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
-      console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
-
-      // The hand-off server serves only Slack and Teams hand-offs and does not start without
-      // its token (startHandoffServer). The token is optional for a pod without those
-      // channels, so a missing one is reported here, on every run, rather than at start.
-      if (
-        (ccsWithSlack.length > 0 || ccsWithTeams.length > 0) &&
-        !config.channelReaderHandoffToken
-      ) {
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            msg: 'handoff_token_missing',
-            slackChannels: ccsWithSlack.length,
-            teamsChannels: ccsWithTeams.length,
-          })
-        )
-      }
-
-      if (
-        ccsWithTelegram.length === 0 &&
-        ccsWithEmail.length === 0 &&
-        ccsWithSlack.length === 0 &&
-        ccsWithTeams.length === 0
-      ) {
+      if (Object.values(channelCounts).every(count => count === 0)) {
         console.warn(
           '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
         )
-        return
+        return plan
       }
 
-      // Build per-channel-type credential winner. Conflict policy: pick the
-      // CC whose name sorts first (localeCompare en) and log a warning.
-      const pickToken = (
-        ccs: CommunicationChannelCRD[],
-        channelType: 'telegram' | 'slack' | 'email',
-        pluck: (r: ResolvedCredentials) => string | undefined
-      ): { creds: ResolvedCredentials | undefined; sourceChannel?: CommunicationChannelCRD } => {
-        const withCreds = ccs
-          .map(cc => ({
-            cc,
-            name: cc.name,
-            token: pluck(resolved.get(cc.name) ?? {}),
-            creds: resolved.get(cc.name),
-          }))
-          .filter(({ token }) => !!token)
-          .sort((a, b) => a.name.localeCompare(b.name, 'en'))
-        if (withCreds.length === 0) return { creds: undefined }
-        const distinctTokens = new Set(withCreds.map(c => c.token))
-        if (distinctTokens.size > 1) {
-          const losers = withCreds
-            .slice(1)
-            .map(c => c.name)
-            .join(', ')
-          console.warn(
-            `[Main] WARN: multiple CCs with different credentialsSecretRef for ${channelType}; using ${withCreds[0].name}'s token (losers: ${losers}). PR2 will lift this.`
-          )
-        }
-        return { creds: withCreds[0].creds, sourceChannel: withCreds[0].cc }
-      }
-
-      if (ccsWithTelegram.length > 0) {
-        const withTelegramCreds = ccsWithTelegram
-          .map(cc => ({
-            cc,
-            token: resolved.get(cc.name)?.telegramBotToken,
-          }))
-          .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-            Boolean(entry.token)
-          )
-          .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-        const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-        for (const entry of withTelegramCreds) {
-          const current = groupsByToken.get(entry.token) ?? []
-          current.push(entry.cc)
-          groupsByToken.set(entry.token, current)
-        }
-        const telegramCredentialGroups = [...groupsByToken.entries()]
-        if (telegramCredentialGroups.length > 1) {
+      for (const [channelType, label] of [
+        ['telegram', 'Telegram'],
+        ['slack', 'Slack'],
+        ['teams', 'Teams'],
+      ] as const) {
+        const count = plan.adapters.filter(planned => planned.channelType === channelType).length
+        if (count > 1) {
           console.log(
-            `[Main] Initializing ${telegramCredentialGroups.length} Telegram adapters from CommunicationChannel credentials`
+            `[Main] Initializing ${count} ${label} adapters from CommunicationChannel credentials`
           )
-        }
-        for (const [telegramBotToken, ccs] of telegramCredentialGroups) {
-          const sourceChannel = ccs[0]!
-          const providerTargets = ccs
-            .map(cc => providerTargetFromChannel(cc))
-            .filter((target): target is ProviderTargetIdentity => target !== null)
-          const adapterKey = `telegram:${sourceChannel.namespace}/${sourceChannel.name}`
-          for (const cc of ccs) {
-            this.bindAdapterToCommunicationChannel('telegram', cc, adapterKey)
-          }
-          this.defaultAdapterKeyByChannelType.set(
-            'telegram',
-            this.defaultAdapterKeyByChannelType.get('telegram') ?? adapterKey
-          )
-          const adapter = this.adapters.get(adapterKey) ?? new TelegramAdapter(this.rpcClient)
-          await adapter.connect({
-            telegramBotToken,
-            providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-            providerTargets,
-          })
-          this.adapters.set(adapterKey, adapter)
         }
       }
 
-      if (ccsWithEmail.length > 0) {
-        const { creds } = pickToken(ccsWithEmail, 'email', r => r.emailUsername)
-        if (creds?.emailUsername && creds?.emailPassword) {
-          const adapter = this.adapters.get('email') ?? new EmailAdapter()
-          await adapter.connect({
-            emailUsername: creds.emailUsername,
-            emailPassword: creds.emailPassword,
-          })
-          this.adapters.set('email', adapter)
-          for (const cc of ccsWithEmail) {
-            this.bindAdapterToCommunicationChannel('email', cc, 'email')
-          }
-          this.defaultAdapterKeyByChannelType.set('email', 'email')
-        }
-      }
-
-      if (ccsWithSlack.length > 0) {
-        const withSlackCreds = ccsWithSlack
-          .map(cc => ({
-            cc,
-            token: resolved.get(cc.name)?.slackBotToken,
-          }))
-          .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-            Boolean(entry.token)
-          )
-          .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-        const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-        for (const entry of withSlackCreds) {
-          const current = groupsByToken.get(entry.token) ?? []
-          current.push(entry.cc)
-          groupsByToken.set(entry.token, current)
-        }
-        const slackCredentialGroups = [...groupsByToken.entries()]
-        if (slackCredentialGroups.length > 1) {
-          console.log(
-            `[Main] Initializing ${slackCredentialGroups.length} Slack adapters from CommunicationChannel credentials`
-          )
-        }
-        for (const [slackBotToken, ccs] of slackCredentialGroups) {
-          const sourceChannel = ccs[0]!
-          const providerTargets = ccs
-            .map(cc => providerTargetFromChannel(cc))
-            .filter((target): target is ProviderTargetIdentity => target !== null)
-          const adapterKey = `slack:${sourceChannel.namespace}/${sourceChannel.name}`
-          for (const cc of ccs) {
-            this.bindAdapterToCommunicationChannel('slack', cc, adapterKey)
-          }
-          this.defaultAdapterKeyByChannelType.set(
-            'slack',
-            this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
-          )
-          const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter()
-          await adapter.connect({
-            slackBotToken,
-            providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-            providerTargets,
-          })
-          this.adapters.set(adapterKey, adapter)
-        }
-      }
-
-      if (ccsWithTeams.length > 0) {
-        const withTeamsCreds = ccsWithTeams
-          .map(cc => ({
-            cc,
-            appId: cc.spec.teamsSettings?.appId?.trim(),
-            tenantId: cc.spec.teamsSettings?.tenantId?.trim(),
-            password: resolved.get(cc.name)?.teamsAppPassword,
-          }))
-          .filter(
-            (
-              entry
-            ): entry is {
-              cc: CommunicationChannelCRD
-              appId: string
-              tenantId: string
-              password: string
-            } => Boolean(entry.appId && entry.tenantId && entry.password)
-          )
-          .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-        const groupsByCredential = new Map<string, typeof withTeamsCreds>()
-        for (const entry of withTeamsCreds) {
-          const key = `${entry.tenantId}\0${entry.appId}\0${entry.password}`
-          const current = groupsByCredential.get(key) ?? []
-          current.push(entry)
-          groupsByCredential.set(key, current)
-        }
-        const teamsCredentialGroups = [...groupsByCredential.values()]
-        if (teamsCredentialGroups.length > 1) {
-          console.log(
-            `[Main] Initializing ${teamsCredentialGroups.length} Teams adapters from CommunicationChannel credentials`
-          )
-        }
-        for (const entries of teamsCredentialGroups) {
-          const source = entries[0]!
-          const ccs = entries.map(entry => entry.cc)
-          const sourceChannel = source.cc
-          const providerTargets = ccs
-            .map(cc => providerTargetFromChannel(cc))
-            .filter((target): target is ProviderTargetIdentity => target !== null)
-          const serviceUrls = new Map<string, string>()
-          for (const cc of ccs) {
-            for (const group of cc.spec.teams ?? []) {
-              const conversationId = group.channelId?.trim()
-              const serviceUrl = group.serviceUrl?.trim()
-              if (conversationId && serviceUrl) serviceUrls.set(conversationId, serviceUrl)
-            }
-          }
-          const adapterKey = `teams:${sourceChannel.namespace}/${sourceChannel.name}`
-          for (const cc of ccs) {
-            this.bindAdapterToCommunicationChannel('teams', cc, adapterKey)
-          }
-          this.defaultAdapterKeyByChannelType.set(
-            'teams',
-            this.defaultAdapterKeyByChannelType.get('teams') ?? adapterKey
-          )
-          const adapter = this.adapters.get(adapterKey) ?? new TeamsAdapter()
-          await adapter.connect({
-            teamsAppId: source.appId,
-            teamsTenantId: source.tenantId,
-            teamsAppPassword: source.password,
-            teamsServiceUrlsByConversationId: serviceUrls,
-            providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-            providerTargets,
-          })
-          this.adapters.set(adapterKey, adapter)
-        }
+      for (const planned of plan.adapters) {
+        // The email channels get their route once the mailbox is connected, the
+        // other media before the connect.
+        if (planned.channelType !== 'email') this.routeToPlannedAdapter(plan, planned)
+        const adapter = this.adapters.get(planned.key) ?? this.newAdapter(planned.channelType)
+        await adapter.connect(planned.connect)
+        this.adapters.set(planned.key, adapter)
+        if (planned.channelType === 'email') this.routeToPlannedAdapter(plan, planned)
       }
 
       if (this.adapters.size === 0) {
         console.warn(
           '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
         )
-        return
+        return plan
       }
 
       console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
+      return plan
     } finally {
-      if (this.notificationPollTargetsGeneration === generation) {
-        this.notificationPollTargets = buildNotificationPollTargets(
-          this.channels,
-          (medium, channelRef) => this.adapterForCommunicationChannelRef(medium, channelRef)
-        )
-      }
+      if (this.notificationPollTargetsGeneration === generation) this.installPollTargets()
     }
+  }
+
+  /** Builds the workflow approval poll targets of the running channels and their adapters. */
+  private installPollTargets(): void {
+    this.notificationPollTargets = buildNotificationPollTargets(
+      this.channels,
+      (medium, channelRef) => this.adapterForCommunicationChannelRef(medium, channelRef)
+    )
+  }
+
+  /** Empties the route maps of the adapter set and its record of missing adapters. */
+  private clearAdapterRoutes(): void {
+    this.adapterKeysByCommunicationChannel.clear()
+    this.adapterKeysByRuntimeChannel.clear()
+    this.defaultAdapterKeyByChannelType.clear()
+    this.loggedMissingAdapters.clear()
+  }
+
+  /** What an operator has to fix in the channel set of `plan`, logged on every run. */
+  private logAdapterPlanProblems(plan: AdapterPlan): void {
+    const { slack, teams } = plan.channelCounts
+    // The hand-off server serves only Slack and Teams hand-offs and does not start without
+    // its token (startHandoffServer). The token is optional for a pod without those
+    // channels, so a missing one is reported here, on every run, rather than at start.
+    if ((slack > 0 || teams > 0) && !config.channelReaderHandoffToken) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'handoff_token_missing',
+          slackChannels: slack,
+          teamsChannels: teams,
+        })
+      )
+    }
+    if (plan.emailCredentialConflict) {
+      const { used, ignored } = plan.emailCredentialConflict
+      console.warn(
+        `[Main] WARN: multiple CCs with different credentialsSecretRef for email; using ${used}'s token (losers: ${ignored.join(', ')}). PR2 will lift this.`
+      )
+    }
+  }
+
+  private newAdapter(channelType: ChannelType): ChannelAdapter {
+    switch (channelType) {
+      case 'telegram':
+        return new TelegramAdapter(this.rpcClient)
+      case 'email':
+        return new EmailAdapter()
+      case 'slack':
+        return new SlackAdapter()
+      case 'teams':
+        return new TeamsAdapter()
+    }
+  }
+
+  /** Writes the routes of one planned adapter: its channels, their chats and the medium's default. */
+  private routeToPlannedAdapter(plan: AdapterPlan, planned: PlannedAdapter): void {
+    for (const cc of planned.channels) {
+      this.bindAdapterToCommunicationChannel(planned.channelType, cc, planned.key)
+    }
+    const defaultKey = plan.defaultKeys.get(planned.channelType)
+    if (defaultKey) this.defaultAdapterKeyByChannelType.set(planned.channelType, defaultKey)
   }
 
   /**
@@ -1616,6 +1562,20 @@ export class ChannelReader {
     return this.adapters.get(message.channelType)
   }
 
+  /** The key under which `adapters` holds the adapter that adapterForMessage returns. */
+  private adapterKeyForMessage(message: Message): string | undefined {
+    const target = message.providerIdentity?.providerTarget
+    if (target?.communicationChannelNamespace && target.communicationChannelName) {
+      return this.adapterKeysByCommunicationChannel.get(
+        this.communicationChannelAdapterMapKey(message.channelType, {
+          namespace: target.communicationChannelNamespace,
+          name: target.communicationChannelName,
+        })
+      )
+    }
+    return message.channelType
+  }
+
   private adapterForRuntimeSource(source: ChannelReaderRuntimeSource): ChannelAdapter | undefined {
     const adapterKey = this.adapterKeysByRuntimeChannel.get(
       this.runtimeChannelAdapterMapKey(source.channelType, source.channelId)
@@ -1704,9 +1664,10 @@ export class ChannelReader {
     // - Slack DM (`D...`): ALWAYS undefined (single 1:1 session even with replyInThreads: true)
     // - Slack channel (`C...`/`G...`) with replyInThreads: false: inbound threadTs || undefined
     // - Slack channel (`C...`/`G...`) with replyInThreads: true: inbound threadTs || responseThreadTs || messageTs
-    // Replies: `responseThreadTs` when the producer sent one; otherwise, in a channel with
-    // replyInThreads: false, the inbound thread (the session's thread), so a message sent
-    // in a thread is answered in that thread; otherwise top level.
+    // Replies: `responseThreadTs` when the producer sent one; otherwise, with
+    // replyInThreads: false, the inbound thread, so a message sent in a thread is answered
+    // in that thread, in a DM only when that thread is not the message's own ts (a press
+    // on a root card that has replies); otherwise top level.
     const sessionThreadId = isDm
       ? undefined
       : replyInThreads
@@ -1722,7 +1683,9 @@ export class ChannelReader {
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
       messageId: messageTs,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
-      replyToMessageId: responseThreadTs ?? (!isDm && !replyInThreads ? inboundThreadTs : null),
+      replyToMessageId:
+        responseThreadTs ??
+        (replyInThreads ? null : isDm && inboundThreadTs === messageTs ? null : inboundThreadTs),
       slackEventKind,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
@@ -1767,17 +1730,6 @@ export class ChannelReader {
       return null
     }
 
-    const extractConversationMessageId = (conversationId: string): string | undefined => {
-      const match = /[;?&]messageid=([^;?&]+)/i.exec(conversationId)
-      const rawId = match?.[1]?.trim()
-      if (!rawId) return undefined
-      try {
-        return decodeURIComponent(rawId).trim() || undefined
-      } catch {
-        return rawId
-      }
-    }
-
     // Canonical sessionThreadId per C0 / X8:
     // - channel: providerThreadRootId (or legacy `;messageid=` from conversationId, falling back to root-post providerMessageId), NEVER providerReplyToMessageId
     // - personal / groupChat: ALWAYS undefined
@@ -1785,12 +1737,17 @@ export class ChannelReader {
       handoff.providerChannelType === 'channel'
         ? handoff.providerThreadRootId !== undefined
           ? handoff.providerThreadRootId?.trim() || undefined
-          : extractConversationMessageId(handoff.providerConversationId) ||
+          : teamsConversationRootId(handoff.providerConversationId) ||
             handoff.providerMessageId.trim() ||
             undefined
         : undefined
     const replyToMessageId =
       handoff.providerReplyToMessageId?.trim() || handoff.providerMessageId.trim() || null
+    // The hand-off body is parsed JSON, so the declared type is not checked.
+    const sourceMessageId =
+      typeof handoff.providerSourceMessageId === 'string'
+        ? handoff.providerSourceMessageId.trim()
+        : ''
 
     return {
       channelType: 'teams',
@@ -1801,6 +1758,7 @@ export class ChannelReader {
       messageId: handoff.providerMessageId,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId,
+      ...(sourceMessageId ? { sourceMessageId } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
       providerIdentity: {
@@ -1839,10 +1797,11 @@ export class ChannelReader {
   ): Promise<void> {
     const adapter = this.adapterForMessage(message)
     if (!adapter) return
+    const replyChannelId = this.replyChannelId(message)
     const replyTarget = this.replyTargetMessageId(message)
     if (!this.rpcClient.downloadWorkflowResultByRun) {
       await adapter.sendMessage(
-        message.channelId,
+        replyChannelId,
         'Workflow result download is not available from this channel.',
         replyTarget
       )
@@ -1850,11 +1809,11 @@ export class ChannelReader {
     }
     const result = await this.rpcClient.downloadWorkflowResultByRun(message, workflowRunId)
     if (!result.success) {
-      await adapter.sendMessage(
-        message.channelId,
-        result.error?.message || 'Workflow result could not be downloaded.',
-        replyTarget
-      )
+      logHostRefusal('warn', 'workflow_result_download_failed', result.error, {
+        channelType: message.channelType,
+        workflowRunId,
+      })
+      await adapter.sendMessage(replyChannelId, WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT, replyTarget)
       return
     }
 
@@ -1863,7 +1822,7 @@ export class ChannelReader {
       const attachment = attachments[0]!
       if (message.providerIdentity?.providerChannelType === 'personal') {
         await adapter.sendFileConsent(
-          message.channelId,
+          replyChannelId,
           attachment,
           {
             workflowRunId,
@@ -1875,7 +1834,7 @@ export class ChannelReader {
       }
       if (attachment.mimeType.split(';', 1)[0]?.toLowerCase() !== 'text/plain') {
         await adapter.sendMessage(
-          message.channelId,
+          replyChannelId,
           'Open a direct chat with this bot to download the workflow result file.',
           replyTarget
         )
@@ -1883,9 +1842,12 @@ export class ChannelReader {
       }
     }
 
+    const text =
+      attachments.length > 0 ? '' : result.response || 'No workflow result file is available.'
     await adapter.sendMessage(
-      message.channelId,
-      attachments.length > 0 ? '' : result.response || 'No workflow result file is available.',
+      replyChannelId,
+      // Slack reads mention markup in plain text: a result must not notify anyone.
+      message.channelType === 'slack' ? escapeSlackText(text) : text,
       replyTarget,
       attachments
     )
@@ -1971,10 +1933,7 @@ export class ChannelReader {
         try {
           await job()
         } catch (err) {
-          console.error(
-            `[Main] Unhandled error in conversation FIFO worker (${key}):`,
-            err instanceof Error ? err.message : err
-          )
+          logCaughtError('error', 'conversation_worker_failed', err, { conversationKey: key })
         }
       }
     } finally {
@@ -2155,6 +2114,12 @@ export class ChannelReader {
         request.providerConversationId,
         request.serviceUrl
       )
+      // An answer at the top level goes to the id without `;messageid=`, and the
+      // adapter does not find its service URL under the id with it.
+      const replyChannelId = this.replyChannelId(message)
+      if (replyChannelId !== request.providerConversationId) {
+        this.rememberTeamsConversation(request.providerTarget, replyChannelId, request.serviceUrl)
+      }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
         return { ok: true }
@@ -2243,9 +2208,13 @@ export class ChannelReader {
     )
     const attachment = result.attachments?.[0]
     if (!result.success || !attachment) {
+      logHostRefusal('warn', 'workflow_result_download_failed', result.error, {
+        channelType: message.channelType,
+        workflowRunId: handoff.workflowRunId,
+      })
       await adapter.sendMessage(
         handoff.providerConversationId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
         handoff.providerReplyToMessageId || undefined
       )
       return { ok: true }
@@ -2259,10 +2228,7 @@ export class ChannelReader {
         handoff.providerReplyToMessageId || undefined
       )
     } catch (error) {
-      console.error(
-        '[Teams] Workflow result upload failed:',
-        error instanceof Error ? error.message : error
-      )
+      logCaughtError('error', 'teams_workflow_result_upload_failed', error)
       await adapter.sendMessage(
         handoff.providerConversationId,
         'Teams could not upload the workflow result file. Try the download again.',
@@ -2437,17 +2403,39 @@ export class ChannelReader {
         namespace: providerTarget.communicationChannelNamespace,
         name: providerTarget.communicationChannelName,
       }) ?? adapter
+    // A code is always typed, so the message itself is compared with the root.
+    const threadRootId = teamsConversationRootId(handoff.providerConversationId)
+    const insideThread =
+      threadRootId !== undefined && threadRootId !== handoff.providerMessageId?.trim()
+    const inChannel = handoff.providerChannelType === 'channel'
+    // The confirm answer carries no reply setting: a linked conversation keeps
+    // its stored one, and one that is not stored replies in threads.
+    const repliesInThreads =
+      !inChannel ||
+      this.teamsGroupRepliesInThreads(
+        providerTarget,
+        handoff.providerWorkspaceId,
+        handoff.providerChannelId
+      )
+    // Only a channel has threads: any other chat is answered in its conversation.
+    const replyChannelId =
+      inChannel && !repliesInThreads && !insideThread
+        ? handoff.providerChannelId
+        : handoff.providerConversationId
     if (replyAdapter instanceof TeamsAdapter) {
       replyAdapter.rememberConversation(handoff.providerConversationId, handoff.serviceUrl)
+      if (replyChannelId !== handoff.providerConversationId) {
+        replyAdapter.rememberConversation(replyChannelId, handoff.serviceUrl)
+      }
     }
     await replyAdapter.sendMessage(
-      handoff.providerConversationId,
+      replyChannelId,
       result.ok
         ? 'Teams identity confirmed.'
         : 'Teams verification failed. Check that the code is active and try again.',
-      result.ok && result.replyInThreads === false
-        ? undefined
-        : handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+      repliesInThreads || (inChannel && insideThread)
+        ? handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+        : undefined
     )
     return { ok: true }
   }
@@ -2664,8 +2652,6 @@ export class ChannelReader {
       console.log('\n' + '-'.repeat(50))
       console.log(`[Main] New message from ${msg.channelType}`)
       console.log(`[Main]   Channel: ${msg.channelType} (${msg.channelId})`)
-      console.log(`[Main]   Sender: ${msg.sender}`)
-      console.log(`[Main]   Message ID: ${msg.messageId || '(none)'}`)
       if (msg.providerIdentity?.providerEventId) {
         console.log(`[Main]   Provider Event: ${msg.providerIdentity.providerEventId}`)
       }
@@ -2680,7 +2666,11 @@ export class ChannelReader {
         providerEventKey &&
         (this.inFlightProviderEvents.has(providerEventKey) || priorProviderEvent !== undefined)
       ) {
-        console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
+        // A `message:` key holds the sender and the message id; log its medium and channel only.
+        const loggedKey = providerEventKey.startsWith('message:')
+          ? `message:${msg.channelType}:${msg.channelId}`
+          : providerEventKey
+        console.warn(`[Main] Duplicate provider message ignored: ${loggedKey}`)
         continue
       }
       if (providerEventKey) {
@@ -2695,7 +2685,7 @@ export class ChannelReader {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
-              await this.sendUnresolvedSenderNotice(msg)
+              await this.sendUnresolvedSenderNotice(msg, authorization.noticeReason ?? 'no_match')
               console.warn(
                 `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
               )
@@ -3003,55 +2993,9 @@ export class ChannelReader {
               suppressPermanentDedupe = true
             }
           } catch (err) {
+            // mcp-host may already run this message, so it is not sent again: a
+            // second submit is answered as a duplicate or starts a second run.
             logCaughtError('error', 'progress_flow_failed', err)
-            // Fall back to synchronous
-            const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
-            if (response.success && response.status === 'waiting_approval' && response.approval) {
-              const { taskId, requestId, userId } = response.approval
-              console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-              const actionToken = newToolApprovalActionToken()
-              const entry: PendingApprovalState = {
-                taskId,
-                requestId,
-                userId,
-                channelType: msg.channelType,
-                channelId: msg.channelId,
-                originalMessage: msg,
-                createdAt: new Date(),
-                actionToken,
-                ...lastingGrantState(response.approval),
-              }
-              this.storePendingApproval(msg, entry)
-              const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
-              const promptMessageId = await this.sendReply(
-                msg,
-                prompt.notification,
-                undefined,
-                prompt.options
-              )
-              if (promptMessageId) entry.promptMessageId = promptMessageId
-            } else if (response.success && response.response) {
-              console.log('[Main] mcp-host response:')
-              console.log(`[Main]   Model: ${response.model}`)
-              console.log(
-                `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
-              )
-              if (response.usage) {
-                console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)
-              }
-              await this.sendReply(msg, response.response, response.attachments)
-            } else {
-              console.error(
-                `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-              )
-              if (response.error?.retryable) {
-                suppressPermanentDedupe = true
-                await this.sendReply(
-                  msg,
-                  `Unable to reach the assistant right now (${response.error.message || 'temporary error'}). Please try again shortly.`
-                )
-              }
-            }
           }
         } else {
           // Email (or adapterless unit test): synchronous flow
@@ -3077,17 +3021,22 @@ export class ChannelReader {
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
             console.log(`[Main]   Model: ${response.model}`)
+            // The answer's length only: its text is the person's content.
             console.log(
-              `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
+              JSON.stringify({
+                level: 'info',
+                msg: 'sync_answer_received',
+                responseLength: response.response.length,
+              })
             )
             if (response.usage) {
               console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)
             }
             await this.sendReply(msg, response.response, response.attachments)
           } else {
-            console.error(
-              `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-            )
+            logHostRefusal('error', 'create_refused', response.error, {
+              channelType: msg.channelType,
+            })
             if (response.error?.retryable) {
               suppressPermanentDedupe = true
             }
@@ -3177,11 +3126,10 @@ export class ChannelReader {
 
   /**
    * Make one attempt to send a notice to the sender of `msg`, and contain its
-   * failure. `attempted` means the adapter call returned, not that the provider
-   * took the notice: SlackAdapter swallows its own failures, so a failed Slack
-   * notice shows only in the adapter's own log line, and Telegram returns
-   * without sending when it has no bot. `send_failed` can occur on Teams and
-   * Telegram only.
+   * failure. `send_failed` means the adapter call threw, as the Slack one does
+   * when Slack refuses the notice or there is no client. `attempted` means the
+   * call returned, not that the provider took the notice: Telegram returns
+   * without sending when it has no bot.
    */
   private async deliverSenderNotice(
     msg: Message,
@@ -3213,53 +3161,31 @@ export class ChannelReader {
       }
       return 'attempted'
     } catch (error) {
-      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
-      // the ChannelAdapter interface promises nothing, and this runs inside the
-      // per-message loop in handleMessages: an adapter that ever throws would
-      // abort the rest of the batch over a notice that is best-effort by design.
-      console.warn(
-        `[Main] Could not send ${noticeName} notice to ${userId} in ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
+      // Contain the failure HERE: this runs inside the per-message loop in
+      // handleMessages, so an adapter that throws would abort the rest of the
+      // batch over a notice that is best-effort by design.
+      logCaughtError('warn', 'sender_notice_failed', error, { noticeName, userId, channelId })
       return 'send_failed'
     }
   }
 
   /**
    * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
-   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
-   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   * them: at most once per UNRESOLVED_NOTICE_TTL_MS for each cause, app, user and
+   * conversation, and never past UNRESOLVED_NOTICE_GLOBAL_CAP live records in
+   * total. A notice that could not be sent is tried again on the sender's next
+   * message once UNRESOLVED_NOTICE_RETRY_MS have passed.
    */
-  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+  private async sendUnresolvedSenderNotice(
+    msg: Message,
+    cause: UnresolvedNoticeReason
+  ): Promise<void> {
     const target = this.senderNoticeTarget(msg)
     if (!target) return
 
-    // Scope the limiter by provider identity: workspace, user and provider
-    // conversation. The key leaves out the receiving bot and its
-    // CommunicationChannel on purpose (pendingApprovalChannelScope keeps the bot
-    // for Telegram and the channel otherwise): the limiter only throttles this
-    // notice, so two bots in one conversation send one notice per user per TTL.
-    const key = `${target.scope}:${target.userId}:${target.conversationId}`
-    if (this.unresolvedNoticesSent.has(key)) return
-    if (this.unresolvedNoticesSent.size >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
-      // Log only on the transition into the capped state, not on every blocked
-      // send: at the cap, every inbound message from every unresolved sender
-      // across every provider would otherwise emit its own warning, which is
-      // loudest in exactly the misconfiguration this cap exists to contain.
-      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' TTL sweep
-      // drains the map back under the cap, so a later trip logs again.
-      if (!this.unresolvedNoticeCapLogged) {
-        this.unresolvedNoticeCapLogged = true
-        console.warn(
-          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
-            `suppressing further notices until the TTL sweep frees a slot.`
-        )
-      }
-      return
-    }
     const adapter = this.adapterForMessage(msg)
-    if (!adapter) {
+    const adapterKey = this.adapterKeyForMessage(msg)
+    if (!adapter || !adapterKey) {
       const target = msg.providerIdentity?.providerTarget
       logCaughtError(
         'warn',
@@ -3274,15 +3200,49 @@ export class ChannelReader {
       )
       return
     }
-    // Record on ATTEMPT, not on success: a conversation Slack keeps rejecting
-    // must not produce one outbound call per inbound message. A turn with no
-    // adapter is not an attempt, so it records nothing and the notice goes out
-    // once the CommunicationChannel has its adapter again.
-    this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
+
+    // The cause is in the key because on Slack and Teams the two causes ask for
+    // different steps: a sender who links the account and still lacks the grant
+    // is told so. Telegram sends one text for both causes. The
+    // adapter key is in it because each app in a conversation has its own grants
+    // and answers for itself.
+    const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
+    const now = Date.now()
+    const prior = this.unresolvedNoticesSent.get(key)
+    if (prior && prior.expiresAt > now) return
+    let liveNotices = 0
+    for (const notice of this.unresolvedNoticesSent.values()) {
+      if (notice.expiresAt > now) liveNotices += 1
+    }
+    if (liveNotices >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
+      // Log only on the transition into the capped state, not on every blocked
+      // send: at the cap, every inbound message from every unresolved sender
+      // across every provider would otherwise emit its own warning, which is
+      // loudest in exactly the misconfiguration this cap exists to contain.
+      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' sweep
+      // drains the map back under the cap, so a later trip logs again.
+      if (!this.unresolvedNoticeCapLogged) {
+        this.unresolvedNoticeCapLogged = true
+        console.warn(
+          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
+            `suppressing further notices until a record expires.`
+        )
+      }
+      return
+    }
+    // Recorded before the send, so a second message that arrives while the notice
+    // is being sent gets none. A turn with no adapter is not an attempt: it
+    // returned above without a record, and the notice goes out once the
+    // CommunicationChannel has its adapter again.
+    this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
 
     let content: string
     if (msg.channelType === 'telegram') {
+      // Both causes: on Telegram control-api can report a missing grant after it
+      // found a linked account, and a group reads the notice.
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
+    } else if (cause === 'missing_channel_grant') {
+      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
     } else {
       const profileUrl = config.profileUiUrl?.trim()
       const baseCopy =
@@ -3291,7 +3251,13 @@ export class ChannelReader {
         ? `${baseCopy} ${profileSocialChannelUrl(profileUrl, msg.channelType)}`
         : baseCopy
     }
-    await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+    const outcome = await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+    if (outcome === 'send_failed') {
+      // The sender saw nothing. The record stays, for a minute only: a
+      // conversation the provider keeps rejecting must not produce one outbound
+      // call per inbound message.
+      this.unresolvedNoticesSent.set(key, { expiresAt: Date.now() + UNRESOLVED_NOTICE_RETRY_MS })
+    }
   }
 
   /**
@@ -3334,7 +3300,7 @@ export class ChannelReader {
     ) {
       return 'suppressed_cap'
     }
-    // Recorded on attempt, like the unresolved notice: a conversation the provider
+    // Recorded on attempt, whatever the send returns: a conversation the provider
     // keeps rejecting must not get one outbound call per inbound message.
     this.authorizationUnavailableNoticesSent.set(key, { seenAt: now })
     return this.deliverSenderNotice(
@@ -3507,11 +3473,28 @@ export class ChannelReader {
     return msg.messageId
   }
 
+  /**
+   * Whether the replies to a Teams message go under a message. A channel message
+   * or press inside a thread is always answered in that thread; the setting of
+   * the channel decides for a top-level one.
+   */
   private teamsReplyInThreads(msg: Message): boolean {
     if (msg.channelType !== 'teams') return false
-    const target = msg.providerIdentity?.providerTarget
-    const workspaceId = msg.providerIdentity?.providerWorkspaceId
-    const providerChannelId = msg.providerIdentity?.providerChannelId
+    const sourceMessageId = msg.sourceMessageId || msg.messageId.trim()
+    if (msg.threadId && msg.threadId !== sourceMessageId) return true
+    return this.teamsGroupRepliesInThreads(
+      msg.providerIdentity?.providerTarget,
+      msg.providerIdentity?.providerWorkspaceId,
+      msg.providerIdentity?.providerChannelId
+    )
+  }
+
+  /** The stored `replyInThreads` of a Teams conversation. One that is not stored replies in threads. */
+  private teamsGroupRepliesInThreads(
+    target: ProviderTargetIdentity | null | undefined,
+    workspaceId: string | null | undefined,
+    providerChannelId: string | null | undefined
+  ): boolean {
     const channel = this.channels.find(
       item =>
         item.namespace === target?.communicationChannelNamespace &&
@@ -3532,9 +3515,18 @@ export class ChannelReader {
 
   /**
    * Handle a message using the async progress flow.
-   * Sends the message with async=true, opens an SSE progress stream that stays
-   * open for the entire task lifecycle, and edits a status message in-place as
-   * progress events arrive.
+   * Sends the message with async=true and opens an SSE progress stream that
+   * stays open for the entire task lifecycle. Progress shows in one of three
+   * ways, chosen once per run:
+   * - native: a Slack run answered in a thread sets Slack's own status in that
+   *   thread. It has no status message: the approval prompt and the final text
+   *   are posts of their own.
+   * - bubble: every other run posts a status message and edits it in place; the
+   *   approval prompt and the final text are edits of that message.
+   * - no status message: a bubble run whose status post throws or returns no id
+   *   logs `run_start_failed` and goes on without one. Its notes and progress
+   *   are not shown, its approval prompt is a post of its own and its final text
+   *   is a new message.
    *
    * Architecture:
    * - The wrapping Promise resolves on the FIRST state-signal event
@@ -3544,13 +3536,13 @@ export class ChannelReader {
    *   abortController/fetch reader; JavaScript closures keep msg, adapter,
    *   editStatus, and `this` (ChannelReader instance) alive for the callbacks
    *   to use after this function returns.
-   * - On `suspended`: register pending approval, edit bubble with the
-   *   notification (fetched once from getTaskResult; falls back to a generic
+   * - On `suspended`: register pending approval and show the notification as
+   *   the prompt (fetched once from getTaskResult; falls back to a generic
    *   message if the cache hasn't been written yet — the sub-millisecond
    *   micro-race in mcp-host's taskExecutor.ts:472-485).
-   * - On `tool_start`/`tool_complete` after approval: keeps editing the
-   *   bubble with progress.
-   * - On `terminal`: fetch final response via getTaskResult, edit bubble.
+   * - On `tool_start`/`tool_complete` after approval: keeps showing progress,
+   *   except in a run without a status message.
+   * - On `terminal`: fetch final response via getTaskResult and deliver it.
    * - Every Slack, Teams and Telegram run also reads the task result every
    *   2 s, in case the stream closes or misses the terminal event, until the
    *   30-minute poll deadline.
@@ -3565,7 +3557,7 @@ export class ChannelReader {
     const response = await this.rpcClient.sendMessage(msg, { async: true, traceContext })
 
     if (!response.taskId) {
-      console.log('[Main] No taskId returned from async send, falling back to sync')
+      console.log('[Main] No taskId returned from async send, using its answer')
       if (response.success && response.status === 'waiting_approval' && response.approval) {
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
@@ -3591,15 +3583,19 @@ export class ChannelReader {
         )
         if (promptMessageId) entry.promptMessageId = promptMessageId
       } else if (response.success && response.response) {
-        await this.sendReply(msg, response.response, response.attachments)
+        if (msg.channelType === 'slack') {
+          await this.sendSlackAnswerReply(msg, adapter, response.response, response.attachments)
+        } else {
+          await this.sendReply(msg, response.response, response.attachments)
+        }
       } else if (response.error) {
-        console.error(
-          `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
+        logHostRefusal('error', 'create_refused', response.error, {
+          channelType: msg.channelType,
+        })
+        await this.sendReply(
+          msg,
+          response.error.retryable ? CREATE_UNCONFIRMED_TEXT : CREATE_REFUSED_TEXT
         )
-        const replyText = response.error.retryable
-          ? `Unable to process your request right now (${response.error.message || 'temporary error'}). Please try again shortly.`
-          : `Error: ${response.error.message || 'Unable to process your request.'}`
-        await this.sendReply(msg, replyText)
         if (response.error.retryable) {
           return 'retryable_error'
         }
@@ -3610,17 +3606,41 @@ export class ChannelReader {
     const taskId = response.taskId
     console.log(`[Main] Async task created: ${taskId}`)
     const responseChannelId = this.replyChannelId(msg)
+    const replyTarget = this.replyTargetMessageId(msg)
 
-    // 2. Send initial processing message and capture messageId for editing.
-    const statusMessageId = await adapter.sendMessage(
-      responseChannelId,
-      '\u23f3 Processing your request...',
-      this.replyTargetMessageId(msg)
-    )
+    // The mode is chosen once per run. A Slack run answered in a thread shows
+    // Slack's own status there and posts no status message; a refused status
+    // call does not change the mode.
+    const nativeThreadTs =
+      msg.channelType === 'slack' && adapter.setRunStatus ? replyTarget : undefined
 
-    if (!statusMessageId) {
-      console.log('[Main] No messageId returned from initial status message; cannot edit-in-place')
-      return 'ok'
+    // 2. Every other run posts a status message and keeps its id for editing.
+    // When that post throws or returns no id, the run goes on without a status
+    // message: its status edits do nothing, its terminal text is a new message
+    // and its approval prompt is a message of its own.
+    let statusMessageId: string | undefined
+    if (nativeThreadTs === undefined) {
+      try {
+        statusMessageId = await adapter.sendMessage(
+          responseChannelId,
+          '\u23f3 Processing your request...',
+          replyTarget,
+          undefined,
+          { runId: taskId }
+        )
+        // An empty id is the same mode as a missing one.
+        if (!statusMessageId) {
+          statusMessageId = undefined
+          logCaughtError(
+            'error',
+            'run_start_failed',
+            new Error('the status message was posted without a message id'),
+            { taskId, channelType: msg.channelType }
+          )
+        }
+      } catch (err) {
+        logCaughtError('error', 'run_start_failed', err, { taskId, channelType: msg.channelType })
+      }
     }
 
     // 3. Open SSE stream and wire callbacks. The stream stays open until terminal.
@@ -3648,7 +3668,8 @@ export class ChannelReader {
       // 'final' writes a terminal text: always queued, a failure is rethrown.
       // 'status' is any other write: refused once the run's terminal text is
       // being written or was delivered, checked here at the call; a failure is
-      // logged and swallowed.
+      // logged and swallowed. A run without a status message has nothing to
+      // edit: its 'status' writes do nothing and log nothing.
       const editStatus = (
         content: string,
         kind: 'status' | 'final',
@@ -3657,8 +3678,10 @@ export class ChannelReader {
         if (kind === 'status' && (finalDelivered || terminalDeliveryStarted)) {
           return Promise.resolve()
         }
+        if (kind === 'status' && statusMessageId === undefined) return Promise.resolve()
         const operation = statusEditQueue.then(async () => {
           try {
+            if (statusMessageId === undefined) throw new Error('run_without_status_message')
             await adapter.editMessage(responseChannelId, statusMessageId, content, {
               ...options,
               runId: taskId,
@@ -3677,22 +3700,77 @@ export class ChannelReader {
         content: string,
         attachments?: Attachment[]
       ): Promise<string | undefined> =>
-        adapter.sendMessage(
-          responseChannelId,
-          content,
-          this.replyTargetMessageId(msg),
-          attachments,
-          { runId: taskId }
-        )
+        adapter.sendMessage(responseChannelId, content, replyTarget, attachments, { runId: taskId })
+
+      // Native mode only; a run without a status message has none either. It
+      // sends nothing once a terminal text is being written.
+      const nativeStatus =
+        nativeThreadTs === undefined
+          ? null
+          : createNativeRunStatus({
+              send: async status =>
+                adapter.setRunStatus?.(responseChannelId, nativeThreadTs, status),
+              isTerminal: () => finalDelivered || terminalDeliveryStarted,
+              onFailure: err => logCaughtError('error', 'run_status_failed', err, { taskId }),
+            })
+      // The prompt post in flight, in native mode or in a run without a status
+      // message, where the prompt is a message of its own. Never rejects.
+      let promptPost: Promise<void> = Promise.resolve()
+
+      // A terminal text of a native run, or of a run without a status message,
+      // lands below a prompt that is being posted. A native run's text also
+      // waits for the status call in flight, which would show over it.
+      const nativeThreadSettled = async (): Promise<void> => {
+        await nativeStatus?.settled()
+        await promptPost
+      }
+
+      // A note about the run that is not its answer.
+      const showNote = (note: string, bubbleText: string = note): Promise<void> => {
+        if (!nativeStatus) return editStatus(bubbleText, 'status')
+        nativeStatus.show({ kind: 'step', text: note })
+        return Promise.resolve()
+      }
 
       // A terminal text goes to the status message, or as a new message when
-      // that edit fails. A failed send rejects; Telegram may already have sent some chunks.
+      // that edit fails; on Teams and Telegram the status message then points to
+      // it. A native run and a run without a status message have no status
+      // message: the text is posted as a new message (in the thread, for a
+      // native run), below a prompt still being posted. A failed send rejects;
+      // Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
+        if (nativeStatus || statusMessageId === undefined) {
+          await nativeThreadSettled()
+          await sendForRun(text)
+          return
+        }
         try {
           await editStatus(text, 'final')
         } catch {
           // editStatus already logged status_edit_failed; post the text instead.
           await sendForRun(text)
+          if (msg.channelType === 'slack') return
+          try {
+            await editStatus(ANSWER_BELOW_TEXT, 'final')
+          } catch {
+            // Logged by editStatus as status_edit_failed. The text was posted,
+            // so the run still ends as delivered.
+          }
+        }
+      }
+
+      // The attachments of a delivered answer. Never rejects: the answer stays
+      // delivered, and the user is told once that the attachments are missing.
+      const deliverAttachments = async (attachments: Attachment[]): Promise<void> => {
+        try {
+          await sendForRun('', attachments)
+        } catch (err) {
+          logCaughtError('error', 'attachment_delivery_failed', err, { taskId })
+          try {
+            await sendForRun(ATTACHMENTS_FAILED_TEXT)
+          } catch (noticeErr) {
+            logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, { taskId })
+          }
         }
       }
 
@@ -3702,6 +3780,9 @@ export class ChannelReader {
       // True while a result poll loop runs. The loop clears it when it exits.
       let pollLoopActive = false
       let approvalPromptDelivered = false
+      // Native mode and a run without a status message: the approval requests
+      // this run prompted. Each is posted once.
+      const promptedRequestIds = new Set<string>()
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
@@ -3718,6 +3799,13 @@ export class ChannelReader {
         return true
       }
 
+      // The run is over: its text was delivered, or there is none to deliver.
+      const endRun = (): void => {
+        finalDelivered = true
+        this.clearPendingApprovalForTask(msg, taskId)
+        nativeStatus?.clear()
+      }
+
       const deliverApprovalPrompt = async (params: {
         requestId: string
         userId: string
@@ -3730,7 +3818,13 @@ export class ChannelReader {
       }): Promise<void> => {
         if (finalDelivered || terminalDeliveryStarted) return
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
-        if (approvalPromptDelivered && existing?.requestId === params.requestId) return
+        if (statusMessageId === undefined) {
+          // A late read can report a request that was already decided.
+          if (promptedRequestIds.has(params.requestId)) return
+          promptedRequestIds.add(params.requestId)
+        } else if (approvalPromptDelivered && existing?.requestId === params.requestId) {
+          return
+        }
 
         approvalPromptDelivered = true
         acceptProgressUpdates = false
@@ -3740,7 +3834,7 @@ export class ChannelReader {
             : newToolApprovalActionToken()
 
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${params.requestId})`)
-        this.storePendingApproval(msg, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId: params.requestId,
           userId: params.userId,
@@ -3750,30 +3844,60 @@ export class ChannelReader {
           createdAt: new Date(),
           actionToken,
           ...lastingGrantState(params),
-          // The prompt is an edit of the status message, so a reply to the
-          // prompt is a reply to that message.
-          promptMessageId: statusMessageId,
+          // With a status message, the prompt is an edit of it, so a reply to
+          // the prompt is a reply to that message. A native run and a run
+          // without a status message have the id of their prompt only once it
+          // is posted.
+          ...(statusMessageId ? { promptMessageId: statusMessageId } : {}),
           ...(params.toolDisplayName ? { toolDisplayName: params.toolDisplayName } : {}),
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
             resetPollDeadline()
             acceptProgressUpdates = true
-            return editStatus(content, 'status')
+            // In native mode the posted confirmation is what the user sees; the
+            // status returns with the next step or heartbeat. A run without a
+            // status message has nothing to edit: editStatus does nothing.
+            return nativeStatus ? Promise.resolve() : editStatus(content, 'status')
           },
-        })
+        }
+        this.storePendingApproval(msg, entry)
         const notification = approvalPromptText(params.notification, params.shellCard, msg)
-        await editStatus(
+        const promptOptions = toolApprovalMessageOptions(
+          msg.channelType,
           notification,
-          'status',
-          toolApprovalMessageOptions(
-            msg.channelType,
-            notification,
-            actionToken,
-            lastingGrantAllowed(params),
-            params.shellCard,
-            params.notificationRendered
-          )
+          actionToken,
+          lastingGrantAllowed(params),
+          params.shellCard,
+          params.notificationRendered
         )
+        // Slack reads mention markup in plain text, posted or edited; its blocks
+        // keep the notification as it is.
+        const promptText =
+          msg.channelType === 'slack' ? escapeSlackText(notification) : notification
+        if (statusMessageId !== undefined) {
+          await editStatus(promptText, 'status', promptOptions)
+          return
+        }
+        promptPost = (async () => {
+          try {
+            const promptMessageId = await adapter.sendMessage(
+              responseChannelId,
+              promptText,
+              replyTarget,
+              undefined,
+              { ...promptOptions, runId: taskId }
+            )
+            if (!promptMessageId) throw new Error('the prompt was posted without a message id')
+            entry.promptMessageId = promptMessageId
+            nativeStatus?.clear()
+          } catch (err) {
+            logCaughtError('error', 'approval_prompt_failed', err, { taskId })
+            // The next result read posts it again.
+            promptedRequestIds.delete(params.requestId)
+            approvalPromptDelivered = false
+          }
+        })()
+        await promptPost
       }
 
       // `preRead` is a result already read by the caller (the approval prompt's
@@ -3817,8 +3941,7 @@ export class ChannelReader {
               acceptProgressUpdates = true
               throw err
             }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
+            endRun()
             return true
           }
           // A refused read with no error to show (for example an approval whose
@@ -3826,8 +3949,7 @@ export class ChannelReader {
           if (result.success === false && !result.error) {
             terminalDeliveryStarted = true
             acceptProgressUpdates = false
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
+            endRun()
             return true
           }
           // Commit before any channel edit so no status write can replace the
@@ -3838,42 +3960,34 @@ export class ChannelReader {
 
           try {
             if (result.success && result.response) {
-              const finalText = formatFinalMessage(
-                stream?.steps ?? [],
-                result.response,
-                msg.channelType === 'slack' ? { truncateAt: null } : undefined
-              )
+              const finalText = formatFinalMessage(msg.channelType, streamSteps(), result.response)
               if (msg.channelType === 'slack') {
+                await nativeThreadSettled()
                 const outcome = await deliverSlackAnswer(
                   {
+                    ...this.slackAnswerPosts({
+                      adapter,
+                      channelId: responseChannelId,
+                      replyToMessageId: replyTarget,
+                      runId: taskId,
+                      logFields: { taskId },
+                    }),
                     taskId,
-                    edit: text => editStatus(text, 'final'),
-                    post: async text => {
-                      const messageTs = await sendForRun(text)
-                      if (!messageTs) throw new Error('slack_post_failed')
-                    },
-                    uploadSnippet: async (filename, text) => {
-                      if (!(adapter instanceof SlackAdapter)) {
-                        throw new Error('slack_adapter_required')
-                      }
-                      await adapter.uploadTextSnippet(
-                        responseChannelId,
-                        text,
-                        filename,
-                        this.replyTargetMessageId(msg),
-                        taskId
-                      )
-                    },
-                    onApiError: (err, op) => {
-                      logCaughtError('error', 'slack_api_error', err, { taskId, op })
-                    },
+                    retryWhenNothingPosted: false,
+                    ...(statusMessageId === undefined
+                      ? {}
+                      : {
+                          edit: (content: string, fallbackText?: string) =>
+                            fallbackText === undefined
+                              ? editStatus(content, 'final')
+                              : editStatus(fallbackText, 'final', { slackMarkdown: content }),
+                        }),
                   },
                   finalText
                 )
                 if (outcome === 'unposted') throw new Error('slack_answer_unposted')
                 if (outcome === 'error') {
-                  finalDelivered = true
-                  this.clearPendingApprovalForTask(msg, taskId)
+                  endRun()
                   console.error(
                     JSON.stringify({
                       level: 'error',
@@ -3886,26 +4000,20 @@ export class ChannelReader {
               } else {
                 await writeTerminalText(finalText)
               }
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
-                await sendForRun('', result.attachments)
+                await deliverAttachments(result.attachments)
               }
             } else if (result.error) {
-              const errorText =
-                msg.channelType === 'slack'
-                  ? channelRunErrorText(result.error.message ?? 'unknown error')
-                  : `Error: ${result.error.message ?? 'Unknown error'}`
-              await writeTerminalText(errorText)
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              logHostRefusal('error', 'run_failed', result.error, { taskId })
+              await writeTerminalText(runErrorText(result.error.retryable))
+              endRun()
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
-              const finalText = formatFinalMessage(streamSteps(), 'Done.')
+              const finalText = formatFinalMessage(msg.channelType, streamSteps(), 'Done.')
               await writeTerminalText(finalText)
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
             }
             return true
@@ -3927,7 +4035,7 @@ export class ChannelReader {
         err instanceof TaskResultHttpError && (err.status === 403 || err.status === 404)
 
       // HTTP 403/404 on a result read: the task is gone or no longer readable by
-      // this caller. The status message gets a final text that names no cause,
+      // this caller. The run gets a final text that names no cause,
       // unless a terminal text was already written or is being written. Nothing
       // is left to retry, so the run ends even when that text fails.
       const abortRevokedTask = async (): Promise<void> => {
@@ -3944,8 +4052,7 @@ export class ChannelReader {
         } catch (err) {
           logCaughtError('error', 'terminal_status_failed', err, { taskId })
         }
-        finalDelivered = true
-        this.clearPendingApprovalForTask(msg, taskId)
+        endRun()
         resolveOnce()
       }
 
@@ -3953,6 +4060,8 @@ export class ChannelReader {
         if (pollLoopActive) return
         pollLoopActive = true
         resetPollDeadline()
+        nativeStatus?.reopen()
+        nativeStatus?.show({ kind: 'thinking' })
 
         void (async () => {
           try {
@@ -3988,6 +4097,7 @@ export class ChannelReader {
           if (Date.now() >= pollDeadline) {
             // No cancel and no message: the Host ends the run, and the open
             // stream still delivers a later terminal event.
+            nativeStatus?.close()
             console.warn(
               JSON.stringify({ level: 'warn', msg: 'result_poll_deadline_reached', taskId })
             )
@@ -4003,10 +4113,19 @@ export class ChannelReader {
         onProgress: (steps: ProgressStep[]) => {
           // Tool progress is activity: it moves the poll deadline.
           if (!noteRunActivity()) return
-          void editStatus(formatProgressUpdate(steps), 'status')
+          if (!nativeStatus) {
+            void editStatus(formatProgressUpdate(steps), 'status')
+            return
+          }
+          const text = statusTextForSteps(
+            steps,
+            responseChannelId.startsWith('D') ? 'private' : 'shared'
+          )
+          nativeStatus.show(text === null ? { kind: 'thinking' } : { kind: 'step', text })
         },
         onActivity: () => {
-          noteRunActivity()
+          // A heartbeat keeps the native status from expiring in a long step.
+          if (noteRunActivity()) nativeStatus?.refresh()
         },
         onSuspended: async suspended => {
           // A run whose final outcome is written or being written shows no prompt.
@@ -4113,13 +4232,11 @@ export class ChannelReader {
             acceptProgressUpdates = false
             terminalDeliveryStarted = true
             try {
+              // A run that ran out of time can work on another try.
               await writeTerminalText(
-                terminal.status === 'timeout'
-                  ? channelRunErrorText('timed out')
-                  : 'Request cancelled.'
+                terminal.status === 'timeout' ? runErrorText(true) : 'Request cancelled.'
               )
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              endRun()
             } catch (err) {
               terminalDeliveryStarted = false
               logCaughtError('error', 'terminal_status_failed', err, { taskId })
@@ -4127,14 +4244,10 @@ export class ChannelReader {
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
             terminalDeliveryStarted = true
+            logHostRefusal('error', 'run_failed', terminal.error, { taskId })
             try {
-              await writeTerminalText(
-                msg.channelType === 'slack'
-                  ? channelRunErrorText(terminal.error.message)
-                  : `Error: ${terminal.error.message}`
-              )
-              finalDelivered = true
-              this.clearPendingApprovalForTask(msg, taskId)
+              await writeTerminalText(runErrorText(terminal.error.retryable))
+              endRun()
             } catch (err) {
               terminalDeliveryStarted = false
               logCaughtError('error', 'terminal_status_failed', err, { taskId })
@@ -4145,9 +4258,9 @@ export class ChannelReader {
               const delivered = await deliverFinalResult()
               if (!delivered) {
                 startResultPollingFallback()
-                await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
-                  'status'
+                await showNote(
+                  STILL_SYNCING_TEXT,
+                  formatFinalMessage(msg.channelType, streamSteps(), STILL_SYNCING_TEXT)
                 )
               }
             } catch (err) {
@@ -4156,12 +4269,10 @@ export class ChannelReader {
                 return
               }
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
-              // After the answer the status edit is refused by editStatus and the
-              // loop exits at once.
               startResultPollingFallback()
-              await editStatus(
-                formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
-                'status'
+              await showNote(
+                STILL_SYNCING_TEXT,
+                formatFinalMessage(msg.channelType, streamSteps(), STILL_SYNCING_TEXT)
               )
             }
           }
@@ -4201,22 +4312,15 @@ export class ChannelReader {
               }
               logCaughtError('error', 'task_reconcile_failed', err, { taskId })
             }
-            // A throw after the answer was posted (the attachment send)
-            // leaves the answer on screen: close as the delivered path does.
-            if (finalDelivered) {
-              closeStream()
-              resolveOnce()
-              return
-            }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
-            await editStatus('Still processing \u2014 taking longer than usual\u2026', 'status')
+            await showNote('Still processing \u2014 taking longer than usual\u2026')
             startResultPollingFallback()
             resolveOnce()
             return
           }
           // Genuine transport/network failure.
-          await editStatus('\u26a0\ufe0f Lost connection to processing stream.', 'status')
+          await showNote('\u26a0\ufe0f Lost connection to processing stream.')
           resolveOnce()
         },
       })
@@ -4309,14 +4413,15 @@ export class ChannelReader {
         await pending.updateStatusAfterDecision?.(denial)
         await this.sendReply(msg, denial)
       } else {
+        logApprovalDecisionRefused(result, requestId)
         if (result.code === APPROVAL_NOT_PENDING_CODE) {
           this.deletePendingApprovalIfHolds(approvalKey, requestId)
-          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+          await this.sendReply(msg, toolDecisionFailureText(result.code))
         } else if (result.outcomeUnknown && unknownOutcomeCopy === 'neutral') {
           // The pending approval stays stored, so the user can choose again.
           await this.sendReply(msg, TOOL_APPROVAL_UNCONFIRMED_COPY)
         } else {
-          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+          await this.sendReply(msg, toolDecisionFailureText(result.code))
         }
       }
       return
@@ -4343,11 +4448,12 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
+      logApprovalDecisionRefused(result, requestId)
       // mcp-host will never decide this request: forget it, so the next
       // command reaches the live request of the slot.
       if (result.code === APPROVAL_NOT_PENDING_CODE) {
         this.deletePendingApprovalIfHolds(approvalKey, requestId)
-        await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        await this.sendReply(msg, toolDecisionFailureText(result.code))
         return
       }
       // A call that threw keeps the pending approval stored, so the user can
@@ -4356,7 +4462,7 @@ export class ChannelReader {
         msg,
         result.outcomeUnknown && unknownOutcomeCopy === 'neutral'
           ? TOOL_APPROVAL_UNCONFIRMED_COPY
-          : `Failed to send approval: ${result.error ?? 'unknown error'}`
+          : toolDecisionFailureText(result.code)
       )
       return
     }
@@ -4373,7 +4479,7 @@ export class ChannelReader {
 
     // A progress run on Slack, Teams or Telegram starts the result loop when it
     // starts. A loop that stopped at its deadline restarts here; a running loop
-    // keeps reading. Entries from the synchronous paths have no loop.
+    // keeps reading. An entry from a send answered without a task id has no loop.
     pending.startResultPollingFallback?.()
   }
 
@@ -4391,69 +4497,193 @@ export class ChannelReader {
 
   /**
    * Poll mcp-host for pending cron task results and deliver them to channels.
-   * Cron tasks bypass the approval gate, so mcp-host only emits completed results.
-   * A result whose origin names its CommunicationChannel goes out only through
-   * that channel's adapter; any other result through the adapter of its runtime
-   * channel or the medium's default.
-   * A result is acknowledged once its adapter's send returns without throwing.
-   * The result id is passed as `runId`, so a disconnected Telegram or Slack
-   * adapter, or an unresolved Slack channel, throws; the result stays in
-   * mcp-host for the next cycle, and later results of the same poll are still
-   * attempted. A result Telegram or Slack has nothing to send for (empty text
-   * and no attachment the adapter can deliver, including file attachments
-   * mcp-host stripped on the first read) is acknowledged without a message.
-   * The email adapter does not read `runId`, so an email-origin result it cannot
-   * send (no known recipient, which is every cron result, or no SMTP
-   * transporter) is acknowledged without a message, as on `dev`.
+   * Cron tasks bypass the approval gate, so mcp-host only emits completed
+   * results. A result whose origin names its CommunicationChannel goes out only
+   * through that channel's adapter; any other result through the adapter of its
+   * runtime channel or the medium's default. One that fails is logged and tried
+   * again by a later poll; the results behind it are delivered in this one. A
+   * Slack result of which nothing could be posted, with a failure a later
+   * attempt can clear, is tried again without a word for
+   * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored it, and then told with
+   * the error text. A result whose delivery returned and whose
+   * acknowledge failed is acknowledged again a minute later, and not posted
+   * again.
    */
   private async pollCronResults(): Promise<void> {
+    let results: CronResult[]
     try {
-      const results = await this.rpcClient.getCronResults()
-      for (const result of results) {
-        const adapter = this.adapterForCronOrigin(result.origin)
-        if (!adapter) {
-          console.warn(
-            `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
-          )
-          continue
-        }
-
-        // Cron tasks bypass the approval gate, so mcp-host only ever emits completed
-        // cron results (status === 'completed', no approval payload). Deliver, then
-        // acknowledge any send that did not throw.
-        console.log(
-          `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
-        )
-        try {
-          // The cron result id as runId makes the Telegram and Slack adapters throw
-          // on a send that did not happen, so their undelivered results are not
-          // acknowledged (mcp-host deletes a result on the ack).
-          await adapter.sendMessage(
-            result.origin.channelId,
-            result.response,
-            undefined,
-            result.attachments,
-            { runId: result.id }
-          )
-        } catch (err) {
-          logCaughtError('error', 'cron_result_deliver_failed', err, {
-            cronResultId: result.id,
-            channelType: result.origin.channelType,
-          })
-          continue
-        }
-        await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
-        console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
-      }
+      results = await this.rpcClient.getCronResults()
     } catch (err) {
-      // A failed read or ack stops this poll; the unacknowledged results are read
-      // again next cycle.
+      // The next poll asks again.
       logCaughtError('error', 'cron_poll_failed', err)
+      return
+    }
+    for (const result of results) {
+      try {
+        if (!(await this.deliverCronResult(result))) continue
+      } catch (err) {
+        // The result stays unacknowledged, so mcp-host offers it again.
+        logCaughtError('error', 'cron_result_deliver_failed', err, {
+          cronResultId: result.id,
+          channelType: result.origin.channelType,
+        })
+        continue
+      }
+      try {
+        await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
+      } catch (err) {
+        // The delivery returned: a later poll acknowledges it again and posts nothing.
+        logCaughtError('error', 'cron_result_ack_failed', err, { cronResultId: result.id })
+        continue
+      }
+      this.cronResultAttempts.delete(result.id)
+      console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
     }
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Deliver one scheduled result. Returns whether to acknowledge it: false when
+   * this poll makes no attempt, and true without posting when an earlier
+   * attempt's delivery returned and only its acknowledge failed. Throws when
+   * nothing was posted; the result is then tried again, CRON_RESULT_RETRY_MS
+   * later at the earliest. On Slack, after a failure a later attempt can
+   * clear, nothing posted includes no error text for
+   * CRON_RESULT_SILENT_RETRY_MS after mcp-host stored the result.
+   */
+  private async deliverCronResult(result: CronResult): Promise<boolean> {
+    const now = Date.now()
+    const lastAttempt = this.cronResultAttempts.get(result.id)
+    if (lastAttempt !== undefined && now - lastAttempt.at < CRON_RESULT_RETRY_MS) return false
+    // An earlier attempt's delivery returned and its acknowledge failed:
+    // acknowledge again and post nothing. This needs no adapter.
+    if (lastAttempt?.posted) {
+      this.cronResultAttempts.set(result.id, { at: now, posted: true })
+      return true
+    }
+
+    const adapter = this.adapterForCronOrigin(result.origin)
+    if (!adapter) {
+      console.warn(
+        `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
+      )
+      return false
+    }
+
+    this.cronResultAttempts.set(result.id, { at: now, posted: false })
+    console.log(
+      `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
+    )
+    switch (result.origin.channelType) {
+      case 'slack':
+        await this.postSlackCronResult(adapter, result, now)
+        break
+      case 'teams':
+      case 'telegram':
+        await this.postCronResultTextFirst(adapter, result)
+        break
+      case 'email':
+        // A scheduled result answers no mail, so the adapter finds no recipient
+        // and sends nothing. It is acknowledged all the same: a later attempt
+        // would find none either.
+        await adapter.sendMessage(
+          result.origin.channelId,
+          result.response,
+          undefined,
+          result.attachments
+        )
+        break
+    }
+    this.cronResultAttempts.set(result.id, { at: now, posted: true })
+    return true
+  }
+
+  /**
+   * Post a scheduled result on Slack: its pieces, then the attachments in one
+   * send. Throws when neither a piece nor the error text reached the channel.
+   * A result younger than CRON_RESULT_SILENT_RETRY_MS (from the time mcp-host
+   * stored it) of which no piece was posted, after a failure a later attempt
+   * can clear, gets no error text and throws, so it is tried again.
+   */
+  private async postSlackCronResult(
+    adapter: ChannelAdapter,
+    result: CronResult,
+    now: number
+  ): Promise<void> {
+    const { channelId } = result.origin
+    const logFields = { cronResultId: result.id }
+    // `timestamp` is the time mcp-host stored the result. One that does not
+    // parse is told at once.
+    const retry = now - Date.parse(result.timestamp) < CRON_RESULT_SILENT_RETRY_MS
+    const outcome = await deliverSlackAnswerOutcome(
+      {
+        ...this.slackAnswerPosts({ adapter, channelId, logFields }),
+        taskId: result.id,
+        retryWhenNothingPosted: retry,
+      },
+      result.response
+    )
+    // 'delivered' with nothing posted is an answer with no text: nothing is missing.
+    if (outcome.result !== 'delivered' && !outcome.posted) {
+      throw new Error('slack_cron_result_unposted')
+    }
+    if (!result.attachments?.length) return
+    try {
+      await adapter.sendMessage(channelId, '', undefined, result.attachments, {
+        runId: result.id,
+      })
+    } catch (err) {
+      if (!outcome.posted) throw err
+      // The text is in the channel: another attempt would post it a second time.
+      logCaughtError('error', 'attachment_delivery_failed', err, logFields)
+    }
+  }
+
+  /**
+   * Post a scheduled result on Teams or Telegram: the text as a message of its
+   * own, then the attachments. On Teams a result with no text posts no text
+   * message. Throws when the send of the text fails, and, on Teams with no
+   * text, when neither the attachments nor their failure notice were posted.
+   * A failed attachment is told once in the conversation.
+   */
+  private async postCronResultTextFirst(
+    adapter: ChannelAdapter,
+    result: CronResult
+  ): Promise<void> {
+    const { channelId, channelType } = result.origin
+    const logFields = { cronResultId: result.id }
+    // With a run id the Telegram adapter throws when it has no bot, instead of
+    // returning as if the text had been sent.
+    const send = async (text: string, attachments?: Attachment[]): Promise<void> => {
+      if (channelType === 'telegram') {
+        await adapter.sendMessage(channelId, text, undefined, attachments, { runId: result.id })
+      } else {
+        await adapter.sendMessage(channelId, text, undefined, attachments)
+      }
+    }
+
+    // Teams posts a blank message for an empty text; Telegram posts nothing for
+    // one and still throws when it has no bot.
+    const textSent = channelType !== 'teams' || result.response.trim().length > 0
+    if (textSent) await send(result.response)
+    if (!result.attachments?.length) return
+    try {
+      await send('', result.attachments)
+    } catch (err) {
+      logCaughtError('error', 'attachment_delivery_failed', err, logFields)
+      try {
+        await send(ATTACHMENTS_FAILED_TEXT)
+      } catch (noticeErr) {
+        logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, logFields)
+        // No text of the result was posted, and the failure notice could not be
+        // posted either: the result is tried again.
+        if (!textSent) throw noticeErr
+      }
+    }
+  }
+
+  /**
+   * Remove stale pending approvals, dedupe marks, notice records and the
+   * attempt records of scheduled results mcp-host no longer keeps.
    */
   private cleanupStaleApprovals(): void {
     const now = Date.now()
@@ -4469,13 +4699,18 @@ export class ChannelReader {
       }
     }
     for (const [key, notice] of this.unresolvedNoticesSent) {
-      if (now - notice.seenAt > UNRESOLVED_NOTICE_TTL_MS) {
+      if (notice.expiresAt <= now) {
         this.unresolvedNoticesSent.delete(key)
       }
     }
     for (const [key, notice] of this.authorizationUnavailableNoticesSent) {
       if (now - notice.seenAt > AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
         this.authorizationUnavailableNoticesSent.delete(key)
+      }
+    }
+    for (const [id, attempt] of this.cronResultAttempts) {
+      if (now - attempt.at > CRON_RESULT_ATTEMPT_TTL_MS) {
+        this.cronResultAttempts.delete(id)
       }
     }
     // A later trip into the cap must warn again, so once eviction above drains
@@ -4520,6 +4755,72 @@ export class ChannelReader {
   }
 
   /**
+   * The Slack calls that write an answer as messages and snippet files. A post
+   * that returns no message id rejects: Slack did not take it.
+   */
+  private slackAnswerPosts(target: {
+    adapter: ChannelAdapter
+    channelId: string
+    replyToMessageId?: string
+    runId?: string
+    /** Names the answer in the log line of a failed call. */
+    logFields: Record<string, string>
+  }): Pick<SlackAnswerDelivery, 'post' | 'uploadSnippet' | 'onApiError'> {
+    const { adapter, channelId, replyToMessageId, runId, logFields } = target
+    return {
+      post: async (content, fallbackText) => {
+        const messageTs = await adapter.sendMessage(
+          channelId,
+          fallbackText ?? content,
+          replyToMessageId,
+          undefined,
+          {
+            ...(runId ? { runId } : {}),
+            ...(fallbackText === undefined ? {} : { slackMarkdown: content }),
+          }
+        )
+        if (!messageTs) throw new Error('slack_post_failed')
+      },
+      uploadSnippet: async (filename, text) => {
+        if (!(adapter instanceof SlackAdapter)) throw new Error('slack_adapter_required')
+        await adapter.uploadTextSnippet(channelId, text, filename, replyToMessageId, runId)
+      },
+      onApiError: (err, op) => {
+        logCaughtError('error', 'slack_api_error', err, { ...logFields, op })
+      },
+    }
+  }
+
+  /**
+   * Reply on Slack with an answer that has no status message to write over:
+   * every piece is posted or uploaded in order, then the attachments go in one
+   * send. Each failure is logged, and an incomplete answer gets no attachments.
+   */
+  private async sendSlackAnswerReply(
+    msg: Message,
+    adapter: ChannelAdapter,
+    answer: string,
+    attachments?: Attachment[]
+  ): Promise<void> {
+    const result = await deliverSlackAnswer(
+      {
+        ...this.slackAnswerPosts({
+          adapter,
+          channelId: this.replyChannelId(msg),
+          replyToMessageId: this.replyTargetMessageId(msg),
+          logFields: { messageId: msg.messageId },
+        }),
+        taskId: msg.messageId,
+        retryWhenNothingPosted: false,
+      },
+      answer
+    )
+    if (result === 'delivered' && attachments?.length) {
+      await this.sendReply(msg, '', attachments)
+    }
+  }
+
+  /**
    * Schedule the next pass while the API answers 403 for a channel's own
    * Secret. HCC may grant the Secret after the channel event reached the
    * reader, and no further event follows. A channel that names another Secret
@@ -4538,16 +4839,71 @@ export class ChannelReader {
   }
 
   /**
+   * The adapter plan of `channels` when the connected adapters already serve it:
+   * the same connections as the applied plan, every one of them able to send.
+   * Null when the adapters have to be swapped.
+   */
+  private planServedByAdapters(
+    channels: CommunicationChannelCRD[],
+    resolved: Map<string, ResolvedCredentials>
+  ): AdapterPlan | null {
+    if (!this.adapterSwapComplete || !this.appliedAdapterPlan) return null
+    try {
+      for (const channel of channels) this.validateChannelConfig(channel)
+    } catch {
+      // Not lost: the swap that follows validates the same set, and `restart`
+      // fails with this error there.
+      return null
+    }
+    const plan = planAdapters(channels, resolved)
+    if (!adapterPlansEqual(this.appliedAdapterPlan, plan)) return null
+    const usable = plan.adapters.every(({ key }) => this.adapters.get(key)?.canDeliver?.() === true)
+    return usable ? plan : null
+  }
+
+  /**
+   * Runs `channels` on the connected adapters, which `planServedByAdapters` found
+   * to serve them. Synchronous: no hand-off, job or run sees the new channels with
+   * the old routes.
+   */
+  private applyServedPlan(plan: AdapterPlan, channels: CommunicationChannelCRD[]): void {
+    const droppedChats = this.appliedAdapterPlan
+      ? telegramChatsToDrop(this.appliedAdapterPlan, plan)
+      : new Map<string, string[]>()
+    this.channels = channels
+    this.clearAdapterRoutes()
+    for (const planned of plan.adapters) this.routeToPlannedAdapter(plan, planned)
+    this.installPollTargets()
+    for (const [key, chatIds] of droppedChats) {
+      const adapter = this.adapters.get(key)
+      if (adapter instanceof TelegramAdapter) adapter.dropChats(chatIds)
+    }
+    this.appliedAdapterPlan = plan
+    this.logAdapterPlanProblems(plan)
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        msg: 'adapter_set_unchanged',
+        communicationChannels: channels.length,
+        adapters: plan.adapters.length,
+      })
+    )
+  }
+
+  /**
    * Restart the reader with new channel configurations (production mode only).
    *
    * Credentials are prepared before any adapter is touched. A channel whose
    * credentials are denied is left out of the set. The adapters are swapped only
-   * when the effective set differs from the running one or the last swap did
-   * not complete. When no credentialed channel can be read, the running set is
-   * kept unless a running channel left the view or changed its spec. A pass
-   * that leaves a channel denied with a 403 is retried by `scheduleDeniedRetry`;
-   * a channel that names another Secret waits for a channel event. Any other
-   * failure keeps `needsRestart` set so the next cycle retries.
+   * when the last swap did not complete, or when the effective set differs from
+   * the running one and the connected adapters do not serve it
+   * (`planServedByAdapters`). A changed set they do serve is applied without a
+   * drain, a connect or a disconnect. When no credentialed channel can be read,
+   * the running set is kept unless a running channel left the view or changed
+   * its spec. A pass that leaves a channel denied with a 403 is retried by
+   * `scheduleDeniedRetry`; a channel that names another Secret waits for a
+   * channel event. Any other failure keeps `needsRestart` set so the next cycle
+   * retries.
    */
   async restart(): Promise<void> {
     if (config.devMode) return
@@ -4564,10 +4920,15 @@ export class ChannelReader {
         throw new NoReadableChannelCredentialsError(prepared.denied)
       }
 
-      if (
+      const setChanged =
         !this.adapterSwapComplete ||
         channelSetFingerprint(prepared.effective) !== channelSetFingerprint(this.channels)
-      ) {
+      const servedPlan = setChanged
+        ? this.planServedByAdapters(prepared.effective, prepared.resolved)
+        : null
+      if (servedPlan) {
+        this.applyServedPlan(servedPlan, prepared.effective)
+      } else if (setChanged) {
         // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
         // bounded so a stuck job cannot block the restart (R1-M4).
         await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
@@ -4582,6 +4943,7 @@ export class ChannelReader {
         })
         try {
           this.adapterSwapComplete = false
+          this.appliedAdapterPlan = null
           await this.shutdownAdapters()
 
           this.channels = prepared.effective
@@ -4591,7 +4953,7 @@ export class ChannelReader {
             console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
           }
 
-          await this.initializeAdapters(prepared.resolved)
+          this.appliedAdapterPlan = await this.initializeAdapters(prepared.resolved)
           this.adapterSwapComplete = true
         } finally {
           this.adapterRebuild = null
@@ -4680,7 +5042,7 @@ export class ChannelReader {
       throw new NoReadableChannelCredentialsError(prepared.denied)
     }
     this.channels = prepared.effective
-    await this.initializeAdapters(prepared.resolved)
+    this.appliedAdapterPlan = await this.initializeAdapters(prepared.resolved)
     if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 

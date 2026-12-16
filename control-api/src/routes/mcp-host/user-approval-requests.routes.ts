@@ -32,7 +32,11 @@ import {
   parseWorkflowTriggerIntent,
   triggerGrantCheck,
 } from '../../services/userApprovalRequestService.js'
-import { confirmMediumLinkSessionFromReader } from '../../services/workflowApprovalMediumLinkSessionService.js'
+import {
+  confirmMediumLinkSessionFromReader,
+  linkSessionConfirmSenderKey,
+  parseLinkSessionConfirmRequest,
+} from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   type ProviderTargetBindingInput,
   findVerifiedOperationalMediumAccount,
@@ -441,6 +445,8 @@ function canAccessApprovalBinding(
 /** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
+/** Code confirm attempts one sender may make in one channel per limiter window. */
+const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 
 function classifyMcpHostCaller(
   callerKey: string
@@ -457,7 +463,7 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves all four routes: they share the `medium-resolve:<caller>` bucket.
+  // serves all five routes: they share the `medium-resolve:<caller>` bucket.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
@@ -467,6 +473,16 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceMediumResolve = (req: Request, res: Response, callerKey: string) =>
     enforceMediumResolveRateLimit(req, res, `medium-resolve:${callerKey}`)
+  // Code confirm attempts, counted per sender in a channel in PostgreSQL only:
+  // a request that cannot be counted is refused.
+  const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_link_session_confirm',
+    maxPerMinute: LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW,
+    onBackendUnavailable: 'closed',
+    onLimited: (_req, res, retryAfterSeconds) => {
+      res.status(429).json({ ok: false, error: 'link_session_rate_limited', retryAfterSeconds })
+    },
+  })
   // channel-reader claims each polled Slack channel every cycle, so the claim,
   // ack and fail routes keep the owner of each CommunicationChannel for a short
   // time instead of reading it from the apiserver on every request. The resolve
@@ -1133,12 +1149,47 @@ export function createUserApprovalRequestsRoutes(
           const caller = requireMcpHostControlWorkflowCaller(req, res)
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
+          if (!(await enforceMediumResolve(req, res, getMcpHostCallerKey(caller.claims)))) return
 
           const body = requestBodyRecord(req.body)
           const medium = String(body.medium || '')
             .trim()
             .toLowerCase()
-          const communicationChannelRef = nullableString(body.communicationChannelRef)
+          const nonce = String(body.nonce || '').trim()
+          const identityInput = {
+            medium,
+            providerUserId: String(body.providerUserId || '').trim(),
+            providerWorkspaceId: nullableString(body.providerWorkspaceId),
+            providerChannelId: nullableString(body.providerChannelId),
+            communicationChannelRef: nullableString(body.communicationChannelRef),
+          }
+          const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
+          if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
+          const communicationChannelRef = parsed.request.identity.communicationChannelRef
+
+          // A code is confirmed only through the Host that owns its channel.
+          const owner = await readCommunicationChannelOwner({ gateway, communicationChannelRef })
+          if (owner.kind === 'malformed') {
+            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
+          }
+          if (owner.kind === 'not_found') {
+            return res.status(404).json({ ok: false, error: 'communication_channel_not_found' })
+          }
+          if (owner.kind === 'no_owner' || !caller.claims.hostRefs.includes(owner.owner)) {
+            return res.status(403).json({ ok: false, error: 'channel_host_not_allowed' })
+          }
+          // The reader accepted the ref as exactly `namespace/name`.
+          const [refNamespace, refName] = communicationChannelRef.split('/') as [string, string]
+          if (
+            !(await enforceLinkSessionConfirmAttempts(
+              req,
+              res,
+              linkSessionConfirmSenderKey(parsed.request.identity)
+            ))
+          ) {
+            return
+          }
+
           let validatedSlackTarget: Awaited<
             ReturnType<typeof resolveSlackCommunicationChannelTarget>
           > | null = null
@@ -1146,24 +1197,13 @@ export function createUserApprovalRequestsRoutes(
             ReturnType<typeof resolveTeamsCommunicationChannelTarget>
           > | null = null
           const result = await confirmMediumLinkSessionFromReader({
-            nonce: String(body.nonce || '').trim(),
-            identity: {
-              medium,
-              providerUserId: String(body.providerUserId || '').trim(),
-              providerWorkspaceId: nullableString(body.providerWorkspaceId),
-              providerChannelId: nullableString(body.providerChannelId),
-              communicationChannelRef,
-            },
+            nonce,
+            identity: identityInput,
             validateSession:
               medium === 'slack' || medium === 'teams'
                 ? async (userId, identity) => {
-                    if (!communicationChannelRef) {
-                      return { ok: false, error: 'communication_channel_ref_required' }
-                    }
-                    const [channelNamespace, channelName] = communicationChannelRef.split('/')
-                    if (!channelNamespace || !channelName) {
-                      return { ok: false, error: 'invalid_communication_channel_ref' }
-                    }
+                    const channelNamespace = refNamespace
+                    const channelName = refName
                     try {
                       const target =
                         medium === 'teams'
@@ -1301,17 +1341,10 @@ export function createUserApprovalRequestsRoutes(
                 providerTeamId: nullableString(body.providerTeamId),
                 providerTeamsChannelId: nullableString(body.providerTeamsChannelId),
                 serviceUrl: nullableString(body.serviceUrl),
-                ...(typeof result.replyInThreads === 'boolean'
-                  ? { replyInThreads: result.replyInThreads }
-                  : {}),
               })
             }
           }
-          return res.status(200).json({
-            ok: true,
-            account: result.account,
-            replyInThreads: result.replyInThreads,
-          })
+          return res.status(200).json({ ok: true, account: result.account })
         } catch (err) {
           next(err)
         }

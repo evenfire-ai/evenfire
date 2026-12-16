@@ -91,8 +91,8 @@ describe('UserDetailsPage Approval DM refresh action', () => {
   })
 
   it('wires the header refresh button to the active panel and its loading state', async () => {
-    let finishFirstLoad!: (value: { items: never[] }) => void
-    let finishRefresh!: (value: { items: never[] }) => void
+    let finishFirstLoad!: (value: { items: never[]; identities: never[] }) => void
+    let finishRefresh!: (value: { items: never[]; identities: never[] }) => void
     mocks.getApprovalMediums
       .mockImplementationOnce(() => new Promise(resolve => (finishFirstLoad = resolve)))
       .mockImplementationOnce(() => new Promise(resolve => (finishRefresh = resolve)))
@@ -101,13 +101,13 @@ describe('UserDetailsPage Approval DM refresh action', () => {
 
     const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
     expect(refresh).toBeDisabled()
-    finishFirstLoad({ items: [] })
+    finishFirstLoad({ items: [], identities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(refresh)
     expect(mocks.getApprovalMediums).toHaveBeenCalledTimes(2)
     await waitFor(() => expect(refresh).toBeDisabled())
-    finishRefresh({ items: [] })
+    finishRefresh({ items: [], identities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     expect(api.getAdminUserContext).toHaveBeenCalledWith('user-1')
@@ -115,7 +115,7 @@ describe('UserDetailsPage Approval DM refresh action', () => {
   })
 
   it('clears and re-registers the header refresh action when switching tabs', async () => {
-    mocks.getApprovalMediums.mockResolvedValue({ items: [] })
+    mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [] })
     render(<UserDetailsPage />)
 
     const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
