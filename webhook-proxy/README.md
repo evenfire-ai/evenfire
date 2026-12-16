@@ -29,9 +29,9 @@ webhook-proxy`, with a 5s lookup timeout. Results are cached in memory for
    (`cookie`, `host`, `connection`, `keep-alive`, `proxy-connection`,
    `transfer-encoding`) and rewriting `Host`.
 
-Two extra routes bypass the registry entirely and are forwarded to
+Three extra routes bypass the registry entirely and are forwarded to
 workflow-approval-request-reader for provider approval/chat callbacks:
-`/webhooks/telegram` and `/webhooks/slack/:id`.
+`/webhooks/telegram`, `/webhooks/slack/:id` and `/webhooks/teams/:id`.
 
 ## Configuration
 
@@ -42,7 +42,7 @@ All configuration is via environment variables (`src/config.ts`):
 | `WEBHOOK_PROXY_HTTP_PORT`                         | `8095`                                                                    | Public-facing HTTP port                                                                                                  |
 | `WEBHOOK_PROXY_METRICS_PORT`                      | `9090`                                                                    | Health port (`/healthz`, `/readyz`)                                                                                      |
 | `WEBHOOK_PROXY_CONTROL_API_BASE_URL`              | `http://control-api.control-plane.svc.cluster.local:8090/api/v1`          | Registry lookup endpoint                                                                                                 |
-| `WEBHOOK_PROXY_WORKFLOW_APPROVAL_READER_BASE_URL` | `http://workflow-approval-request-reader.channels.svc.cluster.local:8098` | Upstream for `/webhooks/telegram` and `/webhooks/slack/:id`                                                              |
+| `WEBHOOK_PROXY_WORKFLOW_APPROVAL_READER_BASE_URL` | `http://workflow-approval-request-reader.channels.svc.cluster.local:8098` | Upstream for `/webhooks/telegram`, `/webhooks/slack/:id` and `/webhooks/teams/:id`                                       |
 | `WEBHOOK_PROXY_CONTROL_API_SERVICE_TOKEN`         | `dev-webhook-proxy-token`                                                 | Service token registered in control-api (rotate in production)                                                           |
 | `WEBHOOK_PROXY_SANDBOX_NAMESPACE`                 | `sandbox-recipes`                                                         | Namespace pin — `:recipeNs` must equal this                                                                              |
 | `WEBHOOK_PROXY_REGISTRY_CACHE_TTL_MS`             | `5000`                                                                    | TTL for cached registry results (positive and negative)                                                                  |
