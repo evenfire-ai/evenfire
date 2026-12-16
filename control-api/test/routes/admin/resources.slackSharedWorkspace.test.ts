@@ -243,6 +243,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
 
     expect(res.status).toBe(503)
     expect(res.body).toMatchObject({ code: 'slack_app_check_unavailable' })
+    expect(res.body.error).toMatch(/This request saved nothing\. Try again\.$/)
     expect(fake.requests.map(entry => entry.token)).toEqual([savedToken])
     expect(warnEvents()).toEqual([
       {
@@ -269,6 +270,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
 
     expect(res.status).toBe(503)
     expect(res.body).toMatchObject({ code: 'slack_app_check_unavailable' })
+    expect(res.body.error).toMatch(/This request saved nothing\. Try again\.$/)
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([ownToken, peerToken].sort())
     expect(warnEvents()).toEqual([
       {

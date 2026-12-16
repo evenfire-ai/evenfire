@@ -186,7 +186,7 @@ function sendSlackAppCheckRefusal(
     code: 'slack_app_check_unavailable',
     error:
       'Slack did not answer while this save checked that no other External channel uses the ' +
-      'same Slack app. Nothing was saved. Try again.',
+      'same Slack app. This request saved nothing. Try again.',
   })
   return true
 }
