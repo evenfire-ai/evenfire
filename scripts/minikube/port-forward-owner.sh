@@ -168,8 +168,11 @@ pf_owner_await_kubectl_exec() {
     fi
     state="$(pf_owner_process_state "${pid}")"
     last_state="${state}"
+    # A dead PID may have exec'd kubectl and kubectl exited at once (for
+    # example the local port was taken), so the message does not claim it
+    # never exec'd.
     if [[ "${state}" == dead ]]; then
-      pf_owner_error "PID ${pid} exited before it exec'd kubectl"
+      pf_owner_error "PID ${pid} exited before ownership could be proven (last image: ${last_first_word})"
       return 1
     fi
     # An unknown state, or a live PID whose command cannot be read, is "not yet".

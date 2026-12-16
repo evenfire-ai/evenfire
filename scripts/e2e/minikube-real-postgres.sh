@@ -673,6 +673,10 @@ main() {
     "$PG_SERVICE" "$LOCAL_PORT" 5432; then
     pf_owner_abort_child "$PORT_FORWARD_PID" "$T2_CONTEXT" "$PG_NAMESPACE" \
       "$PG_SERVICE" "$LOCAL_PORT" 5432 || true
+    # kubectl may have started and exited (for example the port was taken):
+    # its own error is in the log.
+    sanitize_file "$T1_TMP_DIR/port-forward.log"
+    cat "$T1_TMP_DIR/port-forward.log" >&2 || true
     T1_NEXT_COMMAND='repair the profile-owned port-forward and re-run T1'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'control-postgres port-forward ownership could not be proven'
   fi

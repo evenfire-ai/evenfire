@@ -404,7 +404,8 @@ pass 'the exec wait is bounded and names the last image it saw'
 
 # (e) the child dies before it execs kubectl.
 reset_exec_fixture 'live live dead' "${NOHUP_COMMAND}"
-expect_exec_refusal 'dead before exec' "PID ${PID} exited before it exec'd kubectl"
+expect_exec_refusal 'dead before exec' \
+  "PID ${PID} exited before ownership could be proven (last image: nohup)"
 expect_exec_counts 'dead before exec' 3 1 1
 pass 'a child that exits before execve fails at once'
 
