@@ -128,13 +128,13 @@ describe('FilePreviewPage real Chromium layout contract', () => {
             canvas.height = 1600
             const context = canvas.getContext('2d')
             if (!context) throw new Error('Canvas is unavailable')
-            context.fillStyle = '#587aa8'
+            context.fillStyle = 'steelblue'
             context.fillRect(0, 0, canvas.width, canvas.height)
             return canvas.toDataURL('image/png')
           })()
-          const imageBytes = Uint8Array.from(atob(dataUrl.split(',')[1]), char =>
-            char.charCodeAt(0)
-          )
+          const encodedImage = dataUrl.split(',')[1]
+          if (!encodedImage) throw new Error('Canvas did not produce a PNG data URI')
+          const imageBytes = Uint8Array.from(atob(encodedImage), char => char.charCodeAt(0))
           const asBuffer = (text: string) => new TextEncoder().encode(text).buffer
           window.clerum = {
             auth: { getSessionGeneration: async () => 0 },
