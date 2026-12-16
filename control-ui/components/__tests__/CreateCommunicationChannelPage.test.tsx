@@ -232,24 +232,18 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     expect(screen.queryByPlaceholderText(/Telegram channel ID/i)).not.toBeInTheDocument()
 
     selectProvider('Slack')
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
+    // A new Slack channel starts with threads on and has no reply behavior.
     expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
-      'In the conversation'
+      'In threads'
     )
+    expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
     expect(
       screen.getByLabelText(/When enabled, app responses are posted in a Slack thread/)
     ).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Slack reply location' }))
-    fireEvent.click(screen.getByRole('option', { name: 'In threads' }))
+    fireEvent.click(screen.getByRole('option', { name: 'In the conversation' }))
     expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
-      'In threads'
-    )
-    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
-    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
+      'In the conversation'
     )
 
     expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
@@ -267,18 +261,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 
     await fillStep1AndContinue()
     selectProvider('Microsoft Teams')
-    expect(screen.getByRole('button', { name: 'Reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: 'Reply behavior' }))
-    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
-    expect(screen.getByRole('button', { name: 'Reply behavior' })).toHaveTextContent('All messages')
-    fireEvent.click(screen.getByRole('button', { name: 'Reply behavior' }))
-    fireEvent.click(screen.getByRole('option', { name: 'Only when mentioned' }))
-    expect(screen.getByRole('button', { name: 'Reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
+    expect(screen.queryByRole('button', { name: 'Reply behavior' })).not.toBeInTheDocument()
 
     const botNameInput = screen.getByLabelText(/^Name/)
     fireEvent.change(botNameInput, {
@@ -539,12 +522,12 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
         metadata: { name: 'my-channel' },
         spec: expect.objectContaining({
           hostRef: 'agent-a',
+          // Exact object: a new Teams channel stores no reply option.
           teamsSettings: {
             // Persisted exactly as typed: no kebab-casing on the way to the spec.
             appName: 'Evenfire Bot',
             appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
             tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
-            replyOnlyWhenMentioned: true,
           },
         }),
         credentials: { 'teams-app-password': 'secret' },
@@ -1060,20 +1043,42 @@ it('keeps access in step three and preserves provider credentials when going bac
 })
 
 /**
- * Slack apps that share a workspace must all reply only when mentioned.
- * control-api saves either setting and reports the rule at start, so the page
- * warns inside the Slack panel once the new channel would reply to all
- * messages, and the create goes through.
+ * S11 (R44, X19): a new Slack channel starts with "reply in thread" on and
+ * sends no `replyOnlyWhenMentioned`. The page shows the mention rule instead of
+ * a reply behavior control, and no reply-to-all warning.
  */
-describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => {
-  /** Written out, not imported: the copy is the change. */
-  const REPLY_TO_ALL_WARNING =
-    'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
-  const RUNBOOK_URL =
-    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
+describe('CreateCommunicationChannelPage — new Slack channel settings', () => {
   const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
 
-  it('create with replies to all messages', async () => {
+  it('keeps the operator choice when threads are turned off before create', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await fillStep1AndContinue()
+    selectProvider('Slack')
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply location' }))
+    fireEvent.click(screen.getByRole('option', { name: 'In the conversation' }))
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fake-signing-secret' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fake-test-token' },
+    })
+    submitFromProviderStep()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+    const body = vi.mocked(api.apiSend).mock.calls[0][2] as {
+      spec: { slackSettings?: Record<string, unknown> }
+    }
+    expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: false })
+  })
+
+  it('creates a Slack channel with threads on and no reply option', async () => {
     render(
       <ToastProvider>
         <CreateCommunicationChannelPage />
@@ -1082,28 +1087,19 @@ describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => 
     await fillStep1AndContinue()
     selectProvider('Slack')
 
-    // Default: only when mentioned, no warning.
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
+      'In threads'
     )
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-
-    // All messages with an empty Slack App Name: no Slack config yet, no warning.
-    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
-    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
+    expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
+    expect(screen.getByTestId('slack-mention-rule')).toHaveTextContent(
+      'In a thread this app follows alone, a follow-up that names no other bot is answered without a mention.'
     )
-    expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('')
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
       target: { value: 'Support Bot' },
     })
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
-    expect(
-      screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
-    ).toHaveAttribute('href', RUNBOOK_URL)
+    // A bot handle once made a reply-to-all channel warn; no copy of that warning remains.
+    expect(screen.queryByText(/replies to every message/i)).not.toBeInTheDocument()
     expect(
       screen.getByText(
         'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
@@ -1125,10 +1121,13 @@ describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => 
     const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
       string,
       string,
-      { spec: { slackSettings?: { replyOnlyWhenMentioned?: boolean } } },
+      { spec: { slackSettings?: Record<string, unknown> } },
     ]
     expect(method).toBe('POST')
     expect(path).toBe('/api/v1/admin/communication-channels')
-    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(false)
+    // The exact object is the witness that the Slack settings were captured:
+    // threads on, and no reply option key at all.
+    expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: true })
+    expect(Object.keys(body.spec.slackSettings ?? {})).not.toContain('replyOnlyWhenMentioned')
   })
 })

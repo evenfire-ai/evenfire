@@ -298,7 +298,7 @@ const MISSING_CHANNEL_GRANT_NOTICE_COPY =
 // through Connect Microsoft Teams, so its notice says that.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
-  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'If you have an Evenfire account, link this Slack account from your Evenfire ' +
   'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
@@ -840,8 +840,9 @@ function mcpHostSessionChannelRefOf(msg: Message): string {
 
 /**
  * The mcp-host session a message belongs to, grouped by five fields: sender,
- * channel type, channel id, thread id, and the CommunicationChannel ref of
- * its `providerTarget`. This follows the mcp-host session key: the four
+ * channel type, channel id (without a Teams `;messageid=` suffix, as mcp-host
+ * strips it), thread id, and the CommunicationChannel ref of its
+ * `providerTarget`. This follows the mcp-host session key: the four
  * fields rpcClient sends, with `|cc=<namespace>/<name>` added to the session
  * channel id on Slack, Teams and Telegram when the message's `providerTarget`
  * has a non-blank hostRef, namespace and name. Two bots (two
@@ -849,19 +850,12 @@ function mcpHostSessionChannelRefOf(msg: Message): string {
  * sender. Only the grouping matters here, not the string;
  * tests/contracts/mcp-host-session-key-vectors.json pins pairs both sides must
  * group alike.
- *
- * One difference: mcp-host strips a Teams `;messageid=` suffix from the
- * channel id before it adds `|cc=` (`normalizeSessionChannelId` in
- * mcp-host/src/session/types.ts). This function groups on the raw
- * `msg.channelId` and does not strip it, so two Teams messages whose
- * conversation ids differ only in that suffix share one mcp-host session but
- * are two groups here. The vectors file has no such pair.
  */
 function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([
     msg.sender,
     msg.channelType,
-    msg.channelId,
+    normalizeSessionChannelId(msg.channelType, msg.channelId),
     msg.threadId ?? '',
     mcpHostSessionChannelRefOf(msg),
   ])
@@ -1674,6 +1668,15 @@ export class ChannelReader {
         ? inboundThreadTs || responseThreadTs || messageTs
         : inboundThreadTs || undefined
 
+    // An edit runs as a new message: its Host `messageId` is the edit identity,
+    // so the Host does not answer it from the original's run. The thread and
+    // the reply anchor above keep the original ts (Slack replies never anchor
+    // on `messageId`, see replyTargetMessageId). The body is not validated, so
+    // only a non-empty string counts as an edit.
+    const editTs =
+      typeof handoff.providerMessageEditTs === 'string' ? handoff.providerMessageEditTs.trim() : ''
+    const messageId = editTs ? `${messageTs}:edited:${editTs}` : messageTs
+
     const timestampMs = Number.parseFloat(messageTs) * 1000
     return {
       channelType: 'slack',
@@ -1681,7 +1684,7 @@ export class ChannelReader {
       sender: handoff.providerUserId,
       content: handoff.content ?? '',
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
-      messageId: messageTs,
+      messageId,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId:
         responseThreadTs ??
@@ -3413,11 +3416,11 @@ export class ChannelReader {
   }
 
   /**
-   * The store key of an entry: the receiving bot's scope and the task id. The
-   * task id alone is not unique across bots: when two of our bots forward one
-   * chat message, mcp-host answers the second delivery with the task id of the
-   * first (mcp-host/src/messageHandler.ts:414-421), and each bot keeps its own
-   * entry for that task.
+   * The store key of an entry: the receiving bot's scope and the task id. When
+   * two of our bots forward one chat message, mcp-host admits each bot's
+   * delivery as its own task (its delivery key names the receiving channel,
+   * mcp-host/src/queue/messageQueue.ts:223-233), so each bot keeps its own
+   * entry under its own task id.
    */
   private pendingApprovalStoreKey(msg: Message, taskId: string): string {
     return JSON.stringify([this.pendingApprovalChannelScope(msg), taskId])
