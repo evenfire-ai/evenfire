@@ -48,9 +48,13 @@ function onlyMessage(answer: string): { markdown: string; text: string } {
 }
 
 describe('Slack Markdown payload', () => {
-  it('posts headings, lists, tables and links as one Markdown block beside the plain text', async () => {
+  it('posts headings, lists, tables and normalized links as one Markdown block beside the plain text', async () => {
     const { adapter, postMessage } = connectedAdapter()
     const piece = onlyMessage(ANSWER)
+    const normalized = ANSWER.replace(
+      '[docs](https://docs.example.com/guide)',
+      'docs (https://docs.example.com/guide)'
+    )
 
     const ts = await adapter.sendMessage(CHANNEL, piece.text, THREAD, undefined, {
       slackMarkdown: piece.markdown,
@@ -62,9 +66,9 @@ describe('Slack Markdown payload', () => {
       [
         {
           channel: CHANNEL,
-          text: ANSWER,
+          text: normalized,
           thread_ts: THREAD,
-          blocks: [{ type: 'markdown', text: ANSWER }],
+          blocks: [{ type: 'markdown', text: normalized }],
         },
       ],
     ])
@@ -114,9 +118,9 @@ describe('Slack Markdown payload', () => {
     const piece = onlyMessage(
       'ping <!channel> <@U123> <https://docs.example.com|docs> `a < b && c > d`'
     )
-    const markdown = 'ping <⁠!channel> <⁠@U123> <https://docs.example.com|docs> `a < b && c > d`'
+    const markdown = 'ping <⁠!channel> <⁠@U123> docs (https://docs.example.com) `a < b && c > d`'
     const escaped =
-      'ping &lt;!channel&gt; &lt;@U123&gt; &lt;https://docs.example.com|docs&gt; ' +
+      'ping &lt;!channel&gt; &lt;@U123&gt; docs (https://docs.example.com) ' +
       '`a &lt; b &amp;&amp; c &gt; d`'
 
     await adapter.sendMessage(CHANNEL, piece.text, THREAD, undefined, {
