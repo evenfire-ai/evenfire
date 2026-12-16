@@ -252,9 +252,10 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     }
     expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
+    expect(screen.getByText('No verified approval DMs yet.')).toBeInTheDocument()
   })
 
-  it('shows skeleton rows in the identities table while the list loads', async () => {
+  it('shows a loading state row in the identities table while the list loads', async () => {
     let finishList!: (value: unknown) => void
     mocks.apiGet.mockReturnValueOnce(new Promise(resolve => (finishList = resolve)))
 
@@ -262,17 +263,17 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
 
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
     expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
-    const loadingTable = identitiesTable()
+    const loadingTable = within(identitiesTable())
+    expect(loadingTable.getByRole('columnheader', { name: 'Workspace' })).toBeInTheDocument()
     expect(
-      within(loadingTable).getByRole('columnheader', { name: 'Workspace' })
+      loadingTable.getByRole('status', { name: 'Loading identities without a conversation…' })
     ).toBeInTheDocument()
-    expect(loadingTable.querySelectorAll('.cu-skeleton').length).toBeGreaterThan(0)
+    expect(loadingTable.getAllByRole('row')).toHaveLength(2)
 
     finishList({ items: [], identities: [slackIdentity] })
 
     expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
-    const loadedTable = identitiesTable()
-    expect(loadedTable.querySelectorAll('.cu-skeleton')).toHaveLength(0)
+    expect(within(identitiesTable()).queryByRole('status')).not.toBeInTheDocument()
     expect(within(rowOf(slackIdentity.providerWorkspaceId)).getByText('slack')).toBeInTheDocument()
   })
 })
