@@ -564,6 +564,9 @@ export class GovernedRunReporter {
       if (entries.length === 1) {
         governedRunFlushesTotal.inc({ result: 'rejected' })
         this.recordDrop(entries[0]!.event, 'permanent_rejection')
+        // The drop tests match this string. Refresh failures use the service
+        // logger; this line stays on console.warn, which the process logger
+        // adapter formats when mcp-host starts.
         console.warn(
           `[GovernedRunReporter] dropping rejected event (status=${response.status}, sourceEventId=${entries[0]!.event.sourceEventId})`
         )
