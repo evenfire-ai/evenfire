@@ -56,9 +56,16 @@ vi.mock('../src/services/notificationDeliveryQueueService.js', async importOrigi
 vi.mock('../src/services/workflowApprovalMediumOperationalIdentityService.js', () => ({
   findVerifiedOperationalMediumAccount: vi.fn(),
 }))
-vi.mock('../src/services/workflowApprovalMediumTelegramProviderEventService.js', () => ({
-  confirmTelegramProviderEventChallenge: vi.fn(),
-}))
+vi.mock(
+  '../src/services/workflowApprovalMediumTelegramProviderEventService.js',
+  async importOriginal => {
+    const actual =
+      await importOriginal<
+        typeof import('../src/services/workflowApprovalMediumTelegramProviderEventService.js')
+      >()
+    return { ...actual, confirmTelegramProviderEventChallenge: vi.fn() }
+  }
+)
 vi.mock('../src/services/workflowApprovalMediumTelegramVerificationService.js', () => ({
   userCanAccessTelegramCommunicationChannel: vi.fn(),
 }))
@@ -2463,7 +2470,34 @@ describe('User Approval Request Routes', () => {
   })
 
   describe('POST /api/v1/workflow-approval-mediums/telegram/challenges/confirm-provider-event', () => {
+    const telegramSenderKeys: string[] = []
+    // Set by a test that counts its sender key with the real limiter.
+    let realTelegramSenderLimiter = false
+
+    beforeEach(() => {
+      telegramSenderKeys.length = 0
+      realTelegramSenderLimiter = false
+      const actualCount = vi.mocked(rateLimiterService.checkAndIncrement).getMockImplementation()
+      vi.mocked(rateLimiterService.checkAndIncrement).mockImplementation(
+        async (key, max, ...rest) => {
+          if (realTelegramSenderLimiter || !key.startsWith('telegram-code-confirm:')) {
+            return actualCount!(key, max, ...rest)
+          }
+          telegramSenderKeys.push(key)
+          return {
+            allowed: true,
+            count: 1,
+            remaining: max - 1,
+            resetMs: Date.now() + 60_000,
+            windowStartMs: Date.now(),
+            backendAvailable: true,
+          }
+        }
+      )
+    })
+
     it('confirms Telegram provider-event challenges with the mcp-host workflow-control JWT', async () => {
+      // The confirm service is mocked: this test pins the arguments the route passes it.
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
@@ -2499,6 +2533,7 @@ describe('User Approval Request Routes', () => {
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
       ).toHaveBeenCalledWith({
         gateway,
+        callerHostRefs: [SANDBOX_CALLER],
         code: '123456',
         providerUserId: '123456',
         providerChannelId: '123456',
@@ -2507,6 +2542,37 @@ describe('User Approval Request Routes', () => {
         providerChannelHandle: null,
         providerTarget,
       })
+      expect(telegramSenderKeys).toEqual([`telegram-code-confirm:${SANDBOX_CALLER}:123456`])
+    })
+
+    it('answers 503 rate_limit_unavailable when the sender limiter cannot count', async () => {
+      realTelegramSenderLimiter = true
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/telegram/challenges/confirm-provider-event')
+        .set('Authorization', `Bearer ${auth}`)
+        .send({
+          code: '123456',
+          providerUserId: '123456',
+          providerChannelId: '123456',
+          providerChannelType: 'private',
+          providerTarget: {
+            hostRef: SHARED_HOST,
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'groupevenfire',
+          },
+        })
+
+      expect(res.status).toBe(503)
+      expect(res.body).toMatchObject({ error: 'rate_limit_unavailable' })
+      // Witness: the Host limiter and the sender limiter both ran.
+      const keys = vi.mocked(rateLimiterService.checkAndIncrement).mock.calls.map(call => call[0])
+      expect(keys).toContain(`code-confirm-host:${SANDBOX_CALLER}`)
+      expect(keys).toContain(`telegram-code-confirm:${SANDBOX_CALLER}:123456`)
+      expect(
+        workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
+      ).not.toHaveBeenCalled()
     })
   })
 

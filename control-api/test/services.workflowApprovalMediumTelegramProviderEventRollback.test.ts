@@ -172,6 +172,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -208,6 +209,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -239,6 +241,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -272,6 +275,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -318,6 +322,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',

@@ -163,6 +163,12 @@ function targetId(namespace: string, name: string): string {
   return `${TARGET_PREFIX}${Buffer.from(JSON.stringify({ namespace, name })).toString('base64url')}`
 }
 
+/** The target id of the CommunicationChannel `namespace/name`, or null when either is not a Kubernetes name. */
+export function telegramApprovalTargetIdOrNull(namespace: string, name: string): string | null {
+  if (!K8S_NAMESPACE_RE.test(namespace) || !K8S_NAME_RE.test(name)) return null
+  return targetId(namespace, name)
+}
+
 function decodeTargetId(id: string): { namespace: string; name: string } {
   if (!id.startsWith(TARGET_PREFIX)) throw new Error('invalid_target_id')
   try {
@@ -336,7 +342,8 @@ export function verifyTelegramProviderEventChallengeCodeHash(params: {
 }
 
 export async function findMatchingTelegramProviderEventChallenge(
-  code: string
+  code: string,
+  targetIds: readonly string[]
 ): Promise<TelegramProviderEventChallengeRow | { error: string }> {
   const result = await pool.query(
     `SELECT c.id,
@@ -351,10 +358,11 @@ export async function findMatchingTelegramProviderEventChallenge(
        JOIN users u ON u.id = c.user_id
       WHERE c.medium = 'telegram'
         AND c.provider_user_id = $1
+        AND c.provider_channel_id = ANY($2::text[])
         AND c.created_at > NOW() - interval '1 day'
       ORDER BY c.created_at DESC
       LIMIT 200`,
-    [TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID]
+    [TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID, [...targetIds]]
   )
   const matches = (result.rows as TelegramProviderEventChallengeRow[]).filter(row =>
     verifyTelegramProviderEventChallengeCodeHash({ row, code })

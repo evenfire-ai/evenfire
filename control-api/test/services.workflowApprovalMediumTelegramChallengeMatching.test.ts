@@ -13,6 +13,7 @@ vi.mock('../src/db.js', () => ({
 }))
 
 const mockedQuery = vi.mocked(pool.query) as ReturnType<typeof vi.fn>
+const ID = 'telegram:target'
 
 function challengeRow(
   id: string,
@@ -24,7 +25,7 @@ function challengeRow(
     id,
     userId,
     userEmail: `${userId}@example.com`,
-    targetId: 'telegram:target',
+    targetId: ID,
     codeHash: createChallengeCodeHash({
       userId,
       medium: 'telegram',
@@ -52,10 +53,14 @@ describe('Telegram provider-event challenge matching', () => {
     const active = challengeRow('challenge-active', 'user-current', '123456')
     mockedQuery.mockResolvedValueOnce({ rows: [stale, active], rowCount: 2 })
 
-    await expect(findMatchingTelegramProviderEventChallenge('123456')).resolves.toMatchObject({
-      id: 'challenge-active',
-      userId: 'user-current',
-    })
+    await expect(findMatchingTelegramProviderEventChallenge('123456', [ID])).resolves.toMatchObject(
+      {
+        id: 'challenge-active',
+        userId: 'user-current',
+      }
+    )
+    expect(mockedQuery.mock.calls[0]![1]).toEqual([TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID, [ID]])
+    expect(String(mockedQuery.mock.calls[0]![0])).toContain('provider_channel_id = ANY')
   })
 
   it('keeps failing closed when more than one viable challenge matches the code', async () => {
@@ -67,7 +72,7 @@ describe('Telegram provider-event challenge matching', () => {
       rowCount: 2,
     })
 
-    await expect(findMatchingTelegramProviderEventChallenge('123456')).resolves.toEqual({
+    await expect(findMatchingTelegramProviderEventChallenge('123456', [ID])).resolves.toEqual({
       error: 'ambiguous_code',
     })
   })
