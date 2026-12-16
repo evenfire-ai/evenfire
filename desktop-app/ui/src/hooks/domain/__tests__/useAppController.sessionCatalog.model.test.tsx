@@ -34,6 +34,10 @@
  * - S4 and L7 per catalog dispatch, against the rule as A4 states it;
  *   S11 at rest; S7 (no OS notification) always;
  * - L8, S10, K7 around the OAuth completion (E24);
+ * - L3-del for a chat whose `chat:delete` resolved (E5, held by the scheduler):
+ *   no catalog page creates or changes its entry, and at rest it has no
+ *   `catalog` entry and no connect an OAuth completion would resume (the hide
+ *   sync's L3 is a different invariant, below);
  * - S6 for commands that are not a user selection;
  * - K1 (no `rpc:listSessions` ever; no wake from list commands) and K3 (head
  *   spacing per feed, nothing inside Retry-After, one tail per `loadMore`).
@@ -656,6 +660,8 @@ type Real = {
    * the scheduler lets them answer.
    */
   readAtIssue: boolean
+  /** Chats whose `chat:delete` is still held by the scheduler. */
+  deleting: Set<string>
 }
 
 function view(real: Real) {
@@ -839,6 +845,15 @@ function onDispatch(real: Real, d: Dispatch) {
       `phase=${d.before?.phase}->${d.after?.phase} local=${entry.lastLocalAt} applied=${entry.lastAppliedSeq}`
   )
   if (event.type === 'CATALOG_SNAPSHOT') {
+    // L3-del: the catalog neither creates nor changes the entry of a deleted chat.
+    const chat = d.key.replace('::', ':')
+    if (real.deleting.has(chat) && d.after !== d.before) witness('catalog re-seed inside a delete')
+    if (real.deleted.has(chat)) {
+      count('L3-del pages of deleted chats')
+      if (d.after !== d.before) {
+        violation(real, 'L3-del', `${d.key}: a page changed the entry of a deleted chat`)
+      }
+    }
     // A page still running a task this device saw end: the outbox lags (S4).
     const lagging = real.outboxEndsTask.get(d.key.replace('::', ':'))
     if (
@@ -1260,6 +1275,16 @@ function checkAtRest(real: Real) {
     ) {
       violation(real, 'S1', `${row.agent}:${row.chatId} is from another team (now ${team})`)
     }
+  }
+  // L3-del: a deleted chat keeps no catalog badge and nothing a completion resumes.
+  for (const chat of real.deleted) {
+    witness('L3-del deleted chats judged')
+    const key = chat.replace(':', '::')
+    const entry = probe.fsm?.getState(key)
+    if (entry?.source === 'catalog') {
+      violation(real, 'L3-del', `${key}: a catalog entry outlived its delete`)
+    }
+    if (connectOf(entry)) violation(real, 'L3-del', `${key}: a connect outlived its delete`)
   }
   for (const [key, entry] of Object.entries(probe.fsm?.getSnapshot() ?? {})) {
     // S11
@@ -2307,6 +2332,44 @@ class OauthCompleted extends Step {
     if (real.approves.length > approvesBefore && !checkedByAnApprove) {
       violation(real, 'K7', 'no approve observed the K7 counters')
     }
+  }
+}
+
+/**
+ * E5 on a chat the catalog shows suspended, with a head asked while the delete
+ * is held: the page that answers it may land inside the delete (L3-del).
+ */
+class DeleteBadged extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `deleteBadged(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const suspended = new Set(
+      real.servers[currentServerTeam(real)]
+        .rows()
+        .filter(row => row.pendingApproval)
+        .map(row => `${row.hostRef}:${row.chatId}`)
+    )
+    const rows = view(real).latestChatSessions.filter(row =>
+      suspended.has(`${row.agentRef}:${row.id}`)
+    )
+    if (rows.length === 0) return
+    await deleteRow(real, rows[this.pick % rows.length]!, 'raw')
+    await settle()
+    real.clock.offset += PAST_COOLDOWN_MS
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    if (this.after === 'rest') await drain(real)
   }
 }
 
@@ -3749,6 +3812,7 @@ async function setup(
     issuedTeamBySeq: new Map(),
     stampChoice: new Map(),
     readAtIssue: counts.readAtIssue ?? false,
+    deleting: new Set(),
   } as unknown as Real
 
   const original = handle.refreshCatalog.getMockImplementation() as () => Promise<unknown>
@@ -4172,15 +4236,19 @@ async function setup(
   )
   clerum.chat.delete.mockImplementation(
     (agentRef: string, chatId: string, fence: ChatDeleteFence) => {
+      real.deleting.add(`${agentRef}:${chatId}`)
       const answered = scheduledDelete(agentRef, chatId, fence)
       // Registered before the controller awaits it: the model knows first.
       answered.then(
         () => {
+          real.deleting.delete(`${agentRef}:${chatId}`)
           real.deleted.add(`${agentRef}:${chatId}`)
-          count('deletes resolved')
+          witness('deletes resolved')
           debug(`  deleted ${agentRef}:${chatId}`)
         },
-        () => undefined
+        () => {
+          real.deleting.delete(`${agentRef}:${chatId}`)
+        }
       )
       return answered
     }
@@ -4451,6 +4519,56 @@ describe('session lists — reference model (F4d2)', () => {
       ]) {
         expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
       }
+    }
+  }, 600_000)
+
+  // The same model around deleting chats the catalog still lists, badged and
+  // suspended on a connect (L3-del): pages, heads, completions, team switches
+  // and restarts land inside and after the held `chat:delete`. In the full mix
+  // a page inside a delete is too rare to judge.
+  it('keeps a deleted chat out of the session FSM and of OAuth resumes (L3-del)', async () => {
+    witnessed.clear()
+    await runModel({
+      seed: SEED + 3,
+      numRuns: Math.max(20, Math.round(RUNS / 2)),
+      path: process.env.LIST_MODEL_RESEED_PATH,
+      commands: [
+        ...[1, 2, 3].map(() =>
+          fc
+            .tuple(
+              pickArb,
+              fc.constantFrom<'connectX' | 'approval' | 'resolved'>(
+                'connectX',
+                'connectX',
+                'approval',
+                'resolved'
+              ),
+              settleArb
+            )
+            .map(([pick, kind, after]) => new RemoteApproval(pick, kind, after))
+        ),
+        ...[1, 2].map(() =>
+          fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteChat(pick, after))
+        ),
+        ...[1, 2].map(() =>
+          fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteBadged(pick, after))
+        ),
+        ...[1, 2].map(() => settleArb.map(after => new Focus(after))),
+        fc.constant(new SettledHead('rest')),
+        settleArb.map(after => new OauthCompleted(X, after)),
+        fc
+          .tuple(agentArb, pickArb, settleArb)
+          .map(([agent, pick, after]) => new OpenSession(agent, pick, after)),
+        fc.tuple(agentArb, settleArb).map(([agent, after]) => new SelectAgent(agent, after)),
+        settleArb.map(after => new AdvanceClock(PAST_COOLDOWN_MS, after)),
+        settleArb.map(after => new TeamSwitch(after)),
+        fc.constant(new Restart('rest')),
+      ],
+    })
+    if (!process.env.LIST_MODEL_RESEED_PATH) {
+      expect(witnessed.get('deletes resolved') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('catalog re-seed inside a delete') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('L3-del deleted chats judged') ?? 0).toBeGreaterThan(0)
     }
   }, 600_000)
 

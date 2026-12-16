@@ -1,5 +1,6 @@
 import { makeTaskKey, parseTaskKey } from '@contexts/AgentTaskTrackerContext'
 import type { ApprovalDecisionResult } from '../../../../src/types'
+import type { ApprovalNotificationState } from '../../uiTypes'
 import type { SessionFsmState, SessionFsmStore } from './sessionFsm'
 
 /**
@@ -181,13 +182,44 @@ export interface DecideApprovalDeps {
     agentName: string
     taskId: string
     requestId: string
-    state: 'approved' | 'denied'
+    state: ApprovalNotificationState
   }) => void
   pushToast: (message: string, tone: 'success' | 'error' | 'info' | 'warn') => void
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Step 1 over an existing entry. `decide` sends the RPC with the optimistic
+ * dispatch; `rpc_only` sends it without touching the entry; `refuse` sends
+ * nothing.
+ *
+ * An entry the catalog seeded after a scope reset awaits an approval this
+ * device never saw, so it has no descriptor: the Host holds the request and
+ * answers for it, and an optimistic `APPROVAL_DECIDED` there would raise a
+ * Running badge no stream or snapshot backs. Only `awaiting_approval` gets
+ * that benefit: any other phase without a descriptor already says the request
+ * moved on.
+ */
+function guardDecision(
+  entry: SessionFsmState,
+  target: ApprovalDecisionTarget
+): 'decide' | 'rpc_only' | 'refuse' {
+  if (entry.decision !== undefined && !entry.decision.superseded) return 'refuse'
+  if (entry.phase !== 'awaiting_approval') return 'refuse'
+  const descriptor = entry.pendingApproval
+  if (descriptor) return descriptor.requestId === target.requestId ? 'decide' : 'refuse'
+  const connect = entry.catalogConnect
+  if (target.source === 'connect_completed') {
+    // Only a connect completion may decide the request a catalog page named.
+    return connect?.requestId === target.requestId && connect.taskId === target.taskId
+      ? 'decide'
+      : 'refuse'
+  }
+  // No other surface carries the request a catalog connect names.
+  return connect ? 'refuse' : 'rpc_only'
 }
 
 /**
@@ -206,17 +238,10 @@ export async function decideApproval(
   // Step 1 — double-decision guard. Skipped when the chatKey has NO entry (bell
   // deciding a chat never loaded / another team after RESET): the server is
   // idempotent, so blocking would be a false negative.
+  let dispatched = false
   if (hasEntry) {
-    // Only a connect completion may decide the request a catalog page named: no
-    // other surface can carry it, and a local descriptor always takes over.
-    const awaitingThis =
-      entry!.phase === 'awaiting_approval' &&
-      (entry!.pendingApproval?.requestId === target.requestId ||
-        (target.source === 'connect_completed' &&
-          entry!.pendingApproval === undefined &&
-          entry!.catalogConnect?.requestId === target.requestId &&
-          entry!.catalogConnect.taskId === target.taskId))
-    if (!awaitingThis) {
+    const step1 = guardDecision(entry!, target)
+    if (step1 === 'refuse') {
       deps.pushToast('That request was already handled.', 'info')
       // The card the user clicked shows a request this device no longer holds
       // (a catalog page replaced it), so re-derive the chat to paint the real one.
@@ -230,13 +255,16 @@ export async function decideApproval(
       }
       return 'not_awaiting'
     }
-    // Step 2 — optimistic dispatch: badge flips to Running immediately.
-    deps.fsm.dispatch(chatKey, {
-      type: 'APPROVAL_DECIDED',
-      taskId: target.taskId,
-      requestId: target.requestId,
-      decision: target.decision,
-    })
+    if (step1 === 'decide') {
+      // Step 2 — optimistic dispatch: badge flips to Running immediately.
+      deps.fsm.dispatch(chatKey, {
+        type: 'APPROVAL_DECIDED',
+        taskId: target.taskId,
+        requestId: target.requestId,
+        decision: target.decision,
+      })
+      dispatched = true
+    }
   }
 
   // Step 3 — RPC (teamId carried by the surface; retry-after-refresh is Fase 4).
@@ -246,7 +274,7 @@ export async function decideApproval(
   } catch (error) {
     // Network / non-ok HTTP → genuine failure (5b): revert with suppression +
     // ALWAYS reconcile (convergence can't depend on a live stream).
-    if (hasEntry) {
+    if (dispatched) {
       deps.fsm.dispatch(chatKey, {
         type: 'APPROVAL_DECISION_FAILED',
         taskId: target.taskId,
@@ -276,13 +304,15 @@ export async function decideApproval(
     return 'ok'
   }
 
-  // Step 5a — already decided by another channel: converge, no revert.
+  // Step 5a — already decided by another channel: converge, no revert. The Host
+  // does not say which way it went, so the notification is resolved without
+  // claiming this click's decision.
   if (outcome === 'already_decided') {
     deps.resolveApprovalNotification({
       agentName: target.agentRef,
       taskId: target.taskId,
       requestId: target.requestId,
-      state: resolvedState,
+      state: 'already_decided',
     })
     deps.pushToast('That request was already decided.', 'info')
     deps.reconcile(chatKey, 'approval_conflict', target.taskId)
@@ -309,7 +339,7 @@ export async function decideApproval(
 
   // Step 5b — genuine `success:false` failure: revert (suppression in reducer) +
   // ALWAYS reconcile.
-  if (hasEntry) {
+  if (dispatched) {
     deps.fsm.dispatch(chatKey, {
       type: 'APPROVAL_DECISION_FAILED',
       taskId: target.taskId,
