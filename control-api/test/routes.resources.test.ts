@@ -1651,6 +1651,52 @@ describe('routes/resources', () => {
       expect(hostWrites(update)).toHaveLength(1)
     })
 
+    it('logs a channel list failure without apiserver response headers', async () => {
+      class HeaderLeakingListGateway extends FailingChannelListGateway {
+        override async listResource(
+          plural: Parameters<MockGateway['listResource']>[0],
+          namespace?: string,
+          signal?: AbortSignal
+        ): Promise<unknown[]> {
+          if (plural === 'communicationchannels' && this.failChannelList) {
+            const err = new Error('HTTP-Code: 500\nHeaders: {"Audit-Id":"secret-audit"}')
+            Object.assign(err, {
+              body: { message: 'channel list unavailable' },
+              headers: { 'audit-id': 'secret-audit' },
+            })
+            throw err
+          }
+          return super.listResource(plural, namespace, signal)
+        }
+      }
+      const gateway = new HeaderLeakingListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list-headers' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list-headers')
+      gateway.failChannelList = true
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        const updated = await versionedPut(app, gateway, 'agent-list-headers', {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual' },
+        })
+        expect(updated.body.warnings).toEqual([channelsUncheckedWarning])
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'host_approval_channel_lookup_failed',
+            host: 'agent-list-headers',
+            err: 'channel list unavailable',
+          }),
+          'CommunicationChannel list failed before the model lock'
+        )
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
     it('logs the channel list error when an update stores an unchecked warning', async () => {
       const gateway = new FailingChannelListGateway('mcp-server')
       const app = makeApp(gateway)
