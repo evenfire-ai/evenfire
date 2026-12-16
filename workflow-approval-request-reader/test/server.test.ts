@@ -163,8 +163,19 @@ async function waitForMockCall(mock: ReturnType<typeof vi.fn>, count = 1): Promi
 }
 
 describe('workflow approval request reader server', () => {
+  let sharedCreateServer: typeof createServer
+
+  // The rate limiter keeps its buckets and its sweep clock in module variables. A test that
+  // checks a budget or moves the clock takes its own module instance, so it sees no request
+  // of another test and leaves none behind. The `vi.mock` instances survive the reset.
+  async function useOwnServerModule(): Promise<void> {
+    vi.resetModules()
+    ;({ createServer } = await import('../src/server.js'))
+  }
+
   beforeAll(async () => {
     ;({ createServer } = await import('../src/server.js'))
+    sharedCreateServer = createServer
     ;({ submitMcpHostDecision, submitMcpHostEnrollment } = await import('../src/mcpHostClient.js'))
     ;({
       handoffSlackMessageToChannelReader,
@@ -216,6 +227,7 @@ describe('workflow approval request reader server', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    createServer = sharedCreateServer
   })
 
   it('rejects enabled Telegram callbacks when the webhook secret is not configured', async () => {
@@ -771,6 +783,7 @@ describe('workflow approval request reader server', () => {
   })
 
   it('rate limits authenticated Telegram callbacks on one budget for the medium, after the secret check', async () => {
+    await useOwnServerModule()
     const body = JSON.stringify({
       callback_query: {
         id: 'tg-event',
@@ -785,44 +798,37 @@ describe('workflow approval request reader server', () => {
       rateLimitWindowMs: 60_000,
       rateLimitMaxRequests: 1,
     }
-    // Every Telegram request of this module instance shares the `telegram` bucket, so the
-    // test runs one day ahead, past the window of every earlier Telegram request.
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1000)
-    try {
-      // A wrong secret is refused by the authentication and consumes no bucket.
-      const unauthenticated = await postWebhook(cfg, 'telegram', body, {
-        'x-telegram-bot-api-secret-token': 'wrong-telegram-secret',
-        'x-forwarded-for': '203.0.113.44',
-      })
-      const first = await postWebhook(cfg, 'telegram', body, {
-        'x-telegram-bot-api-secret-token': 'telegram-secret',
-        'x-forwarded-for': '203.0.113.44',
-      })
-      // Another forwarded address has no budget of its own.
-      const second = await postWebhook(cfg, 'telegram', body, {
-        'x-telegram-bot-api-secret-token': 'telegram-secret',
-        'x-forwarded-for': '203.0.113.45',
-      })
+    // A wrong secret is refused by the authentication and consumes no bucket.
+    const unauthenticated = await postWebhook(cfg, 'telegram', body, {
+      'x-telegram-bot-api-secret-token': 'wrong-telegram-secret',
+      'x-forwarded-for': '203.0.113.44',
+    })
+    const first = await postWebhook(cfg, 'telegram', body, {
+      'x-telegram-bot-api-secret-token': 'telegram-secret',
+      'x-forwarded-for': '203.0.113.44',
+    })
+    // Another forwarded address has no budget of its own.
+    const second = await postWebhook(cfg, 'telegram', body, {
+      'x-telegram-bot-api-secret-token': 'telegram-secret',
+      'x-forwarded-for': '203.0.113.45',
+    })
 
-      expect(unauthenticated).toEqual({
-        status: 401,
-        body: { error: 'invalid_provider_signature' },
-      })
-      expect(first.status).toBe(200)
-      expect(second).toEqual({
-        status: 429,
-        body: { error: 'rate_limited' },
-      })
-      expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
-    } finally {
-      vi.useRealTimers()
-    }
+    expect(unauthenticated).toEqual({
+      status: 401,
+      body: { error: 'invalid_provider_signature' },
+    })
+    expect(first.status).toBe(200)
+    expect(second).toEqual({
+      status: 429,
+      body: { error: 'rate_limited' },
+    })
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
   })
 
   // Expired buckets are removed at most once per window. Each target id resolves to its
   // own channel, so each callback writes its own bucket, `slack:<channel ref>`.
   it('removes expired rate limit buckets from memory and keeps current ones', async () => {
+    await useOwnServerModule()
     vi.mocked(verifySlackTargetSignature).mockImplementation(
       async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
         slackTargetAnswer({
@@ -855,10 +861,7 @@ describe('workflow approval request reader server', () => {
       spy.mock.calls
         .map(([key]) => key)
         .filter(key => typeof key === 'string' && key.startsWith('slack:channels/sweep-'))
-    // The module instance is shared by every test of this file, and an earlier Telegram
-    // test runs one day ahead. Two days ahead, every older bucket has expired and the
-    // sweep that test scheduled is due.
-    const start = Date.now() + 2 * 24 * 60 * 60 * 1000
+    const start = Date.now()
     const now = vi.spyOn(Date, 'now')
     let setKeys: unknown[] = []
     let deletedKeys: unknown[] = []
@@ -904,6 +907,7 @@ describe('workflow approval request reader server', () => {
 
   // A bucket whose window has ended starts a new window even before the sweep removes it.
   it('starts a new window for an expired bucket that the sweep has not removed yet', async () => {
+    await useOwnServerModule()
     const telegramBody = (eventId: string) =>
       JSON.stringify({
         callback_query: {
@@ -950,9 +954,7 @@ describe('workflow approval request reader server', () => {
         slack,
         `slack:window-${n}`
       )
-    // Three days ahead: past the earlier tests' windows and every sweep they scheduled
-    // (one Telegram test runs one day ahead, the sweep test two days ahead).
-    const start = Date.now() + 3 * 24 * 60 * 60 * 1000
+    const start = Date.now()
     const now = vi.spyOn(Date, 'now')
     try {
       // A sweep runs at start; the next one is due at start + 60s.
@@ -974,6 +976,12 @@ describe('workflow approval request reader server', () => {
       // opens a new window instead of counting against the old one.
       now.mockReturnValue(start + 75_000)
       expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status).toBe(200)
+      // The new window has its own budget, and that request spent it.
+      now.mockReturnValue(start + 76_000)
+      expect(await postWebhook(cfg, 'telegram', telegramBody('tg-window-4'), telegram)).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
     } finally {
       now.mockRestore()
     }
@@ -985,6 +993,7 @@ describe('workflow approval request reader server', () => {
   // control-api resolved, so two target ids of one channel share it, and a target id of
   // another channel has its own.
   it('rate limits Slack callbacks per verified channel, after verification', async () => {
+    await useOwnServerModule()
     vi.mocked(verifySlackTargetSignature).mockImplementation(
       async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
         slackTargetAnswer({
@@ -2489,6 +2498,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   }
 
   beforeAll(async () => {
+    // The module cache still holds the instance of the last test that took its own.
+    vi.resetModules()
     ;({ createServer } = await import('../src/server.js'))
     ;({
       handoffSlackEnrollmentToChannelReader,

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ProxyConfig } from '../src/config'
 import { RegistryClient } from '../src/registry'
 import type { RegistryHit } from '../src/types'
@@ -7,11 +7,15 @@ const baseConfig = (): ProxyConfig => ({
   httpPort: 0,
   metricsPort: 0,
   controlApiBaseUrl: 'http://control-api.test/api/v1',
+  workflowApprovalReaderBaseUrl: 'http://workflow-approval-reader.test',
   controlApiServiceToken: 't',
   sandboxNamespace: 'sandbox-recipes',
   registryCacheTtlMs: 50,
   upstreamTimeoutMs: 5000,
   maxBodyBytesCeiling: 10 * 1024 * 1024,
+  rateLimitPerMinute: 3000,
+  targetRateLimitPerMinute: 600,
+  readerMaxConcurrentPerAddress: 40,
 })
 
 const HIT: RegistryHit = {
@@ -22,6 +26,10 @@ const HIT: RegistryHit = {
 }
 
 describe('RegistryClient', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   it('returns a hit on 200 and caches it', async () => {
     const fetcher = vi
       .fn()
@@ -128,7 +136,6 @@ describe('RegistryClient', () => {
     expect(fetcher).toHaveBeenCalledTimes(5)
     // 'b' (start + 75) and 'c' (start + 101) are removed; 'd' is current.
     expect(client.size()).toBe(2)
-    now.mockRestore()
   })
 
   it('passes the webhook-proxy service identity headers on every lookup', async () => {
