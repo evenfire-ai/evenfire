@@ -370,4 +370,52 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
     const hosts = await gateway.listResource('hosts', mod.config.hostsNamespace)
     expect(hosts).toHaveLength(0)
   }, 25_000)
+
+  it('a parked channel list on a Host update cannot add a model disabled during that list', async () => {
+    const id = await seedEnabledModel()
+    const gateway = new BarrierGatewayClass()
+    const app = mod.createApp(gateway)
+    await request(app)
+      .post('/api/v1/admin/hosts')
+      .set('Cookie', COOKIE)
+      .send({ metadata: { name: 'race-host-put' }, spec: { contextRef: 'c1' } })
+      .expect(201)
+
+    gateway.blockChannelList = true
+    const hostDone = (async () =>
+      request(app)
+        .put('/api/v1/admin/hosts/race-host-put')
+        .set('Cookie', COOKIE)
+        .send({
+          spec: {
+            contextRef: 'c1',
+            model: { provider: PROVIDER, name: MODEL },
+            approval: { modeCeiling: 'manual' },
+          },
+        }))()
+    await finishWithin(gateway.channelListEntered.promise, 5_000, 'channel list')
+
+    // The list runs before the model lock, so a non-forced disable of a model
+    // this Host does not reference yet can commit while the list is parked.
+    const disableRes = await finishWithin(
+      request(app)
+        .put(`/api/v1/admin/llm-models/${id}`)
+        .set('Cookie', COOKIE)
+        .send({ enabled: false }),
+      8_000,
+      'model disable while the channel list is parked'
+    )
+    expect(disableRes.status).toBe(200)
+    expect((await modelRow(id))?.enabled).toBe(false)
+
+    gateway.releaseChannelList.resolve()
+    const hostRes = await finishWithin(hostDone, 8_000, 'host update after the channel list fails')
+    expect(hostRes.status).toBe(422)
+    const hosts = (await gateway.listResource('hosts', mod.config.hostsNamespace)) as Array<{
+      metadata?: { name?: string }
+      spec?: { model?: unknown }
+    }>
+    const host = hosts.find(item => item.metadata?.name === 'race-host-put')
+    expect(host?.spec?.model).toBeUndefined()
+  }, 25_000)
 })

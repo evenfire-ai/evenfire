@@ -1179,6 +1179,70 @@ describe('routes/resources', () => {
       }
     })
 
+    it('lists channels before the model lock on a Host update and bounds that list', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-lock-put' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      const order: string[] = []
+      dbHarness.lockNames.mockImplementation(async () => {
+        order.push('lock')
+      })
+      const list = vi.spyOn(gateway, 'listResource').mockImplementation(async function (
+        this: MockGateway,
+        plural,
+        namespace,
+        signal
+      ) {
+        if (plural === 'communicationchannels') order.push('list')
+        return MockGateway.prototype.listResource.call(this, plural, namespace, signal)
+      })
+      try {
+        await versionedPut(app, gateway, 'agent-lock-put', {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual' },
+        })
+        expect(order).toEqual(['list', 'lock'])
+        const channelCall = list.mock.calls.find(call => call[0] === 'communicationchannels')
+        expect(channelCall?.[2]).toBeInstanceOf(AbortSignal)
+      } finally {
+        dbHarness.lockNames.mockImplementation(async () => {})
+        list.mockRestore()
+      }
+    })
+
+    it('does not update a Host when the carrier transaction is already dead', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-dead-put' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      dbHarness.query.mockReset()
+      dbHarness.query.mockRejectedValue(new Error('carrier connection terminated'))
+      const update = vi.spyOn(gateway, 'updateResource')
+      try {
+        const current = await storedHost(gateway, 'agent-dead-put')
+        const res = await request(app)
+          .put('/admin/hosts/agent-dead-put')
+          .send({
+            metadata: { resourceVersion: current.metadata.resourceVersion },
+            spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+          })
+        expect(res.status).not.toBe(200)
+        // The write method runs so it can append the host intent and then
+        // check the carrier. The check rejects, so the stored approval is unchanged.
+        expect(hostWrites(update)).toHaveLength(1)
+        expect(dbHarness.query).toHaveBeenCalledWith('SELECT 1')
+        expect((await storedHost(gateway, 'agent-dead-put')).spec.approval).toBeUndefined()
+      } finally {
+        dbHarness.query.mockReset()
+        dbHarness.query.mockResolvedValue({ rows: [], rowCount: 0 })
+      }
+    })
+
     it('a version-less PUT that changes spec.approval is refused, writes nothing, and returns no warnings', async () => {
       const gateway = new MockGateway('mcp-server')
       const app = makeApp(gateway)
