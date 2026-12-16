@@ -467,9 +467,15 @@ again; the person can link it again with a code.
 Deleting a communication channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
 communication channel of the same Slack workspace that they can access resolves
-to the same Evenfire user without a new email lookup. While a link has no
-conversation, it cannot be removed in the Profile UI or the Control UI; it can
-be removed again after such a message, and retiring the user ends it.
+to the same Evenfire user without a new email lookup. A link with no
+conversation is listed apart. The person sees it in the Profile UI, page
+**Social channels**, tab **Slack**, under **Linked identities without a
+conversation**, and removes it with **Remove**. An administrator sees it in the
+Control UI, on the user's page, tab **Approval DMs**, under **Identities without
+a conversation**, and removes it with **Remove**. If the link gained a
+conversation after the list was loaded, **Remove** is refused and the list
+reloads; the link is then removed with the connection, as above. Retiring the
+user ends it as well.
 
 For each Slack app of a workspace your company administers:
 

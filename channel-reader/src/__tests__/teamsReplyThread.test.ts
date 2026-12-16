@@ -683,9 +683,9 @@ describe('Teams placement of an enrollment reply', () => {
     vi.mocked(console.log).mockRestore()
   })
 
-  const confirmed = (replyInThreads?: boolean) => ({
-    confirmTeamsLinkSession: vi.fn(async () => ({ ok: true, account: {}, replyInThreads })),
-  })
+  const confirmed = {
+    confirmTeamsLinkSession: vi.fn(async () => ({ ok: true, account: {} })),
+  }
   const refused = {
     confirmTeamsLinkSession: vi.fn(async () => ({ ok: false, error: 'code_expired' })),
   }
@@ -695,18 +695,12 @@ describe('Teams placement of an enrollment reply', () => {
     message: handoff.providerReplyToMessageId,
   })
 
-  // After a confirmed code the setting comes from the answer, not from the stored group.
+  // The confirm answer carries no reply setting: both outcomes read the stored group.
   it.each([
-    ['confirmed, threads off, top level', confirmed(false), undefined, TOP_LEVEL, topLevel],
-    [
-      'confirmed, threads off, in a thread',
-      confirmed(false),
-      undefined,
-      IN_THREAD,
-      under(IN_THREAD),
-    ],
-    ['confirmed, threads on, top level', confirmed(true), false, TOP_LEVEL, under(TOP_LEVEL)],
-    ['confirmed, no setting, top level', confirmed(), false, TOP_LEVEL, under(TOP_LEVEL)],
+    ['confirmed, stored threads off, top level', confirmed, false, TOP_LEVEL, topLevel],
+    ['confirmed, stored threads off, in a thread', confirmed, false, IN_THREAD, under(IN_THREAD)],
+    ['confirmed, stored threads on, top level', confirmed, true, TOP_LEVEL, under(TOP_LEVEL)],
+    ['confirmed, no stored group, top level', confirmed, undefined, TOP_LEVEL, under(TOP_LEVEL)],
     ['refused, stored threads off, top level', refused, false, TOP_LEVEL, topLevel],
     ['refused, stored threads off, in a thread', refused, false, IN_THREAD, under(IN_THREAD)],
     ['refused, stored threads on, top level', refused, true, TOP_LEVEL, under(TOP_LEVEL)],
@@ -724,13 +718,14 @@ describe('Teams placement of an enrollment reply', () => {
 
   it.each(['personal', 'groupChat'])('a %s chat keeps its conversation', async type => {
     const handoff = enrollment({ message: 'activity-1' }, type)
-    const ok = await placementReader({ rpc: confirmed(false) })
+    const ok = await placementReader({ replyInThreads: false, rpc: confirmed })
     await ok.reader.handleTeamsHandoff(handoff)
     const failed = await placementReader({ replyInThreads: false, rpc: refused })
     await failed.reader.handleTeamsHandoff(handoff)
 
-    expect(ok.calls).toMatchObject([{ conversation: handoff.providerConversationId }])
-    expect(ok.calls[0]).not.toHaveProperty('message')
+    expect(ok.calls).toMatchObject([
+      { conversation: handoff.providerConversationId, message: 'activity-1' },
+    ])
     expect(failed.calls).toMatchObject([
       { conversation: handoff.providerConversationId, message: 'activity-1' },
     ])

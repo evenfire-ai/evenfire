@@ -1111,7 +1111,11 @@ Roll the images in this order:
 3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
    until every Host pod runs it.
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
-   the Slack permission and shows that it cannot verify it.
+   the Slack permission and shows that it cannot verify it, and the user page
+   tab **Approval DMs** shows an error instead of the approval list.
+5. External REST API, then Profile UI. Before control-api and the External REST
+   API have rolled, the Profile UI page **Social channels** shows an error
+   instead of the approval list.
 
 A Slack link removed while an image older than this release serves the migrated
 schema comes back once the new image serves. This covers a removal between the
