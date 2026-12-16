@@ -219,6 +219,12 @@ describe('Slack edit identity in channel-reader (X15, S7)', () => {
       const edit = internals(reader).slackMessageFromHandoff(editOf(body()))
       if (!original || !edit) throw new Error('fixture hand-off refused')
 
+      // Liveness witness of the negative assertion below: the edit carries the
+      // edit identity, and the original carries its own ts instead.
+      expect(edit.messageId).toBe(EDIT_IDENTITY)
+      expect(original.messageId).toBe(ORIGINAL_TS)
+      expect(original.messageId).not.toBe(EDIT_IDENTITY)
+
       expect({
         threadId: edit.threadId,
         replyToMessageId: edit.replyToMessageId,
