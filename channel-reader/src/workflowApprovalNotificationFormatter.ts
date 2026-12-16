@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { escapeSlackText } from './channels/slackText'
+import { escapeSlackText, normalizeSlackLinks } from './channels/slackText'
 import type {
   ApprovalRequestedNotificationDelivery,
   NotificationDelivery,
@@ -333,6 +333,8 @@ function formatWorkflowRunCompletedNotification(
  * informational intents from recipe workloads. On Slack the text is escaped
  * with `escapeSlackText`, so markup a plugin author writes (`<!channel>`,
  * `<@U…>`, `<url|label>`) is shown as text instead of notifying or linking.
+ * On Teams links are rewritten as `label (url)`, or the URL alone when the
+ * label equals it, so the destination is visible.
  */
 function formatPluginWorkloadSdkNotification(
   delivery: PluginWorkloadSdkNotificationDelivery
@@ -340,7 +342,14 @@ function formatPluginWorkloadSdkNotification(
   const title = delivery.payload.title?.trim() || 'Workflow notification'
   const body = delivery.payload.body?.trim() ?? ''
   const content = body ? `${title}\n${body}` : title
-  return { content: delivery.medium === 'slack' ? escapeSlackText(content) : content }
+  return {
+    content:
+      delivery.medium === 'slack'
+        ? escapeSlackText(content)
+        : delivery.medium === 'teams'
+          ? normalizeSlackLinks(content)
+          : content,
+  }
 }
 
 export function formatNotificationDelivery(
