@@ -18,8 +18,8 @@ const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 
 describe('ask user channel action', () => {
   it('does not parse as a tool approval or a pause action', () => {
-    const value = 'ask:1:abcdefghijklmnop'
-    expect(parseAskUserAction(value)).toEqual({ index: 1, token: 'abcdefghijklmnop' })
+    const value = 'ask:1:exampletoken1234'
+    expect(parseAskUserAction(value)).toEqual({ index: 1, token: 'exampletoken1234' })
     expect(TOOL_APPROVAL_ACTION_RE.test(value)).toBe(false)
     expect(parsePauseActionValue(value)).toBeNull()
     expect(questionDelivery(1)).toBe('edit-status')
@@ -28,7 +28,7 @@ describe('ask user channel action', () => {
 
   it('posts the second choice as ask:2 and hides the question in a shared room', () => {
     const options = ['Acme', 'Beta']
-    const token = 'abcdefghijklmnop'
+    const token = 'exampletoken1234'
     expect(selectionForAskIndex(2, options)).toBe('Beta')
     const shared = questionPromptText({
       question: 'Which company?',
@@ -57,7 +57,7 @@ describe('ask user channel action', () => {
     ).toBe(true)
     const slack = questionMessageOptions('slack', direct, options, token)
     const values = JSON.stringify(slack)
-    expect(values).toContain('ask:2:abcdefghijklmnop')
+    expect(values).toContain('ask:2:exampletoken1234')
     expect(values).not.toContain('tool:a:')
     expect(values).not.toContain('tool:d:')
   })
