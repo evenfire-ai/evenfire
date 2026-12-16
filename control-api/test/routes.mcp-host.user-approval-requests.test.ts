@@ -2464,6 +2464,7 @@ describe('User Approval Request Routes', () => {
 
   describe('POST /api/v1/workflow-approval-mediums/telegram/challenges/confirm-provider-event', () => {
     it('confirms Telegram provider-event challenges with the mcp-host workflow-control JWT', async () => {
+      // The confirm service is mocked: this test pins the arguments the route passes it.
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
@@ -2499,6 +2500,7 @@ describe('User Approval Request Routes', () => {
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
       ).toHaveBeenCalledWith({
         gateway,
+        callerHostRefs: [SANDBOX_CALLER],
         code: '123456',
         providerUserId: '123456',
         providerChannelId: '123456',

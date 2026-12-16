@@ -1386,6 +1386,7 @@ export function createUserApprovalRequestsRoutes(
           }
           const result = await confirmTelegramProviderEventChallenge({
             gateway,
+            callerHostRefs: caller.claims.hostRefs,
             code,
             providerUserId,
             providerChannelId,

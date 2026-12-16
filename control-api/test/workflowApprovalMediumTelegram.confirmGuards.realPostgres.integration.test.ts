@@ -1,0 +1,556 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import express from 'express'
+import { randomBytes } from 'node:crypto'
+import { Pool, type PoolClient } from 'pg'
+import request from 'supertest'
+import { config } from '../src/config.js'
+import { type DbClient, initDb } from '../src/db.js'
+import { clerumErrorHandler } from '../src/http/errorHandler.js'
+import type { K8sGateway } from '../src/k8s.js'
+import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
+import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import {
+  createTelegramProviderEventChallenge,
+  listTelegramApprovalTargets,
+} from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import {
+  HCC_STANDALONE_RECIPE_NAME,
+  issueMcpHostControlJwt,
+} from '../src/utils/auth/mcpHostJwtToken.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { MockGateway } from './mockGateway.js'
+import './realPostgres.requirement.ts'
+
+// The Telegram code confirm route
+// (POST /workflow-approval-mediums/telegram/challenges/confirm-provider-event)
+// on real PostgreSQL, with the real route and service. Only the apiserver is a
+// double (MockGateway, with spies on getResource and mutateResource).
+
+const testState = vi.hoisted(() => ({
+  databasePool: null as unknown,
+}))
+
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const testPool = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        const target = testState.databasePool
+        if (!target || typeof target !== 'object') {
+          throw new Error('realpg_test_database_pool_not_bound')
+        }
+        const value = Reflect.get(target, property, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
+  )
+  return {
+    ...actual,
+    pool: testPool,
+    corePool: testPool,
+    rateLimitPool: testPool,
+    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
+      actual.withTransaction(work, testPool as unknown as Pool),
+  }
+})
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+const HOST_A = 'host-tg-a'
+const HOST_B = 'host-tg-b'
+const NS = 'channels'
+const SCOPE = 'workflow:approval:resolve'
+const USER_A = '6b2e8d2b-4c3f-4b7a-8d92-6f3b8c4d5e02'
+const SENDER = '700000101'
+const FIXTURE_READ = '/* fixture read */'
+const CONFIRM_PATH = '/workflow-approval-mediums/telegram/challenges/confirm-provider-event'
+
+type Caller = 'hostA' | 'hostB' | 'recipe'
+type BodyTarget = {
+  hostRef: string
+  communicationChannelNamespace: string
+  communicationChannelName: string
+}
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+function tokenFor(caller: Caller): string {
+  if (caller === 'recipe') {
+    return issueMcpHostControlJwt(
+      config.sandboxNamespace,
+      'fixture-recipe',
+      [`${config.sandboxNamespace}/fixture-recipe`],
+      { scopes: [SCOPE] }
+    ).token
+  }
+  const host = caller === 'hostA' ? HOST_A : HOST_B
+  return issueMcpHostControlJwt(config.hostsNamespace, HCC_STANDALONE_RECIPE_NAME, [host], {
+    scopes: [SCOPE],
+    hccCredential: { hostUid: `uid-${host}` },
+  }).token
+}
+
+function target(name: string, hostRef: string): BodyTarget {
+  return { hostRef, communicationChannelNamespace: NS, communicationChannelName: name }
+}
+
+function confirmBody(
+  code: string,
+  providerTarget: BodyTarget,
+  providerTargets?: BodyTarget[],
+  providerUserId = SENDER
+): Record<string, unknown> {
+  return {
+    code,
+    providerUserId,
+    providerChannelId: providerUserId,
+    providerChannelType: 'private',
+    providerTarget,
+    ...(providerTargets ? { providerTargets } : {}),
+  }
+}
+
+function otherCode(code: string): string {
+  return code === '000000' ? '000001' : '000000'
+}
+
+describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
+  let adminPool: Pool
+  let pool: Pool
+  let database: string
+  let gateway: MockGateway
+  let app: express.Express
+  let getResource: ReturnType<typeof vi.spyOn>
+  let mutateResource: ReturnType<typeof vi.spyOn>
+  let realGetResource: MockGateway['getResource']
+  const statements: string[] = []
+  const ioEvents: string[] = []
+  let failLimiterStatements = false
+
+  function routeApp(): express.Express {
+    const application = express()
+    application.use(express.json())
+    application.use(
+      createUserApprovalRequestsRoutes(
+        gateway as unknown as K8sGateway,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    application.use(createExternalWorkflowApprovalMediumsRouter(gateway as unknown as K8sGateway))
+    application.use(clerumErrorHandler)
+    return application
+  }
+
+  // Every statement any pooled client runs is recorded, and limiter statements
+  // fail while `failLimiterStatements` is set.
+  function instrument(client: PoolClient): void {
+    const original = client.query.bind(client) as (...args: unknown[]) => unknown
+    ;(client as unknown as { query: (...args: unknown[]) => unknown }).query = (
+      ...args: unknown[]
+    ) => {
+      const first = args[0]
+      const text =
+        typeof first === 'string' ? first : ((first as { text?: string } | undefined)?.text ?? '')
+      statements.push(text)
+      if (!text.includes('rate_limit_buckets') && !text.includes(FIXTURE_READ)) {
+        ioEvents.push(`sql ${text}`)
+      }
+      if (failLimiterStatements && text.includes('rate_limit_buckets')) {
+        const error = new Error('limiter backend unavailable')
+        const callback = args[args.length - 1]
+        if (typeof callback === 'function') {
+          process.nextTick(() => (callback as (err: Error) => void)(error))
+          return undefined
+        }
+        return Promise.reject(error)
+      }
+      return original(...args)
+    }
+  }
+
+  // Challenge reads by the code under test; the test's reads carry the
+  // FIXTURE_READ marker.
+  function challengeReads(): number {
+    return statements.filter(
+      text =>
+        !text.includes(FIXTURE_READ) &&
+        /SELECT[\s\S]*FROM workflow_approval_medium_challenges/i.test(text)
+    ).length
+  }
+
+  function challengeLocks(): number {
+    return statements.filter(
+      text =>
+        !text.includes(FIXTURE_READ) &&
+        /SELECT[\s\S]*FROM workflow_approval_medium_challenges[\s\S]*FOR UPDATE/i.test(text)
+    ).length
+  }
+
+  function channelReads(name: string): number {
+    return getResource.mock.calls.filter(
+      call => call[0] === 'communicationchannels' && call[1] === name && call[2] === NS
+    ).length
+  }
+
+  // The ordered non-limiter statements and channel reads since the last reset.
+  function io(): string[] {
+    return [...ioEvents]
+  }
+
+  function resetIo(): void {
+    getResource.mockClear()
+    mutateResource.mockClear()
+    statements.length = 0
+    ioEvents.length = 0
+  }
+
+  async function confirm(caller: Caller, body: Record<string, unknown>) {
+    const res = await request(app)
+      .post(CONFIRM_PATH)
+      .set('Authorization', `Bearer ${tokenFor(caller)}`)
+      .send(body)
+    return { status: res.status, body: res.body as Record<string, unknown> }
+  }
+
+  async function seedChannel(name: string, hostRef: string): Promise<void> {
+    await gateway.createResource(
+      'communicationchannels',
+      {
+        metadata: { name },
+        spec: {
+          hostRef,
+          credentialsSecretRef: { name: `${name}-credentials` },
+          telegramSettings: { botHandle: '@clerum_fixture_bot' },
+          access: { users: [USER_A], teams: [] },
+        },
+      },
+      NS
+    )
+  }
+
+  async function channelSpec(name: string): Promise<Record<string, unknown>> {
+    const rows = (await gateway.listResource('communicationchannels', NS)) as Array<{
+      metadata: { name: string }
+      spec: Record<string, unknown>
+    }>
+    const row = rows.find(candidate => candidate.metadata.name === name)
+    if (!row) throw new Error(`no channel ${name}`)
+    return structuredClone(row.spec)
+  }
+
+  async function telegramEntries(name: string): Promise<Array<Record<string, unknown>>> {
+    const spec = await channelSpec(name)
+    return Array.isArray(spec.telegram) ? (spec.telegram as Array<Record<string, unknown>>) : []
+  }
+
+  async function challengeState(id: string) {
+    const { rows } = await pool.query<{
+      attempts: number
+      consumed_at: Date | null
+      expires_at: Date
+    }>(
+      `${FIXTURE_READ} SELECT attempts, consumed_at, expires_at
+         FROM workflow_approval_medium_challenges WHERE id = $1`,
+      [id]
+    )
+    if (!rows[0]) throw new Error(`no challenge row ${id}`)
+    return rows[0]
+  }
+
+  async function accountRows(): Promise<number> {
+    const { rows } = await pool.query<{ count: string }>(
+      `${FIXTURE_READ} SELECT count(*) AS count FROM workflow_approval_medium_accounts`
+    )
+    return Number(rows[0]!.count)
+  }
+
+  async function createChallenge(name: string): Promise<{ id: string; code: string }> {
+    const { items } = await listTelegramApprovalTargets({
+      gateway: gateway as unknown as K8sGateway,
+      userId: USER_A,
+    })
+    const selected = items.find(item => item.channelName === name)
+    if (!selected) throw new Error(`no Telegram target ${name}`)
+    const challenge = await createTelegramProviderEventChallenge({
+      gateway: gateway as unknown as K8sGateway,
+      userId: USER_A,
+      targetId: selected.id,
+    })
+    resetIo()
+    return { id: challenge.challengeId, code: challenge.code }
+  }
+
+  async function expectHostAConfirms(code: string, name = 'tg-a'): Promise<void> {
+    const answer = await confirm('hostA', confirmBody(code, target(name, HOST_A)))
+    expect(answer.status).toBe(200)
+    expect(answer.body).toMatchObject({ ok: true })
+  }
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = `tgguard_${randomBytes(6).toString('hex')}`
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    pool.on('connect', client => instrument(client))
+    testState.databasePool = pool
+    await initDb({ connect: () => pool.connect() })
+  })
+
+  afterAll(async () => {
+    try {
+      if (pool) await endPoolAndWaitForClients(pool)
+      await adminPool.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [database]
+      )
+      await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  beforeEach(async () => {
+    vi.useRealTimers()
+    failLimiterStatements = false
+    await pool.query(
+      `TRUNCATE workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                rate_limit_buckets, user_agents, users CASCADE`
+    )
+    await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'telegram fixture')`, [
+      USER_A,
+      'telegram-user@example.test',
+    ])
+    await pool.query(`INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2)`, [
+      USER_A,
+      HOST_A,
+    ])
+    gateway = new MockGateway(NS)
+    await seedChannel('tg-a', HOST_A)
+    await seedChannel('tg-a2', HOST_A)
+    await seedChannel('tg-b', HOST_B)
+    realGetResource = gateway.getResource.bind(gateway)
+    getResource = vi
+      .spyOn(gateway, 'getResource')
+      .mockImplementation(async (plural, name, namespace) => {
+        ioEvents.push(`get ${plural} ${namespace}/${name}`)
+        return realGetResource(plural, name, namespace)
+      })
+    mutateResource = vi.spyOn(gateway, 'mutateResource')
+    app = routeApp()
+    resetIo()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  describe('code confirm', () => {
+    it('answers 200 { ok: true } and consumes the challenge', async () => {
+      const challenge = await createChallenge('tg-a')
+
+      const res = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({
+        ok: true,
+        accountId: expect.any(String),
+        userEmail: 'telegram-user@example.test',
+      })
+      expect((await challengeState(challenge.id)).consumed_at).not.toBeNull()
+      const entries = await telegramEntries('tg-a')
+      expect(entries).toHaveLength(1)
+      expect(entries[0]).toMatchObject({ confirmedByUserId: USER_A })
+      expect(mutateResource).toHaveBeenCalledTimes(1)
+      expect(await accountRows()).toBe(1)
+    })
+
+    it('answers 200 when the request names several channels', async () => {
+      const challenge = await createChallenge('tg-a')
+
+      const res = await confirm(
+        'hostA',
+        confirmBody(challenge.code, target('tg-a2', HOST_A), [
+          target('tg-a2', HOST_A),
+          target('tg-a', HOST_A),
+        ])
+      )
+
+      expect(res.status).toBe(200)
+      expect(await telegramEntries('tg-a')).toHaveLength(1)
+      expect(await telegramEntries('tg-a2')).toHaveLength(0)
+    })
+
+    it.each([
+      ['answers 404 challenge_not_found with the same reads for any code', 'hostB'],
+      ['answers 404 challenge_not_found to a recipe token', 'recipe'],
+    ] as const)('%s', async (_title, caller) => {
+      const challenge = await createChallenge('tg-a')
+      const seededSpec = await channelSpec('tg-a')
+      const rowBefore = await challengeState(challenge.id)
+
+      const live = await confirm(caller, confirmBody(challenge.code, target('tg-a', HOST_A)))
+      const liveIo = io()
+      // Witness: the channel read ran.
+      expect(channelReads('tg-a')).toBe(1)
+      expect(challengeReads()).toBe(0)
+      expect(challengeLocks()).toBe(0)
+      resetIo()
+
+      const miss = await confirm(
+        caller,
+        confirmBody(otherCode(challenge.code), target('tg-a', HOST_A))
+      )
+      expect(channelReads('tg-a')).toBe(1)
+      expect(challengeReads()).toBe(0)
+      expect(challengeLocks()).toBe(0)
+
+      expect(live.status).toBe(404)
+      expect(live.body).toEqual({ error: 'challenge_not_found' })
+      expect(miss).toEqual(live)
+      expect(liveIo).toEqual(io())
+      expect(mutateResource).not.toHaveBeenCalled()
+      expect(await channelSpec('tg-a')).toEqual(seededSpec)
+      expect(await accountRows()).toBe(0)
+      expect(await challengeState(challenge.id)).toEqual(rowBefore)
+
+      // Closing witness: the code is still usable.
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 404 challenge_not_found for a code of a channel the request does not name', async () => {
+      const challenge = await createChallenge('tg-a')
+
+      const res = await confirm('hostB', confirmBody(challenge.code, target('tg-b', HOST_B)))
+
+      expect(res.status).toBe(404)
+      expect(res.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the named channel was read and the lookup ran.
+      expect(channelReads('tg-b')).toBe(1)
+      expect(challengeReads()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
+      expect(challengeLocks()).toBe(0)
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 404 challenge_not_found and reads each named channel once', async () => {
+      const challenge = await createChallenge('tg-a')
+
+      const res = await confirm(
+        'hostB',
+        confirmBody(challenge.code, target('tg-b', HOST_B), [
+          target('tg-b', HOST_B),
+          target('tg-a', HOST_A),
+        ])
+      )
+
+      expect(res.status).toBe(404)
+      expect(res.body).toEqual({ error: 'challenge_not_found' })
+      expect(channelReads('tg-b')).toBe(1)
+      expect(channelReads('tg-a')).toBe(1)
+      expect(challengeReads()).toBe(1)
+      expect(challengeLocks()).toBe(0)
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it("answers 404 challenge_not_found when the request names another channel than the code's", async () => {
+      const challenge = await createChallenge('tg-a')
+
+      const res = await confirm('hostA', confirmBody(challenge.code, target('tg-a2', HOST_A)))
+
+      expect(res.status).toBe(404)
+      expect(res.body).toEqual({ error: 'challenge_not_found' })
+      expect(challengeReads()).toBe(1)
+      expect(challengeLocks()).toBe(0)
+
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 404 challenge_not_found when the two reads of the channel return different hostRefs', async () => {
+      const challenge = await createChallenge('tg-a')
+      const rowBefore = await challengeState(challenge.id)
+      getResource.mockImplementationOnce(async (plural, name, namespace) => {
+        const current = (await realGetResource(plural, name, namespace)) as {
+          spec: Record<string, unknown>
+        }
+        return { ...structuredClone(current), spec: { ...current.spec, hostRef: HOST_B } }
+      })
+
+      const res = await confirm('hostB', confirmBody(challenge.code, target('tg-a', HOST_A)))
+
+      expect(res.status).toBe(404)
+      expect(res.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the request reached the second read of the channel.
+      expect(channelReads('tg-a')).toBe(2)
+      expect(challengeReads()).toBe(1)
+      expect(challengeLocks()).toBe(0)
+      expect(mutateResource).not.toHaveBeenCalled()
+      expect(await challengeState(challenge.id)).toEqual(rowBefore)
+
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 200 when the request also names a channel that does not exist and a name that is not a Kubernetes name', async () => {
+      const challenge = await createChallenge('tg-a')
+
+      const res = await confirm(
+        'hostA',
+        confirmBody(challenge.code, target('tg-a', HOST_A), [
+          target('tg-a', HOST_A),
+          target('gone', HOST_A),
+          target('UPPER', HOST_A),
+        ])
+      )
+
+      expect(res.status).toBe(200)
+      expect(channelReads('gone')).toBe(1)
+      expect(channelReads('UPPER')).toBe(0)
+    })
+
+    it('answers 500 when the channel read throws an error without a status', async () => {
+      const challenge = await createChallenge('tg-a')
+      getResource.mockRejectedValueOnce(new Error('apiserver unavailable'))
+
+      const res = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+
+      expect(res.status).toBe(500)
+      expect(res.body).toMatchObject({ error: 'Internal Server Error' })
+      expect(channelReads('tg-a')).toBe(1)
+      expect(challengeReads()).toBe(0)
+
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 403 when the channel read throws a 403', async () => {
+      const challenge = await createChallenge('tg-a')
+      getResource.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { statusCode: 403 }))
+
+      const res = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+
+      expect(res.status).toBe(403)
+      expect(channelReads('tg-a')).toBe(1)
+      expect(challengeReads()).toBe(0)
+
+      await expectHostAConfirms(challenge.code)
+    })
+  })
+})
