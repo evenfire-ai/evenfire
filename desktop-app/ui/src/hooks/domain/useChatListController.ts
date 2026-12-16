@@ -1455,6 +1455,12 @@ export function useChatListController({
       const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
       deleted.add(chatId)
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
+      // The first CHAT_DELETED also cleared the catalog clock, so a page
+      // published while the delete was in flight re-seeded the entry, possibly
+      // with a connect an OAuth completion would resume. The mask above stops
+      // later pages; this clears what landed before it, and only on success:
+      // a failed delete keeps a chat the catalog may seed again.
+      host.current?.dispatchSession(deletedKey, { type: 'CHAT_DELETED' })
       host.current?.discardComposerDraft(agentRef, chatId)
       feeds.removeRow(agentRef, chatId)
       if (result.cleanupPending) {
