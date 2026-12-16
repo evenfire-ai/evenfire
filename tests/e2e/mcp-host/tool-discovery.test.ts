@@ -142,6 +142,9 @@ beforeAll(async () => {
   kubectlApply(
     secretYaml(SECRET_NAME, MCP_SERVERS_NAMESPACE, { 'api-key': 'tool-discovery-fixture-value' })
   )
+  // Set before the McpServer apply: if that apply throws, afterAll still
+  // deletes the Secret (the deletes use --ignore-not-found).
+  created = true
   kubectlApply(
     localMcpServerYaml({
       name: SERVER_NAME,
@@ -149,7 +152,6 @@ beforeAll(async () => {
       keys: [{ secretKey: 'api-key', envVar: ROTATION_CREDENTIAL_ENV_VAR }],
     })
   )
-  created = true
 
   // Append only this suite's entry (same pattern as
   // scripts/e2e/e2e-np08-hcc-authorization.sh).
