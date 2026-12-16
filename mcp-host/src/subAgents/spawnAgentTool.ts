@@ -8,8 +8,6 @@ import type { SubAgentsConfig } from './config'
 import { type HelperResult, errorLogFields } from './helperOutcome'
 import {
   HELPER_LABEL_MAX_CHARS,
-  HELPER_LABEL_PATTERN,
-  HELPER_LABEL_RULE,
   HELPER_TEXT_MAX_CHARS,
   HOST_CAP_TEXT,
   SPAWN_DEADLINE_GRACE_MS,
@@ -25,7 +23,7 @@ export interface ValidatedHelperTask {
 
 export type SpawnArgsError = {
   ok: false
-  code: 'too_many_tasks' | 'invalid_task' | 'label_invalid' | 'context_too_long'
+  code: 'too_many_tasks' | 'invalid_task' | 'context_too_long'
   index?: number
   message: string
 }
@@ -34,6 +32,9 @@ export type SpawnArgsResult = { ok: true; tasks: ValidatedHelperTask[] } | Spawn
 
 const TASKS_SHAPE_MESSAGE = `tasks must be an array of 1 to ${SPAWN_MAX_TASKS} entries`
 const ENTRY_KEYS = new Set(['task', 'context', 'label'])
+/** Everything a label does not keep: it keeps letters, marks and digits in any script, space, _ and -. */
+const LABEL_DROPPED_CHARACTERS = /[^\p{L}\p{M}\p{N} _-]+/gu
+const LABEL_HAS_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u
 
 function length(text: string): number {
   return [...text].length
@@ -41,6 +42,23 @@ function length(text: string): number {
 
 function fail(code: SpawnArgsError['code'], message: string, index?: number): SpawnArgsError {
   return { ok: false, code, message, ...(index === undefined ? {} : { index }) }
+}
+
+/**
+ * Turns the model's label into one the progress output can show. A label is display-only, so it
+ * is cleaned, never refused: every other character becomes a space, runs of spaces collapse, and
+ * the label is cut to HELPER_LABEL_MAX_CHARS code points. A label that is absent, not a string,
+ * or left with no letter or digit becomes helper-<n>.
+ */
+function cleanHelperLabel(label: unknown, index: number): string {
+  const fallback = `helper-${index + 1}`
+  if (typeof label !== 'string') return fallback
+  const spaced = label
+    .normalize('NFC')
+    .replace(LABEL_DROPPED_CHARACTERS, ' ')
+    .replace(/ {2,}/g, ' ')
+  const cut = [...spaced.trim()].slice(0, HELPER_LABEL_MAX_CHARS).join('').trimEnd()
+  return LABEL_HAS_LETTER_OR_DIGIT.test(cut) ? cut : fallback
 }
 
 /** Checks the model's arguments. Lengths count Unicode code points. */
@@ -80,15 +98,7 @@ export function validateSpawnArgs(params: Record<string, unknown>): SpawnArgsRes
         index
       )
     }
-    let resolvedLabel = `helper-${index + 1}`
-    if (label !== undefined) {
-      const trimmed = typeof label === 'string' ? label.trim() : ''
-      if (!HELPER_LABEL_PATTERN.test(trimmed)) {
-        return fail('label_invalid', `label must be ${HELPER_LABEL_RULE}.`, index)
-      }
-      resolvedLabel = trimmed
-    }
-    tasks.push({ index, label: resolvedLabel, task, context: context ?? '' })
+    tasks.push({ index, label: cleanHelperLabel(label, index), task, context: context ?? '' })
   }
   return { ok: true, tasks }
 }
@@ -168,7 +178,7 @@ export class SpawnAgentTool implements Tool {
               label: {
                 type: 'string',
                 maxLength: HELPER_LABEL_MAX_CHARS,
-                description: `Short name shown in progress: ${HELPER_LABEL_RULE}.`,
+                description: `Short name shown in progress, up to ${HELPER_LABEL_MAX_CHARS} characters of letters, digits, spaces, _ and -; other characters become spaces.`,
               },
             },
             required: ['task'],

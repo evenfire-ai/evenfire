@@ -105,14 +105,31 @@ describe('validateSpawnArgs', () => {
     expect(startHelper).not.toHaveBeenCalled()
   })
 
-  it('whitespace label is label_invalid; padded label is trimmed', () => {
-    expect(validateSpawnArgs({ tasks: [{ task: 'x', label: '   ' }] })).toMatchObject({
-      ok: false,
-      code: 'label_invalid',
-      index: 0,
-    })
+  it('whitespace label becomes helper-<n>; padded label is trimmed', () => {
+    const blank = validateSpawnArgs({ tasks: [{ task: 'x', label: '   ' }] })
+    expect(blank.ok && blank.tasks[0]?.label).toBe('helper-1')
     const ok = validateSpawnArgs({ tasks: [{ task: 'x', label: ' jira ' }] })
     expect(ok.ok && ok.tasks[0]?.label).toBe('jira')
+  })
+
+  // A label is display-only, so a label the model writes the natural way is cleaned, never
+  // refused: a refusal cost the parent a model round per retry and blocked every helper.
+  it.each([
+    ['a colon', 'Helper A: Containers', 'Helper A Containers'],
+    ['accented letters', 'Análisis de GitHub', 'Análisis de GitHub'],
+    ['a decomposed accent', 'éxito', 'éxito'],
+    ['a dash, brackets and #', 'Evenfire – GitHub issues (#12)', 'Evenfire GitHub issues 12'],
+    ['a slash', 'evenfire-ai/evenfire', 'evenfire-ai evenfire'],
+    ['a newline and a bidi control', 'one\ntwo‮three', 'one two three'],
+    ['more than 40 characters', `${'x'.repeat(39)} yz`, 'x'.repeat(39)],
+    ['only emoji', '\u{1F525}\u{1F525}', 'helper-1'],
+    ['only dashes', '---', 'helper-1'],
+    ['a number', 42, 'helper-1'],
+    ['null', null, 'helper-1'],
+  ])('a label with %s is cleaned, not refused', (_name, label, expected) => {
+    const ok = validateSpawnArgs({ tasks: [{ task: 'x', label }] })
+    expect(ok).toMatchObject({ ok: true })
+    expect(ok.ok && ok.tasks[0]?.label).toBe(expected)
   })
 
   it('counts code points: 8000 emoji accepted, 8001 rejected, for task and context', () => {
@@ -154,23 +171,41 @@ describe('validateSpawnArgs', () => {
     expect(items.additionalProperties).toBe(false)
   })
 
-  it('the schema tells the model the label rule that validation enforces', () => {
+  it('the schema tells the model the label limit and how a label is cleaned', () => {
     const schema = make().tool.parametersSchema()
     const items = (schema.properties as { tasks: { items: Record<string, unknown> } }).tasks.items
     const label = (items.properties as { label: { description: string; maxLength?: number } }).label
     expect(label.maxLength).toBe(40)
-    expect(label.description).toContain('1 to 40 characters from A-Z, a-z, 0-9, space, _ and -')
-    // A label the model writes the natural way ("Helper A: Containers") breaks the rule
-    // the description states, and validation refuses it with that same rule.
-    const refused = validateSpawnArgs({ tasks: [{ task: 'x', label: 'Helper A: Containers' }] })
-    expect(refused).toMatchObject({ ok: false, code: 'label_invalid' })
-    expect((refused as { message: string }).message).toContain(
-      '1 to 40 characters from A-Z, a-z, 0-9, space, _ and -'
-    )
+    expect(label.description).toContain('up to 40 characters')
+    expect(label.description).toContain('other characters become spaces')
   })
 })
 
 describe('SpawnAgentTool.execute', () => {
+  it('a third label with a colon and a slash still starts all three helpers', async () => {
+    const { tool, startHelper } = make()
+    const c = ctx()
+    const out = await tool.execute(
+      {
+        tasks: [
+          { task: 'a', label: 'Evenfire research' },
+          { task: 'b', label: 'AgenticOS research' },
+          { task: 'c', label: 'GitHub issues: evenfire-ai/evenfire' },
+        ],
+      },
+      c
+    )
+    expect(out.is_error).not.toBe(true)
+    expect(startHelper).toHaveBeenCalledTimes(3)
+    expect(parse(out.content).results?.map(r => r.label)).toEqual([
+      'Evenfire research',
+      'AgenticOS research',
+      'GitHub issues evenfire-ai evenfire',
+    ])
+    const lines = (c.onOutput as ReturnType<typeof vi.fn>).mock.calls.map(call => call[0])
+    expect(lines).toContain('3 GitHub issues evenfire-ai evenfire  running\n')
+  })
+
   it('duplicate labels keep input order and distinct progress lines', async () => {
     const { tool } = make()
     const c = ctx()
