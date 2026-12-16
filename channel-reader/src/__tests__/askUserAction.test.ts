@@ -80,6 +80,9 @@ describe('ask user channel action', () => {
       status: 'answered',
       text: 'deploy to the staging namespace',
     })
+    expect(questionTypedAnswer('the namespace is prod-ns-01', ['Acme', 'Beta'])).toEqual({
+      status: 'skipped',
+    })
     expect(questionTypedAnswer('7', ['Acme', 'Beta'])).toBeNull()
     expect(questionTypedAnswer('7', [])).toEqual({ status: 'answered', text: '7' })
   })

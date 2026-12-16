@@ -11,10 +11,10 @@ export const ASK_USER_WAIT_MS = 15 * 60 * 1000
 const SECRET =
   /\b(?:bearer\s+\S+|sk-[a-z0-9]|ghp_[a-z0-9]|xox[baprs]-[a-z0-9])|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:password|pwd)\s*[:=]\s*\S{8,}/i
 const INTERNAL_ID = /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\b/i
-// An answer discloses an id only when the term introduces a value at the end.
-// A sentence that merely contains the word does not.
+// An answer discloses an id when the term introduces a value, including
+// "the namespace is prod". A sentence that only mentions the word does not.
 const DISCLOSED_INTERNAL_ID =
-  /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\s*[:=]?\s+[A-Za-z0-9][\w./:-]*[.!?]?\s*$/i
+  /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\s*(?::\s*|\s+(?:is|are|equals)\s+|\s+)[A-Za-z0-9][\w./:-]*[.!?]?\s*$/i
 
 export type AskUserAnswer =
   | { status: 'answered'; selection: string }

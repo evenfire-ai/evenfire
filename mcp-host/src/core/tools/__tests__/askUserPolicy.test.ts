@@ -111,6 +111,9 @@ describe('ask_user policy', () => {
         text: 'deploy to the staging namespace',
       })
     ).toEqual({ status: 'answered', text: 'deploy to the staging namespace' })
+    expect(
+      normalizeQuestionAnswer({ status: 'answered', text: 'the namespace is prod-ns-01' })
+    ).toEqual({ status: 'skipped' })
     expect(suspensionExpiresAt(1_000, 'question_required', 0)).toBe(1_000 + ASK_USER_WAIT_MS)
     expect(suspensionExpiresAt(1_000, 'approval_required', 0)).toBeUndefined()
   })

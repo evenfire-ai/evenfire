@@ -5,7 +5,7 @@ const ASK_ACTION = /^ask:(\d+):([A-Za-z0-9_-]{16})$/
 const SECRET =
   /\b(?:bearer\s+\S+|sk-[a-z0-9]|ghp_[a-z0-9]|xox[baprs]-[a-z0-9])|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:password|pwd)\s*[:=]\s*\S{8,}/i
 const DISCLOSED_INTERNAL_ID =
-  /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\s*[:=]?\s+[A-Za-z0-9][\w./:-]*[.!?]?\s*$/i
+  /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\s*(?::\s*|\s+(?:is|are|equals)\s+|\s+)[A-Za-z0-9][\w./:-]*[.!?]?\s*$/i
 
 export const QUESTION_SHARED_LINE = 'A choice is needed'
 export const QUESTION_ANSWERED_LINE = 'Answered.'
