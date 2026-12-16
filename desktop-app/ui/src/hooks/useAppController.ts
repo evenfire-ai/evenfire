@@ -1425,6 +1425,18 @@ export function useAppController() {
     ]
   )
 
+  // Entering All sessions must retire a held agent selection or workspace open:
+  // otherwise a verify that lands after the click steals focus from the list the
+  // user just opened. The other section navigations do not bump this epoch yet;
+  // widening it is a separate change because each one has its own callers.
+  const openSessionsSection = useCallback(
+    (agentFilter: string | null = null) => {
+      ++navigationIntentEpochRef.current
+      nav.openSessionsSection(agentFilter)
+    },
+    [nav.openSessionsSection]
+  )
+
   const openAgentConversationTarget = useCallback(
     async (
       target: AgentConversationNotificationTarget,
@@ -1817,7 +1829,7 @@ export function useAppController() {
     rememberDrawerChatTab: nav.rememberDrawerChatTab,
     openFilesSection: nav.openFilesSection,
     openPreviewSection: nav.openPreviewSection,
-    openSessionsSection: nav.openSessionsSection,
+    openSessionsSection,
     setSessionsFilter: nav.setSessionsFilter,
     beginConfirmedGfsResourceNavigation: nav.beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent: nav.isGfsResourceNavigationCurrent,
