@@ -2721,11 +2721,7 @@ describe('User Approval Request Routes', () => {
       const { addTeamsTargetAssociation } = await vi.importActual<
         typeof workflowApprovalMediumTeamsVerificationService
       >('../src/services/workflowApprovalMediumTeamsVerificationService.js')
-      await gateway.createResource(
-        'communicationchannels',
-        { metadata: { name: 'teams-a' }, spec: { hostRef: 'agent-a', teams: [] } },
-        'channels'
-      )
+      // The channel `teams-a` comes from this describe's beforeEach.
       const stored = () => gateway.getResource('communicationchannels', 'teams-a', 'channels')
       const mutateResource = vi.spyOn(gateway, 'mutateResource')
 
@@ -2741,7 +2737,6 @@ describe('User Approval Request Routes', () => {
             providerWorkspaceId: 'tenant-1',
             providerChannelId: 'conversation-1',
           } as never,
-          replyInThreads: false,
         })
         vi.mocked(
           workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
@@ -2773,11 +2768,8 @@ describe('User Approval Request Routes', () => {
       const second = await confirm()
 
       expect(first.status).toBe(200)
-      expect(first.body).toMatchObject({
-        ok: true,
-        account: { id: 'account-1' },
-        replyInThreads: false,
-      })
+      expect(first.body).toMatchObject({ ok: true, account: { id: 'account-1' } })
+      expect(first.body).not.toHaveProperty('replyInThreads')
       expect(afterFirst).toMatchObject({
         spec: { teams: [{ channelId: 'conversation-1', userIds: ['teams-user-1'] }] },
       })
