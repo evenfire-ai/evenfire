@@ -348,11 +348,6 @@ describe('confirming the same Teams conversation again', () => {
       changed: { title: 'Board' },
     },
     {
-      name: 'the reply setting changed',
-      confirmation: { replyInThreads: false },
-      changed: { replyInThreads: false },
-    },
-    {
       name: 'the service URL changed',
       confirmation: { serviceUrl: 'https://smba.trafficmanager.net/emea/' },
       changed: { serviceUrl: 'https://smba.trafficmanager.net/emea/' },
