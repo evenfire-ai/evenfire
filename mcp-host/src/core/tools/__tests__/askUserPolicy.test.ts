@@ -63,6 +63,27 @@ describe('ask_user policy', () => {
         { role: 'tool', name: ASK_USER_TOOL_NAME, content: '{"status":"timed_out"}' },
       ])
     ).toBe(1)
+    const answered = {
+      role: 'tool' as const,
+      name: ASK_USER_TOOL_NAME,
+      content: '{"status":"answered","selection":"Q2"}',
+    }
+    expect(
+      countAnsweredAskUser([
+        { role: 'user', content: 'earlier' },
+        answered,
+        answered,
+        answered,
+        { role: 'user', content: 'this turn' },
+        answered,
+        {
+          role: 'user',
+          content: 'injected recovery',
+          loopInjected: true,
+        },
+        answered,
+      ])
+    ).toBe(2)
     expect(childToolNames(['file_read', ASK_USER_TOOL_NAME])).toEqual(['file_read'])
     expect(questionDelivery(1)).toBe('edit-status')
     expect(questionDelivery(2)).toBe('new-message')

@@ -91,15 +91,32 @@ export function askUserResultJson(answer: AskUserAnswer): string {
 }
 
 export function countAnsweredAskUser(
-  messages: ReadonlyArray<{ role?: string; name?: string; content?: string }>
+  messages: ReadonlyArray<{
+    role?: string
+    name?: string
+    content?: string
+    loopInjected?: boolean
+  }>
 ): number {
-  return messages.filter(
-    message =>
-      message.role === 'tool' &&
-      message.name === ASK_USER_TOOL_NAME &&
-      typeof message.content === 'string' &&
-      message.content.includes('"status":"answered"')
-  ).length
+  // The cap is for this user turn. Earlier turns stay in the same history.
+  // A loop-injected recovery message is not a new turn.
+  let start = 0
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role === 'user' && message.loopInjected !== true) {
+      start = index + 1
+      break
+    }
+  }
+  return messages
+    .slice(start)
+    .filter(
+      message =>
+        message.role === 'tool' &&
+        message.name === ASK_USER_TOOL_NAME &&
+        typeof message.content === 'string' &&
+        message.content.includes('"status":"answered"')
+    ).length
 }
 
 export function childToolNames(parent: readonly string[]): string[] {
