@@ -1,3 +1,5 @@
+import { logger } from '../logger'
+
 export type ApprovalPromptHistoryCapture = {
   approvalRequestId: string
   runId: string
@@ -75,9 +77,16 @@ export class ApprovalPromptHistoryClient {
     const refresh = this.options.refreshOnUnauthorized
     if (!refresh) return
     if (!this.refreshInFlight) {
-      this.refreshInFlight = refresh().finally(() => {
-        this.refreshInFlight = null
-      })
+      this.refreshInFlight = Promise.resolve()
+        .then(() => refresh())
+        .catch(err => {
+          const message = err instanceof Error ? err.message : String(err)
+          logger.warn({ err: message }, 'approval prompt history refresh failed')
+          throw err
+        })
+        .finally(() => {
+          this.refreshInFlight = null
+        })
     }
     await this.refreshInFlight
   }
