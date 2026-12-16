@@ -59,6 +59,9 @@ function warnLines(): string[] {
   return warn.mock.calls.map(call => String(call[0]))
 }
 
+/** A synthetic bearer value, built at runtime, that a refused notice carries. */
+const NOTICE_REFUSAL_TOKEN = ['fixture', 'notice', 'refusal', 'token'].join('-')
+
 /** The parsed `provider_authorization_undecided` lines, in order. */
 function undecidedLines(): Array<Record<string, unknown>> {
   return warnLines()
@@ -93,7 +96,7 @@ function buildReader(options: BuildReaderOptions = {}) {
 
   const refuseNotice = (content: string): void => {
     if (options.noticeThrows && content === AUTHORIZATION_UNAVAILABLE_NOTICE) {
-      throw new Error('send refused')
+      throw new Error(`send refused (authorization: Bearer ${NOTICE_REFUSAL_TOKEN})`)
     }
   }
   const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, content: string) => {
@@ -372,9 +375,8 @@ describe('authorization-unavailable notice', () => {
     expect(h.create).not.toHaveBeenCalled()
   })
 
-  // T6, second half. Slack is left out: SlackAdapter.sendEphemeral swallows its
-  // own failures, so a throwing Slack adapter is a case production cannot produce.
-  it.each(['teams', 'telegram'] as const)(
+  // T6, second half.
+  it.each(MEDIA)(
     'continues with the batch when the adapter refuses the notice (%s)',
     async medium => {
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -390,9 +392,19 @@ describe('authorization-unavailable notice', () => {
       ).resolves.toBeUndefined()
 
       expect(outcomes()).toEqual(['send_failed'])
-      expect(warnLines()).toContain(
-        '[Main] Could not send authorization-unavailable notice to U1 in C1: send refused'
-      )
+      // T-LOG-1 (F09 (b), SEC-P2): one structured line, with the token redacted.
+      const failed = warnLines().filter(line => line.includes('sender_notice_failed'))
+      expect(failed).toHaveLength(1)
+      expect(JSON.parse(failed[0]!)).toMatchObject({
+        level: 'warn',
+        msg: 'sender_notice_failed',
+        noticeName: 'authorization-unavailable',
+        userId: 'U1',
+        channelId: 'C1',
+      })
+      expect(failed[0]).toContain('send refused')
+      for (const line of warnLines()) expect(line).not.toContain(NOTICE_REFUSAL_TOKEN)
+      // Witness: the catch ran and the batch went on to the next message.
       expect(h.create.mock.calls.map(call => call[0].messageId)).toEqual([next.messageId])
     }
   )

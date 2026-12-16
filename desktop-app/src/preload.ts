@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
+import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from './gfs/editorAuthority.js'
 import type { PluginConsentRequest } from './pluginSdkProtocol.js'
 import type {
   BrowserSignInSnapshot,
@@ -69,6 +75,7 @@ const DESKTOP_COMMAND_IDS = new Set<DesktopCommandId>([
   'search.current',
   'composer.focus',
   'commands.open',
+  'editor.unsavedEdits',
   'settings.shortcuts',
   'settings.open',
   'auth.logout',
@@ -285,7 +292,12 @@ const clerum = Object.freeze({
       return () => ipcRenderer.off('gfs:deepLink', listener)
     },
     copyDeepLink: (uri: string) => ipcRenderer.invoke('gfs:copyDeepLink', { uri }),
+    editorSave: (input: EditorSaveInput) => ipcRenderer.invoke('gfs:editorSave', input),
+    editorResolve: (input: EditorCandidateInput) => ipcRenderer.invoke('gfs:editorResolve', input),
+    editorRead: (input: EditorReadInput) => ipcRenderer.invoke('gfs:editorRead', input),
     resolve: (uri: string) => ipcRenderer.invoke('gfs:resolve', { uri }),
+    resolveWithEditorEvidence: (uri: string, editorWorkspace: EditorWorkspaceFence) =>
+      ipcRenderer.invoke('gfs:resolve', { uri, editorWorkspace }),
     resolveForNavigation: (uri: string) => ipcRenderer.invoke('gfs:resolveForNavigation', { uri }),
     download: (
       uri: string,
@@ -789,6 +801,12 @@ const clerum = Object.freeze({
     minimize: () => ipcRenderer.invoke('window:minimize'),
     toggleMaximize: () => ipcRenderer.invoke('window:toggleMaximize'),
     close: () => ipcRenderer.invoke('window:close'),
+    showEditorClosePrompt: (promptId: string) =>
+      ipcRenderer.invoke('editor:closePrompt', { promptId }) as Promise<{
+        kind: 'resolve' | 'cancelled'
+      }>,
+    cancelEditorClosePrompt: (promptId: string) =>
+      ipcRenderer.invoke('editor:cancelClosePrompt', { promptId }) as Promise<boolean>,
     onVisibilityChange: (callback: (state: { visible: boolean; focused: boolean }) => void) => {
       const listener = (
         _event: Electron.IpcRendererEvent,

@@ -5,8 +5,9 @@
  * reverting the stamp or the predicate fails these tests.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Attachment } from '../../core/types'
 import { ResultStore } from '../../resultStore'
-import { isUndeliveredResult, markResultDelivered } from '../resultDelivery'
+import { isUndeliveredResult, markResultDelivered, readCronResults } from '../resultDelivery'
 
 type CronLikeEntry = {
   response: string
@@ -70,5 +71,52 @@ describe('resultDelivery — delivered-on-read gauge semantics', () => {
     expect(isUndeliveredResult({ deliveredInline: true })).toBe(false)
     expect(isUndeliveredResult({ deliveredAt: 123 })).toBe(false)
     expect(isUndeliveredResult({ deliveredInline: true, deliveredAt: 123 })).toBe(false)
+  })
+})
+
+describe('readCronResults — GET /cron/results read path', () => {
+  type CronEntryWithAttachments = CronLikeEntry & { attachments?: Attachment[] }
+
+  const fileAttachment: Attachment = {
+    id: 'file-1',
+    kind: 'file',
+    mimeType: 'application/pdf',
+    encoding: 'base64',
+    dataBase64: 'synthetic-test-file-data',
+    filename: 'report.pdf',
+    sourceTool: 'workflow_result',
+  }
+  const imageAttachment: Attachment = {
+    id: 'image-1',
+    kind: 'image',
+    mimeType: 'image/jpeg',
+    encoding: 'base64',
+    dataBase64: 'synthetic-test-image-data',
+    filename: 'preview.jpg',
+    sourceTool: 'image_generation',
+  }
+
+  it('a second read before the ACK still returns the file attachments (silent-retry re-read)', () => {
+    const store = new ResultStore<CronEntryWithAttachments>(30 * 60 * 1000, e =>
+      e.timestamp.getTime()
+    )
+    store.set('cron-files', {
+      response: 'digest',
+      timestamp: new Date(),
+      attachments: [fileAttachment, imageAttachment],
+    })
+
+    const first = readCronResults(store.entries(), 111)
+    expect(first.map(r => r.id)).toEqual(['cron-files'])
+    expect(first[0]!.attachments).toEqual([fileAttachment, imageAttachment])
+    // Witness that the read path ran: the stored entry is stamped delivered-on-read.
+    expect(store.get('cron-files')!.deliveredAt).toBe(111)
+
+    const second = readCronResults(store.entries(), 222)
+    expect(second[0]!.attachments).toEqual([fileAttachment, imageAttachment])
+    expect(store.get('cron-files')!.attachments).toEqual([fileAttachment, imageAttachment])
+    // First read's stamp wins; the entry stays until the explicit ACK delete.
+    expect(store.get('cron-files')!.deliveredAt).toBe(111)
+    expect(store.delete('cron-files')).toBe(true)
   })
 })

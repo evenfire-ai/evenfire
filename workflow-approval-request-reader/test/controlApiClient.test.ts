@@ -584,6 +584,7 @@ describe('sendTeamsTargetMessage', () => {
     conversationId: '19:channel-1@thread.tacv2',
     threadConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
     replyToId: 'root-post-1',
+    sourceMessageId: 'card-1',
     serviceUrl: 'https://smba.trafficmanager.net/amer/',
     text: 'I could not approve this workflow approval. Try again in a moment.',
   }
@@ -611,6 +612,26 @@ describe('sendTeamsTargetMessage', () => {
     expect(headers['x-service-token']).toBe('workflow-approval-reader')
     expect(headers['Authorization']).toBe('Bearer test-token')
     expect(JSON.parse(String(init!.body))).toEqual({
+      conversationId: message.conversationId,
+      threadConversationId: message.threadConversationId,
+      replyToId: message.replyToId,
+      sourceMessageId: message.sourceMessageId,
+      serviceUrl: message.serviceUrl,
+      text: message.text,
+    })
+  })
+
+  it('leaves an empty source message id out of the body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, id: 'activity-2' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await sendTeamsTargetMessage(cfg(), { ...message, sourceMessageId: '' })
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))).toEqual({
       conversationId: message.conversationId,
       threadConversationId: message.threadConversationId,
       replyToId: message.replyToId,

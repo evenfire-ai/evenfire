@@ -77,6 +77,14 @@ export class EmailAdapter implements ChannelAdapter {
     this.password = null
   }
 
+  /**
+   * True while the IMAP connection is usable. False when `connect` failed, after
+   * `disconnect`, and when the server closed the connection.
+   */
+  canDeliver(): boolean {
+    return this.client?.usable === true
+  }
+
   async fetchMessages(
     channelId: string,
     allowedSenders: Set<string>,
@@ -122,7 +130,10 @@ export class EmailAdapter implements ChannelAdapter {
 
           // Check if sender is allowed
           if (!isAllowedSender(fromAddress, allowedSenders)) {
-            console.log(`[Email] Ignoring message from unauthorized sender ${fromAddress}`)
+            // The IMAP uid only: an address or a Message-ID names the sender.
+            console.log(
+              JSON.stringify({ level: 'info', msg: 'email_sender_refused', uid: msg.uid })
+            )
             continue
           }
 
@@ -136,7 +147,9 @@ export class EmailAdapter implements ChannelAdapter {
 
           this.seenMessageIds.add(messageId)
           this.lastSenderEmail.set(messageId, fromAddress)
-          console.log(`[Email] Received message from ${fromAddress}`)
+          console.log(
+            JSON.stringify({ level: 'info', msg: 'email_message_received', uid: msg.uid })
+          )
 
           const inReplyTo = msg.envelope?.inReplyTo
           messages.push({
@@ -219,7 +232,7 @@ export class EmailAdapter implements ChannelAdapter {
         inReplyTo: replyToMessageId,
         references: replyToMessageId,
       })
-      console.log(`[Email] Sent reply to ${recipientEmail}`)
+      console.log(JSON.stringify({ level: 'info', msg: 'email_reply_sent' }))
       return undefined // Email cannot provide a message ID for editing
     } catch (err) {
       logCaughtError('error', 'email_send_failed', err)

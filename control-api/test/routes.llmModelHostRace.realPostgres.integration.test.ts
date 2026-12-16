@@ -19,6 +19,16 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 // from `createAllowedModel`, the Host CR from the same `gateway.createResource` the
 // impact enumeration later LISTs. Skipped without CONTROL_API_REAL_PG_ADMIN_URL.
 
+function finishWithin<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} did not finish within ${ms}ms`))
+    }, ms)
+  })
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
+}
+
 const mockVerifyAdminToken = vi.fn()
 const mockIsAdminTokenRevoked = vi.fn()
 const mockFindAdminById = vi.fn()
@@ -90,7 +100,6 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
     pool: import('../src/db.js').DbClient
     createAllowedModel: typeof import('../src/services/llmAllowedModels.js').createAllowedModel
     MockGateway: typeof import('./mockGateway.js').MockGateway
-    idleTimeoutMs: number
   }
   let BarrierGatewayClass: new (ns?: string) => BarrierGatewayShape
 
@@ -137,7 +146,6 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
       pool: dbMod.pool,
       createAllowedModel: allowlistMod.createAllowedModel,
       MockGateway,
-      idleTimeoutMs: dbMod.HOST_MODEL_WRITE_CARRIER_IDLE_TIMEOUT_MS,
     }
 
     // A gateway that can park Host create / Host list on a barrier the test drives.
@@ -153,24 +161,42 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
       releaseChannelList = deferred()
 
       override async createResource(
-        plural: Parameters<InstanceType<typeof MockGateway>['createResource']>[0],
-        body: Parameters<InstanceType<typeof MockGateway>['createResource']>[1],
-        namespace?: string
+        ...args: Parameters<InstanceType<typeof MockGateway>['createResource']>
       ): Promise<unknown> {
+        const [plural] = args
         if (plural === 'hosts' && this.blockHostCreate) {
           this.hostCreateEntered.resolve()
           await this.releaseHostCreate.promise
         }
-        return super.createResource(plural, body, namespace)
+        return super.createResource(...args)
       }
 
       override async listResource(
         plural: Parameters<InstanceType<typeof MockGateway>['listResource']>[0],
-        namespace?: string
+        namespace?: string,
+        signal?: AbortSignal
       ): Promise<unknown[]> {
         if (plural === 'communicationchannels' && this.blockChannelList) {
           this.channelListEntered.resolve()
-          await this.releaseChannelList.promise
+          // The route bounds this list with an abort. Honor it, or a test that
+          // parks the list past that bound leaves the Host request open.
+          let onAbort: () => void = () => {}
+          try {
+            await new Promise<void>((resolve, reject) => {
+              onAbort = () => {
+                const reason = signal?.reason
+                reject(reason instanceof Error ? reason : new Error('channel list aborted'))
+              }
+              if (signal?.aborted) {
+                onAbort()
+                return
+              }
+              signal?.addEventListener('abort', onAbort, { once: true })
+              void this.releaseChannelList.promise.then(() => resolve())
+            })
+          } finally {
+            signal?.removeEventListener('abort', onAbort)
+          }
           throw new Error('communicationchannels list failed')
         }
         if (plural === 'hosts' && this.blockHostList) {
@@ -300,37 +326,96 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
     expect(hosts).toHaveLength(0)
   }, 30_000)
 
-  it('a delayed failing channel list cannot leave a Host pointing at a model disabled during the wait', async () => {
+  it('a parked channel list cannot leave a Host pointing at a model disabled during that list', async () => {
     const id = await seedEnabledModel()
     const gateway = new BarrierGatewayClass()
     gateway.blockChannelList = true
     const app = mod.createApp(gateway)
 
-    const hostDone = request(app)
-      .post('/api/v1/admin/hosts')
-      .set('Cookie', COOKIE)
-      .send({
-        metadata: { name: 'race-host-channel' },
-        spec: {
-          model: { provider: PROVIDER, name: MODEL },
-          approval: { modeCeiling: 'manual' },
-        },
-      })
-    await gateway.channelListEntered.promise
+    // An async IIFE subscribes to the supertest thenable, which is what sends
+    // the request. A bare `request().send()` does not start until it is awaited,
+    // so the channel-list barrier would never be entered.
+    const hostDone = (async () =>
+      request(app)
+        .post('/api/v1/admin/hosts')
+        .set('Cookie', COOKIE)
+        .send({
+          metadata: { name: 'race-host-channel' },
+          spec: {
+            model: { provider: PROVIDER, name: MODEL },
+            approval: { modeCeiling: 'manual' },
+          },
+        }))()
+    // Fail here if the create never reaches the list, instead of sitting until
+    // the test limit. The route's own abort is 10s, so this wait stays under it.
+    await finishWithin(gateway.channelListEntered.promise, 5_000, 'channel list')
 
-    const disableDone = request(app)
-      .put(`/api/v1/admin/llm-models/${id}`)
-      .set('Cookie', COOKIE)
-      .send({ enabled: false })
-
-    // Longer than the carrier idle timeout, so a list that still holds the
-    // model lock loses that lock before the list fails.
-    await new Promise(resolve => setTimeout(resolve, mod.idleTimeoutMs + 750))
-    gateway.releaseChannelList.resolve()
-    await Promise.all([hostDone, disableDone])
-
+    // The list runs before the model lock, so a non-forced disable commits
+    // while the list is still parked. A list inside the lock would still be
+    // holding that lock, and this disable would not return.
+    const disableRes = await finishWithin(
+      request(app)
+        .put(`/api/v1/admin/llm-models/${id}`)
+        .set('Cookie', COOKIE)
+        .send({ enabled: false }),
+      8_000,
+      'model disable while the channel list is parked'
+    )
+    expect(disableRes.status).toBe(200)
     expect((await modelRow(id))?.enabled).toBe(false)
+
+    gateway.releaseChannelList.resolve()
+    const hostRes = await finishWithin(hostDone, 8_000, 'host create after the channel list fails')
+    expect(hostRes.status).toBe(422)
     const hosts = await gateway.listResource('hosts', mod.config.hostsNamespace)
     expect(hosts).toHaveLength(0)
-  }, 45_000)
+  }, 25_000)
+
+  it('a parked channel list on a Host update cannot add a model disabled during that list', async () => {
+    const id = await seedEnabledModel()
+    const gateway = new BarrierGatewayClass()
+    const app = mod.createApp(gateway)
+    await request(app)
+      .post('/api/v1/admin/hosts')
+      .set('Cookie', COOKIE)
+      .send({ metadata: { name: 'race-host-put' }, spec: { contextRef: 'c1' } })
+      .expect(201)
+
+    gateway.blockChannelList = true
+    const hostDone = (async () =>
+      request(app)
+        .put('/api/v1/admin/hosts/race-host-put')
+        .set('Cookie', COOKIE)
+        .send({
+          spec: {
+            contextRef: 'c1',
+            model: { provider: PROVIDER, name: MODEL },
+            approval: { modeCeiling: 'manual' },
+          },
+        }))()
+    await finishWithin(gateway.channelListEntered.promise, 5_000, 'channel list')
+
+    // The list runs before the model lock, so a non-forced disable of a model
+    // this Host does not reference yet can commit while the list is parked.
+    const disableRes = await finishWithin(
+      request(app)
+        .put(`/api/v1/admin/llm-models/${id}`)
+        .set('Cookie', COOKIE)
+        .send({ enabled: false }),
+      8_000,
+      'model disable while the channel list is parked'
+    )
+    expect(disableRes.status).toBe(200)
+    expect((await modelRow(id))?.enabled).toBe(false)
+
+    gateway.releaseChannelList.resolve()
+    const hostRes = await finishWithin(hostDone, 8_000, 'host update after the channel list fails')
+    expect(hostRes.status).toBe(422)
+    const hosts = (await gateway.listResource('hosts', mod.config.hostsNamespace)) as Array<{
+      metadata?: { name?: string }
+      spec?: { model?: unknown }
+    }>
+    const host = hosts.find(item => item.metadata?.name === 'race-host-put')
+    expect(host?.spec?.model).toBeUndefined()
+  }, 25_000)
 })

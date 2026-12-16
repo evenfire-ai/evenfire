@@ -271,7 +271,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
     answer = recordedAnswer('sender whose email matches no user')
     await expect(
       handleProviderMessageAuthorization({ providerIdentity: identity })
-    ).resolves.toEqual({ authorized: false, reason: 'unresolved' })
+    ).resolves.toEqual({ authorized: false, reason: 'unresolved', noticeReason: 'no_match' })
     expectOneResolveRequestForTheSender()
     expect(reconcile).toHaveBeenCalledTimes(1)
     expect(scopeLines()).toHaveLength(1)

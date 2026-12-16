@@ -303,8 +303,17 @@ export class MockGateway {
   async createResource(
     plural: ResourceType,
     body: ResourceBody,
-    namespace?: string
+    namespace?: string,
+    options?: { beforeKubernetesWrite?: () => Promise<void> }
   ): Promise<unknown> {
+    // Same point as ResourceService: after the caller has entered the write,
+    // before the object is stored. A rejection leaves the store unchanged.
+    // Await only when a check was passed. An unconditional await yields before
+    // the store write, and callers that do not await createResource then read
+    // an empty store.
+    if (options?.beforeKubernetesWrite) {
+      await options.beforeKubernetesWrite()
+    }
     // Server-decided namespace only — body.metadata cannot carry one (see ResourceBody type).
     const ns = namespace || this.ns
     const key = this.key(body.metadata.name, ns)
@@ -360,7 +369,8 @@ export class MockGateway {
       }
       spec: Record<string, unknown>
     },
-    namespace?: string
+    namespace?: string,
+    options?: { beforeKubernetesWrite?: () => Promise<void> }
   ): Promise<unknown> {
     const ns = namespace || this.ns
     const existing = this.store[plural].get(this.key(name, ns))
@@ -386,6 +396,13 @@ export class MockGateway {
         existing.metadata.resourceVersion,
         body.metadata?.resourceVersion
       )
+    }
+    // Same point as ResourceService: after the version rule, before the object
+    // is stored. A rejection leaves the store unchanged. Await only when a
+    // check was passed, so a caller that does not await updateResource still
+    // sees the stored object.
+    if (options?.beforeKubernetesWrite) {
+      await options.beforeKubernetesWrite()
     }
     // Mirror resourceService.updateResource: body.metadata.{labels,annotations}
     // REPLACES the corresponding map when provided (each map is a leaf), else

@@ -454,7 +454,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Channel attachments rollout order](#channel-attachments-rollout-order)                  | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                           |
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
-| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
 | [Control UI approval settings rollout order](#control-ui-approval-settings-rollout-order) | You upgrade to the release with the **Modes and channels** card on the Approvals tab. Roll control-api before control-ui, and apply the Host CRD first. |
 
@@ -697,11 +697,20 @@ kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -
       | "\(.metadata.namespace)/\(.metadata.name) -> \(.spec.credentialsSecretRef.name)"'
 ```
 
-Until you repair a refused channel, a cron result for one of its conversations
-goes out through the adapter of another channel of the Host that lists the same
-conversation. When none does, it goes out through the Host's first adapter of
-the same medium, when the Host has one. Another channel's bot can then post it, or fail to post it and hold back
-the results after it.
+Until you repair a refused channel, the reader does not post the cron results
+of jobs created in its Slack, Teams or Telegram conversations. Such a job
+records the CommunicationChannel it was created through, and its results go out
+only through that channel's adapter, which a refused channel does not have. The
+reader logs `channel_adapter_missing` once and a
+`No adapter for <medium>, cannot deliver cron result <id>` warning at every
+poll, leaves the result in mcp-host and still delivers the results after it.
+mcp-host keeps an unacknowledged result for 30 minutes after the end of its
+run: a result is posted when you repair the channel within that time, and is
+dropped after it. A job stored before mcp-host recorded the channel goes out
+through the adapter of another channel of the Host that lists the same
+conversation, or else through the Host's first adapter of the same medium, so
+another channel's bot can post it. The reader sends no email cron results: it
+has no recipient for them.
 
 To repair one, see
 [Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).
@@ -981,7 +990,8 @@ Slack direct messages with `replyInThreads` false or unset keep their session.
 - Slack channels, private channels and group DMs with `replyInThreads` false or
   unset: a message inside a thread uses that thread's own session, and the
   agent's reply is posted in that thread. Before, it shared the sender's channel
-  session. Workflow-approval decision notices still post at the top level.
+  session. In this release, workflow-approval decision notices still post at the
+  top level; later releases post them in that thread too.
 - Teams channels: one session per sender and thread, keyed by the thread's root
   post.
 
@@ -1029,6 +1039,8 @@ Before you upgrade:
    communication channel, reinstall each app, and re-check the bot token stored
    in each channel, since a reinstall can issue a new one. The steps are in
    [Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking).
+   Leave the scope out only in a
+   [workspace your company does not administer](../how-to/connect-slack.md#workspaces-your-company-does-not-administer).
    The release you run now does not read the scope, so you can add it at any
    time before the upgrade. After the upgrade, a Slack channel without the scope
    links nobody new, its edit page shows an error that names the scope, and a
@@ -1037,7 +1049,7 @@ Before you upgrade:
    is not linked is processed, and the app tries to tell them so at most once a
    minute in each conversation, without naming the scope. Each such message
    repeats the read of the channel, the read of its bot token Secret and a call
-   to Slack's `auth.test`. Reinstall every Slack app with the scope.
+   to Slack's `auth.test`.
 2. Find Slack accounts linked to two Evenfire users and remove the extra links:
    [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
    Migration `0163_external_channel_identities` stops on such an account. The
@@ -1088,7 +1100,12 @@ Roll the images in this order:
    serves the migrated schema, starting a verification can fail with a server
    error when the drawn code is still held by an unfinished one, including an
    expired one; no account is linked to the wrong user, and the user starts
-   again.
+   again. A Slack code that the old image confirms on the migrated schema links
+   only that conversation: after the upgrade, unless email linking links them,
+   the person's other conversations are not linked, and approval requests for
+   workflow runs asked for in a Slack conversation do not reach them in Slack.
+   An approval request that is not tied to a conversation can still be sent to
+   the confirmed conversation. They fix both by linking again with a code.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
@@ -1096,13 +1113,18 @@ Roll the images in this order:
 3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
    until every Host pod runs it.
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
-   the Slack permission and shows that it cannot verify it.
+   the Slack permission and shows that it cannot verify it, and the user page
+   tab **Approval DMs** shows an error instead of the approval list.
+5. External REST API, then Profile UI. Before control-api and the External REST
+   API have rolled, the Profile UI page **Social channels** shows an error
+   instead of the approval list.
 
-If you roll control-api back to an image older than this release, a Slack link
-removed while that image serves comes back after you upgrade again: the older
-image disables only the account of the conversation, and the link in
-`external_channel_identities` stays active, so the person's next message restores
-the account. Remove those links again after the upgrade.
+A Slack link removed while an image older than this release serves the migrated
+schema comes back once the new image serves. This covers a removal between the
+end of the migration Job and the control-api rollout, and one made after a
+rollback. The older image disables only the account of the conversation, and the
+link in `external_channel_identities` stays active, so the person's next message
+restores the account. Remove those links again after the upgrade.
 
 When a Slack CommunicationChannel's `spec.hostRef` changes, control-api can
 accept delivery claims, and acknowledgements and failures of plugin
@@ -1136,8 +1158,18 @@ no component accepts the old claim for one more release. It belongs to the
 upgrade that crosses this release, not to later ones. Once both have rolled:
 
 - an approval request is sent only while it is still pending and has not
-  expired, so a request that expires or is decided elsewhere during the window
-  never reaches Slack;
+  expired, so a request that expires, is cancelled or is decided elsewhere
+  during the window never reaches Slack. For a workflow run asked for in a Slack
+  conversation, the Host waits 3 minutes for the decision and cancels the
+  request only when that wait ends, so most of those asked for during the window
+  are cancelled before they can be sent, and the person has to ask again. A
+  request is not cancelled when the Host stops waiting earlier: its pod is
+  replaced while it waits, which happens to requests made in the last 3 minutes
+  before the Host rolls, or its status read fails, which can happen while
+  control-api rolls. Such a request stays pending for 24 hours by default
+  (`WORKFLOW_APPROVAL_DEFAULT_TTL_SEC`), is sent to Slack once both have rolled,
+  and approving it creates the run. A request made by asking again is a
+  separate one;
 - an approval update (for example approved or denied) is sent only within
   5 minutes of the change, so an update older than that is lost;
 - a run result is sent late, if it is less than 7 days old;

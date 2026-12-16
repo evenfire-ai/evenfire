@@ -41,9 +41,10 @@ export type GfscResourceRecord = {
  * gfs-controller's sources under the renderer's stricter typecheck
  * (`noUncheckedIndexedAccess`), which they were not written for.
  *
- * `read.ts` and everything it imports must stay free of npm dependencies: the
- * Desktop CI job installs only desktop-app's `node_modules`, so a package
- * imported there would not resolve here.
+ * `read.ts` and everything it imports must stay free of npm dependencies: CI
+ * producer discovery does not follow this stored-URL load, so this fixture
+ * cannot rely on gfs-controller's `node_modules` being installed for the
+ * Desktop job.
  *
  * Vite rewrites `new URL(…, import.meta.url)` to its dev-server URL; Node's
  * loader refuses the `http:` `href`, while the `/@fs/…` pathname is a specifier

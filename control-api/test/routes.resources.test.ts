@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from 'express'
 import { lookup } from 'node:dns/promises'
 import request from 'supertest'
 import { config } from '../src/config.js'
-import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sConflictError, ResourceService } from '../src/services/resourceService.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { MockGateway } from './mockGateway.js'
@@ -54,11 +54,14 @@ class PruningCommunicationChannelGateway extends MockGateway {
   override async createResource(
     plural: Parameters<MockGateway['createResource']>[0],
     body: Parameters<MockGateway['createResource']>[1],
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<MockGateway['createResource']>[3]
   ): Promise<unknown> {
-    if (plural !== 'communicationchannels') return super.createResource(plural, body, namespace)
+    if (plural !== 'communicationchannels') {
+      return super.createResource(plural, body, namespace, options)
+    }
     const { teamsSettings: _teamsSettings, ...spec } = body.spec
-    return super.createResource(plural, { ...body, spec }, namespace)
+    return super.createResource(plural, { ...body, spec }, namespace, options)
   }
 }
 
@@ -89,11 +92,12 @@ class PruningFirstUpdateCommunicationChannelGateway extends MockGateway {
     plural: Parameters<MockGateway['updateResource']>[0],
     name: Parameters<MockGateway['updateResource']>[1],
     body: Parameters<MockGateway['updateResource']>[2],
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<MockGateway['updateResource']>[4]
   ): Promise<unknown> {
     this.updateBodies.push(body)
     if (plural !== 'communicationchannels' || this.prunedUpdates > 0) {
-      const updated = (await super.updateResource(plural, name, body, namespace)) as {
+      const updated = (await super.updateResource(plural, name, body, namespace, options)) as {
         metadata?: Record<string, unknown>
       }
       this.resourceVersion = '3'
@@ -107,7 +111,13 @@ class PruningFirstUpdateCommunicationChannelGateway extends MockGateway {
     }
     this.prunedUpdates += 1
     const { teamsSettings: _teamsSettings, ...spec } = body.spec
-    const updated = (await super.updateResource(plural, name, { ...body, spec }, namespace)) as {
+    const updated = (await super.updateResource(
+      plural,
+      name,
+      { ...body, spec },
+      namespace,
+      options
+    )) as {
       metadata?: Record<string, unknown>
     }
     this.resourceVersion = '2'
@@ -128,9 +138,12 @@ class ReplacingCredentialOnCommunicationChannelFailureGateway extends MockGatewa
   override async createResource(
     plural: Parameters<MockGateway['createResource']>[0],
     body: Parameters<MockGateway['createResource']>[1],
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<MockGateway['createResource']>[3]
   ): Promise<unknown> {
-    if (plural !== 'communicationchannels') return super.createResource(plural, body, namespace)
+    if (plural !== 'communicationchannels') {
+      return super.createResource(plural, body, namespace, options)
+    }
     const ns = namespace || this.getNamespace()
     const credentialName = `cc-${body.metadata.name}-credentials`
     const original = await this.getSecret(credentialName, ns)
@@ -1103,6 +1116,7 @@ describe('routes/resources', () => {
       return request(app)
         .put(`/admin/hosts/${name}`)
         .send({ metadata: { resourceVersion: current.metadata.resourceVersion }, spec })
+        .expect(200)
     }
 
     // A CommunicationChannel the way control-api stores it: created through the
@@ -1153,11 +1167,78 @@ describe('routes/resources', () => {
             spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
           })
         expect(res.status).not.toBe(201)
-        expect(hostWrites(create)).toHaveLength(0)
+        // The write method runs so it can append the host intent and then
+        // check the carrier. The check rejects, so the Host is not stored.
+        expect(hostWrites(create)).toHaveLength(1)
+        expect(dbHarness.query).toHaveBeenCalledWith('SELECT 1')
         await expect(
           gateway.getResource('hosts', 'agent-dead', config.hostsNamespace)
         ).rejects.toThrow('not found')
       } finally {
+        dbHarness.query.mockResolvedValue({ rows: [], rowCount: 0 })
+      }
+    })
+
+    it('lists channels before the model lock on a Host update and bounds that list', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-lock-put' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      const order: string[] = []
+      dbHarness.lockNames.mockImplementation(async () => {
+        order.push('lock')
+      })
+      const list = vi.spyOn(gateway, 'listResource').mockImplementation(async function (
+        this: MockGateway,
+        plural,
+        namespace,
+        signal
+      ) {
+        if (plural === 'communicationchannels') order.push('list')
+        return MockGateway.prototype.listResource.call(this, plural, namespace, signal)
+      })
+      try {
+        await versionedPut(app, gateway, 'agent-lock-put', {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual' },
+        })
+        expect(order).toEqual(['list', 'lock'])
+        const channelCall = list.mock.calls.find(call => call[0] === 'communicationchannels')
+        expect(channelCall?.[2]).toBeInstanceOf(AbortSignal)
+      } finally {
+        dbHarness.lockNames.mockImplementation(async () => {})
+        list.mockRestore()
+      }
+    })
+
+    it('does not update a Host when the carrier transaction is already dead', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-dead-put' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      dbHarness.query.mockReset()
+      dbHarness.query.mockRejectedValue(new Error('carrier connection terminated'))
+      const update = vi.spyOn(gateway, 'updateResource')
+      try {
+        const current = await storedHost(gateway, 'agent-dead-put')
+        const res = await request(app)
+          .put('/admin/hosts/agent-dead-put')
+          .send({
+            metadata: { resourceVersion: current.metadata.resourceVersion },
+            spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+          })
+        expect(res.status).not.toBe(200)
+        // The write method runs so it can append the host intent and then
+        // check the carrier. The check rejects, so the stored approval is unchanged.
+        expect(hostWrites(update)).toHaveLength(1)
+        expect(dbHarness.query).toHaveBeenCalledWith('SELECT 1')
+        expect((await storedHost(gateway, 'agent-dead-put')).spec.approval).toBeUndefined()
+      } finally {
+        dbHarness.query.mockReset()
         dbHarness.query.mockResolvedValue({ rows: [], rowCount: 0 })
       }
     })
@@ -1190,6 +1271,90 @@ describe('routes/resources', () => {
       expect((await storedHost(gateway, 'agent-version')).spec.approval).toEqual({
         modeCeiling: 'manual',
       })
+    })
+
+    it('a version-less PUT does not report a capping warning another writer already stored', async () => {
+      // The ratchet read still has no ceiling, so the list runs. By the read
+      // under the lock the stored ceiling is already manual, which is this
+      // body, so this caller changes nothing. The warning belongs to the
+      // writer who stored it.
+      class SnapshotRacingGateway extends MockGateway {
+        private hostReads = 0
+        override async getResource(
+          plural: Parameters<MockGateway['getResource']>[0],
+          name: Parameters<MockGateway['getResource']>[1],
+          namespace?: string
+        ) {
+          const resource = (await super.getResource(plural, name, namespace)) as {
+            spec?: Record<string, unknown>
+          }
+          if (plural !== 'hosts' || name !== 'agent-snapshot') return resource
+          this.hostReads += 1
+          if (this.hostReads !== 1) return resource
+          // The ratchet read keeps the spec it saw. The store, which later
+          // reads return, already holds the other writer's ceiling.
+          const seen = { ...resource, spec: { ...resource.spec } }
+          resource.spec = { ...resource.spec, approval: { modeCeiling: 'manual' } }
+          return seen
+        }
+      }
+      const gateway = new SnapshotRacingGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-snapshot' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-snapshot')
+      const list = vi.spyOn(gateway, 'listResource')
+
+      const res = await request(app)
+        .put('/admin/hosts/agent-snapshot')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(200)
+      expect(res.body.warnings).toBeUndefined()
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect((await storedHost(gateway, 'agent-snapshot')).spec.approval).toEqual({
+        modeCeiling: 'manual',
+      })
+    })
+
+    it('a version-less PUT does not restore a model another writer already removed', async () => {
+      class ModelRacingGateway extends MockGateway {
+        private hostReads = 0
+        override async getResource(
+          plural: Parameters<MockGateway['getResource']>[0],
+          name: Parameters<MockGateway['getResource']>[1],
+          namespace?: string
+        ) {
+          const resource = (await super.getResource(plural, name, namespace)) as {
+            spec?: Record<string, unknown>
+          }
+          if (plural !== 'hosts' || name !== 'agent-model-race') return resource
+          this.hostReads += 1
+          if (this.hostReads !== 1) return resource
+          const seen = { ...resource.spec }
+          resource.spec = { contextRef: 'c1' }
+          return { ...resource, spec: seen }
+        }
+      }
+      const gateway = new ModelRacingGateway('mcp-server')
+      await gateway.createResource(
+        'hosts',
+        {
+          metadata: { name: 'agent-model-race' },
+          spec: { contextRef: 'c1', model: { provider: 'claude', name: 'M' } },
+        },
+        config.hostsNamespace
+      )
+      const app = makeApp(gateway)
+      const res = await request(app)
+        .put('/admin/hosts/agent-model-race')
+        .send({ spec: { contextRef: 'c1', model: { provider: 'claude', name: 'M' } } })
+      expect(res.status).toBe(422)
+      expect(res.body.errors[0].message).toContain('model_not_allowed')
+      expect((await storedHost(gateway, 'agent-model-race')).spec.model).toBeUndefined()
     })
 
     async function confirmTelegramChannel(
@@ -1436,6 +1601,81 @@ describe('routes/resources', () => {
         ['communicationchannels', config.communicationChannelsNamespace],
       ])
       expect(hostWrites(update)).toHaveLength(1)
+    })
+
+    it('logs a channel list failure without apiserver response headers', async () => {
+      class HeaderLeakingListGateway extends FailingChannelListGateway {
+        override async listResource(
+          plural: Parameters<MockGateway['listResource']>[0],
+          namespace?: string,
+          signal?: AbortSignal
+        ): Promise<unknown[]> {
+          if (plural === 'communicationchannels' && this.failChannelList) {
+            const err = new Error('HTTP-Code: 500\nHeaders: {"Audit-Id":"secret-audit"}')
+            Object.assign(err, {
+              body: { message: 'channel list unavailable' },
+              headers: { 'audit-id': 'secret-audit' },
+            })
+            throw err
+          }
+          return super.listResource(plural, namespace, signal)
+        }
+      }
+      const gateway = new HeaderLeakingListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list-headers' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list-headers')
+      gateway.failChannelList = true
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        const updated = await versionedPut(app, gateway, 'agent-list-headers', {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual' },
+        })
+        expect(updated.body.warnings).toEqual([channelsUncheckedWarning])
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'host_approval_channel_lookup_failed',
+            host: 'agent-list-headers',
+            err: 'channel list unavailable',
+          }),
+          'CommunicationChannel list failed before the model lock'
+        )
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
+    it('logs the channel list error when an update stores an unchecked warning', async () => {
+      const gateway = new FailingChannelListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list-log' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list-log')
+      gateway.failChannelList = true
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        const updated = await versionedPut(app, gateway, 'agent-list-log', {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual' },
+        })
+        expect(updated.body.warnings).toEqual([channelsUncheckedWarning])
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'host_approval_channel_lookup_failed',
+            host: 'agent-list-log',
+            err: 'communicationchannels list failed',
+          }),
+          'CommunicationChannel list failed before the model lock'
+        )
+      } finally {
+        warn.mockRestore()
+      }
     })
 
     it("U11 a failed channel list stores a capping write with approval_channels_unchecked on each change's field, on update and on create", async () => {

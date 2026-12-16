@@ -27,6 +27,7 @@ import {
   type FakeSlackTarget,
   type FakeTeamsTarget,
   type RecordedHandoff,
+  type RecordedSend,
   type RecordedSlackVerify,
   slackVerifySuccessBody,
   startFakeChannelReader,
@@ -162,8 +163,19 @@ async function waitForMockCall(mock: ReturnType<typeof vi.fn>, count = 1): Promi
 }
 
 describe('workflow approval request reader server', () => {
+  let sharedCreateServer: typeof createServer
+
+  // The rate limiter keeps its buckets and its sweep clock in module variables. A test that
+  // checks a budget or moves the clock takes its own module instance, so it sees no request
+  // of another test and leaves none behind. The `vi.mock` instances survive the reset.
+  async function useOwnServerModule(): Promise<void> {
+    vi.resetModules()
+    ;({ createServer } = await import('../src/server.js'))
+  }
+
   beforeAll(async () => {
     ;({ createServer } = await import('../src/server.js'))
+    sharedCreateServer = createServer
     ;({ submitMcpHostDecision, submitMcpHostEnrollment } = await import('../src/mcpHostClient.js'))
     ;({
       handoffSlackMessageToChannelReader,
@@ -215,6 +227,7 @@ describe('workflow approval request reader server', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    createServer = sharedCreateServer
   })
 
   it('rejects enabled Telegram callbacks when the webhook secret is not configured', async () => {
@@ -770,6 +783,7 @@ describe('workflow approval request reader server', () => {
   })
 
   it('rate limits authenticated Telegram callbacks on one budget for the medium, after the secret check', async () => {
+    await useOwnServerModule()
     const body = JSON.stringify({
       callback_query: {
         id: 'tg-event',
@@ -784,44 +798,37 @@ describe('workflow approval request reader server', () => {
       rateLimitWindowMs: 60_000,
       rateLimitMaxRequests: 1,
     }
-    // Every Telegram request of this module instance shares the `telegram` bucket, so the
-    // test runs one day ahead, past the window of every earlier Telegram request.
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1000)
-    try {
-      // A wrong secret is refused by the authentication and consumes no bucket.
-      const unauthenticated = await postWebhook(cfg, 'telegram', body, {
-        'x-telegram-bot-api-secret-token': 'wrong-telegram-secret',
-        'x-forwarded-for': '203.0.113.44',
-      })
-      const first = await postWebhook(cfg, 'telegram', body, {
-        'x-telegram-bot-api-secret-token': 'telegram-secret',
-        'x-forwarded-for': '203.0.113.44',
-      })
-      // Another forwarded address has no budget of its own.
-      const second = await postWebhook(cfg, 'telegram', body, {
-        'x-telegram-bot-api-secret-token': 'telegram-secret',
-        'x-forwarded-for': '203.0.113.45',
-      })
+    // A wrong secret is refused by the authentication and consumes no bucket.
+    const unauthenticated = await postWebhook(cfg, 'telegram', body, {
+      'x-telegram-bot-api-secret-token': 'wrong-telegram-secret',
+      'x-forwarded-for': '203.0.113.44',
+    })
+    const first = await postWebhook(cfg, 'telegram', body, {
+      'x-telegram-bot-api-secret-token': 'telegram-secret',
+      'x-forwarded-for': '203.0.113.44',
+    })
+    // Another forwarded address has no budget of its own.
+    const second = await postWebhook(cfg, 'telegram', body, {
+      'x-telegram-bot-api-secret-token': 'telegram-secret',
+      'x-forwarded-for': '203.0.113.45',
+    })
 
-      expect(unauthenticated).toEqual({
-        status: 401,
-        body: { error: 'invalid_provider_signature' },
-      })
-      expect(first.status).toBe(200)
-      expect(second).toEqual({
-        status: 429,
-        body: { error: 'rate_limited' },
-      })
-      expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
-    } finally {
-      vi.useRealTimers()
-    }
+    expect(unauthenticated).toEqual({
+      status: 401,
+      body: { error: 'invalid_provider_signature' },
+    })
+    expect(first.status).toBe(200)
+    expect(second).toEqual({
+      status: 429,
+      body: { error: 'rate_limited' },
+    })
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
   })
 
   // Expired buckets are removed at most once per window. Each target id resolves to its
   // own channel, so each callback writes its own bucket, `slack:<channel ref>`.
   it('removes expired rate limit buckets from memory and keeps current ones', async () => {
+    await useOwnServerModule()
     vi.mocked(verifySlackTargetSignature).mockImplementation(
       async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
         slackTargetAnswer({
@@ -854,10 +861,7 @@ describe('workflow approval request reader server', () => {
       spy.mock.calls
         .map(([key]) => key)
         .filter(key => typeof key === 'string' && key.startsWith('slack:channels/sweep-'))
-    // The module instance is shared by every test of this file, and an earlier Telegram
-    // test runs one day ahead. Two days ahead, every older bucket has expired and the
-    // sweep that test scheduled is due.
-    const start = Date.now() + 2 * 24 * 60 * 60 * 1000
+    const start = Date.now()
     const now = vi.spyOn(Date, 'now')
     let setKeys: unknown[] = []
     let deletedKeys: unknown[] = []
@@ -903,6 +907,7 @@ describe('workflow approval request reader server', () => {
 
   // A bucket whose window has ended starts a new window even before the sweep removes it.
   it('starts a new window for an expired bucket that the sweep has not removed yet', async () => {
+    await useOwnServerModule()
     const telegramBody = (eventId: string) =>
       JSON.stringify({
         callback_query: {
@@ -949,9 +954,7 @@ describe('workflow approval request reader server', () => {
         slack,
         `slack:window-${n}`
       )
-    // Three days ahead: past the earlier tests' windows and every sweep they scheduled
-    // (one Telegram test runs one day ahead, the sweep test two days ahead).
-    const start = Date.now() + 3 * 24 * 60 * 60 * 1000
+    const start = Date.now()
     const now = vi.spyOn(Date, 'now')
     try {
       // A sweep runs at start; the next one is due at start + 60s.
@@ -973,6 +976,12 @@ describe('workflow approval request reader server', () => {
       // opens a new window instead of counting against the old one.
       now.mockReturnValue(start + 75_000)
       expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status).toBe(200)
+      // The new window has its own budget, and that request spent it.
+      now.mockReturnValue(start + 76_000)
+      expect(await postWebhook(cfg, 'telegram', telegramBody('tg-window-4'), telegram)).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
     } finally {
       now.mockRestore()
     }
@@ -984,6 +993,7 @@ describe('workflow approval request reader server', () => {
   // control-api resolved, so two target ids of one channel share it, and a target id of
   // another channel has its own.
   it('rate limits Slack callbacks per verified channel, after verification', async () => {
+    await useOwnServerModule()
     vi.mocked(verifySlackTargetSignature).mockImplementation(
       async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
         slackTargetAnswer({
@@ -1883,8 +1893,9 @@ describe('workflow approval request reader server', () => {
 
     /**
      * The texts of the Teams notices. Every call is checked for its exact
-     * arguments: the card's ids from the webhook payload and no threading flag
-     * (control-api decides the placement).
+     * arguments: the ids from the webhook payload and no threading flag
+     * (control-api decides the placement). The press names no card in `replyToId`,
+     * so its source id is empty.
      */
     function teamsSendTexts(): string[] {
       return vi.mocked(sendTeamsTargetMessage).mock.calls.map(call => {
@@ -1894,6 +1905,7 @@ describe('workflow approval request reader server', () => {
           conversationId: '19:channel-1@thread.tacv2',
           threadConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
           replyToId: 'root-post-1',
+          sourceMessageId: '',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           text: params.text,
         })
@@ -2075,7 +2087,7 @@ describe('workflow approval request reader server', () => {
       }
     )
 
-    describe('Slack notice placement follows the reply-in-threads setting', () => {
+    describe('Slack notice placement follows the thread and the reply-in-threads setting', () => {
       const placements = [
         { name: 'on', replyInThreads: true, threadTs: undefined, expected: SLACK_APPROVAL_TS },
         { name: 'off', replyInThreads: false, threadTs: undefined, expected: undefined },
@@ -2090,7 +2102,7 @@ describe('workflow approval request reader server', () => {
           name: 'off, approval message in a thread',
           replyInThreads: false,
           threadTs: '1709999999.000009',
-          expected: undefined,
+          expected: '1709999999.000009',
         },
       ]
 
@@ -2486,6 +2498,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   }
 
   beforeAll(async () => {
+    // The module cache still holds the instance of the last test that took its own.
+    vi.resetModules()
     ;({ createServer } = await import('../src/server.js'))
     ;({
       handoffSlackEnrollmentToChannelReader,
@@ -4034,4 +4048,562 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       expect(handoffs[0]!.body).toMatchObject(enrollmentHandoff)
     })
   })
+})
+
+// These tests run the real control-api and channel-reader clients against fake servers, so
+// they read where a text goes from the request that leaves the reader.
+describe('placement of the texts about a message or a press', () => {
+  const SLACK_ROOT_TS = '1764500000.000100'
+  const SLACK_MESSAGE_TS = '1764500000.000200'
+
+  function slackTarget(replyInThreads: boolean): FakeSlackTarget {
+    const setting = replyInThreads ? 'on' : 'off'
+    return {
+      targetId: `slack:threads-${setting}`,
+      hostRef: `host-slack-threads-${setting}`,
+      namespace: 'channels',
+      name: `slack-threads-${setting}`,
+      botUserId: BOT_A_USER_ID,
+      providerWorkspaceId: SLACK_TEAM_ID,
+      replyOnlyWhenMentioned: false,
+      replyInThreads,
+    }
+  }
+
+  const TEAMS_PLACEMENT_TARGET: FakeTeamsTarget = {
+    targetId: 'teams:placement',
+    hostRef: 'host-teams-placement',
+    namespace: 'channels',
+    name: 'teams-placement',
+    providerWorkspaceId: 'tenant-1',
+    replyOnlyWhenMentioned: false,
+    appId: 'teams-app-placement',
+  }
+
+  let controlApi: FakeControlApi
+  let channelReader: FakeChannelReader
+  let cfg: ReaderConfig
+
+  beforeAll(async () => {
+    ;({ createServer } = await import('../src/server.js'))
+    ;({
+      handoffSlackEnrollmentToChannelReader,
+      handoffSlackMessageToChannelReader,
+      handoffTeamsMessageToChannelReader,
+    } = await import('../src/channelReaderClient.js'))
+    ;({
+      resolveTeamsTarget,
+      sendSlackTargetMessage,
+      sendTeamsTargetMessage,
+      verifySlackTargetSignature,
+    } = await import('../src/controlApiClient.js'))
+    ;({ submitMcpHostDecision } = await import('../src/mcpHostClient.js'))
+    ;({ verifyTeamsAuthorization } = await import('../src/teamsAuth.js'))
+    controlApi = await startFakeControlApi({
+      slackTargets: [slackTarget(true), slackTarget(false)],
+      teamsTargets: [TEAMS_PLACEMENT_TARGET],
+    })
+    channelReader = await startFakeChannelReader()
+    cfg = {
+      ...baseConfig,
+      enabledMedia: new Set(['slack', 'teams']),
+      controlApiBaseUrl: controlApi.baseUrl,
+      controlApiToken: 'control-api-test-token',
+      channelReaderUrlTemplate: channelReader.urlTemplate,
+      channelReaderHandoffToken: 'handoff-test-token',
+    }
+  })
+
+  afterAll(async () => {
+    await controlApi.close()
+    await channelReader.close()
+  })
+
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    const actualControlApi = await vi.importActual<typeof import('../src/controlApiClient.js')>(
+      '../src/controlApiClient.js'
+    )
+    const actualChannelReader = await vi.importActual<
+      typeof import('../src/channelReaderClient.js')
+    >('../src/channelReaderClient.js')
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      actualControlApi.verifySlackTargetSignature
+    )
+    vi.mocked(sendSlackTargetMessage).mockImplementation(actualControlApi.sendSlackTargetMessage)
+    vi.mocked(handoffSlackMessageToChannelReader).mockImplementation(
+      actualChannelReader.handoffSlackMessageToChannelReader
+    )
+    vi.mocked(handoffSlackEnrollmentToChannelReader).mockImplementation(
+      actualChannelReader.handoffSlackEnrollmentToChannelReader
+    )
+    vi.mocked(verifyTeamsAuthorization).mockResolvedValue({ ok: true })
+    vi.mocked(resolveTeamsTarget).mockImplementation(actualControlApi.resolveTeamsTarget)
+    vi.mocked(sendTeamsTargetMessage).mockImplementation(actualControlApi.sendTeamsTargetMessage)
+    vi.mocked(handoffTeamsMessageToChannelReader).mockImplementation(
+      actualChannelReader.handoffTeamsMessageToChannelReader
+    )
+    // A refused decision is answered with a notice of its own, and the card keeps its buttons.
+    vi.mocked(submitMcpHostDecision).mockReset().mockResolvedValue({
+      ok: false,
+      status: 504,
+      error: 'mcp_host_unavailable',
+    })
+    channelReader.setResponder(null)
+    channelReader.handoffs.length = 0
+    controlApi.sends.length = 0
+  })
+
+  /** The one send-message request the reader made, after the background work settled. */
+  async function onlySend(): Promise<RecordedSend> {
+    await vi.waitFor(() => expect(controlApi.sends).not.toHaveLength(0))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(controlApi.sends).toHaveLength(1)
+    return controlApi.sends[0]!
+  }
+
+  function refuseAttachmentHandoffs(): void {
+    channelReader.setResponder(() => ({
+      status: 400,
+      body: { ok: false, error: 'unsupported_handoff_kind' },
+    }))
+  }
+
+  async function postSlackTo(
+    target: FakeSlackTarget,
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const response = await postWebhook(
+      cfg,
+      'slack',
+      JSON.stringify(payload),
+      {
+        'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+        'x-slack-signature': 'v0=fake-signature',
+      },
+      target.targetId
+    )
+    expect(response).toEqual({ status: 200, body: { ok: true } })
+  }
+
+  type SlackPlacement = {
+    name: string
+    replyInThreads: boolean
+    /** The `thread_ts` of the message or the card. */
+    threadTs?: string
+    /** Where the answer goes; undefined is the top level. */
+    expected: string | undefined
+  }
+
+  const slackCells: SlackPlacement[] = [
+    {
+      name: 'inside a thread, threads on',
+      replyInThreads: true,
+      threadTs: SLACK_ROOT_TS,
+      expected: SLACK_ROOT_TS,
+    },
+    {
+      name: 'inside a thread, threads off',
+      replyInThreads: false,
+      threadTs: SLACK_ROOT_TS,
+      expected: SLACK_ROOT_TS,
+    },
+    { name: 'top level, threads on', replyInThreads: true, expected: SLACK_MESSAGE_TS },
+    { name: 'top level, threads off', replyInThreads: false, expected: undefined },
+  ]
+  const slackRootWithReplies: SlackPlacement[] = [
+    {
+      name: 'a root that has replies, threads on',
+      replyInThreads: true,
+      threadTs: SLACK_MESSAGE_TS,
+      expected: SLACK_MESSAGE_TS,
+    },
+    {
+      name: 'a root that has replies, threads off',
+      replyInThreads: false,
+      threadTs: SLACK_MESSAGE_TS,
+      expected: undefined,
+    },
+  ]
+
+  function slackDecisionPress(message: Record<string, unknown>, container: Record<string, unknown>) {
+    return {
+      type: 'block_actions',
+      actions: [{ value: `approve:${APPROVAL_ID}` }],
+      user: { id: HUMAN_USER_ID },
+      team: { id: SLACK_TEAM_ID },
+      channel: { id: SLACK_CHANNEL_ID },
+      message: { ts: SLACK_MESSAGE_TS, ...message },
+      container: { message_ts: SLACK_MESSAGE_TS, ...container },
+      trigger_id: 'slack-placement-press',
+    }
+  }
+
+  it.each([...slackCells, ...slackRootWithReplies])(
+    'answers a Slack decision on a card $name',
+    async ({ replyInThreads, threadTs, expected }) => {
+      const target = slackTarget(replyInThreads)
+      await postSlackTo(
+        target,
+        slackDecisionPress(threadTs ? { thread_ts: threadTs } : {}, {
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+        })
+      )
+
+      expect(await onlySend()).toEqual({
+        provider: 'slack',
+        targetId: target.targetId,
+        body: {
+          channelId: SLACK_CHANNEL_ID,
+          text: expect.stringContaining('I could not approve this workflow approval.'),
+          ...(expected ? { threadTs: expected } : {}),
+        },
+      })
+    }
+  )
+
+  it('answers a Slack decision in the thread that only the container names, threads off', async () => {
+    await postSlackTo(slackTarget(false), slackDecisionPress({}, { thread_ts: SLACK_ROOT_TS }))
+
+    expect((await onlySend()).body.threadTs).toBe(SLACK_ROOT_TS)
+  })
+
+  it.each(slackCells)(
+    'asks for the Slack enrollment reply of a code typed $name',
+    async ({ replyInThreads, threadTs, expected }) => {
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: 'verify 123456',
+        ts: SLACK_MESSAGE_TS,
+      })
+      const target = slackTarget(replyInThreads)
+      await postSlackTo(target, {
+        ...event,
+        event: {
+          ...(event.event as Record<string, unknown>),
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+        },
+      })
+
+      const handoffs = await waitForHandoffs(channelReader, 1)
+      expect(handoffs).toHaveLength(1)
+      expect(handoffs[0]!.host).toBe(target.hostRef)
+      expect(handoffs[0]!.body).toMatchObject({
+        kind: 'slack.enrollment',
+        providerMessageTs: SLACK_MESSAGE_TS,
+        responseThreadTs: expected ?? null,
+      })
+    }
+  )
+
+  it.each([...slackCells, ...slackRootWithReplies])(
+    'sends the Slack attachment upgrade notice for a message $name',
+    async ({ replyInThreads, threadTs, expected }) => {
+      refuseAttachmentHandoffs()
+      const target = slackTarget(replyInThreads)
+      await postSlackTo(target, {
+        type: 'event_callback',
+        team_id: SLACK_TEAM_ID,
+        event_id: 'Ev-placement-upgrade',
+        event: {
+          type: 'message',
+          subtype: 'file_share',
+          user: HUMAN_USER_ID,
+          channel: SLACK_CHANNEL_ID,
+          text: 'please check',
+          ts: SLACK_MESSAGE_TS,
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+          files: [{ id: 'F_PLACEMENT', name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
+        },
+      })
+
+      expect(await onlySend()).toEqual({
+        provider: 'slack',
+        targetId: target.targetId,
+        body: {
+          channelId: SLACK_CHANNEL_ID,
+          text: expect.stringContaining('File attachments are temporarily unavailable'),
+          ...(expected ? { threadTs: expected } : {}),
+        },
+      })
+      expect(channelReader.handoffs).toHaveLength(1)
+    }
+  )
+
+  const TEAMS_CHANNEL = '19:placement@thread.tacv2'
+  const TEAMS_ROOT_ID = '1764500000100'
+  const TEAMS_CARD_ID = '1764500000200'
+
+  type TeamsActivity = {
+    id: string
+    /** The `;messageid=` root of the conversation id. */
+    root: string
+    replyToId?: string
+    text?: string
+    value?: Record<string, unknown>
+    attachments?: unknown[]
+  }
+
+  function teamsActivity({ id, root, ...fields }: TeamsActivity): Record<string, unknown> {
+    return {
+      type: 'message',
+      id,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: `${TEAMS_CHANNEL};messageid=${root}`,
+        conversationType: 'channel',
+        tenantId: 'tenant-1',
+      },
+      channelData: { tenant: { id: 'tenant-1' }, channel: { id: TEAMS_CHANNEL } },
+      ...fields,
+    }
+  }
+
+  async function postTeamsActivity(activity: TeamsActivity): Promise<void> {
+    const response = await postWebhook(
+      cfg,
+      'teams',
+      JSON.stringify(teamsActivity(activity)),
+      { authorization: 'Bearer teams-token' },
+      TEAMS_PLACEMENT_TARGET.targetId
+    )
+    expect(response).toEqual({ status: 200, body: { ok: true } })
+  }
+
+  async function onlyTeamsHandoff(): Promise<Record<string, unknown>> {
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TEAMS_PLACEMENT_TARGET.hostRef)
+    return handoffs[0]!.body
+  }
+
+  const DOWNLOAD_ACTION = `workflow_result_run:${WORKFLOW_RUN_ID}`
+
+  it.each([
+    {
+      name: 'the own id of a message typed at top level',
+      activity: { id: '1764500001001', root: '1764500001001', text: 'status please' },
+      replyTo: '1764500001001',
+      source: '1764500001001',
+    },
+    {
+      name: 'the own id of a message typed inside a thread',
+      activity: { id: '1764500001002', root: TEAMS_ROOT_ID, text: 'status please' },
+      replyTo: TEAMS_ROOT_ID,
+      source: '1764500001002',
+    },
+    {
+      name: 'the own id of a typed message whose replyToId Teams filled',
+      activity: {
+        id: '1764500001003',
+        root: TEAMS_ROOT_ID,
+        replyToId: TEAMS_ROOT_ID,
+        text: 'status please',
+      },
+      replyTo: TEAMS_ROOT_ID,
+      source: '1764500001003',
+    },
+    {
+      name: 'the card id of a press on a root card',
+      activity: {
+        id: 'f:placement-press-root',
+        root: TEAMS_CARD_ID,
+        replyToId: TEAMS_CARD_ID,
+        value: { action: DOWNLOAD_ACTION },
+      },
+      replyTo: TEAMS_CARD_ID,
+      source: TEAMS_CARD_ID,
+    },
+    {
+      name: 'the card id of a press on a card inside a thread',
+      activity: {
+        id: 'f:placement-press-thread',
+        root: TEAMS_ROOT_ID,
+        replyToId: TEAMS_CARD_ID,
+        value: { action: DOWNLOAD_ACTION },
+      },
+      replyTo: TEAMS_CARD_ID,
+      source: TEAMS_CARD_ID,
+    },
+  ])('hands a Teams message off with $name', async ({ activity, replyTo, source }) => {
+    await postTeamsActivity(activity)
+
+    expect(await onlyTeamsHandoff()).toEqual({
+      kind: 'teams.message',
+      ...('value' in activity
+        ? { content: 'Download the completed workflow result', workflowRunId: WORKFLOW_RUN_ID }
+        : { content: 'status please' }),
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: TEAMS_CHANNEL,
+      providerConversationId: `${TEAMS_CHANNEL};messageid=${activity.root}`,
+      providerThreadRootId: activity.root,
+      providerReplyToMessageId: replyTo,
+      providerSourceMessageId: source,
+      providerChannelType: 'channel',
+      providerEventId: `teams:tenant-1:${TEAMS_CHANNEL}:${activity.id}`,
+      providerMessageId: activity.id,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: TEAMS_PLACEMENT_TARGET.hostRef,
+        communicationChannelNamespace: TEAMS_PLACEMENT_TARGET.namespace,
+        communicationChannelName: TEAMS_PLACEMENT_TARGET.name,
+      },
+    })
+  })
+
+  it.each([
+    { name: 'value.action', value: { action: DOWNLOAD_ACTION } },
+    { name: 'value.value', value: { value: DOWNLOAD_ACTION } },
+    { name: 'value.msteams.value.action', value: { msteams: { value: { action: DOWNLOAD_ACTION } } } },
+    { name: 'value.msteams.text', value: { msteams: { text: DOWNLOAD_ACTION } } },
+  ])('names the pressed card when Teams carries the action in $name', async ({ name, value }) => {
+    await postTeamsActivity({
+      id: `f:placement-shape-${name}`,
+      root: TEAMS_ROOT_ID,
+      replyToId: TEAMS_CARD_ID,
+      value,
+    })
+
+    expect(await onlyTeamsHandoff()).toMatchObject({
+      workflowRunId: WORKFLOW_RUN_ID,
+      providerSourceMessageId: TEAMS_CARD_ID,
+    })
+  })
+
+  it('leaves the source id out of the hand-off of a Teams press that names no card', async () => {
+    await postTeamsActivity({
+      id: 'f:placement-press-no-card',
+      root: TEAMS_ROOT_ID,
+      value: { action: DOWNLOAD_ACTION },
+    })
+
+    const body = await onlyTeamsHandoff()
+    expect(body).toMatchObject({
+      workflowRunId: WORKFLOW_RUN_ID,
+      providerReplyToMessageId: TEAMS_ROOT_ID,
+    })
+    expect(body).not.toHaveProperty('providerSourceMessageId')
+  })
+
+  it.each([
+    {
+      name: 'a press on a root card',
+      activity: {
+        id: 'f:placement-decision-root',
+        root: TEAMS_CARD_ID,
+        replyToId: TEAMS_CARD_ID,
+        text: 'Approve',
+        value: { action: `approve:${APPROVAL_ID}` },
+      },
+      replyTo: TEAMS_CARD_ID,
+      source: TEAMS_CARD_ID,
+    },
+    {
+      name: 'a press on a card inside a thread',
+      activity: {
+        id: 'f:placement-decision-thread',
+        root: TEAMS_ROOT_ID,
+        replyToId: TEAMS_CARD_ID,
+        text: 'Approve',
+        value: { action: `approve:${APPROVAL_ID}` },
+      },
+      replyTo: TEAMS_CARD_ID,
+      source: TEAMS_CARD_ID,
+    },
+    {
+      name: 'a decision typed at top level',
+      activity: {
+        id: '1764500002001',
+        root: '1764500002001',
+        text: `approve:${APPROVAL_ID}`,
+      },
+      replyTo: '1764500002001',
+      source: '1764500002001',
+    },
+    {
+      name: 'a decision typed inside a thread',
+      activity: {
+        id: '1764500002002',
+        root: TEAMS_ROOT_ID,
+        replyToId: TEAMS_ROOT_ID,
+        text: `approve:${APPROVAL_ID}`,
+      },
+      replyTo: TEAMS_ROOT_ID,
+      source: '1764500002002',
+    },
+    {
+      name: 'a press that names no card, without a source id',
+      activity: {
+        id: 'f:placement-decision-no-card',
+        root: TEAMS_ROOT_ID,
+        text: 'Approve',
+        value: { action: `approve:${APPROVAL_ID}` },
+      },
+      replyTo: TEAMS_ROOT_ID,
+      source: undefined,
+    },
+  ])('answers $name with the ids that place the Teams notice', async ({
+    activity,
+    replyTo,
+    source,
+  }) => {
+    await postTeamsActivity(activity)
+
+    const sent = await onlySend()
+    expect(sent).toEqual({
+      provider: 'teams',
+      targetId: TEAMS_PLACEMENT_TARGET.targetId,
+      body: {
+        conversationId: TEAMS_CHANNEL,
+        threadConversationId: `${TEAMS_CHANNEL};messageid=${activity.root}`,
+        replyToId: replyTo,
+        ...(source ? { sourceMessageId: source } : {}),
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        text: expect.stringContaining('I could not approve this workflow approval.'),
+      },
+    })
+    expect('sourceMessageId' in sent.body).toBe(source !== undefined)
+  })
+
+  it.each([
+    { name: 'at top level', id: '1764500003001', root: '1764500003001' },
+    { name: 'inside a thread', id: '1764500003002', root: TEAMS_ROOT_ID },
+  ])(
+    'sends the Teams attachment upgrade notice with the id of a message typed $name',
+    async ({ id, root }) => {
+      refuseAttachmentHandoffs()
+      await postTeamsActivity({
+        id,
+        root,
+        text: 'please check',
+        attachments: [
+          {
+            contentType: 'application/vnd.microsoft.teams.file.download.info',
+            name: 'doc.pdf',
+            content: {
+              downloadUrl: 'https://tenant.sharepoint.com/_layouts/15/download.aspx?UniqueId=p1',
+              uniqueId: 'placement-1',
+              fileType: 'pdf',
+            },
+          },
+        ],
+      })
+
+      expect(await onlySend()).toEqual({
+        provider: 'teams',
+        targetId: TEAMS_PLACEMENT_TARGET.targetId,
+        body: {
+          conversationId: TEAMS_CHANNEL,
+          threadConversationId: `${TEAMS_CHANNEL};messageid=${root}`,
+          replyToId: root,
+          sourceMessageId: id,
+          serviceUrl: 'https://smba.trafficmanager.net/amer/',
+          text: expect.stringContaining('File attachments are temporarily unavailable'),
+        },
+      })
+      expect(channelReader.handoffs).toHaveLength(1)
+    }
+  )
 })

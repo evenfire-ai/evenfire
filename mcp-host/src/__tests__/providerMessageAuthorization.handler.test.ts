@@ -24,7 +24,7 @@ describe('handleProviderMessageAuthorization', () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockReset()
   })
 
-  it('classifies a thrown 404 medium_account_not_found as authorized:false, reason:unresolved', async () => {
+  it('classifies a thrown 404 medium_account_not_found as authorized:false, reason:unresolved, noticeReason:no_match', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
       new WorkflowBrokerRequestError(404, 'medium_account_not_found', 'not found')
     )
@@ -32,6 +32,7 @@ describe('handleProviderMessageAuthorization', () => {
     await expect(handleProviderMessageAuthorization({ providerIdentity })).resolves.toEqual({
       authorized: false,
       reason: 'unresolved',
+      noticeReason: 'no_match',
     })
   })
 

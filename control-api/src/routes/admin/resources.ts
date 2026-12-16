@@ -9,6 +9,7 @@ import {
   withTransaction,
 } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { validateCommunicationChannelSpec } from '../../http/validateCommunicationChannelSpec.js'
 import {
@@ -58,6 +59,7 @@ import {
   type HostWriteWarning,
   createHostValidationDeps,
   hasActiveFixedModeChannel,
+  hostApprovalCappingNeedsLookup,
   hostApprovalCappingWarnings,
   validateHostSpec,
 } from './hostSpecValidation.js'
@@ -608,7 +610,8 @@ export function createAdminResourcesRouter(
   // lock. A list inside the lock can outlive idle_in_transaction_session_timeout:
   // Postgres drops the lock, a concurrent disable can commit, and the Host write
   // would still go out. A failed or timed-out list is the same unchecked warning
-  // as before, and the write runs only while the carrier session is still alive.
+  // as before. SELECT 1 runs immediately before the apiserver call. A create or
+  // replace that is already in flight can still finish after that session ends.
   function approvalCappingWarningsForHost(
     hostSpec: Record<string, unknown>,
     stored: Record<string, unknown> | undefined,
@@ -625,6 +628,68 @@ export function createAdminResourcesRouter(
           name,
           AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
         ),
+    })
+  }
+
+  // The channel list stays before the model lock. `unchecked` means that list
+  // failed. `not-needed` means the pre-lock spec had no capping change, so no
+  // list was started. Boolean `false` means the list ran and found no active
+  // channel. The update compares again under the lock and must not start
+  // another list there.
+  type HostChannelLookup = 'not-needed' | 'unchecked' | boolean
+
+  async function readHostChannelLookup(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string
+  ): Promise<HostChannelLookup> {
+    if (!hostApprovalCappingNeedsLookup(hostSpec, stored)) return 'not-needed'
+    try {
+      return await hasActiveFixedModeChannel(
+        gateway,
+        config.communicationChannelsNamespace,
+        hostName,
+        AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
+      )
+    } catch (err) {
+      // The warning helper later sees only the stand-in error thrown under the
+      // lock. Keep the list's own failure here so a timeout and an apiserver
+      // error stay distinguishable.
+      log.warn(
+        {
+          err: safeErrorLogMessage(err),
+          host: hostName,
+          event: 'host_approval_channel_lookup_failed',
+        },
+        'CommunicationChannel list failed before the model lock'
+      )
+      return 'unchecked'
+    }
+  }
+
+  function cappingWarningsForStoredSpec(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string,
+    lookup: HostChannelLookup
+  ) {
+    return hostApprovalCappingWarnings({
+      incoming: hostSpec,
+      stored,
+      hostName,
+      hasActiveFixedModeChannel: async () => {
+        if (lookup === 'unchecked' || lookup === 'not-needed') {
+          // A list under the lock is what RP-01 removed. `not-needed` means the
+          // pre-lock spec had no capping change, so no list was started; a
+          // fresh spec that now has one is reported as unchecked.
+          throw new Error(
+            lookup === 'unchecked'
+              ? 'channel lookup failed before the model lock'
+              : 'channel lookup was not run before the model lock'
+          )
+        }
+        return lookup
+      },
     })
   }
 
@@ -867,17 +932,16 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             hostWarnings.push(...cappingWarnings)
-            // The session can already be gone (idle timeout during the secret
-            // read). Do not dispatch the Host write after that.
-            await assertCarrierTransactionAlive(db)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
-            // happens only after the CR is durable.
+            // happens only after the CR is durable. The alive check runs inside
+            // the write, after the host-intent append.
             return gateway.createResource(plural, body, ns, {
               approvalChangeSummary: buildApprovalChangeSummary({
                 before: undefined,
                 after: hostSpec.approval,
                 host: body.metadata?.name,
               }),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
             })
           })
         } catch (err) {
@@ -1092,33 +1156,47 @@ export function createAdminResourcesRouter(
         const hostSpec = body.spec
         // The stored CR lets the write gate tolerate a pre-existing
         // model_not_allowed incoherence this write does not worsen (Pieza D — the
-        // editability trap). Reuse the snapshot the ratchet already read above
-        // (ratchetCurrent) instead of a second getResource: for hosts the ratchet
-        // block always ran (its guard is a superset of this one), so ratchetCurrent
-        // is set, or undefined on the 404 path. If it is absent, tolerance is
-        // skipped (fail-closed: the gate behaves exactly as before this feature).
-        // This snapshot feeds tolerance, not the availability race — the write gate
-        // re-reads fresh under the lock — and the K8s resourceVersion precondition
-        // guards CR-level concurrency.
+        // editability trap). The channel list uses the ratchet snapshot, which
+        // is taken before the lock. Tolerance does not: it uses the spec read
+        // under the lock, so a version-less PUT cannot put back a model another
+        // writer already removed. A missing fresh read skips tolerance.
         const storedHostSpec: Record<string, unknown> | undefined =
           recordValue(ratchetCurrent?.spec) ?? undefined
         let updated: unknown
-        // Before the lock, against the stored spec. Only a change for the worse
-        // gets a capping warning, so a Host already capped re-saves unchanged,
-        // with no warning and no channel list.
-        const cappingWarnings = await approvalCappingWarningsForHost(
-          hostSpec,
-          storedHostSpec,
-          req.params.name
-        )
+        // The list is before the lock. The warning comparison is not: a
+        // version-less PUT can still succeed when its approval equals a newer
+        // stored block, and a warning built from the pre-lock snapshot would
+        // name a change this caller did not make.
+        const channelLookup = await readHostChannelLookup(hostSpec, storedHostSpec, req.params.name)
         try {
           updated = await withTransaction(async db => {
             await boundCarrierTransactionIdleTimeout(db)
             // Lock the models the INCOMING spec references — a newly added
             // reference is the only one this write can strand.
             await advisoryLockModelNames(db, hostModelLockNames(hostSpec))
+            let fresh: (MutableResourceSnapshot & { spec?: Record<string, unknown> }) | undefined
+            try {
+              fresh = (await gateway.getResource(
+                'hosts',
+                req.params.name,
+                ns
+              )) as MutableResourceSnapshot & { spec?: Record<string, unknown> }
+            } catch (err) {
+              // A missing Host still has to reach the secretRef check, which
+              // answers 422 before updateResource's 404. Same as the ratchet read.
+              if (!(err instanceof K8sNotFoundError) && extractK8sStatusCode(err) !== 404) {
+                throw err
+              }
+            }
+            const freshSpec = recordValue(fresh?.spec) ?? undefined
+            const cappingWarnings = await cappingWarningsForStoredSpec(
+              hostSpec,
+              freshSpec,
+              req.params.name,
+              channelLookup
+            )
             const issue = await validateHostSpec(hostSpec, hostValidationDeps(db), {
-              stored: storedHostSpec,
+              stored: freshSpec,
               hostRef: { namespace: ns, name: req.params.name },
               // Sink for tolerations granted by validation; emitted below ONLY
               // after the CR persists (mini-spec 01), so a secretRef 422 or a K8s
@@ -1133,17 +1211,18 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             hostWarnings.push(...cappingWarnings)
-            await assertCarrierTransactionAlive(db)
+            // `fresh` was read under this lock. Reuse it so the version rule
+            // sees the same spec the warnings were built from. The alive check
+            // runs inside the write, after the host-intent append.
             return gateway.updateResource(plural, req.params.name, body, ns, {
-              // The summary is computed from the read the write is
-              // based on. Only a versioned PUT can change spec.approval (the
-              // version rule), and for it the pre-lock read above and the locked
-              // read agree, or the write conflicts. A version-less PUT leaves
-              // approval as stored, so it records no summary: one built from the
-              // pre-lock read could show another writer's change as this one's.
+              ...(fresh ? { preReadCurrent: fresh } : {}),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
+              // The summary uses the spec read under the lock, the same one the
+              // warnings used. Only a versioned PUT can change spec.approval.
+              // A version-less PUT records no summary.
               approvalChangeSummary: body.metadata?.resourceVersion
                 ? buildApprovalChangeSummary({
-                    before: recordValue(ratchetCurrent?.spec)?.approval,
+                    before: freshSpec?.approval,
                     after: hostSpec.approval,
                     host: req.params.name,
                   })
