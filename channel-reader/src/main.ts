@@ -3422,11 +3422,11 @@ export class ChannelReader {
   }
 
   /**
-   * The store key of an entry: the receiving bot's scope and the task id. The
-   * task id alone is not unique across bots: when two of our bots forward one
-   * chat message, mcp-host answers the second delivery with the task id of the
-   * first (mcp-host/src/messageHandler.ts:414-421), and each bot keeps its own
-   * entry for that task.
+   * The store key of an entry: the receiving bot's scope and the task id. When
+   * two of our bots forward one chat message, mcp-host admits each bot's
+   * delivery as its own task (its delivery key names the receiving channel,
+   * mcp-host/src/queue/messageQueue.ts:223-233), so each bot keeps its own
+   * entry under its own task id.
    */
   private pendingApprovalStoreKey(msg: Message, taskId: string): string {
     return JSON.stringify([this.pendingApprovalChannelScope(msg), taskId])
