@@ -491,9 +491,15 @@ async function harness(
       // under the medium key.
       ['email', adapters.email],
       // Each extra channel has its own token, and its replies go to the fake
-      // adapter of its medium.
+      // adapter of its medium: Slack, Teams, or Telegram for any other channel.
+      // initializeAdapters looks the adapter up under the channel's own medium
+      // key, so a channel stored under another medium's key gets a real adapter.
       ...extraChannels.map((channel): [string, ChannelAdapter] => {
-        const medium = channel.spec.slackSettings ? 'slack' : 'telegram'
+        const medium = channel.spec.slackSettings
+          ? 'slack'
+          : channel.spec.teamsSettings
+            ? 'teams'
+            : 'telegram'
         return [channelAdapterKey(medium, channel), adapters[medium]]
       }),
       // A message whose provider target is absent or names no channel gets the
@@ -750,6 +756,65 @@ function teamsChannelThreadHandoff(
   }
 }
 
+/**
+ * A Teams channel root post whose conversation id has no `;messageid=` suffix,
+ * and a reply to it whose conversation id has the suffix: the bodies the
+ * approval reader hands off for those two activities, copied from
+ * `workflow-approval-request-reader/test/inboundAttachments.test.ts`
+ * (`hands_off_a_teams_channel_root_post_and_its_replies_with_and_without_the_messageid_suffix`),
+ * which asserts them with `toEqual`. Not hand-written: copy any change from
+ * that test. Only `content`, the reply's activity id and `providerTarget` (the
+ * receiving CommunicationChannel) vary here.
+ */
+const TEAMS_A_TARGET: ProviderTargetIdentity = {
+  hostRef: 'test-host',
+  communicationChannelNamespace: 'channels',
+  communicationChannelName: 'teams-a',
+}
+
+function teamsRootPostHandoff(
+  content: string,
+  providerTarget: ProviderTargetIdentity = TEAMS_A_TARGET
+): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2',
+    providerThreadRootId: 'root-post-1',
+    providerReplyToMessageId: 'root-post-1',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:root-post-1',
+    providerMessageId: 'root-post-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget,
+  }
+}
+
+function teamsSuffixedReplyHandoff(
+  activityId: string,
+  content: string,
+  providerTarget: ProviderTargetIdentity = TEAMS_A_TARGET
+): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+    providerThreadRootId: 'root-post-1',
+    providerReplyToMessageId: 'root-post-1',
+    providerChannelType: 'channel',
+    providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+    providerMessageId: activityId,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget,
+  }
+}
+
 // ── S11: a new prompt retires the earlier entries of its session ─────────────
 
 /**
@@ -831,6 +896,28 @@ const SESSION_CASES: SessionCase[] = [
     press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
   },
   {
+    // The first prompt comes from the root post, whose conversation id is the
+    // channel alone; the second prompt, the typed command and the press are
+    // replies whose conversation id carries the suffix. mcp-host strips the
+    // suffix, so it is one session.
+    name: 'Teams channel thread: the root post without the ;messageid= suffix, replies with it',
+    trigger: (h, n) =>
+      triggerWaiting(
+        h,
+        () =>
+          h.reader.handleTeamsHandoff(
+            n === 1
+              ? teamsRootPostHandoff(`run tool ${n}`)
+              : teamsSuffixedReplyHandoff(`trigger-${n}`, `run tool ${n}`)
+          ),
+        `task-${n}`,
+        `approval-${n}`,
+        'teams-user-1'
+      ),
+    typeCommand: h => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('command', '/approve')),
+    press: (h, value) => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('press', value)),
+  },
+  {
     // A Teams personal chat is one mcp-host session: channel-reader sets no
     // thread id for personal and group chats (teamsMessageFromHandoff).
     name: 'Teams personal chat',
@@ -865,6 +952,15 @@ describe('S11: a second prompt of another task in the same session', () => {
       expect(decisions(h)).toEqual([['approve', 'approval-2']])
     }
   )
+
+  it('the Teams root post and its suffixed reply, as the approval reader hands them off, name one channel', () => {
+    const rootPost = teamsRootPostHandoff('run tool 1')
+    const reply = teamsSuffixedReplyHandoff('trigger-2', 'run tool 2')
+    expect(rootPost.providerChannelId).toBe('19:channel-1@thread.tacv2')
+    expect(reply.providerChannelId).toBe(rootPost.providerChannelId)
+    // The conversation ids differ: only the reply carries the suffix.
+    expect(reply.providerConversationId).not.toBe(rootPost.providerConversationId)
+  })
 })
 
 // ── S12: two sessions in one slot ────────────────────────────────────────────
@@ -1975,7 +2071,11 @@ function vectorChannels(pair: SessionKeyVectors['pairs'][number]): Communication
   for (const fields of [pair.a, pair.b]) {
     const name = fields.providerTarget?.communicationChannelName
     if (!name) continue
-    if (fields.channelType !== 'slack' && fields.channelType !== 'telegram') {
+    if (
+      fields.channelType !== 'slack' &&
+      fields.channelType !== 'teams' &&
+      fields.channelType !== 'telegram'
+    ) {
       throw new Error(`no fake channel for a vector of type ${fields.channelType}`)
     }
     channels.set(name, adapterTestChannel(fields.channelType, name))
@@ -1983,9 +2083,39 @@ function vectorChannels(pair: SessionKeyVectors['pairs'][number]): Communication
   return [...channels.values()]
 }
 
+/** The session fields of a message mcp-host received; the target is projected to the three fields mcp-host reads. */
+function sessionFieldsOf(msg: Message): SessionFields {
+  const target = msg.providerIdentity?.providerTarget
+  return {
+    sender: msg.sender,
+    channelType: msg.channelType,
+    channelId: msg.channelId,
+    ...(msg.threadId === undefined ? {} : { threadId: msg.threadId }),
+    ...(target
+      ? {
+          providerTarget: {
+            hostRef: target.hostRef,
+            communicationChannelNamespace: target.communicationChannelNamespace,
+            communicationChannelName: target.communicationChannelName,
+          },
+        }
+      : {}),
+  }
+}
+
+/** The one Teams pair of the shared vectors; fails loud unless there is exactly one. */
+function theTeamsPair(): SessionKeyVectors['pairs'][number] {
+  const teamsPairs = SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams')
+  if (teamsPairs.length !== 1) {
+    throw new Error(`expected one Teams pair in the vectors, found ${teamsPairs.length}`)
+  }
+  return teamsPairs[0]
+}
+
 describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
   it('has the pairs to check', () => {
     expect(SESSION_KEY_VECTORS.pairs.length).toBeGreaterThanOrEqual(6)
+    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams').length).toBe(1)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
   })
@@ -2036,6 +2166,106 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
       )
     }
   )
+
+  it("the Teams pair's prompts go out through the Teams fake", async () => {
+    const pair = theTeamsPair()
+    const errors = vi.spyOn(console, 'error')
+    const h = await harness({
+      telegramUnderMediumKey: true,
+      extraChannels: vectorChannels(pair),
+    })
+    // The Teams pair, run as the vectors case above runs it.
+    const promptA = await triggerWaiting(
+      h,
+      () => h.reader.handleMessages([vectorMessage(pair.a, 'run tool 1', 'vector-trigger-a')]),
+      'task-1',
+      'approval-1',
+      pair.a.sender
+    )
+    const promptB = await triggerWaiting(
+      h,
+      () => h.reader.handleMessages([vectorMessage(pair.b, 'run tool 2', 'vector-trigger-b')]),
+      'task-2',
+      'approval-2',
+      pair.b.sender
+    )
+    await deliverAndCollect(h, () =>
+      h.reader.handleMessages([vectorMessage(pair.a, approveButton(promptA), 'vector-press-a')])
+    )
+    await deliverAndCollect(h, () =>
+      h.reader.handleMessages([vectorMessage(pair.b, approveButton(promptB), 'vector-press-b')])
+    )
+
+    // No reply failed to go out: a real TeamsAdapter would fail its sends
+    // and log reply_send_failed (logCaughtError writes it to console.error).
+    const errorLines = errors.mock.calls.map(call => call.map(String).join(' '))
+    expect(errorLines.filter(line => line.includes('"msg":"reply_send_failed"'))).toEqual([])
+    // Liveness witness: every reply went through the Teams fake, in order:
+    // both prompts, the miss reply to the press of prompt A (one session),
+    // and the answer to the press of prompt B.
+    expect(vi.mocked(h.adapters.teams.sendMessage).mock.calls.map(call => call[1])).toEqual([
+      SERVER_TEXT,
+      SERVER_TEXT,
+      NO_PENDING_REPLY,
+      'Approved. Processing...',
+    ])
+  })
+
+  it("the Teams pair built from the approval reader's handoff bodies has the vector's session fields and grouping", async () => {
+    const pair = theTeamsPair()
+    const target = pair.a.providerTarget
+    if (!target) throw new Error('the Teams pair has no providerTarget')
+    const errors = vi.spyOn(console, 'error')
+    const h = await harness({ extraChannels: vectorChannels(pair) })
+
+    // The root post raises prompt 1, its suffixed reply prompt 2.
+    const prompt1 = await triggerWaiting(
+      h,
+      () => h.reader.handleTeamsHandoff(teamsRootPostHandoff('run tool 1', target)),
+      'task-1',
+      'approval-1',
+      'teams-user-1'
+    )
+    await triggerWaiting(
+      h,
+      () => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('reply-1', 'run tool 2', target)),
+      'task-2',
+      'approval-2',
+      'teams-user-1'
+    )
+    const received = (messageId: string) => {
+      const messages = vi
+        .mocked(h.rpc.sendMessage)
+        .mock.calls.map(call => call[0] as Message)
+        .filter(msg => msg.messageId === messageId)
+      expect(messages).toHaveLength(1)
+      return messages[0]
+    }
+    // The root post is the vector's side b, the suffixed reply its side a.
+    expect(sessionFieldsOf(received('root-post-1'))).toStrictEqual(pair.b)
+    expect(sessionFieldsOf(received('reply-1'))).toStrictEqual(pair.a)
+
+    // The grouping: the vector puts the two in one session, so prompt 2
+    // retired prompt 1 and its button gets the miss reply.
+    expect(pair.sameSession).toBe(true)
+    const press1 = await deliverAndCollect(h, () =>
+      h.reader.handleTeamsHandoff(
+        teamsSuffixedReplyHandoff('press-1', approveButton(prompt1), target)
+      )
+    )
+    // Liveness witness: the press reached the handler, which answered it.
+    expect(press1.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    // No reply failed to go out, and every reply went through the Teams fake.
+    const errorLines = errors.mock.calls.map(call => call.map(String).join(' '))
+    expect(errorLines.filter(line => line.includes('"msg":"reply_send_failed"'))).toEqual([])
+    expect(vi.mocked(h.adapters.teams.sendMessage).mock.calls.map(call => call[1])).toEqual([
+      SERVER_TEXT,
+      SERVER_TEXT,
+      NO_PENDING_REPLY,
+    ])
+  })
 })
 
 // ── One mcp-host session per CommunicationChannel ──────────

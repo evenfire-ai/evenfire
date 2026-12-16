@@ -30,7 +30,7 @@ send to link your account.
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
    | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
-   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required) |
+   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`) |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
@@ -161,6 +161,7 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    build the app from it — **Create New App** → **From an app manifest** → pick
    the workspace → paste. It makes the app an agent app and sets the scopes,
    the six bot events and both Request URLs. Then **Install to Workspace** and collect the two credentials.
+   The manifest always requests `users:read.email`. For a workspace your company does not administer, delete that line from the manifest before you create the app: see [Workspaces your company does not administer](#workspaces-your-company-does-not-administer).
 6. Back in the still-open form, paste the **Slack signing secret** and the
    **Slack Bot User OAuth token** as write-only credentials. This writes a Secret
    in the `channels` namespace and points `spec.credentialsSecretRef` at it.
@@ -323,6 +324,12 @@ Workspace**, then re-check the bot token, since a reinstall can issue a new one.
 `files:read`. Add it under **OAuth & Permissions → Bot Token Scopes** (or
 re-apply the generated manifest), then **Settings → Install App → Reinstall to
 Workspace**, and re-check the bot token, since a reinstall can issue a new one.
+The generated manifest always contains `users:read.email`: in a workspace your
+company does not administer, add `files:read` under **OAuth & Permissions**
+instead, or delete the `users:read.email` line from the manifest before you save
+it, and check the result as
+[Workspaces your company does not administer](#workspaces-your-company-does-not-administer)
+describes.
 Until then text messages work and every shared file is reported to the user as
 not readable.
 
@@ -404,8 +411,13 @@ rejected by the CRD's `anyOf`. See the
 
 ## Turn on email linking
 
-Every Slack channel requires the `users:read.email` bot scope. With it, a
-message links its Slack sender to an Evenfire user, with no code, when both of
+Turn on email linking only in Slack workspaces that your company administers:
+it trusts the emails that the workspace reports (see the end of this section).
+For any other workspace, leave the `users:read.email` scope out, as described in
+[Workspaces your company does not administer](#workspaces-your-company-does-not-administer).
+
+Email linking requires the `users:read.email` bot scope. With it, a message
+links its Slack sender to an Evenfire user, with no code, when both of
 these hold:
 
 - the sender's Slack email equals the email of exactly one active Evenfire user;
@@ -446,7 +458,9 @@ Email linking trusts the email that Slack reports for the account. Whoever
 controls that email in your Slack workspace, its Owners and Admins, SCIM
 provisioning, or the SAML identity provider that manages its accounts, can
 link a Slack account to the Evenfire user with the same email. Guests, bots
-and deactivated accounts are never linked by email.
+and deactivated accounts are never linked by email. In a workspace that another
+company administers, its Owners and Admins can do so without being
+administrators of your Evenfire.
 
 A link persists until it is removed. Evenfire does not check the email again,
 so a link stays when the Slack email changes later. The person removes their
@@ -470,7 +484,7 @@ conversation after the list was loaded, **Remove** is refused and the list
 reloads; the link is then removed with the connection, as above. Retiring the
 user ends it as well.
 
-For each Slack app:
+For each Slack app of a workspace your company administers:
 
 1. Add `users:read.email`: re-apply the manifest from the channel's edit page,
    or add it under **OAuth & Permissions → Bot Token Scopes**.
@@ -480,9 +494,54 @@ For each Slack app:
 4. Check that **Features → App Home → Show Tabs → Messages Tab** is on, with
    "Allow users to send Slash commands and messages from the messages tab"
    ticked.
-5. Reload the channel's edit page: the error about `users:read.email` is gone.
+5. Reload the channel's edit page: the page shows no notice about `users:read.email`.
    Then send the app a test DM from a Slack account whose email is an Evenfire
    user's email, and check that the app answers.
+
+### Workspaces your company does not administer
+
+Leave `users:read.email` out of every Slack app that serves an Evenfire
+communication channel in such a workspace. The manifest that the Control UI
+generates always contains the scope, so delete the `users:read.email` line every
+time you paste that manifest: when you create an app, and when you re-apply the
+manifest later, for example to add `files:read`. An app installed without the
+scope links nobody by email, and each person links with a code
+([Confirm your Slack identity](#confirm-your-slack-identity)), which does not
+need the scope.
+
+An app that was installed or reinstalled with the scope keeps it. Removing the
+scope under **OAuth & Permissions → Bot Token Scopes** and reinstalling does not
+take it away: Slack adds scopes to a token on each installation and never
+removes one
+([Installing with OAuth](https://docs.slack.dev/authentication/installing-with-oauth)).
+To drop the scope, remove it from the app's configuration, uninstall the app
+from the workspace, which revokes its tokens, and install it again. Invite the
+app again to each channel it served if it is no longer a member
+(`/invite @YourApp`, the last step of [In the Control UI](#in-the-control-ui)).
+Then save the new bot token in every channel that used the old one.
+
+Check the edit page of every channel whose bot token belongs to that workspace.
+Each page must show the error that starts "This Slack app does not have the
+`users:read.email` permission". A page that shows no notice about the permission
+belongs to an app that holds the scope. The warning "Evenfire cannot verify the
+permission `users:read.email` for this Slack app right now." is not a pass: it
+also appears between the uninstall and the moment you save the new bot token.
+Save the token and reload the page.
+
+A link written while an app of the workspace held the scope stays active on
+every channel of that workspace that the user can use. For each link written by
+email, control-api logs `slack email link created` with the user (`userId`) and
+the workspace (`providerScopeId`), for as long as your logs are kept. Revoke
+each of those links in the Control UI, under **Users & Teams**, on the user's
+page, tab **Approval DMs**, with **Revoke**.
+
+A channel without the scope also behaves differently in these ways:
+
+- the edit page keeps showing the error about `users:read.email`;
+- a sender who is not linked gets "Messages and button clicks sent here are not
+  reaching the assistant right now.", which does not mention the code, so tell
+  people to link first;
+- a pending task of a user you retire is not ended through that channel.
 
 ### Before upgrading: Slack accounts linked to two users
 
@@ -882,7 +941,7 @@ you catch a wrong Request URL.
 | The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log). When the sender is not linked yet, check the email lookup too: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`      |
 | App answers only when tagged                                                                     | In a channel or group DM the app answers a message that mentions it, or a reply in a thread it follows alone. In a thread another of our apps also follows, or in a message that names another bot, mention the app.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Missing message events                                                                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Every file shared with the app is reported as not readable                                       | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Every file shared with the app is reported as not readable                                       | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token. In a workspace your company does not administer, delete the `users:read.email` line from the manifest first ([Workspaces your company does not administer](#workspaces-your-company-does-not-administer)) |
 | No progress shows in a thread; the answer arrives                                                | `channel-reader` logs `run_status_failed` with Slack's code in `code` (`missing_scope`); the app lacks `assistant:write`. Add the scope and reinstall the app (see the note on apps installed before v0.13.0 in [Create the Slack app, the long way](#create-the-slack-app-the-long-way)) |
 | `verify` never lands                                                                             | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Verification fails                                                                               | Code expired or already used; issue a new one from the Profile UI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
