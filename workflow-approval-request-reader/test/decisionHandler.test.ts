@@ -475,7 +475,7 @@ describe('decisionHandler', () => {
       is_ext_shared_channel: false,
       event_context: '4-fixture-event-context',
     }
-    const strip = { botUserId: 'UBOTID', stripLeadingMention: true }
+    const ownBot = { botUserId: 'UBOTID' }
 
     // Slack sends a post that mentions the app as `message` and as `app_mention`
     // with the same client_msg_id: both copies normalize to the same provider
@@ -491,7 +491,7 @@ describe('decisionHandler', () => {
       ...appMention,
       event: { ...appMention.event, type: 'message' },
     }
-    const command = normalizeSlackEventMessage(sameEnvelopeAsMessage, strip)
+    const command = normalizeSlackEventMessage(sameEnvelopeAsMessage, ownBot)
     expect(command?.providerEventId).toBe(mentionCommand?.providerEventId)
     expect(command).toMatchObject({
       medium: 'slack',
@@ -699,56 +699,56 @@ describe('decisionHandler', () => {
     const rows: Array<{
       name: string
       eventType: 'message' | 'app_mention'
-      stripLeadingMention: boolean
+      channel: 'C123' | 'D123'
       text: string
       content: string
     }> = [
       {
         name: 'app_mention led by a human mention',
         eventType: 'app_mention',
-        stripLeadingMention: false,
+        channel: 'C123',
         text: `${HUMAN} ${OWN} hi`,
         content: `${HUMAN} ${OWN} hi`,
       },
       {
         name: 'app_mention led by the own mention',
         eventType: 'app_mention',
-        stripLeadingMention: false,
+        channel: 'C123',
         text: `${OWN} hi`,
         content: 'hi',
       },
       {
         name: 'app_mention led by the own mention, then another bot',
         eventType: 'app_mention',
-        stripLeadingMention: false,
+        channel: 'C123',
         text: `${OWN} ${OTHER_BOT} hi`,
         content: `${OTHER_BOT} hi`,
       },
       {
         name: 'app_mention led by another bot, then the own mention',
         eventType: 'app_mention',
-        stripLeadingMention: false,
+        channel: 'C123',
         text: `${OTHER_BOT} ${OWN} hi`,
         content: `${OTHER_BOT} ${OWN} hi`,
       },
       {
-        name: 'accepted message led by the own mention',
+        name: 'channel message led by the own mention',
         eventType: 'message',
-        stripLeadingMention: true,
+        channel: 'C123',
         text: `${OWN} hi`,
         content: 'hi',
       },
       {
-        name: 'message led by another bot with the strip option',
+        name: 'channel message led by another bot',
         eventType: 'message',
-        stripLeadingMention: true,
+        channel: 'C123',
         text: `${OTHER_BOT} hi`,
         content: `${OTHER_BOT} hi`,
       },
       {
-        name: 'message without the strip option',
+        name: '1:1 DM message led by the own mention keeps it',
         eventType: 'message',
-        stripLeadingMention: false,
+        channel: 'D123',
         text: `${OWN} hi`,
         content: `${OWN} hi`,
       },
@@ -764,12 +764,12 @@ describe('decisionHandler', () => {
             event: {
               type: row.eventType,
               user: 'U123',
-              channel: 'C123',
+              channel: row.channel,
               text: row.text,
               ts: `1710000100.00000${ran}`,
             },
           },
-          { botUserId: 'UBOTA', stripLeadingMention: row.stripLeadingMention }
+          { botUserId: 'UBOTA' }
         )
         expect(result?.content, row.name).toBe(row.content)
         ran += 1
@@ -786,7 +786,7 @@ describe('decisionHandler', () => {
     const OTHER_LABELLED = '<@UOTHER|x>'
     const options = { botUserId: 'UBOTA' }
     let sequence = 0
-    const event = (eventType: 'message' | 'app_mention', text: string) => {
+    const event = (eventType: 'message' | 'app_mention', text: string, channel = 'C123') => {
       sequence += 1
       return {
         type: 'event_callback',
@@ -794,7 +794,7 @@ describe('decisionHandler', () => {
         event: {
           type: eventType,
           user: 'U123',
-          channel: 'C123',
+          channel,
           text,
           ts: `1710000400.${String(sequence).padStart(6, '0')}`,
         },
@@ -813,10 +813,11 @@ describe('decisionHandler', () => {
       expect(
         normalizeSlackEventMessage(event('message', `${OWN_LABELLED} verify 123456`), options)
       ).toBeNull()
-      // Witness: the message path reads a labelled mention that leads other text.
+      // Witness: the message path reads a labelled mention that leads other text, and
+      // strips it in a channel as the `app_mention` copy does.
       expect(
         normalizeSlackEventMessage(event('message', `${OWN_LABELLED} hi`), options)
-      ).toMatchObject({ content: `${OWN_LABELLED} hi` })
+      ).toMatchObject({ content: 'hi' })
     })
 
     it('a labelled mention of another bot before verify is neither an enrolment nor a message', () => {
@@ -833,52 +834,52 @@ describe('decisionHandler', () => {
       const rows: Array<{
         name: string
         eventType: 'message' | 'app_mention'
-        stripLeadingMention: boolean
+        channel: 'C123' | 'D123'
         text: string
         content: string
       }> = [
         {
           name: 'exact app_mention',
           eventType: 'app_mention',
-          stripLeadingMention: false,
+          channel: 'C123',
           text: `${OWN} hi`,
           content: 'hi',
         },
         {
           name: 'labelled app_mention',
           eventType: 'app_mention',
-          stripLeadingMention: false,
+          channel: 'C123',
           text: `${OWN_LABELLED} hi`,
           content: 'hi',
         },
         {
-          name: 'labelled accepted message',
+          name: 'labelled channel message',
           eventType: 'message',
-          stripLeadingMention: true,
+          channel: 'C123',
           text: `${OWN_LABELLED}  hi `,
           content: 'hi',
         },
         {
-          name: 'labelled message without the strip option',
+          name: 'labelled 1:1 DM message keeps the mention',
           eventType: 'message',
-          stripLeadingMention: false,
+          channel: 'D123',
           text: `${OWN_LABELLED} hi`,
           content: `${OWN_LABELLED} hi`,
         },
         {
           name: 'labelled mention of another bot',
           eventType: 'app_mention',
-          stripLeadingMention: false,
+          channel: 'C123',
           text: `${OTHER_LABELLED} hi`,
           content: `${OTHER_LABELLED} hi`,
         },
       ]
       let ran = 0
       for (const row of rows) {
-        const result = normalizeSlackEventMessage(event(row.eventType, row.text), {
-          ...options,
-          stripLeadingMention: row.stripLeadingMention,
-        })
+        const result = normalizeSlackEventMessage(
+          event(row.eventType, row.text, row.channel),
+          options
+        )
         expect(result?.content, row.name).toBe(row.content)
         ran += 1
       }
@@ -917,7 +918,7 @@ describe('Slack bot mention strip: the leading mention only (#1699)', () => {
     }
   }
 
-  const STRIP = { botUserId: 'UBOTID', stripLeadingMention: true }
+  const OWN_BOT = { botUserId: 'UBOTID' }
 
   // The #1699 rule removes the bot's leading mention only; a mention later in the
   // text stays in the content. Indentation and inner whitespace are kept.
@@ -935,21 +936,23 @@ describe('Slack bot mention strip: the leading mention only (#1699)', () => {
     ['R211', 'hi<@UBOTID>there', 'hi<@UBOTID>there'],
     ['R212', 'fix <@UBOTID>\nnext', 'fix <@UBOTID>\nnext'],
   ])('%s removes only the leading bot mention from %j', (_row, text, expected) => {
-    expect(normalizeSlackEventMessage(slackPayload('message', 'C123', text), STRIP)).toMatchObject({
+    expect(
+      normalizeSlackEventMessage(slackPayload('message', 'C123', text), OWN_BOT)
+    ).toMatchObject({
       content: expected,
     })
   })
 
   it('R201 gives no command for a post whose text is only the bot mention', () => {
     expect(
-      normalizeSlackEventMessage(slackPayload('app_mention', 'C123', '<@UBOTID>'), STRIP)
+      normalizeSlackEventMessage(slackPayload('app_mention', 'C123', '<@UBOTID>'), OWN_BOT)
     ).toBeNull()
     expect(
-      normalizeSlackEventMessage(slackPayload('message', 'C123', '<@UBOTID>'), STRIP)
+      normalizeSlackEventMessage(slackPayload('message', 'C123', '<@UBOTID>'), OWN_BOT)
     ).toBeNull()
     // The same payload with text after the mention still produces a command.
     expect(
-      normalizeSlackEventMessage(slackPayload('message', 'C123', '<@UBOTID> hello'), STRIP)
+      normalizeSlackEventMessage(slackPayload('message', 'C123', '<@UBOTID> hello'), OWN_BOT)
     ).toMatchObject({ content: 'hello' })
   })
 
@@ -966,7 +969,7 @@ describe('Slack bot mention strip: the leading mention only (#1699)', () => {
   it('S203 strips a mention before a 200_000-blank run in linear time and keeps the run', () => {
     const text = '<@UBOTID> a' + ' '.repeat(200_000) + 'b'
     const started = performance.now()
-    const message = normalizeSlackEventMessage(slackPayload('message', 'C123', text), STRIP)
+    const message = normalizeSlackEventMessage(slackPayload('message', 'C123', text), OWN_BOT)
     const elapsedMs = performance.now() - started
     // Measured figure for the evidence log (G2-X200-cost records both variants).
     console.info(`S203 elapsed ${elapsedMs.toFixed(1)} ms`)

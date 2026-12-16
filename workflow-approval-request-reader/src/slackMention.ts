@@ -65,13 +65,6 @@ export function ownMentionLengthAt(text: string, index: number, botUserId: strin
   return ownMentionLengthWith(text, index, `<@${botUserId}`, labelCloseCursor(text))
 }
 
-/** True when `text` starts with the bot's mention, followed by whitespace or the end. */
-export function startsWithOwnMention(text: string, botUserId: string): boolean {
-  const length = ownMentionLengthAt(text, 0, botUserId)
-  if (length === 0) return false
-  return text.length === length || /\s/.test(text.charAt(length))
-}
-
 /** `text` without a leading mention of the bot, untrimmed; `text` itself when it has none. */
 export function withoutLeadingOwnMention(text: string, botUserId: string): string {
   const length = ownMentionLengthAt(text, 0, botUserId)

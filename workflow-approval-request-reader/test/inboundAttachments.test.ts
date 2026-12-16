@@ -1623,7 +1623,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000001',
         },
       },
-      { botUserId: 'UBOTID', stripLeadingMention: true }
+      { botUserId: 'UBOTID' }
     )
     expect(normalizedMentionOnly).toBeNull()
     const normalizedMentionOnlyMessage = normalizeSlackEventMessage(
@@ -1640,7 +1640,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000003',
         },
       },
-      { botUserId: 'UBOTID', stripLeadingMention: true }
+      { botUserId: 'UBOTID' }
     )
     expect(normalizedMentionOnlyMessage).toBeNull()
     const normalizedEmptyMessage = normalizeSlackEventMessage(

@@ -58,7 +58,6 @@ describe('Slack shared messages', () => {
     expect(
       normalizeSlackEventMessage(CAPTURE_A_SHARE_COMMENT_MESSAGE, {
         botUserId: SHARE_CAPTURE_BOT_A_USER_ID,
-        stripLeadingMention: true,
       })?.content
     ).toBe(`revisa esto\n\n${FORWARDED_ORIGINAL}`)
     // App B is not mentioned; its message keeps the comment as typed.
@@ -168,7 +167,6 @@ describe('empty shares', () => {
     expect(
       normalizeSlackEventMessage(withShares(CAPTURE_A_SHARE_COMMENT_MESSAGE, [EMPTY_SHARE]), {
         ...OPTIONS,
-        stripLeadingMention: true,
       })?.content
     ).toBe('revisa esto')
     // `app_mention` column.

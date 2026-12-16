@@ -1,21 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
-import {
-  mentionsOwnBot,
-  scanSlackMentions,
-  startsWithOwnMention,
-  withoutLeadingOwnMention,
-} from '../src/slackMention.js'
+import { mentionsOwnBot, scanSlackMentions, withoutLeadingOwnMention } from '../src/slackMention.js'
 
 /**
  * The shared table of Slack mention cases, plain data read by both packages: control-api's
  * `test/slackMentionParser.test.ts` runs the same file against its copy of
  * `scanSlackMentions`, so both copies give the same mentioned ids and the same "mentions
  * the bot" verdict per case. The reader also asserts its own-mention functions on the
- * same columns, and on two columns only it reads:
+ * same columns, and on one column only it reads:
  *
- * - `startsWithBotMention`: the text starts with a mention of the bot, then whitespace or
- *   the end.
  * - `withoutLeadingBotMention`: the text with a leading mention of the bot removed,
  *   untrimmed; the text itself when it has none.
  *
@@ -30,7 +23,6 @@ type SlackMentionCase = {
   botUserId: string
   mentionedUserIds: string[]
   mentionsBot: boolean
-  startsWithBotMention: boolean
   withoutLeadingBotMention: string
 }
 
@@ -61,9 +53,6 @@ describe('the reader Slack mention parser against the shared mention table', () 
         otherIds: testCase.mentionedUserIds.filter(id => id !== testCase.botUserId),
       })
       expect(mentionsOwnBot(testCase.text, testCase.botUserId)).toBe(testCase.mentionsBot)
-      expect(startsWithOwnMention(testCase.text, testCase.botUserId)).toBe(
-        testCase.startsWithBotMention
-      )
       expect(withoutLeadingOwnMention(testCase.text, testCase.botUserId)).toBe(
         testCase.withoutLeadingBotMention
       )

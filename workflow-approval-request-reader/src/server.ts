@@ -51,12 +51,7 @@ import {
   submitMcpHostEnrollment,
 } from './mcpHostClient.js'
 import { slackEditCheck, slackEventFields, slackEventIsInThread } from './slackEventFields.js'
-import {
-  mentionsOwnBot,
-  scanSlackMentions,
-  startsWithOwnMention,
-  withoutOwnMentions,
-} from './slackMention.js'
+import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMention.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
@@ -350,16 +345,6 @@ function isSlackBlockActions(payload: unknown): boolean {
   return asString(asRecord(payload).type) === 'block_actions'
 }
 
-/**
- * True when the message text starts with the target's own mention (`<@ID>` or
- * `<@ID|label>`), then whitespace or the end. Every reader of the message text in this
- * file goes through the edit accessor (`slackEventFields`), so an edit is read by its
- * edited text.
- */
-function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
-  return startsWithOwnMention(slackEventFields(payload).text, botUserId)
-}
-
 const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
   /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -435,26 +420,6 @@ function slackCanUseEvent(
   if (channelId.startsWith('D')) return true
   if (slackEventMentionsTargetBot(payload, botUserId)) return true
   return slackEventIsInThread(fields) && threadState === 'sole'
-}
-
-/**
- * True when the target's leading mention is stripped from the content handed off: a
- * `message` copy outside a one-to-one DM that starts with the mention and is not a text
- * approval command (a command's content is its command text). The `app_mention` copy
- * is always stripped (`slackMessageContent`).
- */
-function slackMessageShouldStripAcceptedMention(
-  botUserId: string,
-  payload: unknown,
-  channelId?: string | null
-): boolean {
-  return (
-    !!channelId &&
-    !channelId.startsWith('D') &&
-    slackEventFields(payload).type === 'message' &&
-    !slackEventIsInlineApprovalCommand(payload, botUserId) &&
-    slackEventStartsWithMention(payload, botUserId)
-  )
 }
 
 /**
@@ -1271,19 +1236,11 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
+            // A text approval command is handed off as its command text; every other
+            // message with the content `normalizeSlackEventMessage` built.
             const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
               ? { ...message, content: slackCommandText(payload, botUserId) }
-              : slackMessageShouldStripAcceptedMention(
-                    botUserId,
-                    payload,
-                    message.providerChannelId
-                  )
-                ? normalizeSlackEventMessage(payload, { botUserId, stripLeadingMention: true })
-                : message
-            if (!handoffMessage) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+              : message
             if (slackRateLimited(slackRetryNum)) return
             await handoffSlackMessage(
               handoffMessage,

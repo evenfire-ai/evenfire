@@ -505,6 +505,104 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     }
   })
 
+  // R22.1 to R22.16: in a channel or a group DM, Slack sends a `message` and an
+  // `app_mention` copy of one post that mentions the bot, and both hand off the same
+  // content. A 1:1 DM gets only the `message` copy, whose content keeps the mention.
+  it('both copies hand off the same content', { timeout: 30_000 }, async () => {
+    const target = slackTarget('slack:joint-copies', 'slack-joint-copies', true)
+    const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
+    const bot = mention(BOT_A_USER_ID)
+    const groupDm = 'G0GROUPDM01'
+    const oneToOneDm = 'D0DIRECT001'
+    const contentOf = (providerEventId: string): unknown[] =>
+      joint.received
+        .filter(item => item.request.providerEventId === providerEventId)
+        .map(item => (item.request as { content?: unknown }).content)
+    try {
+      const bothCopies: ReadonlyArray<
+        readonly [row: string, text: string, content: string, channel?: string, threadTs?: string]
+      > = [
+        ['R22.1', `${bot} hi`, 'hi'],
+        ['R22.2', `${bot}, please check`, ', please check'],
+        ['R22.3', `${bot}status`, 'status'],
+        ['R22.4', `<@${BOT_A_USER_ID}|bot-a> hi`, 'hi'],
+        ['R22.5', `hi ${bot}`, `hi ${bot}`],
+        ['R22.6', `${mention('U0PERSON001')} ${bot} hi`, `${mention('U0PERSON001')} ${bot} hi`],
+        ['R22.8', `${bot} /approve`, '/approve'],
+        ['R22.11', `${bot}, please check`, ', please check', undefined, '1810100000.000100'],
+        ['R22.14', `  ${bot} hi`, 'hi'],
+        ['R22.2, group DM', `${bot}, please check`, ', please check', groupDm],
+        ['R22.3, group DM', `${bot}status`, 'status', groupDm],
+      ]
+      const oneCopy: ReadonlyArray<readonly [row: string, text: string, content: string]> = [
+        ['R22.9', `${bot} hi`, `${bot} hi`],
+        ['R22.10', bot, bot],
+        ['R22.16', `${bot} approval-mode manual`, `${bot} approval-mode manual`],
+      ]
+
+      const expected: Array<[string, string, unknown[]]> = []
+      for (const [row, text, content, channel, threadTs] of bothCopies) {
+        const ts = nextTs()
+        const copy = (eventType: 'message' | 'app_mention') =>
+          slackHumanEvent({ eventType, text, ts, channel, threadTs })
+        const message = copy('message')
+        const appMention = copy('app_mention')
+        expect(messageEventId(appMention)).toBe(messageEventId(message))
+        expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
+        expect(await joint.deliver(target.targetId, appMention)).toEqual(ACCEPTED)
+        expect(appMention.event_id).not.toBe(message.event_id)
+        expected.push([row, messageEventId(message), [content, content]])
+      }
+      for (const [row, text, content] of oneCopy) {
+        const message = slackHumanEvent({
+          eventType: 'message',
+          text,
+          ts: nextTs(),
+          channel: oneToOneDm,
+        })
+        expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
+        expected.push([row, messageEventId(message), [content]])
+      }
+      await joint.channelReader.flushConversationQueues()
+
+      // Liveness witness: two hand-offs per channel row and one per 1:1 DM row reached
+      // channel-reader.
+      expect(joint.received).toHaveLength(bothCopies.length * 2 + oneCopy.length)
+      expect(expected.map(([row, id]) => [row, contentOf(id)])).toEqual(
+        expected.map(([row, , contents]) => [row, contents])
+      )
+    } finally {
+      await joint.close()
+    }
+  })
+
+  // R22.7: a post that is only the mention, in a channel: both copies are refused, and the
+  // same fake hands off R22.1, so the refusal is the reader's.
+  it('a post that is only the mention is refused in both copies', { timeout: 20_000 }, async () => {
+    const target = slackTarget('slack:joint-only-mention', 'slack-joint-only-mention', true)
+    const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
+    try {
+      const only = slackHumanEvent({
+        eventType: 'message',
+        text: mention(BOT_A_USER_ID),
+        ts: nextTs(),
+      })
+      const onlyCopy = twinEnvelope(only, 'app_mention')
+      expect(await joint.deliver(target.targetId, only)).toEqual(IGNORED)
+      expect(await joint.deliver(target.targetId, onlyCopy)).toEqual(IGNORED)
+      const hi = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} hi`,
+        ts: nextTs(),
+      })
+      expect(await joint.deliver(target.targetId, hi)).toEqual(ACCEPTED)
+      await joint.channelReader.flushConversationQueues()
+      expect(joint.received.map(item => item.request.providerEventId)).toEqual([messageEventId(hi)])
+    } finally {
+      await joint.close()
+    }
+  })
+
   // S15, reader half (R40, R41, LV-5): a post that is only the mention opens the thread
   // (`opensThread: true`) and is not handed off; once control-api answers that the bot
   // follows the thread alone, an unmentioned reply in it is handed off.
