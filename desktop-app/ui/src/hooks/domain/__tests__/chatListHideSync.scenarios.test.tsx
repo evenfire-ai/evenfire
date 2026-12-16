@@ -155,6 +155,10 @@ describe('the order of a deletion: mask, hide, then the ownership guard', () => 
       await outcome
     })
     await settle()
+    // The deletion still landed, for user-1: without this the lists below
+    // would show `x` also when the delete never went through.
+    await expect(outcome).resolves.toBe('deleted')
+    expect(await tombstoneOf('x')).toMatchObject({ chatId: 'x', authorityScope: USER })
     // user-2's catalog lists a chat with the same key: it is not user-1's deletion.
     view.rerender({ currentUserId: 'user-2', agentNames: [A, 'agent-b'] })
     await settle(50)
