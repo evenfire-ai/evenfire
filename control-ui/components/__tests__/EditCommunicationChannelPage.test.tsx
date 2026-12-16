@@ -2704,9 +2704,8 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
   /** The two 500 bodies of control-api's error handler (`control-api/src/http/errorHandler.ts`,
    *  unhandled error): production sends no `message`, other environments send the
-   *  error's message. No control-api producer on this route ends a 5xx text with a
-   *  period, so the second body's `message` is the status text with one added, to
-   *  pin the single period before "Retry Save". */
+   *  error's message. The second body's `message` is synthetic: the status text
+   *  with a final period, to pin the single period before "Retry Save". */
   const SERVER_ERROR_BODIES: [string, Record<string, unknown>][] = [
     ['production body', { error: 'Internal Server Error', correlationId: 'fixture-correlation' }],
     [

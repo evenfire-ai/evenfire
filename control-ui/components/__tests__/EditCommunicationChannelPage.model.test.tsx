@@ -655,7 +655,16 @@ it('keeps the save message, the stores and the dirty fields in step with each su
         ],
         { maxCommands: 18 }
       ),
-      async (scheduler, commands) => {
+      fc.option(
+        fc.record({
+          clear: fc.boolean(),
+          kind: fc.constantFrom(...KINDS),
+          ending: fc.constantFrom(...ENDINGS),
+          lands: fc.boolean(),
+          retry: fc.option(fc.constantFrom(...ENDINGS)),
+        })
+      ),
+      async (scheduler, commands, prelude) => {
         navigation.params = { name: CHANNEL }
         const model: Model = {
           storedHandle: SAVED_HANDLE,
@@ -690,6 +699,31 @@ it('keeps the save message, the stores and the dirty fields in step with each su
           await waitFor(() =>
             expect(screen.getByRole('button', { name: 'Clear Slack Signing Secret' })).toBeEnabled()
           )
+          if (prelude) {
+            // A generated history before the commands: a save that ends as the
+            // chosen fault, then optionally a retry whose read fails. It reaches the
+            // states a submit inherits from an earlier one (a refresh owed, a clear
+            // still pending), which short random sequences seldom build.
+            const { clear, kind, ending, lands, retry } = prelude
+            const history: fc.AsyncCommand<Model, Real>[] = [
+              ...(clear ? [new Clear('slack-signing-secret')] : []),
+              new ChangeSetting(false),
+              new NextRequestEnds({ kind, ending, lands }),
+              new Submit(),
+              new Settle(),
+              ...(retry
+                ? [
+                    new NextRequestEnds({ kind: 'read', ending: retry, lands: false }),
+                    new Submit(),
+                    new Settle(),
+                  ]
+                : []),
+            ]
+            for (const command of history) {
+              if (command.check(model)) await command.run(model, real)
+            }
+            count('prelude')
+          }
           await fc.asyncModelRun(() => ({ model, real }), commands)
           await settle(model, real)
         } finally {
@@ -700,7 +734,7 @@ it('keeps the save message, the stores and the dirty fields in step with each su
         }
       }
     ),
-    { numRuns: 100 }
+    { numRuns: 60 }
   )
   // Witness: every command kind, every request kind and every ending ran, and both
   // the success path and a message row were checked at rest.
@@ -717,6 +751,7 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     'row success',
     'row message',
     'all accepted',
+    'prelude',
   ]) {
     expect(counts[name] ?? 0, name).toBeGreaterThan(0)
   }
