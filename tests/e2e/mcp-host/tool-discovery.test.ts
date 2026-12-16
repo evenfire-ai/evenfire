@@ -150,6 +150,7 @@ beforeAll(async () => {
       name: SERVER_NAME,
       envSecretName: SECRET_NAME,
       keys: [{ secretKey: 'api-key', envVar: ROTATION_CREDENTIAL_ENV_VAR }],
+      description: 'tool-discovery E2E fixture (tests/e2e/mcp-host/tool-discovery.test.ts)',
     })
   )
 
