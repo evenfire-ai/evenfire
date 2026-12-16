@@ -13,6 +13,7 @@ const ACTION_NOUN: Record<GfsResourceActionId, string> = {
   share: 'Share',
   'copy-content': 'Copy content',
   preview: 'Preview',
+  edit: 'Edit',
   download: 'Download',
   'download-zip': 'Download as zip',
   replace: 'Replace file',

@@ -166,9 +166,8 @@ describe('WorkflowsPage', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  // H2: while the Trigger modal is open, every row's Trigger button is disabled.
-  // ConfirmDialog has no focus trap, so a keyboard user could otherwise tab to
-  // another row and activate it, resetting the modal's global selection state.
+  // H2: while the Trigger modal is open, every row's Trigger button is disabled
+  // so another row cannot reset the modal's global selection state.
   it('disables every row Trigger button while the Trigger modal is open', async () => {
     const WF_A = { ...WORKFLOW, name: 'recipe-a' }
     const WF_B = { ...WORKFLOW, name: 'recipe-b' }
