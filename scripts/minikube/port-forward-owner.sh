@@ -139,12 +139,13 @@ pf_owner_validate_termination_policy() {
 
 pf_owner_validate_exec_wait() {
   local attempts="$1" delay="$2"
-  [[ "${attempts}" =~ ^[1-9][0-9]*$ ]] ||
-    pf_owner_error "kubectl exec-wait attempts must be a positive integer: ${attempts:-<empty>}" || return 1
+  # Same caps as pf_owner_validate_termination_policy: at most 200 reads, 1 s apart.
+  [[ "${attempts}" =~ ^[1-9][0-9]*$ ]] && (( 10#${attempts} <= 200 )) ||
+    pf_owner_error "kubectl exec-wait attempts must be an integer from 1 to 200: ${attempts:-<empty>}" || return 1
   [[ "${delay}" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
-    pf_owner_error "kubectl exec-wait delay must be a positive decimal number of seconds: ${delay:-<empty>}" || return 1
-  awk -v delay="${delay}" 'BEGIN { exit !(delay > 0) }' ||
-    pf_owner_error "kubectl exec-wait delay must be a positive decimal number of seconds: ${delay}" || return 1
+    pf_owner_error "kubectl exec-wait delay must be a number of seconds above 0 and at most 1: ${delay:-<empty>}" || return 1
+  awk -v delay="${delay}" 'BEGIN { exit !(delay > 0 && delay <= 1) }' ||
+    pf_owner_error "kubectl exec-wait delay must be a number of seconds above 0 and at most 1: ${delay}" || return 1
 }
 
 # A PID taken from `$!` names the forked shell until it calls execve: ps(1) can

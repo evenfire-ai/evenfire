@@ -409,10 +409,11 @@ expect_exec_counts 'dead before exec' 3 1 1
 pass 'a child that exits before execve fails at once'
 
 # The exec-wait policy fails loud before any wait round.
-for policy in 'PF_OWNER_EXEC_ATTEMPTS=0' 'PF_OWNER_EXEC_ATTEMPTS=abc' 'PF_OWNER_EXEC_DELAY=-1'; do
+for policy in 'PF_OWNER_EXEC_ATTEMPTS=0' 'PF_OWNER_EXEC_ATTEMPTS=abc' 'PF_OWNER_EXEC_ATTEMPTS=201' \
+  'PF_OWNER_EXEC_DELAY=-1' 'PF_OWNER_EXEC_DELAY=0' 'PF_OWNER_EXEC_DELAY=1.5'; do
   case "${policy}" in
-    PF_OWNER_EXEC_ATTEMPTS=*) policy_message='kubectl exec-wait attempts must be a positive integer' ;;
-    *) policy_message='kubectl exec-wait delay must be a positive decimal number of seconds' ;;
+    PF_OWNER_EXEC_ATTEMPTS=*) policy_message='kubectl exec-wait attempts must be an integer from 1 to 200' ;;
+    *) policy_message='kubectl exec-wait delay must be a number of seconds above 0 and at most 1' ;;
   esac
   reset_exec_fixture live "${EXACT_COMMAND}"
   (
