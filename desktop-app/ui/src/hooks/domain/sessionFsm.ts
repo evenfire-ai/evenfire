@@ -5,6 +5,7 @@ import type {
   CatalogSessionItem,
   PendingApprovalLite as RpcPendingApprovalLite,
   SessionLifecycleState,
+  SessionMessagesResult,
   SessionTokensLite,
 } from '../../../../src/types'
 
@@ -125,6 +126,12 @@ export type SessionFsmEvent =
       tokens?: SessionTokensLite
       /** The epoch captured when the reconcile fetch STARTED (R2). */
       snapshotEpoch?: number
+      /**
+       * Set only by `settleIdleSnapshot`, when the Host itself answered `idle`.
+       * The reconcile also settles as idle a live answer without a task, or one
+       * without a state, and those must not lower a catalog badge.
+       */
+      hostSaidIdle?: boolean
     }
   | { type: 'APPROVAL_DECIDED'; taskId: string; requestId: string; decision: 'approve' | 'deny' }
   | { type: 'APPROVAL_DECISION_FAILED'; taskId: string; requestId: string }
@@ -541,10 +548,26 @@ function reduceLocalEvent(
         state.phase === 'processing' ||
         state.phase === 'sending' ||
         state.phase === 'awaiting_approval'
-      // Parity with mergeSeededSessionStates: an idle/parity snapshot never
-      // downgrades a live in-flight phase (the snapshot may predate the send).
       if (liveInFlight && !snapLive) {
-        return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
+        // A catalog badge was never live on this device: only the catalog, which
+        // lags on purpose, raised it. A read of the Host that started after the
+        // page and before any send outranks it, also downwards. Any other answer
+        // is dropped without handing the entry to `local`, so a resume does not
+        // wake its Host for it. The reconcile still seals the clock, so only a
+        // page issued past the outbox grace corrects it.
+        if (state.source === 'catalog') {
+          if (event.snapshotEpoch !== state.epoch || event.hostSaidIdle !== true) {
+            return {
+              state: state.syncing ? { ...state, syncing: false } : state,
+              effects: [],
+              discarded: true,
+            }
+          }
+        } else {
+          // Parity with mergeSeededSessionStates: an idle/parity snapshot never
+          // downgrades a live in-flight phase (the snapshot may predate the send).
+          return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
+        }
       }
       const next: SessionFsmState = {
         ...state,
@@ -726,6 +749,24 @@ export interface SessionFsmStore {
    * catalog floor to the last sequence issued.
    */
   reset(): void
+}
+
+/**
+ * The `SERVER_SNAPSHOT` the reconcile's idle branch dispatches. That branch
+ * settles every answer that is not live with a task, so the mark records
+ * whether the Host itself said `idle`.
+ */
+export function settleIdleSnapshot(
+  resp: Pick<SessionMessagesResult, 'state' | 'tokens'>,
+  snapshotEpoch: number
+): Extract<SessionFsmEvent, { type: 'SERVER_SNAPSHOT' }> {
+  return {
+    type: 'SERVER_SNAPSHOT',
+    state: 'idle',
+    tokens: resp.tokens,
+    snapshotEpoch,
+    hostSaidIdle: resp.state === 'idle',
+  }
 }
 
 /**

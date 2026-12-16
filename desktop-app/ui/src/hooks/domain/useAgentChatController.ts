@@ -137,6 +137,7 @@ import {
   type SessionStateProjection,
   createSessionFsmStore,
   projectSessionState,
+  settleIdleSnapshot,
 } from './sessionFsm'
 import {
   mapTrackerStatusToProgress,
@@ -2745,12 +2746,7 @@ export function useAgentChatController({
 
   const reconcileSettleIdle = useCallback<ReconcileChatDeps['settleIdle']>(
     async (chatKey, resp, snapshotEpoch, taskIdHint, stillRelevant) => {
-      fsm.dispatch(chatKey, {
-        type: 'SERVER_SNAPSHOT',
-        state: 'idle',
-        tokens: resp.tokens,
-        snapshotEpoch,
-      })
+      fsm.dispatch(chatKey, settleIdleSnapshot(resp, snapshotEpoch))
       const { agentRef, chatId } = parseTaskKey(chatKey)
       // Zombie-ack (epoch-anchored — correction > healing): the server reports
       // idle, so any residual tracker entry is a zombie (a stream-loss reconcile
