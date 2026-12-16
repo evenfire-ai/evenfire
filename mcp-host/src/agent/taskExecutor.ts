@@ -3289,7 +3289,7 @@ export class TaskExecutor {
               timeoutSignal: signals.timeoutSignal,
               safety,
               metrics: {
-                mode: this.helperMetricsMode(),
+                mode: () => this.helperMetricsMode(),
                 surface: helperSurface(this.task.sourceMessage?.channelType),
               },
             },

@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import { createRequire } from 'node:module'
 import * as path from 'node:path'
+import { register } from 'prom-client'
 import { config as appConfig } from '../../config'
 import type { ApprovalMode } from '../../core/approval/approvalMode'
 import { PressureContextManager } from '../../core/extensions/contextManager'
@@ -282,6 +283,20 @@ function vertexSpilloverRounds(marker: string): {
     ],
     readResult: () => readResult,
   }
+}
+
+/** Sum of one metric's series that carry every given label; 0 before it exists. */
+async function metricValue(name: string, labels: Record<string, string>): Promise<number> {
+  const metric = register.getSingleMetric(name)
+  if (!metric) return 0
+  const { values } = await (
+    metric as unknown as {
+      get(): Promise<{ values: Array<{ value: number; labels: Record<string, string> }> }>
+    }
+  ).get()
+  return values
+    .filter(v => Object.entries(labels).every(([k, val]) => v.labels[k] === val))
+    .reduce((sum, v) => sum + v.value, 0)
 }
 
 /** Spillover entries of one loop: two refs, each holding its own round's output. */
@@ -646,7 +661,18 @@ describe('helper sub-agents stage 1', () => {
     })
   })
 
-  it('[4] ceiling lowered mid-helper reaches the next helper call; chat allow_all→auto withholds the next connector call', async () => {
+  it('[4] ceiling lowered mid-helper reaches the next helper call; chat allow_all→auto withholds the next connector call; each withhold is counted under mode auto, not allow_all', async () => {
+    // The process-wide registry is shared with other tests: read deltas.
+    const withheld = (mode: ApprovalMode) =>
+      metricValue('clerum_mcp_host_helper_needs_approval_total', {
+        mode,
+        surface: 'desktop',
+        reason: 'approval_required',
+      })
+    const counts = async () => ({
+      auto: await withheld('auto'),
+      allow_all: await withheld('allow_all'),
+    })
     let lower: (() => void) | undefined
     harness = createSubAgentHarness({
       channelType: 'rpc',
@@ -686,7 +712,9 @@ describe('helper sub-agents stage 1', () => {
       lower = undefined
       harness!.setCeiling('auto')
     }
+    const beforeCeiling = await counts()
     await harness.runTurn()
+    const afterCeiling = await counts()
     expect(harness.toolSpy('jira__search').calls.map(c => c.args)).toEqual([{ query: 'first' }])
     expect(harness.spawnResult().results[0].needs_approval).toEqual([
       { tool: 'jira__search', arguments: { query: 'second' }, reason: 'approval_required' },
@@ -698,7 +726,9 @@ describe('helper sub-agents stage 1', () => {
       lower = undefined
       harness!.setChatMode('auto')
     }
+    const beforeChat = await counts()
     await harness.runTurn()
+    const afterChat = await counts()
     expect(harness.toolSpy('jira__search').calls.map(c => c.args)).toEqual([
       { query: 'first' },
       { query: 'one' },
@@ -706,6 +736,20 @@ describe('helper sub-agents stage 1', () => {
     expect(harness.spawnResult().results[0].needs_approval).toEqual([
       { tool: 'jira__search', arguments: { query: 'two' }, reason: 'approval_required' },
     ])
+
+    // Each withheld call is counted under the mode in force when it was
+    // withheld (auto), not the mode when its helper started (allow_all).
+    // Both halves are compared at once, so each one shows in a failure.
+    expect({
+      ceiling: {
+        auto: afterCeiling.auto - beforeCeiling.auto,
+        allow_all: afterCeiling.allow_all - beforeCeiling.allow_all,
+      },
+      chat: {
+        auto: afterChat.auto - beforeChat.auto,
+        allow_all: afterChat.allow_all - beforeChat.allow_all,
+      },
+    }).toEqual({ ceiling: { auto: 1, allow_all: 0 }, chat: { auto: 1, allow_all: 0 } })
   })
 
   it('[5] whole-shell grant honoured; ceiling lowered+restored during a helper model call → next helper shell call classified; container add/set spies see no helper call', async () => {

@@ -1275,7 +1275,7 @@ describe('per-task budget at the helper model gate', () => {
           signal: loop.config.abortSignal!,
           timeoutSignal: new AbortController().signal,
           safety: built.ctx.safety,
-          metrics: { mode: 'manual', surface: 'desktop' },
+          metrics: { mode: () => 'manual', surface: 'desktop' },
         },
         loop
       )

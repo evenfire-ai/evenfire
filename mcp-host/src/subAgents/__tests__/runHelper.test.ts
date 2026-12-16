@@ -116,7 +116,7 @@ function input(over: Partial<HelperRunInput> = {}): HelperRunInput {
     signal: new AbortController().signal,
     timeoutSignal: new AbortController().signal,
     safety: new BasicSafety(),
-    metrics: { mode: 'manual', surface: 'slack' },
+    metrics: { mode: () => 'manual', surface: 'slack' },
     ...over,
   }
 }
@@ -473,7 +473,7 @@ describe('runHelper telemetry', () => {
       cards: { github__list_issues: {} },
       results: [toolCalls(call('c1', 'github__list_issues')), text('end')],
     })
-    await runHelper(input({ metrics: { mode: 'auto', surface: 'teams' } }), loop)
+    await runHelper(input({ metrics: { mode: () => 'auto', surface: 'teams' } }), loop)
     expect(await metricValue('clerum_mcp_host_helpers_total', { status: 'completed' })).toBe(
       beforeCompleted + 1
     )

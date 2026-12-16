@@ -50,7 +50,11 @@ export interface HelperRunInput {
   /** Aborts when the helper's own running time is over. */
   timeoutSignal: AbortSignal
   safety: Safety
-  metrics: { mode: ApprovalMode; surface: HelperSurface }
+  /**
+   * Metric labels. `mode` is read at each withheld call, so the label is the
+   * approval mode in force then, not the mode when the helper started.
+   */
+  metrics: { mode: () => ApprovalMode; surface: HelperSurface }
   /** Id used in logs. Defaults to the label. */
   helperKey?: string
 }
@@ -272,7 +276,11 @@ function withhold(
   const key = `${approval.tool_name}\u0000${JSON.stringify(approval.parameters ?? {})}`
   if (seen.has(key)) return text
   seen.add(key)
-  helperNeedsApprovalTotal.inc({ mode: input.metrics.mode, surface: input.metrics.surface, reason })
+  helperNeedsApprovalTotal.inc({
+    mode: input.metrics.mode(),
+    surface: input.metrics.surface,
+    reason,
+  })
   if (entries.length >= HANDBACK_MAX_ENTRIES) {
     countOmitted()
     return text
