@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useState } from 'react'
-import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
+import { DataTable, RowActionMenu, TableStateRow, TableViewport } from '@clerum/frontend-components'
 import {
   type ExternalChannelIdentityWithoutConversation,
   type WorkflowApprovalMediumAccount,
@@ -184,26 +184,13 @@ export function UserApprovalMediumsPanel({
             </thead>
             <tbody>
               {loading ? (
-                [1, 2].map(row => (
-                  <tr key={row}>
-                    <td>
-                      <div className="cu-skeleton cu-skeleton--cell" style={{ width: '6rem' }} />
-                    </td>
-                    <td>
-                      <div className="cu-skeleton cu-skeleton--cell" style={{ width: '10rem' }} />
-                    </td>
-                    <td>
-                      <div className="cu-skeleton cu-skeleton--cell" style={{ width: '6rem' }} />
-                    </td>
-                    <td></td>
-                  </tr>
-                ))
+                <TableStateRow
+                  colSpan={4}
+                  kind="loading"
+                  message="Loading identities without a conversation…"
+                />
               ) : identities.length === 0 ? (
-                <tr>
-                  <td colSpan={4}>
-                    <div className="cu-empty">No identities without a conversation.</div>
-                  </td>
-                </tr>
+                <TableStateRow colSpan={4} message="No identities without a conversation." />
               ) : (
                 identities.map(identity => (
                   <tr key={identity.id}>
