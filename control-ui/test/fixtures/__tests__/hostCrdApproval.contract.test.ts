@@ -1,14 +1,34 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { parse } from 'yaml'
 import {
   defaultApprovalBlock,
   loadHostCrdApprovalSchema,
   pruneApprovalBlock,
+  undeclaredApprovalPaths,
 } from '../hostCrdApproval'
 
 const HOST_CRD = resolve(__dirname, '../../../../charts/clerum-crds/crds/host.yaml')
+
+// The apiserver's strict field validation refusals, captured from a v0.12.1
+// Host CRD (control-api/test/fixtures/wire, a control-api producer wire file).
+const STRICT_CAPTURE = JSON.parse(
+  readFileSync(
+    resolve(
+      __dirname,
+      '../../../../control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json'
+    ),
+    'utf8'
+  )
+) as {
+  rejections: Array<{
+    case: string
+    request: { approval?: Record<string, unknown> }
+    named: string[]
+  }>
+}
 
 describe('Host CRD approval-schema fixtures', () => {
   it('current fixture equals the approval schema parsed from charts/clerum-crds/crds/host.yaml', () => {
@@ -81,6 +101,38 @@ describe('Host CRD approval-schema fixtures', () => {
     expect(pruneApprovalBlock({ unknown: 1, channels: { nope: {} } }, schema)).toEqual({
       channels: {},
     })
+  })
+
+  it('undeclaredApprovalPaths names the paths the apiserver named', () => {
+    const v0121 = loadHostCrdApprovalSchema('v0.12.1')
+    const current = loadHostCrdApprovalSchema('current')
+    // The captured requests whose approval block holds a key v0.12.1 lacks.
+    const lacking = STRICT_CAPTURE.rejections.filter(
+      entry =>
+        entry.request.approval !== undefined &&
+        !isDeepStrictEqual(
+          pruneApprovalBlock(entry.request.approval, v0121),
+          entry.request.approval
+        )
+    )
+    expect(lacking.map(entry => entry.case)).toEqual([
+      'create',
+      'replaceOneApprovalPath',
+      'replaceTwoApprovalPaths',
+    ])
+    for (const entry of lacking) {
+      const approval = entry.request.approval as Record<string, unknown>
+      // The path form (the topmost undeclared key) and the order are the reply's.
+      expect(undeclaredApprovalPaths(approval, v0121), entry.case).toEqual(
+        entry.named.filter(path => path.startsWith('spec.approval.'))
+      )
+      expect(undeclaredApprovalPaths(approval, current), entry.case).toEqual([])
+    }
+    // tools is a map of any tool name: none of its keys is undeclared.
+    expect(undeclaredApprovalPaths({ tools: { not_a_tool: true } }, v0121)).toEqual([])
+    expect(undeclaredApprovalPaths({ shellClassifierModel: 'x' }, v0121)).toEqual([
+      'spec.approval.shellClassifierModel',
+    ])
   })
 
   it.each(['current', 'v0.12.1'] as const)('%s _source records the command and a sha256', v => {

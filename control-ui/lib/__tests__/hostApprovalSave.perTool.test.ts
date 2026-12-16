@@ -39,11 +39,16 @@ import {
 import { type LooseningItem, looseningItems } from '../approvalLoosening'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  APPROVAL_LOWERED_SENTENCE,
+  APPROVAL_UNCHECKED_SENTENCE,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveInput,
   type ToolsSaveOutcome,
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
+  approvalWarningCodesOf,
+  approvalWarningSentences,
+  fieldsUnsupportedMessage,
   getApprovalClock,
   notStoredMessage,
   realApprovalClock,
@@ -67,6 +72,16 @@ const CONTROL_API_WIRE = '../../../control-api/test/fixtures/wire'
 const HOST_PUT_403 = readWire(`${CONTROL_API_WIRE}/host-put-403.wire.json`)
 const HOST_PUT_422 = readWire(`${CONTROL_API_WIRE}/host-put-422.wire.json`)
 const HOST_PUT_WARNINGS = readWire(`${CONTROL_API_WIRE}/host-put-warnings.wire.json`)
+// The `warnings` of control-api's capping check (hostSpecValidation.ts
+// `hostApprovalCappingWarnings`): `active` with a working channel list,
+// `failedList` while that list fails.
+type ApprovalWarningEntry = { code: string; field: string; message: string }
+const HOST_PUT_APPROVAL_WARNINGS = JSON.parse(
+  readFileSync(
+    resolve(__dirname, `${CONTROL_API_WIRE}/host-put-approval-warnings.wire.json`),
+    'utf8'
+  )
+) as { active: ApprovalWarningEntry[]; failedList: ApprovalWarningEntry[] }
 // clerumErrorHandler's production 500, which it answers for any unexpected
 // error; recorded on a /detail read.
 const CONTROL_API_500 = readWire(`${CONTROL_API_WIRE}/host-detail-500.wire.json`)
@@ -97,13 +112,22 @@ function seedHost(name: string, spec: Record<string, unknown> = {}): HostObject 
 /** The fake control-api as control-api runs since spec §6.8, in place of `fetch`. */
 function createFake(
   approval: Record<string, unknown> | null | undefined,
-  options: { crd?: 'current' | 'v0.12.1'; spec?: Record<string, unknown> } = {}
+  options: {
+    crd?: 'current' | 'v0.12.1'
+    spec?: Record<string, unknown>
+    ignoresStrictFieldValidation?: boolean
+    activeFixedModeChannels?: string[]
+    failedChannelLists?: string[]
+  } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
   const fake = createFakeControlApi({
     hosts: { foo: seedHost('foo', spec) },
     crd: options.crd ?? 'current',
     versionRule: true,
+    ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
+    activeFixedModeChannels: options.activeFixedModeChannels,
+    failedChannelLists: options.failedChannelLists,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake
@@ -410,21 +434,23 @@ describe('per-tool save protocol (spec §6.4)', () => {
   })
 
   describe('prune check', () => {
-    it('T5 v0.12.1: a pruned field is reported with what is live', async () => {
+    it('T5 v0.12.1, on an apiserver that ignores strict validation: a pruned field is reported with what is live', async () => {
       // The block holds fields the v0.12.1 CRD lacks, as written under a newer
       // CRD; the fake serves seeds as given and prunes on write only. The
       // apiserver prunes on read too (Task 25c checked it on a cluster), so
       // under a v0.12.1 CRD the save's read never shows these fields: the
       // scenario needs the CRD to change between that read and the write.
-      // telegram's allowModeChange is pruned too, but its default is the value
-      // sent.
+      // control-api sends the write with strict field validation, which an
+      // apiserver that honours it refuses (422 approval_field_unsupported); this
+      // one ignores the option and prunes. telegram's allowModeChange is pruned
+      // too, but its default is the value sent.
       const fake = createFake(
         {
           modeCeiling: 'auto',
           channels: { telegram: { enabled: true, allowModeChange: true } },
           tools: { ...BASE_TOOLS },
         },
-        { crd: 'v0.12.1' }
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
       )
       const outcome = await saveTools(toolsSave())
 
@@ -442,12 +468,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       })
     })
 
-    it('T5m v0.12.1: a pruned Manual ceiling is reported, since absent is not Manual (#1828 M1)', async () => {
+    it('T5m v0.12.1, on an apiserver that ignores strict validation: a pruned Manual ceiling is reported, since absent is not Manual (#1828 M1)', async () => {
       // Absent runs Telegram, Slack and Teams at allow_all, so a dropped
       // `manual` is a real loss, not a value that reads the same.
       const fake = createFake(
         { modeCeiling: 'manual', tools: { ...BASE_TOOLS } },
-        { crd: 'v0.12.1' }
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
       )
       const outcome = await saveTools(toolsSave())
 
@@ -496,6 +522,44 @@ describe('per-tool save protocol (spec §6.4)', () => {
 
       expect(warnings, 'recorded warnings').not.toHaveLength(0)
       expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+    })
+  })
+
+  describe('approval warnings (spec B0 D1p)', () => {
+    it('a first save choosing cli_only on a Host with an active channel is saved with approval_policy_restricted', async () => {
+      const fake = createFake(undefined, { activeFixedModeChannels: ['foo'] })
+      const outcome = await saveTools(firstSave())
+
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        approvalWarnings: ['approval_policy_restricted'],
+      })
+      expect(storedApproval(fake)).toMatchObject({ defaultPolicy: 'cli_only' })
+    })
+
+    it('with a failed channel list it is saved with approval_channels_unchecked', async () => {
+      const fake = createFake(undefined, { failedChannelLists: ['foo'] })
+      const outcome = await saveTools(firstSave())
+
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        approvalWarnings: ['approval_channels_unchecked'],
+      })
+      expect(storedApproval(fake)).toMatchObject({ defaultPolicy: 'cli_only' })
+    })
+
+    it('a save that caps nothing carries no approval warnings', async () => {
+      const fake = createFake({ tools: { ...BASE_TOOLS } }, { activeFixedModeChannels: ['foo'] })
+      const outcome = await saveTools(toolsSave())
+
+      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome, 'no approvalWarnings key').not.toHaveProperty('approvalWarnings')
+      expect(writes(fake)[0].response?.body, "control-api's answer").not.toHaveProperty('warnings')
+      expect(storedApproval(fake)).toEqual({ tools: DRAFT_TOOLS })
     })
   })
 
@@ -727,6 +791,90 @@ describe('per-tool save protocol (spec §6.4)', () => {
       expect(reads(fake), 'reads: no re-read').toHaveLength(1)
     })
 
+    it("an older Host CRD refuses the save: unsupported with the 422's fields, nothing stored", async () => {
+      // The block holds modeCeiling, which the v0.12.1 CRD lacks; the fake
+      // serves seeds as given. control-api sends the change with strict field
+      // validation, and the apiserver refuses it: control-api answers 422
+      // approval_field_unsupported (spec B0 §6.9).
+      const fake = createFake({ modeCeiling: 'auto', tools: { ...BASE_TOOLS } }, { crd: 'v0.12.1' })
+      const outcome = await saveTools(toolsSave())
+
+      expect(outcome).toEqual({ kind: 'unsupported', fields: ['spec.approval.modeCeiling'] })
+      expect(writes(fake)).toHaveLength(1)
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect(reads(fake), 'reads: no re-read').toHaveLength(1)
+      expect(storedApproval(fake), 'nothing stored').toEqual({
+        modeCeiling: 'auto',
+        tools: BASE_TOOLS,
+      })
+    })
+
+    it('Review Focus 5: a 422 without approval_field_unsupported still shows the field list', async () => {
+      // Rollout skew: a control-api from before B0 (dev builds only) answers
+      // its lock's 422 with `errors` only. control-api's recorded 422 stands
+      // for it.
+      const fake = createFake({ tools: { ...BASE_TOOLS } })
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveTools(toolsSave())
+      await put.arrived
+      put.respondWith(HOST_PUT_422.status, HOST_PUT_422.body)
+      const outcome = await saving
+
+      expect(HOST_PUT_422.body).not.toHaveProperty('error')
+      expect(outcome).toEqual({
+        kind: 'refused',
+        errors: (HOST_PUT_422.body as { errors: unknown[] }).errors,
+      })
+      expect(writes(fake), 'PUTs: no retry').toHaveLength(1)
+      expect(reads(fake), 'reads: no re-read').toHaveLength(1)
+      expect(storedApproval(fake)).toEqual({ tools: BASE_TOOLS })
+    })
+
+    it.each([
+      [
+        'fields but no error',
+        (body: Record<string, unknown>) => {
+          const { error: _dropped, ...rest } = body
+          return rest
+        },
+      ],
+      [
+        'approval_field_unsupported but no fields',
+        (body: Record<string, unknown>) => ({ ...body, fields: [] }),
+      ],
+    ])(
+      'a 422 with %s is not read as an older-CRD refusal: refused with its errors (B0 final review)',
+      async (_label, changeOneKey) => {
+        // The fake's own approval_field_unsupported 422, from a save on the
+        // v0.12.1 CRD, changed by one key. Unchanged, it is read as an
+        // older-CRD refusal: that is this test's positive partner.
+        const older = createFake(
+          { modeCeiling: 'auto', tools: { ...BASE_TOOLS } },
+          { crd: 'v0.12.1' }
+        )
+        expect(await saveTools(toolsSave())).toEqual({
+          kind: 'unsupported',
+          fields: ['spec.approval.modeCeiling'],
+        })
+        const answer = writes(older)[0].response
+        expect(answer?.status).toBe(422)
+        const body = changeOneKey(structuredClone(answer?.body) as Record<string, unknown>)
+
+        const fake = createFake({ tools: { ...BASE_TOOLS } })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const saving = saveTools(toolsSave())
+        await put.arrived
+        put.respondWith(422, body)
+        const outcome = await saving
+
+        expect(outcome).toEqual({ kind: 'refused', errors: body.errors })
+        expect(writes(fake), 'PUTs: no retry').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({ tools: BASE_TOOLS })
+      }
+    )
+
     it('a failed read before the PUT keeps the draft', async () => {
       const fake = createFake({ tools: { ...BASE_TOOLS } })
       const read = fake.hold({ method: 'GET', path: FOO })
@@ -840,6 +988,68 @@ describe('per-tool save protocol (spec §6.4)', () => {
     )
     expect(notStoredMessage(['modeCeiling', 'channels.teams.enabled'])).toBe(
       "This cluster's Host schema is older than this Control UI and did not store: modeCeiling, channels.teams.enabled. Ask your platform team to apply the current CRDs."
+    )
+  })
+
+  it('the older-CRD message is spec B0 §6.3 and §6.9 verbatim, with the fields joined by commas', () => {
+    expect(
+      fieldsUnsupportedMessage(['spec.approval.channels.teams', 'spec.approval.modeCeiling'])
+    ).toBe(
+      "This cluster's Host schema is older than this Control UI and cannot store: spec.approval.channels.teams, spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs."
+    )
+  })
+})
+
+describe('approval warning codes and sentences (spec §6.9 step 10)', () => {
+  const host = HOST_PUT_WARNINGS.body as Record<string, unknown>
+  const { warnings: staleWarnings } = host as { warnings: unknown[] }
+
+  it('Review Focus 4: reads approval codes only, beside a stale-model warning', () => {
+    const [stale] = staleWarnings
+    const policy = HOST_PUT_APPROVAL_WARNINGS.active.find(
+      entry => entry.code === 'approval_policy_restricted'
+    )
+
+    expect(stale, 'the recorded stale-model warning').toMatchObject({
+      code: 'stale_model_assigned',
+    })
+    expect(policy, 'the recorded policy warning').toBeDefined()
+    expect(approvalWarningCodesOf({ ...host, warnings: [stale, policy] })).toEqual([
+      'approval_policy_restricted',
+    ])
+  })
+
+  it('reads every approval code of an answer, in answer order', () => {
+    const { active, failedList } = HOST_PUT_APPROVAL_WARNINGS
+
+    expect(approvalWarningCodesOf({ ...host, warnings: active })).toEqual([
+      'approval_ceiling_lowered',
+      'approval_policy_restricted',
+      'approval_channel_capped',
+      'approval_channel_capped',
+    ])
+    expect(approvalWarningCodesOf({ ...host, warnings: failedList })).toEqual(
+      failedList.map(() => 'approval_channels_unchecked')
+    )
+    expect(approvalWarningCodesOf({ ...host, warnings: undefined }), 'no list').toEqual([])
+  })
+
+  it('maps each code to its sentence once', () => {
+    expect(
+      approvalWarningSentences(['approval_ceiling_lowered', 'approval_channel_capped'])
+    ).toEqual([APPROVAL_LOWERED_SENTENCE])
+    expect(approvalWarningSentences(['approval_channels_unchecked'])).toEqual([
+      APPROVAL_UNCHECKED_SENTENCE,
+    ])
+    expect(approvalWarningSentences([])).toEqual([])
+  })
+
+  it('the sentences are spec §6.9 step 10 verbatim', () => {
+    expect(APPROVAL_LOWERED_SENTENCE).toBe(
+      'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
+    )
+    expect(APPROVAL_UNCHECKED_SENTENCE).toBe(
+      'Could not check whether this agent has a Telegram, Slack or Teams channel. If it has one, chats this change lowers will show approval cards again.'
     )
   })
 })

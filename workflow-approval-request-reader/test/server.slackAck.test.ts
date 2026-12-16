@@ -48,7 +48,8 @@ import {
 
 type WebhookAnswer = { status: number; body: unknown }
 
-// Bot A's app on a channel that answers every message.
+// Bot A's app on a channel whose stored option is off; the reader does not read it, so
+// the messages below mention bot A.
 const TARGET_OPEN: FakeSlackTarget = {
   targetId: 'slack:ack-open',
   hostRef: 'host-ack-open',
@@ -294,8 +295,16 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       .sort()
   }
 
+  /**
+   * A person's top-level channel message addressed to bot A: its leading mention admits
+   * it, and the reader strips the mention, so the hand-off content is `text`.
+   */
   function humanMessage(text = 'please summarise the thread'): Record<string, unknown> {
-    return slackHumanEvent({ eventType: 'message', text, ts: nextTs() })
+    return slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} ${text}`,
+      ts: nextTs(),
+    })
   }
 
   function handoffsTo(target: FakeSlackTarget): RecordedHandoff[] {

@@ -19,6 +19,7 @@ control_admin_revoked_tokens	none
 control_admin_users	none
 external_channel_identities	none
 external_channel_unmatched_senders	none
+communication_channel_thread_participation	none
 external_user_session_security_epochs	none
 external_user_sessions	none
 external_v1_session_revocations	none

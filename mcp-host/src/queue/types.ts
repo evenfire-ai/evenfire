@@ -196,8 +196,11 @@ export interface QueueEvent {
  * - `duplicate_task_id`: this exact task id already has a lifecycle record —
  *   a re-admission of an already-admitted task. Never re-executed.
  * - `duplicate_delivery`: a different task id was already admitted for the
- *   same delivery identity (channelType:channelId:sender:messageId) and its
- *   lifecycle record is still live. Never re-executed.
+ *   same delivery identity and its lifecycle record is still live. Never
+ *   re-executed. The identity is `MessageQueue.deliveryKeyOf`: the base key
+ *   (channelType:channelId:sender:messageId, with the admitted linked user
+ *   before the messageId for an External channel), prefixed with
+ *   `<namespace>/<name>|` when the message names its receiving channel.
  */
 export type AdmissionOutcome =
   | { admitted: true }

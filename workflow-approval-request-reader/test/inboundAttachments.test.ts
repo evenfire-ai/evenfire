@@ -127,10 +127,17 @@ const BOT_USER_ID = 'UBOTID'
  * The mocked verify-signature answer for a target. Like control-api, it carries the bot
  * user id only when the reader asks for it with `botIdentity: 'required'`.
  */
+/**
+ * The verify answer, as the real client returns it: the bot user id for a `required`
+ * request, and the thread state (`target.threadState`, `none` by default) for a request
+ * that sent `opensThread`.
+ */
 function slackTargetAnswer(target: Record<string, unknown>) {
-  return async (_cfg: unknown, params: { botIdentity: string }) => ({
-    ...target,
+  const { threadState = 'none', ...rest } = target
+  return async (_cfg: unknown, params: { botIdentity: string; opensThread?: boolean }) => ({
+    ...rest,
     botUserId: params.botIdentity === 'required' ? BOT_USER_ID : null,
+    threadState: params.opensThread === undefined ? null : threadState,
   })
 }
 
@@ -169,6 +176,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerWorkspaceId: 'T123',
         replyInThreads: false,
         replyOnlyWhenMentioned: false,
+        // The thread replies below are in a thread bot A follows alone.
+        threadState: 'sole',
         channelName: 'slack-app',
         channelNamespace: 'channels',
       })
@@ -404,7 +413,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       )
       expect(dmRes).toEqual({ status: 200, body: { ok: true } })
 
-      // 2) Channel mention-only file_share under replyOnlyWhenMentioned=true
+      // 2) Channel file_share whose text is only the bot's mention
       const mentionOnlyFileRes = await postWebhook(
         server,
         'slack',
@@ -1296,7 +1305,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         JSON.stringify({
           type: 'message',
           id: '1001',
-          text: 'root post',
+          // Outside a personal chat the reader acts only on a message that mentions the bot.
+          text: '<at>evenfire</at> root post',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1321,7 +1331,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           type: 'message',
           id: '1003',
           replyToId: '1002',
-          text: 'summarize it',
+          text: '<at>evenfire</at> summarize it',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1370,7 +1380,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       type: 'message',
       id,
       ...(replyToId ? { replyToId } : {}),
-      text,
+      // Outside a personal chat the reader acts only on a message that mentions the bot.
+      text: `<at>evenfire</at> ${text}`,
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: { id: conversationId, conversationType: 'channel', tenantId: 'tenant-1' },
@@ -1487,14 +1498,12 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       communicationChannelRef: 'channels/slack-app',
       providerWorkspaceId: 'T123',
       replyInThreads: false,
-      replyOnlyWhenMentioned: false,
     }
     const teamsTarget: TeamsTargetHandoffContext = {
       targetId: TEAMS_TARGET_ID,
       hostRef: 'host-1',
       communicationChannelRef: 'channels/teams-bot',
       providerWorkspaceId: 'tenant-1',
-      replyOnlyWhenMentioned: false,
     }
 
     try {
@@ -1616,7 +1625,6 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       communicationChannelRef: 'channels/slack-app',
       providerWorkspaceId: 'T123',
       replyInThreads: false,
-      replyOnlyWhenMentioned: true,
     }
 
     try {
@@ -1727,7 +1735,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000001',
         },
       },
-      { botUserId: 'UBOTID', stripLeadingMention: true }
+      { botUserId: 'UBOTID' }
     )
     expect(normalizedMentionOnly).toBeNull()
     const normalizedMentionOnlyMessage = normalizeSlackEventMessage(
@@ -1744,7 +1752,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000003',
         },
       },
-      { botUserId: 'UBOTID', stripLeadingMention: true }
+      { botUserId: 'UBOTID' }
     )
     expect(normalizedMentionOnlyMessage).toBeNull()
     const normalizedEmptyMessage = normalizeSlackEventMessage(
@@ -1949,6 +1957,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerWorkspaceId: 'T123',
         replyInThreads: true,
         replyOnlyWhenMentioned: false,
+        // The thread reply below is in a thread bot A follows alone.
+        threadState: 'sole',
         channelName: 'slack-app',
         channelNamespace: 'channels',
       })
@@ -1999,7 +2009,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           type: 'message',
           id: 'teams-br17-act-400',
           replyToId: 'teams-br17-reply-to',
-          text: 'please check',
+          text: '<at>evenfire</at> please check',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -2066,7 +2076,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
             subtype: 'file_share',
             user: 'U123',
             channel: 'C123',
-            text: 'timeout test',
+            text: `<@${BOT_USER_ID}> timeout test`,
             ts: '1710000900.000003',
             files: [{ id: 'F_BR17_2', name: 'doc2.pdf', mimetype: 'application/pdf', size: 100 }],
           },
@@ -2120,7 +2130,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
             subtype: 'file_share',
             user: 'U123',
             channel: 'C123',
-            text: 'ok test',
+            text: `<@${BOT_USER_ID}> ok test`,
             ts: '1710000900.000004',
             files: [{ id: 'F_BR17_3', name: 'doc3.pdf', mimetype: 'application/pdf', size: 100 }],
           },
@@ -2194,7 +2204,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           subtype: 'file_share',
           user: 'U123',
           channel: 'C123',
-          text: 'please check',
+          // A top-level channel message is acted on only when it mentions bot A.
+          text: `<@${BOT_USER_ID}> please check`,
           ts,
           files: [{ id: `F_${eventId}`, name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
         },
