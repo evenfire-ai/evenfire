@@ -740,7 +740,9 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     title: 'private channel, mention followed by punctuation: the message copy alone is handed off',
     threadState: 'none',
     channel: 'G123',
-    posts: () => [post('ok', { shape: 'message', channel: 'G123', text: `hola <@${BOT}>, please` })],
+    posts: () => [
+      post('ok', { shape: 'message', channel: 'G123', text: `hola <@${BOT}>, please` }),
+    ],
     admitted: { kind: 'slack.message', content: `hola <@${BOT}>, please`, attachments: 0 },
   },
   {
@@ -756,9 +758,7 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     title: 'channel, top level, mention of bot B only, state sole: refused',
     threadState: 'sole',
     channel: 'C123',
-    posts: () => [
-      post('ignored', { shape: 'message', channel: 'C123', text: `<@${BOT_B}> hola` }),
-    ],
+    posts: () => [post('ignored', { shape: 'message', channel: 'C123', text: `<@${BOT_B}> hola` })],
     admitted: null,
   },
   {
@@ -821,10 +821,10 @@ const ADMISSION_ROWS: AdmissionRow[] = [
   },
   {
     row: 'R11',
-    title: 'channel, a post that is only the mention: both copies refused, opensThread false',
+    title: 'channel, a post that is only the mention: both copies refused, opensThread true',
     threadState: 'sole',
     channel: 'C123',
-    posts: () => bothCopies('ignored', { channel: 'C123', text: `<@${BOT}>` }, false),
+    posts: () => bothCopies('ignored', { channel: 'C123', text: `<@${BOT}>` }, true),
     admitted: null,
   },
   {
@@ -913,7 +913,12 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     threadState: 'sole',
     channel: 'C123',
     posts: () => [post('ok', { shape: 'file_share', channel: 'C123', text: '', threadTs: THREAD })],
-    admitted: { kind: 'slack.attachment-message.v1', content: '', attachments: 2, threadTs: THREAD },
+    admitted: {
+      kind: 'slack.attachment-message.v1',
+      content: '',
+      attachments: 2,
+      threadTs: THREAD,
+    },
   },
   {
     row: 'R17',
@@ -1084,10 +1089,21 @@ it('thread_broadcast is admitted like a message', async () => {
   // A reply also sent to the channel is in a thread (SP-3): in a one-to-one DM it is
   // admitted, in a channel when the bot follows the thread alone.
   await withServer({ threadState: 'sole' }, async ({ server, received }) => {
-    const cases: Array<{ item: Post; channel: string; kind: Admitted['kind']; content: string; attachments: number }> = []
+    const cases: Array<{
+      item: Post
+      channel: string
+      kind: Admitted['kind']
+      content: string
+      attachments: number
+    }> = []
     for (const channel of ['C123', 'D123']) {
       cases.push({
-        item: post('ok', { shape: 'thread_broadcast', channel, text: 'hello channel', threadTs: THREAD }),
+        item: post('ok', {
+          shape: 'thread_broadcast',
+          channel,
+          text: 'hello channel',
+          threadTs: THREAD,
+        }),
         channel,
         kind: 'slack.message',
         content: 'hello channel',
@@ -1150,7 +1166,12 @@ it('thread_broadcast is admitted like a message', async () => {
     })
     const withMention = post(
       'ok',
-      { shape: 'thread_broadcast', channel: 'C123', text: `<@${BOT}> hello channel`, threadTs: THREAD },
+      {
+        shape: 'thread_broadcast',
+        channel: 'C123',
+        text: `<@${BOT}> hello channel`,
+        threadTs: THREAD,
+      },
       { ids: mentionIds }
     )
     for (const item of [appMentionCopy, withoutMention, withMention]) {
@@ -1272,7 +1293,8 @@ type EditCase = {
 const EDIT_CASES: EditCase[] = [
   {
     row: 'R27/R93',
-    title: 'top-level edit that keeps the mention, delivered only as message_changed: handed off with the edit identity',
+    title:
+      'top-level edit that keeps the mention, delivered only as message_changed: handed off with the edit identity',
     threadState: 'none',
     input: { channel: 'C123', text: `<@${BOT}> hola again`, previousText: `<@${BOT}> hola` },
     verify: true,
@@ -1312,7 +1334,8 @@ const EDIT_CASES: EditCase[] = [
   },
   {
     row: 'R31',
-    title: 'update with an unchanged text that mentions the bot: refused before the bot id is asked',
+    title:
+      'update with an unchanged text that mentions the bot: refused before the bot id is asked',
     threadState: 'none',
     input: { channel: 'C123', text: `<@${BOT}> hola`, previousText: `<@${BOT}> hola` },
     verify: 'not_required',
@@ -1320,7 +1343,8 @@ const EDIT_CASES: EditCase[] = [
   },
   {
     row: 'R31',
-    title: 'update without edited (a link preview) that mentions the bot: refused before the bot id is asked',
+    title:
+      'update without edited (a link preview) that mentions the bot: refused before the bot id is asked',
     threadState: 'none',
     input: { channel: 'C123', text: `<@${BOT}> hola`, previousText: `<@${BOT}> hi`, edited: false },
     verify: 'not_required',
@@ -1427,7 +1451,9 @@ describe('S6 edit parse', () => {
       )
     })
     const lines = warn.mock.calls.map(call => String(call[0]))
-    const malformed = lines.filter(line => line.includes('slack edit without a readable text ignored'))
+    const malformed = lines.filter(line =>
+      line.includes('slack edit without a readable text ignored')
+    )
     expect(malformed).toHaveLength(1)
     // No field of the edit is logged.
     expect(malformed[0]).not.toContain('hola')
@@ -1463,13 +1489,21 @@ describe('S6 edit parse', () => {
 })
 
 describe('S5 bot posts and bot edits are never handed off', () => {
-  const cases: Array<{ title: string; envelope: () => { envelope: Record<string, unknown>; ts: string } }> = [
+  const cases: Array<{
+    title: string
+    envelope: () => { envelope: Record<string, unknown>; ts: string }
+  }> = [
     {
       title: "an app's post that mentions the bot",
       envelope: () => {
         const ids = nextIds()
         return {
-          envelope: slackEnvelope({ shape: 'bot_message', channel: 'C123', text: `<@${BOT}> hola`, ids }),
+          envelope: slackEnvelope({
+            shape: 'bot_message',
+            channel: 'C123',
+            text: `<@${BOT}> hola`,
+            ids,
+          }),
           ts: ids.ts,
         }
       },
@@ -1485,7 +1519,10 @@ describe('S5 bot posts and bot edits are never handed off', () => {
           threadTs: THREAD,
           ids,
         })
-        Object.assign(envelope.event as Record<string, unknown>, { user: BOT_B, bot_id: 'B0BOTB00002' })
+        Object.assign(envelope.event as Record<string, unknown>, {
+          user: BOT_B,
+          bot_id: 'B0BOTB00002',
+        })
         return { envelope, ts: ids.ts }
       },
     },
@@ -1560,7 +1597,11 @@ describe('S8 commands', () => {
       threadState: 'none',
       channel: 'C123',
       posts: () => [
-        post('ok', { shape: 'message', channel: 'C123', text: `<@${BOT}> /approve` }, { verify: false }),
+        post(
+          'ok',
+          { shape: 'message', channel: 'C123', text: `<@${BOT}> /approve` },
+          { verify: false }
+        ),
       ],
       admitted: { kind: 'slack.message', content: '/approve', attachments: 0 },
     },
@@ -1569,7 +1610,9 @@ describe('S8 commands', () => {
       title: 'a command in a one-to-one DM: handed off, opensThread false',
       threadState: 'none',
       channel: 'D123',
-      posts: () => [post('ok', { shape: 'message', channel: 'D123', text: '/deny' }, { verify: false })],
+      posts: () => [
+        post('ok', { shape: 'message', channel: 'D123', text: '/deny' }, { verify: false }),
+      ],
       admitted: { kind: 'slack.message', content: '/deny', attachments: 0 },
     },
     {
@@ -1577,7 +1620,9 @@ describe('S8 commands', () => {
       title: 'a command without a mention in a channel: handed off for the notice',
       threadState: 'none',
       channel: 'C123',
-      posts: () => [post('ok', { shape: 'message', channel: 'C123', text: '/approve' }, { verify: false })],
+      posts: () => [
+        post('ok', { shape: 'message', channel: 'C123', text: '/approve' }, { verify: false }),
+      ],
       admitted: { kind: 'slack.message', content: '/approve', attachments: 0 },
     },
     {
@@ -1586,7 +1631,11 @@ describe('S8 commands', () => {
       threadState: 'none',
       channel: 'G123',
       posts: () => [
-        post('ok', { shape: 'message', channel: 'G123', text: '/approve always' }, { verify: false }),
+        post(
+          'ok',
+          { shape: 'message', channel: 'G123', text: '/approve always' },
+          { verify: false }
+        ),
       ],
       admitted: { kind: 'slack.message', content: '/approve always', attachments: 0 },
     },
@@ -1610,7 +1659,11 @@ describe('S8 commands', () => {
       threadState: 'none',
       channel: 'C123',
       posts: () => [
-        post('ignored', { shape: 'message', channel: 'C123', text: `<@${BOT_B}> /approve` }, { verify: false }),
+        post(
+          'ignored',
+          { shape: 'message', channel: 'C123', text: `<@${BOT_B}> /approve` },
+          { verify: false }
+        ),
       ],
       admitted: null,
     },
@@ -1622,7 +1675,12 @@ describe('S8 commands', () => {
       posts: () => [
         post(
           'ignored',
-          { shape: 'thread_reply', channel: 'C123', text: `<@${BOT_B}> /approve`, threadTs: THREAD },
+          {
+            shape: 'thread_reply',
+            channel: 'C123',
+            text: `<@${BOT_B}> /approve`,
+            threadTs: THREAD,
+          },
           { verify: false }
         ),
       ],
@@ -1684,16 +1742,38 @@ describe('S8 enrollment', () => {
   it('R38: verify is admitted by the message gate: DM, own mention and a sole thread', async () => {
     await withServer({ threadState: 'sole' }, async ({ server, received }) => {
       const admitted = [
-        { item: post('ok', { shape: 'message', channel: 'D123', text: 'verify 111111' }, { verify: false }), nonce: '111111' },
         {
-          item: post('ok', { shape: 'message', channel: 'C123', text: `<@${BOT}> verify 222222` }, { verify: false }),
+          item: post(
+            'ok',
+            { shape: 'message', channel: 'D123', text: 'verify 111111' },
+            { verify: false }
+          ),
+          nonce: '111111',
+        },
+        {
+          item: post(
+            'ok',
+            { shape: 'message', channel: 'C123', text: `<@${BOT}> verify 222222` },
+            { verify: false }
+          ),
           nonce: '222222',
         },
         {
-          item: post('ok', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> verify 333333` }, { verify: false }),
+          item: post(
+            'ok',
+            { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> verify 333333` },
+            { verify: false }
+          ),
           nonce: '333333',
         },
-        { item: post('ok', { shape: 'file_share', channel: 'D123', text: 'verify 444444' }, { verify: false }), nonce: '444444' },
+        {
+          item: post(
+            'ok',
+            { shape: 'file_share', channel: 'D123', text: 'verify 444444' },
+            { verify: false }
+          ),
+          nonce: '444444',
+        },
         {
           item: post(
             'ok',
@@ -1734,16 +1814,33 @@ describe('S8 enrollment', () => {
         expect(matches).toHaveLength(1)
         expect(matches[0]!.body).toMatchObject({ kind: 'slack.enrollment', nonce })
       }
-      expect(received.some(entry => entry.body.providerMessageTs === threadBroadcast.ts)).toBe(false)
+      expect(received.some(entry => entry.body.providerMessageTs === threadBroadcast.ts)).toBe(
+        false
+      )
     })
   })
 
   it.each([
-    { title: 'a bare verify in a channel, state none', threadState: 'none' as const, shape: 'message' as const, threadTs: undefined },
-    { title: 'a bare verify in a shared thread', threadState: 'shared' as const, shape: 'thread_reply' as const, threadTs: THREAD },
+    {
+      title: 'a bare verify in a channel, state none',
+      threadState: 'none' as const,
+      shape: 'message' as const,
+      threadTs: undefined,
+    },
+    {
+      title: 'a bare verify in a shared thread',
+      threadState: 'shared' as const,
+      shape: 'thread_reply' as const,
+      threadTs: THREAD,
+    },
     // An app_mention whose text does not mention the bot: the base's enrollment gate
     // admitted every app_mention (X10 removes it).
-    { title: 'an app_mention with a bare verify in a channel, state none', threadState: 'none' as const, shape: 'app_mention' as const, threadTs: undefined },
+    {
+      title: 'an app_mention with a bare verify in a channel, state none',
+      threadState: 'none' as const,
+      shape: 'app_mention' as const,
+      threadTs: undefined,
+    },
   ])('R38: $title is refused', async ({ threadState, shape, threadTs }) => {
     await withServer({ threadState }, async ({ server, received }) => {
       const item = post(

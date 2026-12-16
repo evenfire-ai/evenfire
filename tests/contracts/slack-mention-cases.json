@@ -6,7 +6,6 @@
     "text": "<@U0BOTA00001> please summarise the report",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": true,
     "withoutLeadingBotMention": " please summarise the report"
   },
   {
@@ -16,7 +15,6 @@
     "text": "could <@U0BOTA00001> summarise the report",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "could <@U0BOTA00001> summarise the report"
   },
   {
@@ -26,7 +24,6 @@
     "text": "thanks <@U0BOTA00001>, and the totals?",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "thanks <@U0BOTA00001>, and the totals?"
   },
   {
@@ -36,7 +33,6 @@
     "text": "ask <@U0BOTA00001|fixture-bot> about it",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "ask <@U0BOTA00001|fixture-bot> about it"
   },
   {
@@ -46,7 +42,6 @@
     "text": "what do you think <@U0BOTA00001>",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "what do you think <@U0BOTA00001>"
   },
   {
@@ -56,7 +51,6 @@
     "text": "hello <@U0BOTA000011>",
     "mentionedUserIds": ["U0BOTA000011"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "hello <@U0BOTA000011>"
   },
   {
@@ -66,7 +60,6 @@
     "text": "hello <@U0BOTA00001|fixture-bot",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "hello <@U0BOTA00001|fixture-bot"
   },
   {
@@ -76,7 +69,6 @@
     "text": "see this",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "see this"
   },
   {
@@ -86,7 +78,6 @@
     "text": "",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": ""
   },
   {
@@ -96,7 +87,6 @@
     "text": "fixture-bot said the totals were wrong",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "fixture-bot said the totals were wrong"
   },
   {
@@ -106,7 +96,6 @@
     "text": "what does <@U0PERSON001> think",
     "mentionedUserIds": ["U0PERSON001"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "what does <@U0PERSON001> think"
   },
   {
@@ -116,7 +105,6 @@
     "text": "<!here> the totals are in",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<!here> the totals are in"
   },
   {
@@ -126,7 +114,6 @@
     "text": "<!channel> the totals are in",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<!channel> the totals are in"
   },
   {
@@ -136,7 +123,6 @@
     "text": "<!subteam^S0GROUP0001> please review",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<!subteam^S0GROUP0001> please review"
   },
   {
@@ -146,7 +132,6 @@
     "text": "<@U0BOTB00002> can you check this",
     "mentionedUserIds": ["U0BOTB00002"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTB00002> can you check this"
   },
   {
@@ -156,7 +141,6 @@
     "text": "<@U0BOTB00002> and <@U0BOTA00001> compare notes",
     "mentionedUserIds": ["U0BOTB00002", "U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTB00002> and <@U0BOTA00001> compare notes"
   },
   {
@@ -166,7 +150,6 @@
     "text": "<@U0BOTB00002> and again <@U0BOTB00002|other-bot>",
     "mentionedUserIds": ["U0BOTB00002"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTB00002> and again <@U0BOTB00002|other-bot>"
   },
   {
@@ -176,7 +159,6 @@
     "text": "<@U0PERSON001> asked <@U0BOTB00002> already",
     "mentionedUserIds": ["U0PERSON001", "U0BOTB00002"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0PERSON001> asked <@U0BOTB00002> already"
   },
   {
@@ -186,7 +168,6 @@
     "text": "status please",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "status please"
   },
   {
@@ -196,7 +177,6 @@
     "text": "<@U0BOTA00001> status please",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": true,
     "withoutLeadingBotMention": " status please"
   },
   {
@@ -206,7 +186,6 @@
     "text": "<@U0BOTA00001|fixture-bot> status please",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": true,
     "withoutLeadingBotMention": " status please"
   },
   {
@@ -216,7 +195,6 @@
     "text": "<@U0BOTA00001>",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": true,
     "withoutLeadingBotMention": ""
   },
   {
@@ -226,7 +204,6 @@
     "text": "<@U0BOTA00001>status",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "status"
   },
   {
@@ -236,7 +213,6 @@
     "text": "status <@U0BOTA00001> please",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "status <@U0BOTA00001> please"
   },
   {
@@ -246,7 +222,6 @@
     "text": "status please <@U0BOTA00001>",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "status please <@U0BOTA00001>"
   },
   {
@@ -256,7 +231,6 @@
     "text": "<@U0PERSON001> <@U0BOTA00001> hi",
     "mentionedUserIds": ["U0PERSON001", "U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0PERSON001> <@U0BOTA00001> hi"
   },
   {
@@ -266,7 +240,6 @@
     "text": "<@U0BOTB00002> <@U0BOTA00001> status",
     "mentionedUserIds": ["U0BOTB00002", "U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTB00002> <@U0BOTA00001> status"
   },
   {
@@ -276,7 +249,6 @@
     "text": "<@U0BOTB00002> status",
     "mentionedUserIds": ["U0BOTB00002"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTB00002> status"
   },
   {
@@ -286,7 +258,6 @@
     "text": "<@U0BOTA000019> status",
     "mentionedUserIds": ["U0BOTA000019"],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTA000019> status"
   },
   {
@@ -296,7 +267,6 @@
     "text": "<@U0BOTA00001> and <@U0BOTA00001|fixture-bot>",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": true,
     "withoutLeadingBotMention": " and <@U0BOTA00001|fixture-bot>"
   },
   {
@@ -306,7 +276,6 @@
     "text": "<!here> <!channel> <!subteam^S0GROUP0001|fixture-group> status",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<!here> <!channel> <!subteam^S0GROUP0001|fixture-group> status"
   },
   {
@@ -316,7 +285,6 @@
     "text": "<@U0BOTA00001|fixture-bot status",
     "mentionedUserIds": [],
     "mentionsBot": false,
-    "startsWithBotMention": false,
     "withoutLeadingBotMention": "<@U0BOTA00001|fixture-bot status"
   },
   {
@@ -326,7 +294,69 @@
     "text": "<@U0BOTA00001> verify 123456",
     "mentionedUserIds": ["U0BOTA00001"],
     "mentionsBot": true,
-    "startsWithBotMention": true,
     "withoutLeadingBotMention": " verify 123456"
+  },
+  {
+    "name": "a label closed by a later mention's >",
+    "rows": ["R7"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001|x <@U0BOTB00002>",
+    "mentionedUserIds": ["U0BOTA00001", "U0BOTB00002"],
+    "mentionsBot": true,
+    "withoutLeadingBotMention": ""
+  },
+  {
+    "name": "a mention nested in a closed label",
+    "rows": ["R7"],
+    "botUserId": "U0BOTB00002",
+    "text": "<@U0BOTA00001|x <@U0BOTB00002> y>",
+    "mentionedUserIds": ["U0BOTA00001", "U0BOTB00002"],
+    "mentionsBot": true,
+    "withoutLeadingBotMention": "<@U0BOTA00001|x <@U0BOTB00002> y>"
+  },
+  {
+    "name": "an unterminated label after an earlier >",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "done -> <@U0BOTA00001|fixture-bot",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "withoutLeadingBotMention": "done -> <@U0BOTA00001|fixture-bot"
+  },
+  {
+    "name": "an open label, then a plain mention of another id that closes it",
+    "rows": ["R7"],
+    "botUserId": "U0BOTB00002",
+    "text": "ask <@U0BOTA00001|fixture-bot then <@U0BOTB00002>",
+    "mentionedUserIds": ["U0BOTA00001", "U0BOTB00002"],
+    "mentionsBot": true,
+    "withoutLeadingBotMention": "ask <@U0BOTA00001|fixture-bot then <@U0BOTB00002>"
+  },
+  {
+    "name": "a plain mention of another id, then an unterminated label",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> and <@U0BOTA00001|fixture-bot",
+    "mentionedUserIds": ["U0BOTB00002"],
+    "mentionsBot": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> and <@U0BOTA00001|fixture-bot"
+  },
+  {
+    "name": "a mention without an id is no mention",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "ping <@> please",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "withoutLeadingBotMention": "ping <@> please"
+  },
+  {
+    "name": "a labelled mention without an id is no mention",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@|x> please",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "withoutLeadingBotMention": "<@|x> please"
   }
 ]

@@ -11,10 +11,10 @@ import {
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
 import {
-  config,
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
   SLACK_LAST_RETRY_NUM,
+  config,
 } from './config.js'
 import {
   type SlackTargetMessageResult,
@@ -51,12 +51,7 @@ import {
   submitMcpHostEnrollment,
 } from './mcpHostClient.js'
 import { slackEditCheck, slackEventFields, slackEventIsInThread } from './slackEventFields.js'
-import {
-  mentionedUserIds,
-  mentionsOwnBot,
-  startsWithOwnMention,
-  withoutOwnMentions,
-} from './slackMention.js'
+import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMention.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
@@ -350,16 +345,6 @@ function isSlackBlockActions(payload: unknown): boolean {
   return asString(asRecord(payload).type) === 'block_actions'
 }
 
-/**
- * True when the message text starts with the target's own mention (`<@ID>` or
- * `<@ID|label>`), then whitespace or the end. Every reader of the message text in this
- * file goes through the edit accessor (`slackEventFields`), so an edit is read by its
- * edited text.
- */
-function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
-  return startsWithOwnMention(slackEventFields(payload).text, botUserId)
-}
-
 const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
   /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -438,47 +423,30 @@ function slackCanUseEvent(
 }
 
 /**
- * True when the target's leading mention is stripped from the content handed off: a
- * `message` copy outside a one-to-one DM that starts with the mention and is not a text
- * approval command (a command's content is its command text). The `app_mention` copy
- * is always stripped (`slackMessageContent`).
+ * The most user ids `slackOpensThread` reads from a text: two ids already decide it, so
+ * the scan of a text sent before authentication stops there.
  */
-function slackMessageShouldStripAcceptedMention(
-  botUserId: string,
-  payload: unknown,
-  channelId?: string | null
-): boolean {
-  return (
-    !!channelId &&
-    !channelId.startsWith('D') &&
-    slackEventFields(payload).type === 'message' &&
-    !slackEventIsInlineApprovalCommand(payload, botUserId) &&
-    slackEventStartsWithMention(payload, botUserId)
-  )
-}
+const SLACK_OPENS_THREAD_OTHER_ID_LIMIT = 2
 
 /**
- * `opensThread` of the verify request: false for a text approval command, a `verify`
- * command and a message that is only a mention; true for every other message. It is
- * decided from the payload before control-api has read the target bot's id. With one
- * id mentioned, the command grammar is read as if that id were the bot's; control-api,
- * which knows the bot's id, reads a `false` as `true` when the text mentions another
- * id. With two or more ids the text is never a command (the id that is not removed
- * breaks the grammar), so the message opens a thread.
+ * `opensThread` of the verify request: true when the text mentions two or more user ids,
+ * whether or not the rest reads as a command; otherwise false for a text approval command
+ * and a `verify` command, and true for every other message, a message that is only a
+ * mention included. It is decided from the payload before control-api has read the
+ * target bot's id. With one id mentioned, the command grammar is read as if that id were
+ * the bot's; control-api, which knows the bot's id, reads a `false` as `true` when the
+ * text mentions another id.
  */
 function slackOpensThread(payload: unknown): boolean {
-  const ids = mentionedUserIds(slackEventFields(payload).text)
-  if (ids.length >= 2) return true
-  const candidate = ids[0] ?? null
+  const { otherIds } = scanSlackMentions(
+    slackEventFields(payload).text,
+    null,
+    SLACK_OPENS_THREAD_OTHER_ID_LIMIT
+  )
+  if (otherIds.length >= 2) return true
+  const candidate = otherIds[0] ?? null
   if (slackEventIsInlineApprovalCommand(payload, candidate)) return false
   if (slackEventIsVerifyCommand(payload)) return false
-  if (
-    candidate !== null &&
-    normalizeSlackEventMessage(payload, { botUserId: candidate, stripLeadingMention: true }) ===
-      null
-  ) {
-    return false
-  }
   return true
 }
 
@@ -1039,7 +1007,12 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, fileConsent.providerEventId)) {
+          if (
+            !markProviderEventSeen(
+              auth.teamsTarget.communicationChannelRef,
+              fileConsent.providerEventId
+            )
+          ) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -1263,19 +1236,11 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
+            // A text approval command is handed off as its command text; every other
+            // message with the content `normalizeSlackEventMessage` built.
             const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
               ? { ...message, content: slackCommandText(payload, botUserId) }
-              : slackMessageShouldStripAcceptedMention(
-                    botUserId,
-                    payload,
-                    message.providerChannelId
-                  )
-                ? normalizeSlackEventMessage(payload, { botUserId, stripLeadingMention: true })
-                : message
-            if (!handoffMessage) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+              : message
             if (slackRateLimited(slackRetryNum)) return
             await handoffSlackMessage(
               handoffMessage,
@@ -1334,7 +1299,10 @@ export function createServer(cfg = config): http.Server {
             }
             if (
               enrollment.providerEventId &&
-              !markProviderEventSeen(auth.teamsTarget.communicationChannelRef, enrollment.providerEventId)
+              !markProviderEventSeen(
+                auth.teamsTarget.communicationChannelRef,
+                enrollment.providerEventId
+              )
             ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
@@ -1383,7 +1351,12 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, message.providerEventId)) {
+            if (
+              !markProviderEventSeen(
+                auth.teamsTarget.communicationChannelRef,
+                message.providerEventId
+              )
+            ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }

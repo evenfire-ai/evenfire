@@ -1,13 +1,9 @@
+import { slackEditCheck, slackEventFields, slackEventId } from './slackEventFields.js'
 import {
   SLACK_ANY_MENTION_SOURCE,
   ownMentionLengthAt,
   withoutLeadingOwnMention,
 } from './slackMention.js'
-import {
-  slackEditCheck,
-  slackEventFields,
-  slackEventId,
-} from './slackEventFields.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 export type ApprovalDecision = 'approve' | 'deny'
@@ -135,7 +131,6 @@ export type ReaderTeamsFileConsentCommand = {
 export type SlackMessageNormalizeOptions = {
   /** The receiving target's bot user id: only its own mention is ever removed. */
   botUserId: string
-  stripLeadingMention?: boolean
 }
 
 export type SlackEnrollmentNormalizeOptions = {
@@ -713,26 +708,41 @@ function stripLeadingSlackMention(text: string, botUserId: string): string {
 }
 
 /**
+ * Where a Slack message was posted, for the leading-mention strip: a one-to-one DM (a
+ * channel id that starts with `D`) or a channel or group DM. Slack sends both a `message`
+ * and an `app_mention` copy of a post that mentions the app only in a channel or group DM.
+ */
+type SlackConversationKind = 'one_to_one_dm' | 'channel_or_group'
+
+function slackConversationKind(channelId: string): SlackConversationKind {
+  return channelId.startsWith('D') ? 'one_to_one_dm' : 'channel_or_group'
+}
+
+/**
  * The content handed off for a Slack message: the comment (the top-level text), then a
  * blank line and one block per forwarded message with text, in order, separated by blank
  * lines. Without a comment the content is the blocks alone. A block's header names the
  * author as `name (id)`, or whichever of the two the share carries, and drops the label
  * when it carries neither.
+ *
+ * The comment is the text without the target's leading mention, whatever follows the
+ * mention, so the `message` and the `app_mention` copy of one post hand off the same
+ * content. The one exception is a `message` in a one-to-one DM, which Slack sends without
+ * an `app_mention` copy: its comment is the text as typed, trimmed.
  */
 function slackMessageContent(
   payload: unknown,
   text: string,
   shares: SlackSharedMessage[],
-  options: SlackMessageNormalizeOptions
+  options: SlackMessageNormalizeOptions,
+  conversation: SlackConversationKind
 ): string {
   const comment =
-    slackEventFields(payload).type === 'app_mention' || options.stripLeadingMention
-      ? stripLeadingSlackMention(text, options.botUserId)
-      : text.trim()
+    conversation === 'one_to_one_dm' && slackEventFields(payload).type === 'message'
+      ? text.trim()
+      : stripLeadingSlackMention(text, options.botUserId)
   if (shares.length === 0) return comment
-  const forwarded = shares
-    .map(share => `${slackShareHeader(share)}\n${share.text}`)
-    .join('\n\n')
+  const forwarded = shares.map(share => `${slackShareHeader(share)}\n${share.text}`).join('\n\n')
   return comment ? `${comment}\n\n${forwarded}` : forwarded
 }
 
@@ -1007,7 +1017,13 @@ export function normalizeSlackEventMessage(
   const message = slackMessageIdentity(payload, SLACK_MESSAGE_ADMISSION)
   if (!message) return null
   if (SLACK_VERIFY_COMMAND_RE.test(message.text)) return null
-  const content = slackMessageContent(payload, message.text, message.shares, options)
+  const content = slackMessageContent(
+    payload,
+    message.text,
+    message.shares,
+    options,
+    slackConversationKind(message.channelId)
+  )
   if (!content && message.attachments.length === 0) return null
   return {
     medium: 'slack',
