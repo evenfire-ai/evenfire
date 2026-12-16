@@ -91,7 +91,9 @@ describe('Slack shared messages', () => {
       ...CAPTURE_A_SHARE_NO_COMMENT,
       event: { ...event, attachments: attachments.map(({ is_share: _s, ...rest }) => rest) },
     }
-    expect(normalizeSlackEventMessage(unfurl, { botUserId: SHARE_CAPTURE_BOT_A_USER_ID })).toBeNull()
+    expect(
+      normalizeSlackEventMessage(unfurl, { botUserId: SHARE_CAPTURE_BOT_A_USER_ID })
+    ).toBeNull()
     expect(slackEventReadsBotUserId(unfurl)).toBe(false)
     // Liveness witness: the same envelope with the share flag is usable.
     expect(
@@ -241,8 +243,7 @@ describe('empty shares', () => {
     downloadRef: {
       provider: 'slack',
       fileId: 'F0SHARE0001',
-      urlPrivateDownload:
-        'https://files.slack.com/files-pri/T0/F0SHARE0001/download/notes.pdf',
+      urlPrivateDownload: 'https://files.slack.com/files-pri/T0/F0SHARE0001/download/notes.pdf',
       urlPrivate: null,
       fileAccess: null,
       isExternal: false,
@@ -330,21 +331,24 @@ describe('empty shares', () => {
       content: '',
       files: true,
     },
-  ])('R212: $row is handed off, with the kind its files give', async ({ payload, content, files }) => {
-    const message = normalizeSlackEventMessage(payload(), OPTIONS)
-    expect(message).not.toBeNull()
-    expect(message!.content).toBe(content)
-    if (files) {
-      expect(message!.attachments).toEqual([SLACK_FILE_DESCRIPTOR])
-    } else {
-      expect(message).not.toHaveProperty('attachments')
+  ])(
+    'R212: $row is handed off, with the kind its files give',
+    async ({ payload, content, files }) => {
+      const message = normalizeSlackEventMessage(payload(), OPTIONS)
+      expect(message).not.toBeNull()
+      expect(message!.content).toBe(content)
+      if (files) {
+        expect(message!.attachments).toEqual([SLACK_FILE_DESCRIPTOR])
+      } else {
+        expect(message).not.toHaveProperty('attachments')
+      }
+      const body = await handoffBodyOf(message!)
+      expect(body.kind).toBe(files ? 'slack.attachment-message.v1' : 'slack.message')
+      expect(body.content).toBe(content)
+      if (files) expect(body.attachments).toEqual([SLACK_FILE_DESCRIPTOR])
+      else expect(body).not.toHaveProperty('attachments')
     }
-    const body = await handoffBodyOf(message!)
-    expect(body.kind).toBe(files ? 'slack.attachment-message.v1' : 'slack.message')
-    expect(body.content).toBe(content)
-    if (files) expect(body.attachments).toEqual([SLACK_FILE_DESCRIPTOR])
-    else expect(body).not.toHaveProperty('attachments')
-  })
+  )
 
   it('R212: an empty share only is not a message', () => {
     const payload = withSharesAndFiles(CAPTURE_A_SHARE_NO_COMMENT, [EMPTY_SHARE], [])

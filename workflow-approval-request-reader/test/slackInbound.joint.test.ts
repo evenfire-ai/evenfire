@@ -569,7 +569,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
       const target = slackTarget('slack:joint-last-retry', 'slack-joint-last-retry', false)
       const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
       try {
-        const accepted = slackHumanEvent({ eventType: 'message', text: `${mention(BOT_A_USER_ID)} first post`, ts: nextTs() })
+        const accepted = slackHumanEvent({
+          eventType: 'message',
+          text: `${mention(BOT_A_USER_ID)} first post`,
+          ts: nextTs(),
+        })
         expect(await joint.deliver(target.targetId, accepted)).toEqual(ACCEPTED)
         await joint.channelReader.flushConversationQueues()
         expect(providerEventLines(messageEventId(accepted))).toHaveLength(1)
@@ -706,7 +710,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
     try {
       await joint.adapter.disconnect()
-      const event = slackHumanEvent({ eventType: 'message', text: `${mention(BOT_A_USER_ID)} post while down`, ts: nextTs() })
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} post while down`,
+        ts: nextTs(),
+      })
       const providerEventId = messageEventId(event)
 
       expect(await joint.deliver(target.targetId, event, '1')).toEqual(RETRY_ANSWER)
@@ -781,7 +789,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     const wide = spellings('slack-joint-replay')
     const wideJoint = await startJoint({ targets: wide, rateLimitMaxRequests: 120 })
     try {
-      const event = slackHumanEvent({ eventType: 'message', text: `${mention(BOT_A_USER_ID)} replayed post`, ts: nextTs() })
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} replayed post`,
+        ts: nextTs(),
+      })
       const providerEventId = messageEventId(event)
       expect(await replay(wideJoint, wide, event)).toEqual(Array(11).fill(ACCEPTED))
       // Liveness witness: the 11 copies were verified and reached channel-reader.
@@ -803,7 +815,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     const narrow = spellings('slack-joint-replay-bucket')
     const narrowJoint = await startJoint({ targets: narrow, rateLimitMaxRequests: 4 })
     try {
-      const event = slackHumanEvent({ eventType: 'message', text: `${mention(BOT_A_USER_ID)} replayed post`, ts: nextTs() })
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} replayed post`,
+        ts: nextTs(),
+      })
       const providerEventId = messageEventId(event)
       expect(await replay(narrowJoint, narrow, event)).toEqual([
         ...Array(4).fill(ACCEPTED),

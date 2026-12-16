@@ -11,10 +11,10 @@ import {
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
 import {
-  config,
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
   SLACK_LAST_RETRY_NUM,
+  config,
 } from './config.js'
 import {
   type SlackTargetMessageResult,
@@ -1039,7 +1039,12 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, fileConsent.providerEventId)) {
+          if (
+            !markProviderEventSeen(
+              auth.teamsTarget.communicationChannelRef,
+              fileConsent.providerEventId
+            )
+          ) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -1334,7 +1339,10 @@ export function createServer(cfg = config): http.Server {
             }
             if (
               enrollment.providerEventId &&
-              !markProviderEventSeen(auth.teamsTarget.communicationChannelRef, enrollment.providerEventId)
+              !markProviderEventSeen(
+                auth.teamsTarget.communicationChannelRef,
+                enrollment.providerEventId
+              )
             ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
@@ -1383,7 +1391,12 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, message.providerEventId)) {
+            if (
+              !markProviderEventSeen(
+                auth.teamsTarget.communicationChannelRef,
+                message.providerEventId
+              )
+            ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }

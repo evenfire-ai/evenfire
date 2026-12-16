@@ -1,13 +1,9 @@
+import { slackEditCheck, slackEventFields, slackEventId } from './slackEventFields.js'
 import {
   SLACK_ANY_MENTION_SOURCE,
   ownMentionLengthAt,
   withoutLeadingOwnMention,
 } from './slackMention.js'
-import {
-  slackEditCheck,
-  slackEventFields,
-  slackEventId,
-} from './slackEventFields.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 export type ApprovalDecision = 'approve' | 'deny'
@@ -730,9 +726,7 @@ function slackMessageContent(
       ? stripLeadingSlackMention(text, options.botUserId)
       : text.trim()
   if (shares.length === 0) return comment
-  const forwarded = shares
-    .map(share => `${slackShareHeader(share)}\n${share.text}`)
-    .join('\n\n')
+  const forwarded = shares.map(share => `${slackShareHeader(share)}\n${share.text}`).join('\n\n')
   return comment ? `${comment}\n\n${forwarded}` : forwarded
 }
 

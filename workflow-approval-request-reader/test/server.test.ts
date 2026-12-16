@@ -964,7 +964,9 @@ describe('workflow approval request reader server', () => {
       expect((await slackClick(1)).status).toBe(200)
       // The Telegram bucket opens at start + 10s and is spent.
       now.mockReturnValue(start + 10_000)
-      expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-1'), telegram)).status).toBe(200)
+      expect(
+        (await postWebhook(cfg, 'telegram', telegramBody('tg-window-1'), telegram)).status
+      ).toBe(200)
       now.mockReturnValue(start + 11_000)
       expect(await postWebhook(cfg, 'telegram', telegramBody('tg-window-2'), telegram)).toEqual({
         status: 429,
@@ -977,7 +979,9 @@ describe('workflow approval request reader server', () => {
       // At start + 75s the Telegram window has ended and no sweep is due: the request
       // opens a new window instead of counting against the old one.
       now.mockReturnValue(start + 75_000)
-      expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status).toBe(200)
+      expect(
+        (await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status
+      ).toBe(200)
     } finally {
       now.mockRestore()
     }
@@ -995,7 +999,9 @@ describe('workflow approval request reader server', () => {
           ok: true,
           hostRef: 'sandbox-recipes/figure-d-recipe',
           communicationChannelRef:
-            params.targetId === 'slack:rate-target-c' ? 'channels/slack-other' : 'channels/slack-app',
+            params.targetId === 'slack:rate-target-c'
+              ? 'channels/slack-other'
+              : 'channels/slack-app',
           providerWorkspaceId: 'T123',
           channelName: 'slack-app',
           channelNamespace: 'channels',
@@ -1328,7 +1334,7 @@ describe('workflow approval request reader server', () => {
       expect(handoffSlackMessageToChannelReader).toHaveBeenCalledWith(
         expect.any(Object),
         // The stored option is not carried to channel-reader (X14).
-          expect.not.objectContaining({ replyOnlyWhenMentioned: expect.anything() }),
+        expect.not.objectContaining({ replyOnlyWhenMentioned: expect.anything() }),
         expect.objectContaining({
           content: 'tool:d:abcdefghijklmnop',
           providerUserId: 'U123',
@@ -1552,41 +1558,46 @@ describe('workflow approval request reader server', () => {
         event_ts: '1710001000.000004',
       },
     ],
-  ])('acknowledges a Slack event it does not handle (%s) instead of answering 400', async (_name, event) => {
-    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(slackTargetAnswer({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    }))
-    const body = JSON.stringify({
-      type: 'event_callback',
-      team_id: 'T123',
-      event_id: 'Ev-unhandled-event',
-      event,
-    })
-    const timestamp = `${Math.floor(Date.now() / 1000)}`
+  ])(
+    'acknowledges a Slack event it does not handle (%s) instead of answering 400',
+    async (_name, event) => {
+      vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          replyInThreads: false,
+          replyOnlyWhenMentioned: true,
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })
+      )
+      const body = JSON.stringify({
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: 'Ev-unhandled-event',
+        event,
+      })
+      const timestamp = `${Math.floor(Date.now() / 1000)}`
 
-    const response = await postWebhook(
-      baseConfig,
-      'slack',
-      body,
-      {
-        'x-slack-request-timestamp': timestamp,
-        'x-slack-signature': 'v0=signature',
-      },
-      SLACK_TARGET_ID
-    )
+      const response = await postWebhook(
+        baseConfig,
+        'slack',
+        body,
+        {
+          'x-slack-request-timestamp': timestamp,
+          'x-slack-signature': 'v0=signature',
+        },
+        SLACK_TARGET_ID
+      )
 
-    expect(response).toEqual({ status: 200, body: { ok: true, ignored: true } })
-    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(1)
-    expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
-    expect(submitMcpHostDecision).not.toHaveBeenCalled()
-  })
+      expect(response).toEqual({ status: 200, body: { ok: true, ignored: true } })
+      expect(verifySlackTargetSignature).toHaveBeenCalledTimes(1)
+      expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
+      expect(submitMcpHostDecision).not.toHaveBeenCalled()
+    }
+  )
 
   // pr01-slack-accept-mark R11 (X5): the reader keeps no Slack dedupe state. Both envelopes
   // of one message are handed off with one provider event id, and channel-reader's accept
@@ -2656,7 +2667,12 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
 
   it('a verify-signature 200 without a host ref is a 502 to Slack and nothing is handed off', async () => {
     const ts = nextTs()
-    const refused = await deliverHuman(TARGET_NO_HOST_REF, 'message', `${mention(BOT_A_USER_ID)} hi`, ts)
+    const refused = await deliverHuman(
+      TARGET_NO_HOST_REF,
+      'message',
+      `${mention(BOT_A_USER_ID)} hi`,
+      ts
+    )
     expect(refused).toEqual({ status: 502, body: { error: 'control_api_target_incomplete' } })
     expect(verifyCallsFor(TARGET_NO_HOST_REF)).toBe(1)
 
@@ -2880,9 +2896,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   })
 
   it('a Teams file consent delivered again through another URL of the same channel is ignored', async () => {
-    const { handoffTeamsFileConsentToChannelReader: fileConsentHandoff } = await import(
-      '../src/channelReaderClient.js'
-    )
+    const { handoffTeamsFileConsentToChannelReader: fileConsentHandoff } =
+      await import('../src/channelReaderClient.js')
     vi.mocked(fileConsentHandoff).mockResolvedValue({ ok: true })
     const body = JSON.stringify({
       type: 'invoke',
@@ -2924,9 +2939,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   })
 
   it('a Teams verify enrolment delivered again through another URL of the same channel is ignored', async () => {
-    const { handoffTeamsEnrollmentToChannelReader: enrollmentHandoff } = await import(
-      '../src/channelReaderClient.js'
-    )
+    const { handoffTeamsEnrollmentToChannelReader: enrollmentHandoff } =
+      await import('../src/channelReaderClient.js')
     vi.mocked(enrollmentHandoff).mockResolvedValue({ ok: true })
     const body = JSON.stringify({
       type: 'message',
@@ -3036,12 +3050,22 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   )
 
   it('a mention of another bot is ignored', async () => {
-    const ignored = await deliverHuman(TARGET_B, 'message', `${mention(BOT_A_USER_ID)} hi`, nextTs())
+    const ignored = await deliverHuman(
+      TARGET_B,
+      'message',
+      `${mention(BOT_A_USER_ID)} hi`,
+      nextTs()
+    )
     expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
     expect(verifyCallsFor(TARGET_B)).toBe(1)
 
     // Positive control: B's own mention is handed off by the same target.
-    const control = await deliverHuman(TARGET_B, 'message', `${mention(BOT_B_USER_ID)} hi`, nextTs())
+    const control = await deliverHuman(
+      TARGET_B,
+      'message',
+      `${mention(BOT_B_USER_ID)} hi`,
+      nextTs()
+    )
     expect(control).toEqual({ status: 200, body: { ok: true } })
     const handoffs = await waitForHandoffs(channelReader, 1)
     expect(handoffs).toHaveLength(1)
@@ -3138,8 +3162,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       )?.body
       expect(clickBody).toMatchObject({ kind: 'slack.message', mentionedTargetBot: false })
       expect(clickBody).not.toHaveProperty('slackRetryNum')
-      const enrollmentBody = handoffs.find(handoff => handoff.body.kind === 'slack.enrollment')
-        ?.body
+      const enrollmentBody = handoffs.find(
+        handoff => handoff.body.kind === 'slack.enrollment'
+      )?.body
       expect(enrollmentBody).toMatchObject({ nonce: '246810', providerMessageTs: enrollmentTs })
       expect(Object.keys(enrollmentBody ?? {}).sort()).toEqual(
         [
@@ -3321,7 +3346,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     expect(channelReader.handoffs[0]!.host).toBe(TARGET_A.hostRef)
   })
 
-  it('verify with another bot\'s mention is not an enrolment', async () => {
+  it("verify with another bot's mention is not an enrolment", async () => {
     const ignored = await deliverHuman(
       TARGET_A,
       'message',
@@ -3349,7 +3374,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
 
   // S24: at a target whose stored option is false (not read, R41), another bot's verify
   // command does not enrol at this target.
-  it('verify with another bot\'s mention is not an enrolment at a target whose stored option is false', async () => {
+  it("verify with another bot's mention is not an enrolment at a target whose stored option is false", async () => {
     const ignored = await deliverHuman(
       TARGET_A_OPEN,
       'message',
@@ -3765,7 +3790,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
 
   // R37: a command that names bot B decides nothing at bot A, whatever the stored option
   // (R41); in a one-to-one DM it is handed off as chat.
-  it('another bot\'s mention before a command', async () => {
+  it("another bot's mention before a command", async () => {
     const text = `${mention(BOT_B_USER_ID)} /approve`
     const ignored = await deliverHuman(TARGET_A, 'message', text, nextTs())
     expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
@@ -3778,9 +3803,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     expect(dm).toEqual({ status: 200, body: { ok: true } })
     const handoffs = await waitForHandoffs(channelReader, 1)
     expect(handoffs).toHaveLength(1)
-    expect(handoffs.map(handoff => [handoff.host, handoff.body.content, handoff.body.mentionedTargetBot])).toEqual([
-      [TARGET_A.hostRef, text, false],
-    ])
+    expect(
+      handoffs.map(handoff => [handoff.host, handoff.body.content, handoff.body.mentionedTargetBot])
+    ).toEqual([[TARGET_A.hostRef, text, false]])
   })
 
   it('the own mention counts in any position', async () => {
@@ -3813,7 +3838,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
         name: 'own mention between the command words',
         text: `/approve ${mention(BOT_A_USER_ID)} always`,
         deliveries: [{ target: TARGET_A, eventType: 'app_mention', accepted: true }],
-        expected: [{ host: TARGET_A.hostRef, content: '/approve always', mentionedTargetBot: true }],
+        expected: [
+          { host: TARGET_A.hostRef, content: '/approve always', mentionedTargetBot: true },
+        ],
       },
       {
         name: 'own mention before a workflow name',
@@ -3915,7 +3942,10 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     for (const text of bare) {
       const ts = nextTs()
       for (const target of [TARGET_A, TARGET_B]) {
-        expect(await deliverHuman(target, 'message', text, ts), `${text} at ${target.targetId}`).toEqual({
+        expect(
+          await deliverHuman(target, 'message', text, ts),
+          `${text} at ${target.targetId}`
+        ).toEqual({
           status: 200,
           body: { ok: true, ignored: true },
         })
@@ -3929,9 +3959,24 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
     // loses the own leading mention in every message outside a one-to-one DM, whatever
     // the stored option (SP-7, X11).
     const mentioned = `${mention(BOT_A_USER_ID)} /deny always`
-    const contexts: Array<{ name: string; target: FakeSlackTarget; channel: string; content: string }> = [
-      { name: 'channel, stored option true', target: TARGET_A, channel: SLACK_CHANNEL_ID, content: '/deny always' },
-      { name: 'channel, stored option false', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID, content: '/deny always' },
+    const contexts: Array<{
+      name: string
+      target: FakeSlackTarget
+      channel: string
+      content: string
+    }> = [
+      {
+        name: 'channel, stored option true',
+        target: TARGET_A,
+        channel: SLACK_CHANNEL_ID,
+        content: '/deny always',
+      },
+      {
+        name: 'channel, stored option false',
+        target: TARGET_A_OPEN,
+        channel: SLACK_CHANNEL_ID,
+        content: '/deny always',
+      },
       { name: 'DM', target: TARGET_A, channel: SLACK_DM_CHANNEL_ID, content: mentioned },
     ]
     for (const context of contexts) {
@@ -3981,14 +4026,24 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
         {
           name: 'leading command mention in a channel',
           deliveries: [
-            { target: TARGET_A, eventType: 'message', text: `${OWN_LABELLED} /approve`, accepted: true },
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `${OWN_LABELLED} /approve`,
+              accepted: true,
+            },
           ],
           expected: [{ host: TARGET_A.hostRef, body: commandHandoff }],
         },
         {
           name: 'command mention after the command',
           deliveries: [
-            { target: TARGET_A, eventType: 'message', text: `/approve ${OWN_LABELLED}`, accepted: true },
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `/approve ${OWN_LABELLED}`,
+              accepted: true,
+            },
           ],
           expected: [{ host: TARGET_A.hostRef, body: commandHandoff }],
         },
@@ -4020,7 +4075,12 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
         {
           name: 'leading chat mention, app_mention',
           deliveries: [
-            { target: TARGET_A, eventType: 'app_mention', text: `${OWN_LABELLED} hi`, accepted: true },
+            {
+              target: TARGET_A,
+              eventType: 'app_mention',
+              text: `${OWN_LABELLED} hi`,
+              accepted: true,
+            },
           ],
           expected: [{ host: TARGET_A.hostRef, body: chatHandoff }],
         },
@@ -4301,7 +4361,10 @@ describe('placement of the texts about a message or a press', () => {
     },
   ]
 
-  function slackDecisionPress(message: Record<string, unknown>, container: Record<string, unknown>) {
+  function slackDecisionPress(
+    message: Record<string, unknown>,
+    container: Record<string, unknown>
+  ) {
     return {
       type: 'block_actions',
       actions: [{ value: `approve:${APPROVAL_ID}` }],
@@ -4533,7 +4596,10 @@ describe('placement of the texts about a message or a press', () => {
   it.each([
     { name: 'value.action', value: { action: DOWNLOAD_ACTION } },
     { name: 'value.value', value: { value: DOWNLOAD_ACTION } },
-    { name: 'value.msteams.value.action', value: { msteams: { value: { action: DOWNLOAD_ACTION } } } },
+    {
+      name: 'value.msteams.value.action',
+      value: { msteams: { value: { action: DOWNLOAD_ACTION } } },
+    },
     { name: 'value.msteams.text', value: { msteams: { text: DOWNLOAD_ACTION } } },
   ])('names the pressed card when Teams carries the action in $name', async ({ name, value }) => {
     await postTeamsActivity({
@@ -4621,28 +4687,27 @@ describe('placement of the texts about a message or a press', () => {
       replyTo: TEAMS_ROOT_ID,
       source: undefined,
     },
-  ])('answers $name with the ids that place the Teams notice', async ({
-    activity,
-    replyTo,
-    source,
-  }) => {
-    await postTeamsActivity(activity)
+  ])(
+    'answers $name with the ids that place the Teams notice',
+    async ({ activity, replyTo, source }) => {
+      await postTeamsActivity(activity)
 
-    const sent = await onlySend()
-    expect(sent).toEqual({
-      provider: 'teams',
-      targetId: TEAMS_PLACEMENT_TARGET.targetId,
-      body: {
-        conversationId: TEAMS_CHANNEL,
-        threadConversationId: `${TEAMS_CHANNEL};messageid=${activity.root}`,
-        replyToId: replyTo,
-        ...(source ? { sourceMessageId: source } : {}),
-        serviceUrl: 'https://smba.trafficmanager.net/amer/',
-        text: expect.stringContaining('I could not approve this workflow approval.'),
-      },
-    })
-    expect('sourceMessageId' in sent.body).toBe(source !== undefined)
-  })
+      const sent = await onlySend()
+      expect(sent).toEqual({
+        provider: 'teams',
+        targetId: TEAMS_PLACEMENT_TARGET.targetId,
+        body: {
+          conversationId: TEAMS_CHANNEL,
+          threadConversationId: `${TEAMS_CHANNEL};messageid=${activity.root}`,
+          replyToId: replyTo,
+          ...(source ? { sourceMessageId: source } : {}),
+          serviceUrl: 'https://smba.trafficmanager.net/amer/',
+          text: expect.stringContaining('I could not approve this workflow approval.'),
+        },
+      })
+      expect('sourceMessageId' in sent.body).toBe(source !== undefined)
+    }
+  )
 
   it.each([
     { name: 'at top level', id: '1764500003001', root: '1764500003001' },
