@@ -1,7 +1,9 @@
 import { type CSSProperties, useEffect, useId, useMemo } from 'react'
+import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
-import { Button, EmptyState, Field, SelectInput } from '@components/Common'
+import { Badge, Button, EmptyState, Field, SelectInput } from '@components/Common'
+import { chatStateBadgeOf } from '@components/agents/ChatStateBadge'
 import { useCatalogAutoPaginate } from '@hooks/useCatalogAutoPaginate'
 import { useIntersectionVisible } from '@hooks/useIntersectionVisible'
 import { useSessionPresentation } from '@hooks/useSessionPresentation'
@@ -21,7 +23,8 @@ const ALL_AGENTS_VALUE = ''
  * here and in the sidebar; filtering, keys and navigation use the references.
  */
 export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSessionsPageProps) {
-  const { sessionsTableFeed, mountSessionsTableFeed, heldAgentRefs } = useChatListContext()
+  const { sessionsTableFeed, mountSessionsTableFeed, heldAgentRefs, sessionStateByChatKey } =
+    useChatListContext()
   const { handleSelectChatAgent } = useNavigationContext()
   const { agentLabels, sessionLabels } = useSessionPresentation()
   const filterId = useId()
@@ -136,11 +139,20 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                     presentation && presentation.label !== presentation.title
                       ? presentation.secondary
                       : null
+                  const stateBadge = chatStateBadgeOf(
+                    sessionStateByChatKey[makeTaskKey(session.agentRef, session.id)],
+                    session.unreadTerminal === true
+                  )
                   // The row's accessible name is its session label, which a screen
-                  // reader announces instead of the cells; the agent and date cells
-                  // are attached as its description so they are still read.
+                  // reader announces instead of the cells; the agent and date cells,
+                  // and the state badge when there is one, are attached as its
+                  // description so they are still read.
                   const agentCellId = `${rowCellIdPrefix}-agent-${index}`
                   const updatedCellId = `${rowCellIdPrefix}-updated-${index}`
+                  const stateId = `${rowCellIdPrefix}-state-${index}`
+                  const describedBy = stateBadge
+                    ? `${agentCellId} ${updatedCellId} ${stateId}`
+                    : `${agentCellId} ${updatedCellId}`
                   return (
                     <div
                       key={sessionPresentationKey(session.agentRef, session.id)}
@@ -153,7 +165,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                         type="button"
                         className="da-grid__row da-grid__row--clickable"
                         aria-label={`Open ${sessionLabel}`}
-                        aria-describedby={`${agentCellId} ${updatedCellId}`}
+                        aria-describedby={describedBy}
                         onClick={() =>
                           handleSelectChatAgent(session.agentRef, {
                             chatId: session.id,
@@ -163,7 +175,20 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                         }
                       >
                         <span className="da-grid__cell all-sessions-row__title">
-                          <span className="all-sessions-row__primary">{sessionTitle}</span>
+                          <span className="all-sessions-row__heading">
+                            <span className="all-sessions-row__primary">{sessionTitle}</span>
+                            {stateBadge ? (
+                              <span className="all-sessions-row__state">
+                                <Badge variant={stateBadge.variant} label={stateBadge.label} />
+                                {/* The row is described by plain text: how a reader
+                                    treats a labelled status nested in the
+                                    description varies, plain text reads the same. */}
+                                <span id={stateId} hidden>
+                                  {stateBadge.label}
+                                </span>
+                              </span>
+                            ) : null}
+                          </span>
                           {disambiguator ? (
                             <span className="all-sessions-row__secondary" title={disambiguator}>
                               {disambiguator}
