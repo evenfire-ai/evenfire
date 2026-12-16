@@ -660,10 +660,11 @@ main() {
     >"$T1_TMP_DIR/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   PORT_FORWARD_RECORD="$T1_TMP_DIR/control-postgres-forward.pid"
-  # Give the direct child a 0.2 s head start before ownership recording; the
-  # record call itself waits (pf_owner_record_process ->
-  # pf_owner_await_kubectl_exec, bounded by pf_owner_validate_exec_wait) for
-  # the PID to exec kubectl and then proves its exact argv/process-start
+  # Give the direct child a 0.2 s head start before ownership recording. The
+  # record call (pf_owner_record_process) waits through
+  # pf_owner_await_kubectl_exec, which polls up to PF_OWNER_EXEC_ATTEMPTS
+  # times (default 100) every PF_OWNER_EXEC_DELAY seconds (default 0.05) for
+  # the PID to exec kubectl, then proves its exact argv/process-start
   # identity. If that identity cannot be proven, signal only the still-owned
   # shell child and fail the lane.
   pf_owner_pause 0.2
