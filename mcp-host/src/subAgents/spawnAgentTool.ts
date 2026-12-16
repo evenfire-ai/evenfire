@@ -7,7 +7,9 @@ import type { HelperCapacity } from './capacity'
 import type { SubAgentsConfig } from './config'
 import { type HelperResult, errorLogFields } from './helperOutcome'
 import {
+  HELPER_LABEL_MAX_CHARS,
   HELPER_LABEL_PATTERN,
+  HELPER_LABEL_RULE,
   HELPER_TEXT_MAX_CHARS,
   HOST_CAP_TEXT,
   SPAWN_DEADLINE_GRACE_MS,
@@ -82,11 +84,7 @@ export function validateSpawnArgs(params: Record<string, unknown>): SpawnArgsRes
     if (label !== undefined) {
       const trimmed = typeof label === 'string' ? label.trim() : ''
       if (!HELPER_LABEL_PATTERN.test(trimmed)) {
-        return fail(
-          'label_invalid',
-          'label must be 1 to 40 characters from A-Z, a-z, 0-9, space, _ and -.',
-          index
-        )
+        return fail('label_invalid', `label must be ${HELPER_LABEL_RULE}.`, index)
       }
       resolvedLabel = trimmed
     }
@@ -167,7 +165,11 @@ export class SpawnAgentTool implements Tool {
             properties: {
               task: { type: 'string', description: 'What the helper must do.' },
               context: { type: 'string', description: 'Facts the helper needs.' },
-              label: { type: 'string', description: 'Short name shown in progress.' },
+              label: {
+                type: 'string',
+                maxLength: HELPER_LABEL_MAX_CHARS,
+                description: `Short name shown in progress: ${HELPER_LABEL_RULE}.`,
+              },
             },
             required: ['task'],
             additionalProperties: false,

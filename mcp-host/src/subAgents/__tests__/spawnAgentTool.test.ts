@@ -153,6 +153,21 @@ describe('validateSpawnArgs', () => {
     const items = (schema.properties as { tasks: { items: Record<string, unknown> } }).tasks.items
     expect(items.additionalProperties).toBe(false)
   })
+
+  it('the schema tells the model the label rule that validation enforces', () => {
+    const schema = make().tool.parametersSchema()
+    const items = (schema.properties as { tasks: { items: Record<string, unknown> } }).tasks.items
+    const label = (items.properties as { label: { description: string; maxLength?: number } }).label
+    expect(label.maxLength).toBe(40)
+    expect(label.description).toContain('1 to 40 characters from A-Z, a-z, 0-9, space, _ and -')
+    // A label the model writes the natural way ("Helper A: Containers") breaks the rule
+    // the description states, and validation refuses it with that same rule.
+    const refused = validateSpawnArgs({ tasks: [{ task: 'x', label: 'Helper A: Containers' }] })
+    expect(refused).toMatchObject({ ok: false, code: 'label_invalid' })
+    expect((refused as { message: string }).message).toContain(
+      '1 to 40 characters from A-Z, a-z, 0-9, space, _ and -'
+    )
+  })
 })
 
 describe('SpawnAgentTool.execute', () => {

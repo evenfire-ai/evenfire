@@ -3,7 +3,10 @@ export const SPAWN_MAX_TASKS = 4
 export const HOST_MAX_RUNNING_HELPERS = 8
 export const HELPER_MAX_ITERATIONS = 25
 export const HELPER_TEXT_MAX_CHARS = 8000
-export const HELPER_LABEL_PATTERN = /^[A-Za-z0-9 _-]{1,40}$/
+export const HELPER_LABEL_MAX_CHARS = 40
+export const HELPER_LABEL_PATTERN = new RegExp(`^[A-Za-z0-9 _-]{1,${HELPER_LABEL_MAX_CHARS}}$`)
+/** The label rule in words: the schema shows it to the model, and a refusal repeats it. */
+export const HELPER_LABEL_RULE = `1 to ${HELPER_LABEL_MAX_CHARS} characters from A-Z, a-z, 0-9, space, _ and -`
 export const SPAWN_DEADLINE_GRACE_MS = 30_000
 export const HELPER_MODEL_CONCURRENCY = { oauthBroker: 2, other: 4 } as const
 export const HELPER_IMAGE_CONCURRENCY_OAUTH_BROKER = 1
