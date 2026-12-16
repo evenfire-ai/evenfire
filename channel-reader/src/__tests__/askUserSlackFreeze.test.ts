@@ -3,7 +3,11 @@
  * and a timeout does not post "Timed out." a second time.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { QUESTION_SHARED_LINE, QUESTION_TIMED_OUT_LINE } from '../askUserAction'
+import {
+  QUESTION_NOT_ANSWERED_LINE,
+  QUESTION_SHARED_LINE,
+  QUESTION_TIMED_OUT_LINE,
+} from '../askUserAction'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { ProgressStreamOptions } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
@@ -140,6 +144,7 @@ describe('ask user slack freeze', () => {
   it('posts the final answer instead of editing the frozen question', async () => {
     const { sent, edited } = await deliverSlackQuestion('Done for Beta')
 
+    expect(edited.join('\n')).toContain(QUESTION_NOT_ANSWERED_LINE)
     expect(edited.join('\n')).not.toContain('Done for Beta')
     expect(sent.join('\n')).toContain('Done for Beta')
     const posted = sent.length
@@ -150,7 +155,9 @@ describe('ask user slack freeze', () => {
   it('does not post a second timeout line after freezing the question', async () => {
     const { sent, edited } = await deliverSlackQuestion(QUESTION_TIMED_OUT_LINE)
 
-    expect(edited.join('\n')).not.toContain(QUESTION_TIMED_OUT_LINE)
+    expect(edited.filter(line => line.includes(QUESTION_TIMED_OUT_LINE))).toEqual([
+      QUESTION_TIMED_OUT_LINE,
+    ])
     expect(sent.join('\n')).not.toContain(QUESTION_TIMED_OUT_LINE)
     const posted = sent.length
     await vi.advanceTimersByTimeAsync(2_000)

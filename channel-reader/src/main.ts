@@ -4137,7 +4137,15 @@ export class ChannelReader {
             const keepText = nativeThread && line !== QUESTION_NOT_ANSWERED_LINE
             const text = keepText ? promptText : line
             if (delivery === 'edit-status') {
-              await editStatus(text, 'status')
+              // Status edits stop once the terminal latch is set. This line
+              // replaces the question, so the latch is lifted for this write.
+              const heldTerminal = terminalDeliveryStarted
+              terminalDeliveryStarted = false
+              try {
+                await editStatus(text, 'status')
+              } finally {
+                terminalDeliveryStarted = heldTerminal
+              }
               questionStatusFrozen = true
             } else if (entry.promptMessageId) {
               try {
