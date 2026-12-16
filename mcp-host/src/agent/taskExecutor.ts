@@ -7,7 +7,11 @@
  */
 import { randomUUID } from 'node:crypto'
 import { quotePromptValue } from '@clerum/gfs-interaction-policy'
-import { snapshotTaskTokenBaseline } from '../budget/taskBrake'
+import {
+  TaskBrakeTripError,
+  evaluateTaskBrake,
+  snapshotTaskTokenBaseline,
+} from '../budget/taskBrake'
 import type { TaskTokenBaseline } from '../budget/taskBrake'
 import { BRIDGE_TOOL_NAMES } from '../capabilities/toolCatalogTools'
 import { config as appConfig } from '../config'
@@ -2519,7 +2523,9 @@ export class TaskExecutor {
   /**
    * A helper's LLM port: the parent's adapter, failover wrap and LLM-lane
    * hooks over a fresh token counter, bound to the helper's signal, with every
-   * request run through the Host's helper model gate.
+   * request run through the Host's helper model gate. A request whose task is
+   * over its per-task cap once the slot is granted is refused with
+   * `TaskBrakeTripError` and never sent.
    */
   private createHelperLlmPort(
     opts: {
@@ -2537,11 +2543,20 @@ export class TaskExecutor {
       signal: opts.signal,
     })
     const gated = <T>(messages: readonly ChatMessage[], call: () => Promise<T>): Promise<T> =>
-      modelGate.run(call, {
-        signal: opts.signal,
-        carriesImage: requestCarriesImage(messages),
-        oauthBroker,
-      })
+      modelGate.run(
+        async () => {
+          // The loop checks the brake before each iteration, but this request
+          // may have waited for a slot while a sibling helper's response
+          // pushed the task over its cap. Check again now that the slot is
+          // held. The refusal is thrown above the failover wrap and the
+          // adapter, so it causes no fallback, cooldown or provider error.
+          const brake = this.taskBrakeConfig()
+          const trip = brake ? evaluateTaskBrake(brake, opts.usageConversation) : null
+          if (trip) throw new TaskBrakeTripError(trip)
+          return call()
+        },
+        { signal: opts.signal, carriesImage: requestCarriesImage(messages), oauthBroker }
+      )
     return {
       modelName: () => bound.modelName(),
       ...(bound.getTokenCounter ? { getTokenCounter: () => bound.getTokenCounter!() } : {}),

@@ -28,6 +28,7 @@ import type {
   AuthorityBindingV2,
   TrustedEdgeActionContextV2,
 } from '@clerum/action-context-contracts'
+import type { BudgetVerdict } from '../../budget/types'
 import { config as appConfig } from '../../config'
 import type { ApprovalMode } from '../../core/approval/approvalMode'
 import { AttachmentReadLedger } from '../../core/attachments/attachmentReadBudget'
@@ -57,6 +58,7 @@ import { FailoverEngine } from '../../llm/failover/engine'
 import type { LlmPolicy } from '../../llm/failover/types'
 import { PromptCache } from '../../llm/promptCache'
 import type { SingleTurnProvider } from '../../llm/types'
+import { logger } from '../../logger'
 import type { McpManager } from '../../mcp'
 import type { Task } from '../../queue/types'
 import {
@@ -68,6 +70,7 @@ import { createHelperConversation } from '../../subAgents/helperConversation'
 import { HELPER_PROMPT_STATEMENTS } from '../../subAgents/helperPrompt'
 import { HELPER_MAX_ITERATIONS } from '../../subAgents/limits'
 import { HelperModelGate } from '../../subAgents/modelGate'
+import { runHelper } from '../../subAgents/runHelper'
 import {
   HelperFileWriteGuard,
   HelperGeneratorNaming,
@@ -1175,5 +1178,231 @@ describe('buildHelperLoop over the parent executor', () => {
     expect(mcp.bootstrapUserCatalog).toHaveBeenCalledTimes(1)
     expect(parentTools.registry.get('jira__search')).not.toBeNull()
     expect(helperTools.registry.get('jira__search')).not.toBeNull()
+  })
+})
+
+describe('per-task budget at the helper model gate', () => {
+  const PRICE = { input: 1000, output: 1000, cacheRead: 1000, cacheWrite: 1000, currency: 'USD' }
+  // Each limit allows 10 tokens of task spend: 10 tokens, or 0.01 at 1000 per
+  // million tokens. The brake trips only above the limit.
+  const LIMITS: Array<{ unit: 'tokens' | 'cost'; verdict: BudgetVerdict }> = [
+    { unit: 'tokens', verdict: { allowed: true, maxTaskTokens: 10 } },
+    { unit: 'cost', verdict: { allowed: true, maxTaskCost: 0.01, price: PRICE } },
+  ]
+  const KEYS = ['h1', 'h2', 'h3'] as const
+  type Key = (typeof KEYS)[number]
+
+  function hold(): { promise: Promise<void>; release: () => void } {
+    let release!: () => void
+    const promise = new Promise<void>(resolve => {
+      release = resolve
+    })
+    return { promise, release }
+  }
+
+  function keyOf(messages: ChatMessage[]): Key | undefined {
+    return KEYS.find(key =>
+      messages.some(m => typeof m.content === 'string' && m.content.includes(`budget-${key}`))
+    )
+  }
+
+  /**
+   * Three helpers of one task on an oauth-broker chain (two Host model slots).
+   * h1 and h2 hold both slots until released; h1's response records
+   * `h1Tokens` on the parent. The provider records every request it receives.
+   */
+  async function queuedHelpers(verdict: BudgetVerdict, h1Tokens: number) {
+    const gate = new HelperModelGate()
+    const run = vi.spyOn(gate, 'run')
+    const buildProvider = vi.fn(() => null)
+    const brokerPolicy: LlmPolicy = {
+      cooldownSeconds: 300,
+      triggerOn: ['rate_limited'],
+      fallbacks: [{ provider: 'codex-subscription', model: 'fallback-model' }],
+    }
+    const built = await setup({
+      deps: {
+        helperModelGate: gate,
+        failover: {
+          engine: new FailoverEngine(brokerPolicy, { metricInc: () => {} }),
+          policy: brokerPolicy,
+          buildProvider,
+        },
+      },
+      prepareTask: task => {
+        task.budgetVerdict = verdict
+      },
+      beforeBuild: executor => {
+        ;(executor as unknown as { captureTaskTokenBaseline(): void }).captureTaskTokenBaseline()
+      },
+    })
+    expect(built.ctx.shared.oauthBroker).toBe(true)
+    expect(built.parent.taskBrake).toBeDefined()
+
+    const holds = { h1: hold(), h2: hold() }
+    const tokens: Record<Key, number> = { h1: h1Tokens, h2: 1, h3: 1 }
+    const sent: Key[] = []
+    const answer = async (messages: ChatMessage[], content: string | null) => {
+      const key = keyOf(messages)
+      if (!key) throw new Error('request names no helper')
+      sent.push(key)
+      if (key !== 'h3') await holds[key].promise
+      const n = tokens[key]
+      return {
+        content: content ?? `${key} done`,
+        tool_calls: null,
+        usage: { input_tokens: n, output_tokens: 0, total_tokens: n },
+        finish_reason: FinishReason.Stop,
+      }
+    }
+    built.provider.completeSingleTurnWithTools.mockImplementation(async messages =>
+      answer(messages, null)
+    )
+    built.provider.completeSingleTurn.mockImplementation(async messages =>
+      answer(messages, 'SUMMARY')
+    )
+
+    const llmCompleted: string[] = []
+    built.deps.coreEvents.on('llm:completed', event => {
+      llmCompleted.push(String(event.data.helper))
+    })
+    const start = (loop: Awaited<ReturnType<typeof buildHelperLoop>>, key: Key) =>
+      runHelper(
+        {
+          taskId: built.task.id,
+          label: key,
+          helperKey: key,
+          signal: loop.config.abortSignal!,
+          timeoutSignal: new AbortController().signal,
+          safety: built.ctx.safety,
+          metrics: { mode: 'manual', surface: 'desktop' },
+        },
+        loop
+      )
+    const build = (key: Key, ctx: HelperLoopContext = built.ctx) =>
+      buildHelperLoop(
+        ctx,
+        spec({ helperKey: key, index: KEYS.indexOf(key), task: `budget-${key}` })
+      )
+    return { built, gate, run, buildProvider, holds, sent, llmCompleted, start, build }
+  }
+
+  it.each(LIMITS)(
+    '$unit cap: a helper queued for a model slot sends nothing once a sibling crosses the cap, and ends failed/token_budget',
+    async ({ unit, verdict }) => {
+      const info = vi.spyOn(logger, 'info')
+      const warn = vi.spyOn(logger, 'warn')
+      const error = vi.spyOn(logger, 'error')
+      const h = await queuedHelpers(verdict, 11)
+      const p1 = h.start(await h.build('h1'), 'h1')
+      const p2 = h.start(await h.build('h2'), 'h2')
+      await vi.waitFor(() => expect(h.sent).toEqual(['h1', 'h2']))
+
+      // h3 passes its loop check (nothing spent yet) and waits for a slot.
+      const p3 = h.start(await h.build('h3'), 'h3')
+      await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(3))
+      expect(h.sent).toEqual(['h1', 'h2'])
+
+      // h1's response takes the task over its cap and frees a slot for h3.
+      h.holds.h1.release()
+      const r3 = await p3
+      expect(h.sent).toEqual(['h1', 'h2'])
+      expect(r3).toMatchObject({ status: 'failed', reason: 'token_budget' })
+      const trips = info.mock.calls.filter(c => c[1] === 'Task budget brake reached')
+      expect(trips.map(c => (c[0] as { unit: string }).unit)).toEqual([unit])
+
+      // h2 was already in flight when the cap was crossed: it completes.
+      h.holds.h2.release()
+      const [r1, r2] = await Promise.all([p1, p2])
+      expect([r1.status, r2.status]).toEqual(['completed', 'completed'])
+      expect(h.sent).toEqual(['h1', 'h2'])
+
+      // The refusal is not a model call and not a provider failure: no
+      // fallback, no model-call event, no helper_failed or loop error.
+      expect(h.buildProvider).not.toHaveBeenCalled()
+      expect(h.llmCompleted.sort()).toEqual(['h1', 'h2'])
+      const warned = warn.mock.calls.map(c => c[0] as { event?: string })
+      expect(warned.filter(fields => fields?.event === 'helper_failed')).toEqual([])
+      expect(error.mock.calls.filter(c => c[1] === 'Loop failed')).toEqual([])
+    }
+  )
+
+  it.each(LIMITS)(
+    '$unit cap: with budget left after the sibling, the queued helper sends exactly one request and completes',
+    async ({ verdict }) => {
+      const h = await queuedHelpers(verdict, 5)
+      const p1 = h.start(await h.build('h1'), 'h1')
+      const p2 = h.start(await h.build('h2'), 'h2')
+      await vi.waitFor(() => expect(h.sent).toEqual(['h1', 'h2']))
+      const p3 = h.start(await h.build('h3'), 'h3')
+      await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(3))
+      expect(h.sent).toEqual(['h1', 'h2'])
+
+      h.holds.h1.release()
+      const r3 = await p3
+      expect(r3).toMatchObject({ status: 'completed', answer: 'h3 done' })
+      expect(h.sent).toEqual(['h1', 'h2', 'h3'])
+
+      h.holds.h2.release()
+      const [r1, r2] = await Promise.all([p1, p2])
+      expect([r1.status, r2.status]).toEqual(['completed', 'completed'])
+      expect(h.sent.filter(key => key === 'h3')).toHaveLength(1)
+    }
+  )
+
+  it('a queued helper summary call is not sent once the cap is crossed; the helper falls back and ends failed/token_budget', async () => {
+    const info = vi.spyOn(logger, 'info')
+    const error = vi.spyOn(logger, 'error')
+    const h = await queuedHelpers(LIMITS[0]!.verdict, 11)
+    const p1 = h.start(await h.build('h1'), 'h1')
+    const p2 = h.start(await h.build('h2'), 'h2')
+    await vi.waitFor(() => expect(h.sent).toEqual(['h1', 'h2']))
+
+    // h3's history is long enough for its context manager to pick the
+    // summarize tier (19 of 21 messages), so its first gated call is the
+    // summary request.
+    const ctx: HelperLoopContext = {
+      ...h.built.ctx,
+      shared: {
+        ...h.built.ctx.shared,
+        parentContextManagerOptions: {
+          ...h.built.ctx.shared.parentContextManagerOptions,
+          maxMessages: 21,
+        },
+      },
+    }
+    const loop = await h.build('h3', ctx)
+    const history: ChatMessage[] = []
+    for (let i = 0; i < 9; i++) {
+      history.push(
+        { role: 'user', content: `budget-h3 question ${i}` },
+        { role: 'assistant', content: `answer ${i}` }
+      )
+    }
+    history.push({ role: 'user', content: 'budget-h3 next' })
+    loop.initialMessages = history
+    const p3 = h.start(loop, 'h3')
+    await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(3))
+
+    h.holds.h1.release()
+    const r3 = await p3
+    // The summary request and the main request both reached the gate; the
+    // provider received neither.
+    expect(h.sent).toEqual(['h1', 'h2'])
+    expect(h.run).toHaveBeenCalledTimes(4)
+    expect(r3).toMatchObject({ status: 'failed', reason: 'token_budget' })
+    const fallback = info.mock.calls.filter(
+      c => c[1] === 'Summarize: task budget reached, falling back to MoveToWorkspace'
+    )
+    expect(fallback).toHaveLength(1)
+    expect(fallback[0]![0]).toMatchObject({ unit: 'tokens', limit: 10, spent: 11 })
+    expect(
+      error.mock.calls.filter(
+        c => c[1] === 'Summarize: LLM call failed, falling back to MoveToWorkspace'
+      )
+    ).toEqual([])
+
+    h.holds.h2.release()
+    await Promise.all([p1, p2])
   })
 })
