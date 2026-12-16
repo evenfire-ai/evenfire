@@ -50,8 +50,9 @@
  *   (test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json,
  *   `strictFieldValidationRejection`), and nothing is stored. The undeclared
  *   fields are the fixture's `undeclaredApprovalPaths` and the top-level `spec`
- *   keys the current charts/clerum-crds/crds/host.yaml does not declare (both
- *   CRDs declare the same ones). The strict check comes before the
+ *   keys the current charts/clerum-crds/crds/host.yaml does not declare; with
+ *   `crd: 'v0.12.1'`, also the keys the current CRD added after v0.12.1
+ *   (`subAgents`). The strict check comes before the
  *   stored-state checks (not found, already exists, the version and uid
  *   preconditions), as the capture's `ordering.first` says; loading this
  *   module throws if a recapture says otherwise. Without the option
@@ -345,10 +346,17 @@ type CrdDocument = {
 const HOST_CRD = parse(
   readFileSync(new URL('../../../charts/clerum-crds/crds/host.yaml', import.meta.url), 'utf8')
 ) as CrdDocument
-/** The top-level `spec` keys the current Host CRD declares; v0.12.1 declares the same. */
+/** The top-level `spec` keys the current Host CRD declares. */
 const DECLARED_HOST_SPEC_KEYS: ReadonlySet<string> = new Set(
   Object.keys(HOST_CRD.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties)
 )
+/** The top-level `spec` keys the current Host CRD added after v0.12.1, which v0.12.1 does not declare. */
+const HOST_SPEC_KEYS_ADDED_AFTER_V0_12_1: ReadonlySet<string> = new Set(['subAgents'])
+
+function declaresHostSpecKey(crd: HostCrdApprovalVersion, key: string): boolean {
+  if (crd === 'v0.12.1' && HOST_SPEC_KEYS_ADDED_AFTER_V0_12_1.has(key)) return false
+  return DECLARED_HOST_SPEC_KEYS.has(key)
+}
 
 /**
  * The apiserver's refusal of a Host write sent with `fieldValidation: 'Strict'`
@@ -413,7 +421,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
         ? undeclaredApprovalPaths(object.spec.approval, schema)
         : []),
       ...Object.keys(object.spec)
-        .filter(key => !DECLARED_HOST_SPEC_KEYS.has(key))
+        .filter(key => !declaresHostSpecKey(crd, key))
         .map(key => `spec.${key}`),
     ]
     if (paths.length > 0) throw strictFieldValidationRejection(paths)
