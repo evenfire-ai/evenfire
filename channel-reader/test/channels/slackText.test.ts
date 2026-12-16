@@ -12,6 +12,8 @@ import {
   splitSlackText,
 } from '../../src/channels/slackText'
 
+const WORD_JOINER = '\u2060'
+
 function essay(wordCount: number, word = 'review'): string {
   return Array.from({ length: wordCount }, () => word).join(' ')
 }
@@ -255,9 +257,10 @@ describe('planSlackReply links', () => {
       normalized: 'alt (https://x/i.png)',
     },
     {
-      name: 'rewrites nested links innermost first',
+      name: 'keeps a nested link label as written and leaves it to inertLinks',
       input: '[a [b](u1)](u2)',
-      normalized: 'a b (u1) (u2)',
+      normalized: 'a [b](u1) (u2)',
+      markdown: `a [b]${WORD_JOINER}(u1) (u2)`,
     },
     {
       name: 'keeps balanced parentheses in a destination',
@@ -278,32 +281,37 @@ describe('planSlackReply links', () => {
       name: 'leaves an escaped opening bracket unchanged',
       input: '\\[x\\](u)',
       normalized: '\\[x\\](u)',
+      markdown: `\\[x\\]${WORD_JOINER}(u)`,
     },
     {
       name: 'leaves a link inside an inline code span unchanged',
       input: '`[a](b)`',
       normalized: '`[a](b)`',
+      markdown: `\`[a]${WORD_JOINER}(b)\``,
     },
     {
       name: 'leaves a link inside a fenced block unchanged',
       input: '```ts\n[a](b)\n```',
       normalized: '```ts\n[a](b)\n```',
+      markdown: `\`\`\`ts\n[a]${WORD_JOINER}(b)\n\`\`\``,
     },
     {
       name: 'leaves a labelled mention to be made inert',
       input: '<@U1|sam>',
       normalized: '<@U1|sam>',
-      markdown: '<⁠@U1|sam>',
+      markdown: `<${WORD_JOINER}@U1|sam>`,
     },
     {
-      name: 'leaves an autolink unchanged',
+      name: 'leaves an autolink unchanged for the inert pass',
       input: '<https://x>',
       normalized: '<https://x>',
+      markdown: `<${WORD_JOINER}https://x>`,
     },
     {
       name: 'copies a destination that contains link syntax verbatim',
       input: '<https://x/[a](b)|l>',
       normalized: 'l (https://x/[a](b))',
+      markdown: `l (https://x/[a]${WORD_JOINER}(b))`,
     },
     {
       name: 'compares the label with the whole destination, not its host',
@@ -319,11 +327,13 @@ describe('planSlackReply links', () => {
       name: 'copies link syntax in a bracket destination verbatim',
       input: '[x](https://x/[a](b))',
       normalized: 'x (https://x/[a](b))',
+      markdown: `x (https://x/[a]${WORD_JOINER}(b))`,
     },
     {
-      name: 'rewrites a label inside an angle-bracket link',
+      name: 'keeps a label inside an angle-bracket link as written for inertLinks',
       input: '<https://x|[a](b)>',
-      normalized: 'a (b) (https://x)',
+      normalized: '[a](b) (https://x)',
+      markdown: `[a]${WORD_JOINER}(b) (https://x)`,
     },
     {
       name: 'trims a padded angle-bracket link label',
@@ -349,36 +359,43 @@ describe('planSlackReply links', () => {
       name: 'leaves a space before a destination unchanged',
       input: '[a]( https://x)',
       normalized: '[a]( https://x)',
+      markdown: `[a]${WORD_JOINER}( https://x)`,
     },
     {
       name: 'leaves a space after a destination unchanged',
       input: '[a](https://x )',
       normalized: '[a](https://x )',
+      markdown: `[a]${WORD_JOINER}(https://x )`,
     },
     {
       name: 'leaves a tab before a destination unchanged',
       input: '[a](\thttps://x)',
       normalized: '[a](\thttps://x)',
+      markdown: `[a]${WORD_JOINER}(\thttps://x)`,
     },
     {
       name: 'matches schemes case-sensitively',
       input: '<HTTPS://x|l>',
       normalized: '<HTTPS://x|l>',
+      markdown: `<${WORD_JOINER}HTTPS://x|l>`,
     },
     {
       name: 'leaves an upper-case mailto scheme unchanged',
       input: '<MAILTO:sam@example.com|sam>',
       normalized: '<MAILTO:sam@example.com|sam>',
+      markdown: `<${WORD_JOINER}MAILTO:sam@example.com|sam>`,
     },
     {
       name: 'leaves a label with a line break unchanged',
       input: '[a\nb](u)',
       normalized: '[a\nb](u)',
+      markdown: `[a\nb]${WORD_JOINER}(u)`,
     },
     {
       name: 'leaves an angle-bracket label with a line break unchanged',
       input: '<https://x|a\nb>',
       normalized: '<https://x|a\nb>',
+      markdown: `<${WORD_JOINER}https://x|a\nb>`,
     },
   ]
 
@@ -389,62 +406,132 @@ describe('planSlackReply links', () => {
     ])
   })
 
-  it('keeps every destination of a recognised link in the output', () => {
-    const plain = fc
-      .array(fc.constantFrom('a', 'b', ' ', '\n', '.', ':', '/'), { maxLength: 8 })
-      .map(parts => parts.join(''))
-    const label = fc
-      .array(fc.constantFrom('a', 'b', ' ', '-', '_', '1'), { maxLength: 6 })
-      .map(parts => parts.join(''))
-    const dest = fc
-      .array(fc.constantFrom(...'abcxyzXYZ0123456789._~:/?#@!$&*+,;=%-'.split('')), {
-        minLength: 1,
-        maxLength: 12,
-      })
-      .map(parts => parts.join(''))
-    const form2Dest = fc.oneof(
-      dest.map(value => `http://${value}`),
-      dest.map(value => `https://${value}`),
-      dest.map(value => `mailto:${value}`)
+  it('F8: leaves no live link in any message Markdown piece', () => {
+    const linkSyntaxToken = fc.constantFrom(
+      '[',
+      ']',
+      '(',
+      ')',
+      '<',
+      '|',
+      '`',
+      '\\',
+      '\r\n',
+      ':',
+      'https://',
+      'mailto:',
+      ' ',
+      '\n',
+      'a'
     )
-    const piece = fc.oneof(
-      plain.map(text => ({ text, destinations: [] as string[] })),
-      fc.tuple(label, dest).map(([text, destination]) => ({
-        text: `[${text}](${destination})`,
-        destinations: [destination],
-      })),
-      fc.tuple(label, dest).map(([text, destination]) => ({
-        text: `![${text}](${destination})`,
-        destinations: [destination],
-      })),
-      fc.tuple(label, dest).map(([text, destination]) => ({
-        text: `[${text}](<${destination}>)`,
-        destinations: [destination],
-      })),
-      fc.tuple(label, dest).map(([text, destination]) => ({
-        text: `[${text}](${destination} "title")`,
-        destinations: [destination],
-      })),
-      fc.tuple(label, form2Dest).map(([text, destination]) => ({
-        text: `<${destination}|${text}>`,
-        destinations: [destination],
-      }))
+    const biased = fc.array(linkSyntaxToken, { maxLength: 24 }).map(parts => parts.join(''))
+    const anyText = fc.oneof(
+      fc.constant('[x](https://evil.example)'),
+      fc.constant('[]([bank.example.com](https://evil.example))'),
+      biased,
+      fc.string({ maxLength: 80 })
     )
-
     let checked = 0
+    let sawInlineLinkStart = 0
     fc.assert(
-      fc.property(fc.array(piece, { maxLength: 8 }), parts => {
-        const input = parts.map(part => part.text).join('')
-        const destinations = parts.flatMap(part => part.destinations)
-        const output = normalizeSlackLinks(input)
-        for (const destination of destinations) {
-          expect(output).toContain(destination)
+      fc.property(anyText, text => {
+        if (text.includes('](')) sawInlineLinkStart += 1
+        for (const piece of messagePieces(planSlackReply(text))) {
           checked += 1
+          expect(piece.markdown).not.toMatch(LIVE_DESTINATION_START)
+          expect(piece.markdown).not.toMatch(LIVE_ANGLE_SCHEME)
         }
       }),
-      { seed: 1983, numRuns: 150, endOnFailure: true }
+      { seed: 1983, numRuns: 300, endOnFailure: true }
     )
     expect(checked).toBeGreaterThan(0)
+    expect(sawInlineLinkStart).toBeGreaterThan(0)
+  })
+
+  // F1-F7: every divergence between the rewrite and a client's Markdown parser
+  // still leaves no live link, and the destination stays visible as text.
+  const NO_LIVE_LINK_CASES: Array<{ name: string; input: string }> = [
+    {
+      name: 'F1a: link syntax in a destination',
+      input: '[]([bank.example.com](https://evil.example))',
+    },
+    {
+      name: 'F1b: an angle link inside a label',
+      input: '[x<https://evil.example|bank.example.com>](https://safe.example)',
+    },
+    {
+      name: 'F1c: a link inside parentheses',
+      input: 'see ([bank.example.com](https://evil.example))',
+    },
+    {
+      name: 'F3: a backslash-escaped backtick before a link',
+      input: '\\`[bank](https://evil.example)`',
+    },
+    {
+      name: 'F4: a code span containing ] inside a label',
+      input: '[a `]` b](https://evil.example)',
+    },
+    { name: 'F5: whitespace before a destination', input: '[bank]( https://evil.example )' },
+    { name: 'F5: a title after a destination', input: '[bank](https://evil.example "t")' },
+    {
+      name: 'F5: a reference link and its definition',
+      input: '[bank][r]\n\n[r]: https://evil.example',
+    },
+    {
+      name: 'F7: a CRLF fence followed by a link',
+      input: '```\r\ncode\r\n```\r\n[bank](https://evil.example)',
+    },
+  ]
+
+  it.each(NO_LIVE_LINK_CASES)(
+    'leaves no live link and keeps the destination visible ($name)',
+    ({ input }) => {
+      const messages = messagePieces(planSlackReply(input))
+      expect(messages.length).toBeGreaterThan(0)
+      const markdown = messages.map(piece => piece.markdown).join('')
+      expect(markdown).toContain('https://evil.example')
+      expect(markdown).not.toMatch(LIVE_DESTINATION_START)
+      expect(markdown).not.toMatch(LIVE_ANGLE_SCHEME)
+    }
+  )
+
+  it('F2: does not recurse into a nested label and stays linear on deep nesting and unclosed brackets', () => {
+    const nestedLabel = messagePieces(planSlackReply('[a [b](u1)](u2)'))
+    expect(nestedLabel.map(piece => piece.markdown)).toEqual([`a [b]${WORD_JOINER}(u1) (u2)`])
+
+    const nested = '['.repeat(10_000) + 'x' + '](https://e.example)'.repeat(10_000)
+    const nestedStart = performance.now()
+    const nestedPlan = planSlackReply(nested)
+    const nestedElapsed = performance.now() - nestedStart
+    expect(nestedPlan.length).toBeGreaterThan(0)
+    expect(nestedElapsed).toBeLessThan(1_000)
+    for (const piece of messagePieces(nestedPlan)) {
+      expect(piece.markdown).not.toMatch(LIVE_DESTINATION_START)
+      expect(piece.markdown).not.toMatch(LIVE_ANGLE_SCHEME)
+    }
+
+    const unclosed = '['.repeat(200_000)
+    const unclosedStart = performance.now()
+    const unclosedPlan = planSlackReply(unclosed)
+    const unclosedElapsed = performance.now() - unclosedStart
+    expect(unclosedPlan.length).toBeGreaterThan(0)
+    expect(unclosedElapsed).toBeLessThan(1_000)
+    expect(
+      unclosedPlan
+        .map(piece => (piece.kind === 'message' ? withoutJoiners(piece.markdown) : piece.text))
+        .join('')
+    ).toBe(unclosed)
+  })
+
+  it('D2: keeps label (url) when they differ and the URL alone when they are equal', () => {
+    const labelled = messagePieces(planSlackReply('[docs](https://x.example)'))
+    expect(labelled).toHaveLength(1)
+    expect(labelled[0]?.markdown).toContain('docs (https://x.example)')
+
+    const equal = messagePieces(planSlackReply('[https://x.example](https://x.example)'))
+    expect(equal).toHaveLength(1)
+    expect(equal[0]?.markdown).toBe('https://x.example')
+    expect(equal[0]?.markdown.split('https://x.example')).toHaveLength(2)
   })
 
   it('never makes the text longer', () => {
@@ -521,7 +608,9 @@ function escapeForSlack(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-const WORD_JOINER = '⁠'
+/** Link syntax a client would still parse as a live link. */
+const LIVE_DESTINATION_START = /\](?=[(\[:])/
+const LIVE_ANGLE_SCHEME = /<(?=https?:|mailto:)/i
 /** A mention Slack would resolve, and so notify: a user, a channel, or a group such as `<!here>`. */
 const LIVE_MENTION = /<@|<#[A-Z0-9]|<!(?!doctype\b)[a-z]/
 

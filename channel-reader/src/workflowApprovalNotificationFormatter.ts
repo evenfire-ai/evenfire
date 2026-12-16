@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { escapeSlackText, normalizeSlackLinks } from './channels/slackText'
+import { escapeSlackText, inertTeamsMarkup, normalizeSlackLinks } from './channels/slackText'
 import type {
   ApprovalRequestedNotificationDelivery,
   NotificationDelivery,
@@ -328,13 +328,16 @@ function formatWorkflowRunCompletedNotification(
 
 /**
  * Plugin Workload SDK notification (plan §4.3): the payload's title/body
- * were validated and authorized by control-api; channel-reader renders them
- * verbatim with no reinterpretation. No reply commands — these are
- * informational intents from recipe workloads. On Slack the text is escaped
- * with `escapeSlackText`, so markup a plugin author writes (`<!channel>`,
- * `<@U…>`, `<url|label>`) is shown as text instead of notifying or linking.
- * On Teams links are rewritten as `label (url)`, or the URL alone when the
- * label equals it, so the destination is visible.
+ * were validated and authorized by control-api; channel-reader only makes
+ * their markup safe for the delivery medium. No reply commands — these are
+ * informational intents from recipe workloads. On Telegram the title and body
+ * are sent unchanged. On Slack the text is escaped with `escapeSlackText`, so
+ * markup a plugin author writes (`<!channel>`, `<@U…>`, `<url|label>`) is
+ * shown as text instead of notifying or linking. On Teams Slack link syntax is
+ * rewritten as `label (url)`, or the URL alone when the label equals it, and
+ * the result is made inert by `inertTeamsMarkup`: word joiners break Markdown
+ * link syntax, URL autolinks and HTML tags such as `<a href="…">`, so every
+ * destination stays visible as text and no tag or link parses.
  */
 function formatPluginWorkloadSdkNotification(
   delivery: PluginWorkloadSdkNotificationDelivery
@@ -347,7 +350,7 @@ function formatPluginWorkloadSdkNotification(
       delivery.medium === 'slack'
         ? escapeSlackText(content)
         : delivery.medium === 'teams'
-          ? normalizeSlackLinks(content)
+          ? inertTeamsMarkup(normalizeSlackLinks(content))
           : content,
   }
 }
