@@ -1338,7 +1338,7 @@ describe('helper sub-agents stage 1', () => {
     expect(harness.modelCalls.filter(c => c.role === 'parent')).toHaveLength(1)
   }, 30_000)
 
-  it('[14] SQLite: tokens from helper task and intermediate text in no FTS row or stored message; parent reply token found; a compacting helper leaves dailyLog empty and promptCacheWrites unchanged while a compacting parent writes both (positive control); replies has one entry and progressEvents carry no helper text; generated file attached', async () => {
+  it('[14] SQLite: tokens from helper task and intermediate text in no FTS row or stored message; parent reply token found; a compacting helper leaves dailyLog empty and promptCacheWrites unchanged while a compacting parent writes both (positive control); replies has one entry; tool_progress carries helper status lines and no helper text, and the helper answer arrives on tool_complete; generated file attached', async () => {
     appConfig.tokenizerDryrun = false
     let forcePressure = false
     type PressureManager = { computePressure(...args: unknown[]): Promise<number> }
@@ -1456,6 +1456,13 @@ describe('helper sub-agents stage 1', () => {
     const progress = JSON.stringify(harness.progressEvents)
     expect(progress).not.toContain('midtoken2718')
     expect(progress).toContain('tool_progress')
+    // The live spawn output is status lines only. The answer is in the spawn
+    // result, which the step shows when the call returns.
+    const ofType = (type: string) =>
+      JSON.stringify(harness!.progressEvents.filter(e => e.type === type))
+    expect(ofType('tool_progress')).toContain('1 side  running')
+    expect(ofType('tool_progress')).not.toContain('side final answer')
+    expect(ofType('tool_complete')).toContain('side final answer')
 
     const db = harness.storeHandle!.worker.db
     const fts = (token: string) =>
