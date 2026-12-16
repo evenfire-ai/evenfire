@@ -604,11 +604,11 @@ conversation of that workspace that the app serves.
    (`@YourApp verify 123456`). Do not put a leading slash on `verify`: Slack
    treats it as a slash command and never delivers it.
 
-   In a channel shared by two of this platform's apps that both reply to
-   every message, start the message with a mention of the app that issued
-   the code (`@YourApp verify 123456`). Without it both apps receive the
-   code: the one that issued it confirms, and the other answers that
-   verification failed.
+   In a channel, start the message with a mention of the app that issued
+   the code (`@YourApp verify 123456`). A top-level channel message that
+   mentions no app is not acted on by any of this platform's apps (see
+   [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace)),
+   so the code is not checked.
 
 3. The app replies `Slack identity confirmed.` control-api appends the
    conversation to `spec.slack[]` with your Slack user ID, the workspace ID,

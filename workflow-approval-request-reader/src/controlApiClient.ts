@@ -216,9 +216,9 @@ type SlackTargetVerificationParams = {
   rawBody: Buffer
   botIdentity: SlackBotIdentityRequest
   /**
-   * Whether the message opens or continues a conversation (false for a command, a
-   * `verify` command and a message that is only a mention). Sent with every `required`
-   * request, never with a `not_required` one.
+   * Whether the message opens or continues a conversation (false for an inline approval
+   * command and a `verify` command; true for a message that is only a mention). Sent with
+   * every `required` request, never with a `not_required` one.
    */
   opensThread?: boolean
   /**
