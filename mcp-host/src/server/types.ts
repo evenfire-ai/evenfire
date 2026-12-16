@@ -514,9 +514,20 @@ export type ProviderWorkflowResultRequestHandler = (
   input: ProviderWorkflowResultRequest,
   caller?: RuntimeCallerContext
 ) => Promise<MessageResponse>
+export interface ProviderMessageAuthorizationResult {
+  authorized: boolean
+  reason?: 'unresolved' | 'error'
+  /**
+   * Why an `unresolved` sender was refused, so channel-reader can word its notice:
+   * the account is not linked (`no_match`), or control-api denied access to this channel
+   * (`missing_channel_grant`): the person has no grant for it, or the Host or channel does
+   * not serve it. Absent for every other answer.
+   */
+  noticeReason?: 'no_match' | 'missing_channel_grant'
+}
 export type ProviderMessageAuthorizationHandler = (
   input: ProviderMessageAuthorization
-) => Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }>
+) => Promise<ProviderMessageAuthorizationResult>
 export interface ChannelAttachmentIngestResponse {
   status: number
   body: ChannelAttachmentReceiptV1

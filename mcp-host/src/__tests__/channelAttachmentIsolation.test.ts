@@ -1304,6 +1304,10 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     expect(normalizeSessionChannelId('slack', 'C123;messageid=1;extra=2')).toBe(
       'C123;messageid=1;extra=2'
     )
+    // An empty or blank id, and a Teams id that is only the suffix, map to 'default'.
+    expect(normalizeSessionChannelId('teams', '')).toBe('default')
+    expect(normalizeSessionChannelId('slack', '   ')).toBe('default')
+    expect(normalizeSessionChannelId('teams', ';messageid=1')).toBe('default')
   })
 
   it('BR-T4: IncomingMessageHandler.duplicateSuppressedResponse blocks cross-user replay while allowing same-user replay', async () => {

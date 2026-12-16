@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'node:net'
 import { readBoundedResponseBytes } from '../channels/downloadStream'
 import { SlackAdapter } from '../channels/slack'
+import { runErrorText } from '../channels/slackText'
 import {
   DEFAULT_CHANNEL_ATTACHMENT_MAX_BYTES,
   clampChannelAttachmentMaxBytes,
@@ -1036,7 +1037,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     await reader.handleMessages([msg])
     expect(adapter.sendMessage).toHaveBeenCalledWith(
       'C1',
-      expect.stringContaining('Host is restarting'),
+      "I couldn't confirm that this request started. Please wait a few minutes before sending it again.",
       undefined,
       undefined,
       undefined
@@ -1045,13 +1046,9 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     // Replay of the exact same event succeeds because retryable failure was not cached in processedProviderEvents
     await reader.handleMessages([msg])
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
-    expect(adapter.sendMessage).toHaveBeenCalledWith(
-      'C1',
-      'recovered!',
-      undefined,
-      undefined,
-      undefined
-    )
+    expect(adapter.sendMessage).toHaveBeenCalledWith('C1', 'recovered!', undefined, undefined, {
+      slackMarkdown: 'recovered!',
+    })
   })
 
   it('S69 · fails_closed_on_404_ingest_during_rolling_upgrade', async () => {
@@ -1239,7 +1236,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       }
     }
 
-    // D22-T3 (a). Case A: approval_identity_revoked -> the Host's error is rendered once,
+    // D22-T3 (a). Case A: approval_identity_revoked -> the run error text is rendered once,
     // the stream is closed, no prompt, 0 pendingApprovals. Witness: one read.
     const caseA = await runCase('t-revoked', {
       success: false,
@@ -1253,11 +1250,11 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     })
     expect(caseA.fetches).toBe(1)
     expect(caseA.editCalls).toHaveLength(1)
-    expect(caseA.editCalls[0]?.[2]).toBe('Error: Revoked')
+    expect(caseA.editCalls[0]?.[2]).toBe(runErrorText(false))
     expect(caseA.pendingSize).toBe(0)
     expect(caseA.streamClosed).toBe(1)
 
-    // Case B: approval_identity_mismatch -> the same, with the mismatch error.
+    // Case B: approval_identity_mismatch -> the same.
     const caseB = await runCase('t-mismatch', {
       success: false,
       error: {
@@ -1269,7 +1266,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     })
     expect(caseB.fetches).toBe(1)
     expect(caseB.editCalls).toHaveLength(1)
-    expect(caseB.editCalls[0]?.[2]).toBe('Error: Mismatch')
+    expect(caseB.editCalls[0]?.[2]).toBe(runErrorText(false))
     expect(caseB.pendingSize).toBe(0)
     expect(caseB.streamClosed).toBe(1)
 

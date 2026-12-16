@@ -27,6 +27,7 @@ export type GfsResourceActionId =
   | 'share'
   | 'copy-content'
   | 'preview'
+  | 'edit'
   | 'download'
   | 'download-zip'
   | 'replace'
@@ -195,6 +196,13 @@ export function buildGfsResourceActions(options: GfsResourceActionOptions): GfsR
       // Inert until the preview body hands over its copier. That is not a
       // permission, so it carries no tooltip.
       disabled: !options.canCopyContent,
+    },
+    {
+      id: 'edit',
+      label: 'Edit',
+      icon: <IconEdit />,
+      menu: true,
+      applicable: isFile,
     },
     {
       id: 'preview',

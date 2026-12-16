@@ -743,7 +743,7 @@ describe('Slack inbound attachments (X7)', () => {
     expect(sentMsgs[0]!.channelAttachmentIds).toEqual(['att-F_THREAD_PDF'])
   })
 
-  it('S59 · allows_consecutive_block_actions_approvals_on_reused_status_bubble', async () => {
+  it('S59 · allows consecutive block_actions approvals, each on its own prompt message', async () => {
     const adapter = new SlackAdapter()
 
     let resultFetchCount = 0
@@ -771,18 +771,23 @@ describe('Slack inbound attachments (X7)', () => {
     const reader = await slackCcReader(adapter, rpc)
     const client = slackState.instances[0]!
 
-    const extractApproveValue = (callIndex: number): string => {
-      const updateArg = client.chat.update.mock.calls[callIndex]?.[0] as
-        | {
-            blocks?: Array<{ type: string; elements?: Array<{ action_id: string; value: string }> }>
-          }
-        | undefined
-      const actionsBlock = updateArg?.blocks?.find(block => block.type === 'actions')
+    type PromptBlocks = Array<{
+      type: string
+      elements?: Array<{ action_id: string; value: string }>
+    }>
+    const promptPosts = () =>
+      client.chat.postMessage.mock.calls
+        .map(call => call[0] as { blocks?: PromptBlocks })
+        .filter(post => post.blocks?.some(block => block.type === 'actions'))
+    const extractApproveValue = (promptIndex: number): string => {
+      const actionsBlock = promptPosts()[promptIndex]?.blocks?.find(
+        block => block.type === 'actions'
+      )
       const approveBtn = actionsBlock?.elements?.find(
         el => el.action_id === 'tool_approval_approve'
       )
       if (!approveBtn?.value) {
-        throw new Error(`Expected approve button value in chat.update call #${callIndex}`)
+        throw new Error(`Expected approve button value in prompt post #${promptIndex}`)
       }
       return approveBtn.value
     }
@@ -814,7 +819,7 @@ describe('Slack inbound attachments (X7)', () => {
     })
     const firstApproveAction = extractApproveValue(0)
 
-    // Click #1 on status bubble T_bubble
+    // Click #1 on the first prompt
     await reader.handleSlackHandoff({
       kind: 'slack.message',
       mentionedTargetBot: false,
@@ -823,7 +828,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerWorkspaceId: 'T123',
       providerChannelId: 'C123',
       providerEventId: 'slack:T123:C123:trigger-click-1',
-      providerMessageTs: 'T_bubble',
+      providerMessageTs: 'T_prompt_1',
       threadTs: null,
       responseThreadTs: '1700009000.000100',
       slackEventKind: 'block_actions',
@@ -831,8 +836,7 @@ describe('Slack inbound attachments (X7)', () => {
     })
     await reader.flushConversationQueues()
 
-    // Register second pending approval via real onSuspended on the same stream & status bubble
-    const updatesBeforeSecond = client.chat.update.mock.calls.length
+    // Register second pending approval via real onSuspended on the same stream
     await stream.onSuspended({
       taskId: 'task-multi',
       requestId: 'req-2',
@@ -840,10 +844,10 @@ describe('Slack inbound attachments (X7)', () => {
       displayName: 'Tool Two',
       reason: 'approval_required',
     })
-    const secondApproveAction = extractApproveValue(updatesBeforeSecond)
+    const secondApproveAction = extractApproveValue(1)
     expect(secondApproveAction).not.toBe(firstApproveAction)
 
-    // Click #2 on the EXACT SAME status bubble `providerMessageTs: 'T_bubble'` with distinct trigger_id
+    // Click #2 on the second prompt
     await reader.handleSlackHandoff({
       kind: 'slack.message',
       mentionedTargetBot: false,
@@ -852,7 +856,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerWorkspaceId: 'T123',
       providerChannelId: 'C123',
       providerEventId: 'slack:T123:C123:trigger-click-2',
-      providerMessageTs: 'T_bubble',
+      providerMessageTs: 'T_prompt_2',
       threadTs: null,
       responseThreadTs: '1700009000.000100',
       slackEventKind: 'block_actions',
@@ -864,6 +868,9 @@ describe('Slack inbound attachments (X7)', () => {
     expect(vi.mocked(rpc.sendApproval).mock.calls[0]?.[1]).toBe('req-1')
     expect(vi.mocked(rpc.sendApproval).mock.calls[1]?.[1]).toBe('req-2')
     expect(client.conversations.history).toHaveBeenCalledTimes(0)
+    // One post per prompt, and no message is edited into one.
+    expect(promptPosts()).toHaveLength(2)
+    expect(client.chat.update).not.toHaveBeenCalled()
   })
 
   it('T-BR22 · allows legitimate HTML files mentioning Slack while still rejecting Slack signin HTML', async () => {
@@ -1035,9 +1042,9 @@ describe('Slack message handoff intake', () => {
     // Witness: both files were downloaded and the message was forwarded.
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-    // The adapter has its shared Slack client and the files.info client (R2-L1),
-    // and the shared one never read the conversation.
-    expect(slackState.instances).toHaveLength(2)
+    // The adapter has its shared Slack client, the files.info client (R2-L1) and
+    // the thread status client, and the shared one never read the conversation.
+    expect(slackState.instances).toHaveLength(3)
     const client = slackState.instances[0]!
     expect(client.conversations.history).not.toHaveBeenCalled()
     expect(client.conversations.replies).not.toHaveBeenCalled()
@@ -1494,8 +1501,18 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
           rejectRateLimitedCalls: true,
         },
       ],
+      // The third client sends the thread status.
+      [
+        SLACK_TOKEN,
+        {
+          attachOriginalToWebAPIRequestError: false,
+          timeout: 5000,
+          retryConfig: { retries: 0 },
+          rejectRateLimitedCalls: true,
+        },
+      ],
     ])
-    expect(slackState.instances).toHaveLength(2)
+    expect(slackState.instances).toHaveLength(3)
     const [shared, fileInfo] = slackState.instances as [
       (typeof slackState.instances)[number],
       (typeof slackState.instances)[number],

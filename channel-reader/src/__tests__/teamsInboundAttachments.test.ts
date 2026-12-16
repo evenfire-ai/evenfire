@@ -739,5 +739,13 @@ describe('Teams inbound attachments (X8)', () => {
       '19:abc@thread.tacv2'
     )
     expect(normalizeSessionChannelId('slack', 'C123;messageid=123')).toBe('C123;messageid=123')
+    // The query form, as mcp-host's copy of this test has it.
+    expect(normalizeSessionChannelId('teams', '19:abc@thread.tacv2?messageid=123&foo=bar')).toBe(
+      '19:abc@thread.tacv2'
+    )
+    // An empty or blank id, and a Teams id that is only the suffix, map to 'default'.
+    expect(normalizeSessionChannelId('teams', '')).toBe('default')
+    expect(normalizeSessionChannelId('slack', '   ')).toBe('default')
+    expect(normalizeSessionChannelId('teams', ';messageid=1')).toBe('default')
   })
 })

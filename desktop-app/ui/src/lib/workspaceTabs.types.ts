@@ -1,4 +1,10 @@
-export type WorkspaceTabKind = 'chat' | 'app' | 'files' | 'settings' | 'preview'
+export type WorkspaceTabKind = 'chat' | 'app' | 'files' | 'settings' | 'preview' | 'editor'
+
+/** Opaque references only; protected file metadata remains in the live editor owner. */
+export type EditorTabPayload = {
+  workspaceIncarnation: string
+  entryIncarnation: string
+}
 
 export type SettingsSection = 'connectors' | 'agents' | 'plugins' | 'settings'
 
@@ -49,7 +55,8 @@ export type PreviewTabPayload = {
  * `chat` carries `chat`, `app` carries `app`, `settings` carries `settings`,
  * `files` carries `files` (its live gfsUri; multi-instance by path, §3 —
  * supersedes R8's single instance), and `preview` carries `preview` (a file
- * preview, multi-instance by gfsUri — spec 18 §3.B.1).
+ * preview, multi-instance by gfsUri — spec 18 §3.B.1), and `editor` carries
+ * only the workspace and entry incarnation needed to find its live owner.
  */
 export type WorkspaceTab = {
   id: string
@@ -62,6 +69,7 @@ export type WorkspaceTab = {
   settings?: SettingsTabPayload
   files?: FilesTabPayload
   preview?: PreviewTabPayload
+  editor?: EditorTabPayload
 }
 
 /**
@@ -73,6 +81,8 @@ export type WorkspaceTabsState = {
   tabs: WorkspaceTab[]
   activeTabId: string | null
 }
+
+export type OpenEditorTabInput = EditorTabPayload & { id: string }
 
 export type OpenChatTabInput = {
   id: string
