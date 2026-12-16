@@ -749,6 +749,16 @@ authorization. Wiring a chat surface up:
 [Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md),
 [Connect Teams](connect-teams.md).
 
+### Teams identity linking
+
+In Profile UI, the Teams list under **Social channels** shows the Teams
+accounts linked to your profile, which decide where approval requests reach
+you. Automatic recognition comes first: a person whose Teams account email
+matches their Profile email is recognised on their first message, with no code.
+The verification code is the fallback: choose **Connect Teams**, pick the Teams
+channel, and send the code the dialog shows in a Teams message to the bot
+(mention the bot in a channel).
+
 ## Verify
 
 1. Trigger a tool-using prompt (or E2E suite that exercises approvals).

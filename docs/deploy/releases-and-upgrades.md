@@ -455,6 +455,7 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts. It adds the nullable column `provider_directory_user_id` to `workflow_approval_medium_accounts`, and the migration disables active Teams rows without a directory id, so those people link again.                                                                        |
 
 #### Snippet runner Node permissions
 
@@ -1201,6 +1202,17 @@ After the deploy:
   deploy keeps running in that conversation's old session: its runs do not see
   the new session's turns. To move a job to the new session, delete it and
   create it again from the conversation after the deploy.
+
+### Teams directory ids
+
+This release links Teams senders by their Microsoft Entra object id. The
+migration adds the nullable column `provider_directory_user_id` to
+`workflow_approval_medium_accounts`, and it disables active Teams rows that have
+no directory id. Preferences that point to those rows are cleared, and the
+counts are logged. Those people link again: a person whose Teams account email
+matches their Profile email is recognised on their first message, and the
+**Connect Teams** verification code is the fallback. Slack, Telegram and other
+rows are unchanged, and a second run of the migration changes nothing.
 
 ### Approval mode in Telegram, Slack and Teams
 
