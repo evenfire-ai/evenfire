@@ -40,6 +40,10 @@ const teamsTargetMock = vi.hoisted(() => ({
 const linkSessionMock = vi.hoisted(() => ({
   createMediumLinkSession: vi.fn(),
 }))
+const identityRevocationMock = vi.hoisted(() => ({
+  disableIdentityByIdForUser: vi.fn(),
+  listActiveIdentitiesWithoutAccount: vi.fn(),
+}))
 const rateLimitMock = vi.hoisted(() => ({ checkAndIncrement: vi.fn() }))
 
 vi.mock('../src/middleware/externalSessionAuth.js', () => ({
@@ -74,6 +78,7 @@ vi.mock(
 vi.mock('../src/services/workflowApprovalMediumSlackVerificationService.js', () => slackTargetMock)
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => teamsTargetMock)
 vi.mock('../src/services/workflowApprovalMediumLinkSessionService.js', () => linkSessionMock)
+vi.mock('../src/services/externalChannelIdentityRevocationService.js', () => identityRevocationMock)
 vi.mock('../src/services/rateLimiterService.js', () => rateLimitMock)
 
 function makeApp() {
@@ -106,6 +111,7 @@ describe('external workflow approval medium routes', () => {
     teamsTargetMock.attachTeamsTargetsToAccounts.mockImplementation(
       async (_gateway: unknown, _userId: string, accounts: unknown[]) => accounts
     )
+    identityRevocationMock.listActiveIdentitiesWithoutAccount.mockResolvedValue([])
   })
 
   it('rejects Telegram manual provider identity challenges', async () => {
@@ -179,14 +185,12 @@ describe('external workflow approval medium routes', () => {
   })
 
   it('rejects Telegram link sessions because Telegram verification must be target-scoped', async () => {
-    linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
-      new Error('telegram_target_required')
-    )
-
     await request(makeApp())
       .post('/external/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'telegram' })
+      .send({ medium: 'telegram', targetId: 'telegram:target' })
       .expect(400, { error: 'telegram_target_required' })
+
+    expect(linkSessionMock.createMediumLinkSession).not.toHaveBeenCalled()
   })
 
   it('rejects Slack generic challenges because Slack verification must be target-scoped', async () => {
@@ -201,43 +205,7 @@ describe('external workflow approval medium routes', () => {
       .expect(400, { error: 'slack_target_required' })
   })
 
-  it('creates Slack link sessions for reader-driven channel-scoped enrollment', async () => {
-    linkSessionMock.createMediumLinkSession.mockResolvedValueOnce({
-      id: 'link-session-1',
-      nonce: '123456',
-      expiresAt: '2026-06-16T12:00:00.000Z',
-      deepLinkUrl: null,
-    })
-
-    await request(makeApp())
-      .post('/external/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'slack', providerWorkspaceId: 'T123' })
-      .expect(202, {
-        linkSessionId: 'link-session-1',
-        nonce: '123456',
-        expiresAt: '2026-06-16T12:00:00.000Z',
-        deepLinkUrl: null,
-      })
-
-    expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledWith({
-      userId: 'user-1',
-      medium: 'slack',
-      providerWorkspaceId: 'T123',
-    })
-  })
-
-  it('rejects Slack link sessions without a workspace', async () => {
-    linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
-      new Error('slack_workspace_id_required')
-    )
-
-    await request(makeApp())
-      .post('/external/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'slack' })
-      .expect(400, { error: 'slack_workspace_id_required' })
-  })
-
-  it('creates Teams link sessions with the selected thread reply preference', async () => {
+  it('creates Teams link sessions without a thread reply choice', async () => {
     teamsTargetMock.resolveTeamsProviderEventTarget.mockResolvedValueOnce({
       id: 'teams:target',
       medium: 'teams',
@@ -257,12 +225,12 @@ describe('external workflow approval medium routes', () => {
       .send({ medium: 'teams', targetId: 'teams:target', replyInThreads: false })
       .expect(202)
 
+    // A thread reply choice in the body is not part of the session.
     expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledWith({
       userId: 'user-1',
       medium: 'teams',
       providerWorkspaceId: 'tenant-1',
       communicationChannelRef: 'channels/teams-a',
-      replyInThreads: false,
     })
   })
 
@@ -348,6 +316,88 @@ describe('external workflow approval medium routes', () => {
       userId: 'user-1',
       accountId: '99999999-8888-7777-6666-555555555555',
     })
+  })
+
+  it("lists the person's identities without an account row next to the account items", async () => {
+    const account = {
+      id: 'account-1',
+      medium: 'slack',
+      providerUserId: 'U0SENDER1',
+      providerChannelId: 'D0CONV1',
+      disabledAt: null,
+    }
+    preferenceServiceMock.listVerifiedMediumAccountsWithPreference.mockResolvedValueOnce([account])
+    providerEventMock.attachTelegramTargetsToAccounts.mockResolvedValueOnce([account])
+    const identity = {
+      id: '11111111-2222-4333-8444-555555555555',
+      medium: 'slack',
+      providerWorkspaceId: 'T0FIXTURE1',
+      createdAt: '2026-06-05T18:00:00.000Z',
+    }
+    identityRevocationMock.listActiveIdentitiesWithoutAccount.mockResolvedValueOnce([identity])
+
+    const response = await request(makeApp()).get('/external/workflow-approval-mediums').expect(200)
+
+    expect(response.body).toEqual({ items: [account], identities: [identity] })
+    expect(identityRevocationMock.listActiveIdentitiesWithoutAccount).toHaveBeenCalledWith('user-1')
+  })
+
+  it("ends one of the person's identities by its id with user_unlink", async () => {
+    identityRevocationMock.disableIdentityByIdForUser.mockResolvedValueOnce(true)
+
+    await request(makeApp())
+      .delete('/external/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .expect(204)
+
+    expect(identityRevocationMock.disableIdentityByIdForUser).toHaveBeenCalledWith({
+      userId: 'user-1',
+      identityId: '11111111-2222-4333-8444-555555555555',
+      reason: 'user_unlink',
+    })
+    // The identity path is not taken by the account delete.
+    expect(
+      providerEventMock.disableVerifiedMediumAccountWithTelegramAssociations
+    ).not.toHaveBeenCalled()
+  })
+
+  it('answers 404 identity_not_found when no active identity of the person has that id', async () => {
+    identityRevocationMock.disableIdentityByIdForUser.mockResolvedValueOnce(false)
+
+    const response = await request(makeApp())
+      .delete('/external/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .expect(404)
+
+    expect(response.body).toEqual({ error: 'identity_not_found' })
+    expect(identityRevocationMock.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers 409 identity_has_account when an active account row of the key refuses the delete', async () => {
+    identityRevocationMock.disableIdentityByIdForUser.mockRejectedValueOnce(
+      new Error('identity_has_account')
+    )
+
+    const response = await request(makeApp())
+      .delete('/external/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .expect(409)
+
+    expect(response.body).toEqual({ error: 'identity_has_account' })
+    expect(identityRevocationMock.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers 400 invalid_identity_id for an identity id that is not a UUID and reads nothing', async () => {
+    const response = await request(makeApp())
+      .delete('/external/workflow-approval-mediums/identities/not-a-uuid')
+      .expect(400)
+
+    expect(response.body).toEqual({ error: 'invalid_identity_id' })
+    expect(identityRevocationMock.disableIdentityByIdForUser).not.toHaveBeenCalled()
+
+    // Witness: the same request with a UUID reaches the service.
+    identityRevocationMock.disableIdentityByIdForUser.mockResolvedValueOnce(true)
+    await request(makeApp())
+      .delete('/external/workflow-approval-mediums/identities/11111111-2222-4333-8444-555555555555')
+      .expect(204)
+    expect(identityRevocationMock.disableIdentityByIdForUser).toHaveBeenCalledTimes(1)
   })
 
   it('updates workflow approval medium display names for the authenticated user', async () => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   AUTHORIZATION_UNAVAILABLE_NOTICE,
   ChannelReader,
@@ -98,6 +98,41 @@ describe('authorizeProviderMessage response shape', () => {
     const client = new RPCClient('http://mcp-host.test')
     const result = await client.authorizeProviderMessage(identity as never)
     expect(result).toEqual({ authorized: false, reason: 'error' })
+  })
+
+  // The bodies are the ones mcp-host answers with, byte for byte.
+  it.each([
+    [
+      '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}',
+      { authorized: false, reason: 'unresolved', noticeReason: 'no_match' },
+    ],
+    [
+      '{"authorized":false,"reason":"unresolved","noticeReason":"missing_channel_grant"}',
+      { authorized: false, reason: 'unresolved', noticeReason: 'missing_channel_grant' },
+    ],
+    ['{"authorized":false,"reason":"error"}', { authorized: false, reason: 'error' }],
+  ])('returns what the mcp-host body %s says', async (body, expected) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(body))
+    )
+    const client = new RPCClient('http://mcp-host.test')
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual(expected)
+  })
+
+  it('leaves out a noticeReason it does not know and keeps the sender unresolved', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"authorized":false,"reason":"unresolved","noticeReason":"banana"}')
+      )
+    )
+    const client = new RPCClient('http://mcp-host.test')
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'unresolved',
+    })
   })
 })
 
@@ -251,9 +286,8 @@ describe('unresolved sender notice', () => {
     const { deliver, sendEphemeral } = buildReader()
     await deliver('C1', 'U1')
     // Argument order is load-bearing: sendEphemeral(channelId, userId, content).
-    // Swapped, Slack rejects the post, SlackAdapter swallows the error, and the
-    // limiter key is already recorded — the sender gets 24h of silence, which is
-    // the exact failure this feature exists to remove.
+    // Swapped, Slack rejects every post and the sender never learns why the
+    // agent is silent, which is the exact failure this feature exists to remove.
     expect(sendEphemeral).toHaveBeenCalledWith('C1', 'U1', expect.any(String))
   })
 
@@ -315,7 +349,7 @@ describe('unresolved sender notice', () => {
     expect(sendEphemeral).toHaveBeenCalledTimes(2)
   })
 
-  it('records the key even when sendEphemeral throws, so one failure is not retried forever', async () => {
+  it('records the key even when sendEphemeral throws, so the next message makes no second call', async () => {
     vi.useFakeTimers()
     const { deliver, sendEphemeral } = buildReader({ ephemeralThrows: true })
     // Nothing catches for us: an uncontained throw rejects this and fails the test.
@@ -324,9 +358,9 @@ describe('unresolved sender notice', () => {
     expect(sendEphemeral).toHaveBeenCalledTimes(1)
   })
 
-  // The notice is best-effort; the batch is not. SlackAdapter swallows its own
-  // errors today, but ChannelAdapter.sendEphemeral does not promise that, and this
-  // runs inside the per-message loop in handleMessages.
+  // The notice is best-effort; the batch is not. SlackAdapter.sendEphemeral rejects
+  // when Slack refuses the notice, and this runs inside the per-message loop in
+  // handleMessages.
   it('keeps processing the rest of the batch when sendEphemeral throws', async () => {
     const { buildMessage, deliverBatch, sendEphemeral, authorizeProviderMessage } = buildReader({
       ephemeralThrows: true,
@@ -473,7 +507,7 @@ describe('unresolved sender notice on Telegram', () => {
     expect(sendMessage).toHaveBeenCalledTimes(1)
   })
 
-  it('records the key even when sendMessage throws, so one failure is not retried forever', async () => {
+  it('records the key even when sendMessage throws, so the next message makes no second call', async () => {
     const { deliver, sendMessage } = buildReader({ medium: 'telegram', sendMessageThrows: true })
     // Nothing catches for us: an uncontained throw rejects this and fails the test.
     await expect(deliver('C1', 'U1')).resolves.toBeUndefined()
@@ -482,8 +516,8 @@ describe('unresolved sender notice on Telegram', () => {
   })
 
   // The notice is best-effort; the batch is not. TelegramAdapter.sendMessage
-  // rethrows on failure (unlike SlackAdapter, which swallows its own errors), and
-  // this runs inside the per-message loop in handleMessages.
+  // rethrows on failure, and this runs inside the per-message loop in
+  // handleMessages.
   it('keeps processing the rest of the batch when sendMessage throws', async () => {
     const { buildMessage, deliverBatch, sendMessage, authorizeProviderMessage } = buildReader({
       medium: 'telegram',
@@ -564,6 +598,294 @@ describe('unresolved notice global cap', () => {
 
     warnSpy.mockRestore()
     vi.useRealTimers()
+  })
+})
+
+const NOTICE_MEDIA = ['slack', 'teams', 'telegram'] as const
+const NO_GRANT_COPY = "You don't have access to me in this conversation. Ask your admin for access."
+const TELEGRAM_COPY =
+  "I can't accept messages from this account. If you think that is wrong, contact your administrator."
+/**
+ * The missing-grant notice of each medium. Telegram sends its unresolved copy:
+ * control-api can deny a grant there after it found a linked account, and a
+ * group reads the notice (R1-L9).
+ */
+const NO_GRANT_TEXT = {
+  slack: NO_GRANT_COPY,
+  teams: NO_GRANT_COPY,
+  telegram: TELEGRAM_COPY,
+}
+const LINK_COPY_START = {
+  slack: "I can't accept messages from this Slack account.",
+  teams: "I can't accept messages from this Teams account.",
+  telegram: "I can't accept messages from this account.",
+}
+const SECOND_MS = 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Two apps of one medium, each bound to its own CommunicationChannel, behind the
+ * real RPCClient: mcp-host's answer is the body the test sets. `send` is the call
+ * that posts a notice for either app; a test replaces it to refuse or to wait.
+ */
+function buildTwoAppReader(medium: (typeof NOTICE_MEDIA)[number]) {
+  mockCfg.profileUiUrl = undefined
+  const host = { body: '{"authorized":false,"reason":"unresolved"}' }
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(host.body))
+  )
+  const send = vi.fn(async (_app: string, _content: string): Promise<void> => undefined)
+  const adapterOf = (app: string): ChannelAdapter => ({
+    channelType: medium,
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: async (_channelId, content) => {
+      await send(app, content)
+      return 'notice-1'
+    },
+    editMessage: vi.fn(async () => undefined),
+    sendEphemeral: async (_channelId, _userId, content) => send(app, content),
+  })
+  const adapters = new Map([
+    [`${medium}:channels/app-a`, adapterOf('app-a')],
+    [`${medium}:channels/app-b`, adapterOf('app-b')],
+  ])
+  const reader = new ChannelReader({
+    rpcClient: new RPCClient('http://mcp-host.test'),
+    adapters,
+    sleep: async () => undefined,
+  })
+  const state = reader as unknown as {
+    adapterKeysByCommunicationChannel: Map<string, string>
+    unresolvedNoticesSent: Map<string, unknown>
+    cleanupStaleApprovals(): void
+  }
+  for (const key of adapters.keys()) state.adapterKeysByCommunicationChannel.set(key, key)
+
+  let eventSeq = 0
+  const deliver = async (app = 'app-a', userId = 'U1'): Promise<void> => {
+    eventSeq += 1
+    await reader.handleMessages([
+      {
+        channelType: medium,
+        channelId: 'C1',
+        sender: userId,
+        content: 'hello',
+        timestamp: new Date(),
+        messageId: `msg-${eventSeq}`,
+        providerIdentity: {
+          medium,
+          providerUserId: userId,
+          providerWorkspaceId: medium === 'telegram' ? null : 'T1',
+          providerChannelId: 'C1',
+          providerEventId: `evt-${eventSeq}`,
+          providerTarget: {
+            hostRef: 'test-host',
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: app,
+          },
+        },
+      },
+    ])
+  }
+  return {
+    adapters,
+    deliver,
+    host,
+    records: () => state.unresolvedNoticesSent.size,
+    runSweep: () => state.cleanupStaleApprovals(),
+    send,
+    texts: () => send.mock.calls.map(([app, content]) => `${app}: ${content}`),
+  }
+}
+
+describe.each(NOTICE_MEDIA)('unresolved notice cause and limiter on %s', medium => {
+  const NO_MATCH = '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}'
+  const NO_GRANT =
+    '{"authorized":false,"reason":"unresolved","noticeReason":"missing_channel_grant"}'
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('sends the missing-grant notice of the medium when mcp-host says so', async () => {
+    const h = buildTwoAppReader(medium)
+    h.host.body = NO_GRANT
+    await h.deliver()
+    expect(h.texts()).toEqual([`app-a: ${NO_GRANT_TEXT[medium]}`])
+  })
+
+  it.each([
+    ['no_match', NO_MATCH],
+    ['absent', '{"authorized":false,"reason":"unresolved"}'],
+    ['unknown', '{"authorized":false,"reason":"unresolved","noticeReason":"banana"}'],
+  ])('keeps the link copy when the cause is %s', async (_cause, body) => {
+    const h = buildTwoAppReader(medium)
+    h.host.body = body
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(1)
+    expect(h.send.mock.calls[0]![1].startsWith(LINK_COPY_START[medium])).toBe(true)
+  })
+
+  it('sends one notice per cause', async () => {
+    const h = buildTwoAppReader(medium)
+    h.host.body = NO_MATCH
+    await h.deliver()
+    await h.deliver()
+    h.host.body = NO_GRANT
+    await h.deliver()
+    await h.deliver()
+    expect(h.texts()).toEqual([
+      expect.stringContaining(`app-a: ${LINK_COPY_START[medium]}`),
+      `app-a: ${NO_GRANT_TEXT[medium]}`,
+    ])
+  })
+
+  it('counts an absent cause and no_match as one', async () => {
+    const h = buildTwoAppReader(medium)
+    await h.deliver()
+    h.host.body = NO_MATCH
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends one notice per app in the same conversation', async () => {
+    const h = buildTwoAppReader(medium)
+    h.host.body = NO_GRANT
+    await h.deliver('app-a')
+    await h.deliver('app-b')
+    await h.deliver('app-a')
+    await h.deliver('app-b')
+    expect(h.texts()).toEqual([
+      `app-a: ${NO_GRANT_TEXT[medium]}`,
+      `app-b: ${NO_GRANT_TEXT[medium]}`,
+    ])
+  })
+
+  it('tries a failed notice again after 60 seconds and not before', async () => {
+    const h = buildTwoAppReader(medium)
+    h.send.mockRejectedValueOnce(new Error('send refused'))
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(59 * SECOND_MS)
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(SECOND_MS)
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(2)
+
+    // The second attempt was sent, so the next one is a day away.
+    await vi.advanceTimersByTimeAsync(DAY_MS - SECOND_MS)
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(SECOND_MS)
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(3)
+  })
+
+  it('sends one notice for two messages that arrive during one send', async () => {
+    const h = buildTwoAppReader(medium)
+    let finishSend = (): void => undefined
+    h.send.mockImplementationOnce(
+      () =>
+        new Promise<void>(resolve => {
+          finishSend = resolve
+        })
+    )
+    const first = h.deliver()
+    await vi.advanceTimersByTimeAsync(0)
+    // Witness: the first notice is being sent when the second message arrives.
+    expect(h.send).toHaveBeenCalledTimes(1)
+    await h.deliver()
+    finishSend()
+    await first
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses the notice past the cap and does not count expired records', async () => {
+    const h = buildTwoAppReader(medium)
+    for (let i = 0; i < UNRESOLVED_NOTICE_GLOBAL_CAP; i += 1) await h.deliver('app-a', `U-${i}`)
+    expect(h.send).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP)
+    await h.deliver('app-a', 'U-over')
+    expect(h.send).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP)
+
+    // No sweep has run: the expired records are still in the map.
+    await vi.advanceTimersByTimeAsync(DAY_MS)
+    expect(h.records()).toBe(UNRESOLVED_NOTICE_GLOBAL_CAP)
+    await h.deliver('app-a', 'U-over')
+    expect(h.send).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP + 1)
+
+    // The sweep removes the expired ones and keeps the live one.
+    h.runSweep()
+    expect(h.records()).toBe(1)
+  })
+
+  it('records nothing without an adapter, so the notice goes out once there is one', async () => {
+    const h = buildTwoAppReader(medium)
+    const key = `${medium}:channels/app-a`
+    const adapter = h.adapters.get(key)!
+    h.adapters.delete(key)
+    await h.deliver()
+    // Witness: the notice path ran and reported the missing adapter.
+    const lines = vi.mocked(console.warn).mock.calls.map(call => String(call[0]))
+    expect(lines.some(l => l.includes('unresolved_sender_notice_skipped_no_adapter'))).toBe(true)
+    expect(h.send).not.toHaveBeenCalled()
+    expect(h.records()).toBe(0)
+
+    h.adapters.set(key, adapter)
+    await h.deliver()
+    expect(h.send).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('the missing-grant notice in a conversation others read (R1-L9)', () => {
+  const NO_MATCH = '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}'
+  const NO_GRANT =
+    '{"authorized":false,"reason":"unresolved","noticeReason":"missing_channel_grant"}'
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  /** The notices for an unlinked sender (U1) and for a linked sender with no grant (U2). */
+  async function noticesForBothCauses(medium: 'teams' | 'telegram'): Promise<string[]> {
+    const h = buildTwoAppReader(medium)
+    h.host.body = NO_MATCH
+    await h.deliver('app-a', 'U1')
+    h.host.body = NO_GRANT
+    await h.deliver('app-a', 'U2')
+    // Witness: both senders got a notice.
+    expect(h.send).toHaveBeenCalledTimes(2)
+    return h.send.mock.calls.map(([, content]) => content)
+  }
+
+  it('on Telegram, tells a linked sender with no grant what it tells an unlinked one', async () => {
+    const [unlinked, noGrant] = await noticesForBothCauses('telegram')
+    expect(unlinked).toEqual(TELEGRAM_COPY)
+    expect(noGrant).toEqual(TELEGRAM_COPY)
+  })
+
+  it('on Teams, keeps the missing-grant text, which control-api sends before any account lookup', async () => {
+    const [unlinked, noGrant] = await noticesForBothCauses('teams')
+    expect(unlinked?.startsWith(LINK_COPY_START.teams)).toBe(true)
+    expect(noGrant).toEqual(NO_GRANT_COPY)
   })
 })
 

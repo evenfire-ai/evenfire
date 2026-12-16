@@ -425,22 +425,26 @@ export class TeamsAdapter implements ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<string | undefined> {
     const card = adaptiveCard(content, options)
-    const activity: Record<string, unknown> = card
-      ? {
-          type: 'message',
-          summary: content,
-          attachments: [card],
-        }
-      : {
-          type: 'message',
-          text: content || ' ',
-        }
-    if (replyToMessageId) {
-      activity.replyToId = replyToMessageId
+    const documents = (attachments ?? []).slice(0, config.attachmentMaxCount)
+    const postedIds: Array<string | undefined> = []
+    // Without a text or a card the attachments are the message: no blank one goes before them.
+    if (content || card || documents.length === 0) {
+      const activity: Record<string, unknown> = card
+        ? {
+            type: 'message',
+            summary: content,
+            attachments: [card],
+          }
+        : {
+            type: 'message',
+            text: content || ' ',
+          }
+      if (replyToMessageId) {
+        activity.replyToId = replyToMessageId
+      }
+      postedIds.push(await this.postActivity(channelId, activity, replyToMessageId))
     }
 
-    const messageId = await this.postActivity(channelId, activity, replyToMessageId)
-    const documents = (attachments ?? []).slice(0, config.attachmentMaxCount)
     let unsupported = 0
     for (const attachment of documents) {
       const text = decodedAttachmentText(attachment)
@@ -448,28 +452,32 @@ export class TeamsAdapter implements ChannelAdapter {
         unsupported += 1
         continue
       }
-      await this.postActivity(
-        channelId,
-        {
-          type: 'message',
-          text: codeFenceForAttachment(attachment, text),
-          ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
-        },
-        replyToMessageId
+      postedIds.push(
+        await this.postActivity(
+          channelId,
+          {
+            type: 'message',
+            text: codeFenceForAttachment(attachment, text),
+            ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
+          },
+          replyToMessageId
+        )
       )
     }
     if (unsupported > 0) {
-      await this.postActivity(
-        channelId,
-        {
-          type: 'message',
-          text: `${unsupported} generated file(s) could not be delivered to Teams.`,
-          ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
-        },
-        replyToMessageId
+      postedIds.push(
+        await this.postActivity(
+          channelId,
+          {
+            type: 'message',
+            text: `${unsupported} generated file(s) could not be delivered to Teams.`,
+            ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
+          },
+          replyToMessageId
+        )
       )
     }
-    return messageId
+    return postedIds[0]
   }
 
   async sendFileConsent(
