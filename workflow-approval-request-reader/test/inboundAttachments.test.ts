@@ -1068,6 +1068,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerConversationId: 'a:personal-chat-1',
         providerThreadRootId: 'teams-s13-act-1',
         providerReplyToMessageId: 'teams-s13-act-1',
+        providerSourceMessageId: 'teams-s13-act-1',
         providerChannelType: 'personal',
         providerEventId: 'teams:tenant-1:a:personal-chat-1:teams-s13-act-1',
         providerMessageId: 'teams-s13-act-1',
@@ -2039,6 +2040,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         conversationId: '19:abc@thread.tacv2',
         threadConversationId: '19:abc@thread.tacv2;messageid=9001',
         replyToId: 'teams-br17-reply-to',
+        sourceMessageId: 'teams-br17-act-400',
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
         text: expectedNotice,
       })

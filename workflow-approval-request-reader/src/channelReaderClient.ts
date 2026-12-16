@@ -185,7 +185,9 @@ export async function handoffSlackEnrollmentToChannelReader(
   if (!channelRef) {
     return { ok: false, status: 400, error: 'invalid_communication_channel_ref', retryable: false }
   }
-  const responseThreadTs = target.replyInThreads ? threadTs || providerMessageTs || null : null
+  // A code typed inside a thread is answered there; a top-level one is answered under
+  // itself only when the channel replies in threads.
+  const responseThreadTs = threadTs || (target.replyInThreads ? providerMessageTs || null : null)
   const body = {
     kind: 'slack.enrollment',
     nonce: enrollment.nonce,
@@ -229,6 +231,9 @@ export async function handoffTeamsMessageToChannelReader(
     providerConversationId: command.providerConversationId,
     providerThreadRootId: command.providerThreadRootId ?? null,
     providerReplyToMessageId: command.providerReplyToMessageId ?? command.providerMessageTs,
+    ...(command.providerSourceMessageId
+      ? { providerSourceMessageId: command.providerSourceMessageId }
+      : {}),
     providerChannelType: command.providerChannelType ?? null,
     providerEventId: command.providerEventId,
     providerMessageId: command.providerMessageTs,

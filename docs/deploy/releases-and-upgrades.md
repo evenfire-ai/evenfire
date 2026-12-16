@@ -695,11 +695,20 @@ kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -
       | "\(.metadata.namespace)/\(.metadata.name) -> \(.spec.credentialsSecretRef.name)"'
 ```
 
-Until you repair a refused channel, a cron result for one of its conversations
-goes out through the adapter of another channel of the Host that lists the same
-conversation. When none does, it goes out through the Host's first adapter of
-the same medium, when the Host has one. Another channel's bot can then post it, or fail to post it and hold back
-the results after it.
+Until you repair a refused channel, the reader does not post the cron results
+of jobs created in its Slack, Teams or Telegram conversations. Such a job
+records the CommunicationChannel it was created through, and its results go out
+only through that channel's adapter, which a refused channel does not have. The
+reader logs `channel_adapter_missing` once and a
+`No adapter for <medium>, cannot deliver cron result <id>` warning at every
+poll, leaves the result in mcp-host and still delivers the results after it.
+mcp-host keeps an unacknowledged result for 30 minutes after the end of its
+run: a result is posted when you repair the channel within that time, and is
+dropped after it. A job stored before mcp-host recorded the channel goes out
+through the adapter of another channel of the Host that lists the same
+conversation, or else through the Host's first adapter of the same medium, so
+another channel's bot can post it. The reader sends no email cron results: it
+has no recipient for them.
 
 To repair one, see
 [Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).
@@ -979,7 +988,8 @@ Slack direct messages with `replyInThreads` false or unset keep their session.
 - Slack channels, private channels and group DMs with `replyInThreads` false or
   unset: a message inside a thread uses that thread's own session, and the
   agent's reply is posted in that thread. Before, it shared the sender's channel
-  session. Workflow-approval decision notices still post at the top level.
+  session. In this release, workflow-approval decision notices still post at the
+  top level; later releases post them in that thread too.
 - Teams channels: one session per sender and thread, keyed by the thread's root
   post.
 

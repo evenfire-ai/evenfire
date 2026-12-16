@@ -86,12 +86,10 @@ it('admits one read and joins a same-key alias without a second body request', a
         })
     ),
   }
-  bridge.editorResolve
-    .mockResolvedValueOnce({ kind: 'resolved', resource })
-    .mockResolvedValueOnce({
-      kind: 'resolved',
-      resource: { ...resource, resourceId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' },
-    })
+  bridge.editorResolve.mockResolvedValueOnce({ kind: 'resolved', resource }).mockResolvedValueOnce({
+    kind: 'resolved',
+    resource: { ...resource, resourceId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' },
+  })
   const controller = new EditorCandidateController(owner, bridge)
   const first = await controller.edit(request())
   if (first.kind !== 'admitted') throw new Error('admission')
