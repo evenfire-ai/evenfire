@@ -1380,7 +1380,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       type: 'message',
       id,
       ...(replyToId ? { replyToId } : {}),
-      text,
+      // Outside a personal chat the reader acts only on a message that mentions the bot.
+      text: `<at>evenfire</at> ${text}`,
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: { id: conversationId, conversationType: 'channel', tenantId: 'tenant-1' },
