@@ -1543,11 +1543,13 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
   const rows: Row[] = [
     {
       name: 'Telegram group',
-      // One chat message through bots A and B: one task, one entry per bot.
+      // One chat message through bots A and B: mcp-host admits each bot's
+      // delivery as its own task (mcp-host/src/queue/messageQueue.ts:223-233),
+      // so one task, one request and one entry per bot.
       primeTwoEntries: async h => {
         const chatMessage = update(BASIC_GROUP, 'run the tool')
         await triggerTelegram(h, BOT_A, chatMessage, 'task-1', 'approval-1')
-        await triggerTelegram(h, BOT_B, chatMessage, 'task-1', 'approval-1')
+        await triggerTelegram(h, BOT_B, chatMessage, 'task-2', 'approval-2')
       },
       send: (h, _suffix, content) => telegramText(h, BOT_A, update(BASIC_GROUP, content)),
     },
