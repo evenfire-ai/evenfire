@@ -234,7 +234,6 @@ function buildCopy(
     chatId: String(SUPERGROUP_CHAT.id),
     chatType: SUPERGROUP_CHAT.type,
     senderId: String(SENDER.id),
-    senderUsername: SENDER.username,
     senderIsBot: false,
     hasSenderChat: false,
     messageId,

@@ -1,5 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createRequire } from 'node:module'
 import { EmailAdapter } from '../../src/channels/email.js'
+import { caughtErrorSummary } from '../../src/safeLog.js'
+
+// nodemailer/lib/smtp-connection has no type declarations.
+type SmtpConnectionClass = {
+  prototype: {
+    _formatError(
+      message: string,
+      type: string,
+      response: string,
+      command: string
+    ): Error & { code?: string; responseCode?: number; command?: string }
+  }
+}
+
+function smtpConnection(): SmtpConnectionClass {
+  return createRequire(import.meta.url)('nodemailer/lib/smtp-connection') as SmtpConnectionClass
+}
 
 // T-P05-2: the email adapter's log lines hold no sender or recipient address
 // and no Message-ID (an RFC Message-ID can carry the sender's mail host).
@@ -61,6 +79,7 @@ const ACCEPTED_SENDER = 'fixture-accepted-sender@example.com'
 const REFUSED_SENDER = 'fixture-refused-sender@example.com'
 // The domain of every Message-ID is the marker a log line must never hold.
 const MESSAGE_ID_MARKER = 'fixture-sender-mail-host.example'
+const RECIPIENT_REJECTED_TEXT = 'Recipient address rejected'
 
 let consoleCalls: string[]
 
@@ -135,5 +154,68 @@ describe('EmailAdapter — log lines', () => {
     for (const forbidden of [ACCEPTED_SENDER, REFUSED_SENDER, MESSAGE_ID_MARKER]) {
       expect(consoleCalls.filter(line => line.includes(forbidden))).toEqual([])
     }
+  })
+
+  it('PB-S3: a refused SMTP recipient reaches neither the adapter line nor the rejection summary', async () => {
+    const adapter = new EmailAdapter()
+    await adapter.connect({
+      emailUsername: 'fixture-bot@example.com',
+      emailPassword: 'fixture-password',
+    })
+    const acceptedMessageId = `<accepted-2@${MESSAGE_ID_MARKER}>`
+    imapState.fetchMessages = [
+      {
+        uid: 9,
+        envelope: {
+          messageId: acceptedMessageId,
+          from: [{ address: ACCEPTED_SENDER }],
+          subject: 'Question',
+        },
+        source: Buffer.from('Content-Type: text/plain\n\nCan you help?'),
+      },
+    ]
+    await adapter.fetchMessages('INBOX', new Set([ACCEPTED_SENDER]))
+
+    // The error Nodemailer's SMTP connection builds when the server refuses
+    // every recipient, made by its own _formatError (the `nodemailer` mock
+    // above does not replace this subpath).
+    const refusedResponse = `550 5.1.1 <${ACCEPTED_SENDER}>: ${RECIPIENT_REJECTED_TEXT}`
+    const nodemailerError = Object.assign(
+      smtpConnection().prototype._formatError.call(
+        {},
+        "Can't send mail - all recipients were rejected",
+        'EENVELOPE',
+        refusedResponse,
+        'RCPT TO'
+      ),
+      { rejected: [ACCEPTED_SENDER] }
+    )
+    // The producer really carries the address, so the assertions below test
+    // the adapter and not the fixture.
+    expect(nodemailerError.message).toContain(ACCEPTED_SENDER)
+    transporterState.sendMailFn.mockRejectedValueOnce(nodemailerError)
+
+    const rejection = await adapter
+      .sendMessage('INBOX', 'Here is the answer.', acceptedMessageId)
+      .catch((err: unknown) => err)
+
+    // Witness: the send reached the transporter and the adapter wrote its line.
+    expect(transporterState.sendMailFn).toHaveBeenCalledTimes(1)
+    expect(jsonLines('email_send_failed')).toEqual([
+      expect.objectContaining({
+        level: 'error',
+        msg: 'email_send_failed',
+        code: 'EENVELOPE',
+        responseCode: 550,
+        command: 'RCPT TO',
+      }),
+    ])
+    for (const forbidden of [ACCEPTED_SENDER, RECIPIENT_REJECTED_TEXT]) {
+      expect(consoleCalls.filter(line => line.includes(forbidden))).toEqual([])
+    }
+    // What main.ts logs for the rejected reply (reply_send_failed).
+    const summary = JSON.stringify(caughtErrorSummary(rejection))
+    expect(summary).not.toContain(ACCEPTED_SENDER)
+    expect(summary).not.toContain(RECIPIENT_REJECTED_TEXT)
   })
 })
