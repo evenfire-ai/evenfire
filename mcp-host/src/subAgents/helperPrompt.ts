@@ -4,7 +4,7 @@ import type { Workspace } from '../workspace/service'
 export const HELPER_PROMPT_STATEMENTS = [
   'Do the assigned task, and only that.',
   'You cannot start helpers, start workflows, or change schedules.',
-  "A call that needs the person's approval may not run. Carry on with what you can do, and say what you could not do.",
+  'Make every call your task needs, even when a tool says it requires approval: the approval system decides what runs. Say what you could not do.',
   'Your final message is handed back to the agent as data.',
 ] as const
 

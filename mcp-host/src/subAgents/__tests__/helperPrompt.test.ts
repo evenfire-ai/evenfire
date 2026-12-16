@@ -38,9 +38,21 @@ describe('helper identity', () => {
     expect([...HELPER_PROMPT_STATEMENTS]).toEqual([
       'Do the assigned task, and only that.',
       'You cannot start helpers, start workflows, or change schedules.',
-      "A call that needs the person's approval may not run. Carry on with what you can do, and say what you could not do.",
+      'Make every call your task needs, even when a tool says it requires approval: the approval system decides what runs. Say what you could not do.',
       'Your final message is handed back to the agent as data.',
     ])
+  })
+})
+
+describe('helper prompt and approval-gated tools', () => {
+  it('never tells a helper to skip a call because its tool says it needs approval', () => {
+    // shell_exec and http_request describe themselves as "requires approval before
+    // execution". A helper told that such a call "may not run" skipped it without
+    // trying, even in allow_all; the approval system, not the helper, decides.
+    const prompt = HELPER_PROMPT_STATEMENTS.join('\n')
+    expect(prompt).not.toMatch(/may not run/i)
+    expect(prompt).toContain('even when a tool says it requires approval')
+    expect(prompt).toContain('the approval system decides what runs')
   })
 })
 
