@@ -2149,7 +2149,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
   }
 
   /** Answer bodies copied from the control-api routes that send them
-   *  (`capi/src/routes/admin/resources.ts`: `sendSlackAppCheckRefusal`,
+   *  (`control-api/src/routes/admin/resources.ts`: `sendSlackAppCheckRefusal`,
    *  `sendPrunedProviderSettingError`), turned into the error `apiSend` throws
    *  by the page's own `formatApiError`. */
   const SLACK_APP_SHARED_TEXT =
@@ -2702,20 +2702,34 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await expectUnknownOutcome(server, variant, firstBody, api.REQUEST_TIMED_OUT_MESSAGE)
   })
 
+  /** The two 500 bodies of control-api's error handler (`control-api/src/http/errorHandler.ts`,
+   *  unhandled error): production sends no `message`, other environments send the
+   *  error's message. No control-api producer on this route ends a 5xx text with a
+   *  period, so the second body's `message` is the status text with one added, to
+   *  pin the single period before "Retry Save". */
+  const SERVER_ERROR_BODIES: [string, Record<string, unknown>][] = [
+    ['production body', { error: 'Internal Server Error', correlationId: 'fixture-correlation' }],
+    [
+      'body whose message ends with a period',
+      {
+        error: 'Internal Server Error',
+        message: 'Internal Server Error.',
+        correlationId: 'fixture-correlation',
+      },
+    ],
+  ]
+
   it.each(
-    VARIANTS.flatMap(variant => [
-      [variant, 'Internal error.'],
-      [variant, 'Internal error'],
-    ])
-  )('case 16: a 500 answer to the spec PUT, %s, text "%s"', async (variant, text) => {
+    VARIANTS.flatMap(variant => SERVER_ERROR_BODIES.map(([label, body]) => [variant, label, body]))
+  )('case 16: a 500 answer to the spec PUT, %s, %s', async (variant, _label, body) => {
     const { server, firstBody } = await unknownSpecOutcome(variant as UnknownVariant, () =>
-      answer(500, 'Internal Server Error', { error: text })
+      answer(500, 'Internal Server Error', body as Record<string, unknown>)
     )
     await expectUnknownOutcome(
       server,
       variant as UnknownVariant,
       firstBody,
-      '500 Internal Server Error - Internal error.'
+      '500 Internal Server Error - Internal Server Error.'
     )
   })
 
