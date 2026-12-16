@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { AuthExpiredError } from '@lib/api'
 import type {
   ApprovalChannelTarget,
   WorkflowApprovalMediumAccount,
@@ -569,5 +570,74 @@ describe('TelegramVerificationPanel empty state', () => {
       expect(within(cell).getByText('Not connected')).toHaveClass('cu-status-tag--not-connected')
     }
     expect(screen.queryByText('No Telegram channels are assigned to you.')).not.toBeInTheDocument()
+  })
+})
+
+describe('TelegramVerificationPanel accounts refresh after the connection dialog closes', () => {
+  const target: ApprovalChannelTarget = {
+    id: 'target-1',
+    medium: 'telegram',
+    agentName: 'Ops agent',
+    channelName: 'Ops chat',
+    channelNamespace: 'ops',
+    botLabel: 'Ops bot',
+    botUsername: 'ops_bot',
+    botDeepLink: null,
+    status: 'ready',
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  function panel(onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>, count: number) {
+    return (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={[]}
+          disabled={false}
+          medium="telegram"
+          onAccountsRefresh={onAccountsRefresh}
+          onRemoveAccount={() => undefined}
+          targets={[target]}
+          connectRequestCount={count}
+        />
+      </ToastProvider>
+    )
+  }
+
+  async function openAndCloseDialog(
+    onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>
+  ) {
+    const view = render(panel(onAccountsRefresh, 0))
+    view.rerender(panel(onAccountsRefresh, 1))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Telegram channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    // Let the rejected refresh settle before reading the page.
+    await act(async () => {})
+    return view
+  }
+
+  it('shows the refresh error after the connection dialog closes', async () => {
+    const onAccountsRefresh = vi.fn().mockRejectedValue(new Error('accounts refresh failed'))
+
+    const { container } = await openAndCloseDialog(onAccountsRefresh)
+
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    await waitFor(() =>
+      expect(container.querySelector('.message--error')).toHaveTextContent(
+        'accounts refresh failed'
+      )
+    )
+  })
+
+  it('shows no banner for a session-expiry refresh error after the dialog closes', async () => {
+    const onAccountsRefresh = vi.fn().mockRejectedValue(new AuthExpiredError())
+
+    const { container } = await openAndCloseDialog(onAccountsRefresh)
+
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('.message--error')).toBeNull()
   })
 })

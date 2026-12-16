@@ -22,6 +22,7 @@ import {
   IconTelegram,
   IconTimer,
 } from '@components/icons'
+import { isSilentApiError } from '@lib/api'
 import {
   approvalAccountBotLabel,
   approvalAccountConversationTypeLabel,
@@ -200,7 +201,11 @@ export function TelegramVerificationPanel({
     if (busy) return
     setBypassTargetSelection(false)
     setModalOpen(false)
-    void onAccountsRefresh().catch(() => undefined)
+    void onAccountsRefresh().catch((err: unknown) => {
+      // A silent error is an expired session that the API client has already handled.
+      if (isSilentApiError(err)) return
+      setError(err instanceof Error ? err.message : `Failed to refresh ${providerLabel} channels`)
+    })
   }
 
   async function handleCopy(value: string, label: string) {
