@@ -1,11 +1,7 @@
+import { answerTextRejected } from '@clerum/reply-text-guard'
 import type { Message, SendMessageOptions } from './types'
 
 const ASK_ACTION = /^ask:(\d+):([A-Za-z0-9_-]{16})$/
-// Keep this aligned with mcp-host askUserPolicy SECRET and DISCLOSED_INTERNAL_ID.
-const SECRET =
-  /\b(?:bearer\s+\S+|sk-[a-z0-9]|ghp_[a-z0-9]|xox[baprs]-[a-z0-9])|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:password|pwd)\s*[:=]\s*\S{8,}/i
-const DISCLOSED_INTERNAL_ID =
-  /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\s*(?::\s*|\s+(?:is|are|equals)\s+|\s+)[A-Za-z0-9][\w./:-]*[.!?]?\s*$/i
 
 export const QUESTION_SHARED_LINE = 'A choice is needed'
 export const QUESTION_ANSWERED_LINE = 'Answered.'
@@ -93,7 +89,7 @@ export function selectionForAskIndex(index: number, options: readonly string[]):
 }
 
 export function questionTextRejected(value: string): boolean {
-  return SECRET.test(value) || DISCLOSED_INTERNAL_ID.test(value)
+  return answerTextRejected(value)
 }
 
 /** A credential-shaped reply is skipped and the raw value is not returned. */

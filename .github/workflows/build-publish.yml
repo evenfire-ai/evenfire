@@ -294,6 +294,7 @@ jobs:
           filters: |
             channel-reader:
               - 'channel-reader/**'
+              - 'packages/reply-text-guard/**'
             workflow-approval-request-reader:
               - 'workflow-approval-request-reader/**'
             control-api:
@@ -330,6 +331,7 @@ jobs:
             mcp-host:
               - 'mcp-host/**'
               - 'packages/action-context-contracts/**'
+              - 'packages/reply-text-guard/**'
               - 'packages/llm-provider-attempt-contract/**'
               - 'packages/codex-catalog-projection/**'
               - 'packages/llm-providers/**'
@@ -452,6 +454,7 @@ jobs:
         include:
           - image: channel-reader
             path: channel-reader
+            rooted: true
             changed: ${{ needs.detect.outputs.channel-reader }}
           - image: workflow-approval-request-reader
             path: workflow-approval-request-reader
