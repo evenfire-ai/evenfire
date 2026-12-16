@@ -1222,9 +1222,7 @@ export async function hasActiveFixedModeChannel(
   hostName: string,
   signal?: AbortSignal
 ): Promise<boolean> {
-  const items = signal
-    ? await gateway.listResource('communicationchannels', namespace, signal)
-    : await gateway.listResource('communicationchannels', namespace)
+  const items = await gateway.listResource('communicationchannels', namespace, signal)
   return items.some(item => {
     if (!isPlainObject(item) || !isPlainObject(item.spec)) return false
     const spec = item.spec

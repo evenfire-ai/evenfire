@@ -823,7 +823,7 @@ describe('hasActiveFixedModeChannel', () => {
     const list = vi.spyOn(gateway, 'listResource')
     await hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)
     expect(list).toHaveBeenCalledTimes(1)
-    expect(list).toHaveBeenCalledWith('communicationchannels', channelsNamespace)
+    expect(list).toHaveBeenCalledWith('communicationchannels', channelsNamespace, undefined)
   })
 
   it('forwards an abort signal to the channel list', async () => {
