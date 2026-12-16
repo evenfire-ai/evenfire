@@ -474,8 +474,9 @@ function reduceLocalEvent(
         // A catalog badge was never live on this device: only the catalog, which
         // lags on purpose, raised it. A read of the Host that started after the
         // page and before any send outranks it, also downwards. Any other answer
-        // is dropped without handing the entry to `local`, so the next page can
-        // still correct it.
+        // is dropped without handing the entry to `local`, so a resume does not
+        // wake its Host for it. The reconcile still seals the clock, so only a
+        // page issued past the outbox grace corrects it.
         if (state.source === 'catalog') {
           if (event.snapshotEpoch !== state.epoch || event.hostSaidIdle !== true) {
             return {
