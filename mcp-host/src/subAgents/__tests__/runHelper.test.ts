@@ -12,6 +12,7 @@ import {
 } from '../../core/orchestration/__tests__/toolUseLoopRetryableTestUtils'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../../core/orchestration/loopConfig'
+import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { BasicSafety } from '../../core/safety/safety'
 import type { LoopResult, PendingApproval, RespondResult } from '../../core/types'
 import { CodexProxyError } from '../../llm/codexLlmProxyClient'
@@ -417,7 +418,10 @@ describe('runHelper outcome mapping', () => {
     })
   })
 
-  it('stops when a signal fires after a withheld call, without re-entering', async () => {
+  it('runHelper itself stops after a withheld call once the signal fired, without re-entering (loop not wired to the signal)', async () => {
+    // loop.config.abortSignal is left unset, so the loop hands the withheld
+    // call back and only runHelper's own check can stop. Production wires the
+    // signal into the loop; the two cases below run that way.
     const abort = new AbortController()
     const { loop, reasoning } = makeLoop({
       cards: { github__list_issues: {} },
@@ -434,6 +438,46 @@ describe('runHelper outcome mapping', () => {
     expect(r.status).toBe('cancelled')
     expect(vi.mocked(reasoning.continueWithToolResults)).not.toHaveBeenCalled()
     expect(r.needs_approval).toHaveLength(1)
+  })
+
+  /** A card-raising call, with the loop reading the helper's signal as helperLoopBuilder wires it. */
+  function wiredToSignal() {
+    const abort = new AbortController()
+    const made = makeLoop({
+      cards: { github__list_issues: {} },
+      results: [toolCalls(call('c1', 'github__list_issues')), text('never')],
+    })
+    made.loop.config.abortSignal = abort.signal
+    vi.mocked(runToolUseLoop).mockClear()
+    return { abort, ...made }
+  }
+
+  it('an abort during admission, with the signal wired as helperLoopBuilder does, cancels and hands back nothing', async () => {
+    const { abort, loop, reasoning } = wiredToSignal()
+    const original = loop.config.loopController.beforeTool.bind(loop.config.loopController)
+    loop.config.loopController.beforeTool = (...a) => {
+      const gate = original(...a)
+      abort.abort()
+      return gate
+    }
+    const r = await runHelper(input({ signal: abort.signal }), loop)
+    expect(r.status).toBe('cancelled')
+    expect(r.needs_approval).toEqual([])
+    expect(vi.mocked(reasoning.respondWithTools)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(reasoning.continueWithToolResults)).not.toHaveBeenCalled()
+    expect(vi.mocked(runToolUseLoop)).toHaveBeenCalledTimes(1)
+  })
+
+  it('a signal that fires after the call was withheld, with the signal wired, stops without re-entering', async () => {
+    const { abort, loop, reasoning } = wiredToSignal()
+    // Fires after admission, when the loop hands the suspended call back.
+    loop.config.events.on('tool:approval_needed', () => abort.abort())
+    const r = await runHelper(input({ signal: abort.signal }), loop)
+    expect(r.status).toBe('cancelled')
+    expect(r.needs_approval).toHaveLength(1)
+    expect(vi.mocked(reasoning.respondWithTools)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(reasoning.continueWithToolResults)).not.toHaveBeenCalled()
+    expect(vi.mocked(runToolUseLoop)).toHaveBeenCalledTimes(1)
   })
 
   it('sets maxIterations from what is left before each run', async () => {
