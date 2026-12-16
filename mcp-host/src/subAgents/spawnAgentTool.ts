@@ -306,9 +306,11 @@ export class SpawnAgentTool implements Tool {
       return emptyResult(task.label, 'refused', HOST_CAP_TEXT)
     })
     const all = [...settled, ...refused]
-    // The same filter runHelper builds `files` from, so the reply carries
+    // The same filter runHelper builds `files` from, so the spawn returns
     // exactly the files each result lists; the parent's collection checks it
-    // once more.
+    // once more. The reply then delivers them under the Host's attachment cap
+    // (CLERUM_ATTACHMENT_MAX_COUNT, 3 by default, shared with the parent's own
+    // files), so a listed file is not always delivered.
     const attachments: Attachment[] = all.flatMap(result =>
       result.attachments.filter(isInternalGeneratedArtifactAttachment)
     )

@@ -209,11 +209,12 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
     'Helper finished'
   )
 
-  // Only generator files reach the parent's reply: the spawn and the parent's
-  // attachment collection keep exactly this set. MCP images and workflow
-  // results a helper collected are not delivered, so `files` must not list
-  // them, and both fields come from the one filtered array.
-  const delivered = loop.files.filter(isInternalGeneratedArtifactAttachment)
+  // Only generator files can reach the parent's reply: the spawn and the
+  // parent's attachment collection keep exactly this set, and the reply then
+  // applies the Host's attachment cap. MCP images and workflow results a
+  // helper collected are never delivered, so `files` must not list them, and
+  // both fields come from the one filtered array.
+  const generated = loop.files.filter(isInternalGeneratedArtifactAttachment)
 
   return {
     label: input.label,
@@ -224,8 +225,8 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
     needs_approval: needsApproval,
     ...(omitted > 0 ? { needs_approval_omitted: omitted } : {}),
     denied: [],
-    files: delivered.map(f => f.filename ?? f.artifactName ?? f.id),
-    attachments: delivered,
+    files: generated.map(f => f.filename ?? f.artifactName ?? f.id),
+    attachments: generated,
   }
 }
 
