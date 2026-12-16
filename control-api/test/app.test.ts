@@ -100,11 +100,11 @@ describe('app router wiring', () => {
       }
 
       // This reaches tracing auth instead of being rejected by the unrelated
-      // global 1 KiB parser. The missing credential is the expected boundary.
+      // global 1 KiB parser. A missing credential is 401 so the producer refreshes.
       await request(app)
         .post('/api/v1/internal/tracing/agent-run-events')
         .send(validSizedBody)
-        .expect(403)
+        .expect(401)
 
       await request(app)
         .post('/api/v1/internal/tracing/agent-run-events')

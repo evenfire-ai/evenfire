@@ -5,6 +5,10 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
+import {
+  governedTraceAdmissionRequestsTotal,
+  governedTraceOperationalErrorsTotal,
+} from '../src/observability/metrics.js'
 import { createInternalAdministrativeEventsRouter } from '../src/routes/internal/administrativeEvents.js'
 import { createInternalAgentRunEventsRouter } from '../src/routes/internal/agentRunEvents.js'
 import { createInternalInfrastructureTelemetryEventsRouter } from '../src/routes/internal/infrastructureTelemetryEvents.js'
@@ -50,6 +54,26 @@ function appWith(router: express.Router) {
     }
   )
   return app
+}
+
+function expiredMcpHostAccessToken(): string {
+  const { token } = issueMcpHostAccessJwt('sandbox-recipes', 'trace-recipe', ['host-a'])
+  const claims = jwt.decode(token)
+  if (!claims || typeof claims === 'string') {
+    throw new Error('fixture access token did not decode')
+  }
+  const { iat: _iat, exp: _exp, ...rest } = claims
+  return jwt.sign(rest, config.adminJwtPrivateKey, {
+    algorithm: 'RS256',
+    expiresIn: -10,
+  })
+}
+
+async function admissionValues() {
+  return (await governedTraceAdmissionRequestsTotal.get()).values as Array<{
+    value: number
+    labels: Record<string, string>
+  }>
 }
 
 function submissionService() {
@@ -202,28 +226,77 @@ describe('internal tracing submission routers', () => {
       {
         path: '/internal/tracing/agent-run-events',
         router: createInternalAgentRunEventsRouter,
+        status: 401,
+        body: { error: 'Unauthorized' },
       },
       {
         path: '/internal/tracing/administrative-events',
         router: createInternalAdministrativeEventsRouter,
+        status: 403,
+        body: { error: 'tracing_submission_forbidden' },
       },
       {
         path: '/internal/tracing/infrastructure-telemetry-events',
         router: createInternalInfrastructureTelemetryEventsRouter,
+        status: 403,
+        body: { error: 'tracing_submission_forbidden' },
       },
     ]
 
     for (const testCase of cases) {
+      governedTraceAdmissionRequestsTotal.reset()
+      governedTraceOperationalErrorsTotal.reset()
       const service = submissionService()
       const response = await request(appWith(testCase.router(service)))
         .post(testCase.path)
         .set('Content-Type', 'application/json')
         .send('{"events":')
 
-      expect(response.status).toBe(403)
-      expect(response.body).toEqual({ error: 'tracing_submission_forbidden' })
+      expect(response.status).toBe(testCase.status)
+      expect(response.body).toEqual(testCase.body)
       expect(service.submit).not.toHaveBeenCalled()
+      const unauthenticated = (await admissionValues()).filter(
+        sample => sample.labels.reason === 'unauthenticated'
+      )
+      if (testCase.status === 401) {
+        expect(unauthenticated).toEqual([
+          expect.objectContaining({
+            labels: { family: 'agent_run', result: 'rejected', reason: 'unauthenticated' },
+            value: 1,
+          }),
+        ])
+      } else {
+        expect(unauthenticated).toEqual([])
+      }
     }
+  })
+
+  it('answers 401 for an expired mcp-host access token and records unauthenticated admission', async () => {
+    governedTraceAdmissionRequestsTotal.reset()
+    governedTraceOperationalErrorsTotal.reset()
+    const service = submissionService()
+    const app = appWith(createInternalAgentRunEventsRouter(service))
+
+    const response = await request(app)
+      .post('/internal/tracing/agent-run-events')
+      .set('Authorization', `Bearer ${expiredMcpHostAccessToken()}`)
+      .send({ events: [{ eventType: 'run_end' }] })
+
+    expect(response.status).toBe(401)
+    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(service.submit).not.toHaveBeenCalled()
+    expect(await admissionValues()).toEqual([
+      expect.objectContaining({
+        labels: { family: 'agent_run', result: 'rejected', reason: 'unauthenticated' },
+        value: 1,
+      }),
+    ])
+    expect((await governedTraceOperationalErrorsTotal.get()).values).toEqual([
+      expect.objectContaining({
+        labels: { scope: 'agent_run', reason: 'unauthenticated' },
+        value: 1,
+      }),
+    ])
   })
 
   it('returns 403 at each family boundary for a credential without submission authority', async () => {

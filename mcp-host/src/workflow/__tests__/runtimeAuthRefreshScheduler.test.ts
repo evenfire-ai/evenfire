@@ -55,6 +55,28 @@ describe('computeNextRefreshDelayMs', () => {
     const delay = computeNextRefreshDelayMs(jwtWithExp(null), now, CFG)
     expect(delay).toBe(CFG.fallbackSec * 1000)
   })
+
+  it('refreshes before the access token expires when that is sooner than the refresh token', () => {
+    const delay = computeNextRefreshDelayMs(
+      jwtWithExp(now / 1000 + 3600),
+      now,
+      CFG,
+      jwtWithExp(now / 1000 + 600)
+    )
+    // Access lead is minIntervalSec, so 600s - 60s. The refresh-token schedule
+    // would have waited 3000s and let the 600s access token lapse.
+    expect(delay).toBe((600 - CFG.minIntervalSec) * 1000)
+  })
+
+  it('clamps to minIntervalSec when the access token is already inside its lead', () => {
+    const delay = computeNextRefreshDelayMs(
+      jwtWithExp(now / 1000 + 3600),
+      now,
+      CFG,
+      jwtWithExp(now / 1000 + 30)
+    )
+    expect(delay).toBe(CFG.minIntervalSec * 1000)
+  })
 })
 
 describe('startRuntimeAuthProactiveRefresh loop', () => {
@@ -110,6 +132,26 @@ describe('startRuntimeAuthProactiveRefresh loop', () => {
     expect(refresh).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(60 * 1000)
     expect(refresh).toHaveBeenCalledTimes(3)
+  })
+
+  it('fires from the access token expiry when that comes first', async () => {
+    const auth = {
+      refreshToken: jwtWithExp(3600),
+      accessToken: jwtWithExp(600),
+    } as McpHostRuntimeAuth
+    const refresh = vi.fn().mockImplementation(async (current: McpHostRuntimeAuth) => {
+      current.refreshToken = jwtWithExp(7200)
+      current.accessToken = jwtWithExp(600 + 540)
+    })
+
+    startRuntimeAuthProactiveRefresh(auth, { refresh, config: CFG, now: () => Date.now() })
+
+    await vi.advanceTimersByTimeAsync(540 * 1000)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(539 * 1000)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1 * 1000)
+    expect(refresh).toHaveBeenCalledTimes(2)
   })
 
   it('is idempotent — a second start while running does not double-arm', async () => {
