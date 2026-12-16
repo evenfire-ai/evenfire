@@ -151,7 +151,6 @@ function buildThrough(
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(message.from.id),
-    senderUsername: message.from.username ?? 'no-username',
     senderIsBot: message.from.is_bot,
     hasSenderChat: false,
     messageId: message.message_id,
