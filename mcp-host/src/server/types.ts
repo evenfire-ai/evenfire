@@ -24,10 +24,14 @@ import type { TaskError } from '../queue/types'
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  /** Microsoft Entra object id of the sender (`from.aadObjectId`), a GUID. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId?: string
+  /** Per-delivery Teams Bot Connector address; forwarded, never persisted. */
+  serviceUrl?: string | null
   providerTarget?: {
     hostRef: string
     communicationChannelNamespace: string
@@ -438,7 +442,7 @@ export interface WorkflowApprovalNotificationClaim {
   medium: WorkflowApprovalNotificationMedium
   providerChannelIds: string[]
   providerWorkspaceId?: string | null
-  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack claims only. */
+  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack and Teams claims. */
   communicationChannelRef?: string | null
   hostRef: string
   limit: number
@@ -484,6 +488,7 @@ export interface WorkflowApprovalMediumEnrollment {
   nonce: string
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null

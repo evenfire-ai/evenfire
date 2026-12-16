@@ -166,6 +166,8 @@ export interface CronJob {
      * session channel id of their origin's CommunicationChannel.
      */
     providerTarget?: ProviderIdentity['providerTarget']
+    /** Teams Bot Connector address of the creating turn, for result delivery. */
+    serviceUrl?: string
   }
 }
 
