@@ -208,3 +208,13 @@ control-api token, channel-reader handoff token) come from the
 Deploy channel-reader to every Host first, then this reader.
 [Upgrade order in Connect Slack](../docs/how-to/connect-slack.md#upgrade-order)
 gives the full order and what each mix of versions does.
+
+This reader sends `opensThread` with every verify-signature request for a
+message or mention from a person, and refuses an answer without a known
+`threadState` with `502 slack_thread_state_missing`. A control-api from before
+the release that adds Slack threads does not send it, so while that control-api
+runs with this reader (deployed before it, or left after control-api is rolled
+back on its own) those messages, `verify` codes included, do not reach the
+agent; `url_verification` challenges, button clicks and other events keep
+working. Deploy control-api first, and to roll the release back, roll back this
+reader before control-api.
