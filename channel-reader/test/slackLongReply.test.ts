@@ -726,20 +726,60 @@ describe('Slack answer pieces', () => {
   )
 
   it.each([
-    ['a user', '<@U123>', '<⁠@U123>'],
-    ['a labelled user', '<@U123|sam>', '<⁠@U123|sam>'],
-    ['a channel', '<#C123>', '<⁠#C123>'],
-    ['a labelled channel', '<#C123|general>', '<⁠#C123|general>'],
-    ['everyone here', '<!here>', '<⁠!here>'],
-    ['a user group', '<!subteam^S123>', '<⁠!subteam^S123>'],
-    ['a mention in bold', '**<!channel>**', '**<⁠!channel>**'],
-    ['a mention as link text', '[<@U123>](https://example.com)', '[<⁠@U123>](https://example.com)'],
-    ['a mention in a table', '| <@U123> |\n|---|', '| <⁠@U123> |\n|---|'],
-    ['a mention in inline code', '`<!channel>`', '`<⁠!channel>`'],
-    ['a mention in a fence', '```\n<@U123>\n```', '```\n<⁠@U123>\n```'],
-  ])('makes %s inert in the Markdown', (_name, answer, markdown) => {
+    { name: 'a user', answer: '<@U123>', markdown: '<⁠@U123>', normalized: '<@U123>' },
+    {
+      name: 'a labelled user',
+      answer: '<@U123|sam>',
+      markdown: '<⁠@U123|sam>',
+      normalized: '<@U123|sam>',
+    },
+    { name: 'a channel', answer: '<#C123>', markdown: '<⁠#C123>', normalized: '<#C123>' },
+    {
+      name: 'a labelled channel',
+      answer: '<#C123|general>',
+      markdown: '<⁠#C123|general>',
+      normalized: '<#C123|general>',
+    },
+    { name: 'everyone here', answer: '<!here>', markdown: '<⁠!here>', normalized: '<!here>' },
+    {
+      name: 'a user group',
+      answer: '<!subteam^S123>',
+      markdown: '<⁠!subteam^S123>',
+      normalized: '<!subteam^S123>',
+    },
+    {
+      name: 'a mention in bold',
+      answer: '**<!channel>**',
+      markdown: '**<⁠!channel>**',
+      normalized: '**<!channel>**',
+    },
+    {
+      name: 'a mention as link text',
+      answer: '[<@U123>](https://example.com)',
+      markdown: '<⁠@U123> (https://example.com)',
+      normalized: '<@U123> (https://example.com)',
+    },
+    {
+      name: 'a mention in a table',
+      answer: '| <@U123> |\n|---|',
+      markdown: '| <⁠@U123> |\n|---|',
+      normalized: '| <@U123> |\n|---|',
+    },
+    {
+      name: 'a mention in inline code',
+      answer: '`<!channel>`',
+      markdown: '`<⁠!channel>`',
+      normalized: '`<!channel>`',
+    },
+    {
+      name: 'a mention in a fence',
+      answer: '```\n<@U123>\n```',
+      markdown: '```\n<⁠@U123>\n```',
+      normalized: '```\n<@U123>\n```',
+    },
+  ])('makes $name inert in the Markdown', ({ answer, markdown, normalized }) => {
     expect(planSlackReply(answer)).toEqual([
-      { kind: 'message', markdown, text: asPlainText(answer) },
+      { kind: 'message', markdown, text: asPlainText(normalized) },
     ])
   })
 
@@ -748,11 +788,10 @@ describe('Slack answer pieces', () => {
     '<!DOCTYPE html>',
     '<!doctype html>',
     '<# not a channel',
-    '<https://docs.example.com|docs>',
     'a < b && c > d',
     '`Map<string, number>`',
     '```\nif (a < b && c > d) {}\n```',
-  ])('keeps %j as written in the Markdown', answer => {
+  ])('leaves %j unchanged in the Markdown', answer => {
     expect(planSlackReply(answer)).toEqual([
       { kind: 'message', markdown: answer, text: asPlainText(answer) },
     ])
@@ -1652,6 +1691,23 @@ describe('Slack answers sent by the reader as Markdown blocks', () => {
         .slice(1)
         .map(piece => expect.objectContaining({ text: piece.text, blocks: block(piece) }))
     )
+  })
+
+  it('a run edits the status message with the normalized answer links', async () => {
+    vi.useFakeTimers()
+    const answer = '[docs](https://docs.example.com/guide)'
+    const h = await slackReader({ response: answer })
+
+    await progressHandle(h.instance).handleMessageWithProgress(slackMessage('report'), h.adapter)
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(h.updates()).toEqual([
+      expect.objectContaining({
+        channel: 'D123',
+        text: 'docs (https://docs.example.com/guide)',
+        blocks: [{ type: 'markdown', text: 'docs (https://docs.example.com/guide)' }],
+      }),
+    ])
   })
 
   it.each([

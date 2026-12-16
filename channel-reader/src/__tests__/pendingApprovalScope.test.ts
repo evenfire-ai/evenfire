@@ -185,7 +185,6 @@ function telegramGroupMessage(bot: TelegramGroupBot, messageId: number, text: st
     chatId: String(TELEGRAM_SUPERGROUP_ID),
     chatType: 'supergroup',
     senderId: String(TELEGRAM_SENDER_ID),
-    senderUsername: 'fixture_user',
     senderIsBot: false,
     hasSenderChat: false,
     messageId,

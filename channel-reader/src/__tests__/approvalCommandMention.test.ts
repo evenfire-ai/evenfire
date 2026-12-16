@@ -579,7 +579,6 @@ function telegramPrivateChatMessage(messageId: number, text: string): Message {
     chatId: String(chat.id),
     chatType: 'private',
     senderId: String(from.id),
-    senderUsername: from.username,
     senderIsBot: false,
     hasSenderChat: false,
     messageId,

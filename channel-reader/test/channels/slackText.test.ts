@@ -6,6 +6,7 @@ import {
   SLACK_MARKDOWN_TEXT_LIMIT,
   SLACK_SECTION_TEXT_LIMIT,
   type SlackReplyPiece,
+  normalizeSlackLinks,
   planSlackReply,
   runErrorText,
   splitSlackText,
@@ -209,6 +210,312 @@ describe('planSlackReply', () => {
   })
 })
 
+describe('planSlackReply links', () => {
+  type LinkRow = {
+    name: string
+    input: string
+    normalized: string
+    markdown?: string
+  }
+
+  const ROWS: LinkRow[] = [
+    {
+      name: 'rewrites a link to show its label and destination',
+      input: '[docs](https://docs.example.com/guide)',
+      normalized: 'docs (https://docs.example.com/guide)',
+    },
+    {
+      name: 'keeps the destination once when the label equals it',
+      input: '[https://x](https://x)',
+      normalized: 'https://x',
+    },
+    {
+      name: 'keeps the destination once when the label is empty',
+      input: '[](https://x)',
+      normalized: 'https://x',
+    },
+    {
+      name: 'rewrites an angle-bracket link',
+      input: '<https://docs.example.com|docs>',
+      normalized: 'docs (https://docs.example.com)',
+    },
+    {
+      name: 'rewrites an angle-bracket http link',
+      input: '<http://example.com|site>',
+      normalized: 'site (http://example.com)',
+    },
+    {
+      name: 'rewrites an angle-bracket mailto link',
+      input: '<mailto:sam@example.com|sam>',
+      normalized: 'sam (mailto:sam@example.com)',
+    },
+    {
+      name: 'rewrites an image link',
+      input: '![alt](https://x/i.png)',
+      normalized: 'alt (https://x/i.png)',
+    },
+    {
+      name: 'rewrites nested links innermost first',
+      input: '[a [b](u1)](u2)',
+      normalized: 'a b (u1) (u2)',
+    },
+    {
+      name: 'keeps balanced parentheses in a destination',
+      input: '[w](https://en.wikipedia.org/wiki/A_(b))',
+      normalized: 'w (https://en.wikipedia.org/wiki/A_(b))',
+    },
+    {
+      name: 'drops a title and keeps the label and destination',
+      input: '[docs](https://docs.example.com/guide "Guide")',
+      normalized: 'docs (https://docs.example.com/guide)',
+    },
+    {
+      name: 'trims a padded label',
+      input: '[  l  ](u)',
+      normalized: 'l (u)',
+    },
+    {
+      name: 'leaves an escaped opening bracket unchanged',
+      input: '\\[x\\](u)',
+      normalized: '\\[x\\](u)',
+    },
+    {
+      name: 'leaves a link inside an inline code span unchanged',
+      input: '`[a](b)`',
+      normalized: '`[a](b)`',
+    },
+    {
+      name: 'leaves a link inside a fenced block unchanged',
+      input: '```ts\n[a](b)\n```',
+      normalized: '```ts\n[a](b)\n```',
+    },
+    {
+      name: 'leaves a labelled mention to be made inert',
+      input: '<@U1|sam>',
+      normalized: '<@U1|sam>',
+      markdown: '<⁠@U1|sam>',
+    },
+    {
+      name: 'leaves an autolink unchanged',
+      input: '<https://x>',
+      normalized: '<https://x>',
+    },
+    {
+      name: 'copies a destination that contains link syntax verbatim',
+      input: '<https://x/[a](b)|l>',
+      normalized: 'l (https://x/[a](b))',
+    },
+    {
+      name: 'compares the label with the whole destination, not its host',
+      input: '[bank.example.com](https://evil.example/x)',
+      normalized: 'bank.example.com (https://evil.example/x)',
+    },
+    {
+      name: 'rewrites a destination in angle brackets',
+      input: '[w](<https://en.wikipedia.org/wiki/A_(b)>)',
+      normalized: 'w (https://en.wikipedia.org/wiki/A_(b))',
+    },
+    {
+      name: 'copies link syntax in a bracket destination verbatim',
+      input: '[x](https://x/[a](b))',
+      normalized: 'x (https://x/[a](b))',
+    },
+    {
+      name: 'rewrites a label inside an angle-bracket link',
+      input: '<https://x|[a](b)>',
+      normalized: 'a (b) (https://x)',
+    },
+    {
+      name: 'trims a padded angle-bracket link label',
+      input: '<https://x|  l  >',
+      normalized: 'l (https://x)',
+    },
+    {
+      name: 'keeps the destination once for an empty angle-bracket link label',
+      input: '<https://x|>',
+      normalized: 'https://x',
+    },
+    {
+      name: 'keeps the destination once when an angle-bracket link label equals it',
+      input: '<https://x|https://x>',
+      normalized: 'https://x',
+    },
+    {
+      name: 'accepts escaped parentheses in a destination',
+      input: '[a](u\\(x)',
+      normalized: 'a (u\\(x)',
+    },
+    {
+      name: 'leaves a space before a destination unchanged',
+      input: '[a]( https://x)',
+      normalized: '[a]( https://x)',
+    },
+    {
+      name: 'leaves a space after a destination unchanged',
+      input: '[a](https://x )',
+      normalized: '[a](https://x )',
+    },
+    {
+      name: 'leaves a tab before a destination unchanged',
+      input: '[a](\thttps://x)',
+      normalized: '[a](\thttps://x)',
+    },
+    {
+      name: 'matches schemes case-sensitively',
+      input: '<HTTPS://x|l>',
+      normalized: '<HTTPS://x|l>',
+    },
+    {
+      name: 'leaves an upper-case mailto scheme unchanged',
+      input: '<MAILTO:sam@example.com|sam>',
+      normalized: '<MAILTO:sam@example.com|sam>',
+    },
+    {
+      name: 'leaves a label with a line break unchanged',
+      input: '[a\nb](u)',
+      normalized: '[a\nb](u)',
+    },
+    {
+      name: 'leaves an angle-bracket label with a line break unchanged',
+      input: '<https://x|a\nb>',
+      normalized: '<https://x|a\nb>',
+    },
+  ]
+
+  it.each(ROWS)('$name', ({ input, normalized, markdown }) => {
+    const expectedMarkdown = markdown === undefined ? normalized : markdown
+    expect(planSlackReply(input)).toEqual([
+      { kind: 'message', markdown: expectedMarkdown, text: escapeForSlack(normalized) },
+    ])
+  })
+
+  it('keeps every destination of a recognised link in the output', () => {
+    const plain = fc
+      .array(fc.constantFrom('a', 'b', ' ', '\n', '.', ':', '/'), { maxLength: 8 })
+      .map(parts => parts.join(''))
+    const label = fc
+      .array(fc.constantFrom('a', 'b', ' ', '-', '_', '1'), { maxLength: 6 })
+      .map(parts => parts.join(''))
+    const dest = fc
+      .array(fc.constantFrom(...'abcxyzXYZ0123456789._~:/?#@!$&*+,;=%-'.split('')), {
+        minLength: 1,
+        maxLength: 12,
+      })
+      .map(parts => parts.join(''))
+    const form2Dest = fc.oneof(
+      dest.map(value => `http://${value}`),
+      dest.map(value => `https://${value}`),
+      dest.map(value => `mailto:${value}`)
+    )
+    const piece = fc.oneof(
+      plain.map(text => ({ text, destinations: [] as string[] })),
+      fc.tuple(label, dest).map(([text, destination]) => ({
+        text: `[${text}](${destination})`,
+        destinations: [destination],
+      })),
+      fc.tuple(label, dest).map(([text, destination]) => ({
+        text: `![${text}](${destination})`,
+        destinations: [destination],
+      })),
+      fc.tuple(label, dest).map(([text, destination]) => ({
+        text: `[${text}](<${destination}>)`,
+        destinations: [destination],
+      })),
+      fc.tuple(label, dest).map(([text, destination]) => ({
+        text: `[${text}](${destination} "title")`,
+        destinations: [destination],
+      })),
+      fc.tuple(label, form2Dest).map(([text, destination]) => ({
+        text: `<${destination}|${text}>`,
+        destinations: [destination],
+      }))
+    )
+
+    let checked = 0
+    fc.assert(
+      fc.property(fc.array(piece, { maxLength: 8 }), parts => {
+        const input = parts.map(part => part.text).join('')
+        const destinations = parts.flatMap(part => part.destinations)
+        const output = normalizeSlackLinks(input)
+        for (const destination of destinations) {
+          expect(output).toContain(destination)
+          checked += 1
+        }
+      }),
+      { seed: 1983, numRuns: 150, endOnFailure: true }
+    )
+    expect(checked).toBeGreaterThan(0)
+  })
+
+  it('never makes the text longer', () => {
+    const syntaxChar = fc.constantFrom(
+      '[',
+      ']',
+      '(',
+      ')',
+      '<',
+      '>',
+      '|',
+      '!',
+      '\\',
+      '`',
+      ' ',
+      '\t',
+      '\n',
+      'h',
+      't',
+      'p',
+      's',
+      ':',
+      '/',
+      'a',
+      'm',
+      'i',
+      'l',
+      'o',
+      'u',
+      '"',
+      '@'
+    )
+    const structured = fc
+      .array(
+        fc.oneof(
+          syntaxChar,
+          fc.constant('[a](b)'),
+          fc.constant('<https://x|y>'),
+          fc.constant('[x](https://y)')
+        ),
+        { maxLength: 24 }
+      )
+      .map(parts => parts.join(''))
+    let shortened = 0
+    fc.assert(
+      fc.property(fc.oneof(fc.string({ maxLength: 80 }), structured), text => {
+        const output = normalizeSlackLinks(text)
+        expect(output.length).toBeLessThanOrEqual(text.length)
+        if (output.length < text.length) shortened += 1
+      }),
+      { seed: 1983, numRuns: 200, endOnFailure: true }
+    )
+    expect(shortened).toBeGreaterThan(0)
+  })
+
+  it('returns text with no [ and no < unchanged', () => {
+    const textWithoutLinkSyntax = fc
+      .string({ maxLength: 200 })
+      .filter(text => !text.includes('[') && !text.includes('<'))
+    let nonEmpty = 0
+    fc.assert(
+      fc.property(textWithoutLinkSyntax, text => {
+        expect(normalizeSlackLinks(text)).toBe(text)
+        if (text.length > 0) nonEmpty += 1
+      }),
+      { seed: 1983, numRuns: 200, endOnFailure: true }
+    )
+    expect(nonEmpty).toBeGreaterThan(0)
+  })
+})
+
 // Test-side references for what Slack receives. Production has no way back from either.
 function escapeForSlack(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -287,7 +594,7 @@ describe('planSlackReply signs and mentions', () => {
     expect(messages.map(message => message.markdown).join('')).toBe(text)
   })
 
-  it('keeps the snippet of an oversize fence raw', () => {
+  it('keeps the snippet of an oversize fence unescaped', () => {
     const fence = '```\n<div>\n' + 'x'.repeat(13_000) + '\n```'
     const plan = planSlackReply(`Intro\n\n${fence}`)
     const snippets = plan.filter(part => part.kind === 'snippet')
@@ -431,11 +738,11 @@ describe('planSlackReply signs and mentions', () => {
     ])
   })
 
-  it('uploads a fence that fits raw and not with its mentions made inert', () => {
+  it('uploads a fence that fits unescaped and not with its mentions made inert', () => {
     const body = Array.from({ length: 30 }, () => `${'x'.repeat(396)}<@`).join('') + 'x'.repeat(32)
     const fence = '```\n' + body + '\n```'
     expect(fence.length).toBe(11_980)
-    // Liveness: the fence fits the limit raw and exceeds it as sent.
+    // Liveness: the fence fits the limit unescaped and exceeds it as sent.
     expect(markdownLengthOf(fence)).toBeGreaterThan(SLACK_MARKDOWN_TEXT_LIMIT)
 
     const plan = planSlackReply(`Intro\n\n${fence}`)
@@ -447,7 +754,7 @@ describe('planSlackReply signs and mentions', () => {
     ])
   })
 
-  it('keeps the tail snippet raw once follow-up messages pass the cap', () => {
+  it('keeps the tail snippet unescaped once follow-up messages pass the cap', () => {
     const paragraph = `${'a'.repeat(11_960)} <b> & <@U123>`
     const inert = `${'a'.repeat(11_960)} <b> & <⁠@U123>`
     expect(markdownLengthOf(`\n\n${paragraph}`)).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
@@ -473,7 +780,7 @@ describe('planSlackReply signs and mentions', () => {
     expect(restoredText(plan)).toBe(text)
   })
 
-  it('keeps snippet text raw and message pieces whole and within the limit in one answer', () => {
+  it('keeps snippet text unescaped and message pieces whole and within the limit in one answer', () => {
     const fence = '```\n' + 'if (a < b && c > d)\n' + 'x'.repeat(12_972) + '\n```'
     expect(fence.length).toBe(13_000)
     const text = `${'a'.repeat(11_998)}&${'b'.repeat(100)}\n\n${fence}\n\nx <y> & z`
@@ -488,8 +795,8 @@ describe('planSlackReply signs and mentions', () => {
     expect(messages).toHaveLength(3)
 
     // Soft assertions: a failure reports every numbered property that broke, not only the first.
-    // (1) The snippet is the raw fence plus the line break after its closing marker.
-    expect.soft(snippets[0]?.text, '(1) raw snippet').toBe(`${fence}\n`)
+    // (1) The snippet is the unescaped fence plus the line break after its closing marker.
+    expect.soft(snippets[0]?.text, '(1) unescaped snippet').toBe(`${fence}\n`)
     // (2) Every message piece fits as sent.
     for (const message of messages) {
       expect
@@ -501,7 +808,7 @@ describe('planSlackReply signs and mentions', () => {
       expect.soft(plain, '(3) whole entities').not.toMatch(CUT_ENTITY_ENDING)
       expect.soft(plain, '(3) no raw control character').not.toMatch(RAW_CONTROL_CHARACTER)
     }
-    // (4) The Markdown of the messages and the raw snippet, in plan order, restore the answer.
+    // (4) The Markdown of the messages and the unescaped snippet, in plan order, restore the answer.
     expect.soft(restoredText(plan), '(4) restored answer').toBe(text)
     // The plan traced from slackText.ts: hard cut at the limit, fence snippet, closing prose.
     const second = `${'b'.repeat(99)}\n\n`
