@@ -251,6 +251,8 @@ export interface ChannelReaderRuntimeSource {
  */
 export interface CronResultOrigin extends ChannelReaderRuntimeSource {
   providerTarget?: ProviderTargetIdentity
+  /** Teams `serviceUrl` of the turn that created the job, returned by the Host. */
+  serviceUrl?: string | null
 }
 
 export interface RPCClientOptions {
@@ -1144,6 +1146,7 @@ export class RPCClient {
   async confirmTeamsLinkSession(params: {
     nonce: string
     providerUserId: string
+    providerDirectoryUserId?: string | null
     providerWorkspaceId: string
     providerChannelId: string
     providerChannelType?: string | null
@@ -1152,7 +1155,7 @@ export class RPCClient {
     providerTeamsChannelId?: string | null
     serviceUrl?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1172,6 +1175,9 @@ export class RPCClient {
           nonce: params.nonce,
           medium: 'teams',
           providerUserId: params.providerUserId,
+          ...(params.providerDirectoryUserId
+            ? { providerDirectoryUserId: params.providerDirectoryUserId }
+            : {}),
           providerWorkspaceId: params.providerWorkspaceId,
           providerChannelId: params.providerChannelId,
           providerChannelType: params.providerChannelType ?? null,
@@ -1196,6 +1202,7 @@ export class RPCClient {
         body && typeof body === 'object' && 'error' in body && body.error
           ? String(body.error)
           : `teams_verification_failed_${response.status}`,
+      refused: response.status === 409,
     }
   }
 

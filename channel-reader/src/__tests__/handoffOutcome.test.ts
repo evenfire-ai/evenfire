@@ -582,8 +582,9 @@ describe('authorization outcomes inside the job', () => {
       },
       replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
       unresolvedNotice:
-        "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+        "I can't accept messages from this Teams account. Teams can recognize an already linked " +
+        'organization account automatically; if it is not linked, open the profile UI, go to ' +
+        'Social channels > Teams and choose Connect Teams. ' +
         'If you think you should already have access, contact your admin.',
       marks: () => t.entries.size,
       acceptMarks: 0,
@@ -1658,6 +1659,62 @@ describe('Slack tool-approval clicks', () => {
     // Neither case gets the neutral copy.
     expect([...notPending.sent, ...notSaved.sent].map(reply => reply.content)).not.toContain(
       TOOL_APPROVAL_UNCONFIRMED
+    )
+  })
+})
+
+describe('Teams enrollment refusal texts (X24)', () => {
+  const enrollmentHandoff = {
+    kind: 'teams.enrollment' as const,
+    nonce: '123456',
+    providerUserId: 'teams-user-1',
+    providerDirectoryUserId: '11111111-2222-4333-8444-555555555555',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-message-1',
+    providerReplyToMessageId: 'root-message-1',
+    providerChannelType: 'personal',
+    providerEventId: 'teams:tenant-1:enrollment-activity-1',
+    providerMessageId: 'activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-a',
+    },
+  }
+  const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+
+  it('answers a 409 teams_directory_id_missing with the exact directory-id refusal text', async () => {
+    quietLogs()
+    const host = new FakeMcpHost()
+    host.confirm = async () => json(409, { ok: false, error: 'teams_directory_id_missing' })
+    const t = await teamsReader(host)
+
+    await expect(t.reader.handleTeamsHandoff(enrollmentHandoff)).resolves.toEqual({ ok: true })
+
+    expect(host.count(confirmPath)).toBe(1)
+    expect(t.adapter.sendMessage).toHaveBeenCalledTimes(1)
+    const text = String(vi.mocked(t.adapter.sendMessage).mock.calls[0]?.[1])
+    expect(text).toBe(
+      'Teams did not send a directory ID for your account, so this code cannot link it. ' +
+        'Sign in to Teams with your organization account and send the code again.'
+    )
+    expect(text).not.toContain('Check that the code is active')
+  })
+
+  it('keeps the generic verification-failed text for another refusal (positive witness of the refusal path)', async () => {
+    quietLogs()
+    const host = new FakeMcpHost()
+    host.confirm = async () => json(409, { ok: false, error: 'link_session_expired' })
+    const t = await teamsReader(host)
+
+    await expect(t.reader.handleTeamsHandoff(enrollmentHandoff)).resolves.toEqual({ ok: true })
+
+    expect(host.count(confirmPath)).toBe(1)
+    expect(t.adapter.sendMessage).toHaveBeenCalledTimes(1)
+    expect(String(vi.mocked(t.adapter.sendMessage).mock.calls[0]?.[1])).toBe(
+      'Teams verification failed. Check that the code is active and try again.'
     )
   })
 })

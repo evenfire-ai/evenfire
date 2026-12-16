@@ -109,6 +109,7 @@ const TEAMS_PERSONAL_CHAT_REPLY: Record<string, unknown> = {
     providerChannelId: 'personal-conversation-1',
     providerChannelType: 'personal',
     providerEventId: 'teams:tenant-1:personal-conversation-1:activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -135,6 +136,7 @@ const TEAMS_GROUP_CHAT_REPLY: Record<string, unknown> = {
     providerChannelId: '19:group-chat-1@thread.v2',
     providerChannelType: 'groupChat',
     providerEventId: 'teams:tenant-1:19:group-chat-1@thread.v2:activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -161,6 +163,7 @@ const TEAMS_UNTYPED_CHAT_REPLY: Record<string, unknown> = {
     providerChannelId: 'personal-conversation-2',
     providerChannelType: null,
     providerEventId: 'teams:tenant-1:personal-conversation-2:activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -187,6 +190,7 @@ const TEAMS_CHANNEL_THREAD: Record<string, unknown> = {
     providerChannelId: '19:channel-1@thread.tacv2',
     providerChannelType: 'channel',
     providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:activity-2',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',

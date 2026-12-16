@@ -14,6 +14,8 @@ export type SlackMessageHandoff = {
   content: string
   workflowRunId?: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerEventId: string
@@ -32,6 +34,8 @@ export type SlackEnrollmentHandoff = {
   kind: 'slack.enrollment'
   nonce: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerChannelType?: string | null
@@ -49,6 +53,8 @@ export type TeamsMessageHandoff = {
   content: string
   workflowRunId?: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
@@ -74,6 +80,8 @@ export type TeamsEnrollmentHandoff = {
   kind: 'teams.enrollment'
   nonce: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
@@ -94,6 +102,8 @@ export type TeamsFileConsentHandoff = {
   workflowRunId: string
   artifactName: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
