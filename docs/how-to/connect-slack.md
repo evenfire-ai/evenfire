@@ -206,7 +206,11 @@ conversation and thread, and so mark that thread as shared for the other
 channel's bot. The effect is the one a person produces by naming another bot in
 the thread: that bot then answers only the replies that mention it. The thread
 participation records hold no message content, so none is exposed, and nothing
-is sent to the agent or to Slack without the usual authorization.
+is sent to the agent or to Slack without the usual authorization. The answer to
+a signed event does show whether the signing app follows that thread alone (to
+a reply in a channel that neither mentions the app nor is a typed approval
+command, the reader answers `ignored: true` unless it does), and that is all it
+shows.
 
 Each External channel needs its own Slack app. Two channels that use the same
 Slack app share one bot user, so a mention of it would address both. The app of
