@@ -8,7 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { config as appConfig } from '../../config'
-import type { ApprovalMode } from '../../core/approval/approvalMode'
+import { type ApprovalMode, effectiveApprovalMode } from '../../core/approval/approvalMode'
 import { AttachmentReadLedger } from '../../core/attachments/attachmentReadBudget'
 import { ConversationManager } from '../../core/conversation/conversation'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
@@ -20,6 +20,7 @@ import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../../llm/types'
 import type { McpManager } from '../../mcp'
 import type { Task } from '../../queue/types'
+import type { IncomingMessage } from '../../server'
 import { HelperCapacity } from '../../subAgents/capacity'
 import { type SubAgentsConfig } from '../../subAgents/config'
 import { createHelperConversation } from '../../subAgents/helperConversation'
@@ -99,7 +100,10 @@ function policy(ceiling: ApprovalMode): ApprovalConfig {
   }
 }
 
-function makeTask(source: Task['source']): Task {
+function makeTask(
+  source: Task['source'],
+  channelType: IncomingMessage['channelType'] = 'slack'
+): Task {
   const id = `spawn-task-${Math.random().toString(36).slice(2, 8)}`
   return {
     id,
@@ -110,7 +114,7 @@ function makeTask(source: Task['source']): Task {
     sourceMessage: {
       sender: 'parent-user',
       content: 'look into it',
-      channelType: 'slack',
+      channelType,
       channelId: 'spawn-channel',
       messageId: id,
       timestamp: new Date().toISOString(),
@@ -128,10 +132,11 @@ interface Options {
   mode?: ApprovalMode
   respond?: Respond
   mcp?: McpManager
+  channelType?: IncomingMessage['channelType']
 }
 
 async function setup(options: Options = {}) {
-  const task = makeTask(options.source ?? 'channel')
+  const task = makeTask(options.source ?? 'channel', options.channelType)
   const lifecycle = new TaskLifecycle()
   lifecycle.register(task)
   const llm = provider(options.respond ?? (() => ({ content: 'done', tool_calls: null })))
@@ -164,7 +169,7 @@ async function setup(options: Options = {}) {
   const executor = new TaskExecutor(task, deps)
   const conversation = await deps.conversationManager.getOrCreate(resolveTaskSessionKey(task), {
     userId: 'parent-user',
-    channelType: 'slack',
+    channelType: options.channelType ?? 'slack',
     approvalMode: options.mode ?? 'auto',
   })
   const internals = executor as unknown as {
@@ -266,9 +271,25 @@ describe('clerum__spawn_agent registration', () => {
   it.each(['manual', 'auto', 'allow_all'] as const)(
     'the spawn call itself runs without a card in %s',
     async mode => {
-      const { parent, llm } = await setup({ mode, respond: spawnThenAnswer })
+      // rpc honours the stored mode. Slack asks for allow_all whatever is
+      // stored, so the three modes would run one policy there.
+      const { parent, llm, deps } = await setup({
+        mode,
+        respond: spawnThenAnswer,
+        channelType: 'rpc',
+      })
+      const inputs = parent.approvalMode!
+      expect(
+        effectiveApprovalMode(inputs.storedMode(), inputs.ceiling(), inputs.channelCap())
+      ).toBe(mode)
       const result = await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
+      // A card ends the loop with need_approval, so this line is the card check.
       expect(result.type).toBe('response')
+      // The loop called directly never raises onApprovalNeeded, and auto sends
+      // only shell_exec to the classifier. These two lines record that neither
+      // ran; the helper's answer below shows the spawn did.
+      expect(deps.onApprovalNeeded).not.toHaveBeenCalled()
+      expect(llm.completeSingleTurn).not.toHaveBeenCalled()
       const requests = llm.completeSingleTurnWithTools.mock.calls.map(c => c[0])
       const toolMessage = requests
         .flat()
