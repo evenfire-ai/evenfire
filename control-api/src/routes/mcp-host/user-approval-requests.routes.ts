@@ -463,7 +463,10 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves all five routes: they share the `medium-resolve:<caller>` bucket.
+  // serves three routes (the two resolves and the notification claim): they
+  // share the `medium-resolve:<caller>` bucket. The Slack/Teams and Telegram
+  // code confirm routes share another instance and their own Host bucket,
+  // `code-confirm-host:<caller>`.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
@@ -473,6 +476,13 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceMediumResolve = (req: Request, res: Response, callerKey: string) =>
     enforceMediumResolveRateLimit(req, res, `medium-resolve:${callerKey}`)
+  const enforceCodeConfirmHostRateLimit = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_code_confirm_host',
+    maxPerMinute: config.approvalRlRequestPerMin,
+    onBackendUnavailable: 'process-memory',
+  })
+  const enforceCodeConfirmHost = (req: Request, res: Response, callerKey: string) =>
+    enforceCodeConfirmHostRateLimit(req, res, `code-confirm-host:${callerKey}`)
   // Code confirm attempts, counted per sender in a channel in PostgreSQL only:
   // a request that cannot be counted is refused.
   const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
@@ -1149,7 +1159,7 @@ export function createUserApprovalRequestsRoutes(
           const caller = requireMcpHostControlWorkflowCaller(req, res)
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
-          if (!(await enforceMediumResolve(req, res, getMcpHostCallerKey(caller.claims)))) return
+          if (!(await enforceCodeConfirmHost(req, res, getMcpHostCallerKey(caller.claims)))) return
 
           const body = requestBodyRecord(req.body)
           const medium = String(body.medium || '')
@@ -1362,7 +1372,7 @@ export function createUserApprovalRequestsRoutes(
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
           const callerKey = getMcpHostCallerKey(caller.claims)
-          if (!(await enforceMediumResolve(req, res, callerKey))) return
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
 
           const body = requestBodyRecord(req.body)
           const code = String(body.code || '').trim()

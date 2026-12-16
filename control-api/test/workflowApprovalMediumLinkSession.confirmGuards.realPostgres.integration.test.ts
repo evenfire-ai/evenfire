@@ -263,6 +263,45 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     return confirmThrough(app, hostRefs, body)
   }
 
+  // The routes with every Host-level limit of the route set at three requests
+  // per window.
+  function limitedRouteApp(): express.Express {
+    const previousLimit = config.approvalRlRequestPerMin
+    config.approvalRlRequestPerMin = 3
+    try {
+      return routeApp()
+    } finally {
+      config.approvalRlRequestPerMin = previousLimit
+    }
+  }
+
+  // Resolve calls with an empty body: each is answered 400 by the handler once
+  // its Host limiter admits it, and 429 when that limiter refuses it.
+  async function resolveStatuses(application: express.Express, calls: number): Promise<number[]> {
+    const statuses: number[] = []
+    for (let call = 0; call < calls; call += 1) {
+      const res = await request(application)
+        .post('/workflow-approval-mediums/resolve')
+        .set('Authorization', `Bearer ${controlToken([HOST])}`)
+        .send({})
+      statuses.push(res.status)
+    }
+    return statuses
+  }
+
+  async function telegramConfirmThrough(application: express.Express, code: string) {
+    const res = await request(application)
+      .post('/workflow-approval-mediums/telegram/challenges/confirm-provider-event')
+      .set('Authorization', `Bearer ${controlToken([HOST])}`)
+      .send({
+        code,
+        providerUserId: '700000001',
+        providerChannelId: '700000001',
+        providerChannelType: 'private',
+      })
+    return { status: res.status, body: res.body as Record<string, unknown> }
+  }
+
   async function createSession(medium: Medium, ref?: string) {
     return createMediumLinkSession({
       userId: USER_A,
@@ -503,30 +542,44 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect((await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))).status).toBe(200)
     })
 
-    it('refuses every confirm through a Host whose shared limiter is full, before the sender is counted, and keeps the code valid', async () => {
+    it('counts the code confirm requests of a Host on their own', async () => {
       pinToWindowStart()
-      const previousLimit = config.approvalRlRequestPerMin
-      config.approvalRlRequestPerMin = 3
-      let limitedApp: express.Express
-      try {
-        limitedApp = routeApp()
-      } finally {
-        config.approvalRlRequestPerMin = previousLimit
+      const limitedApp = limitedRouteApp()
+
+      // A code that is not six digits is answered 400 once the Host limiter
+      // admits the request, and 429 when it refuses it.
+      const confirms: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 4; call += 1) {
+        confirms.push(
+          await confirmThrough(limitedApp, [HOST], confirmBody(medium, 'U0SENDER1', 'abc'))
+        )
       }
+      expect(confirms.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+      expect(confirms[0]!.body).toEqual({ ok: false, error: 'invalid_nonce' })
+      // Witness: the confirm route's Host limiter ran and refused.
+      expect(confirms[3]!.body).toMatchObject({ code: 'rate_limited' })
+      expect(sessionReads()).toBe(0)
+      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBeNull()
+
+      // The resolve route of the same Host still has its whole limit.
+      expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+    })
+
+    it('refuses a code confirm through a Host whose confirm limit is reached, before the sender is counted, and keeps the code valid', async () => {
+      pinToWindowStart()
+      const limitedApp = limitedRouteApp()
       const session = await createSession(medium)
       const before = await sessionRow(session.id)
 
-      // Resolve calls of the Host fill its bucket; each is answered (the
-      // limiter runs) before the refusal.
-      const resolves: number[] = []
+      // Confirms with a code that is not six digits fill the Host's confirm
+      // limit; each is answered (the limiter runs) before the refusal.
+      const fill: number[] = []
       for (let call = 0; call < 3; call += 1) {
-        const res = await request(limitedApp)
-          .post('/workflow-approval-mediums/resolve')
-          .set('Authorization', `Bearer ${controlToken([HOST])}`)
-          .send({})
-        resolves.push(res.status)
+        fill.push(
+          (await confirmThrough(limitedApp, [HOST], confirmBody(medium, 'U0SENDER1', 'abc'))).status
+        )
       }
-      expect(resolves).toEqual([400, 400, 400])
+      expect(fill).toEqual([400, 400, 400])
 
       const refused = await confirmThrough(
         limitedApp,
@@ -544,6 +597,76 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       // The code stays valid through a Host whose limiter has room.
       expect((await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))).status).toBe(200)
     })
+
+    it('confirms a code through a Host whose resolve limit is reached', async () => {
+      pinToWindowStart()
+      const limitedApp = limitedRouteApp()
+      const session = await createSession(medium)
+
+      expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+      // Witness: the resolve limit of the Host is reached.
+      expect(await resolveStatuses(limitedApp, 1)).toEqual([429])
+
+      const confirmed = await confirmThrough(
+        limitedApp,
+        [HOST],
+        confirmBody(medium, 'U0SENDER1', session.nonce)
+      )
+      expect(confirmed.status).toBe(200)
+      expect((await sessionRow(session.id)).consumed).toBe(true)
+    })
+  })
+
+  it('counts the Telegram code confirms of a Host with the other code confirms', async () => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+
+    const telegram: Array<{ status: number; body: Record<string, unknown> }> = []
+    for (let call = 0; call < 4; call += 1) {
+      telegram.push(await telegramConfirmThrough(limitedApp, 'abc'))
+    }
+    expect(telegram.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+    expect(telegram[0]!.body).toEqual({ error: 'invalid_code' })
+    // Witness: the Telegram route's Host limiter ran and refused.
+    expect(telegram[3]!.body).toMatchObject({ code: 'rate_limited' })
+
+    // The Slack code confirm route counts against the same Host limit.
+    const slack = await confirmThrough(limitedApp, [HOST], confirmBody('slack', 'U0SENDER1', 'abc'))
+    expect(slack.status).toBe(429)
+    expect(slack.body).toMatchObject({ code: 'rate_limited' })
+
+    // The resolve route of the same Host still has its whole limit.
+    expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+  })
+
+  it('counts the Telegram code confirms of a Host with the other code confirms while the limiter counts in memory', async () => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+    failLimiterStatements = true
+    try {
+      const telegram: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 4; call += 1) {
+        telegram.push(await telegramConfirmThrough(limitedApp, 'abc'))
+      }
+      expect(telegram.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+      expect(telegram[0]!.body).toEqual({ error: 'invalid_code' })
+      // Witness: the Telegram route's Host limiter ran and refused.
+      expect(telegram[3]!.body).toMatchObject({ code: 'rate_limited' })
+
+      // The Slack code confirm route counts against the same in-memory Host limit.
+      const slack = await confirmThrough(
+        limitedApp,
+        [HOST],
+        confirmBody('slack', 'U0SENDER1', 'abc')
+      )
+      expect(slack.status).toBe(429)
+      expect(slack.body).toMatchObject({ code: 'rate_limited' })
+
+      // The resolve route of the same Host still has its whole limit.
+      expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+    } finally {
+      failLimiterStatements = false
+    }
   })
 
   it('counts one sender across two control-api replicas in one row', async () => {
