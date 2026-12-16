@@ -1983,9 +1983,11 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
 /**
  * LateDuplicate (task): the chat message that started a task through one bot
  * reaches the second bot only after the first bot's prompt is stored (S33).
- * mcp-host answers the duplicate with the same task, and the late subscriber
- * gets the task's sticky `suspended`, so the second bot stores a prompt with
- * the same task id and request id.
+ * mcp-host's delivery key names the receiving channel
+ * (mcp-host/src/queue/messageQueue.ts:223-233), so it admits the second bot's
+ * copy as a task of its own, which waits on its own request; the second bot's
+ * stream subscriber gets that task's sticky `suspended`, so the second bot
+ * stores a prompt with its own task id and request id.
  */
 class LateDuplicateCommand implements Cmd {
   constructor(readonly index: Pick) {}
@@ -1999,6 +2001,10 @@ class LateDuplicateCommand implements Cmd {
         task.state === 'waiting' &&
         first.bot !== null &&
         !botBlocked(model, first.bot === 'A' ? 'B' : 'A') &&
+        // The second bot's copy of this chat message has not been delivered yet.
+        !model.tasks.some(other =>
+          other.copies.some(c => c !== first && c.update === first.update)
+        ) &&
         model.entries.some(
           e => e.scope === first.scope && e.taskId === task.id && e.requestId === task.requestId
         )
@@ -2016,9 +2022,16 @@ class LateDuplicateCommand implements Cmd {
     const update = first.update
     if (!isTelegram(task.kind) || !update) throw new Error('late duplicate of a non-Telegram task')
     const bot: BotName = first.bot === 'A' ? 'B' : 'A'
-    const requestId = task.requestId ?? ''
     const firstEntry = model.entries.find(e => e.scope === first.scope && e.taskId === task.id)
-    real.sendAnswers.push({ success: true, taskId: task.id, status: 'pending' })
+    // The second bot's copy is a task of its own that waits on its own request.
+    model.nextId += 1
+    const ownTaskId = `task-${model.nextId}`
+    model.nextId += 1
+    const ownRequestId = `req-${model.nextId}`
+    const firstMcp = real.mcp.get(task.id)
+    if (!firstMcp) throw new Error(`mcp-host has no ${task.id}`)
+    real.mcp.set(ownTaskId, { waiting: ownRequestId, rendered: firstMcp.rendered })
+    real.sendAnswers.push({ success: true, taskId: ownTaskId, status: 'pending' })
     const adapter = real.adapters.telegram
     const postsBefore = vi.mocked(adapter.sendMessage).mock.results.length
     const sendsBefore = vi.mocked(real.rpc.sendMessage).mock.calls.length
@@ -2043,17 +2056,30 @@ class LateDuplicateCommand implements Cmd {
       triggerPending,
     }
     expectIO(model, 1, 0)
-    task.copies.push(copy)
-    // The replayed `suspended` stores the second bot's prompt for the same request.
-    await recordPrompt(model, real, task, copy, requestId)
-    // Reference model (S33, X16): the second bot's prompt of the same task
-    // does not replace the first bot's entry; the session retires only the
-    // entries of other tasks. Both bots hold the request.
+    // The second task belongs to the same conversation, so the model's
+    // one-task-per-session rule holds new triggers there until both resolve.
+    const ownTask: Task = {
+      id: ownTaskId,
+      kind: task.kind,
+      session: task.session,
+      copies: [copy],
+      state: 'waiting',
+      requestId: ownRequestId,
+      everSuspended: true,
+      sessionPick: task.sessionPick,
+    }
+    model.tasks.push(ownTask)
+    // The sticky `suspended` stores the second bot's prompt for its own request.
+    await recordPrompt(model, real, ownTask, copy, ownRequestId)
+    // Reference model (S33, X16): the second bot's prompt does not replace the
+    // first bot's entry, which belongs to another session (its bot's
+    // CommunicationChannel). Each bot holds its own task's request.
     expect(model.entries).toContain(firstEntry)
-    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([
-      first.scope,
-      scope,
-    ])
+    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([first.scope])
+    expect(
+      model.entries.filter(e => e.taskId === ownTaskId).map(e => [e.scope, e.requestId])
+    ).toEqual([[scope, ownRequestId]])
+    expect(ownRequestId).not.toBe(task.requestId)
     bump(model, 'lateDuplicates')
   }
 
