@@ -266,7 +266,7 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
 export async function addTeamsTargetAssociation(
   gateway: K8sGateway,
   target: TeamsApprovalTarget,
-  identity: TeamsIdentity & { userId: string; replyInThreads?: boolean }
+  identity: TeamsIdentity & { userId: string }
 ): Promise<void> {
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('teams_tenant_mismatch')
@@ -295,12 +295,9 @@ export async function addTeamsTargetAssociation(
       const existing = existingIndex >= 0 ? nextGroups[existingIndex]! : null
       const userIds = new Set(normalizeStringArray(existing?.userIds))
       userIds.add(identity.providerUserId)
+      // A conversation keeps its stored choice; a new one replies in the thread.
       const replyInThreads =
-        identity.replyInThreads !== undefined
-          ? identity.replyInThreads
-          : typeof existing?.replyInThreads === 'boolean'
-            ? existing.replyInThreads
-            : true
+        typeof existing?.replyInThreads === 'boolean' ? existing.replyInThreads : true
       const nextGroup: TeamsGroup = {
         ...(existing ?? {}),
         channelId: identity.providerChannelId,

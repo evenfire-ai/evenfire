@@ -192,13 +192,16 @@ export type SlackLinkSessionConfirmResponse =
  * Codes the Slack link-session confirm chain returns when it refuses a code
  * before consuming the nonce. control-api returns them from
  * `confirmMediumLinkSessionFromReader`
- * (`control-api/src/services/workflowApprovalMediumLinkSessionService.ts`) and
- * from the route's `validateSession` closure
- * (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`), and
- * mcp-host passes each one through as a 409. Any other non-ok answer (a
- * control-api 5xx, a dynamic error text, mcp-host's own texts and statuses)
- * leaves the outcome unknown. Codes the chain returns only for another medium
- * are not here: channel-reader always confirms with `medium: 'slack'`.
+ * (`control-api/src/services/workflowApprovalMediumLinkSessionService.ts`),
+ * from the route's `validateSession` closure, and from the route's own checks
+ * before the session is read (the channel's owner Host and the limits of the
+ * link codes) (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`).
+ * `Too Many Requests` is the answer `{ error: 'Too Many Requests' }` of the
+ * Host's shared request limit (`medium-resolve:<caller>`). mcp-host passes each
+ * one through as a 409. Any other non-ok answer (any other control-api 5xx, a
+ * dynamic error text, mcp-host's own texts and statuses) leaves the outcome
+ * unknown. Codes the chain returns only for another medium are not here:
+ * channel-reader always confirms with `medium: 'slack'`.
  */
 export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
   new Set([
@@ -215,6 +218,11 @@ export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.free
     'invalid_communication_channel_ref',
     'slack_target_not_ready',
     'slack_target_not_found',
+    'communication_channel_not_found',
+    'channel_host_not_allowed',
+    'link_session_rate_limited',
+    'rate_limit_unavailable',
+    'Too Many Requests',
   ])
 )
 
@@ -222,7 +230,6 @@ export type TeamsLinkSessionConfirmResponse =
   | {
       ok: true
       account?: unknown
-      replyInThreads?: boolean | null
     }
   | {
       ok?: false
@@ -1143,9 +1150,7 @@ export class RPCClient {
     providerTeamsChannelId?: string | null
     serviceUrl?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<
-    { ok: true; account?: unknown; replyInThreads?: boolean | null } | { ok: false; error: string }
-  > {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1181,7 +1186,6 @@ export class RPCClient {
       return {
         ok: true,
         ...(body.account !== undefined ? { account: body.account } : {}),
-        ...(body.replyInThreads !== undefined ? { replyInThreads: body.replyInThreads } : {}),
       }
     }
     return {

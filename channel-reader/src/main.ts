@@ -2408,14 +2408,15 @@ export class ChannelReader {
     const insideThread =
       threadRootId !== undefined && threadRootId !== handoff.providerMessageId?.trim()
     const inChannel = handoff.providerChannelType === 'channel'
-    const repliesInThreads = result.ok
-      ? result.replyInThreads !== false
-      : !inChannel ||
-        this.teamsGroupRepliesInThreads(
-          providerTarget,
-          handoff.providerWorkspaceId,
-          handoff.providerChannelId
-        )
+    // The confirm answer carries no reply setting: a linked conversation keeps
+    // its stored one, and one that is not stored replies in threads.
+    const repliesInThreads =
+      !inChannel ||
+      this.teamsGroupRepliesInThreads(
+        providerTarget,
+        handoff.providerWorkspaceId,
+        handoff.providerChannelId
+      )
     // Only a channel has threads: any other chat is answered in its conversation.
     const replyChannelId =
       inChannel && !repliesInThreads && !insideThread
