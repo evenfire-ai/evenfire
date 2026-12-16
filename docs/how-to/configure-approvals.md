@@ -813,8 +813,9 @@ validation, or a control-api older than this Control UI (Control UI rolled
 out first, or control-api rolled back alone; see the
 [upgrade note](../deploy/releases-and-upgrades.md#control-ui-approval-settings-rollout-order)).
 On a Host with its own approval settings the page then says "This cluster's
-Host schema is older than this Control UI and did not store: modeCeiling."
-with the command. On a Host with no `spec.approval` the drop leaves an empty
+Host schema is older than this Control UI and did not store: modeCeiling. Ask
+your platform team to apply the current CRDs." with the command. On a Host
+with no `spec.approval` the drop leaves an empty
 block, `spec.approval: {}`, which replaces the cluster default. The button
 then reads the Host again and removes that block with a versioned write, but
 only while the block is still empty and nothing else changed the agent's
