@@ -10,7 +10,6 @@ import {
   TableViewport,
 } from '@clerum/frontend-components'
 import { Button } from '@components/Button'
-import { CheckboxField } from '@components/CheckboxField'
 import { FormField } from '@components/FormField'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TextInput } from '@components/TextInput'
@@ -82,8 +81,6 @@ export function TelegramVerificationPanel({
   const [editingAccount, setEditingAccount] = useState<WorkflowApprovalMediumAccount | null>(null)
   const [displayNameBusy, setDisplayNameBusy] = useState(false)
   const [displayNameError, setDisplayNameError] = useState('')
-  const [teamsReplyInThreads, setTeamsReplyInThreads] = useState(true)
-  const [teamsReplyInThreadsTouched, setTeamsReplyInThreadsTouched] = useState(false)
   const [bypassTargetSelection, setBypassTargetSelection] = useState(false)
   const selectedTarget = useMemo(
     () => targets.find(target => target.id === selectedTargetId) ?? null,
@@ -195,8 +192,6 @@ export function TelegramVerificationPanel({
     setBypassTargetSelection(autoStart)
     const nextTargetId = preselectTargetId || (targets.length === 1 ? targets[0]!.id : '')
     setSelectedTargetId(nextTargetId)
-    setTeamsReplyInThreads(true)
-    setTeamsReplyInThreadsTouched(false)
     setModalOpen(true)
     if (autoStart && nextTargetId) void startConnection(nextTargetId)
   }
@@ -257,14 +252,9 @@ export function TelegramVerificationPanel({
     setError('')
     try {
       if (medium === 'slack' || medium === 'teams') {
-        const target = targets.find(item => item.id === targetId)
         const session = await createWorkflowApprovalMediumLinkSession({
           medium,
           targetId,
-          providerWorkspaceId: target?.providerWorkspaceId ?? null,
-          ...(medium === 'teams' && teamsReplyInThreadsTouched
-            ? { replyInThreads: teamsReplyInThreads }
-            : {}),
         })
         setNowMs(Date.now())
         setPending(session)
@@ -487,18 +477,6 @@ export function TelegramVerificationPanel({
                     disabled={disabled || busy}
                   />
                 </FormField>
-                {medium === 'teams' ? (
-                  <CheckboxField
-                    checked={teamsReplyInThreads}
-                    onChange={event => {
-                      setTeamsReplyInThreadsTouched(true)
-                      setTeamsReplyInThreads(event.target.checked)
-                    }}
-                    disabled={disabled || busy}
-                    label="Reply in thread"
-                    description="Keep bot replies, workflow approvals, and results in the Teams thread where the request started."
-                  />
-                ) : null}
               </div>
             ) : (
               <div className="cu-connect-flow__loading" role="status">
