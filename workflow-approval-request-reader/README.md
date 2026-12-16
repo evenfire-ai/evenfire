@@ -13,10 +13,11 @@ Endpoints (plain `node:http`, no framework):
 - `GET /health`
 - `POST /webhooks/telegram` — Telegram bot webhook updates
 - `POST /webhooks/slack/:targetId` — Slack events / interactivity, per target
+- `POST /webhooks/teams/:targetId` — Microsoft Teams activities, per target
 
 In the cluster, provider traffic reaches these routes through `webhook-proxy`
-(`/webhooks/telegram` and `/webhooks/slack/:targetId` are forwarded to this
-service — the path-forwarding rule lives in
+(`/webhooks/telegram`, `/webhooks/slack/:targetId` and
+`/webhooks/teams/:targetId` are forwarded to this service — the path-forwarding rule lives in
 `isWorkflowApprovalReaderRoute` in `webhook-proxy/src/server.ts`; the proxy
 deployment is
 `../deploy/base/webhook-ingress/webhook-proxy.yaml`).

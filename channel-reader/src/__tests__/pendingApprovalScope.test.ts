@@ -715,11 +715,14 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     const TEAMS_BOT_B = target('teams-b')
 
     /**
-     * A Teams hand-off with the field mapping of the real producer,
+     * A Teams hand-off with the fields the real producer always sends,
      * handoffTeamsMessageToChannelReader
-     * (workflow-approval-request-reader/src/channelReaderClient.ts:165-182), and
-     * the values of its own test
-     * (workflow-approval-request-reader/test/server.test.ts:943-960). Both bots
+     * (workflow-approval-request-reader/src/channelReaderClient.ts:209-244),
+     * except providerThreadRootId: the producer sends it as a string or null,
+     * and this helper leaves it out, so channel-reader reads the thread from
+     * providerConversationId. The user, tenant, channel, conversation, channel
+     * type, reply-to and serviceUrl values are those of the reader's test
+     * (workflow-approval-request-reader/test/server.test.ts:1126-1177). Both bots
      * sit in the same Teams channel thread and the same user writes to both.
      */
     function teamsHandoff(
