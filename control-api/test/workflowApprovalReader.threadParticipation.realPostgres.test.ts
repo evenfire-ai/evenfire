@@ -187,17 +187,62 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
     })
 
-    it('false with only A mentioned: the reader value stands, read only, none', async () => {
+    // Fix round 1, S16 (X14): the reader now sends `true` for a bare mention, so
+    // `false` with A as the only id comes only from a command such as
+    // `<@A> /approve`. The route keeps the reader's value: no row, and the
+    // answer is the stored state.
+    it('false for a command naming only A: no row, the answer is the stored state (S16)', async () => {
       const root = nextTs()
-      const { response, statements } = await verify(
+      const command = await verify(
         appA,
-        slackMessage({ ts: root, text: `<@${BOT_A}> hello` }),
+        slackMessage({ ts: root, text: `<@${BOT_A}> /approve` }),
         false
       )
-      expect(response.status).toBe(200)
-      expect(response.body.threadState).toBe('none')
-      expect(statements).toEqual(['SELECT'])
+      expect(command.response.status).toBe(200)
+      expect(command.response.body.threadState).toBe('none')
+      expect(command.statements).toEqual(['SELECT'])
       expect(await rows(root)).toEqual([])
+
+      // Witness: in the same thread, `<@A> hi` with `true` inserts A's row, and the
+      // next command reads that row back without inserting.
+      const opened = await verify(appA, reply(root, `<@${BOT_A}> hi`, PERSON), true)
+      expect(opened.response.body.threadState).toBe('sole')
+      expect(opened.statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+
+      const again = await verify(appA, reply(root, `<@${BOT_A}> /approve`, PERSON), false)
+      expect(again.response.status).toBe(200)
+      expect(again.response.body.threadState).toBe('sole')
+      expect(again.statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+    })
+
+    // Fix round 1, S16 (G1 round 3): a command that names one other id keeps R's
+    // result. Under a root A posted, A's row is inserted (the one other id reads
+    // `false` as `true`, and A wrote the first post); at top level nothing
+    // addresses A, so there is no row.
+    it('false for `<@X> verify 123456`: a row under a root A posted, none at top level (S16)', async () => {
+      const root = nextTs()
+      const underBotRoot = await verify(
+        appA,
+        reply(root, `<@${PERSON}> verify 123456`, BOT_A),
+        false
+      )
+      expect(underBotRoot.response.status).toBe(200)
+      expect(underBotRoot.response.body.threadState).toBe('sole')
+      expect(underBotRoot.statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+
+      const top = nextTs()
+      const atTopLevel = await verify(
+        appA,
+        slackMessage({ ts: top, text: `<@${PERSON}> verify 123456` }),
+        false
+      )
+      expect(atTopLevel.response.status).toBe(200)
+      expect(atTopLevel.response.body.threadState).toBe('none')
+      expect(atTopLevel.statements).toEqual(['SELECT'])
+      expect(await rows(top)).toEqual([])
     })
 
     it('absent: the base answer and no statement', async () => {

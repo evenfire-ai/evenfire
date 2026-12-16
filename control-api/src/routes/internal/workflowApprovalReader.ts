@@ -495,7 +495,9 @@ type ThreadParticipationAnswer =
  *    D2). The reader decides `opensThread` before it knows A's id, reading a
  *    single mentioned id as if it were A's; when that one id is another's, its
  *    `false` is read as `true`. With no mention, A's own mention only, or two or
- *    more ids, the reader's value stands.
+ *    more ids, the reader's value stands. The reader sends `true` for a bare
+ *    mention, so a message whose only id is A's gets `false` only when it is an
+ *    approval or `verify` command (`<@A> /approve`), and then inserts no row.
  * 2. Read the state once.
  * 3. Naming rule, when the state is `sole` and the text names other ids. With
  *    at most `SLACK_NAMING_RULE_MAX_OTHER_IDS` (50)
