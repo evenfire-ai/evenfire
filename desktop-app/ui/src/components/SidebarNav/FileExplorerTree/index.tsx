@@ -44,6 +44,7 @@ import {
 import { commitGfsExplicitMove } from '@/gfs/explicitMoveDialog'
 import type { GfsExplicitMoveCommitOptions } from '@/gfs/explicitMoveDialog.types'
 import { GfsMoveConfirmDialog } from '@/gfs/moveConfirmDialog'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from '../../../../../src/gfs/editorPolicy'
 import { IconChevronRight, IconContexts } from '../icons'
 import type {
   FileExplorerMenuAnchor,
@@ -593,6 +594,7 @@ function FileExplorerNode({
 export function FileExplorerTree({
   onOpenFolder,
   onOpenPreview,
+  onEdit,
   pushToast,
   onVisibleExpandedFoldersChange,
   onGfsMenuOpenChange,
@@ -1257,6 +1259,12 @@ export function FileExplorerTree({
 
   const rowMenuActions = (menu: FileExplorerRowMenu) => {
     const { target } = menu
+    const availability = gfsRowActionAvailability({
+      resource: target,
+      listing: menu.listing,
+      rowAffordances: menu.rowAffordances,
+      parentAffordances: menu.parentAffordances,
+    })
     const inHost = (actionId: GfsHostActionId) => () => {
       if (!host) return
       // A menu opened under another session never reaches the host,
@@ -1281,12 +1289,7 @@ export function FileExplorerTree({
           readable: target.readable,
           previewable: resolveGfsPreview(target) !== null,
           parentResourceId: target.parentResourceId,
-          availability: gfsRowActionAvailability({
-            resource: target,
-            listing: menu.listing,
-            rowAffordances: menu.rowAffordances,
-            parentAffordances: menu.parentAffordances,
-          }),
+          availability,
           hostAvailable: Boolean(host),
           mutating: ctrl.mutating,
           handlers: {
@@ -1299,6 +1302,25 @@ export function FileExplorerTree({
             share: inHost('share'),
             delete: inHost('delete'),
             preview: () => handleActivateFile(target),
+            edit:
+              onEdit &&
+              target.kind === 'file' &&
+              availability.canWrite &&
+              isEditorSupportedName(target.name) &&
+              typeof target.bytes === 'number' &&
+              Number.isSafeInteger(target.bytes) &&
+              target.bytes >= 0 &&
+              target.bytes <= MAX_EDITOR_BYTES
+                ? () => {
+                    const live = liveAuthorityRef.current
+                    if (
+                      liveDragScopeRef.current !== null &&
+                      live.scope === menu.authority.scope &&
+                      live.generation === menu.authority.generation
+                    )
+                      onEdit(target)
+                  }
+                : undefined,
             download: inHost('download'),
           },
         })

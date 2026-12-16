@@ -29,6 +29,7 @@ import {
 import {
   assertTrustedSender,
   registerDeepLinkAcknowledgmentHandlers,
+  registerEditorIpcHandlers,
   registerGfsDeepLinkListHandler,
   registerIpcHandlers,
 } from './ipc.js'
@@ -643,6 +644,12 @@ async function createWindow(): Promise<void> {
     },
   })
   mainWindow = window
+  window.webContents.on('will-prevent-unload', () => {
+    // Electron has accepted the renderer's synchronous close veto. Keep its
+    // native prompt behavior intact, but restore the current main window so a
+    // resolution left behind the native prompt remains reachable.
+    if (mainWindow === window) focusMainWindow()
+  })
   if (devIsolationPolicy.pinWindowTitle) {
     // Keep the isolated identity in the window title after the renderer updates
     // document.title: window/app automation resolves this instance by it.
@@ -715,7 +722,8 @@ if (gotSingleInstanceLock) {
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks)
+      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks, () => mainWindow)
+      registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()
       app.on('activate', () => {
