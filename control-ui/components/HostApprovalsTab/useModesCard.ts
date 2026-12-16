@@ -76,6 +76,14 @@ type CreationData = { stored: HostResource | null; generation: number | undefine
  * creations taken, the number of the last switch event seen, and whether that
  * event's stored Host brought a clean open card another writer's change
  * (B1 Ruling 37): its outcome then leaves "changed elsewhere" in place.
+ * One flag is enough for the switch events ModesCard holds during a save,
+ * because none of them can set it: `takeData` sets it only on a clean card,
+ * and a card is never clean while its save runs. Save needs a change, the
+ * card's inputs are disabled while it saves, and the base settings the dirty
+ * check compares do not change until the save settles (block-creating writes
+ * and switch outcomes are held until then; a per-tool save moves only the
+ * base generation). An event that can set the flag is applied in the render
+ * that brings it, alone.
  * `heldCreation` is a block-creating write that came while a save of the
  * card ran, with its data; its rule waits for the save to settle.
  */
