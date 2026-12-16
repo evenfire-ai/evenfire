@@ -243,10 +243,11 @@ export async function apiSend(
     if (res.status === 401) handleUnauthorized()
     const publicError = publicErrorFields(text)
     const detail = publicError.detail || res.statusText
-    // Substring match is REQUIRED here (not === like control-ui): profile-ui reaches
-    // control-api through external-rest-api, whose error middleware collapses any 5xx
-    // into { message: "Control API ... failed (503): <code>" }, so the code arrives
-    // embedded in a wrapper string rather than as the bare { error: '<code>' } body.
+    // profile-ui reaches control-api through external-rest-api, whose error handler
+    // forwards control-api's status and { error: '<code>' } body
+    // (externalRestPublicErrorHandler in external-rest-api/src/app.ts), so
+    // publicErrorFields reads the code. The substring match on the detail also
+    // accepts the code when it arrives inside a message string.
     if (
       publicError.code === 'member_registration_unavailable' ||
       detail.includes('member_registration_unavailable')

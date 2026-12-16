@@ -145,7 +145,7 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `GET /api/v1/admin/auth/me`
 - `POST /api/v1/admin/auth/logout`
 - `GET /api/v1/admin/users`
-- `DELETE /api/v1/admin/users/:userId` — hard-deletes the user row (profiles, personal context/agent links, and their `team_members` rows CASCADE). Teams are retained even if this leaves them with zero members. User-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. **Destructive and irreversible** for that user id.
+- `DELETE /api/v1/admin/users/:userId` — retires the user; requires a `reason` in the body and an `Idempotency-Key` header. A user with operator-link or OIDC-link history, and every user removed while OIDC member sign-in is on, is kept as a `retired` row. Otherwise the user row is hard-deleted (profiles, personal context/agent links, and their `team_members` rows CASCADE), and user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. Teams are retained even if this leaves them with zero members. **Destructive and irreversible** for that user id.
 - `GET /api/v1/admin/teams`
 - `POST /api/v1/admin/teams` — creates a team shell without assigning initial members
 - `DELETE /api/v1/admin/teams/:teamId` — hard-deletes an empty team (invitations, inactive memberships, team context/agent links CASCADE). Active members block deletion (`409 team_not_empty`); a team referenced by workflow audit history is kept (`409 team_has_audit_history`). **Destructive and irreversible** for that team id.
