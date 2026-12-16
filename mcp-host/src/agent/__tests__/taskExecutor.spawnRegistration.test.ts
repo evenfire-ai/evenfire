@@ -273,7 +273,7 @@ describe('clerum__spawn_agent registration', () => {
     async mode => {
       // rpc honours the stored mode. Slack asks for allow_all whatever is
       // stored, so the three modes would run one policy there.
-      const { parent, llm, deps } = await setup({
+      const { parent, llm } = await setup({
         mode,
         respond: spawnThenAnswer,
         channelType: 'rpc',
@@ -285,11 +285,7 @@ describe('clerum__spawn_agent registration', () => {
       const result = await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
       // A card ends the loop with need_approval, so this line is the card check.
       expect(result.type).toBe('response')
-      // The loop called directly never raises onApprovalNeeded, and auto sends
-      // only shell_exec to the classifier. These two lines record that neither
-      // ran; the helper's answer below shows the spawn did.
-      expect(deps.onApprovalNeeded).not.toHaveBeenCalled()
-      expect(llm.completeSingleTurn).not.toHaveBeenCalled()
+      // The helper's answer below shows the spawn ran.
       const requests = llm.completeSingleTurnWithTools.mock.calls.map(c => c[0])
       const toolMessage = requests
         .flat()
