@@ -2655,6 +2655,79 @@ describe('User Approval Request Routes', () => {
       )
     })
 
+    it('answers a repeated Teams confirmation the same when nothing is left to store', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const { addTeamsTargetAssociation } = await vi.importActual<
+        typeof workflowApprovalMediumTeamsVerificationService
+      >('../src/services/workflowApprovalMediumTeamsVerificationService.js')
+      await gateway.createResource(
+        'communicationchannels',
+        { metadata: { name: 'teams-a' }, spec: { hostRef: 'agent-a', teams: [] } },
+        'channels'
+      )
+      const stored = () => gateway.getResource('communicationchannels', 'teams-a', 'channels')
+      const mutateResource = vi.spyOn(gateway, 'mutateResource')
+
+      const confirm = async () => {
+        vi.mocked(
+          workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+        ).mockResolvedValueOnce({
+          ok: true,
+          account: {
+            id: 'account-1',
+            userId: 'user-1',
+            providerUserId: 'teams-user-1',
+            providerWorkspaceId: 'tenant-1',
+            providerChannelId: 'conversation-1',
+          } as never,
+          replyInThreads: false,
+        })
+        vi.mocked(
+          workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
+        ).mockResolvedValueOnce({
+          channelNamespace: 'channels',
+          channelName: 'teams-a',
+          providerWorkspaceId: 'tenant-1',
+        } as never)
+        vi.mocked(
+          workflowApprovalMediumTeamsVerificationService.addTeamsTargetAssociation
+        ).mockImplementationOnce(addTeamsTargetAssociation)
+        return request(app)
+          .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+          .set('Authorization', `Bearer ${auth}`)
+          .send({
+            nonce: '123456',
+            medium: 'teams',
+            providerUserId: 'teams-user-1',
+            providerWorkspaceId: 'tenant-1',
+            providerChannelId: 'conversation-1',
+            providerChannelType: 'channel',
+            providerChannelTitle: 'General',
+            communicationChannelRef: 'channels/teams-a',
+          })
+      }
+
+      const first = await confirm()
+      const afterFirst = await stored()
+      const second = await confirm()
+
+      expect(first.status).toBe(200)
+      expect(first.body).toMatchObject({
+        ok: true,
+        account: { id: 'account-1' },
+        replyInThreads: false,
+      })
+      expect(afterFirst).toMatchObject({
+        spec: { teams: [{ channelId: 'conversation-1', userIds: ['teams-user-1'] }] },
+      })
+      expect(second.status).toBe(200)
+      expect(second.body).toEqual(first.body)
+      // Witness: the second confirmation reached the channel. The gateway stores a
+      // new object on every write, so the same object means it wrote nothing.
+      expect(mutateResource).toHaveBeenCalledTimes(2)
+      expect(await stored()).toBe(afterFirst)
+    })
+
     it('returns 409 when the link-session workspace does not match the reader identity', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(

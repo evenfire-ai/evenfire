@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { runErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -452,13 +453,19 @@ type ReaderInternals = {
     attachments?: unknown,
     options?: SendMessageOptions
   ) => Promise<string | undefined>
+  sendSlackAnswerReply: (
+    msg: Message,
+    adapter: ChannelAdapter,
+    answer: string,
+    attachments?: unknown
+  ) => Promise<void>
 }
 
 /**
  * One channel-reader serving both Telegram bots, a Slack, a Teams and an
  * email channel. The RPC client and the adapters are the only replaced
- * boundaries; replies are recorded through a call-through wrapper of
- * sendReply.
+ * boundaries; replies are recorded through call-through wrappers of
+ * sendReply and sendSlackAnswerReply.
  */
 async function harness(
   options: { telegramUnderMediumKey?: boolean; extraChannels?: CommunicationChannelCRD[] } = {}
@@ -524,6 +531,14 @@ async function harness(
     const messageId = await sendReply(msg, content, attachments, options)
     if (messageId) reply.messageId = messageId
     return messageId
+  }
+  const sendSlackAnswerReply = internals.sendSlackAnswerReply.bind(reader)
+  internals.sendSlackAnswerReply = async (msg, adapter, answer, attachments) => {
+    replies.push({
+      bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? msg.channelType,
+      content: answer,
+    })
+    return sendSlackAnswerReply(msg, adapter, answer, attachments)
   }
   return { reader, rpc, adapters, replies }
 }
@@ -923,17 +938,17 @@ describe('S12: two prompts of two sessions in one slot', () => {
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('Telegram: a reply to the prompt the synchronous fallback posted decides that prompt', async () => {
+  it('Telegram: a reply to the prompt of an answer without a task id decides that prompt', async () => {
     const h = await harness()
     const first = buildThrough(BOT_A, firstTrigger())
     if (!first) throw new Error('the trigger was dropped by the producer')
-    // The asynchronous send fails, so the reader falls back to the
-    // synchronous send, which answers with the waiting approval.
-    vi.mocked(h.rpc.sendMessage)
-      .mockRejectedValueOnce(new Error('async send refused'))
-      .mockResolvedValueOnce(waitingApproval('task-1', 'approval-1', first.sender))
-    const fallback = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
-    const prompt1 = fallback.find(reply => reply.content === SERVER_TEXT)
+    // mcp-host answers the send with the waiting approval itself, so the
+    // prompt is a new message and not an edit of a status message.
+    vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce(
+      waitingApproval('task-1', 'approval-1', first.sender)
+    )
+    const answers = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
+    const prompt1 = answers.find(reply => reply.content === SERVER_TEXT)
     expect(prompt1?.messageId).toBeDefined()
     await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
     expect(storedEntries(h)).toBe(2)
@@ -1021,7 +1036,7 @@ describe('S33: one chat message through bots A and B, one task id', () => {
       ['approve', 'approval-shared'],
     ])
     expect(pressB.map(reply => reply.content)).toEqual([
-      'Failed to send approval: No pending approval for request approval-shared',
+      'This approval request is no longer pending.',
     ])
 
     // B's entry was removed: its button now reaches the handler, which finds
@@ -1119,7 +1134,9 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       approveRouteAnswers.push({ success: true })
 
       const first = await typeApprove(h, stalePrompt)
-      expect(first.map(reply => reply.content)).toEqual([`Failed to send approval: ${error}`])
+      expect(first.map(reply => reply.content)).toEqual([
+        'This approval request is no longer pending.',
+      ])
       const second = await typeApprove(h)
       expect(second.map(reply => reply.content)).toEqual(['Approved. Processing...'])
       expect(decisions(h)).toEqual([
@@ -1151,7 +1168,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       })
     )
     expect(denial.map(reply => reply.content)).toEqual([
-      'Failed to send denial: No pending approval for request approval-2',
+      'This approval request is no longer pending.',
     ])
     const approval = await typeApprove(h)
     expect(approval.map(reply => reply.content)).toEqual(['Approved. Processing...'])
@@ -1165,14 +1182,11 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     [
       'an answer without the code',
       { success: false, error: 'No pending approval for request approval-2' },
-      'Failed to send approval: No pending approval for request approval-2',
     ],
-    [
-      'a thrown fetch',
-      new Error('connect ECONNREFUSED'),
-      'Failed to send approval: connect ECONNREFUSED',
-    ],
-  ])('control, %s: the entry stays', async (_name, answer, reply) => {
+    ['a thrown fetch', new Error('connect ECONNREFUSED')],
+  ])('control, %s: the entry stays', async (_name, answer) => {
+    const reply =
+      "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
     const h = await harness()
     const stalePrompt = await staleNewerEntry(h)
     approveRouteAnswers.push(answer, answer)
@@ -1241,7 +1255,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     await press2
     expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
       'Approved. Processing...',
-      'Failed to send approval: No pending approval for request approval-1',
+      'This approval request is no longer pending.',
     ])
     expect(storedEntries(h)).toBe(1)
 
@@ -1428,7 +1442,7 @@ describe('S17: after the task asks again, ends or is cancelled, a prompt of anot
             error: { code: 'llm_error', message: 'boom', retryable: false, provider: 'fixture' },
           })
         )
-        await waitForEdit(h, statusMessageId, content => content === 'Error: boom')
+        await waitForEdit(h, statusMessageId, content => content === runErrorText(false))
       },
       afterwards: 'miss',
     },

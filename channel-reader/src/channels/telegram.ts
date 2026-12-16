@@ -33,7 +33,6 @@ import {
   handleTelegramVerificationCommand,
   isTelegramVerifyCommand,
   parseTelegramVerifyCommand,
-  redactTelegramVerificationText,
   sleep,
   telegramStartFailureMessage,
 } from './telegramVerification'
@@ -383,7 +382,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
       // Set up error handler
       bot.catch(err => {
-        console.error('[Telegram] Bot error:', err.message)
+        logCaughtError('error', 'telegram_bot_error', err)
       })
 
       // Await until long-polling setup succeeds (getMe + deleteWebhook + onStart). The
@@ -446,6 +445,35 @@ export class TelegramAdapter implements ChannelAdapter {
         await sleep(config.telegramShutdownGraceMs)
       }
       this.resetConnectionState()
+    }
+  }
+
+  /**
+   * True while a bot is connected: set when long polling starts, cleared by
+   * `disconnect` and when polling fails.
+   */
+  canDeliver(): boolean {
+    return this.bot !== null && this.connected
+  }
+
+  /**
+   * Forget chats that no channel of this adapter lists any more: what the last
+   * polls set for them, their buffered messages and their open albums. Any other
+   * chat keeps its state, also one that `/verify` primed and no channel lists yet.
+   */
+  dropChats(chatIds: Iterable<string>): void {
+    const dropped = new Set(chatIds)
+    for (const chatId of dropped) {
+      this.allowedSendersByChat.delete(chatId)
+      this.replyOnlyWhenMentionedByChat.delete(chatId)
+      this.telegramChatTypeByChat.delete(chatId)
+      this.providerTargetByChat.delete(chatId)
+    }
+    this.pendingMessages = this.pendingMessages.filter(msg => !dropped.has(msg.channelId))
+    for (const [key, entry] of this.pendingMediaGroups) {
+      if (!dropped.has(entry.chatId)) continue
+      clearTimeout(entry.timer)
+      this.pendingMediaGroups.delete(key)
     }
   }
 
@@ -718,9 +746,20 @@ export class TelegramAdapter implements ChannelAdapter {
       return
     }
     if (!result.success) {
+      logCaughtError(
+        'warn',
+        'workflow_result_download_failed',
+        new Error(result.error?.message || 'no error message'),
+        {
+          channelType: 'telegram',
+          errorCode: result.error?.code ?? null,
+          retryable: result.error?.retryable ?? null,
+          workflowRunId: workflowRunId ?? null,
+        }
+      )
       await this.sendMessage(
         message.channelId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        'Workflow result could not be downloaded.',
         message.messageId
       )
       return
@@ -882,10 +921,18 @@ export class TelegramAdapter implements ChannelAdapter {
     const chatHandle = chatRecord.username || null
     const senderIsBot = (ctx.from as { is_bot?: boolean } | undefined)?.is_bot === true
     const hasSenderChat = Boolean(rawMsg.sender_chat)
-    const logText = redactTelegramVerificationText(text)
 
+    // Ids and sizes only: the message text and the sender's username are personal data.
     console.log(
-      `[Telegram] Message received - chat: ${chatId} (${chatType}), sender: ${senderId ?? 'missing'} (@${senderUsername}), text: "${logText.substring(0, 50)}...", attachments: ${attachments.length}`
+      JSON.stringify({
+        level: 'info',
+        msg: 'telegram_message_received',
+        chatId,
+        chatType,
+        senderId,
+        textLength: text.length,
+        attachmentCount: attachments.length,
+      })
     )
 
     if (text && isTelegramVerifyCommand(text)) {

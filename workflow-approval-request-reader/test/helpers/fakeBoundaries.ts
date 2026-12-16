@@ -69,6 +69,8 @@ function send(res: http.ServerResponse, response: FakeResponse): void {
 const SLACK_VERIFY_RE =
   /^\/api\/v1\/internal\/workflow-approval-reader\/slack-targets\/([^/]+)\/verify-signature$/
 const TEAMS_RESOLVE_RE = /^\/api\/v1\/internal\/workflow-approval-reader\/teams-targets\/([^/]+)\/resolve$/
+const SEND_MESSAGE_RE =
+  /^\/api\/v1\/internal\/workflow-approval-reader\/(slack|teams)-targets\/([^/]+)\/send-message$/
 
 /**
  * control-api's verify-signature 200 body for a target. It carries the bot user id only
@@ -100,6 +102,13 @@ export type RecordedSlackVerify = {
   signature: unknown
 }
 
+/** One send-message request as the fake received it. */
+export type RecordedSend = {
+  provider: string
+  targetId: string
+  body: Record<string, unknown>
+}
+
 export type FakeControlApi = {
   baseUrl: string
   /** Target ids, one per verify-signature request, in arrival order. */
@@ -107,6 +116,8 @@ export type FakeControlApi = {
   /** The verify-signature requests, in arrival order. */
   slackVerifyRequests: RecordedSlackVerify[]
   teamsResolveCalls: string[]
+  /** The send-message requests for both providers, in arrival order. */
+  sends: RecordedSend[]
   /**
    * Replaces the verify-signature answer for one target, whatever the request asks;
    * `null` restores control-api's answer.
@@ -140,6 +151,7 @@ export async function startFakeControlApi(params: {
   const slackVerifyCalls: string[] = []
   const slackVerifyRequests: RecordedSlackVerify[] = []
   const teamsResolveCalls: string[] = []
+  const sends: RecordedSend[] = []
   let gate: ((targetId: string) => Promise<unknown>) | null = null
 
   const server = http.createServer(async (req, res) => {
@@ -204,6 +216,15 @@ export async function startFakeControlApi(params: {
         },
       })
     }
+    const sendMatch = SEND_MESSAGE_RE.exec(path)
+    if (req.method === 'POST' && sendMatch) {
+      sends.push({
+        provider: sendMatch[1],
+        targetId: decodeURIComponent(sendMatch[2]),
+        body: await readJson(req),
+      })
+      return send(res, { status: 200, body: { ok: true } })
+    }
     return send(res, { status: 404, body: { error: 'not_found' } })
   })
 
@@ -213,6 +234,7 @@ export async function startFakeControlApi(params: {
     slackVerifyCalls,
     slackVerifyRequests,
     teamsResolveCalls,
+    sends,
     setSlackVerifyResponse(targetId, response) {
       if (response === null) slackOverrides.delete(targetId)
       else slackOverrides.set(targetId, response)
