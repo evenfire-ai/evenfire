@@ -46,6 +46,11 @@ import './realPostgres.requirement.ts'
  * channel-reader forward per (receiving channel, id) is pinned by S7 and S12:
  * here every hand-off of one event carries the same provider event id, the key
  * channel-reader accepts once.
+ *
+ * PR07 fix round 1, C6 S10 (rows R19, R20, R50; X3): the naming-rule cap under
+ * concurrency. Its commands go to the verify route directly, with the
+ * `opensThread` each command states, and are checked at rest against a
+ * reference model for SF-2, SF-3, LV-3, LV-5 and CO-1.
  */
 
 type Statement = 'INSERT' | 'SELECT' | 'UPDATE'
@@ -56,6 +61,8 @@ type VerifyCall = {
   event: Record<string, unknown>
   /** Participation statements committed by this call, in order. */
   steps: Statement[]
+  /** users.info requests this call sent, counted in its own async context (CO-1). */
+  usersInfo: number
   status: number
   answer: Record<string, unknown> | null
 }
@@ -151,6 +158,8 @@ async function closeServer(server: http.Server): Promise<void> {
  */
 async function startSlack() {
   const identities = new Map<string, string>()
+  /** Users whose next users.info answer is an HTTP 500, once each. */
+  const failingOnce = new Set<string>()
   const server = http.createServer(async (req, res) => {
     const token = String(req.headers.authorization ?? '').replace(/^Bearer /, '')
     const url = new URL(req.url ?? '/', 'http://fake.invalid')
@@ -169,6 +178,9 @@ async function startSlack() {
     if (method === 'users.info') {
       const user = url.searchParams.get('user') ?? ''
       if (testState.gate) await testState.gate(`users.info ${user}`)
+      if (failingOnce.delete(user)) {
+        return res.writeHead(500, { 'content-type': 'application/json' }).end('{"ok":false}')
+      }
       return json({
         ok: true,
         user: { id: user, team_id: WORKSPACE_ID, is_bot: Object.values(BOT_IDS).includes(user) },
@@ -182,7 +194,13 @@ async function startSlack() {
       identities.set(token, userId)
     },
   }
-  return { baseUrl, fake: fake as unknown as FakeSlackWebApi, close: () => closeServer(server) }
+  return {
+    baseUrl,
+    fake: fake as unknown as FakeSlackWebApi,
+    failOnce: (user: string) => failingOnce.add(user),
+    clearFailures: () => failingOnce.clear(),
+    close: () => closeServer(server),
+  }
 }
 
 /**
@@ -203,6 +221,7 @@ async function startReplica(gateway: MockGateway, calls: VerifyCall[]) {
       opensThread: req.body?.opensThread,
       event: payload.event,
       steps: [],
+      usersInfo: 0,
       status: 0,
       answer: null,
     }
@@ -683,4 +702,362 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
     )
     expect(runs).toBe(22)
   }, 120_000)
+
+  // Fix round 1, S10: a person's message with k other ids (k in 0, 1, 2, 50, 51,
+  // 60), with or without the receiving bot's own mention (placed last), with
+  // `opensThread` true or false, its `app_mention` twin, a redelivery after a
+  // 502, and a bare mention of the receiving bot (`opensThread: true`, as the
+  // reader sends it after X14). Every command goes to the verify route of one
+  // replica for channel A or B; the scheduler orders every statement and
+  // users.info answer.
+  it('keeps SF-2, SF-3, LV-3, LV-5 and CO-1 at rest with the naming cap (fix round 1 S10)', async () => {
+    type K = 0 | 1 | 2 | 50 | 51 | 60
+    type Command = {
+      app: 'A' | 'B'
+      place: 'top' | 'reply'
+      k: K
+      own: boolean
+      opensThread: boolean
+      twin: boolean
+      flaky: boolean
+      bare: boolean
+    }
+    const FLAKY = 'U0FLAKY0001'
+    const kinds = new Map<string, number>()
+    const seen = (kind: string) => kinds.set(kind, (kinds.get(kind) ?? 0) + 1)
+    let runs = 0
+    let serial = 0
+
+    const realFetch = globalThis.fetch
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const call = callContext.getStore()
+      if (call && String(input instanceof Request ? input.url : input).includes('/users.info')) {
+        call.usersInfo += 1
+      }
+      return realFetch(input, init)
+    })
+
+    function textOf(command: Command, bot: string, others: string[]): string {
+      if (command.bare) return `<@${bot}>`
+      const parts = others.map(id => `<@${id}>`)
+      if (command.own) parts.push(`<@${bot}>`)
+      return `${parts.join(' ')} please check the totals`.trim()
+    }
+
+    async function postVerify(
+      baseUrl: string,
+      app: SlackApp,
+      payload: unknown,
+      opensThread: boolean
+    ): Promise<number> {
+      const rawBody = Buffer.from(JSON.stringify(payload))
+      const timestamp = `${Math.floor(Date.now() / 1000)}`
+      const signature = `v0=${createHmac('sha256', app.signingSecret)
+        .update(`v0:${timestamp}:${rawBody.toString('utf8')}`)
+        .digest('hex')}`
+      const response = await realFetch(
+        `${baseUrl}/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+          app.targetId
+        )}/verify-signature`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${READER_TOKEN}`,
+            'x-service-token': 'workflow-approval-reader',
+          },
+          body: JSON.stringify({
+            rawBodyBase64: rawBody.toString('base64'),
+            signature,
+            timestamp,
+            botIdentity: 'required',
+            opensThread,
+          }),
+        }
+      )
+      await response.arrayBuffer()
+      return response.status
+    }
+
+    async function run(s: fc.Scheduler | null, commands: Command[]): Promise<void> {
+      runs += 1
+      const gateway = new MockGateway('channels')
+      const appA = await seedSlackApp(gateway, slack.fake, `cap-a-${runs}`, BOT_A)
+      const appB = await seedSlackApp(gateway, slack.fake, `cap-b-${runs}`, BOT_B)
+      const apps = { A: appA, B: appB }
+      const calls: VerifyCall[] = []
+      const replica = await startReplica(gateway, calls)
+      const conversation = nextConversation()
+      const root = nextTs()
+      slack.clearFailures()
+      slack.failOnce(FLAKY)
+      const planned = commands.map(command => {
+        serial += 1
+        const ts = nextTs()
+        const others = Array.from(
+          { length: command.bare ? 0 : command.k },
+          (_, i) => `U0M${String(serial).padStart(4, '0')}${String(i).padStart(3, '0')}`
+        )
+        if (command.flaky && others.length > 0) others[0] = FLAKY
+        const bot = BOT_IDS[command.app]!
+        const event: Record<string, unknown> = {
+          type: 'message',
+          channel: conversation,
+          channel_type: 'channel',
+          ts,
+          text: textOf(command, bot, others),
+          user: PERSON,
+          client_msg_id: `00000000-0000-4000-8000-${ts.replace('.', '').slice(-12)}`,
+          ...(command.place === 'reply' ? { thread_ts: root, parent_user_id: PERSON } : {}),
+        }
+        const opensThread = command.bare ? true : command.opensThread
+        const copies = [event]
+        if (command.twin && (command.own || command.bare)) {
+          copies.push({ ...event, type: 'app_mention' })
+        }
+        return {
+          command,
+          ts,
+          thread: command.place === 'reply' ? root : ts,
+          others: others.length,
+          opensThread,
+          copies,
+        }
+      })
+
+      /** One copy as Slack sends it: redelivered once after a 502. */
+      async function deliverCopy(
+        app: SlackApp,
+        event: Record<string, unknown>,
+        opensThread: boolean
+      ) {
+        const payload = { type: 'event_callback', team_id: WORKSPACE_ID, event }
+        const first = await postVerify(replica.baseUrl, app, payload, opensThread)
+        if (first !== 502) return [first]
+        return [first, await postVerify(replica.baseUrl, app, payload, opensThread)]
+      }
+
+      try {
+        let statuses: number[][]
+        if (s) {
+          testState.gate = label => s.schedule(Promise.resolve(), label)
+          statuses = await s.waitFor(
+            Promise.all(
+              planned.flatMap(p =>
+                p.copies.map(copy => deliverCopy(apps[p.command.app], copy, p.opensThread))
+              )
+            )
+          )
+          testState.gate = null
+        } else {
+          statuses = []
+          for (const p of planned) {
+            for (const copy of p.copies) {
+              statuses.push(await deliverCopy(apps[p.command.app], copy, p.opensThread))
+            }
+          }
+        }
+        // Every copy ends answered 200; a 502 is only the first answer of a copy that
+        // named the failing users.info id, and it was redelivered.
+        for (const answer of statuses) expect(answer.at(-1)).toBe(200)
+        const failedOnce = statuses.filter(answer => answer.length === 2)
+        if (failedOnce.length > 0) seen('redelivery after a 502')
+
+        // Liveness witness: every delivery reached the route.
+        expect(calls).toHaveLength(statuses.flat().length)
+        for (const call of calls) {
+          checkK1(call)
+          // CO-1: at most 50 users.info calls per verify call.
+          expect(
+            call.usersInfo,
+            `CO-1 ${call.targetId} ${String(call.event.ts)}`
+          ).toBeLessThanOrEqual(50)
+          if (call.status === 502) {
+            expect(call.answer).toEqual({
+              error: 'slack_users_info_failed',
+              providerError: 'http_500',
+            })
+            expect(String(call.event.text)).toContain(FLAKY)
+          } else {
+            expect(call.status).toBe(200)
+          }
+        }
+
+        // The rows and the state at rest, read through the production state read: an
+        // unmentioned reply in each thread, for each channel, that inserts nothing.
+        const threads = [...new Set([root, ...planned.map(p => p.thread)])]
+        const probes = new Map<string, unknown>()
+        const rowsAtRest = new Map<string, Array<{ ref: string; shared: boolean }>>()
+        for (const thread of threads) {
+          rowsAtRest.set(thread, await threadRows(conversation, thread))
+          for (const bot of ['A', 'B'] as const) {
+            const before = calls.length
+            const probe = {
+              type: 'message',
+              channel: conversation,
+              channel_type: 'channel',
+              ts: nextTs(),
+              thread_ts: thread,
+              parent_user_id: PERSON,
+              text: 'any news?',
+              user: PERSON,
+            }
+            const payload = { type: 'event_callback', team_id: WORKSPACE_ID, event: probe }
+            expect(await postVerify(replica.baseUrl, apps[bot], payload, true)).toBe(200)
+            const probeCall = calls[before]!
+            expect(probeCall.steps).toEqual(['SELECT'])
+            probes.set(`${bot} ${thread}`, probeCall.answer?.threadState)
+          }
+          expect(await threadRows(conversation, thread)).toEqual(rowsAtRest.get(thread))
+        }
+
+        for (const thread of threads) {
+          const rows = rowsAtRest.get(thread)!
+          for (const bot of ['A', 'B'] as const) {
+            const ref = apps[bot].ref
+            const label = `${bot} thread ${thread}`
+            const mine = planned.filter(p => p.command.app === bot && p.thread === thread)
+            const myCalls = calls.filter(
+              call =>
+                call.targetId === apps[bot].targetId &&
+                mine.some(p => p.ts === call.event.ts) &&
+                call.status === 200
+            )
+            // Reference model: a row exactly when a command to this channel names its bot
+            // with `opensThread` true (no first post here is the bot's).
+            const expectRow = mine.some(p => (p.command.own || p.command.bare) && p.opensThread)
+            expect(
+              rows.some(row => row.ref === ref),
+              `row ${label}`
+            ).toBe(expectRow)
+            // Shared at rest when another channel has a row, or when a call with more
+            // than 50 other ids read a row of this channel (LV-3's condition).
+            const capCalls = myCalls.filter(call => {
+              const p = mine.find(item => item.ts === call.event.ts)!
+              return p.others > 50
+            })
+            for (const call of capCalls) {
+              // SF-3, CO-1: never `sole`, never a users.info call above the cap.
+              expect(call.answer?.threadState, `SF-3 ${label}`).not.toBe('sole')
+              expect(call.usersInfo, `cap without users.info ${label}`).toBe(0)
+            }
+            const lv3 = capCalls.some(call => call.answer?.threadState !== 'none')
+            const expected = !expectRow
+              ? 'none'
+              : rows.some(row => row.ref !== ref) || lv3
+                ? 'shared'
+                : 'sole'
+            expect(probes.get(`${bot} ${thread}`), `reference ${label}`).toBe(expected)
+            expect(probes.get(`${bot} ${thread}`), `C0 state rule ${label}`).toBe(
+              modelState(rows, ref)
+            )
+            // LV-3: after a 200 with more than 50 other ids that read a row, `shared`.
+            if (lv3) expect(probes.get(`${bot} ${thread}`), `LV-3 ${label}`).toBe('shared')
+            // SF-2: a thread answered `shared` once is `shared` at rest.
+            if (myCalls.some(call => call.answer?.threadState === 'shared')) {
+              expect(probes.get(`${bot} ${thread}`), `SF-2 ${label}`).toBe('shared')
+            }
+            // LV-5: a bare mention leaves a row; with the other channel's row, `shared`.
+            if (mine.some(p => p.command.bare)) {
+              expect(
+                rows.some(row => row.ref === ref),
+                `LV-5 ${label}`
+              ).toBe(true)
+              if (rows.some(row => row.ref !== ref)) {
+                expect(probes.get(`${bot} ${thread}`), `LV-5 R50 ${label}`).toBe('shared')
+              }
+            }
+          }
+        }
+        for (const p of planned) {
+          seen(p.command.bare ? 'bare mention' : `k=${p.command.k}`)
+          if (p.copies.length === 2) seen('twin')
+        }
+      } finally {
+        testState.gate = null
+        slack.clearFailures()
+        await replica.close()
+      }
+    }
+
+    const command = (fields: Partial<Command> & Pick<Command, 'app' | 'k'>): Command => ({
+      place: 'reply',
+      own: false,
+      opensThread: true,
+      twin: false,
+      flaky: false,
+      bare: false,
+      ...fields,
+    })
+
+    try {
+      // A fixed sequence first, one command after another, that runs every kind once:
+      // A opens the thread; a 502 then its redelivery; 50 ids asked; 51 ids share it
+      // (LV-3); a bare mention to B at top level; B joins the thread with its twin copy
+      // (R50); 60 ids with A's own mention last (R17); B in a shared thread.
+      await run(null, [
+        command({ app: 'A', k: 0, own: true }),
+        command({ app: 'A', k: 2, flaky: true }),
+        command({ app: 'A', k: 50 }),
+        command({ app: 'A', k: 51 }),
+        command({ app: 'B', k: 0, place: 'top', bare: true }),
+        command({ app: 'B', k: 1, own: true, twin: true }),
+        command({ app: 'A', k: 60, own: true, place: 'top' }),
+        command({ app: 'B', k: 2 }),
+      ])
+      const commandArb: fc.Arbitrary<Command> = fc.oneof(
+        {
+          weight: 5,
+          arbitrary: fc.record({
+            app: fc.constantFrom<'A' | 'B'>('A', 'B'),
+            place: fc.constantFrom<'top' | 'reply'>('reply', 'reply', 'top'),
+            k: fc.constantFrom<K>(0, 1, 2, 50, 51, 60),
+            own: fc.boolean(),
+            opensThread: fc.boolean(),
+            twin: fc.boolean(),
+            flaky: fc.boolean(),
+            bare: fc.constant(false),
+          }),
+        },
+        {
+          weight: 1,
+          arbitrary: fc.record({
+            app: fc.constantFrom<'A' | 'B'>('A', 'B'),
+            place: fc.constantFrom<'top' | 'reply'>('reply', 'top'),
+            k: fc.constant<K>(0),
+            own: fc.constant(true),
+            opensThread: fc.constant(true),
+            twin: fc.boolean(),
+            flaky: fc.constant(false),
+            bare: fc.constant(true),
+          }),
+        }
+      )
+      await fc.assert(
+        fc.asyncProperty(
+          fc.scheduler(),
+          fc.array(commandArb, { minLength: 1, maxLength: 5 }),
+          (s, commands) => run(s, commands)
+        ),
+        { numRuns: 15 }
+      )
+    } finally {
+      fetchSpy.mockRestore()
+    }
+    expect(runs).toBe(16)
+    // Witness: every command kind ran at least once.
+    for (const kind of [
+      'k=0',
+      'k=1',
+      'k=2',
+      'k=50',
+      'k=51',
+      'k=60',
+      'bare mention',
+      'twin',
+      'redelivery after a 502',
+    ]) {
+      expect(kinds.get(kind) ?? 0, kind).toBeGreaterThan(0)
+    }
+  }, 240_000)
 })

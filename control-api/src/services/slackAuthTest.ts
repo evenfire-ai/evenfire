@@ -170,6 +170,12 @@ export async function slackUsersInfoEmail(
 
 export const SLACK_BOT_USER_ID_TTL_MS = 10 * 60_000
 export const SLACK_BOT_USER_ID_MAX_ENTRIES = 1000
+/**
+ * The most other user ids the naming rule asks `users.info` about for one
+ * message. A message in a `sole` thread that names more distinct other ids
+ * shares the thread without any `users.info` call.
+ */
+export const SLACK_NAMING_RULE_MAX_OTHER_IDS = 50
 
 export type SlackBotUserIdResult =
   | { ok: true; userId: string }

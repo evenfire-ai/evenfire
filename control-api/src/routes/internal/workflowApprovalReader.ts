@@ -18,6 +18,7 @@ import {
 import {
   SLACK_BOT_USER_ID_MAX_ENTRIES,
   SLACK_BOT_USER_ID_TTL_MS,
+  SLACK_NAMING_RULE_MAX_OTHER_IDS,
   type SlackUserIsBotCache,
   createSlackBotUserIdCache,
   createSlackUserIsBotCache,
@@ -25,7 +26,7 @@ import {
   slackUserIsBot,
 } from '../../services/slackAuthTest.js'
 import { type SlackPersonMessage, slackPersonMessage } from '../../services/slackEventFields.js'
-import { slackMentionedUserIds } from '../../services/slackMentionParser.js'
+import { scanSlackMentions } from '../../services/slackMentionParser.js'
 import { matchSlackButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
 import { type SlackTargetIdParts, tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
@@ -496,9 +497,11 @@ type ThreadParticipationAnswer =
  *    `false` is read as `true`. With no mention, A's own mention only, or two or
  *    more ids, the reader's value stands.
  * 2. Read the state once.
- * 3. Naming rule: when A has a row and the state is not `shared`, ask Slack
- *    whether each other id named in the text is a bot, in parallel; any bot
- *    sets `shared_since` and the answer is `shared`, whatever the update's row
+ * 3. Naming rule, when the state is `sole` and the text names other ids. With
+ *    at most `SLACK_NAMING_RULE_MAX_OTHER_IDS` (50)
+ *    distinct other ids, ask Slack whether each one is a bot, in parallel; any
+ *    bot sets `shared_since`. With more, set `shared_since` without asking
+ *    Slack. Either way the answer is then `shared`, whatever the update's row
  *    count. It runs for commands too.
  *
  * A failed statement or a Slack failure is a 502: never `none`, never "not a
@@ -518,17 +521,19 @@ async function slackThreadParticipation(input: {
     conversationId: message.conversationId,
     threadRootId: message.threadRootId,
   }
-  const mentionedIds = slackMentionedUserIds(message.text)
-  const otherIds = mentionedIds.filter(id => id !== botUserId)
-  const opensThread =
-    input.opensThread || (mentionedIds.length === 1 && mentionedIds[0] !== botUserId)
+  const { ownMentioned, otherIds } = scanSlackMentions(
+    message.text,
+    botUserId,
+    SLACK_NAMING_RULE_MAX_OTHER_IDS + 1
+  )
+  const opensThread = input.opensThread || (!ownMentioned && otherIds.length === 1)
   if (message.inThread && !message.firstPostAuthor) {
     log.info(
       { event: 'slack_thread_reply_without_first_post_author' },
       'Slack thread reply carries neither parent_user_id nor root.user; the bot needs a mention there'
     )
   }
-  const addressesBot = mentionedIds.includes(botUserId) || message.firstPostAuthor === botUserId
+  const addressesBot = ownMentioned || message.firstPostAuthor === botUserId
 
   let state: ThreadState
   try {
@@ -542,6 +547,9 @@ async function slackThreadParticipation(input: {
     return { ok: false, status: 502, body: { error: 'slack_thread_participation_failed' } }
   }
   if (state !== 'sole' || otherIds.length === 0) return { ok: true, threadState: state }
+  if (otherIds.length > SLACK_NAMING_RULE_MAX_OTHER_IDS) {
+    return shareThread(key)
+  }
 
   const answers = await Promise.allSettled(
     otherIds.map(id => input.userIsBot.resolve(input.botToken, id))
@@ -569,6 +577,11 @@ async function slackThreadParticipation(input: {
     if (answer.value.isBot) namedBot = true
   }
   if (!namedBot) return { ok: true, threadState: state }
+  return shareThread(key)
+}
+
+/** Sets `shared_since` on A's row; the answer is `shared` whatever the row count. */
+async function shareThread(key: ThreadKey): Promise<ThreadParticipationAnswer> {
   try {
     await markThreadShared(pool, key)
   } catch (err) {

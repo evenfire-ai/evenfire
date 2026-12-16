@@ -81,17 +81,7 @@ export function scanSlackMentions(
   return { ownMentioned, otherIds }
 }
 
-/** The distinct user ids mentioned in `text`, in order of first appearance. */
-export function slackMentionedUserIds(text: string): string[] {
-  const ids: string[] = []
-  for (let index = text.indexOf('<@'); index !== -1; index = text.indexOf('<@', index + 1)) {
-    const id = mentionIdAt(text, index, labelCloseCursor(text))
-    if (id !== null && !ids.includes(id)) ids.push(id)
-  }
-  return ids
-}
-
 /** True when `text` mentions `botUserId`, in any position. */
 export function slackTextMentionsUser(text: string, botUserId: string): boolean {
-  return slackMentionedUserIds(text).includes(botUserId)
+  return scanSlackMentions(text, botUserId, 0).ownMentioned
 }
