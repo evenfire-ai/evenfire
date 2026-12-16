@@ -947,7 +947,7 @@ describe('unresolved notice link', () => {
     const text = sendEphemeral.mock.calls[0][2]
     expect(text).toBe(
       "I can't accept messages from this Slack account. Contact your organization's admin. " +
-        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'If you have an Evenfire account, link this Slack account from your Evenfire ' +
         'profile: Social channels > Slack.'
     )
     expect(text).not.toContain('undefined')
@@ -961,7 +961,7 @@ describe('unresolved notice link', () => {
 describe('unresolved sender notice copy', () => {
   const slackCopy =
     "I can't accept messages from this Slack account. Contact your organization's admin. " +
-    'If you use Evenfire with a different email, link this account from your Evenfire ' +
+    'If you have an Evenfire account, link this Slack account from your Evenfire ' +
     'profile: Social channels > Slack.'
   const teamsCopy =
     "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
