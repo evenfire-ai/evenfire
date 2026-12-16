@@ -1704,6 +1704,16 @@ describe('browser sign-in link acceptance, redeem and install', () => {
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
     expect(harness.tokenWrites.map(write => write.value)).toEqual([recordedSessionToken()])
     expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: true })
+    const installed = await service.getSessionState()
+    expect(installed).toMatchObject({
+      authenticated: true,
+      sandboxUiSessionEpoch: expect.any(Number),
+      editorService: {
+        environmentKey: service.getRuntimeConfigState().envKey,
+        restRouteBase: envs.A.restBaseUrl,
+        configuredRpcOrigin: 'https://rpc-a.example.test',
+      },
+    })
     // Once the attempt has left `waiting`, the pre-match drops the same link.
     expect(service.acceptDesktopLoginLink(link)).toBe(false)
     await harness.drain()

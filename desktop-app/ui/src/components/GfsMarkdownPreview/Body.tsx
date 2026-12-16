@@ -9,71 +9,18 @@
 // http(s):/mailto:/# fragments; code blocks render as plain `pre` > `code`.
 // Covered by the GfsMarkdownPreview and GfsMarkdownPreviewBody suites.
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import type { Components } from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { StatusBanner } from '@components/Common'
+import { MarkdownFailureBoundary } from '@components/MarkdownFailureBoundary'
 import { GFS_MARKDOWN_PREVIEW_MAX_BYTES } from '@constants/gfsMarkdownPreview'
 import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
 import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 import { assertGfsMarkdownPreviewSize } from '@lib/gfsMarkdownPreview'
+import { GfsMarkdownContent } from './GfsMarkdownContent'
 import type { GfsMarkdownPreviewBodyProps } from './types'
 
 function isPlainTextName(fileName: string): boolean {
   return fileName.toLowerCase().endsWith('.txt')
 }
-
-function transformMarkdownUrl(url: string, key: string): string {
-  const value = url.trim()
-  if (key === 'src') {
-    return /^data:image\/(?:png|gif|jpe?g|webp);base64,/i.test(value) ? value : ''
-  }
-  return /^(?:https?:\/\/|mailto:|#)/i.test(value) ? value : ''
-}
-
-const GFS_MARKDOWN_COMPONENTS: Components = {
-  a: ({ children, href, node, ...props }) => {
-    void node
-    return href ? (
-      <a {...props} href={href} rel="noreferrer" target="_blank">
-        {children}
-      </a>
-    ) : (
-      <span>{children}</span>
-    )
-  },
-  img: ({ alt, node, src, ...props }) => {
-    void node
-    return src ? (
-      <img {...props} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" src={src} />
-    ) : alt ? (
-      <span>{alt}</span>
-    ) : null
-  },
-  table: ({ children, node, ...props }) => {
-    void node
-    return (
-      <div
-        aria-label="Scrollable Markdown table"
-        className="gfs-markdown-table-scroll"
-        role="region"
-        tabIndex={0}
-      >
-        <table {...props}>{children}</table>
-      </div>
-    )
-  },
-  th: ({ children, node, ...props }) => {
-    void node
-    return (
-      <th {...props} scope={props.scope ?? 'col'}>
-        {children}
-      </th>
-    )
-  },
-}
-
-const GFS_MARKDOWN_REMARK_PLUGINS = [remarkGfm]
 
 /**
  * De-modalized markdown/text preview body (spec 18 §3.B.2). Owns the byte fetch
@@ -220,35 +167,31 @@ export function GfsMarkdownPreviewBody({
           </div>
         ) : null}
         {source !== null && !previewError ? (
-          isPlainText ? (
-            <article
-              aria-label={`Text preview of ${fileName}`}
-              className="da-gfs-text-preview__content"
-            >
-              {source.length > 0 ? (
+          <article
+            aria-label={`${isPlainText ? 'Text' : 'Markdown'} preview of ${fileName}`}
+            className={
+              isPlainText
+                ? 'da-gfs-text-preview__content'
+                : 'da-gfs-markdown-preview__content markdown-content'
+            }
+          >
+            {isPlainText ? (
+              source.length > 0 ? (
                 <pre className="da-gfs-text-preview__body">{source}</pre>
               ) : (
                 <p className="da-gfs-markdown-preview__empty">This text file is empty.</p>
-              )}
-            </article>
-          ) : (
-            <article
-              aria-label={`Markdown preview of ${fileName}`}
-              className="da-gfs-markdown-preview__content markdown-content"
+              )
+            ) : null}
+            <MarkdownFailureBoundary
+              revision={source}
+              active={!isPlainText && Boolean(source.trim())}
             >
-              {source.trim() ? (
-                <ReactMarkdown
-                  components={GFS_MARKDOWN_COMPONENTS}
-                  remarkPlugins={GFS_MARKDOWN_REMARK_PLUGINS}
-                  urlTransform={transformMarkdownUrl}
-                >
-                  {source}
-                </ReactMarkdown>
-              ) : (
-                <p className="da-gfs-markdown-preview__empty">This Markdown file is empty.</p>
-              )}
-            </article>
-          )
+              {!isPlainText && source.trim() ? <GfsMarkdownContent source={source} /> : null}
+            </MarkdownFailureBoundary>
+            {!isPlainText && !source.trim() ? (
+              <p className="da-gfs-markdown-preview__empty">This Markdown file is empty.</p>
+            ) : null}
+          </article>
         ) : null}
       </div>
     </>

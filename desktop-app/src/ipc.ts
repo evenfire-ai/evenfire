@@ -469,6 +469,141 @@ function senderFrameTokenOf(event: IpcMainInvokeEvent): string | null {
   }
 }
 
+function currentMainDocument(
+  event: IpcMainInvokeEvent,
+  getMainWindow: () => BrowserWindow | null
+): () => boolean {
+  const sender = event.sender
+  const frameToken = senderFrameTokenOf(event)
+  return () => {
+    try {
+      const window = getMainWindow()
+      return Boolean(
+        window &&
+        !window.isDestroyed() &&
+        window.webContents === sender &&
+        !sender.isDestroyed() &&
+        !sender.isCrashed() &&
+        frameToken &&
+        frameTokenOf(sender) === frameToken
+      )
+    } catch {
+      // A disposed frame cannot establish current document ownership.
+      return false
+    }
+  }
+}
+
+export function registerGfsResolveHandler(
+  service: Pick<AppService, 'resolveGfsUri' | 'resolveGfsUriWithEditorEvidence'>,
+  getMainWindow: () => BrowserWindow | null
+): void {
+  ipcMain.handle(
+    'gfs:resolve',
+    async (
+      event,
+      payload: {
+        uri: string
+        editorWorkspace?: Parameters<AppService['resolveGfsUriWithEditorEvidence']>[1]
+      }
+    ) => {
+      assertTrustedSender(event)
+      const uri = sanitizeString(payload?.uri)
+      if (payload?.editorWorkspace === undefined) return service.resolveGfsUri(uri)
+      return service.resolveGfsUriWithEditorEvidence(
+        uri,
+        payload.editorWorkspace,
+        currentMainDocument(event, getMainWindow)
+      )
+    }
+  )
+}
+
+/** The editor is available only to the current main-frame document of the main window. */
+export function registerEditorIpcHandlers(
+  service: Pick<AppService, 'saveEditorFile' | 'resolveEditorCandidate' | 'readEditorFile'>,
+  getMainWindow: () => BrowserWindow | null
+): void {
+  const closePrompts = new Map<
+    string,
+    {
+      controller: AbortController
+      senderId: number
+      isCurrent: () => boolean
+    }
+  >()
+  ipcMain.handle('editor:closePrompt', async (event, payload: unknown) => {
+    assertTrustedSender(event)
+    const isCurrent = currentMainDocument(event, getMainWindow)
+    const promptId = (payload as { promptId?: unknown } | null)?.promptId
+    if (typeof promptId !== 'string' || !/^[a-f0-9-]{36}$/i.test(promptId) || !isCurrent())
+      return { kind: 'cancelled' as const }
+    const win = getMainWindow()
+    if (!win || win.isDestroyed()) return { kind: 'cancelled' as const }
+    const controller = new AbortController()
+    const pending = { controller, senderId: event.sender.id, isCurrent }
+    closePrompts.set(promptId, pending)
+    const abort = () => controller.abort()
+    event.sender.once('did-navigate', abort)
+    event.sender.once('destroyed', abort)
+    try {
+      const result = await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: 'Editor work is still open',
+        message: 'Resolve editor work before closing Evenfire.',
+        detail:
+          'The close request is canceled. Return to Evenfire to resolve one editor entry, then close again.',
+        buttons: ['Resolve editor work', 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+        signal: controller.signal,
+      })
+      if (!isCurrent() || controller.signal.aborted) return { kind: 'cancelled' as const }
+      return { kind: result.response === 0 ? ('resolve' as const) : ('cancelled' as const) }
+    } catch (error) {
+      if (controller.signal.aborted || !isCurrent()) return { kind: 'cancelled' as const }
+      throw error
+    } finally {
+      event.sender.off('did-navigate', abort)
+      event.sender.off('destroyed', abort)
+      if (closePrompts.get(promptId) === pending) closePrompts.delete(promptId)
+    }
+  })
+  ipcMain.handle('editor:cancelClosePrompt', async (event, payload: unknown) => {
+    assertTrustedSender(event)
+    const promptId = (payload as { promptId?: unknown } | null)?.promptId
+    if (typeof promptId !== 'string') return false
+    const pending = closePrompts.get(promptId)
+    if (!pending || pending.senderId !== event.sender.id || !pending.isCurrent()) return false
+    pending.controller.abort()
+    return true
+  })
+  const register = (
+    channel: string,
+    operation: (payload: unknown, current: () => boolean) => Promise<unknown>
+  ) => {
+    ipcMain.handle(channel, async (event, payload: unknown) => {
+      assertTrustedSender(event)
+      const current = currentMainDocument(event, getMainWindow)
+      if (!current()) return { kind: 'no_launch' }
+      return operation(payload, current)
+    })
+  }
+  register('gfs:editorSave', (payload, current) =>
+    service.saveEditorFile(payload as Parameters<AppService['saveEditorFile']>[0], current)
+  )
+  register('gfs:editorResolve', (payload, current) =>
+    service.resolveEditorCandidate(
+      payload as Parameters<AppService['resolveEditorCandidate']>[0],
+      current
+    )
+  )
+  register('gfs:editorRead', (payload, current) =>
+    service.readEditorFile(payload as Parameters<AppService['readEditorFile']>[0], current)
+  )
+}
+
 /**
  * The GFS watch IPC. The owner is the sending `webContents`, never a value of
  * the payload; the document inside it is identified by Electron's main-frame
@@ -576,7 +711,11 @@ function sanitizeDesktopNotificationActions(
     .slice(0, 3)
 }
 
-export function registerIpcHandlers(service: AppService, logout: () => Promise<number>): void {
+export function registerIpcHandlers(
+  service: AppService,
+  logout: () => Promise<number>,
+  getMainWindow: () => BrowserWindow | null = () => null
+): void {
   const streamOwnerCleanupRegistered = new Set<number>()
   const activeDesktopNotifications = new Map<string, Notification>()
   registerGfsWatchIpcHandlers(service.gfsWatch)
@@ -857,10 +996,7 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     assertTrustedSender(event)
     return service.listTeamMembers()
   })
-  ipcMain.handle('gfs:resolve', async (event, payload: { uri: string }) => {
-    assertTrustedSender(event)
-    return service.resolveGfsUri(sanitizeString(payload?.uri))
-  })
+  registerGfsResolveHandler(service, getMainWindow)
   ipcMain.handle('gfs:resolveForNavigation', async (event, payload: { uri: string }) => {
     assertTrustedSender(event)
     return service.resolveGfsUriForNavigation(sanitizeString(payload?.uri))
