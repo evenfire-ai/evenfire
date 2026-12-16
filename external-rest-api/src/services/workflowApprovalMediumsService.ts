@@ -35,7 +35,7 @@ export type ApprovalChannelTarget = {
 /** An active identity of the person that no active account row stands for. */
 export type ExternalChannelIdentityWithoutAccount = {
   id: string
-  medium: 'slack' | 'teams'
+  medium: 'slack'
   providerWorkspaceId: string
   createdAt: string
 }

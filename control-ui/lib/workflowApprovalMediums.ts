@@ -13,7 +13,7 @@ export type WorkflowApprovalMediumAccount = {
 /** An active external channel identity of the user that has no active approval DM of its key. */
 export type ExternalChannelIdentityWithoutConversation = {
   id: string
-  medium: 'slack' | 'teams'
+  medium: 'slack'
   providerWorkspaceId: string
   createdAt: string
 }
