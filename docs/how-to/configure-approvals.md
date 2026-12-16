@@ -528,8 +528,12 @@ to the person. The call is handed back to the agent in the result, as an entry
 in `needs_approval`. The agent says which helper asked for it and why, and may
 make the call itself. The person then sees the normal card. In `allow_all`, a
 helper's calls run as the chat's own do. A helper cannot start helpers or
-workflows, change schedules, write long-term memory, or use the browser or
-desktop.
+workflows, change schedules, or use the browser or desktop. It has no
+`memory_write` tool, and its `file_write` refuses `MEMORY.md`, `daily/` and
+`memories/`. Its `shell_exec` is not limited the same way: where the chat's
+mode lets the command run (`allow_all`, or `auto` when the classifier approves
+it), the command can change files in the person's workspace, memory files
+included, as the chat's own `shell_exec` can.
 
 A person's EvenDrive (GFS) file downloads run one at a time by default
 (`MCP_HOST_GFS_CALLER_DOWNLOAD_CONCURRENCY`, see
