@@ -203,6 +203,9 @@ class LocalCommand implements fc.Command<Model, Real> {
       case 'SERVER_SNAPSHOT': {
         const snapLive = e.state !== 'idle'
         const liveInFlight = m.phase !== 'idle'
+        // These snapshots carry neither epoch nor the Host's idle mark: one that
+        // is not live is dropped over a live catalog badge.
+        if (liveInFlight && !snapLive && m.source === 'catalog') break
         if (!(liveInFlight && !snapLive)) {
           m.phase = e.state === 'idle' ? 'idle' : e.state
           m.task = e.activeTaskId
