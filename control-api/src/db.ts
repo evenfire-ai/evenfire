@@ -7904,6 +7904,16 @@ export async function boundCarrierTransactionIdleTimeout(
 }
 
 /**
+ * Prove the carrier session is still in its transaction before a Kubernetes
+ * write. `idle_in_transaction_session_timeout` ends the session while this
+ * process is waiting on something else; the next statement fails. Callers must
+ * not dispatch the write after that failure.
+ */
+export async function assertCarrierTransactionAlive(db: DbTransactionClient): Promise<void> {
+  await db.query('SELECT 1')
+}
+
+/**
  * Bound the idle-in-transaction tenancy of the reactive OAuth-refresh carrier
  * transaction — the one that HOLDS the per-grant `FOR UPDATE` row lock across the
  * refresh POST (mini-spec 16, R2-M1). While that POST is awaited no statement

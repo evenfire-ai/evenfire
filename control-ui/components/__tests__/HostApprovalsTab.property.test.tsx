@@ -32,7 +32,8 @@
  *   switch result without a run".
  * - Also after every step, each approval toast both ways: it comes from a
  *   save or a switch that settled in that step, with that outcome's text and
- *   tone, and each outcome that owes a toast shows one. A success toast with
+ *   tone, and each outcome that owes a toast shows one (a saved
+ *   continuation's approval warnings included, L6). A success toast with
  *   no `saved` save behind it breaks S3; with no `saved` or `already` switch,
  *   S4. So does a success toast in other words, unless it is one of the
  *   page's own save toasts.
@@ -73,9 +74,11 @@
  * - E24 (a reload while the switch runs) and E25 (two browser tabs).
  * - Ruling 52: every seeded block goes through the run's CRD, and the CRD
  *   never changes in a run, so no per-tool PUT stores less than it sends;
- *   the per-tool prune check (§6.4 step 9) never fires here. The switch's
- *   does (§6.3 step 5): under the v0.12.1 CRD it writes a `modeCeiling` the
- *   CRD prunes, and an absent ceiling is not Manual, so it fails not stored.
+ *   the per-tool prune check (§6.4 step 9) never fires here. Under the
+ *   v0.12.1 CRD the switch writes a `modeCeiling` the CRD lacks: control-api
+ *   sends it with strict field validation and answers 422
+ *   `approval_field_unsupported` (§6.9), nothing is stored, and the switch
+ *   fails with the older-CRD message and no kubectl command (§6.3).
  *
  * The agents are `alpha` and `beta`, names no other test file uses: the
  * Host-changed notice also crosses threads on its BroadcastChannel.
@@ -105,6 +108,7 @@ import { apiSend } from '../../lib/api'
 // this suite checks that every item a write loosens was in a confirmed dialog.
 import { looseningItems } from '../../lib/approvalLoosening'
 import {
+  type ApprovalWarningCode,
   type OffSwitchOutcome,
   type ToolsSaveInput,
   type ToolsSaveOutcome,
@@ -229,6 +233,19 @@ const PROXY_504 = wire('../../test/fixtures/wire/proxy-504.wire.json')
 // ── Copy the checks read (spec §6.3 step 7, §6.4, §6.5; written out) ────────
 
 const TOOLS_SAVED_TOAST = 'Per-tool overrides saved.'
+/**
+ * Spec §6.9 step 10, written out: the sentence a save's continuation adds for
+ * each approval warning (L6).
+ */
+const APPROVAL_LOWERED_TEXT =
+  'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
+const APPROVAL_WARNING_TEXT: Readonly<Record<ApprovalWarningCode, string>> = {
+  approval_ceiling_lowered: APPROVAL_LOWERED_TEXT,
+  approval_policy_restricted: APPROVAL_LOWERED_TEXT,
+  approval_channel_capped: APPROVAL_LOWERED_TEXT,
+  approval_channels_unchecked:
+    'Could not check whether this agent has a Telegram, Slack or Teams channel. If it has one, chats this change lowers will show approval cards again.',
+}
 /**
  * The success toasts of the page's own saves that the model presses: Overview
  * and Model (app/hosts/[name]/page.tsx) and the guardrail removal
@@ -388,7 +405,7 @@ type World = {
   fake: FakeControlApi
   clock: VirtualClock
   crd: HostCrdApprovalVersion
-  /** Agents with an active Telegram, Slack or Teams channel: control-api's approval lock applies. */
+  /** Agents with an active Telegram, Slack or Teams channel: control-api's capping check warns. */
   liveBot: Agent[]
   page: HostPageHandle
   instance: Instance
@@ -1260,6 +1277,7 @@ function saveInView(w: World, save: SaveRecord): boolean {
 const DRAFT_KEPT: ReadonlySet<ToolsSaveOutcome['kind']> = new Set([
   'conflict',
   'created_elsewhere',
+  'unsupported',
   'refused',
   'error',
   'gave_up',
@@ -1360,8 +1378,11 @@ function switchInInstance(w: World, record: SwitchRecord): boolean {
 /**
  * Whether the run's last read or answer showed the ceiling is not Manual now,
  * after which no earlier PUT of the run can store it: a read with no approval
- * block (the switch writes nothing then), or a 2xx PUT answer holding a Host
- * that is not Manual on every channel.
+ * block (the switch writes nothing then), a 2xx PUT answer holding a Host
+ * that is not Manual on every channel, or a PUT answered 422
+ * `approval_field_unsupported` (§6.9): the CRD lacks the `modeCeiling` every
+ * PUT of the run sends, so none of them stored it. The answers are read from
+ * the fake's log.
  */
 function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
   const outcome = record.outcome
@@ -1369,11 +1390,18 @@ function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
   return w.fake.log.some(entry => {
     const tag = w.owners.get(entry.seq)
     const body = entry.response?.body
+    if (
+      tag?.kind !== 'switch' ||
+      tag.id !== record.id ||
+      entry.kind !== 'write' ||
+      !entry.delivered
+    ) {
+      return false
+    }
+    if (entry.response?.status === 422) {
+      return isRecord(body) && body.error === 'approval_field_unsupported'
+    }
     return (
-      tag?.kind === 'switch' &&
-      tag.id === record.id &&
-      entry.kind === 'write' &&
-      entry.delivered &&
       entry.response?.status === 200 &&
       isRecord(body) &&
       isRecord(body.spec) &&
@@ -1387,9 +1415,9 @@ function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
  * can know: one whose answer it never received (hung, dropped or timed out),
  * or a 5xx. Read from the fake's log, not from the outcome. This suite's PUT
  * answers that are 2xx always hold a Host, so a 2xx answer never leaves the
- * ceiling in doubt: it shows what was stored. Under the v0.12.1 CRD that can
- * be less than the switch sent (see "What is out of the model"); then
- * `switchSettledNotManual` says the run ended on a Host that is not Manual.
+ * ceiling in doubt: it shows what was stored. Under the v0.12.1 CRD the
+ * switch's PUT answers 422 and stores nothing (see "What is out of the
+ * model").
  */
 function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
   return w.fake.log.some(entry => {
@@ -1410,7 +1438,8 @@ type ToastDue = {
   tone: string
   /**
    * What a missing or mistoned toast breaks: L4 for a switch, S5 for a save's
-   * continuation, S3 for a save's success in its tab.
+   * continuation, L6 for a saved continuation with approval warnings, S3 for
+   * a save's success in its tab.
    */
   property: string
   /** Called when the toast is found: a switch continuation is then shown (L4). */
@@ -1418,6 +1447,31 @@ type ToastDue = {
 }
 
 /** The approval toasts (spec §6.3 step 7, §6.4 step 10, §6.5): every other toast is the page's. */
+/** Sentences of the approval codes on this save's delivered 200 PUT bodies, in log order. */
+function loggedApprovalSentences(w: World, saveId: number): string[] {
+  const sentences: string[] = []
+  for (const entry of w.fake.log) {
+    const tag = w.owners.get(entry.seq)
+    if (
+      tag?.kind !== 'save' ||
+      tag.id !== saveId ||
+      entry.kind !== 'write' ||
+      !entry.delivered ||
+      entry.response?.status !== 200
+    ) {
+      continue
+    }
+    const warnings = isRecord(entry.response.body) ? entry.response.body.warnings : undefined
+    if (!Array.isArray(warnings)) continue
+    for (const warning of warnings) {
+      if (!isRecord(warning) || typeof warning.code !== 'string') continue
+      const sentence = APPROVAL_WARNING_TEXT[warning.code as ApprovalWarningCode]
+      if (sentence && !sentences.includes(sentence)) sentences.push(sentence)
+    }
+  }
+  return sentences
+}
+
 function isApprovalToast(text: string): boolean {
   return text.startsWith('Per-tool overrides') || text.startsWith('Manual ')
 }
@@ -1444,8 +1498,17 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       }
       const prefix = `Per-tool overrides for agent ${record.agent}`
       if (outcome.kind === 'saved') {
-        const text = `Per-tool overrides saved for agent ${record.agent}.`
-        due.push({ owner, matches: shown => shown === text, tone: 'success', property: 'S5' })
+        const saved = `Per-tool overrides saved for agent ${record.agent}.`
+        // L6: the expected sentences come from the logged PUT body, not from
+        // outcome.approvalWarnings. That list is the one the UI already parsed,
+        // so a parser that drops a code would otherwise drop it here too.
+        const sentences = loggedApprovalSentences(w, record.id)
+        if (sentences.length > 0) {
+          const text = [saved, ...sentences].join(' ')
+          due.push({ owner, matches: shown => shown === text, tone: 'warning', property: 'L6' })
+        } else {
+          due.push({ owner, matches: shown => shown === saved, tone: 'success', property: 'S5' })
+        }
       } else if (outcome.kind === 'maybe') {
         const text = `${prefix}: The save may not have applied. Reload to check.`
         due.push({ owner, matches: shown => shown === text, tone: 'warning', property: 'S5' })
@@ -1492,10 +1555,14 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       const text = mayHaveSaved
         ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
         : `Manual was not saved for agent ${record.agent}. `
+      // The kubectl command follows unless the outcome has none: after the
+      // older-CRD 422 (§6.3) it stores nothing on that cluster either.
+      const command = 'To set Manual by hand, run: kubectl'
       due.push({
         owner,
         matches: shown =>
-          shown.startsWith(text) && shown.includes('To set Manual by hand, run: kubectl'),
+          shown.startsWith(text) &&
+          (outcome.fallback !== null ? shown.includes(command) : !shown.includes('kubectl')),
         tone: 'error',
         property: 'L4',
         onShown,
@@ -1993,9 +2060,10 @@ function checkS4(w: World): void {
     const before = ceilingKeyOf(event.before)
     const after = ceilingKeyOf(event.after)
     if (event.owner?.kind === 'switch') {
-      // Under v0.12.1 the CRD prunes the modeCeiling the switch sends (step 5).
-      const pruned = w.crd === 'v0.12.1' && blockOf(event.after)?.modeCeiling === undefined
-      if (!manualEverywhere(event.after) && !pruned) {
+      // Every switch PUT applied stores Manual. Under v0.12.1 none is
+      // applied: control-api refuses the modeCeiling the CRD lacks (422,
+      // §6.9), and a refused PUT makes no event here.
+      if (!manualEverywhere(event.after)) {
         flag(w, 'S4', `switch PUT #${event.entry?.seq} stored ${after}`)
       }
       continue
@@ -2156,8 +2224,8 @@ function checkL3(w: World): void {
     const { conflicts, held } = l3Run(w, record)
     if (!held) continue
     // L3 promises a save where one can be stored: not on an agent with no
-    // approval block (the switch writes none), nor under a CRD that prunes
-    // the ceiling it writes.
+    // approval block (the switch writes none), nor under a CRD that lacks the
+    // ceiling it writes (its PUT answers 422, so l3Run holds no such run).
     if (
       outcome.kind === 'failed' &&
       (outcome.noApprovalBlock || switchSettledNotManual(w, record))

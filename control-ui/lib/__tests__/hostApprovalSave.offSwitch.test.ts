@@ -19,6 +19,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
+import { offSwitchFailedText } from '../../components/HostApprovalsTab/constants'
+import type { FailedOffSwitch } from '../../components/HostApprovalsTab/types'
 import {
   type VirtualClock,
   createVirtualClock,
@@ -28,6 +30,7 @@ import { materializeHostResource } from '../../test/fixtures/contextResource'
 import {
   type FakeControlApi,
   type FakeControlApiOptions,
+  type FakeHold,
   type FakeLogEntry,
   type HostObject,
   createFakeControlApi,
@@ -44,6 +47,7 @@ import {
   type OffSwitchOutcome,
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
+  fieldsUnsupportedMessage,
   isSettingManual,
   notStoredMessage,
   saveTools,
@@ -87,6 +91,16 @@ const HOST_PUT_422 = readWire(`${CONTROL_API_WIRE}/host-put-422.wire.json`)
 // clerumErrorHandler's production 500, which it answers for any unexpected
 // error; recorded on a /detail read.
 const CONTROL_API_500 = readWire(`${CONTROL_API_WIRE}/host-detail-500.wire.json`)
+// The `warnings` of control-api's capping check (hostSpecValidation.ts
+// `hostApprovalCappingWarnings`), one per capping change: `failedList` while
+// its CommunicationChannel list fails.
+type ApprovalWarningEntry = { code: string; field: string; message: string }
+const HOST_PUT_APPROVAL_WARNINGS = JSON.parse(
+  readFileSync(
+    resolve(__dirname, `${CONTROL_API_WIRE}/host-put-approval-warnings.wire.json`),
+    'utf8'
+  )
+) as { failedList: ApprovalWarningEntry[] }
 
 /** The message the real client gives a PUT answered with `answer` (apiSend's formatApiError). */
 function putMessage(answer: WireAnswer, headers: Record<string, string> = {}): string {
@@ -139,6 +153,7 @@ function createFake(
     schedule?: FakeControlApiOptions['schedule']
     activeFixedModeChannels?: string[]
     failedChannelLists?: string[]
+    ignoresStrictFieldValidation?: boolean
   } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
@@ -149,6 +164,7 @@ function createFake(
     schedule: options.schedule,
     activeFixedModeChannels: options.activeFixedModeChannels,
     failedChannelLists: options.failedChannelLists,
+    ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake
@@ -675,15 +691,18 @@ describe('Set to Manual now (spec §6.3)', () => {
   })
 
   describe('prune check (R5)', () => {
-    it('T5 a pruned modeCeiling is not stored', async () => {
+    it('T5 on an apiserver that ignores strict validation: a pruned modeCeiling is not stored', async () => {
       // The block was written under a newer CRD; the fake serves seeds as
       // given, and the v0.12.1 CRD prunes modeCeiling on write. The apiserver
       // prunes on read too (Task 25c checked it on a cluster), so under a
       // v0.12.1 CRD the switch's read never shows modeCeiling: the scenario
-      // needs the CRD to change between the read and the write.
+      // needs the CRD to change between the read and the write. control-api
+      // sends the write with strict field validation, which an apiserver that
+      // honours it refuses (422 approval_field_unsupported); this one ignores
+      // the option and prunes.
       const fake = createFake(
         { modeCeiling: 'auto', tools: { system_info: true } },
-        { crd: 'v0.12.1' }
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
       )
       const outcome = await setManualNow('foo')
 
@@ -845,6 +864,37 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'saved',
         stored: fake.stored('foo'),
         ceilingWarning: answered.warnings[0].message,
+      })
+    })
+
+    it("reads the ceiling's warning by its field, after a policy warning of the same code (B0 review)", async () => {
+      const fake = createFake({ tools: { http_request: false } })
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      put.applyNow()
+      await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+      // Since B0 an answer carries one approval warning per capping change,
+      // and approval_channels_unchecked names that change's field. The policy's
+      // entry comes first here, out of control-api's order, so only the field
+      // tells the ceiling's apart.
+      const { failedList } = HOST_PUT_APPROVAL_WARNINGS
+      const policy = failedList.find(entry => entry.field === 'spec.approval.defaultPolicy')
+      const ceiling = failedList.find(entry => entry.field === 'spec.approval.modeCeiling')
+      put.respondWith(200, {
+        ...(writes(fake)[0].response?.body as object),
+        warnings: [policy, ceiling],
+      })
+      const outcome = await drive(switching)
+
+      expect([policy?.code, ceiling?.code], 'the recorded codes').toEqual([
+        'approval_channels_unchecked',
+        'approval_channels_unchecked',
+      ])
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        ceilingWarning: ceiling?.message,
       })
     })
 
@@ -1099,6 +1149,28 @@ describe('Set to Manual now (spec §6.3)', () => {
         [false, 422],
       ])
       expect(reads(fake), 'no retry').toHaveLength(1)
+    })
+
+    it('an older Host CRD refuses Manual: failed with the older-CRD message and no command', async () => {
+      // The v0.12.1 CRD lacks modeCeiling. control-api sends the switch's
+      // write with strict field validation, and the apiserver refuses it:
+      // control-api answers 422 approval_field_unsupported (spec B0 §6.3).
+      // The how-to's command would store nothing there either.
+      const fake = createFake({ modeCeiling: 'auto' }, { crd: 'v0.12.1' })
+      const outcome = await setManualNow('foo')
+
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: fieldsUnsupportedMessage(['spec.approval.modeCeiling']),
+        fallback: null,
+        mayHaveSaved: false,
+      })
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect(reads(fake), 'no retry').toHaveLength(1)
+      expect(clock.now(), 'no wait').toBe(0)
+      expect(storedApproval(fake), 'nothing stored').toEqual({ modeCeiling: 'auto' })
     })
 
     it('a 403 on the PUT returns its formatted error and the fallback, with no retry', async () => {
@@ -1397,5 +1469,52 @@ describe('Set to Manual now (spec §6.3)', () => {
       })
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([504, 200])
     })
+
+    it.each<[string, (put: FakeHold) => Promise<void>]>([
+      [
+        "answered by control-api's 500",
+        async put => put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body),
+      ],
+      [
+        "answered by the proxy's 504",
+        async put => put.respondWith(PROXY_504.status, PROXY_504.body),
+      ],
+      ['whose answer was lost', async put => put.dropResponse()],
+      [
+        'with no answer in 8 s',
+        async put => {
+          put.hang()
+          await runOnlyTimer('request')
+        },
+      ],
+    ])(
+      'a PUT %s, then the older-CRD 422: Manual was not saved, with no command (B0 review)',
+      async (_name, end) => {
+        // The v0.12.1 CRD lacks modeCeiling, and every PUT of the run sends it
+        // under strict field validation. Whatever became of the first PUT's
+        // answer, it stored nothing either: the 422 settles the ceiling.
+        const fake = createFake({ modeCeiling: 'auto' }, { crd: 'v0.12.1' })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const switching = setManualNow('foo')
+        await put.arrived
+        await end(put)
+        const outcome = await drive(switching)
+
+        const message = fieldsUnsupportedMessage(['spec.approval.modeCeiling'])
+        expect(outcome).toEqual({ kind: 'failed', message, fallback: null, mayHaveSaved: false })
+        // The lead the tab and the root toast show for it.
+        expect(offSwitchFailedText(outcome as FailedOffSwitch)).toBe(
+          `Manual was not saved. ${message}`
+        )
+        expect(writes(fake), 'a PUT per attempt').toHaveLength(2)
+        expect(writes(fake)[1]).toMatchObject({
+          applied: false,
+          delivered: true,
+          response: { status: 422 },
+        })
+        expect(reads(fake), 'a fresh read per attempt').toHaveLength(2)
+        expect(storedApproval(fake), 'nothing stored').toEqual({ modeCeiling: 'auto' })
+      }
+    )
   })
 })
