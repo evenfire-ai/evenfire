@@ -372,25 +372,27 @@ export function FilePreviewPage({
       />
       <div className="da-gfs-preview-page">
         {previewResourceActions.dialogs}
-        {previewResourceActions.permissionNotices
-          .filter(notice => !notice.pending)
-          .map(notice => (
-            <div key={notice.id} role="alert">
-              <StatusBanner tone="error" text={notice.message} />
-              <Button
-                onClick={() =>
-                  void Promise.resolve()
-                    .then(notice.retry)
-                    .catch(() => undefined)
-                }
-                size="sm"
-                variant="outline"
-              >
-                Retry permission check
-              </Button>
-            </div>
-          ))}
         <div className="da-gfs-preview-content">
+          <div className="da-gfs-preview-permission-notices">
+            {previewResourceActions.permissionNotices
+              .filter(notice => !notice.pending)
+              .map(notice => (
+                <div key={notice.id} role="alert">
+                  <StatusBanner tone="error" text={notice.message} />
+                  <Button
+                    onClick={() =>
+                      void Promise.resolve()
+                        .then(notice.retry)
+                        .catch(() => undefined)
+                    }
+                    size="sm"
+                    variant="outline"
+                  >
+                    Retry permission check
+                  </Button>
+                </div>
+              ))}
+          </div>
           {denied || unavailable || accessRevoked ? (
             <>
               <div className="da-gfs-preview-unavailable-actions">{fileActionsMenu}</div>

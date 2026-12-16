@@ -237,19 +237,25 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
           .locator('.da-gfs-preview-content')
           .evaluate(element => (element as HTMLElement).inert)
       ).toBe(true)
-      const lateControl = await page.evaluate(() => {
-        const button = document.createElement('button')
-        button.textContent = 'Late preview control'
-        document.querySelector('.da-gfs-preview-content')!.append(button)
-        button.focus()
+      await page.evaluate(() => window.__mountPreviewPermissionNotice?.())
+      const retryButton = page.locator('.da-gfs-preview-permission-notices button')
+      const coveredRetry = await retryButton.evaluate(button => {
+        ;(button as HTMLButtonElement).focus()
         return {
-          inertOwner:
-            button.closest('.da-gfs-preview-content') ===
-            document.querySelector('.da-gfs-preview-content'),
+          inertOwner: button.closest('.da-gfs-preview-content')?.inert === true,
           focused: document.activeElement === button,
         }
       })
-      expect(lateControl).toEqual({ inertOwner: true, focused: false })
+      expect(coveredRetry).toEqual({ inertOwner: true, focused: false })
+      const retryBounds = await retryButton.boundingBox()
+      if (!retryBounds) throw new Error('covered permission retry has no browser bounds')
+      await page.mouse.click(
+        retryBounds.x + retryBounds.width / 2,
+        retryBounds.y + retryBounds.height / 2
+      )
+      expect(await page.evaluate(() => window.__permissionRetryClicks ?? 0)).toBe(0)
+      await closeButton.focus()
+      expect(await closeButton.evaluate(element => document.activeElement === element)).toBe(true)
 
       const outsideButton = page.getByRole('button', { name: 'Application action' })
       await page.keyboard.press('Tab')
@@ -285,6 +291,10 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
       await closeButton.evaluate(element => (element as HTMLButtonElement).click())
       await expect.poll(() => viewer.count()).toBe(0)
       expect(await outsideInput.evaluate(element => document.activeElement === element)).toBe(true)
+      await retryButton.focus()
+      expect(await retryButton.evaluate(element => document.activeElement === element)).toBe(true)
+      await retryButton.press('Enter')
+      expect(await page.evaluate(() => window.__permissionRetryClicks ?? 0)).toBe(1)
       await openers.first().click()
       await viewer.waitFor()
 

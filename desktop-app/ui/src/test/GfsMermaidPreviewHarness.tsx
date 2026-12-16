@@ -17,7 +17,9 @@ declare global {
   interface Window {
     __gfsMermaidRenderToDataUri?: typeof renderMermaidToDataUri
     __replaceGfsMarkdownPreview?: (preview: BrowserTransferPreview) => void
+    __mountPreviewPermissionNotice?: () => void
     __outsideControlClicks?: number
+    __permissionRetryClicks?: number
   }
 }
 window.__gfsMermaidRenderToDataUri = renderMermaidToDataUri
@@ -40,6 +42,7 @@ function renderPreview() {
       <input aria-label="Application text field" id="app-outside-input" />
       <section className="da-gfs-preview-page">
         <div className="da-gfs-preview-content">
+          <div className="da-gfs-preview-permission-notices" />
           <GfsMarkdownPreviewBody
             byteLength={1}
             contentVersion={contentVersion}
@@ -61,6 +64,20 @@ window.__replaceGfsMarkdownPreview = preview => {
     download as Awaited<ReturnType<typeof window.clerum.gfs.downloadPreview>>
   contentVersion += 1
   renderPreview()
+}
+
+window.__mountPreviewPermissionNotice = () => {
+  const notice = document.createElement('div')
+  notice.setAttribute('role', 'alert')
+  notice.textContent = 'Could not verify file permissions.'
+  const retry = document.createElement('button')
+  retry.type = 'button'
+  retry.textContent = 'Retry permission check'
+  retry.addEventListener('click', () => {
+    window.__permissionRetryClicks = (window.__permissionRetryClicks ?? 0) + 1
+  })
+  notice.append(retry)
+  document.querySelector('.da-gfs-preview-permission-notices')?.append(notice)
 }
 
 renderPreview()
