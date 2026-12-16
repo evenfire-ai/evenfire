@@ -170,7 +170,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     ['processing', 'S-18-a2'],
   ] as const)(
     '%s badge, Host idle (%s): the badge goes idle and the chat is followed here',
-    async state => {
+    async (state, _scenario) => {
       const { result, fsm } = await mount()
       act(() => seedPage(fsm, { state, task: 't1' }, 1, Date.now()))
       expect(view(fsm)).toEqual({ phase: state, source: 'catalog' })
