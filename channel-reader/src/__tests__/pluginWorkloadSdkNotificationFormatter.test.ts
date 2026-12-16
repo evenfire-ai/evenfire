@@ -26,9 +26,29 @@ const delivery = (
 })
 
 describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan §4.3)', () => {
-  it('renders the authorized title and body verbatim', () => {
+  it('renders the authorized title and body verbatim on Telegram', () => {
     const formatted = formatNotificationDelivery(delivery())
     expect(formatted.content).toBe('Follow up\nLead is due today')
+  })
+
+  // Slack reads `<!channel>`, `<@U…>` and `<url|label>` in message text as
+  // live markup, so the Slack text is escaped; the other media keep it as is.
+  const markupTitle = '<!channel> deploy'
+  const markupBody = 'see <https://example.invalid|docs> & ping <@U123>'
+  it.each([
+    {
+      medium: 'slack' as const,
+      expected:
+        '&lt;!channel&gt; deploy\nsee &lt;https://example.invalid|docs&gt; &amp; ping &lt;@U123&gt;',
+    },
+    { medium: 'telegram' as const, expected: `${markupTitle}\n${markupBody}` },
+    { medium: 'teams' as const, expected: `${markupTitle}\n${markupBody}` },
+  ])('renders markup in the title and body for $medium', ({ medium, expected }) => {
+    const formatted = formatNotificationDelivery({
+      ...delivery({ title: markupTitle, body: markupBody }),
+      medium,
+    })
+    expect(formatted.content).toBe(expected)
   })
 
   it('renders title-only notifications without a trailing newline', () => {
