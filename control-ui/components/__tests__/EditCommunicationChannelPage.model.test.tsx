@@ -1,0 +1,722 @@
+import React from 'react'
+import { afterEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import fc from 'fast-check'
+import { ToastProvider } from '@components/Toast'
+import EditCommunicationChannelPage from '../../app/communication-channels/[name]/edit/page'
+import * as api from '../../lib/api'
+
+const navigation = vi.hoisted(() => ({ params: { name: 'model-save' }, push: vi.fn() }))
+
+vi.mock('next/navigation', () => ({
+  useParams: () => navigation.params,
+  useRouter: () => ({ push: navigation.push }),
+}))
+
+vi.mock('@components/AuthGate', () => ({
+  AuthGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('@components/DashboardLayout', () => ({
+  DashboardLayout: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('../../lib/api', async () => {
+  const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+  return {
+    ...actual,
+    apiGet: vi.fn(),
+    apiSend: vi.fn(),
+    getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+  }
+})
+
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+})
+
+const CHANNEL = 'model-save'
+const CHANNEL_API = `/api/v1/admin/communication-channels/${CHANNEL}`
+const CREDENTIALS_API = `${CHANNEL_API}/credentials`
+const ALL_KEYS = ['telegram-bot-token', 'slack-signing-secret', 'slack-bot-token']
+const SAVED_HANDLE = '@ops_bot'
+const BASE_SPEC = {
+  access: { users: [], teams: [] },
+  hostRef: 'agent-a',
+  credentialsSecretRef: { name: `cc-${CHANNEL}-credentials` },
+  telegramSettings: { botHandle: SAVED_HANDLE, replyOnlyWhenMentioned: false },
+  slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: true },
+  slack: [
+    {
+      channelId: 'C0CHANNEL01',
+      workspaceId: 'T0WORKSPACE1',
+      userIds: ['U0PERSON001'],
+      title: 'Alpha',
+    },
+  ],
+}
+type Spec = typeof BASE_SPEC
+
+/** The credential fields the commands edit: key, provider tab and field label. */
+const FIELDS = {
+  'telegram-bot-token': { provider: 'Telegram', label: 'Telegram bot token' },
+  'slack-signing-secret': { provider: 'Slack', label: 'Slack Signing Secret' },
+} as const
+type FieldKey = keyof typeof FIELDS
+const FIELD_KEYS = Object.keys(FIELDS) as FieldKey[]
+
+/** Request kinds of the C6 command "the next request of kind K ends as E". */
+type Kind = 'credential write' | 'credential delete' | 'spec' | 'read'
+type Ending = 'refused 4xx' | 'no answer' | '5xx' | '409 crd_outdated'
+const KINDS: Kind[] = ['credential write', 'credential delete', 'spec', 'read']
+const ENDINGS: Ending[] = ['refused 4xx', 'no answer', '5xx', '409 crd_outdated']
+
+function answer(status: number, statusText: string, body: Record<string, unknown>): Error {
+  return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
+}
+
+/**
+ * The error each ending throws, built by `formatApiError` from bodies control-api
+ * sends: the spec 4xx is `sendSlackAppCheckRefusal`'s 409 and the crd_outdated 409
+ * is `sendPrunedProviderSettingError`'s (control-api/src/routes/admin/resources.ts);
+ * the other 4xx are the credential routes' 400 and 404
+ * (control-api/src/routes/admin/communicationChannelCredentials.ts); the 5xx is the
+ * error handler's production body (control-api/src/http/errorHandler.ts).
+ */
+function endingError(kind: Kind, ending: Ending): Error {
+  switch (ending) {
+    case 'no answer':
+      return new Error(api.REQUEST_TIMED_OUT_MESSAGE)
+    case '5xx':
+      return answer(500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+        correlationId: 'fixture-correlation',
+      })
+    case '409 crd_outdated':
+      return answer(409, 'Conflict', {
+        code: 'communication_channel_crd_outdated',
+        error:
+          'CommunicationChannel spec.slackSettings.replyInThreads was not persisted by Kubernetes. ' +
+          'Apply the latest clerum-crds before creating or updating this provider.',
+      })
+    case 'refused 4xx':
+      if (kind === 'spec') {
+        return answer(409, 'Conflict', {
+          code: 'slack_app_shared',
+          error:
+            'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
+            'Each External channel needs its own Slack app. Update the bot token of one of these ' +
+            "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again.",
+          conflictingChannels: ['channels/other-channel'],
+        })
+      }
+      if (kind === 'read')
+        return answer(404, 'Not Found', { error: 'credentials_secret_not_found' })
+      return answer(400, 'Bad Request', {
+        error: 'request body must be a non-empty key-value map of credentials',
+      })
+  }
+}
+
+type Fault = { kind: Kind; ending: Ending; lands: boolean }
+type Entry = {
+  submit: number
+  request: string
+  kind: Kind
+  result: 'pending' | 'ok' | 'error'
+  error?: Error
+  landed: boolean
+}
+
+/** The two stores of the reference model and the page state earlier submits left. */
+type Model = {
+  storedHandle: string
+  storedKeys: Set<string>
+  draftHandle: string
+  savedHandle: string
+  pending: Partial<Record<FieldKey, { kind: 'replace'; value: string } | { kind: 'clear' }>>
+  saving: boolean
+  submit: number
+  edits: number
+  atSubmit: { specDirty: boolean; pending: Model['pending']; handle: string } | null
+}
+
+type Real = {
+  scheduler: fc.Scheduler
+  log: Entry[]
+  faults: Fault[]
+  server: { spec: Spec; keys: Set<string> }
+  armed: boolean
+}
+
+const counts: Record<string, number> = {}
+function count(name: string) {
+  counts[name] = (counts[name] ?? 0) + 1
+}
+
+function kindOf(request: string): Kind {
+  if (request === 'PUT spec') return 'spec'
+  if (request.startsWith('PUT key')) return 'credential write'
+  if (request.startsWith('DELETE key')) return 'credential delete'
+  return 'read'
+}
+
+/**
+ * Sends one request through the scheduler: the fault for its kind is taken when
+ * it is sent, and the server applies the write when the scheduler releases it.
+ */
+async function serve<T>(real: Real, model: Model, request: string, apply: () => T): Promise<T> {
+  const kind = kindOf(request)
+  const index = real.faults.findIndex(fault => fault.kind === kind)
+  const fault = index < 0 ? undefined : real.faults.splice(index, 1)[0]
+  const entry: Entry = { submit: model.submit, request, kind, result: 'pending', landed: false }
+  real.log.push(entry)
+  await real.scheduler.schedule(Promise.resolve(), request)
+  const error = fault ? endingError(fault.kind, fault.ending) : undefined
+  // A refused 4xx never writes; the crd_outdated 409 answers after the write.
+  const lands =
+    !fault || fault.ending === '409 crd_outdated' || (fault.lands && fault.ending !== 'refused 4xx')
+  let value: T | undefined
+  if (lands) {
+    value = apply()
+    entry.landed = kind !== 'read'
+  }
+  if (error) {
+    entry.result = 'error'
+    entry.error = error
+    throw error
+  }
+  entry.result = 'ok'
+  return value as T
+}
+
+function installApi(real: Real, model: Model) {
+  const channel = () => ({
+    item: {
+      metadata: { name: CHANNEL, namespace: 'channels' },
+      spec: structuredClone(real.server.spec),
+    },
+  })
+  const keys = () => ({ keys: ALL_KEYS.filter(key => real.server.keys.has(key)) })
+  vi.mocked(api.apiGet).mockImplementation(async (path, _query, options) => {
+    if (path === '/api/v1/admin/hosts') return { items: [{ metadata: { name: 'agent-a' } }] }
+    // The status poll is the only read with a signal; it is not a save request.
+    if (options?.signal || !real.armed) {
+      if (path === CHANNEL_API) return channel()
+      if (path === CREDENTIALS_API) return keys()
+      return { items: [] }
+    }
+    if (path === CHANNEL_API) return serve(real, model, 'GET channel', channel)
+    if (path === CREDENTIALS_API) return serve(real, model, 'GET keys', keys)
+    return { items: [] }
+  })
+  vi.mocked(api.apiSend).mockImplementation(async (method, path, body) => {
+    if (method === 'PUT' && path === CHANNEL_API) {
+      return serve(real, model, 'PUT spec', () => {
+        real.server.spec = structuredClone((body as { spec: Spec }).spec)
+        return {}
+      })
+    }
+    if (method === 'PUT' && path === CREDENTIALS_API) {
+      const [key] = Object.keys(body as Record<string, string>)
+      return serve(real, model, `PUT key ${key}`, () => {
+        real.server.keys.add(key)
+        return {}
+      })
+    }
+    if (method === 'DELETE' && path.startsWith(`${CREDENTIALS_API}/`)) {
+      const key = decodeURIComponent(path.slice(CREDENTIALS_API.length + 1))
+      return serve(real, model, `DELETE key ${key}`, () => {
+        real.server.keys.delete(key)
+        return {}
+      })
+    }
+    throw new Error(`unexpected request ${method} ${path}`)
+  })
+}
+
+function selectProvider(name: string) {
+  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('option', { name }))
+}
+
+function saveMessage(): string {
+  const banners = screen
+    .queryAllByRole('alert')
+    .filter(element => !element.closest('.cu-channel-credentials'))
+  expect(banners.length).toBeLessThanOrEqual(1)
+  return banners[0]?.textContent ?? ''
+}
+
+function asSentence(text: string) {
+  return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+const SAVED_PREFIX = 'Channel settings were saved, but '
+const REFRESH_KEYS_ERROR = 'Could not refresh authoritative credential presence after saving.'
+
+/**
+ * The message row of the C0 save-order table for the facts of one submit's
+ * request log, or `null` for the success path (no banner).
+ */
+function expectedMessage(
+  entries: Entry[]
+): { exact?: string; check?: (text: string) => void } | null {
+  const spec = entries.find(entry => entry.kind === 'spec')
+  const outcome = specOutcome(entries)
+  const credentialEntries = entries.filter(
+    entry => entry.kind === 'credential write' || entry.kind === 'credential delete'
+  )
+  const failed = credentialEntries
+    .filter(entry => entry.result === 'error')
+    .map(entry => FIELDS[entry.request.split(' ')[2] as FieldKey].label)
+  const labels = failed.join(', ')
+  const credentialsSaved = credentialEntries.some(entry => entry.result === 'ok')
+  const prefix = outcome === 'accepted' ? SAVED_PREFIX : ''
+
+  if (outcome === 'refused' || outcome === 'unknown') {
+    const errorText = spec!.error!.message
+    const sentence = asSentence(errorText)
+    if (outcome === 'refused') {
+      return {
+        exact: failed.length
+          ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${sentence} Retry Save to apply the remaining changes.`
+          : credentialsSaved
+            ? `Credential changes were saved, but channel settings were not: ${sentence} Retry Save to apply the channel settings.`
+            : errorText,
+      }
+    }
+    return {
+      exact: failed.length
+        ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${sentence} Retry Save to apply the remaining changes.`
+        : credentialsSaved
+          ? `Credential changes were saved, but channel settings may not have been saved: ${sentence} Retry Save to send the channel settings again.`
+          : `Channel settings may not have been saved: ${sentence} Retry Save to send them again.`,
+    }
+  }
+
+  const readErrors = entries
+    .filter(entry => entry.kind === 'read' && entry.result === 'error')
+    .map(entry => entry.error!.message)
+  if (readErrors.length) {
+    const refreshErrors = [...readErrors, REFRESH_KEYS_ERROR]
+    if (failed.length) {
+      return {
+        check: text => {
+          const head = `${prefix}credential changes failed for: ${labels}. The authoritative refresh also failed: `
+          expect(text.startsWith(head)).toBe(true)
+          const rest = text.slice(head.length)
+          expect(
+            refreshErrors.some(
+              error => rest === `${error}. Retry Save to apply remaining changes and refresh.`
+            )
+          ).toBe(true)
+        },
+      }
+    }
+    if (outcome === 'accepted') {
+      return {
+        exact:
+          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.',
+      }
+    }
+    if (credentialsSaved) {
+      return {
+        exact:
+          'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.',
+      }
+    }
+    return { check: text => expect(refreshErrors).toContain(text) }
+  }
+  if (failed.length) {
+    return {
+      exact: `${prefix}some credential changes failed: ${labels}. Retry Save to apply the remaining changes.`,
+    }
+  }
+  return null
+}
+
+/** The spec outcome of one submit, as the C0 table defines it. */
+function specOutcome(entries: Entry[]): 'notSent' | 'accepted' | 'refused' | 'unknown' {
+  const spec = entries.find(entry => entry.kind === 'spec')
+  if (!spec) return 'notSent'
+  if (spec.result === 'ok') return 'accepted'
+  const { status, code } = spec.error as Error & { status?: number; code?: string }
+  return status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    code !== 'communication_channel_crd_outdated'
+    ? 'refused'
+    : 'unknown'
+}
+
+/** Whether the submit reached the final refresh and both reads of it answered. */
+function refreshed(entries: Entry[]): boolean {
+  const outcome = specOutcome(entries)
+  return (
+    (outcome === 'notSent' || outcome === 'accepted') &&
+    entries.every(entry => entry.kind !== 'read' || entry.result === 'ok')
+  )
+}
+
+/**
+ * Releases scheduled requests until none is left and the page is not saving. The
+ * page sends its next request a few ticks after the previous one resolves, so the
+ * scheduler is drained again after each macrotask. Fails after 50 rounds.
+ */
+async function drain(real: Real) {
+  for (let round = 0; round < 50; round += 1) {
+    await act(async () => {
+      await real.scheduler.waitIdle()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    if (
+      real.scheduler.count() === 0 &&
+      !screen.queryByRole('button', { name: 'Saving...' }) &&
+      real.log.every(entry => entry.result !== 'pending')
+    ) {
+      return
+    }
+  }
+  throw new Error(`requests still pending after 50 rounds: ${real.scheduler.report().length}`)
+}
+
+/** Settles every in-flight request, then checks the invariants at rest. */
+async function settle(model: Model, real: Real) {
+  await drain(real)
+  if (!model.saving) return
+  model.saving = false
+  const submitted = model.atSubmit!
+  const entries = real.log.filter(entry => entry.submit === model.submit)
+  expect(entries.every(entry => entry.result !== 'pending')).toBe(true)
+
+  // CO-3: each credential operation and the spec at most once per submit.
+  const writes = entries.filter(entry => entry.kind !== 'read').map(entry => entry.request)
+  expect(new Set(writes).size).toBe(writes.length)
+  // Only what was dirty is written: a field the server accepted earlier is not sent again.
+  expect(writes.includes('PUT spec')).toBe(submitted.specDirty)
+  for (const request of writes.filter(request => request !== 'PUT spec')) {
+    const [method, , key] = request.split(' ')
+    expect(submitted.pending[key as FieldKey]?.kind).toBe(method === 'PUT' ? 'replace' : 'clear')
+  }
+  // The save order of the C0 table: with a clean spec the stored channel is read
+  // before any write; replacements go before the spec, clears after an accepted one.
+  const outcome = specOutcome(entries)
+  const specAt = writes.indexOf('PUT spec')
+  if (!submitted.specDirty && writes.length) expect(entries[0].request).toBe('GET channel')
+  writes.forEach((request, index) => {
+    if (request.startsWith('PUT key') && specAt >= 0) expect(index).toBeLessThan(specAt)
+    if (request.startsWith('DELETE key')) {
+      expect(outcome === 'accepted' || outcome === 'notSent').toBe(true)
+      expect(index).toBeGreaterThan(specAt)
+    }
+  })
+
+  // The reference stores follow every write that landed.
+  for (const entry of entries.filter(entry => entry.landed)) {
+    const [method, , key] = entry.request.split(' ')
+    if (entry.request === 'PUT spec') model.storedHandle = submitted.handle
+    else if (method === 'PUT') model.storedKeys.add(key)
+    else model.storedKeys.delete(key)
+  }
+  expect(real.server.spec.telegramSettings.botHandle).toBe(model.storedHandle)
+  expect([...real.server.keys].sort()).toEqual([...model.storedKeys].sort())
+
+  // SF-4: the message is the one row of the table for this submit's facts, and it
+  // says the settings were saved only when this submit's spec PUT got a 2xx.
+  const message = saveMessage()
+  const specAccepted = entries.some(entry => entry.kind === 'spec' && entry.result === 'ok')
+  if (message.includes('Channel settings were saved')) expect(specAccepted).toBe(true)
+  const expected = expectedMessage(entries)
+  if (expected === null) {
+    expect(message).toBe('')
+    expect(navigation.push).toHaveBeenCalled()
+    count('row success')
+  } else if (expected.exact !== undefined) {
+    expect(message).toBe(expected.exact)
+    count('row message')
+  } else {
+    expected.check!(message)
+    count('row message')
+  }
+  navigation.push.mockClear()
+
+  // LV-4: a save in which every request was accepted stores what was submitted.
+  if (entries.length && entries.every(entry => entry.result === 'ok')) {
+    if (submitted.specDirty)
+      expect(real.server.spec.telegramSettings.botHandle).toBe(submitted.handle)
+    for (const [key, operation] of Object.entries(submitted.pending)) {
+      expect(real.server.keys.has(key)).toBe(operation!.kind === 'replace')
+    }
+    count('all accepted')
+  }
+
+  // Every field the server accepted is no longer dirty; the others still are.
+  if (specAccepted) model.savedHandle = submitted.handle
+  for (const entry of entries.filter(entry => entry.kind !== 'read' && entry.kind !== 'spec')) {
+    if (entry.result === 'ok') delete model.pending[entry.request.split(' ')[2] as FieldKey]
+  }
+  if (expected === null) model.pending = {}
+  if (refreshed(entries)) {
+    // The final refresh replaces the draft with the stored channel.
+    model.savedHandle = model.storedHandle
+    model.draftHandle = model.storedHandle
+  }
+  for (const key of FIELD_KEYS) {
+    const { provider, label } = FIELDS[key]
+    selectProvider(provider)
+    const state = model.pending[key]
+    expect((screen.getByLabelText(label) as HTMLInputElement).value).toBe(
+      state?.kind === 'replace' ? state.value : ''
+    )
+    // Restore is enabled only for a replaced or cleared field.
+    expect(screen.getByRole('button', { name: `Restore ${label}` })).toHaveProperty(
+      'disabled',
+      state === undefined
+    )
+  }
+  selectProvider('Telegram')
+  expect((screen.getByLabelText(/Telegram bot handle/) as HTMLInputElement).value).toBe(
+    model.draftHandle
+  )
+}
+
+class Replace implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly key: FieldKey) {}
+  check(m: Readonly<Model>) {
+    return !m.saving && m.pending[this.key]?.kind !== 'clear'
+  }
+  async run(m: Model) {
+    const value = `fixture-${this.key}-${++m.edits}`
+    selectProvider(FIELDS[this.key].provider)
+    const input = screen.getByLabelText(FIELDS[this.key].label) as HTMLInputElement
+    if (input.disabled) return
+    fireEvent.change(input, { target: { value } })
+    m.pending[this.key] = { kind: 'replace', value }
+    count('replace')
+  }
+  toString() {
+    return `replace ${this.key}`
+  }
+}
+
+class Clear implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly key: FieldKey) {}
+  check(m: Readonly<Model>) {
+    return !m.saving && m.pending[this.key] === undefined
+  }
+  async run(m: Model) {
+    selectProvider(FIELDS[this.key].provider)
+    const button = screen.queryByRole('button', { name: `Clear ${FIELDS[this.key].label}` })
+    // The panel offers a clear only for a key its stored list holds.
+    if (!button || (button as HTMLButtonElement).disabled) return
+    fireEvent.click(button)
+    m.pending[this.key] = { kind: 'clear' }
+    count('clear')
+  }
+  toString() {
+    return `clear ${this.key}`
+  }
+}
+
+class ChangeSetting implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly back: boolean) {}
+  check(m: Readonly<Model>) {
+    return !m.saving
+  }
+  async run(m: Model) {
+    const value = this.back ? SAVED_HANDLE : `@ops_bot_${++m.edits}`
+    selectProvider('Telegram')
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value } })
+    m.draftHandle = value
+    count('change setting')
+  }
+  toString() {
+    return this.back ? 'set the original handle' : 'change the handle'
+  }
+}
+
+class Submit implements fc.AsyncCommand<Model, Real> {
+  check(m: Readonly<Model>) {
+    return !m.saving
+  }
+  async run(m: Model, r: Real) {
+    const button = screen.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement
+    const specDirty = m.draftHandle !== m.savedHandle
+    if (button.disabled) {
+      // A disabled Save means the page owes nothing: the model has nothing pending.
+      expect(specDirty).toBe(false)
+      expect(Object.keys(m.pending)).toEqual([])
+      return
+    }
+    m.submit += 1
+    m.saving = true
+    m.atSubmit = { specDirty, pending: structuredClone(m.pending), handle: m.draftHandle }
+    r.armed = true
+    await act(async () => {
+      fireEvent.click(button)
+    })
+    count('submit')
+  }
+  toString() {
+    return 'submit'
+  }
+}
+
+/** A second submit while the save is pending (R30): the page must not start another save. */
+class SubmitAgain implements fc.AsyncCommand<Model, Real> {
+  check(m: Readonly<Model>) {
+    return m.saving
+  }
+  async run(_m: Model, r: Real) {
+    const before = r.log.length
+    await act(async () => {
+      fireEvent.submit(
+        screen.getByRole('button', { name: /Saving\.\.\.|Save changes/ }).closest('form')!
+      )
+    })
+    // Witness: the form was found and submitted; CO-3 at rest shows no second save.
+    expect(r.log.length).toBeGreaterThanOrEqual(before)
+    count('submit again')
+  }
+  toString() {
+    return 'submit again while saving'
+  }
+}
+
+class Step implements fc.AsyncCommand<Model, Real> {
+  check(m: Readonly<Model>) {
+    return m.saving
+  }
+  async run(_m: Model, r: Real) {
+    if (r.scheduler.count() === 0) return
+    await act(async () => {
+      await r.scheduler.waitOne()
+    })
+    count('step')
+  }
+  toString() {
+    return 'release one request'
+  }
+}
+
+class Settle implements fc.AsyncCommand<Model, Real> {
+  check(m: Readonly<Model>) {
+    return m.saving
+  }
+  async run(m: Model, r: Real) {
+    await settle(m, r)
+    count('settle')
+  }
+  toString() {
+    return 'settle'
+  }
+}
+
+class NextRequestEnds implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly fault: Fault) {}
+  check() {
+    return true
+  }
+  async run(_m: Model, r: Real) {
+    r.faults.push(this.fault)
+    count(`fault ${this.fault.kind}`)
+    count(`ending ${this.fault.ending}`)
+  }
+  toString() {
+    return `next ${this.fault.kind} ends as ${this.fault.ending}${this.fault.lands ? ' (lands)' : ''}`
+  }
+}
+
+it('keeps the save message, the stores and the dirty fields in step with each submit', async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.scheduler(),
+      fc.commands(
+        [
+          fc.constantFrom(...FIELD_KEYS).map(key => new Replace(key)),
+          fc.constantFrom(...FIELD_KEYS).map(key => new Clear(key)),
+          fc.boolean().map(back => new ChangeSetting(back)),
+          fc.constant(new Submit()),
+          fc.constant(new Submit()),
+          fc.constant(new SubmitAgain()),
+          fc.constant(new Step()),
+          fc.constant(new Settle()),
+          fc
+            .record({
+              kind: fc.constantFrom(...KINDS),
+              ending: fc.constantFrom(...ENDINGS),
+              lands: fc.boolean(),
+            })
+            .map(fault => new NextRequestEnds(fault)),
+        ],
+        { maxCommands: 18 }
+      ),
+      async (scheduler, commands) => {
+        navigation.params = { name: CHANNEL }
+        const model: Model = {
+          storedHandle: SAVED_HANDLE,
+          storedKeys: new Set(ALL_KEYS),
+          draftHandle: SAVED_HANDLE,
+          savedHandle: SAVED_HANDLE,
+          pending: {},
+          saving: false,
+          submit: 0,
+          edits: 0,
+          atSubmit: null,
+        }
+        const real: Real = {
+          scheduler,
+          log: [],
+          faults: [],
+          server: { spec: structuredClone(BASE_SPEC), keys: new Set(ALL_KEYS) },
+          armed: false,
+        }
+        installApi(real, model)
+        try {
+          render(
+            <ToastProvider>
+              <EditCommunicationChannelPage />
+            </ToastProvider>
+          )
+          await waitFor(() =>
+            expect(screen.queryByText('Loading communication channel...')).not.toBeInTheDocument()
+          )
+          fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
+          selectProvider('Slack')
+          await waitFor(() =>
+            expect(screen.getByRole('button', { name: 'Clear Slack Signing Secret' })).toBeEnabled()
+          )
+          await fc.asyncModelRun(() => ({ model, real }), commands)
+          await settle(model, real)
+        } finally {
+          await act(async () => {
+            await scheduler.waitIdle()
+          })
+          cleanup()
+        }
+      }
+    ),
+    { numRuns: 100 }
+  )
+  // Witness: every command kind, every request kind and every ending ran, and both
+  // the success path and a message row were checked at rest.
+  for (const name of [
+    'replace',
+    'clear',
+    'change setting',
+    'submit',
+    'submit again',
+    'step',
+    'settle',
+    ...KINDS.map(kind => `fault ${kind}`),
+    ...ENDINGS.map(ending => `ending ${ending}`),
+    'row success',
+    'row message',
+    'all accepted',
+  ]) {
+    expect(counts[name] ?? 0, name).toBeGreaterThan(0)
+  }
+}, 240000)
