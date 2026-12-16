@@ -17,6 +17,7 @@ export interface AuthContextValue {
   statusTone: Tone
   isAuthenticated: boolean
   sessionGeneration?: number | null
+  presentationLifetimeId?: string | null
   me: SessionMe | null
   email: string
   password: string

@@ -1,6 +1,6 @@
 // Renderer exception recorded in docs/agents/frontend-style-rules.md
 // ("Markdown rendering and editing"): this read-only GFS markdown preview uses
-// ReactMarkdown + remark-gfm as the established, tested preview integration.
+// GfsMarkdownContent + remark-gfm as the established, tested preview integration.
 // GFM tables use a labelled, keyboard-focusable scroll region.
 // MDEditor.Markdown supports custom table components; switching requires a
 // separate migration that revalidates rendering, keyboard operation, and
@@ -29,29 +29,21 @@ import {
   useState,
 } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
-import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { StatusBanner } from '@components/Common'
+import { MarkdownFailureBoundary } from '@components/MarkdownFailureBoundary'
 import { GFS_MARKDOWN_PREVIEW_MAX_BYTES } from '@constants/gfsMarkdownPreview'
 import { GFS_MERMAID_LANGUAGE_CLASS } from '@constants/gfsMermaid'
 import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
 import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 import { assertGfsMarkdownPreviewSize } from '@lib/gfsMarkdownPreview'
+import { GfsMarkdownContent } from './GfsMarkdownContent'
 import { MermaidDiagram } from './MermaidDiagram'
 import { MermaidViewer } from './MermaidViewer'
 import type { GfsMarkdownPreviewBodyProps, GfsMermaidViewerSelection } from './types'
 
 function isPlainTextName(fileName: string): boolean {
   return fileName.toLowerCase().endsWith('.txt')
-}
-
-function transformMarkdownUrl(url: string, key: string): string {
-  const value = url.trim()
-  if (key === 'src') {
-    return /^data:image\/(?:png|gif|jpe?g|webp);base64,/i.test(value) ? value : ''
-  }
-  return /^(?:https?:\/\/|mailto:|#)/i.test(value) ? value : ''
 }
 
 // The diagram source of a `pre` whose only child is `code.language-mermaid`
@@ -67,51 +59,7 @@ function mermaidFenceSource(children: ReactNode): string | null {
   return className.split(/\s+/).includes(GFS_MERMAID_LANGUAGE_CLASS) ? text : null
 }
 
-const GFS_MARKDOWN_COMPONENTS: Components = {
-  a: ({ children, href, node, ...props }) => {
-    void node
-    return href ? (
-      <a {...props} href={href} rel="noreferrer" target="_blank">
-        {children}
-      </a>
-    ) : (
-      <span>{children}</span>
-    )
-  },
-  img: ({ alt, node, src, ...props }) => {
-    void node
-    return src ? (
-      <img {...props} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" src={src} />
-    ) : alt ? (
-      <span>{alt}</span>
-    ) : null
-  },
-  table: ({ children, node, ...props }) => {
-    void node
-    return (
-      <div
-        aria-label="Scrollable Markdown table"
-        className="gfs-markdown-table-scroll"
-        role="region"
-        tabIndex={0}
-      >
-        <table {...props}>{children}</table>
-      </div>
-    )
-  },
-  th: ({ children, node, ...props }) => {
-    void node
-    return (
-      <th {...props} scope={props.scope ?? 'col'}>
-        {children}
-      </th>
-    )
-  },
-}
-
-const GFS_MARKDOWN_REMARK_PLUGINS = [remarkGfm]
-
-function RenderedMarkdown({ source, fileName }: { source: string; fileName: string }) {
+function RenderedMarkdown({ source }: { source: string }) {
   const [selection, setSelection] = useState<GfsMermaidViewerSelection | null>(null)
   const selectionRef = useRef<GfsMermaidViewerSelection | null>(null)
   const focusRestoreRef = useRef<{ opener: HTMLButtonElement; focusStayed: boolean } | null>(null)
@@ -202,24 +150,10 @@ function RenderedMarkdown({ source, fileName }: { source: string; fileName: stri
     },
     [openViewer]
   )
-  const components = useMemo(
-    () => ({ ...GFS_MARKDOWN_COMPONENTS, pre: renderPre }) satisfies Components,
-    [renderPre]
-  )
-
+  const components = useMemo(() => ({ pre: renderPre }) satisfies Components, [renderPre])
   return (
     <>
-      {source.trim() ? (
-        <ReactMarkdown
-          components={components}
-          remarkPlugins={GFS_MARKDOWN_REMARK_PLUGINS}
-          urlTransform={transformMarkdownUrl}
-        >
-          {source}
-        </ReactMarkdown>
-      ) : (
-        <p className="da-gfs-markdown-preview__empty">This Markdown file is empty.</p>
-      )}
+      <GfsMarkdownContent source={source} components={components} />
       {selection ? (
         <MermaidViewer
           closeButtonRef={closeButtonRef}
@@ -379,25 +313,33 @@ export function GfsMarkdownPreviewBody({
           </div>
         ) : null}
         {source !== null && !previewError ? (
-          isPlainText ? (
-            <article
-              aria-label={`Text preview of ${fileName}`}
-              className="da-gfs-text-preview__content"
-            >
-              {source.length > 0 ? (
+          <article
+            aria-label={`${isPlainText ? 'Text' : 'Markdown'} preview of ${fileName}`}
+            className={
+              isPlainText
+                ? 'da-gfs-text-preview__content'
+                : 'da-gfs-markdown-preview__content markdown-content'
+            }
+          >
+            {isPlainText ? (
+              source.length > 0 ? (
                 <pre className="da-gfs-text-preview__body">{source}</pre>
               ) : (
                 <p className="da-gfs-markdown-preview__empty">This text file is empty.</p>
-              )}
-            </article>
-          ) : (
-            <article
-              aria-label={`Markdown preview of ${fileName}`}
-              className="da-gfs-markdown-preview__content markdown-content"
+              )
+            ) : null}
+            <MarkdownFailureBoundary
+              revision={source}
+              active={!isPlainText && Boolean(source.trim())}
             >
-              <RenderedMarkdown key={source} fileName={fileName} source={source} />
-            </article>
-          )
+              {!isPlainText && source.trim() ? (
+                <RenderedMarkdown key={source} source={source} />
+              ) : null}
+            </MarkdownFailureBoundary>
+            {!isPlainText && !source.trim() ? (
+              <p className="da-gfs-markdown-preview__empty">This Markdown file is empty.</p>
+            ) : null}
+          </article>
         ) : null}
       </div>
     </>

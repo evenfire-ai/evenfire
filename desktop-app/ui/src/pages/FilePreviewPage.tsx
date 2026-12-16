@@ -15,6 +15,7 @@ import { useGfsBrowserController } from '@hooks/domain/useGfsBrowserController'
 import { filePreviewActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
 import { copyGfsDeepLink } from '@lib/gfsResourceClipboard'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from '../../../src/gfs/editorPolicy'
 import type { FilePreviewPageProps } from './FilePreviewPage.types'
 import { useFilePreviewResourceActions } from './useFilePreviewResourceActions'
 
@@ -74,6 +75,7 @@ export function FilePreviewPage({
   unavailable = false,
   pushToast,
   onOpenRoute,
+  onEdit,
   onRenameCommitted,
   titlebarLeadingTarget,
 }: FilePreviewPageProps) {
@@ -258,6 +260,15 @@ export function FilePreviewPage({
     setCopyContentReady(Boolean(copy))
   }, [])
 
+  const editorResource = previewResourceActions.editorResource
+  const canEdit =
+    onEdit &&
+    editorResource &&
+    isEditorSupportedName(editorResource.name) &&
+    typeof editorResource.bytes === 'number' &&
+    Number.isSafeInteger(editorResource.bytes) &&
+    editorResource.bytes >= 0 &&
+    editorResource.bytes <= MAX_EDITOR_BYTES
   const resourceActions = buildGfsResourceActions(
     filePreviewActionOptions({
       uri: gfsUri,
@@ -279,6 +290,7 @@ export function FilePreviewPage({
         'copy-link': () => void handleCopyLink(),
         'open-route': onOpenRoute,
         'copy-content': () => void handleCopyContent(),
+        edit: canEdit ? () => onEdit(editorResource) : undefined,
         ...previewResourceActions.handlers,
       },
     })

@@ -3044,6 +3044,206 @@ body.sidebar-resizing {
   overflow: hidden;
 }
 
+.editor-presentation-host,
+.editor-presentation-root {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.editor-workspace-page {
+  position: relative;
+  min-width: 0;
+  padding: var(--space-4);
+}
+
+.editor-edit-layout {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
+.editor-header {
+  display: grid;
+  grid-template-columns: minmax(min(8ch, 35%), 1fr) minmax(0, auto);
+  align-items: start;
+  gap: var(--space-2);
+}
+
+.editor-header h2 {
+  align-self: center;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-header-actions,
+.editor-formatting {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.editor-header-actions {
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+.editor-formatting {
+  gap: var(--space-0-5);
+}
+
+.editor-command {
+  anchor-scope: --editor-command;
+}
+
+.editor-command > .ui-icon-button {
+  anchor-name: --editor-command;
+}
+
+.editor-command-icon {
+  display: inline-flex;
+  align-items: baseline;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--line-height-tight);
+}
+
+.editor-command-tooltip {
+  position: absolute;
+  position-anchor: --editor-command;
+  position-area: block-end span-inline-end;
+  position-try-fallbacks: flip-inline;
+  margin-block-start: var(--space-0-5);
+  padding: var(--space-0-5) var(--space-1-5);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-strong);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+  z-index: var(--layer-dropdown);
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.editor-command:hover .editor-command-tooltip,
+.editor-command:has(> .ui-icon-button:focus-visible) .editor-command-tooltip {
+  visibility: visible;
+}
+
+.editor-markdown-source,
+.editor-preview {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--zone-border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+  color: var(--text);
+}
+
+.editor-markdown-source {
+  overflow: hidden;
+}
+
+.editor-loading-header > .chat-skeleton-line {
+  max-inline-size: 100%;
+  align-self: center;
+}
+
+.editor-loading-header > .editor-header-actions {
+  visibility: hidden;
+}
+
+.editor-loading-toolbar .chat-skeleton-line {
+  width: var(--space-2);
+}
+
+.editor-loading-skeleton {
+  padding: var(--space-3);
+}
+
+.editor-markdown-source textarea {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.55;
+  tab-size: 2;
+  padding: var(--space-3);
+  resize: none;
+}
+
+.editor-markdown-source textarea:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: -2px;
+}
+
+.editor-preview {
+  overflow: auto;
+  padding: var(--space-3);
+}
+
+.editor-preview:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: -2px;
+}
+
+.editor-preview .da-gfs-markdown-preview__content {
+  width: 100%;
+}
+
+.editor-preview .da-gfs-markdown-preview__content > :first-child {
+  margin-block-start: 0;
+}
+
+.editor-preview .task-list-item {
+  list-style: none;
+}
+
+.editor-preview .task-list-item input[type='checkbox'] {
+  width: auto;
+  min-height: 0;
+  padding: 0;
+  margin-inline: 0 var(--space-1);
+}
+
+.editor-preview pre {
+  max-height: none;
+  overflow: visible;
+}
+
+.editor-conflict-decision {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-start: var(--space-3);
+}
+
+.editor-conflict-decision.confirm-dialog {
+  width: min(560px, 100%);
+  max-height: min(80vh, 42rem);
+  margin-block-start: 0;
+  overflow-y: auto;
+}
+
+.editor-conflict-decision pre {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .page-layout {
   flex: 1 1 0;
   min-height: 0;
@@ -17554,7 +17754,9 @@ pre {
 
   .da-gfs-drive__grid .da-grid__head,
   .da-gfs-drive__grid .da-grid__row {
-    grid-template-columns: calc(var(--space-5) + var(--space-1)) minmax(0, 1fr) 9.5rem;
+    grid-template-columns:
+      calc(var(--space-5) + var(--space-1)) minmax(0, 1fr)
+      9.5rem;
   }
 
   .da-gfs-drive__size-column,
@@ -17575,7 +17777,9 @@ pre {
 @container (max-width: 720px) {
   .da-gfs-drive__grid .da-grid__head,
   .da-gfs-drive__grid .da-grid__row {
-    grid-template-columns: calc(var(--space-5) + var(--space-1)) minmax(0, 1fr) 9.5rem;
+    grid-template-columns:
+      calc(var(--space-5) + var(--space-1)) minmax(0, 1fr)
+      9.5rem;
   }
 
   .da-gfs-drive__size-column,
