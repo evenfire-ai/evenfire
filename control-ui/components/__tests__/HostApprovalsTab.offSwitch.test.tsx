@@ -180,6 +180,11 @@ const mayHaveSavedText = (sentence: string) =>
   `Manual may have been saved. Reload to check. ${sentence}`
 const mayHaveSavedFor = (agent: string, message: string, command: string) =>
   `Manual may have been saved for agent ${agent}. Reload to check. ${message}. To set Manual by hand, run: ${command}`
+// Spec B0 §6.3 and §6.9, verbatim: the older-CRD message, for control-api's
+// 422 approval_field_unsupported on the switch's ceiling. It ends its own
+// sentence, and no command follows it.
+const OLDER_CRD =
+  "This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs."
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -838,6 +843,36 @@ describe('HostApprovalsTab — Set to Manual now', () => {
         tab.unmount()
       }
     )
+
+    it('the older-CRD failure shows its message and no kubectl command, in the tab and in its root toast', async () => {
+      // The v0.12.1 CRD lacks modeCeiling: control-api refuses the switch's
+      // write with 422 approval_field_unsupported (spec B0 §6.3), and the
+      // how-to's command would store nothing either. Its partner, an ordinary
+      // failure that shows the command, is the 403 case above.
+      const fake = createFakeControlApi({
+        hosts: { foo: seedHost('foo', { approval: { modeCeiling: 'auto' } }) },
+        crd: 'v0.12.1',
+        versionRule: true,
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      await clickAndSettle()
+
+      const failed = `Manual was not saved. ${OLDER_CRD}`
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect(offSwitchResult()).toHaveAttribute('role', 'alert')
+      expect(resultParagraphs()).toEqual([failed])
+      expect(text(offSwitchResult())).toBe(failed)
+      expect(offSwitchResult()?.querySelector('pre'), 'no command').toBeNull()
+      expect(text(offSwitchResult())).not.toContain(FALLBACK_INTRO)
+      expect(tab.toasts('error'), 'the root toast').toEqual([failed])
+      expect(tab.toasts('error').join(' ')).not.toContain('kubectl')
+      expect(fake.stored('foo').spec.approval, 'nothing stored').toEqual({ modeCeiling: 'auto' })
+      expect(setToManualButton(), 'it can be pressed again').toHaveTextContent(SET_MANUAL)
+      tab.unmount()
+    })
 
     it("the fallback names the namespace the tab loaded when the switch's read failed", async () => {
       const host = seedHost('foo', { approval: { modeCeiling: 'auto' } })
@@ -1498,6 +1533,48 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       // Minor 5: it carries the kubectl fallback, so it stays 30 s, not the 8 s
       // of other problems.
       expect(emitted).toEqual([[failed, { tone: 'error', durationMs: 30_000 }]])
+      tab.unmount()
+    })
+
+    it("after the tab was left, the older-CRD failure's root toast names the agent and carries no command", async () => {
+      // As in the tab: the v0.12.1 CRD lacks modeCeiling, and control-api
+      // refuses the switch's write (spec B0 §6.3). Its partner, a continuation
+      // that carries the command, is the 403 case above.
+      const fake = createFakeControlApi({
+        hosts: { foo: seedHost('foo', { approval: { modeCeiling: 'auto' } }) },
+        crd: 'v0.12.1',
+        versionRule: true,
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      await clickSetToManual()
+      await act(async () => {
+        await put.arrived
+      })
+      const emitted: Array<[string, unknown]> = []
+      const unsubscribe = subscribeRootToast((message, options) => {
+        emitted.push([message, options])
+      })
+
+      try {
+        tab.leave()
+        await act(async () => {
+          put.deliverNow()
+        })
+        await waitFor(() => expect(tab.toasts('error')).toHaveLength(1))
+        await settle()
+      } finally {
+        unsubscribe()
+      }
+      const failed = `Manual was not saved for agent foo. ${OLDER_CRD}`
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect(tab.toasts('error')).toEqual([failed])
+      expect(tab.toasts('error').join(' ')).not.toContain('kubectl')
+      expect(emitted).toEqual([[failed, { tone: 'error', durationMs: 30_000 }]])
+      expect(fake.stored('foo').spec.approval, 'nothing stored').toEqual({ modeCeiling: 'auto' })
       tab.unmount()
     })
 
