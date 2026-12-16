@@ -571,14 +571,15 @@ class SubmitAgain implements fc.AsyncCommand<Model, Real> {
     return m.saving
   }
   async run(_m: Model, r: Real) {
+    // The save may already have ended after a released request; then there is
+    // nothing in flight to submit over.
+    const saving = screen.queryByRole('button', { name: 'Saving...' })
+    if (!saving) return
     const before = r.log.length
-    await act(async () => {
-      fireEvent.submit(
-        screen.getByRole('button', { name: /Saving\.\.\.|Save changes/ }).closest('form')!
-      )
-    })
-    // Witness: the form was found and submitted; CO-3 at rest shows no second save.
-    expect(r.log.length).toBeGreaterThanOrEqual(before)
+    // A new save would send its first request in this same tick.
+    fireEvent.submit(saving.closest('form')!)
+    // Witness: the page was saving (the button above); no request was added.
+    expect(r.log.length).toBe(before)
     count('submit again')
   }
   toString() {
