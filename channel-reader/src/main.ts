@@ -298,7 +298,7 @@ const MISSING_CHANNEL_GRANT_NOTICE_COPY =
 // through Connect Microsoft Teams, so its notice says that.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
-  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'If you have an Evenfire account, link this Slack account from your Evenfire ' +
   'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
@@ -840,8 +840,9 @@ function mcpHostSessionChannelRefOf(msg: Message): string {
 
 /**
  * The mcp-host session a message belongs to, grouped by five fields: sender,
- * channel type, channel id, thread id, and the CommunicationChannel ref of
- * its `providerTarget`. This follows the mcp-host session key: the four
+ * channel type, channel id (without a Teams `;messageid=` suffix, as mcp-host
+ * strips it), thread id, and the CommunicationChannel ref of its
+ * `providerTarget`. This follows the mcp-host session key: the four
  * fields rpcClient sends, with `|cc=<namespace>/<name>` added to the session
  * channel id on Slack, Teams and Telegram when the message's `providerTarget`
  * has a non-blank hostRef, namespace and name. Two bots (two
@@ -849,19 +850,12 @@ function mcpHostSessionChannelRefOf(msg: Message): string {
  * sender. Only the grouping matters here, not the string;
  * tests/contracts/mcp-host-session-key-vectors.json pins pairs both sides must
  * group alike.
- *
- * One difference: mcp-host strips a Teams `;messageid=` suffix from the
- * channel id before it adds `|cc=` (`normalizeSessionChannelId` in
- * mcp-host/src/session/types.ts). This function groups on the raw
- * `msg.channelId` and does not strip it, so two Teams messages whose
- * conversation ids differ only in that suffix share one mcp-host session but
- * are two groups here. The vectors file has no such pair.
  */
 function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([
     msg.sender,
     msg.channelType,
-    msg.channelId,
+    normalizeSessionChannelId(msg.channelType, msg.channelId),
     msg.threadId ?? '',
     mcpHostSessionChannelRefOf(msg),
   ])

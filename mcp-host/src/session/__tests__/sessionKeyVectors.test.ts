@@ -63,7 +63,7 @@ describe('resolveCanonicalSessionKey groups the shared vectors as they say', () 
     expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
     // The CommunicationChannel pairs are present.
-    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.providerTarget).length).toBe(3)
+    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.providerTarget).length).toBe(4)
   })
 
   it.each(SESSION_KEY_VECTORS.pairs.map(pair => [pair.label, pair] as const))(
