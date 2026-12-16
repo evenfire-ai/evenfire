@@ -99,6 +99,7 @@ const HOST_REF = 'test-host'
 const NAMESPACE = 'channels'
 
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
+const IGNORED: WebhookAnswer = { status: 200, body: { ok: true, ignored: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const RATE_LIMITED: WebhookAnswer = { status: 429, body: { error: 'rate_limited' } }
 const CR_OK: SlackHandoffResponse = { ok: true }
@@ -499,6 +500,64 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
         ts: '1810100999.000100',
         text: COMPLETED.response,
       })
+    } finally {
+      await joint.close()
+    }
+  })
+
+  // S15, reader half (R40, R41, LV-5): a post that is only the mention opens the thread
+  // (`opensThread: true`) and is not handed off; once control-api answers that the bot
+  // follows the thread alone, an unmentioned reply in it is handed off.
+  it('a bare mention opens the thread and is not handed off', { timeout: 20_000 }, async () => {
+    const target = slackTarget('slack:joint-bare-mention', 'slack-joint-bare-mention', true)
+    const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
+    try {
+      const root = slackHumanEvent({
+        eventType: 'app_mention',
+        text: mention(BOT_A_USER_ID),
+        ts: nextTs(),
+      })
+      const rootCopy = twinEnvelope(root, 'message')
+      expect(await joint.deliver(target.targetId, root)).toEqual(IGNORED)
+      expect(await joint.deliver(target.targetId, rootCopy)).toEqual(IGNORED)
+      expect(joint.received).toHaveLength(0)
+      // Witness: both copies reached control-api's verify route with `opensThread: true`.
+      expect(
+        joint.controlApi.slackVerifyRequests
+          .filter(request => request.targetId === target.targetId)
+          .map(request => [request.botIdentity, request.opensThread])
+      ).toEqual([
+        ['required', true],
+        ['required', true],
+      ])
+
+      // Witness: the same channel-reader fake receives a mentioned post.
+      const hi = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} hi`,
+        ts: nextTs(),
+      })
+      expect(await joint.deliver(target.targetId, hi)).toEqual(ACCEPTED)
+
+      joint.controlApi.setSlackThreadState(target.targetId, 'sole')
+      const rootTs = (root.event as { ts: string }).ts
+      const reply = slackHumanEvent({
+        eventType: 'message',
+        text: 'and the reply',
+        ts: nextTs(),
+        threadTs: rootTs,
+      })
+      expect(await joint.deliver(target.targetId, reply)).toEqual(ACCEPTED)
+      await joint.channelReader.flushConversationQueues()
+      expect(
+        joint.received.map(item => [
+          item.request.providerEventId,
+          (item.request as { content?: unknown }).content,
+        ])
+      ).toEqual([
+        [messageEventId(hi), 'hi'],
+        [messageEventId(reply), 'and the reply'],
+      ])
     } finally {
       await joint.close()
     }

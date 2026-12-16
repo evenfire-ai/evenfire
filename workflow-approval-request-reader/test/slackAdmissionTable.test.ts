@@ -821,10 +821,10 @@ const ADMISSION_ROWS: AdmissionRow[] = [
   },
   {
     row: 'R11',
-    title: 'channel, a post that is only the mention: both copies refused, opensThread false',
+    title: 'channel, a post that is only the mention: both copies refused, opensThread true',
     threadState: 'sole',
     channel: 'C123',
-    posts: () => bothCopies('ignored', { channel: 'C123', text: `<@${BOT}>` }, false),
+    posts: () => bothCopies('ignored', { channel: 'C123', text: `<@${BOT}>` }, true),
     admitted: null,
   },
   {

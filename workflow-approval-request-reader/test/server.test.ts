@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import type http from 'node:http'
 import { createServer as createHttpServer } from 'node:http'
 import { AddressInfo } from 'node:net'
@@ -2456,6 +2457,16 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       event: { ...(payload.event as Record<string, unknown>), thread_ts: OPEN_THREAD_TS },
     }
   }
+  // The target of the shared verify-signature request fixtures (control-api's
+  // `verify-signature-slack-request-body-*.json`): their bot, team and signature.
+  const TARGET_FIXTURE_A: FakeSlackTarget = {
+    targetId: 'slack:target-a',
+    hostRef: 'agent-a',
+    namespace: 'channels',
+    name: 'slack-app',
+    botUserId: 'U0FIXTUREA',
+    providerWorkspaceId: 'T0FIXTURE1',
+  }
   // A target whose control-api answers 200 without a host ref.
   const TARGET_NO_HOST_REF: FakeSlackTarget = {
     ...TARGET_A,
@@ -2566,6 +2577,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
         TARGET_NO_HOST_REF,
         TARGET_A_OLD_CONTROL_API,
         TARGET_CAPTURE_A_OPEN,
+        TARGET_FIXTURE_A,
       ],
       teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS, TEAMS_NO_REF],
     })
@@ -3304,6 +3316,168 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
 
   // R6, SF-10: the base answered this message at a target whose option was false. The
   // option is not read, and a top-level post is never admitted by the thread state.
+  describe('opensThread per text class', () => {
+    const BOT = mention(BOT_A_USER_ID)
+    const OTHER = mention(BOT_B_USER_ID)
+    const PERSON = mention('U0PERSON001')
+
+    function human(text: string, eventType: SlackEventType = 'message'): Record<string, unknown> {
+      return slackHumanEvent({ eventType, text, ts: nextTs() })
+    }
+
+    const ROWS: ReadonlyArray<readonly [string, () => Record<string, unknown>, boolean]> = [
+      ['no id', () => human('hello there'), true],
+      ['one id, a command', () => human(`${PERSON} /deny`), false],
+      ['one id, a verify command', () => human(`${PERSON} verify 123456`), false],
+      ['one id, other text', () => human(`${PERSON} hello`), true],
+      ['two ids', () => human(`${BOT} ${OTHER} hi`), true],
+      ['two ids around a command', () => human(`${BOT} ${OTHER} /approve`), true],
+      ['the bot twice (R9)', () => human(`${BOT} ${BOT}`), true],
+      ['a divergence-class command (R8)', () => human(`<@${BOT_B_USER_ID}|${BOT} /approve`), true],
+      [
+        'a divergence-class verify text (R8)',
+        () => human(`<@${BOT_B_USER_ID}|${BOT} verify 123456`),
+        true,
+      ],
+      ['a bare mention, message copy (R40)', () => human(BOT), true],
+      ['a bare mention, app_mention copy (R40)', () => human(BOT, 'app_mention'), true],
+      [
+        'a bare mention as a thread reply (R41)',
+        () =>
+          slackHumanEvent({
+            eventType: 'message',
+            text: BOT,
+            ts: nextTs(),
+            threadTs: OPEN_THREAD_TS,
+          }),
+        true,
+      ],
+      ['a labelled bare mention (R42)', () => human(`<@${BOT_A_USER_ID}|bot-a>`), true],
+      ['a bare mention with whitespace around it (R42)', () => human(`  ${BOT}  `), true],
+      [
+        'an edit to a bare mention (R48)',
+        () => {
+          const messageTs = nextTs()
+          const editedTs = nextTs()
+          return {
+            type: 'event_callback',
+            team_id: SLACK_TEAM_ID,
+            event_id: `Ev-opens-thread-edit-${editedTs}`,
+            event: {
+              type: 'message',
+              subtype: 'message_changed',
+              hidden: true,
+              channel: SLACK_CHANNEL_ID,
+              ts: editedTs,
+              event_ts: editedTs,
+              // A person's edit: it carries `edited` and its text changed.
+              message: {
+                type: 'message',
+                user: HUMAN_USER_ID,
+                text: BOT,
+                ts: messageTs,
+                edited: { user: HUMAN_USER_ID, ts: editedTs },
+              },
+              previous_message: {
+                type: 'message',
+                user: HUMAN_USER_ID,
+                text: `${BOT} before the edit`,
+                ts: messageTs,
+              },
+            },
+          }
+        },
+        true,
+      ],
+      ['another bot alone (R43)', () => human(OTHER), true],
+      [
+        'a mention and a file (R46)',
+        () => ({
+          type: 'event_callback',
+          team_id: SLACK_TEAM_ID,
+          event_id: `Ev-opens-thread-file-${nextTs()}`,
+          event: {
+            type: 'message',
+            subtype: 'file_share',
+            user: HUMAN_USER_ID,
+            channel: SLACK_CHANNEL_ID,
+            text: BOT,
+            ts: nextTs(),
+            files: [
+              { id: 'F_OPENS_THREAD', name: 'doc.pdf', mimetype: 'application/pdf', size: 100 },
+            ],
+          },
+        }),
+        true,
+      ],
+      ['/approve (R44)', () => human('/approve'), false],
+      ['the bot and /approve (R44)', () => human(`${BOT} /approve`), false],
+      ['verify 123456 (R44)', () => human('verify 123456'), false],
+      ['another id and verify 123456 (R44)', () => human(`${PERSON} verify 123456`), false],
+    ]
+
+    it.each(ROWS)('%s', async (_name, build, expected) => {
+      const before = verifyRequestsFor(TARGET_A).length
+      await deliverSlack(TARGET_A, build())
+      const sent = verifyRequestsFor(TARGET_A).slice(before)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({ botIdentity: 'required', opensThread: expected })
+    })
+
+    // The two bare-mention requests are the shared fixtures control-api reads (S15): the
+    // body the reader sends to the verify route is deep-equal to each one. The fixtures
+    // were captured once from this server; the test only reads them.
+    it.each([
+      ['verify-signature-slack-request-body-bare-mention.json', undefined],
+      ['verify-signature-slack-request-body-bare-mention-reply.json', '1764500000.000100'],
+    ] as const)('the bare-mention verify request equals %s', async (file, threadTs) => {
+      const fixture = JSON.parse(
+        readFileSync(new URL(`../../control-api/test/fixtures/${file}`, import.meta.url), 'utf8')
+      ) as Record<string, unknown>
+      const payload = {
+        type: 'event_callback',
+        team_id: 'T0FIXTURE1',
+        event_id: threadTs ? 'Ev0FIXTUREBM2' : 'Ev0FIXTUREBM1',
+        event: {
+          type: 'app_mention',
+          user: 'U0FIXTUREUSER',
+          channel: 'C0FIXTURE1',
+          text: '<@U0FIXTUREA>',
+          ts: threadTs ? '1764500000.000300' : '1764500000.000200',
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+        },
+      }
+      const verifyBodies: unknown[] = []
+      const realFetch = globalThis.fetch
+      const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        if (String(input).endsWith('/verify-signature'))
+          verifyBodies.push(JSON.parse(String(init?.body)))
+        return realFetch(input, init)
+      })
+      // The fixtures are signed at a fixed time, and the fake control-api refuses a
+      // timestamp more than 300 s from now.
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(1764500000 * 1000)
+      try {
+        await postWebhook(
+          cfg,
+          'slack',
+          JSON.stringify(payload),
+          {
+            'x-slack-request-timestamp': '1764500000',
+            'x-slack-signature': 'v0=fake-fixture-signature',
+          },
+          TARGET_FIXTURE_A.targetId
+        )
+      } finally {
+        vi.useRealTimers()
+        spy.mockRestore()
+      }
+      expect(verifyRequestsFor(TARGET_FIXTURE_A).at(-1)).toMatchObject({ opensThread: true })
+      expect(verifyBodies).toEqual([fixture])
+    })
+  })
+
   it('a top-level message that names only another bot is refused at a sole target', async () => {
     const text = `${mention(BOT_B_USER_ID)} hi`
     const response = await deliverHuman(TARGET_A_OPEN, 'message', text, nextTs())

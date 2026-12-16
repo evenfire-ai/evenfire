@@ -465,12 +465,12 @@ const SLACK_OPENS_THREAD_OTHER_ID_LIMIT = 2
 
 /**
  * `opensThread` of the verify request: true when the text mentions two or more user ids,
- * whether or not the rest reads as a command; otherwise false for a text approval
- * command, a `verify` command and a message that is only a mention, and true for every
- * other message. It is decided from the payload before control-api has read the target
- * bot's id. With one id mentioned, the command grammar is read as if that id were the
- * bot's; control-api, which knows the bot's id, reads a `false` as `true` when the text
- * mentions another id.
+ * whether or not the rest reads as a command; otherwise false for a text approval command
+ * and a `verify` command, and true for every other message, a message that is only a
+ * mention included. It is decided from the payload before control-api has read the
+ * target bot's id. With one id mentioned, the command grammar is read as if that id were
+ * the bot's; control-api, which knows the bot's id, reads a `false` as `true` when the
+ * text mentions another id.
  */
 function slackOpensThread(payload: unknown): boolean {
   const { otherIds } = scanSlackMentions(
@@ -482,13 +482,6 @@ function slackOpensThread(payload: unknown): boolean {
   const candidate = otherIds[0] ?? null
   if (slackEventIsInlineApprovalCommand(payload, candidate)) return false
   if (slackEventIsVerifyCommand(payload)) return false
-  if (
-    candidate !== null &&
-    normalizeSlackEventMessage(payload, { botUserId: candidate, stripLeadingMention: true }) ===
-      null
-  ) {
-    return false
-  }
   return true
 }
 
