@@ -31,7 +31,13 @@ export type CommunicationChannelDraftState = {
    * App Name, not a leftover label. Required, so a hand-built draft has to say.
    */
   slackSettingsPersisted: boolean
-  slackReplyOnlyWhenMentioned: boolean
+  /**
+   * The stored `slackSettings.replyOnlyWhenMentioned`, carried raw. The page has
+   * no control for it and no Slack consumer of this release reads it, but the
+   * save is a full-spec PUT, so a value the draft drops is deleted from the CR.
+   * Unset stays unset.
+   */
+  slackReplyOnlyWhenMentioned?: boolean
   slackReplyInThreads: boolean
   slackWorkspaceId: string
   teams: CommunicationChannelGroup[]
@@ -45,7 +51,8 @@ export type CommunicationChannelDraftState = {
   teamsAppNameFromAnnotation?: boolean
   teamsAppId: string
   teamsTenantId: string
-  teamsReplyOnlyWhenMentioned: boolean
+  /** The stored `teamsSettings.replyOnlyWhenMentioned`, carried raw like the Slack one. */
+  teamsReplyOnlyWhenMentioned?: boolean
   telegram: CommunicationChannelGroup[]
   telegramBotHandle: string
   telegramReplyOnlyWhenMentioned: boolean
@@ -72,11 +79,7 @@ export function hasTelegramConfig(
 export function hasSlackConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    | 'slack'
-    | 'slackBotHandle'
-    | 'slackReplyInThreads'
-    | 'slackReplyOnlyWhenMentioned'
-    | 'slackWorkspaceId'
+    'slack' | 'slackBotHandle' | 'slackReplyInThreads' | 'slackWorkspaceId'
   >
 ): boolean {
   return (
@@ -98,8 +101,7 @@ export function hasSlackConfig(
  * Slack conversations, a workspace id, or a handle from the spec or typed into
  * the open draft.
  *
- * The reply-to-all warning and the Slack settings a save writes read
- * `hasSlackSpecConfig` instead. The annotation still fills the visible App Name
+ * The Slack settings a save writes read `hasSlackSpecConfig` instead. The annotation still fills the visible App Name
  * field and still decides which tab the edit page opens on.
  */
 export function hasSlackProviderConfig(
@@ -109,7 +111,6 @@ export function hasSlackProviderConfig(
     | 'slackBotHandle'
     | 'slackBotHandleFromAnnotation'
     | 'slackReplyInThreads'
-    | 'slackReplyOnlyWhenMentioned'
     | 'slackWorkspaceId'
   >
 ): boolean {
@@ -121,8 +122,7 @@ export function hasSlackProviderConfig(
 
 /**
  * Gate for the Slack provider the saved spec carries: the `slack` and
- * `slackSettings` a save writes, and the edit page's reply-to-all warning. The
- * page's last-provider guard and its valid credential types derive from the
+ * `slackSettings` a save writes. The page's last-provider guard and its valid credential types derive from the
  * spec this gate shapes.
  *
  * It differs from `hasSlackProviderConfig` in one case: a handle seeded from the
@@ -131,7 +131,7 @@ export function hasSlackProviderConfig(
  * channel as Slack, so dropping its settings on save would silently remove its
  * Slack provider, and a flag toggled on it would never be saved. Without
  * persisted settings the annotation is still a leftover label: a Telegram-only
- * channel carrying it is saved without Slack settings and does not warn.
+ * channel carrying it is saved without Slack settings.
  */
 export function hasSlackSpecConfig(
   draft: Pick<
@@ -141,7 +141,6 @@ export function hasSlackSpecConfig(
     | 'slackBotHandleFromAnnotation'
     | 'slackSettingsPersisted'
     | 'slackReplyInThreads'
-    | 'slackReplyOnlyWhenMentioned'
     | 'slackWorkspaceId'
   >
 ): boolean {
@@ -166,7 +165,7 @@ function specCarriesSlackSettings(settings: unknown): boolean {
 export function hasTeamsConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    'teams' | 'teamsAppName' | 'teamsAppId' | 'teamsTenantId' | 'teamsReplyOnlyWhenMentioned'
+    'teams' | 'teamsAppName' | 'teamsAppId' | 'teamsTenantId'
   >
 ): boolean {
   return (
@@ -194,12 +193,7 @@ export function hasTeamsConfig(
 export function hasTeamsConfigForRequestUrl(
   draft: Pick<
     CommunicationChannelDraftState,
-    | 'teams'
-    | 'teamsAppName'
-    | 'teamsAppNameFromAnnotation'
-    | 'teamsAppId'
-    | 'teamsTenantId'
-    | 'teamsReplyOnlyWhenMentioned'
+    'teams' | 'teamsAppName' | 'teamsAppNameFromAnnotation' | 'teamsAppId' | 'teamsTenantId'
   >
 ): boolean {
   return hasTeamsConfig({
@@ -228,7 +222,7 @@ export function createCommunicationChannelDraft(
     slackBotHandle: slackBotHandleFromSpec || slackBotHandleFromLabel,
     slackBotHandleFromAnnotation: !slackBotHandleFromSpec && Boolean(slackBotHandleFromLabel),
     slackSettingsPersisted: specCarriesSlackSettings(spec.slackSettings),
-    slackReplyOnlyWhenMentioned: spec.slackSettings?.replyOnlyWhenMentioned === true,
+    slackReplyOnlyWhenMentioned: spec.slackSettings?.replyOnlyWhenMentioned,
     slackReplyInThreads: spec.slackSettings?.replyInThreads === true,
     slackWorkspaceId: spec.slackSettings?.workspaceId || '',
     teams: spec.teams || [],
@@ -236,7 +230,7 @@ export function createCommunicationChannelDraft(
     teamsAppNameFromAnnotation: !teamsAppNameFromSpec && Boolean(teamsAppNameFromAnnotation),
     teamsAppId: spec.teamsSettings?.appId || '',
     teamsTenantId: spec.teamsSettings?.tenantId || '',
-    teamsReplyOnlyWhenMentioned: spec.teamsSettings?.replyOnlyWhenMentioned === true,
+    teamsReplyOnlyWhenMentioned: spec.teamsSettings?.replyOnlyWhenMentioned,
     telegram: spec.telegram || [],
     telegramBotHandle:
       spec.telegramSettings?.botHandle ||
@@ -321,7 +315,9 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
           slack: draft.slack,
           slackSettings: {
             ...(draft.slackBotHandle.trim() ? { botHandle: draft.slackBotHandle.trim() } : {}),
-            replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned,
+            ...(draft.slackReplyOnlyWhenMentioned !== undefined
+              ? { replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned }
+              : {}),
             replyInThreads: draft.slackReplyInThreads,
             ...(draft.slackWorkspaceId.trim()
               ? { workspaceId: draft.slackWorkspaceId.trim() }
@@ -336,7 +332,9 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
             ...(draft.teamsAppName.trim() ? { appName: draft.teamsAppName.trim() } : {}),
             ...(draft.teamsAppId.trim() ? { appId: draft.teamsAppId.trim() } : {}),
             ...(draft.teamsTenantId.trim() ? { tenantId: draft.teamsTenantId.trim() } : {}),
-            replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned,
+            ...(draft.teamsReplyOnlyWhenMentioned !== undefined
+              ? { replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned }
+              : {}),
           },
         }
       : {}),

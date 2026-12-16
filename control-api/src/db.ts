@@ -7,6 +7,10 @@ import {
 import { config } from './config.js'
 import { SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG } from './data/llmCatalogLegacySeeds.js'
 import {
+  COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+  applyCommunicationChannelThreadParticipation,
+} from './migrations/communicationChannelThreadParticipation.js'
+import {
   DELIVERY_CLAIMED_MEDIUM_MIGRATION,
   applyDeliveryClaimedMedium,
 } from './migrations/deliveryClaimedMedium.js'
@@ -7066,6 +7070,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     version: WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
     apply: applyWorkflowApprovalLinkCodeUnique,
+  },
+  {
+    version: COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+    apply: applyCommunicationChannelThreadParticipation,
   },
 ]
 

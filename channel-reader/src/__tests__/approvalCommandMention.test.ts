@@ -390,10 +390,10 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   })
 
   it("a mentioned channel command with another bot's suffix is chat", async () => {
-    // The approval reader delivers this with mentionedTargetBot=true only when
-    // the channel has replyOnlyWhenMentioned=true: it strips the leading
-    // mention of this bot from a message or app_mention event
-    // (workflow-approval-request-reader/src/server.ts:395-415, 975-983, 993).
+    // The approval reader delivers this with mentionedTargetBot=true when the
+    // text mentions this bot; it removes that mention before it matches the
+    // command (workflow-approval-request-reader/src/server.ts, slackCanUseEvent
+    // and slackEventIsInlineApprovalCommand).
     const commands = ['\\approve@other_bot', '\\approve@other_bot always', '\\deny@other_bot']
     let casesRun = 0
     for (const [index, content] of commands.entries()) {
