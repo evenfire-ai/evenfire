@@ -196,6 +196,18 @@ A top-level message that does not mention the bot is never acted on. The
 channel's `replyOnlyWhenMentioned` option no longer decides any of this for
 Slack; a stored value is kept and not read.
 
+A thread that a bot follows alone also becomes shared for good when a person's
+message in it mentions more than 50 different users or bots other than that
+bot: control-api then marks the thread shared without asking Slack which of
+them are bots. All Slack apps configured in one deployment share one trust
+boundary for thread participation. Whoever holds the signing secret of any
+configured Slack app can sign a request that names another channel's
+conversation and thread, and so mark that thread as shared for the other
+channel's bot. The effect is the one a person produces by naming another bot in
+the thread: that bot then answers only the replies that mention it. The thread
+participation records hold no message content, so none is exposed, and nothing
+is sent to the agent or to Slack without the usual authorization.
+
 Each External channel needs its own Slack app. Two channels that use the same
 Slack app share one bot user, so a mention of it would address both. The app of
 a channel is the bot `user_id` that Slack's `auth.test` returns for the
