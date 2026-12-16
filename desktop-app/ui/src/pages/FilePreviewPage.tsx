@@ -95,6 +95,7 @@ export function FilePreviewPage({
     sessionGeneration: ctrl.sessionGeneration,
   }
   const bodyKey = JSON.stringify([gfsUri, ctrl.sessionScope, ctrl.sessionGeneration, reloadToken])
+  const mediaBodyKey = JSON.stringify([bodyKey, manualRefreshToken])
   const capturedSessionScope = ctrl.sessionScope
   const capturedSessionGeneration = ctrl.sessionGeneration
   const handlePreviewAuthorityFailure = useCallback(
@@ -399,7 +400,7 @@ export function FilePreviewPage({
             <>
               {fileKind === 'image' ? (
                 <GfsImagePreviewBody
-                  key={bodyKey}
+                  key={mediaBodyKey}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
                   fileName={fileName}
@@ -429,7 +430,7 @@ export function FilePreviewPage({
               ) : null}
               {fileKind === 'video' ? (
                 <GfsVideoPreviewBody
-                  key={bodyKey}
+                  key={mediaBodyKey}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
                   fileName={fileName}
