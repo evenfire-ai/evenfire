@@ -233,8 +233,16 @@ function notifications(effects: SessionFsmEffect[]) {
 /**
  * The reference rule for a Host snapshot, followed by the real dispatch and the
  * A4 predicates that do not depend on the model (S1, S2, S3, L1, L1b).
+ * `hostIdle` is the model's own Host answer, never read from the event: the
+ * event's mark is the producer's output under test.
  */
-function applyHostSnapshot(m: Model, r: Real, event: SnapshotEvent, label: string) {
+function applyHostSnapshot(
+  m: Model,
+  r: Real,
+  event: SnapshotEvent,
+  hostIdle: boolean,
+  label: string
+) {
   const snapLive = event.state !== 'idle'
   const before = r.fsm.getState(KEY)
   const clockBefore = r.fsm.getCatalogClock(KEY)
@@ -247,7 +255,7 @@ function applyHostSnapshot(m: Model, r: Real, event: SnapshotEvent, label: strin
   } else if (LIVE.has(m.phase) && !snapLive) {
     if (m.source === 'catalog') {
       const current = event.snapshotEpoch === m.epoch
-      if (current && event.hostSaidIdle === true) {
+      if (current && hostIdle) {
         outcome = 'applied'
         stats.hostIdleLoweredCatalog += 1
         if (m.cameBackOnline) stats.idleAfterBackOnline += 1
@@ -561,11 +569,18 @@ class ReconcileCommand implements fc.AsyncCommand<Model, Real> {
           m,
           r,
           { type: 'SERVER_SNAPSHOT', ...resp, snapshotEpoch: readEpoch } as SnapshotEvent,
+          false,
           `${label} live`
         )
         return
       }
-      applyHostSnapshot(m, r, settleIdleSnapshot(resp, readEpoch), `${label} idle`)
+      applyHostSnapshot(
+        m,
+        r,
+        settleIdleSnapshot(resp, readEpoch),
+        this.answer.kind === 'idle',
+        `${label} idle`
+      )
     }
     const finish = () => {
       // Step 3: RECONCILE_FINISHED, after a gap other commands may fill. An
@@ -611,7 +626,8 @@ class SeedHostCommand implements fc.AsyncCommand<Model, Real> {
     }
     seedSessionSnapshots(spy, AGENT, [{ chatId: CHAT, ...resp }])
     if (!dispatched) throw new Error('model: seedSessionSnapshots dispatched nothing')
-    applyHostSnapshot(m, r, dispatched, this.toString())
+    // The sidebar's read never carries the Host's idle mark.
+    applyHostSnapshot(m, r, dispatched, false, this.toString())
   }
   toString() {
     return `seedHost(${JSON.stringify(this.answer)})`
