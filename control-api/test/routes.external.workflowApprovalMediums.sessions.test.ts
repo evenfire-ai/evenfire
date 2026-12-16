@@ -96,6 +96,14 @@ const slackTarget = {
   channelName: 'slack-a',
 }
 
+const teamsTarget = {
+  id: 'teams:target',
+  medium: 'teams',
+  providerWorkspaceId: 'tenant-1',
+  channelNamespace: 'channels',
+  channelName: 'teams-a',
+}
+
 const createdSession = {
   id: 'link-session-1',
   nonce: '123456',
@@ -175,4 +183,30 @@ describe('external workflow approval medium link sessions', () => {
     expect(slackTargetMock.resolveSlackProviderEventTarget).toHaveBeenCalledTimes(1)
     expect(linkSessionMock.createMediumLinkSession).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['slack', slackTarget, slackTargetMock.resolveSlackProviderEventTarget],
+    ['teams', teamsTarget, teamsTargetMock.resolveTeamsProviderEventTarget],
+  ] as const)(
+    'answers 503 link_session_code_unavailable when no code can be issued for %s',
+    async (medium, target, resolveTarget) => {
+      resolveTarget.mockResolvedValueOnce(target)
+      linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
+        new Error('link_session_code_unavailable')
+      )
+
+      await request(makeApp())
+        .post('/external/workflow-approval-mediums/link-sessions')
+        .send({ medium, targetId: target.id })
+        .expect(503, { error: 'link_session_code_unavailable' })
+
+      expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledTimes(1)
+      expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledWith({
+        userId: 'user-1',
+        medium,
+        providerWorkspaceId: target.providerWorkspaceId,
+        communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
+      })
+    }
+  )
 })

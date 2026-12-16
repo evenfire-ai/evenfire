@@ -250,6 +250,11 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           ) {
             return res.status(statusForTargetError(err.message)).json({ error: err.message })
           }
+          // Every code drawn was held by another unconsumed session. The same request sent again
+          // draws new codes, so this is a temporary condition, not a client error.
+          if (err instanceof Error && err.message === 'link_session_code_unavailable') {
+            return res.status(503).json({ error: err.message })
+          }
           next(err)
         }
       })()
