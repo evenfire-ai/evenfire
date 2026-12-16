@@ -11,9 +11,12 @@
  * Slack reads `&`, `<` and `>` in message text as control characters
  * (`<!channel>`, `<@U…>`, `<url|label>`). The plain `text` is sent with those
  * three escaped. The Markdown sends them raw, because Slack shows an entity as
- * its code inside a code span or a fence; a word joiner after the `<` of each
- * mention keeps it from notifying anyone. Link syntax outside code is rewritten
- * first (`normalizeSlackLinks`), so every destination is shown. Each limit
+ * its code inside a code span or a fence. Link syntax outside code is rewritten
+ * first (`normalizeSlackLinks`) as `label (url)` for readability, without
+ * rewriting the label recursively. Every message piece is then made inert by
+ * `inertLinks` and `inertMentions`: a word joiner after link syntax the rewrite
+ * left, and after the `<` of each mention, so no live link or mention survives
+ * whatever the rewrite missed and every URL stays visible as text. Each limit
  * applies to its own string as it is sent. A snippet is uploaded as a file and
  * keeps the normalized text unescaped.
  */
@@ -29,12 +32,16 @@ const SLACK_FOLLOWUP_MESSAGE_CAP = 8
  * reads the upper-case `<!HERE>` as plain text.
  */
 const MENTION_START = /<(?=@|#[A-Z0-9]|!(?!doctype\b)[a-z])/g
+const LINK_CLOSE_START = /\](?=[(\[:])/g
+const LINK_ANGLE_SCHEME = /<(?=(?:https?:|mailto:))/gi
+const TEAMS_HTML_TAG_START = /<(?=[A-Za-z/!])/g
 const WORD_JOINER = '\u2060'
 
 /**
  * One piece of an answer. `markdown` is the normalized piece with its mentions
- * made inert, and `text` is the start of the same piece, escaped. A `snippet`
- * text is the normalized answer text, unescaped.
+ * and any remaining link syntax made inert, and `text` is the start of the
+ * same piece, escaped. A `snippet` text is the normalized answer text,
+ * unescaped.
  */
 export type SlackReplyPiece =
   | { kind: 'message'; markdown: string; text: string }
@@ -54,7 +61,7 @@ export function runErrorText(retryable: boolean | undefined): string {
 /**
  * Split raw `text` on paragraph, line, or word boundaries.
  * Every piece is measured as the Markdown that is sent (`markdownLength`), so
- * no piece grows past `limit` once its mentions are made inert.
+ * no piece grows past `limit` once its mentions and link syntax are made inert.
  * A fenced code block is never cut. When the fence itself is longer than
  * `limit` as sent, it is returned as its own piece.
  * Joining the pieces with '' restores `text`, except for a blank piece that
@@ -142,9 +149,32 @@ function inertMentions(text: string): string {
   return text.replace(MENTION_START, `<${WORD_JOINER}`)
 }
 
+/**
+ * Put a word joiner after link syntax that could still open a live link when
+ * a client parses the Markdown: after `](`, `][` and `]:`, and after the `<`
+ * of `http:`, `https:` and `mailto:` URLs (with or without `//`, any case).
+ * No live link can survive whatever the readability rewrite
+ * (`normalizeSlackLinks`) missed, and the URL stays visible as text. It parses
+ * nothing and applies in code too, like `inertMentions`.
+ */
+export function inertLinks(text: string): string {
+  return text
+    .replace(LINK_CLOSE_START, `]${WORD_JOINER}`)
+    .replace(LINK_ANGLE_SCHEME, `<${WORD_JOINER}`)
+}
+
+/**
+ * Make Slack link syntax inert and also break every HTML tag start (`<` before
+ * an ASCII letter, `/` or `!`) with a word joiner, for Teams, which renders
+ * HTML such as `<a href="…">`. It parses nothing and applies in code too.
+ */
+export function inertTeamsMarkup(text: string): string {
+  return inertLinks(text).replace(TEAMS_HTML_TAG_START, `<${WORD_JOINER}`)
+}
+
 /** The length of raw `text` as the Markdown of a message. */
 function markdownLength(text: string): number {
-  return inertMentions(text).length
+  return inertMentions(inertLinks(text)).length
 }
 
 /** The length of raw `text` as the plain `text` of a message. */
@@ -204,13 +234,19 @@ function absorbBlankPieces(chunks: string[], limit: number): string[] {
 }
 
 const SLACK_LINK_SCHEMES = ['http://', 'https://', 'mailto:'] as const
+/** A longer label is left as written and made inert by `inertLinks`. */
+const MAX_SLACK_LINK_LABEL_LENGTH = 1_000
+/** A longer destination is left as written and made inert by `inertLinks`. */
+const MAX_SLACK_LINK_DEST_LENGTH = 2_048
 
 /**
- * Rewrite Slack link syntax to show every destination: `<dest|label>` and
- * `[label](dest)` become `label (dest)`, or `dest` when the label is empty or
- * equals the whole destination. Code fenced blocks and inline code spans are
- * left alone, as are autolinks, bare URLs and reference-style links.
- * Destinations are copied verbatim; a label is rewritten recursively.
+ * Rewrite Slack link syntax as `label (url)` for readability: `<dest|label>`
+ * and `[label](dest)` become `label (dest)`, or `dest` when the label is empty
+ * or equals the whole destination. Labels are used as written, trimmed, and are
+ * no longer rewritten recursively; every message piece is then made inert by
+ * `inertLinks`. Code fenced blocks and inline code spans are left alone, as are
+ * autolinks, bare URLs and reference-style links. Destinations are copied
+ * verbatim.
  */
 export function normalizeSlackLinks(text: string): string {
   const spans = fenceSpans(text)
@@ -273,7 +309,7 @@ function normalizeLinksSegment(text: string): string {
 }
 
 function renderSlackLink(dest: string, label: string): string {
-  const trimmed = normalizeSlackLinks(label).trim()
+  const trimmed = label.trim()
   if (trimmed.length === 0 || trimmed === dest) return dest
   return `${trimmed} (${dest})`
 }
@@ -345,6 +381,7 @@ function parseSlackForm1(
   let i = open + 1
   let depth = 1
   while (i < text.length) {
+    if (i - open - 1 > MAX_SLACK_LINK_LABEL_LENGTH) return null
     const char = text[i]!
     if (char === '\n' || char === '\r') return null
     if (char === '\\') {
@@ -378,6 +415,7 @@ function parseSlackForm1Dest(text: string, start: number): { dest: string; end: 
   let depth = 1
   let dest = ''
   while (i < text.length) {
+    if (dest.length > MAX_SLACK_LINK_DEST_LENGTH) return null
     const char = text[i]!
     if (char === '\\') {
       const next = text[i + 1]
@@ -440,6 +478,7 @@ function parseSlackAngleDest(text: string, start: number): { dest: string; end: 
   let depth = 0
   let dest = ''
   while (i < text.length) {
+    if (dest.length > MAX_SLACK_LINK_DEST_LENGTH) return null
     const char = text[i]!
     if (char === '\\') {
       const next = text[i + 1]
@@ -466,11 +505,14 @@ function parseSlackAngleDest(text: string, start: number): { dest: string; end: 
 }
 
 /**
- * Plan the delivery of answer `text`: `normalizeSlackLinks` rewrites links
- * first, then the pieces to send, in order. The split, the message-or-snippet
- * decision and the follow-up cap all work on the normalized pieces; the two
- * strings of each message are made last, and snippet texts stay unescaped. The
- * first message is not a follow-up, so it does not count towards the cap.
+ * Plan the delivery of answer `text`: `normalizeSlackLinks` rewrites links as
+ * `label (url)` first (the label is no longer rewritten recursively), then the
+ * pieces to send, in order. The split, the message-or-snippet decision and the
+ * follow-up cap all work on the normalized pieces; the two strings of each
+ * message are made last, and every message's Markdown is made inert by
+ * `inertLinks` and `inertMentions` so no live link or mention survives. Snippet
+ * texts stay unescaped and are not made inert. The first message is not a
+ * follow-up, so it does not count towards the cap.
  */
 export function planSlackReply(text: string): SlackReplyPiece[] {
   const normalized = normalizeSlackLinks(text)
@@ -488,7 +530,7 @@ export function planSlackReply(text: string): SlackReplyPiece[] {
       ? piece
       : {
           kind: 'message',
-          markdown: inertMentions(piece.text),
+          markdown: inertMentions(inertLinks(piece.text)),
           text: escapeSlackText(
             piece.text.slice(
               0,

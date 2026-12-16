@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { PluginWorkloadSdkNotificationDelivery } from '../notificationDeliveryClient'
 import { formatNotificationDelivery } from '../workflowApprovalNotificationFormatter'
 
+const WORD_JOINER = '\u2060'
+const TEAMS_HTML_TAG_START = /<(?=[A-Za-z/!])/
+const LIVE_LINK_SYNTAX = /\](?=[(\[:])/
+
 const delivery = (
   payload: Partial<PluginWorkloadSdkNotificationDelivery['payload']> = {}
 ): PluginWorkloadSdkNotificationDelivery => ({
@@ -32,8 +36,8 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
   })
 
   // Slack reads `<!channel>`, `<@U…>` and `<url|label>` in message text as
-  // live markup, so the Slack text is escaped; Teams rewrites links at text
-  // level so every destination stays visible; Telegram keeps it as is.
+  // live markup, so the Slack text is escaped; Telegram keeps it as is; Teams
+  // rewrites links as `label (url)` and makes link syntax and HTML tags inert.
   const markupTitle = '<!channel> deploy'
   const markupBody = 'see <https://example.invalid|docs> & ping <@U123>'
   it.each([
@@ -45,7 +49,7 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
     { medium: 'telegram' as const, expected: `${markupTitle}\n${markupBody}` },
     {
       medium: 'teams' as const,
-      expected: `${markupTitle}\nsee docs (https://example.invalid) & ping <@U123>`,
+      expected: `<${WORD_JOINER}!channel> deploy\nsee docs (https://example.invalid) & ping <@U123>`,
     },
   ])('renders markup in the title and body for $medium', ({ medium, expected }) => {
     const formatted = formatNotificationDelivery({
@@ -69,6 +73,32 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
       medium: 'teams',
     })
     expect(formatted.content).toBe('Follow up\nhttps://evil.example/x')
+  })
+
+  it('Teams makes an HTML anchor body inert and keeps the destination visible (F6)', () => {
+    const formatted = formatNotificationDelivery({
+      ...delivery({ body: '<a href="https://evil.example">bank</a>' }),
+      medium: 'teams',
+    })
+    expect(formatted.content).toBe(
+      `Follow up\n<${WORD_JOINER}a href="https://evil.example">bank<${WORD_JOINER}/a>`
+    )
+    // Liveness: the destination stayed visible and the word joiners sit after each tag `<`.
+    expect(formatted.content).toContain('https://evil.example')
+    expect(formatted.content).not.toMatch(TEAMS_HTML_TAG_START)
+    expect(formatted.content).not.toMatch(LIVE_LINK_SYNTAX)
+  })
+
+  it('Teams makes a nested Markdown link body inert and keeps the destination visible (F1/F4)', () => {
+    const formatted = formatNotificationDelivery({
+      ...delivery({ body: '[bank]([x](https://evil.example))' }),
+      medium: 'teams',
+    })
+    expect(formatted.content).toBe(`Follow up\nbank ([x]${WORD_JOINER}(https://evil.example))`)
+    // Liveness: the destination stayed visible and the word joiner sits after `](`.
+    expect(formatted.content).toContain('https://evil.example')
+    expect(formatted.content).not.toMatch(LIVE_LINK_SYNTAX)
+    expect(formatted.content).not.toMatch(TEAMS_HTML_TAG_START)
   })
 
   it('renders title-only notifications without a trailing newline', () => {
