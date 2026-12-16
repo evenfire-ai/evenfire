@@ -328,5 +328,75 @@
     "mentionsBot": true,
     "startsWithBotMention": true,
     "withoutLeadingBotMention": " verify 123456"
+  },
+  {
+    "name": "a label closed by a later mention's >",
+    "rows": ["R7"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTA00001|x <@U0BOTB00002>",
+    "mentionedUserIds": ["U0BOTA00001", "U0BOTB00002"],
+    "mentionsBot": true,
+    "startsWithBotMention": true,
+    "withoutLeadingBotMention": ""
+  },
+  {
+    "name": "a mention nested in a closed label",
+    "rows": ["R7"],
+    "botUserId": "U0BOTB00002",
+    "text": "<@U0BOTA00001|x <@U0BOTB00002> y>",
+    "mentionedUserIds": ["U0BOTA00001", "U0BOTB00002"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTA00001|x <@U0BOTB00002> y>"
+  },
+  {
+    "name": "an unterminated label after an earlier >",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "done -> <@U0BOTA00001|fixture-bot",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "done -> <@U0BOTA00001|fixture-bot"
+  },
+  {
+    "name": "an open label, then a plain mention of another id that closes it",
+    "rows": ["R7"],
+    "botUserId": "U0BOTB00002",
+    "text": "ask <@U0BOTA00001|fixture-bot then <@U0BOTB00002>",
+    "mentionedUserIds": ["U0BOTA00001", "U0BOTB00002"],
+    "mentionsBot": true,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "ask <@U0BOTA00001|fixture-bot then <@U0BOTB00002>"
+  },
+  {
+    "name": "a plain mention of another id, then an unterminated label",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@U0BOTB00002> and <@U0BOTA00001|fixture-bot",
+    "mentionedUserIds": ["U0BOTB00002"],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@U0BOTB00002> and <@U0BOTA00001|fixture-bot"
+  },
+  {
+    "name": "a mention without an id is no mention",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "ping <@> please",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "ping <@> please"
+  },
+  {
+    "name": "a labelled mention without an id is no mention",
+    "rows": ["R6"],
+    "botUserId": "U0BOTA00001",
+    "text": "<@|x> please",
+    "mentionedUserIds": [],
+    "mentionsBot": false,
+    "startsWithBotMention": false,
+    "withoutLeadingBotMention": "<@|x> please"
   }
 ]

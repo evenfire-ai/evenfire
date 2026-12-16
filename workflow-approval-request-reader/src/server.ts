@@ -52,8 +52,8 @@ import {
 } from './mcpHostClient.js'
 import { slackEditCheck, slackEventFields, slackEventIsInThread } from './slackEventFields.js'
 import {
-  mentionedUserIds,
   mentionsOwnBot,
+  scanSlackMentions,
   startsWithOwnMention,
   withoutOwnMentions,
 } from './slackMention.js'
@@ -458,18 +458,28 @@ function slackMessageShouldStripAcceptedMention(
 }
 
 /**
- * `opensThread` of the verify request: false for a text approval command, a `verify`
- * command and a message that is only a mention; true for every other message. It is
- * decided from the payload before control-api has read the target bot's id. With one
- * id mentioned, the command grammar is read as if that id were the bot's; control-api,
- * which knows the bot's id, reads a `false` as `true` when the text mentions another
- * id. With two or more ids the text is never a command (the id that is not removed
- * breaks the grammar), so the message opens a thread.
+ * The most user ids `slackOpensThread` reads from a text: two ids already decide it, so
+ * the scan of a text sent before authentication stops there.
+ */
+const SLACK_OPENS_THREAD_OTHER_ID_LIMIT = 2
+
+/**
+ * `opensThread` of the verify request: true when the text mentions two or more user ids,
+ * whether or not the rest reads as a command; otherwise false for a text approval
+ * command, a `verify` command and a message that is only a mention, and true for every
+ * other message. It is decided from the payload before control-api has read the target
+ * bot's id. With one id mentioned, the command grammar is read as if that id were the
+ * bot's; control-api, which knows the bot's id, reads a `false` as `true` when the text
+ * mentions another id.
  */
 function slackOpensThread(payload: unknown): boolean {
-  const ids = mentionedUserIds(slackEventFields(payload).text)
-  if (ids.length >= 2) return true
-  const candidate = ids[0] ?? null
+  const { otherIds } = scanSlackMentions(
+    slackEventFields(payload).text,
+    null,
+    SLACK_OPENS_THREAD_OTHER_ID_LIMIT
+  )
+  if (otherIds.length >= 2) return true
+  const candidate = otherIds[0] ?? null
   if (slackEventIsInlineApprovalCommand(payload, candidate)) return false
   if (slackEventIsVerifyCommand(payload)) return false
   if (
