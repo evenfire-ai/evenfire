@@ -80,8 +80,3 @@ export function scanSlackMentions(
   }
   return { ownMentioned, otherIds }
 }
-
-/** True when `text` mentions `botUserId`, in any position. */
-export function slackTextMentionsUser(text: string, botUserId: string): boolean {
-  return scanSlackMentions(text, botUserId, 0).ownMentioned
-}

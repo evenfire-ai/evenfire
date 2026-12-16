@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { slackPersonMessage } from '../src/services/slackEventFields.js'
-import { scanSlackMentions, slackTextMentionsUser } from '../src/services/slackMentionParser.js'
+import { scanSlackMentions } from '../src/services/slackMentionParser.js'
 
 // C6 S15 (control-api half) for X7, and the control-api edit accessor (X12).
 // PR07 fix round 1, C6 S1 (control-api half): the table runs through the
@@ -40,7 +40,9 @@ describe('control-api Slack mention parser (X7, S15 table; S1 shared mention tab
       expect(scanSlackMentions(testCase.text, null, 1000).otherIds).toEqual(
         testCase.mentionedUserIds
       )
-      expect(slackTextMentionsUser(testCase.text, testCase.botUserId)).toBe(testCase.mentionsBot)
+      expect(scanSlackMentions(testCase.text, testCase.botUserId, 1000).ownMentioned).toBe(
+        testCase.mentionsBot
+      )
     }
   )
 })
@@ -127,7 +129,6 @@ describe('control-api Slack edit accessor (X12)', () => {
       threadRootId: THREAD_TS,
       inThread: true,
       firstPostAuthor: BOT_A,
-      isEdit: true,
     })
   })
 
