@@ -1,5 +1,6 @@
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { readCommunicationChannelOwner } from './communicationChannelReader.js'
@@ -357,9 +358,9 @@ export async function confirmTelegramProviderEventChallenge(params: {
       userId: challenge.userId,
     })
   } catch (err) {
-    console.error(
-      '[WorkflowApprovalMedium] Failed to associate Telegram target after provider confirmation:',
-      err instanceof Error ? err.message : err
+    log.error(
+      { err: safeErrorLogMessage(err) },
+      '[WorkflowApprovalMedium] Failed to associate Telegram target after provider confirmation:'
     )
     return { ok: false, error: 'telegram_target_not_ready' }
   }
@@ -382,9 +383,9 @@ export async function confirmTelegramProviderEventChallenge(params: {
         associationMutation
       )
     } catch (err) {
-      console.error(
-        '[WorkflowApprovalMedium] Failed to roll back Telegram target association after provider confirmation failed:',
-        err instanceof Error ? err.message : err
+      log.error(
+        { err: safeErrorLogMessage(err) },
+        '[WorkflowApprovalMedium] Failed to roll back Telegram target association after provider confirmation failed:'
       )
     }
   }

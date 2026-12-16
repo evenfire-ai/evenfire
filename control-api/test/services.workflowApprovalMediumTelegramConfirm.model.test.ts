@@ -16,11 +16,11 @@ import {
 //   fake) over an in-memory challenge and account store. The fake recognises
 //   these statements of the confirm path and throws on any other one:
 //     lookup            workflowApprovalMediumTelegramVerificationService.ts:361
-//     challenge lock    workflowApprovalMediumTelegramProviderEventService.ts:90
-//     attempt update    workflowApprovalMediumTelegramProviderEventService.ts:110
-//     account conflict  workflowApprovalMediumTelegramProviderEventService.ts:137
-//     consume update    workflowApprovalMediumTelegramProviderEventService.ts:172
-//     identity select   workflowApprovalMediumTelegramProviderEventService.ts:187
+//     challenge lock    workflowApprovalMediumTelegramProviderEventService.ts:91
+//     attempt update    workflowApprovalMediumTelegramProviderEventService.ts:111
+//     account conflict  workflowApprovalMediumTelegramProviderEventService.ts:138
+//     consume update    workflowApprovalMediumTelegramProviderEventService.ts:173
+//     identity select   workflowApprovalMediumTelegramProviderEventService.ts:188
 //   It does not model row locks: no check below depends on them.
 // - services/directory/index.js (getUserAgents, getTeamAgents, listTeams):
 //   the user reaches HOST_A and HOST_B;
