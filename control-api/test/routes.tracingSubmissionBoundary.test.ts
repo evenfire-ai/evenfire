@@ -299,6 +299,20 @@ describe('internal tracing submission routers', () => {
     ])
   })
 
+  it('keeps 403 when a verified HCC principal submits an agent-run event', async () => {
+    const service = submissionService()
+    const app = appWith(createInternalAgentRunEventsRouter(service))
+
+    const response = await request(app)
+      .post('/internal/tracing/agent-run-events')
+      .set('Authorization', `Bearer ${signInternalControl('hcc')}`)
+      .send({ events: [{ eventType: 'run_start' }] })
+
+    expect(response.status).toBe(403)
+    expect(response.body).toEqual({ error: 'tracing_submission_forbidden' })
+    expect(service.submit).not.toHaveBeenCalled()
+  })
+
   it('returns 403 at each family boundary for a credential without submission authority', async () => {
     const mcpToken = issueMcpHostAccessJwt('sandbox-recipes', 'trace-recipe').token
     const cases = [
