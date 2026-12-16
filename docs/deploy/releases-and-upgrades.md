@@ -455,6 +455,7 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
 
 #### Snippet runner Node permissions
 
@@ -1238,8 +1239,10 @@ sessions do not change: they read an absent ceiling as `manual`.
 
 To keep cards in those three channels:
 
-1. Apply the Host CRD first (see [General order](#general-order)); an older
-   CRD prunes `modeCeiling`.
+1. Apply the Host CRD first (see [General order](#general-order)). On an
+   older CRD, control-api refuses `modeCeiling` with
+   `422 approval_field_unsupported`, and the API server prunes it from a
+   write that does not use strict field validation.
 2. Set `modeCeiling` on the Host before upgrading mcp-host, through
    control-api or by writing the Host CR directly (`kubectl`). While a
    Telegram, Slack or Teams channel of the Host is active, the new control-api
@@ -1248,3 +1251,31 @@ To keep cards in those three channels:
 
 See [Configure approvals](../how-to/configure-approvals.md#ceiling) and the
 [Kill switch](../how-to/configure-approvals.md#kill-switch).
+
+### Approval writes through control-api
+
+Three changes reach API clients and scripts that create or update Hosts
+through control-api:
+
+- While a Telegram, Slack or Teams channel of the Host is active, a write that
+  lowers `modeCeiling`, moves `defaultPolicy` to a more restricting value, or
+  sets `allowModeChange: false` for Telegram, Slack or Teams is stored. Its
+  answer (200, or 201 for a create) carries one `warnings` entry per change.
+  Before, control-api stored such a write with no warning. The codes and
+  messages are in
+  [Kill switch](../how-to/configure-approvals.md#kill-switch).
+- A create that sets `spec.approval`, or an update that changes it, is sent
+  with strict field validation. If it carries a field the cluster's Host CRD
+  does not declare, nothing is stored and control-api answers 422 with
+  `error` `approval_field_unsupported` and the `fields` it names. The v0.12.1
+  Host CRD, for example, does not declare `modeCeiling`,
+  `shellClassifierModel`, `allowModeChange` or `channels.teams`. Before, the
+  API server pruned such a field and the write succeeded. Apply the current
+  Host CRD before you send these fields.
+- When every field such a write carries that the Host schema does not
+  declare is outside `spec.approval`, the answer is the ordinary 422 with
+  only `errors`, one entry per field, on any Host CRD; before, the API
+  server pruned such a field. A strict-validation refusal that names no
+  readable field gets that answer too, with one entry naming `spec`; any
+  other 400 is passed through as before. A Host write that does not change
+  `spec.approval` is sent as before.

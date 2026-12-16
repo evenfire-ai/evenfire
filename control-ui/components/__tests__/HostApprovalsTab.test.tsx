@@ -17,6 +17,8 @@ import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import { FIRST_SAVE_DIALOG_TITLE } from '../../components/HostApprovalSection/constants'
+import { continuationToast } from '../../components/HostApprovalsTab/constants'
+import type { HostResource } from '../../lib/api'
 import { neverAskTools } from '../../lib/approvalToolCatalog'
 import { notifyHostChanged, subscribeHostChanged } from '../../lib/hostApprovalDisplay'
 import { subscribeRootToast } from '../../lib/rootToast'
@@ -101,6 +103,11 @@ const MAYBE_MESSAGE = 'The save may not have applied. Reload to check.'
 // Spec §6.4 step 4, verbatim.
 const CHANGED_SINCE_OPENED =
   'These settings changed since you opened them. Reload to see the latest.'
+
+// Spec §6.9 step 10, verbatim: the sentence of approval_ceiling_lowered,
+// approval_policy_restricted and approval_channel_capped.
+const APPROVAL_LOWERED =
+  'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
 
 // The success toast of a save, in the tab that ran it and as a continuation
 // (C18: only the continuation names the agent, so T7 tells them apart).
@@ -644,7 +651,8 @@ describe('HostApprovalsTab', () => {
       expect(toast, "control-api's refusal").toContain('is forbidden')
       expect(tab.toasts('success')).toEqual([])
       // Minor 5's partner: a per-tool continuation problem stays 8 s; only the
-      // switch's failure, which carries the kubectl fallback, stays longer.
+      // switch's failure, which carries the kubectl fallback unless it is the
+      // older-CRD one, stays longer.
       expect(emitted).toEqual([[toast, { tone: 'error', durationMs: 8000 }]])
       expect(approvalOf(fake.stored('foo')), 'nothing written').toEqual({
         tools: { json_transform: true },
@@ -858,6 +866,119 @@ describe('HostApprovalsTab', () => {
       expect(fooNotices, "foo's Host-changed notice").toHaveBeenCalledTimes(1)
       expect(unanswered(fake)).toEqual([])
       tab.unmount()
+    })
+
+    it("U28 (tab) the warning notice stays after the save's refresh and the Host-changed load", async () => {
+      // An agent with no approval settings of its own and an active Telegram,
+      // Slack or Teams channel: its first save choosing "Nobody (Desktop
+      // only)" is stored with control-api's approval_policy_restricted.
+      const fake = createFakeControlApi({
+        hosts: { foo: seedHost('foo') },
+        crd: 'current',
+        versionRule: true,
+        activeFixedModeChannels: ['foo'],
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      const driver = await approvalSettingsDriver()
+      await driver.edit()
+      await driver.editTool('system_info', 'required')
+      await driver.save()
+      await waitFor(() => expect(tab.toasts('success')).toEqual([SAVED_IN_TAB]))
+      // The notice's polite live region: the section's only polite status region.
+      const notice = () =>
+        within(perToolSection() as HTMLElement)
+          .getAllByRole('status')
+          .find(node => node.getAttribute('aria-live') === 'polite')
+      /** The tab's loads of foo delivered after the save's PUT. */
+      const loadsAfterPut = () => {
+        const put = fake.log.findIndex(entry => entry.kind === 'write' && entry.path === FOO)
+        return fake.log
+          .slice(put + 1)
+          .filter(entry => entry.kind === 'read' && entry.path === FOO_DETAIL && entry.delivered)
+      }
+
+      // The save's refresh: the load its own Host-changed notice starts.
+      await waitFor(() => expect(loadsAfterPut(), "the save's refresh").toHaveLength(1))
+      await settle()
+      expect(notice()?.textContent, "after the save's refresh").toBe(APPROVAL_LOWERED)
+
+      // Another save of foo, in another tab, loads this tab again.
+      act(() => notifyHostChanged('foo'))
+      await waitFor(() => expect(loadsAfterPut(), 'the Host-changed load').toHaveLength(2))
+      await settle()
+      expect(notice()?.textContent, 'after the Host-changed load').toBe(APPROVAL_LOWERED)
+      expect(overrides(driver.readView())).toEqual({ system_info: 'Required' })
+      expect(approvalOf(fake.stored('foo'))).toEqual({
+        defaultPolicy: 'cli_only',
+        tools: { system_info: true },
+      })
+      expect(unanswered(fake)).toEqual([])
+      tab.unmount()
+    })
+
+    it('a first save whose answer arrives after leaving the tab carries that answer warning (L6)', async () => {
+      const fake = createFakeControlApi({
+        hosts: { foo: seedHost('foo') },
+        crd: 'current',
+        versionRule: true,
+        activeFixedModeChannels: ['foo'],
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      const driver = await approvalSettingsDriver()
+      await driver.edit()
+      await driver.editTool('system_info', 'required')
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      await driver.save()
+      await act(async () => {
+        await put.arrived
+      })
+
+      tab.leave()
+      await act(async () => {
+        put.deliverNow()
+      })
+      await waitFor(() => expect(tab.toasts('warning')).toHaveLength(1))
+
+      const delivered = writes(fake).find(
+        entry => entry.delivered && entry.response?.status === 200
+      )
+      const warnings = (
+        delivered?.response?.body as { warnings?: Array<{ code?: string }> } | undefined
+      )?.warnings
+      expect(warnings?.map(warning => warning.code)).toEqual(['approval_policy_restricted'])
+      expect(tab.toasts('warning')).toEqual([`${savedFor('foo')} ${APPROVAL_LOWERED}`])
+      expect(unanswered(fake)).toEqual([])
+      tab.unmount()
+    })
+
+    it('a saved per-tool continuation with an approval warning carries its sentence (L6)', () => {
+      const stored = seedHost('foo') as HostResource
+
+      expect(
+        continuationToast('foo', {
+          kind: 'saved',
+          stored,
+          via: 'response',
+          approvalWarnings: ['approval_policy_restricted'],
+        })
+      ).toEqual({
+        message: `Per-tool overrides saved for agent foo. ${APPROVAL_LOWERED}`,
+        options: { tone: 'warning', durationMs: 8000 },
+      })
+      expect(
+        continuationToast('foo', { kind: 'saved', stored, via: 'response' }),
+        'without approval warnings: the success toast'
+      ).toEqual({ message: savedFor('foo'), options: { tone: 'success' } })
+    })
+
+    it('an older-CRD per-tool continuation carries the older-CRD message as an error (spec B0 §6.4)', () => {
+      expect(
+        continuationToast('foo', { kind: 'unsupported', fields: ['spec.approval.modeCeiling'] })
+      ).toEqual({
+        message:
+          "Per-tool overrides for agent foo were not saved. This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs.",
+        options: { tone: 'error', durationMs: 8000 },
+      })
     })
 
     it('T8r a remounted tab reloads on the Host-changed notice', async () => {
