@@ -200,11 +200,44 @@ const spawnThenAnswer: Respond = messages => {
   }
 }
 
+/**
+ * Native tools TaskExecutor registers outside NativeToolRegistry. The producer
+ * fixture is built from that registry, so it does not record them yet, and
+ * control-api's native catalog lists them by hand
+ * (control-api/test/services.mcpHostNativeToolNames.test.ts names the same
+ * exception). Once the fixture records a name, the test below fails until it
+ * is removed here.
+ */
+const REGISTERED_OUTSIDE_THE_PRODUCER_FIXTURE: readonly string[] = [SPAWN]
+
 describe('clerum__spawn_agent registration', () => {
   it('registered on a channel turn with the flag on, and counted as a native tool', async () => {
     const { parent, internals } = await setup()
     expect(parent.toolRegistry.get(SPAWN)).not.toBeNull()
     expect((await internals.buildToolRegistry()).nativeNames.has(SPAWN)).toBe(true)
+  })
+
+  it('every native tool the parent registry holds with the flag on is in the producer fixture, except the named exception', async () => {
+    const { internals } = await setup()
+    const wire = JSON.parse(
+      fs.readFileSync(
+        path.resolve(__dirname, '../../../test/fixtures/wire/mcp-host-tool-approval.json'),
+        'utf8'
+      )
+    ) as { tools: Record<string, unknown> }
+    const names = [...(await internals.buildToolRegistry()).nativeNames]
+    expect(names).toContain(SPAWN)
+    expect(names.filter(name => Object.hasOwn(wire.tools, name)).length).toBeGreaterThan(5)
+    expect(
+      names.filter(
+        name =>
+          !Object.hasOwn(wire.tools, name) &&
+          !REGISTERED_OUTSIDE_THE_PRODUCER_FIXTURE.includes(name)
+      )
+    ).toEqual([])
+    expect(
+      REGISTERED_OUTSIDE_THE_PRODUCER_FIXTURE.filter(name => Object.hasOwn(wire.tools, name))
+    ).toEqual([])
   })
 
   it.each([
