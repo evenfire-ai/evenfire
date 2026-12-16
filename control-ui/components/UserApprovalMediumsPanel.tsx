@@ -37,7 +37,10 @@ export function UserApprovalMediumsPanel({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  /** Reads the list; resolves false after it has shown its own load error. */
+  /**
+   * Reads the list; resolves false after it has shown its own load error. Callers that applied
+   * an action reload through reloadAfterApplied, which keeps that error.
+   */
   const load = useCallback(async (): Promise<boolean> => {
     setLoading(true)
     setError('')
@@ -58,6 +61,15 @@ export function UserApprovalMediumsPanel({
     void load()
   }, [load])
 
+  /** Reloads after an applied action; the success toast is shown only over a fresh list. */
+  async function reloadAfterApplied(successMessage: string, appliedMessage: string): Promise<void> {
+    if (await load()) {
+      showToast(successMessage, { tone: 'success' })
+      return
+    }
+    setError(previous => `${appliedMessage} The list below is out of date: ${previous}`)
+  }
+
   useEffect(() => {
     onRefreshHandlerChange?.(() => void load())
     return () => onRefreshHandlerChange?.(null)
@@ -72,8 +84,10 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       await preferAdminUserWorkflowApprovalMedium(userId, accountId)
-      await load()
-      showToast('Preferred approval DM updated.', { tone: 'success' })
+      await reloadAfterApplied(
+        'Preferred approval DM updated.',
+        'The preferred approval DM was updated.'
+      )
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to update preferred approval DM')
     } finally {
@@ -95,8 +109,7 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       await revokeAdminUserWorkflowApprovalMedium(userId, accountId)
-      await load()
-      showToast('Approval DM revoked.', { tone: 'success' })
+      await reloadAfterApplied('Approval DM revoked.', 'The approval DM was revoked.')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to revoke approval DM')
     } finally {
@@ -117,8 +130,7 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       await removeAdminUserExternalChannelIdentity(userId, identity.id)
-      await load()
-      showToast('Identity removed.', { tone: 'success' })
+      await reloadAfterApplied('Identity removed.', 'The identity was removed.')
     } catch (e) {
       // 404 and 409 mean the listed row is stale: reload the list before showing the delete
       // error. A failed reload has already shown its own error, which is kept.

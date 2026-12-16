@@ -261,3 +261,68 @@ describe('UserApprovalMediumsPanel list answer', () => {
     expect(screen.queryByText(SECTION_TITLE)).not.toBeInTheDocument()
   })
 })
+
+describe('UserApprovalMediumsPanel reload after an applied action', () => {
+  const account = {
+    id: '00000000-0000-4000-8000-000000000011',
+    userId: USER_ID,
+    medium: 'slack' as const,
+    providerUserId: 'UFIXTURE01',
+    providerWorkspaceId: 'TFIXTURE01',
+    providerChannelId: 'DFIXTURE01',
+    isPreferred: false,
+  }
+  const accountActions = `Actions for ${account.medium} approval account`
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    mocks.apiGet
+      .mockResolvedValueOnce({ items: [account], identities: [slackIdentity] })
+      .mockRejectedValueOnce(new Error('list read failed'))
+    mocks.apiSend.mockResolvedValue(undefined)
+    mocks.confirm.mockResolvedValue(true)
+  })
+
+  it.each([
+    {
+      action: 'make preferred',
+      successMessage: 'Preferred approval DM updated.',
+      appliedMessage: 'The preferred approval DM was updated.',
+      choose: async () => {
+        fireEvent.click(await screen.findByRole('button', { name: accountActions }))
+        fireEvent.click(await screen.findByRole('menuitem', { name: 'Make preferred' }))
+      },
+    },
+    {
+      action: 'revoke',
+      successMessage: 'Approval DM revoked.',
+      appliedMessage: 'The approval DM was revoked.',
+      choose: async () => {
+        fireEvent.click(await screen.findByRole('button', { name: accountActions }))
+        fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
+      },
+    },
+    {
+      action: 'remove identity',
+      successMessage: 'Identity removed.',
+      appliedMessage: 'The identity was removed.',
+      choose: () => chooseRemove(slackIdentity),
+    },
+  ])(
+    'shows no success toast and says the list is out of date when the reload after $action fails',
+    async ({ successMessage, appliedMessage, choose }) => {
+      const { container } = renderPanel()
+      await choose()
+
+      await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+      expect(mocks.apiSend).toHaveBeenCalledTimes(1)
+      const banner = await waitFor(() => {
+        const element = container.querySelector('.cu-banner--error')
+        expect(element).toHaveTextContent('list read failed')
+        return element
+      })
+      expect(banner).toHaveTextContent(`${appliedMessage} The list below is out of date:`)
+      expect(mocks.showToast).not.toHaveBeenCalledWith(successMessage, { tone: 'success' })
+    }
+  )
+})
