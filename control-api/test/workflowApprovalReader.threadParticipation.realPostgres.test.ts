@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { randomBytes } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
+import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
@@ -12,6 +14,7 @@ import {
   CHANNEL,
   OTHER_PERSON,
   PERSON,
+  READER_TOKEN,
   type SlackApp,
   type SlackAppSettings,
   nextTs,
@@ -87,6 +90,38 @@ function databaseUrl(baseUrl: string, database: string): string {
 }
 
 type Row = { ref: string; shared: boolean }
+
+// The reader's bare-mention verify requests (C6 S4 captures them from the
+// reader's `createServer`; S15 replays them here). Their signed events name
+// this bot, channel and timestamps.
+const BARE_MENTION_FIXTURE = new URL(
+  './fixtures/verify-signature-slack-request-body-bare-mention.json',
+  import.meta.url
+)
+const BARE_MENTION_REPLY_FIXTURE = new URL(
+  './fixtures/verify-signature-slack-request-body-bare-mention-reply.json',
+  import.meta.url
+)
+const FIXTURE_BOT = 'U0FIXTUREA'
+const FIXTURE_CHANNEL = 'C0FIXTURE1'
+const FIXTURE_TOP_LEVEL_TS = '1764500000.000200'
+const FIXTURE_THREAD_ROOT_TS = '1764500000.000100'
+
+/** A verify request fixture and the Slack event its `rawBodyBase64` carries. */
+function readVerifyFixture(file: URL): {
+  request: Record<string, unknown>
+  event: Record<string, unknown>
+} {
+  const fields = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+  expect(Object.keys(fields).sort()).toEqual(
+    ['botIdentity', 'opensThread', 'rawBodyBase64', 'signature', 'timestamp'].sort()
+  )
+  expect(fields.botIdentity).toBe('required')
+  const payload = JSON.parse(
+    Buffer.from(String(fields.rawBodyBase64), 'base64').toString('utf8')
+  ) as { event: Record<string, unknown> }
+  return { request: fields, event: payload.event }
+}
 
 describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
   let adminPool: Pool
@@ -167,6 +202,37 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
     )
     expect(response.body.threadState).toBe('sole')
     return root
+  }
+
+  async function fixtureRows(threadRootId: string): Promise<Row[]> {
+    const result = await pool.query<Row>(
+      `SELECT communication_channel_ref AS ref, shared_since IS NOT NULL AS shared
+         FROM communication_channel_thread_participation
+        WHERE conversation_id = $1 AND thread_root_id = $2
+        ORDER BY communication_channel_ref`,
+      [FIXTURE_CHANNEL, threadRootId]
+    )
+    return result.rows
+  }
+
+  /** One verify call with a reader request fixture's own bytes, signed for `slackApp`. */
+  async function replayVerifyFixture(slackApp: SlackApp, fixture: Record<string, unknown>) {
+    routeTestState.statements.length = 0
+    const rawBody = Buffer.from(String(fixture.rawBodyBase64), 'base64')
+    const timestamp = `${Math.floor(Date.now() / 1000)}`
+    const signature = `v0=${createHmac('sha256', slackApp.signingSecret)
+      .update(`v0:${timestamp}:${rawBody.toString('utf8')}`)
+      .digest('hex')}`
+    const response = await request(app)
+      .post(
+        `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+          slackApp.targetId
+        )}/verify-signature`
+      )
+      .set('authorization', `Bearer ${READER_TOKEN}`)
+      .set('x-service-token', 'workflow-approval-reader')
+      .send({ ...fixture, timestamp, signature })
+    return { response, statements: [...routeTestState.statements] }
   }
 
   describe('opensThread', () => {
@@ -267,6 +333,66 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
       expect(statements).toEqual([])
       const accepted = await verify(appA, payload, true)
       expect(accepted.statements).toEqual(['INSERT', 'SELECT'])
+    })
+
+    // Fix round 1, C6 S15 (control-api half, X14): the two bare-mention verify
+    // requests the reader's server sends, captured once from `createServer` by
+    // the reader's S4 test, are replayed byte for byte; only the timestamp and
+    // the signature are replaced, to fall inside the route's five-minute window.
+    it('a bare mention opens the thread', async () => {
+      const fixtureApp = await seedSlackApp(gateway, fake, 'slack-fixture', FIXTURE_BOT)
+      const topLevel = readVerifyFixture(BARE_MENTION_FIXTURE)
+      const threadReply = readVerifyFixture(BARE_MENTION_REPLY_FIXTURE)
+      // The fixtures are the producer's: `opensThread` is the reader's `true`, and
+      // the signed events are the bare mention of the fixture's bot.
+      expect(topLevel.request.opensThread).toBe(true)
+      expect(threadReply.request.opensThread).toBe(true)
+      expect(topLevel.event).toMatchObject({
+        type: 'app_mention',
+        channel: FIXTURE_CHANNEL,
+        text: `<@${FIXTURE_BOT}>`,
+        ts: FIXTURE_TOP_LEVEL_TS,
+      })
+      expect(topLevel.event.thread_ts).toBeUndefined()
+      expect(threadReply.event).toMatchObject({
+        type: 'app_mention',
+        channel: FIXTURE_CHANNEL,
+        text: `<@${FIXTURE_BOT}>`,
+        thread_ts: FIXTURE_THREAD_ROOT_TS,
+      })
+
+      const opened = await replayVerifyFixture(fixtureApp, topLevel.request)
+      expect(opened.response.status).toBe(200)
+      expect(opened.response.body).toEqual({
+        ...verifiedBody(fixtureApp),
+        botUserId: FIXTURE_BOT,
+        threadState: 'sole',
+      })
+      expect(opened.statements).toEqual(['INSERT', 'SELECT'])
+      expect(await fixtureRows(FIXTURE_TOP_LEVEL_TS)).toEqual([
+        { ref: fixtureApp.ref, shared: false },
+      ])
+
+      const openedFromReply = await replayVerifyFixture(fixtureApp, threadReply.request)
+      expect(openedFromReply.response.status).toBe(200)
+      expect(openedFromReply.response.body.threadState).toBe('sole')
+      expect(openedFromReply.statements).toEqual(['INSERT', 'SELECT'])
+      expect(await fixtureRows(FIXTURE_THREAD_ROOT_TS)).toEqual([
+        { ref: fixtureApp.ref, shared: false },
+      ])
+
+      // An unmentioned reply in each opened thread reads the stored row: `sole`.
+      for (const root of [FIXTURE_TOP_LEVEL_TS, FIXTURE_THREAD_ROOT_TS]) {
+        const unmentioned = await verify(
+          fixtureApp,
+          slackMessage({ ts: nextTs(), threadTs: root, text: 'thanks', channel: FIXTURE_CHANNEL }),
+          false
+        )
+        expect(unmentioned.response.status).toBe(200)
+        expect(unmentioned.response.body.threadState).toBe('sole')
+        expect(unmentioned.statements).toEqual(['SELECT'])
+        expect(await fixtureRows(root)).toEqual([{ ref: fixtureApp.ref, shared: false }])
+      }
     })
   })
 
