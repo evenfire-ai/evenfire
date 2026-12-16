@@ -22,6 +22,8 @@ export const state = {
   view: [] as CommunicationChannelCRD[],
   onChange: undefined as undefined | ((channels: CommunicationChannelCRD[]) => void),
   secrets: new Map<string, SecretAnswer>(),
+  /** Times the credentials of a Secret were replaced; absent counts as 0. */
+  credentialVersions: new Map<string, number>(),
   /** Secret name -> promise a read of that Secret waits on before answering. */
   heldSecrets: new Map<string, Promise<void>>(),
   errorsBySecret: new Map<string, Error>(),
@@ -36,8 +38,16 @@ export const state = {
    * function's returned promise does (a fast-check scheduler in the model test).
    */
   schedule: undefined as undefined | (<T>(task: Promise<T>, label: string) => Promise<T>),
-  /** Every Secret read with the answer it got and its time (Date.now()), in call order. */
-  readLog: [] as Array<{ secret: string; answer: SecretAnswer | undefined; at: number }>,
+  /**
+   * Every Secret read with the answer it got, the Telegram token a granted one
+   * returned and its time (Date.now()), in call order.
+   */
+  readLog: [] as Array<{
+    secret: string
+    answer: SecretAnswer | undefined
+    token: string
+    at: number
+  }>,
   /** Every adapter connect with its Telegram token and outcome, in call order. */
   connectLog: [] as Array<{ token: string; ok: boolean }>,
   /** A copy of the view each `listChannels` or `getChannels` call returned. */
@@ -68,6 +78,12 @@ export type FakeAdapter = {
   disconnect: ReturnType<typeof vi.fn>
   /** As SlackAdapter and TeamsAdapter: true from a connect that succeeded on. */
   canDeliver: () => boolean
+  /** The client fails without a disconnect of the reader, as a stopped poll does. */
+  loseClient: () => void
+  /** The chats `fetchMessages` was called for and `dropChats` did not forget. */
+  chats: Set<string>
+  /** Telegram only. */
+  dropChats: ReturnType<typeof vi.fn>
   fetchMessages: ReturnType<typeof vi.fn>
   sendMessage: ReturnType<typeof vi.fn>
   editMessage: ReturnType<typeof vi.fn>
@@ -78,6 +94,13 @@ function fakeAdapter(channelType: FakeAdapter['channelType']): FakeAdapter {
   const adapter: FakeAdapter = {
     channelType,
     canDeliver: () => connected,
+    loseClient: () => {
+      connected = false
+    },
+    chats: new Set<string>(),
+    dropChats: vi.fn((chatIds: Iterable<string>) => {
+      for (const chatId of chatIds) adapter.chats.delete(chatId)
+    }),
     connect: vi.fn((credentials: Record<string, unknown>) =>
       scheduled(async () => {
         adapter.credentials = credentials
@@ -98,6 +121,7 @@ function fakeAdapter(channelType: FakeAdapter['channelType']): FakeAdapter {
       )
     }),
     fetchMessages: vi.fn(async (channelId: string) => {
+      adapter.chats.add(channelId)
       const messages = state.pendingMessages.get(channelId) ?? []
       state.pendingMessages.delete(channelId)
       return messages
@@ -114,8 +138,12 @@ export function fakeChannelsModule() {
     vi.fn().mockImplementation(function () {
       return fakeAdapter(channelType)
     })
+  // The reader recognizes a Telegram adapter by its class before it drops chats.
+  const TelegramAdapter: ReturnType<typeof vi.fn> = vi.fn().mockImplementation(function () {
+    return Object.setPrototypeOf(fakeAdapter('telegram'), TelegramAdapter.prototype)
+  })
   return {
-    TelegramAdapter: factory('telegram'),
+    TelegramAdapter,
     EmailAdapter: factory('email'),
     SlackAdapter: factory('slack'),
     TeamsAdapter: factory('teams'),
@@ -152,12 +180,13 @@ async function answerSecretRead(name: string) {
   const held = state.heldSecrets.get(name)
   if (held) await held
   const answer = state.secrets.get(name)
-  state.readLog.push({ secret: name, answer, at: Date.now() })
+  const token = tokenOf(name)
+  state.readLog.push({ secret: name, answer, token, at: Date.now() })
   if (answer === 'granted') {
     const encode = (value: string) => Buffer.from(value, 'utf8').toString('base64')
     return {
       data: {
-        'telegram-bot-token': encode(`fixture-telegram-token-${name}`),
+        'telegram-bot-token': encode(token),
         'slack-bot-token': encode(`fixture-slack-token-${name}`),
         'teams-app-password': encode(`fixture-teams-password-${name}`),
         'email-username': encode(`fixture-email-user-${name}`),
@@ -178,13 +207,15 @@ export function ownSecret(name: string): string {
 
 /** Telegram token the fake API returns for a granted Secret. */
 export function tokenOf(secret: string): string {
-  return `fixture-telegram-token-${secret}`
+  const version = state.credentialVersions.get(secret) ?? 0
+  return `fixture-telegram-token-${secret}${version > 0 ? `-v${version}` : ''}`
 }
 
 export function resetState(): void {
   state.view = []
   state.onChange = undefined
   state.secrets.clear()
+  state.credentialVersions.clear()
   state.heldSecrets.clear()
   state.errorsBySecret.clear()
   state.adapters.length = 0

@@ -13,6 +13,7 @@ import {
   FetchMessagesOptions,
   Message,
   ProviderAttachmentDescriptorV1,
+  RunStatus,
   SendMessageOptions,
 } from '../types'
 import { readBoundedResponseBytes } from './downloadStream'
@@ -42,6 +43,41 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   timeout: SLACK_FILE_INFO_TIMEOUT_MS,
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
+}
+
+const SLACK_STATUS_TIMEOUT_MS = 5_000
+/**
+ * Options of the client that sets the status of a thread. A status is only
+ * worth showing now, and the text that ends a run can wait for the call in
+ * flight, so the call is tried once and gives up after 5 s.
+ */
+const SLACK_STATUS_CLIENT_OPTIONS = {
+  ...SLACK_WEB_CLIENT_OPTIONS,
+  timeout: SLACK_STATUS_TIMEOUT_MS,
+  retryConfig: { retries: 0 },
+  rejectRateLimitedCalls: true,
+}
+const SLACK_THINKING_STATUS = 'is thinking…'
+const SLACK_THINKING_PHRASES = ['Thinking…', 'Working on it…', 'Still working on it…']
+
+/**
+ * The fields of `assistant.threads.setStatus` for a status. Slack shows only
+ * `loading_messages`, and a generic text without them, so a step sends its text
+ * in both. An empty `status` clears it.
+ */
+function statusFields(status: RunStatus): { status: string; loading_messages?: string[] } {
+  switch (status.kind) {
+    case 'thinking':
+      return { status: SLACK_THINKING_STATUS, loading_messages: SLACK_THINKING_PHRASES }
+    case 'step':
+      return { status: status.text, loading_messages: [status.text] }
+    case 'clear':
+      return { status: '' }
+  }
+}
+
+function markdownBlocks(markdown: string): Array<{ type: 'markdown'; text: string }> {
+  return [{ type: 'markdown', text: markdown }]
 }
 
 export function isAllowedSlackDownloadHost(url: URL): boolean {
@@ -224,6 +260,8 @@ export class SlackAdapter implements ChannelAdapter {
   private client: WebClient | null = null
   /** Bounded client for `files.info` only (R2-L1); set and cleared with `client`. */
   private fileInfoClient: WebClient | null = null
+  /** Bounded client for `assistant.threads.setStatus` only; set and cleared with `client`. */
+  private statusClient: WebClient | null = null
   private botToken: string | null = null
   private teamId: string | null = null
   private userCache: Map<string, string> = new Map()
@@ -232,6 +270,7 @@ export class SlackAdapter implements ChannelAdapter {
   private resetConnectionState(): void {
     this.client = null
     this.fileInfoClient = null
+    this.statusClient = null
     this.botToken = null
     this.teamId = null
     this.userCache.clear()
@@ -271,6 +310,7 @@ export class SlackAdapter implements ChannelAdapter {
 
     this.client = new WebClient(token, SLACK_WEB_CLIENT_OPTIONS)
     this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
+    this.statusClient = new WebClient(token, SLACK_STATUS_CLIENT_OPTIONS)
     this.botToken = token
 
     try {
@@ -281,6 +321,7 @@ export class SlackAdapter implements ChannelAdapter {
       logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
       this.fileInfoClient = null
+      this.statusClient = null
       this.botToken = null
       this.teamId = null
     }
@@ -364,11 +405,7 @@ export class SlackAdapter implements ChannelAdapter {
         }
       } while (cursor)
     } catch (error) {
-      console.warn(
-        `[Slack] Failed to resolve channel ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
+      logCaughtError('warn', 'slack_channel_resolve_failed', error, { channelId })
     }
 
     return null
@@ -430,11 +467,7 @@ export class SlackAdapter implements ChannelAdapter {
         ...(title ? { providerChannelTitle: title } : {}),
       }
     } catch (err) {
-      console.warn(
-        `[Slack] Could not read conversation metadata for ${channelId}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      )
+      logCaughtError('warn', 'slack_conversation_metadata_failed', err, { channelId })
       return {}
     }
   }
@@ -470,11 +503,12 @@ export class SlackAdapter implements ChannelAdapter {
           ? `${content.trim()}\n\n[Note: ${unsupportedAttachmentNote(unsupportedAttachmentCount)}]`
           : content
       const hasText = !!content.trim()
-      const hasBlocks = !!options?.slackBlocks?.length
+      const slackMarkdown = options?.slackMarkdown
+      const hasBlocks = !!slackMarkdown || !!options?.slackBlocks?.length
       const slackBlocks =
-        hasBlocks && unsupportedAttachmentCount > 0
+        options?.slackBlocks?.length && unsupportedAttachmentCount > 0
           ? [
-              ...(options!.slackBlocks || []),
+              ...options.slackBlocks,
               {
                 type: 'section' as const,
                 text: {
@@ -509,7 +543,9 @@ export class SlackAdapter implements ChannelAdapter {
               channel: resolvedChannelId,
               text: hasText ? contentWithUnsupportedAttachmentNote : fallbackText,
               thread_ts: replyToMessageId,
-              ...(hasBlocks ? { blocks: slackBlocks as never } : {}),
+              ...(hasBlocks
+                ? { blocks: (slackMarkdown ? markdownBlocks(slackMarkdown) : slackBlocks) as never }
+                : {}),
             })
         )
         messageTs = result.ts
@@ -591,7 +627,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   /**
    * Upload a reply piece that must stay intact, such as a fenced code block
-   * longer than `chat.update` allows.
+   * longer than a `markdown` block allows.
    */
   async uploadTextSnippet(
     channelId: string,
@@ -634,7 +670,11 @@ export class SlackAdapter implements ChannelAdapter {
         channel: resolvedChannelId,
         ts: messageId,
         text: content,
-        blocks: (options?.slackBlocks ?? []) as never,
+        // Without blocks of its own the edit sends an empty list, which clears
+        // the buttons or the block the message had.
+        blocks: (options?.slackMarkdown
+          ? markdownBlocks(options.slackMarkdown)
+          : (options?.slackBlocks ?? [])) as never,
       })
     )
   }
@@ -662,21 +702,20 @@ export class SlackAdapter implements ChannelAdapter {
     }
   }
 
+  /** Rejects when Slack refuses the post or the adapter has no client, so the caller can tell. */
   async sendEphemeral(channelId: string, userId: string, content: string): Promise<void> {
-    if (!this.client) {
-      console.warn('[Slack] Not connected, cannot send ephemeral message')
-      return
-    }
-    try {
-      await this.client.chat.postEphemeral({ channel: channelId, user: userId, text: content })
-    } catch (error) {
-      // Never let a failed notice break message processing.
-      console.warn(
-        `[Slack] Could not send ephemeral notice to ${userId} in ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
-    }
+    if (!this.client) throw new Error('slack_not_connected')
+    await this.client.chat.postEphemeral({ channel: channelId, user: userId, text: content })
+  }
+
+  /** A refusal, a rate limit or a timeout rejects with the SDK's error, which carries the code. */
+  async setRunStatus(channelId: string, threadTs: string, status: RunStatus): Promise<void> {
+    if (!this.statusClient) throw new Error('slack_not_connected')
+    await this.statusClient.assistant.threads.setStatus({
+      channel_id: channelId,
+      thread_ts: threadTs,
+      ...statusFields(status),
+    })
   }
 
   /**

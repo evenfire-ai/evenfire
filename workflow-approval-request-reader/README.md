@@ -13,10 +13,11 @@ Endpoints (plain `node:http`, no framework):
 - `GET /health`
 - `POST /webhooks/telegram` — Telegram bot webhook updates
 - `POST /webhooks/slack/:targetId` — Slack events / interactivity, per target
+- `POST /webhooks/teams/:targetId` — Microsoft Teams activities, per target
 
 In the cluster, provider traffic reaches these routes through `webhook-proxy`
-(`/webhooks/telegram` and `/webhooks/slack/:targetId` are forwarded to this
-service — the path-forwarding rule lives in
+(`/webhooks/telegram`, `/webhooks/slack/:targetId` and
+`/webhooks/teams/:targetId` are forwarded to this service — the path-forwarding rule lives in
 `isWorkflowApprovalReaderRoute` in `webhook-proxy/src/server.ts`; the proxy
 deployment is
 `../deploy/base/webhook-ingress/webhook-proxy.yaml`).
@@ -83,10 +84,11 @@ Normalized payloads become one of:
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
 decision is recorded, or when the click finds the approval no longer pending.
-Any other result is sent as a separate message, placed per the channel's
-reply-in-threads setting (Slack and Teams), through control-api's target proxy
-endpoints, and the original message keeps its buttons. A decision is submitted
-once; the reader does not send it again.
+Any other result is sent as a separate message through control-api's target
+proxy endpoints, and the original message keeps its buttons. For a decision
+made inside a thread that message goes to the same thread; for a top-level one
+the channel's reply-in-threads setting decides (Slack and Teams). A decision is
+submitted once; the reader does not send it again.
 
 Slack hand-offs (messages, enrollments, and clicks handed to channel-reader)
 are answered only after the hand-off ends, within a 2.5 s budget from the
