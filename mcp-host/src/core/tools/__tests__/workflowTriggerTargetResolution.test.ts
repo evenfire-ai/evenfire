@@ -94,6 +94,40 @@ describe('workflow_trigger effective target resolution', () => {
     )
   })
 
+  it('names one omitted required field and does not start a run', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        status: 'unique',
+        target: { kind: 'team', label: 'Treasury', teamId: '00000000-0000-4000-8000-0000000000aa' },
+        inputContract: {
+          required: ['company'],
+          properties: { company: { type: 'string' } },
+        },
+      }),
+    } as Response)
+
+    const result = await new WorkflowTriggerTool({
+      getEnv: env(),
+      workflowCallerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        conversationId: 'thread-1',
+        sourceMessageContent: 'Trigger the workflow recipe named risk-review',
+      },
+    }).execute({ name: 'risk-review', inputs: {} })
+
+    const body = JSON.parse(String(result.content))
+    expect(body).toEqual({
+      workflowName: 'risk-review',
+      status: 'needs_clarification',
+      field: 'company',
+      message: 'company is required.',
+    })
+    expect(body.targets).toBeUndefined()
+    expect(mockedGateStep).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('uses a user-supplied target label only after base resolution is ambiguous', async () => {
     const teamId = '00000000-0000-4000-8000-0000000000aa'
     mockedGateStep.mockResolvedValueOnce({

@@ -52,6 +52,7 @@ export type HostEdgeRpcProxyRoute =
   | 'POST /v1/runtime/messages'
   | 'POST /v1/runtime/approvals/approve'
   | 'POST /v1/runtime/approvals/deny'
+  | 'POST /v1/runtime/questions/answer'
   | 'GET /v1/runtime/sessions/search'
   | 'GET /v1/runtime/sessions'
   | 'GET /v1/runtime/sessions/:agent/:chatId/messages'

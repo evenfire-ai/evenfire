@@ -96,6 +96,9 @@ export interface Task {
   // Optional cron information
   cronJobId?: string
 
+  /** Set when the message started with `/bg `. The queue key is `bg-<task id>`. */
+  background?: true
+
   // Response callback for channel messages
   responseCallback?: (payload: TaskResponsePayload) => Promise<void>
 

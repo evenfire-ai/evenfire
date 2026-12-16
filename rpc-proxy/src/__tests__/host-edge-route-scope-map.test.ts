@@ -225,6 +225,13 @@ const MAP_ROUTE_ROWS: MapRouteRow[] = [
     hostRoute: 'POST /v1/runtime/approvals/deny',
   },
   {
+    label: 'question',
+    method: 'post',
+    path: '/rpc/hosts/chatllm/questions/answer',
+    body: { toolCallId: 'tc-1', selection: 'Q2' },
+    hostRoute: 'POST /v1/runtime/questions/answer',
+  },
+  {
     label: 'sessions',
     method: 'get',
     path: '/rpc/hosts/chatllm/sessions',

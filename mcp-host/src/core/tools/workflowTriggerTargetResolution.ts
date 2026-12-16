@@ -1,3 +1,4 @@
+import { missingRequiredWorkflowField } from './missingWorkflowInput'
 import type { WorkflowBrokerClient } from './workflowBrokerClient'
 import {
   nonUniqueEffectiveTargetResponse,
@@ -241,6 +242,15 @@ export async function resolveAuthenticatedChatWorkflowTriggerParams(params: {
   const base = validateAuthenticatedChatWorkflowTriggerParams(params.triggerParams, context)
   const resolution = await resolveEffectiveWorkflowTarget(params.client, context, base.name)
   if (resolution.kind === 'unique') {
+    const field = missingRequiredWorkflowField(resolution.recipe, base.inputs)
+    if (field) {
+      return {
+        workflowName: base.name,
+        status: 'needs_clarification',
+        field,
+        message: `${field} is required.`,
+      }
+    }
     return {
       namespace: base.namespace,
       name: base.name,
@@ -259,6 +269,15 @@ export async function resolveAuthenticatedChatWorkflowTriggerParams(params: {
       base.targetLabel
     )
     if (labeledResolution.kind === 'unique') {
+      const field = missingRequiredWorkflowField(labeledResolution.recipe, base.inputs)
+      if (field) {
+        return {
+          workflowName: base.name,
+          status: 'needs_clarification',
+          field,
+          message: `${field} is required.`,
+        }
+      }
       return {
         namespace: base.namespace,
         name: base.name,

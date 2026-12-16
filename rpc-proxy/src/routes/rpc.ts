@@ -873,6 +873,82 @@ export function createRpcRouter(): Router {
     }
   )
 
+  router.post(
+    '/rpc/hosts/:hostRef/questions/answer',
+    requireRpcAuth,
+    jsonBody,
+    requireHostRpcPreflightScope(
+      HOST_EDGE_RPC_PROXY_ROUTE_SCOPES['POST /v1/runtime/questions/answer']
+    ),
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const auth = req.auth!
+        const rpcAccessToken = extractAuthToken(req)
+        const { hostRef, approvalRequestId } = getHostRpcPreflight(req)
+        const parsed = req.body as Record<string, unknown>
+        const selection = typeof parsed.selection === 'string' ? parsed.selection : undefined
+        const text = typeof parsed.text === 'string' ? parsed.text : undefined
+        const skipped = parsed.status === 'skipped'
+        if (!selection && !text && !skipped) {
+          res.status(400).json({ error: 'Missing selection, text, or skipped' })
+          return
+        }
+        const wakeDeadlineMs = Date.now() + config.wakeMaxHoldMs
+        const host = await resolveHostConnectionForUser(
+          auth.sub,
+          hostRef,
+          rpcAccessToken,
+          runtimeHostEdgeContext(req)
+        )
+        if (isHostResolveRefusal(host)) {
+          respondHostResolveRefusal(res, host, 'forbidden')
+          return
+        }
+        const baseUrl = host.url.replace(/\/+$/, '')
+        const upstreamBody = {
+          userId: auth.sub,
+          ...(typeof parsed.taskId === 'string' ? { taskId: parsed.taskId } : {}),
+          requestId: approvalRequestId,
+          ...(skipped ? { status: 'skipped' } : {}),
+          ...(selection ? { selection } : {}),
+          ...(text ? { text } : {}),
+        }
+        const attempt = async (timeoutMs?: number) => {
+          const response = await fetch(`${baseUrl}/v1/runtime/questions/answer`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...host.headers },
+            body: JSON.stringify(upstreamBody),
+            signal: mutatingCallSignal(timeoutMs, res),
+          })
+          const body = await readMutatingResponseBody(response)
+          const draining = sessionDrainingFence(response, body)
+          if (draining) throw draining
+          sendUpstreamBody(res, response.status, body)
+        }
+        try {
+          await attempt()
+        } catch (error) {
+          if (!isWakeEligibleHostError(error)) throw error
+          await respondWithWakeAndHold({
+            res,
+            hostRef,
+            host,
+            claims: auth,
+            rpcAccessToken,
+            deadlineMs: wakeDeadlineMs,
+            ...wakeAndHoldAuthorityOptions(req, hostRef, host, refusal =>
+              respondHostResolveRefusal(res, refusal, 'forbidden')
+            ),
+            attemptUpstream: attempt,
+            respondLegacy: legacyError => respondUpstreamUnavailable(res, legacyError),
+          })
+        }
+      } catch (error) {
+        guardedNext(res, next, error)
+      }
+    }
+  )
+
   // Deny tool execution
   router.post(
     '/rpc/hosts/:hostRef/approvals/deny',

@@ -109,6 +109,7 @@ import type { SessionSearchService } from '../core/sessionSearch'
 import { FsSpilloverResolver, SpilloverStorage } from '../core/spillover'
 import { createTokenCounter } from '../core/tokenizer'
 import type { TokenCounter } from '../core/tokenizer/tokenCounter'
+import { normalizeQuestionAnswer } from '../core/tools/askUserPolicy'
 import { registerDesktopTools } from '../core/tools/desktopTools'
 import { NativeToolRegistry } from '../core/tools/nativeToolRegistry'
 import { WorkflowBrokerClient } from '../core/tools/workflowBrokerClient'
@@ -413,6 +414,8 @@ export interface TaskExecutorDeps {
   onApprovalNeeded: (requestId: string, taskId: string, approval: PendingApproval) => void
   onComplete: (task: Task) => void
   onFail: (task: Task, error: TaskError, attachments?: Attachment[]) => void
+  /** Runs after GFS settle when the turn is no longer waiting. Releases the session lock. */
+  onExecutorSettled?: () => void
 }
 
 interface TaskToolRegistry {
@@ -461,6 +464,11 @@ export class TaskExecutor {
   private task: Task
   private conversation: Conversation | null = null
   private state: ExecutorState = 'processing'
+  private questionResolution?:
+    | { status: 'answered'; selection: string }
+    | { status: 'answered'; text: string }
+    | { status: 'skipped' }
+    | { status: 'timed_out' }
   private deps: TaskExecutorDeps
   private abortController = new AbortController()
   private readonly executionBudget: TaskExecutionBudget
@@ -919,16 +927,32 @@ export class TaskExecutor {
         this.deps.onFail(this.task, taskError)
       }
     } finally {
-      await this.settleGfsRetentionOwner()
-      this.executionBudget.pause()
-      if (this.state !== 'waiting_approval' || this.abortController.signal.aborted)
-        this.resolveCompletion?.()
+      try {
+        await this.settleGfsRetentionOwner()
+      } finally {
+        this.executionBudget.pause()
+        if (this.state !== 'waiting_approval' || this.abortController.signal.aborted) {
+          this.deps.onExecutorSettled?.()
+          this.resolveCompletion?.()
+        }
+      }
     }
   }
 
   /**
    * Resume execution after approval was granted.
    */
+  async resumeAfterQuestion(
+    answer:
+      | { status: 'answered'; selection: string }
+      | { status: 'answered'; text: string }
+      | { status: 'skipped' }
+      | { status: 'timed_out' }
+  ): Promise<void> {
+    this.questionResolution = normalizeQuestionAnswer(answer)
+    await this.resumeAfterApproval(false)
+  }
+
   async resumeAfterApproval(
     alwaysApprove: boolean,
     userId?: string,
@@ -1140,13 +1164,33 @@ export class TaskExecutor {
       )
       // The frozen request: its messages plus the batch results before this call.
       // The result gets the same post_tool_use redaction as a call the loop admits.
-      const toolResult = await executeSingleTool(
-        suspendedCall,
-        loopConfig,
-        undefined,
-        approvedToolResultTransform(suspendedCall, loopConfig),
-        requestImageUsage(approval.context_snapshot, batchResults)
-      )
+      const questionResolution = this.questionResolution
+      this.questionResolution = undefined
+      if (approval.reason === 'question_required' && !questionResolution) {
+        throw new Error('question_required cannot be approved as a tool grant')
+      }
+      const toolResult = questionResolution
+        ? {
+            tool_call_id: suspendedCall.id,
+            name: suspendedCall.name,
+            content: JSON.stringify(questionResolution),
+            is_error: false,
+            ...(questionResolution.status === 'answered'
+              ? {}
+              : {
+                  stopTurn: {
+                    message:
+                      questionResolution.status === 'timed_out' ? 'Timed out.' : 'Not answered.',
+                  },
+                }),
+          }
+        : await executeSingleTool(
+            suspendedCall,
+            loopConfig,
+            undefined,
+            approvedToolResultTransform(suspendedCall, loopConfig),
+            requestImageUsage(approval.context_snapshot, batchResults)
+          )
       collectToolAttachments([toolResult], this.completedAttachments)
       this.executionBudget.assertTime()
 
@@ -1327,10 +1371,15 @@ export class TaskExecutor {
         this.deps.onFail(this.task, taskError)
       }
     } finally {
-      await this.settleGfsRetentionOwner()
-      this.executionBudget.pause()
-      if (this.state !== 'waiting_approval' || this.abortController.signal.aborted)
-        this.resolveCompletion?.()
+      try {
+        await this.settleGfsRetentionOwner()
+      } finally {
+        this.executionBudget.pause()
+        if (this.state !== 'waiting_approval' || this.abortController.signal.aborted) {
+          this.deps.onExecutorSettled?.()
+          this.resolveCompletion?.()
+        }
+      }
     }
   }
 
@@ -2389,6 +2438,7 @@ export class TaskExecutor {
     loopConfig.guardrails = buildToolLaneGuardrail(this.deps.guardrailsConfig)
     // §6.3: a run with no human to answer an approval must fail safe to deny.
     loopConfig.executionMode = executionModeForSource(this.task.source)
+    loopConfig.askUserEnabled = this.task.source === 'channel' && this.task.background !== true
     if (appConfig.enableApproval && this.task.source !== 'cron') {
       loopConfig.approvalMode = this.approvalModeInputs(conversation)
     }
@@ -3055,6 +3105,9 @@ export class TaskExecutor {
       this.deps.llmProvider.getProviderType(),
       gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable: gfsDeliveryEligible } : undefined,
       generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath)
+    )
+    nativeRegistry.setAskUserInPrompt(
+      this.task.source === 'channel' && this.task.background !== true
     )
     await registerDesktopTools(nativeRegistry)
     // Eagerly open this caller's remote OAuth partitions before the catalog is

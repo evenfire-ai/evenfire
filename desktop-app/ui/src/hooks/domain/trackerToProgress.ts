@@ -85,6 +85,7 @@ export function trackerStateToTaskProgress(state: TaskState): TaskProgress {
           reason: state.pendingApproval.reason,
           mcpServerName: state.pendingApproval.mcpServerName,
           alwaysApproveAllowed: state.pendingApproval.alwaysApproveAllowed,
+          question: state.pendingApproval.question,
           inputPreview: readApprovalInputPreview(state.pendingApproval.inputPreview),
           ...(() => {
             const shellCard = readShellCard(state.pendingApproval.shellCard)

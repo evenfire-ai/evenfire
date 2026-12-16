@@ -15,6 +15,7 @@ export interface SuspendedEventData {
   /** false when the card must not offer "Always approve"; omitted when allowed. */
   alwaysApproveAllowed?: false
   shellCard?: ShellCardDescriptor
+  question?: { question: string; options?: string[] }
 }
 
 export interface TerminalEventData {

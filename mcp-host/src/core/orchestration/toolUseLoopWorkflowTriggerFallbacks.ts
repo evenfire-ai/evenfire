@@ -48,6 +48,21 @@ export function buildWorkflowTriggerNonRunFallbackResponse(toolResult: ToolResul
   return message || null
 }
 
+/** A missing required field ends the turn with that name. Ambiguous targets are not this result. */
+export function missingWorkflowInputSentence(toolResults: ToolResult[]): string | null {
+  for (const result of toolResults) {
+    if (result.name !== 'workflow_trigger' || result.is_error === true) continue
+    const record = parseToolResultRecord(result)
+    if (!record || record.status !== 'needs_clarification') continue
+    const field = typeof record.field === 'string' ? record.field.trim() : ''
+    if (!field) continue
+    if (Array.isArray(record.targets) && record.targets.length > 0) continue
+    const message = typeof record.message === 'string' ? record.message.trim() : ''
+    return message || `${field} is required.`
+  }
+  return null
+}
+
 export function buildWorkflowTriggerImmediateFallbackResponse(
   toolResults: ToolResult[]
 ): string | null {
@@ -105,6 +120,11 @@ export function buildWorkflowTriggerNonRunFallbackWhenResponseOmitsClarification
   }
 
   if (status === 'needs_clarification') {
+    const field = typeof record.field === 'string' ? record.field.trim() : ''
+    if (field) {
+      if (!normalizedContent.includes(field.toLocaleLowerCase('en-US'))) return fallback
+      return null
+    }
     const targets = Array.isArray(record.targets) ? record.targets : []
     const missingTarget = targets.some(target => {
       const item =

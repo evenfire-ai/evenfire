@@ -15,6 +15,7 @@ interface ProgressStepperProps {
   // A decision handler may resolve to its outcome; `'failed'` (or a rejection)
   // re-enables the same request for a retry (see `ApprovalDecisionSettlement`).
   onApprove?: () => void | Promise<ApprovalDecisionSettlement>
+  onAnswerQuestion?: (answer: { selection?: string; text?: string; status?: 'skipped' }) => void
   onAlwaysApprove?: () => void | Promise<ApprovalDecisionSettlement>
   onShellAction?: (action: ShellAction) => void | Promise<ApprovalDecisionSettlement>
   onDeny?: () => void | Promise<ApprovalDecisionSettlement>
@@ -276,6 +277,7 @@ export function ProgressStepper({
   progress,
   hostRef,
   onApprove,
+  onAnswerQuestion,
   onAlwaysApprove,
   onShellAction,
   onDeny,
@@ -294,6 +296,7 @@ export function ProgressStepper({
   const alwaysApproveScopeId = useId()
   const [connectPending, setConnectPending] = useState(false)
   const [isCancelling, setIsCancelling] = useState(false)
+  const [questionDraft, setQuestionDraft] = useState('')
 
   const handleCancelClick = () => {
     setIsCancelling(true)
@@ -446,6 +449,8 @@ export function ProgressStepper({
     // NOT Approve/Deny: approving would resume with no grant → another 401 → a
     // re-suspension loop (the loop sessionFsm.ts guards against).
     const isConnect = info?.reason === 'connect_required'
+    const isQuestion = info?.reason === 'question_required'
+    const questionOptions = info?.question?.options ?? []
     const connectServer = info?.mcpServerName || 'the connector'
     const canConnect = isConnect && !!onConnect
     const pendingAction = info && deciding?.requestId === info.requestId ? deciding.action : null
@@ -491,12 +496,14 @@ export function ProgressStepper({
               ? `Connect ${connectServer} to continue`
               : isConnect
                 ? 'A connector must be reconnected to continue. Cancel and retry if this persists.'
-                : info
-                  ? `${formatToolApprovalLabel({
-                      displayName: info.displayName,
-                      toolName: info.toolName,
-                    })} requires approval`
-                  : 'Waiting for approval...'}
+                : isQuestion
+                  ? (info?.question?.question ?? 'A choice is needed')
+                  : info
+                    ? `${formatToolApprovalLabel({
+                        displayName: info.displayName,
+                        toolName: info.toolName,
+                      })} requires approval`
+                    : 'Waiting for approval...'}
           </span>
           {onCancel && (
             <IconButton
@@ -515,7 +522,7 @@ export function ProgressStepper({
             </IconButton>
           )}
         </div>
-        {info?.inputPreview && !isConnect && (
+        {info?.inputPreview && !isConnect && !isQuestion && (
           <div data-testid="approval-input-preview" className="stepper-step-output">
             <pre className="stepper-step-output-code">{info.inputPreview.text}</pre>
             {info.inputPreview.truncated && (
@@ -594,10 +601,64 @@ export function ProgressStepper({
             )}
           </div>
         )}
+        {isQuestion && onAnswerQuestion && (
+          <div className="stepper-suspended-actions" data-testid="question-actions">
+            {questionOptions.map(option => (
+              <Button
+                key={option}
+                data-testid={`question-option-${option}`}
+                className="stepper-btn"
+                disabled={approvalPending}
+                onClick={() => onAnswerQuestion({ selection: option })}
+                size="sm"
+                variant="soft"
+              >
+                {option}
+              </Button>
+            ))}
+            <form
+              className="stepper-question-text"
+              onSubmit={event => {
+                event.preventDefault()
+                const text = questionDraft.trim()
+                if (!text) return
+                onAnswerQuestion({ text })
+                setQuestionDraft('')
+              }}
+            >
+              <input
+                data-testid="question-text"
+                aria-label="Your answer"
+                value={questionDraft}
+                onChange={event => setQuestionDraft(event.target.value)}
+              />
+              <Button
+                data-testid="question-send-btn"
+                className="stepper-btn"
+                size="sm"
+                type="submit"
+                variant="soft"
+              >
+                Send
+              </Button>
+            </form>
+            <Button
+              data-testid="question-skip-btn"
+              className="stepper-btn"
+              disabled={approvalPending}
+              onClick={() => onAnswerQuestion({ status: 'skipped' })}
+              size="sm"
+              variant="soft"
+            >
+              Skip
+            </Button>
+          </div>
+        )}
         {info &&
           !canConnect &&
           !isConnect &&
           !showShellCard &&
+          !isQuestion &&
           (onApprove || canAlwaysApprove || onDeny) && (
             <div className="stepper-approval-actions">
               {onApprove && (

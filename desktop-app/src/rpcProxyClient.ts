@@ -1078,6 +1078,44 @@ export class RpcProxyClient {
     return parseApprovalDecisionResponse(response)
   }
 
+  async answerQuestion(
+    rpcToken: string,
+    hostRef: string,
+    taskId: string,
+    toolCallId: string,
+    answer: { selection?: string; text?: string; status?: 'skipped' }
+  ): Promise<ApprovalDecisionResult> {
+    const response = await fetch(
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/questions/answer`),
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${rpcToken}`,
+        },
+        body: JSON.stringify({
+          taskId,
+          toolCallId,
+          ...(answer.status === 'skipped' ? { status: 'skipped' } : {}),
+          ...(answer.status !== 'skipped' && answer.selection
+            ? { selection: answer.selection }
+            : {}),
+          ...(answer.status !== 'skipped' && answer.text ? { text: answer.text } : {}),
+        }),
+        signal: withTimeout(),
+      }
+    )
+    if (!response.ok) {
+      const body = await response.text()
+      throw new ApiError(
+        `Question answer failed (${response.status}): ${boundedErrorExcerpt(body)}`,
+        response.status,
+        body
+      )
+    }
+    return parseApprovalDecisionResponse(response)
+  }
+
   async denyToolCall(
     rpcToken: string,
     hostRef: string,

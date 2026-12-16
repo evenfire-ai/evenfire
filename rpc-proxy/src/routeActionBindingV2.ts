@@ -166,6 +166,18 @@ function candidateForRequest(req: AuthedRequest): {
         },
       }
     }
+    if (method === 'POST' && path === '/rpc/hosts/:hostRef/questions/answer') {
+      const body = record(req.body)
+      return {
+        operationId: 'task.manage',
+        target: {
+          hostRef: host.authorityHostRef,
+          taskId: requiredString(body.taskId),
+          action: 'answer',
+          approvalRequestId: requiredString(body.toolCallId ?? body.requestId),
+        },
+      }
+    }
     if (
       method === 'POST' &&
       (path === '/rpc/hosts/:hostRef/approvals/approve' ||

@@ -51,6 +51,7 @@ export interface TaskPendingApproval {
   // `false` when the host refuses to allowlist this call ("Always approve" is
   // hidden). Absent means allowed.
   alwaysApproveAllowed?: false
+  question?: { question: string; options?: string[] }
   inputPreview?: ApprovalInputPreview
   shellCard?: ShellCardDescriptor
 }

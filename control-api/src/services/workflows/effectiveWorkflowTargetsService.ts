@@ -36,6 +36,7 @@ export type EffectiveWorkflowTriggerResolution =
   | {
       status: 'unique'
       target: PublicEffectiveWorkflowTarget & { userId?: string; teamId?: string }
+      inputContract?: unknown
     }
   | {
       status: 'ambiguous'
@@ -203,7 +204,12 @@ export async function resolveEffectiveWorkflowTriggerTarget(
   if (targets.length === 0) return { status: 'none' }
 
   if (targets.length === 1) {
-    return { status: 'unique', target: internalTarget(targets[0]) }
+    const inputContract = bucket.inputContract
+    return {
+      status: 'unique',
+      target: internalTarget(targets[0]),
+      ...(inputContract && typeof inputContract === 'object' ? { inputContract } : {}),
+    }
   }
 
   return {

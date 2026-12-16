@@ -668,6 +668,13 @@ declare global {
             shellAction?: 'once' | 'command' | 'shell'
           }
         ) => Promise<ApprovalDecisionResult>
+        answerQuestion: (
+          hostRef: string,
+          taskId: string,
+          toolCallId: string,
+          answer: { selection?: string; text?: string; status?: 'skipped' },
+          hostRefs?: string[]
+        ) => Promise<ApprovalDecisionResult>
         denyToolCall: (
           hostRef: string,
           taskId: string,

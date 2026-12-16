@@ -604,6 +604,12 @@ export class TaskTracker implements AgentTaskTracker {
                 reason: sd.reason,
                 mcpServerName: sd.mcpServerName,
                 ...(sd.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false } : {}),
+                ...((sd as { question?: { question: string; options?: string[] } }).question
+                  ? {
+                      question: (sd as { question: { question: string; options?: string[] } })
+                        .question,
+                    }
+                  : {}),
                 inputPreview: readApprovalInputPreview(
                   (sd as { inputPreview?: unknown }).inputPreview
                 ),
