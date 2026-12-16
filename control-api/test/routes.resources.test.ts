@@ -1368,6 +1368,91 @@ describe('routes/resources', () => {
       )
     }
 
+    it('a version-less PUT does not restore a model another writer already removed', async () => {
+      class ModelRacingGateway extends MockGateway {
+        private hostReads = 0
+        override async getResource(
+          plural: Parameters<MockGateway['getResource']>[0],
+          name: Parameters<MockGateway['getResource']>[1],
+          namespace?: string
+        ) {
+          const resource = (await super.getResource(plural, name, namespace)) as {
+            spec?: Record<string, unknown>
+          }
+          if (plural !== 'hosts' || name !== 'agent-model-race') return resource
+          this.hostReads += 1
+          if (this.hostReads !== 1) return resource
+          const seen = { ...resource.spec }
+          resource.spec = { contextRef: 'c1' }
+          return { ...resource, spec: seen }
+        }
+      }
+      const gateway = new ModelRacingGateway('mcp-server')
+      await gateway.createResource(
+        'hosts',
+        {
+          metadata: { name: 'agent-model-race' },
+          spec: { contextRef: 'c1', model: { provider: 'claude', name: 'M' } },
+        },
+        config.hostsNamespace
+      )
+      const app = makeApp(gateway)
+      const res = await request(app)
+        .put('/admin/hosts/agent-model-race')
+        .send({ spec: { contextRef: 'c1', model: { provider: 'claude', name: 'M' } } })
+      expect(res.status).toBe(422)
+      expect(res.body.errors[0].message).toContain('model_not_allowed')
+      expect((await storedHost(gateway, 'agent-model-race')).spec.model).toBeUndefined()
+    })
+
+    async function confirmTelegramChannel(
+      app: express.Express,
+      gateway: MockGateway,
+      hostName: string
+    ) {
+      const channelName = `${hostName}-telegram`
+      await request(app)
+        .post('/admin/communication-channels')
+        .send({ metadata: { name: channelName }, spec: { hostRef: hostName, telegram: [] } })
+        .expect(201)
+      await addTelegramTargetAssociation(
+        gateway as never,
+        {
+          id: `telegram:${channelName}`,
+          medium: 'telegram',
+          agentName: hostName,
+          channelName,
+          channelNamespace: config.communicationChannelsNamespace,
+          botLabel: 'Release bot',
+          botUsername: null,
+          botDeepLink: null,
+          replyOnlyWhenMentioned: false,
+          status: 'ready',
+        },
+        {
+          userId: 'user-1',
+          providerUserId: 'telegram-user-1',
+          providerChannelId: '-1001234567890',
+          providerChannelType: 'group',
+          providerChannelTitle: 'Release room',
+        }
+      )
+    }
+
+    async function seedEmailOnlyChannel(gateway: MockGateway, hostName: string) {
+      await gateway.createResource(
+        'communicationchannels',
+        {
+          metadata: { name: `${hostName}-email` },
+          spec: {
+            hostRef: hostName,
+            email: [{ channelId: 'support-inbox', emails: ['ops@example.com'] }],
+          },
+        },
+        config.communicationChannelsNamespace
+      )
+    }
+
     it('U11 PUT and POST hosts store a more restricting policy and allowModeChange false with their warnings while a Telegram channel is active', async () => {
       const gateway = new MockGateway('mcp-server')
       const app = makeApp(gateway)

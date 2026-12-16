@@ -1156,13 +1156,10 @@ export function createAdminResourcesRouter(
         const hostSpec = body.spec
         // The stored CR lets the write gate tolerate a pre-existing
         // model_not_allowed incoherence this write does not worsen (Pieza D — the
-        // editability trap). Tolerance keeps the ratchet snapshot: for hosts the
-        // ratchet block always ran (its guard is a superset of this one), so
-        // ratchetCurrent is set, or undefined on the 404 path. If it is absent,
-        // tolerance is skipped (fail-closed: the gate behaves exactly as before
-        // this feature). The capping warnings do not use that snapshot. They are
-        // compared under the lock against a fresh read, and the K8s
-        // resourceVersion precondition guards CR-level concurrency.
+        // editability trap). The channel list uses the ratchet snapshot, which
+        // is taken before the lock. Tolerance does not: it uses the spec read
+        // under the lock, so a version-less PUT cannot put back a model another
+        // writer already removed. A missing fresh read skips tolerance.
         const storedHostSpec: Record<string, unknown> | undefined =
           recordValue(ratchetCurrent?.spec) ?? undefined
         let updated: unknown
@@ -1199,7 +1196,7 @@ export function createAdminResourcesRouter(
               channelLookup
             )
             const issue = await validateHostSpec(hostSpec, hostValidationDeps(db), {
-              stored: storedHostSpec,
+              stored: freshSpec,
               hostRef: { namespace: ns, name: req.params.name },
               // Sink for tolerations granted by validation; emitted below ONLY
               // after the CR persists (mini-spec 01), so a secretRef 422 or a K8s
