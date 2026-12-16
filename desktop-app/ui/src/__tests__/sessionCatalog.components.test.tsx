@@ -622,6 +622,52 @@ describe('All sessions table (C10) [comp]', () => {
     expect(paged.rows).toBe(CATALOG_PAGE_LIMIT * (1 + paged.afterScroll))
   })
 
+  it('1874-R3-L2: session 51 of an agent, past the first page, is reached by scrolling the table and opens with its transcript', async () => {
+    const bridge = installShellBridge()
+    installViewport(20)
+    const rowsOfA = sessionsOf(A, 'a', 80, DEC_1)
+    serveCatalog(bridge, [...catalogRowsFor(), ...rowsOfA])
+    // The 51st session of A answers its transcript from the host, through the
+    // real rpc-proxy client.
+    const served = bridge.rpc.loadSessionMessages.getMockImplementation()!
+    bridge.rpc.loadSessionMessages.mockImplementation(
+      (hostRef: string, agent: string, chatId: string) =>
+        chatId === 'a0051'
+          ? serverSessionMessages(agent, chatId, {
+              state: 'idle',
+              totalTurns: 1,
+              turns: [
+                {
+                  number: 1,
+                  user_input: 'question asked in session 51',
+                  started_at: new Date(DEC_1).toISOString(),
+                },
+              ],
+            })
+          : served(hostRef, agent, chatId)
+    )
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+
+    const sidebar = document.getElementById('desktop-sidebar-navigation')!
+    fireEvent.click(within(sidebar).getByRole('button', { name: 'New chat' }))
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'View all' }))
+    await settleTable()
+    expect(tableRows()).not.toContain(`${A}/a0051`)
+
+    scrollTableToEnd()
+    await settleTable()
+    expect(tableRows()[50], 'the 51st row, on the second page').toBe(`${A}/a0051`)
+
+    fireEvent.click(tableRowButton(A, 'a0051'))
+    await settle()
+    expect({
+      chat: recorder.vm?.activeChatId,
+      transcript: await screen.findByText('question asked in session 51'),
+    }).toEqual({ chat: 'a0051', transcript: expect.any(HTMLElement) })
+  })
+
   it('S-87: a 429 on a tail pauses paging; when its window ends the sentinel still on screen pages again, without scrolling', async () => {
     const bridge = installShellBridge()
     // Taller than one page: the sentinel stays on screen under the first 50.
