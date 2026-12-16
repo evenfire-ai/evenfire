@@ -1580,8 +1580,8 @@ const FIRST_RESOLVE_OUTCOME_CASES = FIRST_RESOLVE_OUTCOME_ROWS.flatMap(row =>
 
 describe('V1 first resolve outcome', () => {
   it('covers every V1 first-resolve route and every failure stub', () => {
-    expect(FIRST_RESOLVE_ROWS).toHaveLength(21)
-    expect(FIRST_RESOLVE_OUTCOME_CASES).toHaveLength(22 * FAILURE_STUBS.length)
+    expect(FIRST_RESOLVE_ROWS).toHaveLength(22)
+    expect(FIRST_RESOLVE_OUTCOME_CASES).toHaveLength(23 * FAILURE_STUBS.length)
   })
 
   it.each(FIRST_RESOLVE_OUTCOME_CASES)(

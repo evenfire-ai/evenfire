@@ -1454,6 +1454,9 @@ export class TaskExecutor {
       this.state = 'completed'
       await this.settleGfsRetentionOwner()
       this.deps.onComplete(this.task)
+      // onComplete no longer releases the session. Denial and the approval
+      // timeout still need that release after the durable write.
+      this.deps.onExecutorSettled?.()
       this.resolveCompletion?.()
     }
   }

@@ -10,7 +10,7 @@ import {
   selectionForAskIndex,
 } from '../askUserAction'
 
-const { parsePauseActionValue } = createRequire(import.meta.url)(
+const { parsePauseActionValue } = createRequire(__filename)(
   '../../../packages/external-channel-contracts/index.cjs'
 ) as { parsePauseActionValue: (text: string) => unknown }
 
