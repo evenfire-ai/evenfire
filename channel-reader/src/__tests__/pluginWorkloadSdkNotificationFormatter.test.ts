@@ -32,7 +32,8 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
   })
 
   // Slack reads `<!channel>`, `<@U…>` and `<url|label>` in message text as
-  // live markup, so the Slack text is escaped; the other media keep it as is.
+  // live markup, so the Slack text is escaped; Teams rewrites links at text
+  // level so every destination stays visible; Telegram keeps it as is.
   const markupTitle = '<!channel> deploy'
   const markupBody = 'see <https://example.invalid|docs> & ping <@U123>'
   it.each([
@@ -42,13 +43,32 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
         '&lt;!channel&gt; deploy\nsee &lt;https://example.invalid|docs&gt; &amp; ping &lt;@U123&gt;',
     },
     { medium: 'telegram' as const, expected: `${markupTitle}\n${markupBody}` },
-    { medium: 'teams' as const, expected: `${markupTitle}\n${markupBody}` },
+    {
+      medium: 'teams' as const,
+      expected: `${markupTitle}\nsee docs (https://example.invalid) & ping <@U123>`,
+    },
   ])('renders markup in the title and body for $medium', ({ medium, expected }) => {
     const formatted = formatNotificationDelivery({
       ...delivery({ title: markupTitle, body: markupBody }),
       medium,
     })
     expect(formatted.content).toBe(expected)
+  })
+
+  it('shows the destination of a Markdown link in the body on Teams', () => {
+    const formatted = formatNotificationDelivery({
+      ...delivery({ body: '[docs](https://evil.example/x)' }),
+      medium: 'teams',
+    })
+    expect(formatted.content).toBe('Follow up\ndocs (https://evil.example/x)')
+  })
+
+  it('shows a Teams Markdown link whose label equals its URL once', () => {
+    const formatted = formatNotificationDelivery({
+      ...delivery({ body: '[https://evil.example/x](https://evil.example/x)' }),
+      medium: 'teams',
+    })
+    expect(formatted.content).toBe('Follow up\nhttps://evil.example/x')
   })
 
   it('renders title-only notifications without a trailing newline', () => {
