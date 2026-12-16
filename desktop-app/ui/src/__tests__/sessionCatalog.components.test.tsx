@@ -320,6 +320,8 @@ function moveClockAhead(ms: number) {
 const viewport = {
   rows: 20,
   scrollTop: 0,
+  /** Ms between a layout and the observer's notification; 0 notifies at once. */
+  notifyLag: 0,
   observers: [] as Array<{
     callback: IntersectionObserverCallback
     target: Element
@@ -327,9 +329,10 @@ const viewport = {
   }>,
 }
 
-function installViewport(rows: number) {
+function installViewport(rows: number, { notifyLag = 0 } = {}) {
   viewport.rows = rows
   viewport.scrollTop = 0
+  viewport.notifyLag = notifyLag
   viewport.observers = []
   // A browser lays the table out after every commit, before an IPC answer
   // comes back: the sentinel's visibility follows each change of the rows.
@@ -356,11 +359,25 @@ function installViewport(rows: number) {
 
 const tableRowCount = () => document.querySelectorAll('.all-sessions-row').length
 
-/** Lays the table out: a shorter list pulls the scroll up to its new end. */
+/**
+ * Lays the table out: a shorter list pulls the scroll up to its new end. With a
+ * `notifyLag`, the observer reports the sentinel as a browser does, a frame
+ * after the commit that moved it, so effects of that commit still read the old
+ * visibility.
+ */
 function layOutViewport() {
   const count = tableRowCount()
   viewport.scrollTop = Math.min(viewport.scrollTop, Math.max(0, count + 1 - viewport.rows))
-  const visible = count < viewport.scrollTop + viewport.rows
+  if (viewport.notifyLag > 0) {
+    const timer = setTimeout(notifySentinel, viewport.notifyLag)
+    viewportCleanups.push(() => clearTimeout(timer))
+    return
+  }
+  notifySentinel()
+}
+
+function notifySentinel() {
+  const visible = tableRowCount() < viewport.scrollTop + viewport.rows
   for (const entry of [...viewport.observers]) {
     if (entry.visible === visible) continue
     entry.visible = visible
@@ -549,6 +566,60 @@ describe('All sessions table (C10) [comp]', () => {
     await scrollTableThrough()
 
     expect(tableRows()).toEqual(keysOf(inServerOrder(catalog.filter(row => row.hostRef === A))))
+  })
+
+  /**
+   * The observer reports a frame (16 ms) after the commit that moved the
+   * sentinel, so the effect of an append still reads it on screen and may page
+   * once more. How many more depends on how fast a tail answers.
+   */
+  async function scrollOnceWithLateObserver(tailLatencyMs: number) {
+    const bridge = installShellBridge()
+    installViewport(20, { notifyLag: 16 })
+    const catalog = [...catalogRowsFor(), ...sessionsOf(A, 'a', 400, DEC_1)]
+    serveCatalog(bridge, catalog)
+    const served = bridge.catalog.listSessions.getMockImplementation()!
+    bridge.catalog.listSessions.mockImplementation(async (query: CatalogSessionsQuery = {}) => {
+      if (query.cursor !== undefined) await new Promise(r => setTimeout(r, tailLatencyMs))
+      return served(query)
+    })
+    await bootApp()
+    await openTable(A)
+    const tails = () => catalogCalls(bridge).filter(c => c.feed === `agent:${A}` && c.tail).length
+    expect({ rows: tableRowCount(), tails: tails() }, 'the head, sentinel off screen').toEqual({
+      rows: CATALOG_PAGE_LIMIT,
+      tails: 0,
+    })
+
+    scrollTableToEnd()
+    await settleTable(16)
+    const afterScroll = tails()
+    // With the sentinel reported off screen nothing more is asked.
+    await settleTable(16)
+    return {
+      afterScroll,
+      settled: tails(),
+      rows: tableRowCount(),
+      totalOfA: catalog.filter(row => row.hostRef === A).length,
+    }
+  }
+
+  it('1900-R3-L3: a scroll to the end pages once; a tail slower than a frame adds at most one page before the observer reports', async () => {
+    const paged = await scrollOnceWithLateObserver(40)
+    expect(paged.afterScroll).toBeGreaterThanOrEqual(1)
+    expect(paged.afterScroll, 'the page asked for, and at most one more').toBeLessThanOrEqual(2)
+    expect(paged.settled).toBe(paged.afterScroll)
+    expect(paged.rows).toBe(CATALOG_PAGE_LIMIT * (1 + paged.afterScroll))
+  })
+
+  it('1900-R3-L3: tails that answer within a frame page on only until the observer reports, then stop', async () => {
+    const paged = await scrollOnceWithLateObserver(0)
+    expect(paged.afterScroll).toBeGreaterThanOrEqual(1)
+    expect(paged.settled, 'nothing more once the sentinel is reported off screen').toBe(
+      paged.afterScroll
+    )
+    expect(paged.rows, 'not the whole catalog').toBeLessThan(paged.totalOfA)
+    expect(paged.rows).toBe(CATALOG_PAGE_LIMIT * (1 + paged.afterScroll))
   })
 
   it('S-87: a 429 on a tail pauses paging; when its window ends the sentinel still on screen pages again, without scrolling', async () => {
