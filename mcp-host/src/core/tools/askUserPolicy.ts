@@ -11,6 +11,10 @@ export const ASK_USER_WAIT_MS = 15 * 60 * 1000
 const SECRET =
   /\b(?:bearer\s+\S+|sk-[a-z0-9]|ghp_[a-z0-9]|xox[baprs]-[a-z0-9])|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:password|pwd)\s*[:=]\s*\S{8,}/i
 const INTERNAL_ID = /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\b/i
+// An answer discloses an id only when the term introduces a value at the end.
+// A sentence that merely contains the word does not.
+const DISCLOSED_INTERNAL_ID =
+  /\b(?:namespace|run[\s_-]?id|target[\s_-]?id|approval[\s_-]?id)\s*[:=]?\s+[A-Za-z0-9][\w./:-]*[.!?]?\s*$/i
 
 export type AskUserAnswer =
   | { status: 'answered'; selection: string }
@@ -32,6 +36,11 @@ export function workflowTurnBlocksAskUser(userText: string): boolean {
 
 export function askUserTextRejected(value: string): boolean {
   return SECRET.test(value) || INTERNAL_ID.test(value)
+}
+
+/** A person's reply. A bare mention of "namespace" in a sentence is kept. */
+export function askUserAnswerRejected(value: string): boolean {
+  return SECRET.test(value) || DISCLOSED_INTERNAL_ID.test(value)
 }
 
 export function parseAskUserQuestion(args: Record<string, unknown>): AskUserQuestion | string {
@@ -69,7 +78,7 @@ export function normalizeQuestionAnswer<T extends AskUserAnswer>(
 ): T | { status: 'skipped' } {
   if (answer.status !== 'answered') return answer
   const value = 'text' in answer ? answer.text : 'selection' in answer ? answer.selection : ''
-  if (!askUserTextRejected(value)) return answer
+  if (!askUserAnswerRejected(value)) return answer
   return { status: 'skipped' }
 }
 

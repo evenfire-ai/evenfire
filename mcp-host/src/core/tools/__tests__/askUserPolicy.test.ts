@@ -105,6 +105,12 @@ describe('ask_user policy', () => {
     expect(
       JSON.stringify(normalizeQuestionAnswer({ status: 'answered', text: 'namespace prod' }))
     ).not.toContain('namespace prod')
+    expect(
+      normalizeQuestionAnswer({
+        status: 'answered',
+        text: 'deploy to the staging namespace',
+      })
+    ).toEqual({ status: 'answered', text: 'deploy to the staging namespace' })
     expect(suspensionExpiresAt(1_000, 'question_required', 0)).toBe(1_000 + ASK_USER_WAIT_MS)
     expect(suspensionExpiresAt(1_000, 'approval_required', 0)).toBeUndefined()
   })
