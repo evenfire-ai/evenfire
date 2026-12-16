@@ -765,11 +765,12 @@ The release that adds email linking also deploys `mcp-host` after
 it, and the window in which Slack approval notifications stop are in
 [Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
 
-Each combination of versions below leaves a window until the older service is
-updated. The order above passes only through the third one, and only when the
-reader is from before v0.13.0. The others need a different order or a service
-rolled back on its own; when every service runs v0.13.0 or later, the first one
-is the only one of them that can happen:
+Each combination of versions in the list below leaves a window until the older
+service is updated. Of the list, the order above passes only through the third
+one, and only when the reader is from before v0.13.0. The others need a
+different order or a service rolled back on its own; when every service runs
+v0.13.0 or later, the first and the last are the only ones of them that can
+happen:
 
 - **New reader, `channel-reader` from v0.13.0 or earlier.** That
   `channel-reader` confirms an enrollment, or delivers a workflow result, before
@@ -811,6 +812,27 @@ is the only one of them that can happen:
   manifest sends `app_home_opened`, and that reader answers it with
   `400 invalid_decision_payload`, which Slack retries, until the reader is
   updated.
+- **New reader, control-api from before the release that adds Slack threads**
+  (also when control-api is rolled back on its own while the new reader runs).
+  The reader asks control-api for the bot's state in the message's thread for
+  every message or mention from a person, and that control-api does not answer
+  it. The reader answers Slack with `502 slack_thread_state_missing`, so those
+  messages, `verify` codes included, do not reach the agent; Slack retries the
+  delivery and then stops. The `url_verification` challenge, button clicks and
+  other events do not ask for the thread state and keep working. To roll that
+  release back, roll back the reader first, then control-api.
+
+The order above also passes through the reverse of the last window: a new
+control-api with a reader from before the release that adds Slack threads. That
+reader does not ask for the thread state, so control-api answers it as before,
+without thread work, and records no thread for it.
+
+A message that is only the app's mention opens a thread because the reader asks
+for it: for such a message, control-api opens the thread whenever the reader
+sends `opensThread: true`. So while an earlier reader runs with the new
+control-api, that message opens no thread, as before the release, until the
+reader is updated; a new reader opens it even when control-api is an earlier
+build of the release that adds Slack threads.
 
 A reader from v0.13.0 or earlier answers Slack before `channel-reader` answers
 it. When `channel-reader` refuses a hand-off, that reader logs the refusal and
@@ -844,6 +866,7 @@ you catch a wrong Request URL.
 | `502 slack_auth_test_failed`                                                                     | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack. A bot user id read in the last 10 minutes is reused, so this error can appear up to 10 minutes after a token is revoked, and it stops on the first message after a working token is saved |
 | `500` from the signature check on a message or mention                                           | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `502 slack_bot_user_id_missing`                                                                  | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order))                                                                                                                                                                                                                                                                                                                                                                                          |
+| `502 slack_thread_state_missing`                                                                 | control-api's verify response lacks the bot's thread state: the reader runs the release that adds Slack threads and control-api runs an older one. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. The reader log has `control-api slack target signature verify returned no thread state`. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release, or roll the reader back first (see [Upgrade order](#upgrade-order))                                                                                                                                                                            |
 | `502 channel_ref_missing`                                                                        | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api                                                                                                                                                                                                                                                                               |
 | `502 control_api_target_incomplete`                                                              | As `channel_ref_missing`, for the other field the reader needs from that answer, `hostRef`. The reader log names the missing field; the response body does not                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `401 invalid_provider_signature`                                                                 | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
