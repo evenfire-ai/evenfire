@@ -1668,6 +1668,15 @@ export class ChannelReader {
         ? inboundThreadTs || responseThreadTs || messageTs
         : inboundThreadTs || undefined
 
+    // An edit runs as a new message: its Host `messageId` is the edit identity,
+    // so the Host does not answer it from the original's run. The thread and
+    // the reply anchor above keep the original ts (Slack replies never anchor
+    // on `messageId`, see replyTargetMessageId). The body is not validated, so
+    // only a non-empty string counts as an edit.
+    const editTs =
+      typeof handoff.providerMessageEditTs === 'string' ? handoff.providerMessageEditTs.trim() : ''
+    const messageId = editTs ? `${messageTs}:edited:${editTs}` : messageTs
+
     const timestampMs = Number.parseFloat(messageTs) * 1000
     return {
       channelType: 'slack',
@@ -1675,7 +1684,7 @@ export class ChannelReader {
       sender: handoff.providerUserId,
       content: handoff.content ?? '',
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
-      messageId: messageTs,
+      messageId,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId:
         responseThreadTs ??
@@ -3407,11 +3416,11 @@ export class ChannelReader {
   }
 
   /**
-   * The store key of an entry: the receiving bot's scope and the task id. The
-   * task id alone is not unique across bots: when two of our bots forward one
-   * chat message, mcp-host answers the second delivery with the task id of the
-   * first (mcp-host/src/messageHandler.ts:414-421), and each bot keeps its own
-   * entry for that task.
+   * The store key of an entry: the receiving bot's scope and the task id. When
+   * two of our bots forward one chat message, mcp-host admits each bot's
+   * delivery as its own task (its delivery key names the receiving channel,
+   * mcp-host/src/queue/messageQueue.ts:223-233), so each bot keeps its own
+   * entry under its own task id.
    */
   private pendingApprovalStoreKey(msg: Message, taskId: string): string {
     return JSON.stringify([this.pendingApprovalChannelScope(msg), taskId])

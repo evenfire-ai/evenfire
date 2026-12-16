@@ -20,7 +20,6 @@ import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicat
 import { CONTROL_ROUTES } from '@constants/routes'
 import { apiGet, apiSend } from '@lib/api'
 import type { ChannelType } from '@lib/channelTypes'
-import { hasSlackConfig } from '@lib/communicationChannelEdit'
 import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
@@ -95,7 +94,6 @@ function providerSettings(provider: ChannelProvider, draft: DraftState) {
       slack: [],
       slackSettings: {
         botHandle: draft.slackBotHandle.trim(),
-        replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned,
         replyInThreads: draft.slackReplyInThreads,
       },
     }
@@ -106,7 +104,6 @@ function providerSettings(provider: ChannelProvider, draft: DraftState) {
       appName: draft.teamsAppName.trim(),
       appId: draft.teamsAppId.trim(),
       tenantId: draft.teamsTenantId.trim(),
-      replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned,
     },
   }
 }
@@ -151,12 +148,10 @@ export default function CreateCommunicationChannelPage() {
     accessUserIds: [],
     hostRef: '',
     slackBotHandle: '',
-    slackReplyOnlyWhenMentioned: true,
-    slackReplyInThreads: false,
+    slackReplyInThreads: true,
     teamsAppName: '',
     teamsAppId: '',
     teamsTenantId: '',
-    teamsReplyOnlyWhenMentioned: true,
     telegramBotHandle: '',
     telegramReplyOnlyWhenMentioned: true,
   })
@@ -165,11 +160,6 @@ export default function CreateCommunicationChannelPage() {
 
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeProvider], [activeProvider])
   const teamsBotNameError = teamsAppNameError(draft.teamsAppName)
-  // A channel being created has no conversations and no workspace id yet, so
-  // the Slack App Name alone decides whether it has Slack config.
-  const slackReplyWarning =
-    hasSlackConfig({ ...draft, slack: [], slackWorkspaceId: '' }) &&
-    draft.slackReplyOnlyWhenMentioned !== true
 
   useEffect(() => {
     async function loadHosts() {
@@ -422,7 +412,6 @@ export default function CreateCommunicationChannelPage() {
                     onChange={next => setDraft(current => ({ ...current, ...next }))}
                     onProviderChange={handleProviderChange}
                     saving={saving}
-                    slackReplyWarning={slackReplyWarning}
                     credentials={
                       <ChannelCredentialsPanel
                         ccName={channelName.trim()}
