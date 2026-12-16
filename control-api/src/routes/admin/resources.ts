@@ -610,7 +610,8 @@ export function createAdminResourcesRouter(
   // lock. A list inside the lock can outlive idle_in_transaction_session_timeout:
   // Postgres drops the lock, a concurrent disable can commit, and the Host write
   // would still go out. A failed or timed-out list is the same unchecked warning
-  // as before, and the write runs only while the carrier session is still alive.
+  // as before. SELECT 1 runs immediately before the apiserver call. A create or
+  // replace that is already in flight can still finish after that session ends.
   function approvalCappingWarningsForHost(
     hostSpec: Record<string, unknown>,
     stored: Record<string, unknown> | undefined,
