@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { useReducer } from 'react'
+import { type ComponentProps, useReducer } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { EditorEntryReadOwner } from '../lib/editor/entry'
@@ -11,12 +11,13 @@ const editorMarkdown =
 vi.mock('./GfsMarkdownPreview/GfsMarkdownContent', async importOriginal => {
   const original = await importOriginal<typeof import('./GfsMarkdownPreview/GfsMarkdownContent')>()
   return {
-    GfsMarkdownContent: ({ source }: { source: string }) => {
+    GfsMarkdownContent: (props: ComponentProps<typeof original.GfsMarkdownContent>) => {
+      const { source } = props
       if (source === '# controlled failure') {
         rendererFault.attempts += 1
         throw new Error('controlled renderer failure')
       }
-      return <original.GfsMarkdownContent source={source} />
+      return <original.GfsMarkdownContent {...props} />
     },
   }
 })
@@ -78,11 +79,11 @@ it('renders the current entry Preview, returns to Edit, and removes it on concea
     expect(screen.getByRole('heading', { name: 'private' })).not.toBeNull()
     const editorPreview = screen.getByRole('region', { name: 'Markdown Preview' })
     expect(editorPreview.querySelector('[aria-label="Scrollable Markdown table"]')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Open Mermaid diagram preview' })).toBeNull()
+    expect(screen.queryByRole('img', { name: 'Mermaid diagram' })).toBeNull()
     expect(editorPreview.querySelector('pre > code.language-mermaid')?.textContent).toContain(
       'flowchart LR'
     )
-    expect(screen.queryByRole('button', { name: 'Open Mermaid diagram preview' })).toBeNull()
-    expect(screen.queryByRole('img', { name: 'Mermaid diagram' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     expect(screen.queryByRole('heading', { name: 'private' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
