@@ -956,7 +956,7 @@ describe('Slack bot mention strip: the leading mention only (#1699)', () => {
     ).toMatchObject({ content: 'hello' })
   })
 
-  it('R213 leaves a DM message without strip options to the plain trim', () => {
+  it('R213 leaves a 1:1 DM message to the plain trim', () => {
     expect(
       normalizeSlackEventMessage(slackPayload('message', 'D123', '  a  b '), {
         botUserId: 'UBOTID',
