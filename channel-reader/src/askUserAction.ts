@@ -97,12 +97,17 @@ export function questionTextRejected(value: string): boolean {
 }
 
 /** A credential-shaped reply is skipped and the raw value is not returned. */
-export function questionTypedAnswer(text: string, options: readonly string[]): QuestionReply {
+export function questionTypedAnswer(
+  text: string,
+  options: readonly string[]
+): QuestionReply | null {
   const trimmed = text.trim()
   if (questionTextRejected(trimmed)) return { status: 'skipped' }
   if (/^\d+$/.test(trimmed)) {
     const selection = selectionForAskIndex(Number(trimmed), options)
     if (selection) return { status: 'answered', selection }
+    // A numbered card has no such choice. Free text with no choices keeps the digits.
+    if (options.length > 0) return null
   }
   const exact = options.find(option => option === trimmed)
   if (exact) return { status: 'answered', selection: exact }

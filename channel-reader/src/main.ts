@@ -3575,6 +3575,10 @@ export class ChannelReader {
     const pending = open[0]!
     if (typedReplyNeedsMention(msg) && msg.mentionedTargetBot !== true) return 'handled'
     const answer = questionTypedAnswer(msg.content, pending.options)
+    if (!answer) {
+      await this.sendReply(msg, QUESTION_NOT_APPLIED_LINE)
+      return 'handled'
+    }
     const applied = await this.submitQuestionAnswer(msg, pending, answer)
     if (!applied) await this.sendReply(msg, QUESTION_NOT_APPLIED_LINE)
     return 'handled'
