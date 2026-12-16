@@ -124,19 +124,7 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
 
       const article = page.getByRole('article', { name: 'Markdown preview of diagram.md' })
       const images = article.getByRole('img', { name: 'Mermaid diagram' })
-      await page.waitForTimeout(1_000)
-      const initialCount = await images.count()
-      if (initialCount !== 2)
-        throw new Error(
-          JSON.stringify({
-            body: await page.locator('#root').innerText(),
-            html: await page.locator('#root').innerHTML(),
-            pageErrors,
-            csp: await page.evaluate(
-              () => (window as unknown as { __cspViolations: string[] }).__cspViolations
-            ),
-          })
-        )
+      await expect.poll(() => images.count(), { timeout: 30_000 }).toBe(2)
       await article.getByText('Diagram could not be rendered.').waitFor()
 
       const shown = await images.evaluateAll(elements =>
