@@ -54,6 +54,13 @@ function rowOf(workspaceId: string): HTMLElement {
   return row
 }
 
+/** The identities table: the one whose header names the workspace column. */
+function identitiesTable(): HTMLElement {
+  const table = screen.getByRole('columnheader', { name: 'Workspace' }).closest('table')
+  if (!table) throw new Error('no identities table')
+  return table
+}
+
 function actionsLabel(identity: { medium: string; providerWorkspaceId: string }): string {
   return `Actions for ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`
 }
@@ -79,7 +86,8 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
 
     renderPanel()
 
-    expect(await screen.findByText(SECTION_TITLE)).toBeInTheDocument()
+    expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+    expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
     expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
     for (const identity of [slackIdentity, otherWorkspaceIdentity]) {
       const row = within(rowOf(identity.providerWorkspaceId))
@@ -230,14 +238,42 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     expect(mocks.apiSend).toHaveBeenCalledTimes(1)
   })
 
-  it('renders no identities section when the list has none', async () => {
+  it('keeps the identities table mounted with an empty row when the list has none', async () => {
     mocks.apiGet.mockResolvedValue({ items: [], identities: [] })
 
     renderPanel()
 
-    expect(await screen.findByText('No verified approval DMs yet.')).toBeInTheDocument()
+    expect(await screen.findByText('No identities without a conversation.')).toBeInTheDocument()
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
-    expect(screen.queryByText(SECTION_TITLE)).not.toBeInTheDocument()
+    expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
+    const table = within(identitiesTable())
+    for (const header of ['Medium', 'Workspace', 'Created']) {
+      expect(table.getByRole('columnheader', { name: header })).toBeInTheDocument()
+    }
+    expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
+    expect(table.getAllByRole('row')).toHaveLength(2)
+  })
+
+  it('shows skeleton rows in the identities table while the list loads', async () => {
+    let finishList!: (value: unknown) => void
+    mocks.apiGet.mockReturnValueOnce(new Promise(resolve => (finishList = resolve)))
+
+    renderPanel()
+
+    expect(mocks.apiGet).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
+    const loadingTable = identitiesTable()
+    expect(
+      within(loadingTable).getByRole('columnheader', { name: 'Workspace' })
+    ).toBeInTheDocument()
+    expect(loadingTable.querySelectorAll('.cu-skeleton').length).toBeGreaterThan(0)
+
+    finishList({ items: [], identities: [slackIdentity] })
+
+    expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+    const loadedTable = identitiesTable()
+    expect(loadedTable.querySelectorAll('.cu-skeleton')).toHaveLength(0)
+    expect(within(rowOf(slackIdentity.providerWorkspaceId)).getByText('slack')).toBeInTheDocument()
   })
 })
 
@@ -255,10 +291,17 @@ describe('UserApprovalMediumsPanel list answer', () => {
 
     renderPanel()
 
-    expect(await screen.findByText('Approval DM list answer is incomplete')).toBeInTheDocument()
+    const banner = await screen.findByText('Approval DM list answer is incomplete')
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
     expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
-    expect(screen.queryByText(SECTION_TITLE)).not.toBeInTheDocument()
+    expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
+    expect(
+      banner.compareDocumentPosition(identitiesTable()) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    const table = within(identitiesTable())
+    expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
+    expect(table.queryByRole('button', { name: /identity in workspace/ })).not.toBeInTheDocument()
+    expect(table.getAllByRole('row')).toHaveLength(2)
   })
 })
 

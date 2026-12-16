@@ -170,21 +170,42 @@ export function UserApprovalMediumsPanel({
         onRevoke={accountId => void revoke(accountId)}
       />
 
-      {identities.length > 0 && (
-        <div>
-          <p className="cu-section-title">Identities without a conversation</p>
-          <TableViewport className="cu-table-wrap">
-            <DataTable className="eft-table cu-table">
-              <thead>
+      <div>
+        <p className="cu-section-title">Identities without a conversation</p>
+        <TableViewport className="cu-table-wrap">
+          <DataTable className="eft-table cu-table">
+            <thead>
+              <tr>
+                <th>Medium</th>
+                <th>Workspace</th>
+                <th>Created</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                [1, 2].map(row => (
+                  <tr key={row}>
+                    <td>
+                      <div className="cu-skeleton cu-skeleton--cell" style={{ width: '6rem' }} />
+                    </td>
+                    <td>
+                      <div className="cu-skeleton cu-skeleton--cell" style={{ width: '10rem' }} />
+                    </td>
+                    <td>
+                      <div className="cu-skeleton cu-skeleton--cell" style={{ width: '6rem' }} />
+                    </td>
+                    <td></td>
+                  </tr>
+                ))
+              ) : identities.length === 0 ? (
                 <tr>
-                  <th>Medium</th>
-                  <th>Workspace</th>
-                  <th>Created</th>
-                  <th></th>
+                  <td colSpan={4}>
+                    <div className="cu-empty">No identities without a conversation.</div>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {identities.map(identity => (
+              ) : (
+                identities.map(identity => (
                   <tr key={identity.id}>
                     <td>{identity.medium}</td>
                     <td>{identity.providerWorkspaceId}</td>
@@ -204,12 +225,12 @@ export function UserApprovalMediumsPanel({
                       />
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </DataTable>
-          </TableViewport>
-        </div>
-      )}
+                ))
+              )}
+            </tbody>
+          </DataTable>
+        </TableViewport>
+      </div>
       {confirmDialog}
     </div>
   )
