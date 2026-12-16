@@ -563,11 +563,87 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
         expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
         expected.push([row, messageEventId(message), [content]])
       }
+
+      // R22.12, R22.13, R22.15: an edit, a forward and a file, each as its `message` and
+      // its `app_mention` copy in a channel.
+      const share = {
+        is_share: true,
+        author_name: 'fixture-author',
+        author_id: 'U0PERSON001',
+        text: 'the forwarded text',
+      }
+      const file = { id: 'F0FIXTURE01', name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }
+      const builtCopies: ReadonlyArray<
+        readonly [
+          row: string,
+          message: Record<string, unknown>,
+          appMention: Record<string, unknown>,
+          content: string,
+        ]
+      > = (() => {
+        const edit = (() => {
+          const ts = nextTs()
+          const editedTs = nextTs()
+          const message = slackHumanEvent({ eventType: 'message', text: `${bot}status`, ts })
+          const original = message.event as Record<string, unknown>
+          message.event = {
+            type: 'message',
+            subtype: 'message_changed',
+            hidden: true,
+            channel: original.channel,
+            ts: editedTs,
+            event_ts: editedTs,
+            message: { ...original, edited: { user: original.user, ts: editedTs } },
+            previous_message: { ...original, text: `${bot} before the edit` },
+          }
+          const appMention = slackHumanEvent({ eventType: 'app_mention', text: `${bot}status`, ts })
+          ;(appMention.event as Record<string, unknown>).edited = {
+            user: original.user,
+            ts: editedTs,
+          }
+          return [message, appMention] as const
+        })()
+        const withEventFields = (extra: Record<string, unknown>, text: string) => {
+          const ts = nextTs()
+          return (['message', 'app_mention'] as const).map(eventType => {
+            const event = slackHumanEvent({ eventType, text, ts })
+            Object.assign(event.event as Record<string, unknown>, extra)
+            return event
+          })
+        }
+        const [shareMessage, shareAppMention] = withEventFields(
+          { attachments: [share] },
+          `${bot}, please check`
+        )
+        const [fileMessage, fileAppMention] = withEventFields(
+          { subtype: 'file_share', files: [file] },
+          bot
+        )
+        return [
+          ['R22.12', edit[0], edit[1], 'status'],
+          [
+            'R22.13',
+            shareMessage!,
+            shareAppMention!,
+            ', please check\n\nForwarded message from fixture-author (U0PERSON001):\nthe forwarded text',
+          ],
+          ['R22.15', fileMessage!, fileAppMention!, ''],
+        ]
+      })()
+      for (const [row, message, appMention, content] of builtCopies) {
+        expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
+        expect(await joint.deliver(target.targetId, appMention)).toEqual(ACCEPTED)
+        const ids = joint.received.slice(-2).map(item => item.request.providerEventId)
+        expect(ids[0]).toBe(ids[1])
+        expected.push([row, ids[0]!, [content, content]])
+      }
       await joint.channelReader.flushConversationQueues()
 
       // Liveness witness: two hand-offs per channel row and one per 1:1 DM row reached
       // channel-reader.
-      expect(joint.received).toHaveLength(bothCopies.length * 2 + oneCopy.length)
+      expect(joint.received).toHaveLength(
+        (bothCopies.length + builtCopies.length) * 2 + oneCopy.length
+      )
       expect(expected.map(([row, id]) => [row, contentOf(id)])).toEqual(
         expected.map(([row, , contents]) => [row, contents])
       )
