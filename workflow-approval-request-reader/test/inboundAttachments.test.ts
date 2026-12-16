@@ -1436,6 +1436,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerReplyToMessageId: 'root-post-1',
         providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:root-post-1',
         providerMessageId: 'root-post-1',
+        providerSourceMessageId: 'root-post-1',
       })
       // A reply whose conversation id carries the suffix: the root comes from it.
       expect(bodyOf('reply-1')).toEqual({
@@ -1446,6 +1447,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerReplyToMessageId: 'root-post-1',
         providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:reply-1',
         providerMessageId: 'reply-1',
+        providerSourceMessageId: 'reply-1',
       })
       // A reply without the suffix: its thread root is its own id, not replyToId,
       // as channel-reader's session thread rule requires ("NEVER
@@ -1458,6 +1460,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerReplyToMessageId: 'root-post-1',
         providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:reply-2',
         providerMessageId: 'reply-2',
+        providerSourceMessageId: 'reply-2',
       })
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
