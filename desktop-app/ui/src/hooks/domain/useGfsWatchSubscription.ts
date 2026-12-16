@@ -16,6 +16,7 @@ export interface GfsWatchSubscriptionOptions {
    */
   sessionKey: string
   onEvent: (event: GfsWatchEvent) => void
+  onApplicableSessionExpired?: () => void
 }
 
 const signatureOf = (keys: readonly string[], userId: string | null) =>
@@ -31,9 +32,20 @@ export function useGfsWatchSubscription({
   userId,
   sessionKey,
   onEvent,
+  onApplicableSessionExpired,
 }: GfsWatchSubscriptionOptions): void {
+  const onApplicableExpiryRef = useRef(onApplicableSessionExpired)
+  onApplicableExpiryRef.current = onApplicableSessionExpired
   const onEventRef = useRef(onEvent)
   onEventRef.current = onEvent
+  const notifyApplicableExpiry = () => {
+    try {
+      onApplicableExpiryRef.current?.()
+    } catch (error) {
+      // Report editor notification failures without changing watch subscription bookkeeping.
+      globalThis.reportError(error)
+    }
+  }
   const desiredRef = useRef({ keys, userId })
   desiredRef.current = { keys, userId }
   const handleRef = useRef<GfsWatchHandle | null>(null)
@@ -55,6 +67,7 @@ export function useGfsWatchSubscription({
       .setSubscriptions({ keys: [...desired.keys], userId: desired.userId })
       .then(result => {
         if (result.sessionExpired && handleRef.current === handle) {
+          notifyApplicableExpiry()
           onEventRef.current({ type: 'sessionExpired' })
         }
       })
@@ -79,10 +92,18 @@ export function useGfsWatchSubscription({
     mountedRef.current = true
     const initial = desiredRef.current
     bridge
-      .open(event => onEventRef.current(event), {
-        keys: [...initial.keys],
-        userId: initial.userId,
-      })
+      .open(
+        event => {
+          if (event.type === 'sessionExpired' && !disposed) {
+            notifyApplicableExpiry()
+            onEventRef.current(event)
+          } else onEventRef.current(event)
+        },
+        {
+          keys: [...initial.keys],
+          userId: initial.userId,
+        }
+      )
       .then(handle => {
         if (disposed) {
           // A registration that outlived its mount (StrictMode's extra cleanup)
@@ -100,7 +121,10 @@ export function useGfsWatchSubscription({
         }
         handleRef.current = handle
         lastSentRef.current = signatureOf(initial.keys, initial.userId)
-        if (handle.sessionExpired) onEventRef.current({ type: 'sessionExpired' })
+        if (handle.sessionExpired) {
+          notifyApplicableExpiry()
+          onEventRef.current({ type: 'sessionExpired' })
+        }
         // State that changed while the registration was in flight.
         scheduleRef.current()
       })

@@ -79,53 +79,83 @@ export function useNavigationController() {
     return initial
   })
   const workspaceTabsRef = useRef(workspaceTabs)
-  const setWorkspaceTabs = useCallback((action: SetStateAction<WorkspaceTabsState>) => {
-    const current = workspaceTabsRef.current
-    const proposed = typeof action === 'function' ? action(current) : action
-    const next = refreshRetiredBlankDraftOwners(proposed, isComposerDraftOwnerRetired)
-    if (next === current) return
-    if (next.activeTabId !== current.activeTabId) {
-      const previousBlankOwners = new Set(
-        current.tabs.flatMap(tab =>
-          tab.kind === 'chat' && tab.chat?.chatId == null && tab.draftOwnerId
+  const workspaceTabsCommitRef = useRef(0)
+  const getWorkspaceTabsSnapshot = useCallback(() => workspaceTabsRef.current, [])
+  /**
+   * The single tab-store commit: every writer refreshes retired blank owners and
+   * keeps the composer owner registry in step with the committed tabs.
+   */
+  const commitWorkspaceTabs = useCallback(
+    (current: WorkspaceTabsState, proposed: WorkspaceTabsState): WorkspaceTabsState => {
+      const next = refreshRetiredBlankDraftOwners(proposed, isComposerDraftOwnerRetired)
+      if (next === current) return current
+      workspaceTabsCommitRef.current += 1
+      if (next.activeTabId !== current.activeTabId) {
+        const previousBlankOwners = new Set(
+          current.tabs.flatMap(tab =>
+            tab.kind === 'chat' && tab.chat?.chatId == null && tab.draftOwnerId
+              ? [tab.draftOwnerId]
+              : []
+          )
+        )
+        const promotedOwners = next.tabs.flatMap(tab =>
+          tab.kind === 'chat' &&
+          tab.chat?.chatId &&
+          tab.draftOwnerId &&
+          previousBlankOwners.has(tab.draftOwnerId)
             ? [tab.draftOwnerId]
             : []
         )
-      )
-      const promotedOwners = next.tabs.flatMap(tab =>
-        tab.kind === 'chat' &&
-        tab.chat?.chatId &&
-        tab.draftOwnerId &&
-        previousBlankOwners.has(tab.draftOwnerId)
+        endAllComposerDraftHandoffs(promotedOwners)
+      }
+      const blankOwners = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
           ? [tab.draftOwnerId]
           : []
       )
-      endAllComposerDraftHandoffs(promotedOwners)
-    }
-    const blankOwners = next.tabs.flatMap(tab =>
-      tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
-        ? [tab.draftOwnerId]
-        : []
-    )
-    const savedBindings = next.tabs.flatMap(tab =>
-      tab.kind === 'chat' && tab.chat?.chatId && tab.draftOwnerId
-        ? [{ ownerId: tab.draftOwnerId, chatId: tab.chat.chatId }]
-        : []
-    )
-    syncComposerDraftOwners(
-      blankOwners,
-      savedBindings,
-      new Map(
-        next.tabs.flatMap(tab =>
-          tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
-            ? [[tab.draftOwnerId, tab.chat?.agentRef ?? null] as const]
-            : []
+      const savedBindings = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' && tab.chat?.chatId && tab.draftOwnerId
+          ? [{ ownerId: tab.draftOwnerId, chatId: tab.chat.chatId }]
+          : []
+      )
+      syncComposerDraftOwners(
+        blankOwners,
+        savedBindings,
+        new Map(
+          next.tabs.flatMap(tab =>
+            tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
+              ? [[tab.draftOwnerId, tab.chat?.agentRef ?? null] as const]
+              : []
+          )
         )
       )
-    )
-    workspaceTabsRef.current = next
-    setWorkspaceTabsState(next)
-  }, [])
+      workspaceTabsRef.current = next
+      setWorkspaceTabsState(next)
+      return next
+    },
+    []
+  )
+  const setWorkspaceTabs = useCallback(
+    (action: SetStateAction<WorkspaceTabsState>) => {
+      const current = workspaceTabsRef.current
+      commitWorkspaceTabs(current, typeof action === 'function' ? action(current) : action)
+    },
+    [commitWorkspaceTabs]
+  )
+  /** Commit only if no nested writer committed while the updater was running. */
+  const transitionWorkspaceTabs = useCallback(
+    (action: SetStateAction<WorkspaceTabsState>) => {
+      const before = workspaceTabsRef.current
+      const revision = workspaceTabsCommitRef.current
+      const proposed = typeof action === 'function' ? action(before) : action
+      if (revision !== workspaceTabsCommitRef.current) {
+        return { kind: 'superseded' as const, before, after: workspaceTabsRef.current }
+      }
+      const after = proposed === before ? before : commitWorkspaceTabs(before, proposed)
+      return { kind: 'committed' as const, before, after }
+    },
+    [commitWorkspaceTabs]
+  )
   const [navigationIntentSequence, setNavigationIntentSequence] = useState(0)
   const navigationIntentSequenceRef = useRef(0)
   const userNavigationGenerationRef = useRef<number | null>(null)
@@ -686,6 +716,8 @@ export function useNavigationController() {
     // Universal tab store.
     workspaceTabs,
     setWorkspaceTabs,
+    getWorkspaceTabsSnapshot,
+    transitionWorkspaceTabs,
     navigationIntentSequence,
     beginUserNavigationIntent,
     isNavigationIntentCurrent,
