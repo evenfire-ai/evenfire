@@ -669,6 +669,106 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     }
   })
 
+  it.each([
+    ['while the limiter counts in PostgreSQL', false],
+    ['while the limiter counts in memory', true],
+  ] as const)("keeps each Host's code-confirm limit separate %s", async (_label, inMemory) => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+    failLimiterStatements = inMemory
+    try {
+      // A code that is not six digits is answered 400 once the Host limiter
+      // admits the request, and 429 when it refuses it.
+      const first: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 4; call += 1) {
+        first.push(
+          await confirmThrough(limitedApp, [HOST], confirmBody('slack', 'U0SENDER1', 'abc'))
+        )
+      }
+      expect(first.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+      expect(first[0]!.body).toEqual({ ok: false, error: 'invalid_nonce' })
+      // Witness: the first Host's confirm limiter ran and refused.
+      expect(first[3]!.body).toMatchObject({ code: 'rate_limited' })
+
+      // Another Host in the same window still has its whole confirm limit.
+      const other: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 3; call += 1) {
+        other.push(
+          await confirmThrough(limitedApp, [OTHER_HOST], confirmBody('slack', 'U0SENDER1', 'abc'))
+        )
+      }
+      expect(other.map(answer => answer.status)).toEqual([400, 400, 400])
+      expect(other[0]!.body).toEqual({ ok: false, error: 'invalid_nonce' })
+    } finally {
+      failLimiterStatements = false
+    }
+
+    if (inMemory) {
+      // Witness: the limiter tried PostgreSQL before it counted in memory.
+      expect(statements.some(text => text.includes('rate_limit_buckets'))).toBe(true)
+      expect(await counterOf(`code-confirm-host:${HOST}`)).toBeNull()
+    } else {
+      expect(await counterOf(`code-confirm-host:${HOST}`)).toBe(4)
+      expect(await counterOf(`code-confirm-host:${OTHER_HOST}`)).toBe(3)
+    }
+  })
+
+  it('counts the deliveries claim and the pending resolve of a Host against its resolve limit, not its code-confirm limit', async () => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+
+    // A claim without a medium and a pending resolve without a provider
+    // identity are answered 400 once the Host limiter admits them, and 429
+    // when it refuses them.
+    async function claimThrough(host: string) {
+      const res = await request(limitedApp)
+        .get('/workflow-approval-notifications/deliveries')
+        .set('Authorization', `Bearer ${controlToken([host])}`)
+      return { status: res.status, body: res.body as Record<string, unknown> }
+    }
+    async function pendingResolveThrough(host: string) {
+      const res = await request(limitedApp)
+        .post('/workflow-approvals/pending/resolve')
+        .set('Authorization', `Bearer ${controlToken([host])}`)
+        .send({})
+      return { status: res.status, body: res.body as Record<string, unknown> }
+    }
+
+    // The resolve route fills the first Host's resolve limit.
+    expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+    // Witness: the resolve limit of the first Host is reached.
+    expect(await resolveStatuses(limitedApp, 1)).toEqual([429])
+    const claimRefused = await claimThrough(HOST)
+    expect(claimRefused.status).toBe(429)
+    expect(claimRefused.body).toMatchObject({ code: 'rate_limited' })
+    const pendingRefused = await pendingResolveThrough(HOST)
+    expect(pendingRefused.status).toBe(429)
+    expect(pendingRefused.body).toMatchObject({ code: 'rate_limited' })
+
+    // The code confirms of another Host fill only its code-confirm limit.
+    const confirms: number[] = []
+    for (let call = 0; call < 4; call += 1) {
+      confirms.push(
+        (await confirmThrough(limitedApp, [OTHER_HOST], confirmBody('slack', 'U0SENDER1', 'abc')))
+          .status
+      )
+    }
+    // Witness: the other Host's confirm limiter ran and refused.
+    expect(confirms).toEqual([400, 400, 400, 429])
+    const claimAdmitted = await claimThrough(OTHER_HOST)
+    expect(claimAdmitted.status).not.toBe(429)
+    expect(claimAdmitted).toEqual({
+      status: 400,
+      body: { error: 'unsupported_notification_medium' },
+    })
+    const pendingAdmitted = await pendingResolveThrough(OTHER_HOST)
+    expect(pendingAdmitted.status).not.toBe(429)
+    expect(pendingAdmitted).toEqual({
+      status: 400,
+      body: { error: 'providerIdentity is required' },
+    })
+  })
+
   it('counts one sender across two control-api replicas in one row', async () => {
     pinToWindowStart()
     const session = await createSession('slack')
