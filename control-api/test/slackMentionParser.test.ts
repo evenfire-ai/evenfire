@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { slackPersonMessage } from '../src/services/slackEventFields.js'
-import { slackMentionedUserIds, slackTextMentionsUser } from '../src/services/slackMentionParser.js'
+import { scanSlackMentions } from '../src/services/slackMentionParser.js'
 
 // C6 S15 (control-api half) for X7, and the control-api edit accessor (X12).
+// PR07 fix round 1, C6 S1 (control-api half): the table runs through the
+// production scan, `scanSlackMentions`.
 
 /**
- * The one table of Slack mention cases (C6 S15). The reader's
- * `test/slackMention.table.test.ts` runs the same file against its parser, so
- * both parsers give the same verdict per case: the mentioned ids and whether
- * the bot is mentioned. The leading-mention columns are the reader's only.
+ * The one table of Slack mention cases (C6 S15, fix round 1 S1). The reader's
+ * `test/slackMention.table.test.ts` runs the same file against its own copy of
+ * `scanSlackMentions`, so both copies give the same verdict per case: the
+ * mentioned ids and whether the bot is mentioned. The leading-mention columns
+ * are the reader's only.
  */
 type SlackMentionCase = {
   name: string
@@ -24,18 +27,47 @@ const SLACK_MENTION_CASES = JSON.parse(
   readFileSync(new URL('../../tests/contracts/slack-mention-cases.json', import.meta.url), 'utf8')
 ) as SlackMentionCase[]
 
-describe('control-api Slack mention parser (X7, S15 table)', () => {
-  it('runs a non-empty table', () => {
+describe('control-api Slack mention parser (X7, S15 table; S1 shared mention table)', () => {
+  it('runs a non-empty table with the bot mentioned in some cases and not in others', () => {
     expect(SLACK_MENTION_CASES.length).toBeGreaterThan(0)
+    expect(SLACK_MENTION_CASES.some(c => c.mentionsBot)).toBe(true)
+    expect(SLACK_MENTION_CASES.some(c => !c.mentionsBot)).toBe(true)
   })
 
   it.each(SLACK_MENTION_CASES.map(c => [`${c.rows.join(',')} ${c.name}`, c] as const))(
     '%s',
     (_title, testCase) => {
-      expect(slackMentionedUserIds(testCase.text)).toEqual(testCase.mentionedUserIds)
-      expect(slackTextMentionsUser(testCase.text, testCase.botUserId)).toBe(testCase.mentionsBot)
+      expect(scanSlackMentions(testCase.text, null, 1000).otherIds).toEqual(
+        testCase.mentionedUserIds
+      )
+      expect(scanSlackMentions(testCase.text, testCase.botUserId, 1000).ownMentioned).toBe(
+        testCase.mentionsBot
+      )
     }
   )
+})
+
+describe('scanSlackMentions limit and early stop (X1, X3)', () => {
+  const ids = Array.from({ length: 5 }, (_, i) => `U0PEER0000${i}`)
+
+  it('keeps the first otherIdLimit distinct ids, in order of first appearance', () => {
+    const text = ids.map(id => `<@${id}> <@${id}|again>`).join(' ')
+    expect(scanSlackMentions(text, null, 1000).otherIds).toEqual(ids)
+    expect(scanSlackMentions(text, null, 3).otherIds).toEqual(ids.slice(0, 3))
+  })
+
+  it('still finds the own id after the limit is reached', () => {
+    const text = `${ids.map(id => `<@${id}>`).join(' ')} <@U0BOTA00001>`
+    expect(scanSlackMentions(text, 'U0BOTA00001', 2)).toEqual({
+      ownMentioned: true,
+      otherIds: ids.slice(0, 2),
+    })
+    // Liveness: without the own mention the same scan answers false.
+    expect(scanSlackMentions(text.replace('<@U0BOTA00001>', ''), 'U0BOTA00001', 2)).toEqual({
+      ownMentioned: false,
+      otherIds: ids.slice(0, 2),
+    })
+  })
 })
 
 const BOT_A = 'U0BOTA00001'
@@ -97,7 +129,6 @@ describe('control-api Slack edit accessor (X12)', () => {
       threadRootId: THREAD_TS,
       inThread: true,
       firstPostAuthor: BOT_A,
-      isEdit: true,
     })
   })
 

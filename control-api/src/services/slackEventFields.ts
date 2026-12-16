@@ -93,7 +93,6 @@ export type SlackPersonMessage = {
    * else `root.user`. Empty at top level, and in a thread when neither is set.
    */
   firstPostAuthor: string
-  isEdit: boolean
 }
 
 /**
@@ -123,6 +122,5 @@ export function slackPersonMessage(payload: unknown): SlackPersonMessage | null 
     threadRootId: inThread ? fields.threadTs : fields.ts,
     inThread,
     firstPostAuthor: inThread ? fields.parentUserId || fields.rootUser : '',
-    isEdit,
   }
 }

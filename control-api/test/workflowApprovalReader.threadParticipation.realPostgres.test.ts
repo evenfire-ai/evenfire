@@ -33,6 +33,8 @@ import './realPostgres.requirement.ts'
 const routeTestState = vi.hoisted(() => ({
   databasePool: null as unknown,
   statements: [] as string[],
+  /** A participation statement kind (`UPDATE`, ...) that fails after it is recorded. */
+  failStatement: null as string | null,
 }))
 
 vi.mock('../src/db.js', async importOriginal => {
@@ -52,7 +54,11 @@ vi.mock('../src/db.js', async importOriginal => {
               typeof text === 'string' &&
               text.includes('communication_channel_thread_participation')
             ) {
-              routeTestState.statements.push(text.trim().split(/\s+/)[0].toUpperCase())
+              const statement = text.trim().split(/\s+/)[0].toUpperCase()
+              routeTestState.statements.push(statement)
+              if (routeTestState.failStatement === statement) {
+                return Promise.reject(new Error('fixture_statement_failure'))
+              }
             }
             return value.call(target, text, ...rest)
           }
@@ -117,6 +123,7 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
 
   beforeEach(async () => {
     routeTestState.databasePool = pool
+    routeTestState.failStatement = null
     fake.reset()
     gateway = new MockGateway('channels')
     app = createApp(gateway as never)
@@ -180,17 +187,62 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
     })
 
-    it('false with only A mentioned: the reader value stands, read only, none', async () => {
+    // Fix round 1, S16 (X14): the reader now sends `true` for a bare mention, so
+    // `false` with A as the only id comes only from a command such as
+    // `<@A> /approve`. The route keeps the reader's value: no row, and the
+    // answer is the stored state.
+    it('false for a command naming only A: no row, the answer is the stored state (S16)', async () => {
       const root = nextTs()
-      const { response, statements } = await verify(
+      const command = await verify(
         appA,
-        slackMessage({ ts: root, text: `<@${BOT_A}> hello` }),
+        slackMessage({ ts: root, text: `<@${BOT_A}> /approve` }),
         false
       )
-      expect(response.status).toBe(200)
-      expect(response.body.threadState).toBe('none')
-      expect(statements).toEqual(['SELECT'])
+      expect(command.response.status).toBe(200)
+      expect(command.response.body.threadState).toBe('none')
+      expect(command.statements).toEqual(['SELECT'])
       expect(await rows(root)).toEqual([])
+
+      // Witness: in the same thread, `<@A> hi` with `true` inserts A's row, and the
+      // next command reads that row back without inserting.
+      const opened = await verify(appA, reply(root, `<@${BOT_A}> hi`, PERSON), true)
+      expect(opened.response.body.threadState).toBe('sole')
+      expect(opened.statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+
+      const again = await verify(appA, reply(root, `<@${BOT_A}> /approve`, PERSON), false)
+      expect(again.response.status).toBe(200)
+      expect(again.response.body.threadState).toBe('sole')
+      expect(again.statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+    })
+
+    // Fix round 1, S16 (G1 round 3): a command that names one other id keeps R's
+    // result. Under a root A posted, A's row is inserted (the one other id reads
+    // `false` as `true`, and A wrote the first post); at top level nothing
+    // addresses A, so there is no row.
+    it('false for `<@X> verify 123456`: a row under a root A posted, none at top level (S16)', async () => {
+      const root = nextTs()
+      const underBotRoot = await verify(
+        appA,
+        reply(root, `<@${PERSON}> verify 123456`, BOT_A),
+        false
+      )
+      expect(underBotRoot.response.status).toBe(200)
+      expect(underBotRoot.response.body.threadState).toBe('sole')
+      expect(underBotRoot.statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+
+      const top = nextTs()
+      const atTopLevel = await verify(
+        appA,
+        slackMessage({ ts: top, text: `<@${PERSON}> verify 123456` }),
+        false
+      )
+      expect(atTopLevel.response.status).toBe(200)
+      expect(atTopLevel.response.body.threadState).toBe('none')
+      expect(atTopLevel.statements).toEqual(['SELECT'])
+      expect(await rows(top)).toEqual([])
     })
 
     it('absent: the base answer and no statement', async () => {
@@ -553,6 +605,183 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
       expect(shared.response.body.threadState).toBe('shared')
       expect(shared.statements).toEqual(['SELECT'])
       expect(fake.usersInfoCalls()).toHaveLength(1)
+    })
+  })
+
+  /**
+   * `count` distinct synthetic person ids, each registered with A's token as
+   * "not a bot", so an unexpected `users.info` call is answered and counted.
+   */
+  function people(tag: string, count: number): string[] {
+    const ids = Array.from(
+      { length: count },
+      (_, i) => `U0P${tag}${String(i + 1).padStart(4, '0')}`
+    )
+    for (const id of ids) fake.user(appA.token, id, { kind: 'user', isBot: false })
+    return ids
+  }
+
+  function naming(ids: string[]): string {
+    return `${ids.map(id => `<@${id}>`).join(' ')} please look`
+  }
+
+  function usersInfoCallsFor(ids: string[]): number {
+    const wanted = new Set(ids)
+    return fake.usersInfoCalls().filter(call => call.user !== null && wanted.has(call.user)).length
+  }
+
+  describe('more than 50 other ids (X3, S5)', () => {
+    it('R15: 51 other ids in a sole thread share it with no users.info call', async () => {
+      const many = [...people('A', 50), BOT_B]
+      const root = await soleThread()
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      const { response, statements } = await verify(appA, reply(root, naming(many), PERSON), true)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('shared')
+      expect(statements).toEqual(['SELECT', 'UPDATE'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(usersInfoCallsFor(many)).toBe(0)
+      // Witness: the same fake answers a 2-id message in another sole thread twice.
+      const few = people('B', 2)
+      const otherRoot = await soleThread()
+      const control = await verify(appA, reply(otherRoot, naming(few), PERSON), true)
+      expect(control.response.body.threadState).toBe('sole')
+      expect(usersInfoCallsFor(few)).toBe(2)
+    })
+
+    it('R65: 51 other ids, none a bot, still share the thread with no call', async () => {
+      const many = people('C', 51)
+      const root = await soleThread()
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      const { response } = await verify(appA, reply(root, naming(many), PERSON), true)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('shared')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(usersInfoCallsFor(many)).toBe(0)
+      // Witness: 2 of the same ids in another sole thread are asked, and are not bots.
+      const otherRoot = await soleThread()
+      const control = await verify(appA, reply(otherRoot, naming(many.slice(0, 2)), PERSON), true)
+      expect(control.response.body.threadState).toBe('sole')
+      expect(usersInfoCallsFor(many)).toBe(2)
+    })
+
+    it('R66: 51 other ids with a failing users.info answer 200 shared, not 502', async () => {
+      const many = people('D', 51)
+      fake.user(appA.token, many[0]!, { kind: 'status', status: 500 })
+      const root = await soleThread()
+      const { response } = await verify(appA, reply(root, naming(many), PERSON), true)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('shared')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(usersInfoCallsFor(many)).toBe(0)
+      // Witness: the same failing fake gives 502 for a 2-id message in another sole thread.
+      const otherRoot = await soleThread()
+      const control = await verify(appA, reply(otherRoot, naming(many.slice(0, 2)), PERSON), true)
+      expect(control.response.status).toBe(502)
+      expect(control.response.body).toEqual({
+        error: 'slack_users_info_failed',
+        providerError: 'http_500',
+      })
+      expect(usersInfoCallsFor(many)).toBe(2)
+    })
+
+    it('R16: with state none or shared there is no update and no call', async () => {
+      const many = people('E', 51)
+      const noneRoot = nextTs()
+      const none = await verify(appA, reply(noneRoot, naming(many), PERSON), true)
+      expect(none.response.status).toBe(200)
+      expect(none.response.body.threadState).toBe('none')
+      // Witness: the state was read once; no insert, no update.
+      expect(none.statements).toEqual(['SELECT'])
+      expect(await rows(noneRoot)).toEqual([])
+
+      const sharedRoot = await soleThread()
+      const sharing = await verify(appA, reply(sharedRoot, `<@${BOT_B}> hi`, PERSON), true)
+      expect(sharing.response.body.threadState).toBe('shared')
+      const shared = await verify(appA, reply(sharedRoot, naming(many), PERSON), true)
+      expect(shared.response.status).toBe(200)
+      expect(shared.response.body.threadState).toBe('shared')
+      expect(shared.statements).toEqual(['SELECT'])
+      expect(usersInfoCallsFor(many)).toBe(0)
+    })
+
+    it("R17: 51 other ids and A's own mention last insert A's row, then share it", async () => {
+      const many = people('F', 51)
+      const root = nextTs()
+      const { response, statements } = await verify(
+        appA,
+        slackMessage({ ts: root, text: `${naming(many)} <@${BOT_A}>` }),
+        true
+      )
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('shared')
+      expect(statements).toEqual(['INSERT', 'SELECT', 'UPDATE'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(usersInfoCallsFor(many)).toBe(0)
+    })
+
+    it('R21: 51 other ids and a failed update is 502 and the row stays sole', async () => {
+      const many = people('G', 51)
+      const root = await soleThread()
+      routeTestState.failStatement = 'UPDATE'
+      const { response, statements } = await verify(appA, reply(root, naming(many), PERSON), true)
+      routeTestState.failStatement = null
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error: 'slack_thread_participation_failed' })
+      // Witness: the update was attempted.
+      expect(statements).toEqual(['SELECT', 'UPDATE'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(usersInfoCallsFor(many)).toBe(0)
+    })
+  })
+
+  describe('50 or fewer other ids (X3, S6)', () => {
+    it('R13, R12: 50 other ids are each asked; none a bot stays sole, one bot shares', async () => {
+      const fifty = people('H', 50)
+      const root = await soleThread()
+      const { response, statements } = await verify(appA, reply(root, naming(fifty), PERSON), true)
+      expect(response.body.threadState).toBe('sole')
+      expect(statements).toEqual(['SELECT'])
+      expect(usersInfoCallsFor(fifty)).toBe(50)
+
+      const withBot = [...people('I', 49), BOT_B]
+      const botRoot = await soleThread()
+      const named = await verify(appA, reply(botRoot, naming(withBot), PERSON), true)
+      expect(named.response.body.threadState).toBe('shared')
+      expect(named.statements).toEqual(['SELECT', 'UPDATE'])
+      expect(usersInfoCallsFor(withBot)).toBe(50)
+      expect(await rows(botRoot)).toEqual([{ ref: appA.ref, shared: true }])
+    })
+
+    it('R13: user_not_found among 50 other ids is not a bot', async () => {
+      const fifty = people('J', 50)
+      fake.user(appA.token, fifty[49]!, { kind: 'error', error: 'user_not_found' })
+      const root = await soleThread()
+      const { response } = await verify(appA, reply(root, naming(fifty), PERSON), true)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('sole')
+      expect(usersInfoCallsFor(fifty)).toBe(50)
+    })
+
+    it('R67: 60 mentions of 50 distinct other ids are 50 calls; sole, or shared with a bot', async () => {
+      const fifty = people('K', 50)
+      const sixty = [...fifty, ...fifty.slice(0, 10)]
+      const root = await soleThread()
+      const { response } = await verify(appA, reply(root, naming(sixty), PERSON), true)
+      expect(response.status).toBe(200)
+      expect(response.body.threadState).toBe('sole')
+      expect(usersInfoCallsFor(fifty)).toBe(50)
+
+      const withBot = [...people('L', 49), BOT_B]
+      const botRoot = await soleThread()
+      const named = await verify(
+        appA,
+        reply(botRoot, naming([...withBot, ...withBot.slice(0, 10)]), PERSON),
+        true
+      )
+      expect(named.response.body.threadState).toBe('shared')
+      expect(usersInfoCallsFor(withBot)).toBe(50)
+      expect(await rows(botRoot)).toEqual([{ ref: appA.ref, shared: true }])
     })
   })
 })
