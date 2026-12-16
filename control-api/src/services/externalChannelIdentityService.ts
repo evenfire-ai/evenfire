@@ -439,7 +439,7 @@ type SlackLookupOutcome =
  * `not_email_linkable` (the sender is a guest, a bot or a deactivated account),
  * `no_email` or `email`. Each failure is logged with its provider error code only.
  */
-async function lookupSlackSenderEmail(
+export async function lookupSlackSenderEmail(
   gateway: K8sGateway,
   channel: ReceivingChannel,
   providerUserId: string,
