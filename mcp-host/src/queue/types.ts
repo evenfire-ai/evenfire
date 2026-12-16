@@ -11,7 +11,9 @@ import { IncomingMessage } from '../server'
  *
  * Flows unchanged through all four user-delivery channels:
  * task.responseCallback, sync POST /messages response, async pendingTaskResults
- * polling, and the SSE progress stream's "error" event.
+ * polling, and the SSE progress stream's "error" event. A scheduled task's
+ * responseCallback stores a fixed text for the conversation and logs `message`
+ * (agent/cronDispatch.ts).
  */
 export interface TaskError {
   code: string // LlmErrorCode string, e.g. "LLM_INSUFFICIENT_QUOTA"

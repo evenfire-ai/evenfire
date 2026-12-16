@@ -614,9 +614,10 @@ export function updateSlackTargetMessage(
 
 /**
  * Posts a new plain-text Teams message through control-api. control-api decides
- * from the channel's reply-in-threads setting whether it replies to the card
- * (`replyToId`, in `threadConversationId`) or posts at the top level of
- * `conversationId`.
+ * whether it replies to `replyToId` in `threadConversationId` or posts at the top
+ * level of `conversationId`: it stays in the thread when `sourceMessageId` is inside
+ * one, and otherwise follows the channel's reply-in-threads setting. An empty
+ * `sourceMessageId` (a press that names no card) is left out of the body.
  */
 export function sendTeamsTargetMessage(
   cfg: ReaderConfig,
@@ -625,6 +626,7 @@ export function sendTeamsTargetMessage(
     conversationId: string
     threadConversationId?: string | null
     replyToId?: string | null
+    sourceMessageId: string
     serviceUrl: string
     text: string
   }
@@ -639,6 +641,7 @@ export function sendTeamsTargetMessage(
       conversationId: params.conversationId,
       ...(params.threadConversationId ? { threadConversationId: params.threadConversationId } : {}),
       ...(params.replyToId ? { replyToId: params.replyToId } : {}),
+      ...(params.sourceMessageId ? { sourceMessageId: params.sourceMessageId } : {}),
       serviceUrl: params.serviceUrl,
       text: params.text,
     }

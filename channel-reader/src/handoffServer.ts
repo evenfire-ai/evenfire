@@ -60,6 +60,12 @@ export type TeamsMessageHandoff = {
   providerConversationId: string
   providerThreadRootId?: string | null
   providerReplyToMessageId?: string | null
+  /**
+   * The message this hand-off acts on: the pressed card for a press, the message
+   * itself for typed text. Absent when the press names no card, and from a reader
+   * that predates the field.
+   */
+  providerSourceMessageId?: string
   providerChannelType?: string | null
   providerEventId: string
   providerMessageId: string

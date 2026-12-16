@@ -107,9 +107,9 @@ const CR_ADAPTER_UNAVAILABLE: SlackHandoffResponse = {
   status: 503,
   error: 'slack_adapter_unavailable',
 }
-// The reply channel-reader posts when mcp-host ends a message retryable
-// (channel-reader/src/main.ts `handleMessageWithProgress`).
-const RETRYABLE_NOTICE_PREFIX = 'Unable to process your request right now'
+// The reply channel-reader posts when mcp-host refuses a message retryable
+// (channel-reader/src/main.ts `CREATE_UNCONFIRMED_TEXT`).
+const RETRYABLE_NOTICE_PREFIX = "I couldn't confirm that this request started."
 const MCP_HOST_BUSY: MessageResponse = {
   success: false,
   error: { code: 'host_busy', message: 'host busy', retryable: true, provider: 'fixture' },

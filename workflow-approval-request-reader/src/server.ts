@@ -42,6 +42,7 @@ import {
   normalizeTeamsFileConsent,
   slackEventIsVerifyCommand,
   slackEventReadsBotUserId,
+  teamsSourceMessageId,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
 import {
@@ -107,8 +108,10 @@ type TeamsDecisionFeedbackContext = {
   conversationId: string
   /** The invoke payload's `conversation.id` (a channel thread carries its root). */
   threadConversationId: string
-  /** The approval card's activity id. */
+  /** The message a notice replies to, and the card an update replaces. */
   messageId: string
+  /** The pressed card's id or the typed decision's own id; empty when a press names no card. */
+  sourceMessageId: string
   serviceUrl: string
 }
 
@@ -534,12 +537,19 @@ function logDecisionSubmissionCrash(command: ProviderDecisionCommand, err: unkno
 }
 
 /**
- * Where a Slack decision notice goes: under the approval message (its own
- * thread when it is a reply) only when the channel replies in threads;
- * otherwise at the top level of the channel.
+ * Where a notice about a Slack message goes. A message inside a thread is answered in
+ * that thread, whatever the channel's reply-in-threads setting says. A top-level message
+ * is answered under itself only when the setting is on, and at the top level otherwise.
+ * A root message that has replies carries its own `ts` as `thread_ts`: it is top-level.
  */
-function slackNoticeThreadTs(feedback: SlackDecisionFeedbackContext): string | undefined {
-  return feedback.replyInThreads ? feedback.threadTs || feedback.messageTs : undefined
+function slackNoticeThreadTs(message: {
+  messageTs: string
+  threadTs?: string | null
+  replyInThreads: boolean
+}): string | undefined {
+  const inThread =
+    message.threadTs && message.threadTs !== message.messageTs ? message.threadTs : undefined
+  return inThread || (message.replyInThreads ? message.messageTs : undefined)
 }
 
 async function sendSlackDecisionNotice(
@@ -564,8 +574,8 @@ async function sendSlackDecisionNotice(
 
 /**
  * Posts a Teams decision notice as a new plain-text message. control-api
- * places it from the channel's reply-in-threads setting; the reader passes
- * the card's ids only.
+ * places it: in the thread of a decision made inside one, and otherwise by the
+ * channel's reply-in-threads setting. The reader passes the ids only.
  */
 async function sendTeamsDecisionNotice(
   cfg: typeof config,
@@ -579,6 +589,7 @@ async function sendTeamsDecisionNotice(
     conversationId: feedback.conversationId,
     threadConversationId: feedback.threadConversationId,
     replyToId: feedback.messageId,
+    sourceMessageId: feedback.sourceMessageId,
     serviceUrl: feedback.serviceUrl,
     text,
   })
@@ -837,9 +848,17 @@ function slackActionMessageTs(payload: unknown): string | null {
   return asString(message.ts) || asString(container.message_ts) || null
 }
 
-/** The clicked message's thread of a `block_actions` payload. */
+/**
+ * The clicked message's thread of a `block_actions` payload. Slack can name it only on
+ * the container, so the container is read when the message does not carry it.
+ */
 function slackActionThreadTs(payload: unknown): string | null {
-  return asString(asRecord(asRecord(payload).message).thread_ts) || null
+  const body = asRecord(payload)
+  return (
+    asString(asRecord(body.message).thread_ts) ||
+    asString(asRecord(body.container).thread_ts) ||
+    null
+  )
 }
 
 function slackDecisionFeedbackContext(
@@ -886,6 +905,7 @@ function teamsDecisionFeedbackContext(
     conversationId: command.providerChannelId,
     threadConversationId: asString(asRecord(asRecord(payload).conversation).id),
     messageId,
+    sourceMessageId: teamsSourceMessageId(payload),
     serviceUrl,
   }
 }
@@ -1162,9 +1182,11 @@ export function createServer(cfg = config): http.Server {
               targetId: slackTarget.targetId,
               channelId: message.providerChannelId,
               text: `<@${message.providerUserId}> ${ATTACHMENTS_UPGRADING_NOTICE}`,
-              threadTs: slackTarget.replyInThreads
-                ? message.threadTs || message.providerMessageTs
-                : undefined,
+              threadTs: slackNoticeThreadTs({
+                messageTs: message.providerMessageTs,
+                threadTs: message.threadTs,
+                replyInThreads: slackTarget.replyInThreads,
+              }),
             })
             if (!noticeResult.ok) {
               log.warn('slack attachment upgrade notice failed', {
@@ -1387,6 +1409,7 @@ export function createServer(cfg = config): http.Server {
                         threadConversationId:
                           message.providerConversationId ?? message.providerChannelId,
                         replyToId: message.providerReplyToMessageId ?? message.providerMessageTs,
+                        sourceMessageId: teamsSourceMessageId(payload),
                         serviceUrl: message.serviceUrl,
                         text: ATTACHMENTS_UPGRADING_NOTICE,
                       })

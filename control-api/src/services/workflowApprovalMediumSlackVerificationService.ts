@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
@@ -348,6 +349,18 @@ export async function resolveSlackCommunicationChannelTarget(params: {
   return target
 }
 
+/**
+ * Stores the confirmed conversation on the channel. The item built here keeps the
+ * `confirmedAt` of the stored item when it has one. The function returns no
+ * mutation when the built item equals the stored one apart from `confirmedAt` and
+ * the settings are equal. That skip never applies to an item read from a cluster:
+ * the `spec.slack[]` item schema (charts/clerum-crds/crds/communicationchannel.yaml)
+ * does not declare `confirmedByUserId` or `confirmedAt`, so the API server prunes
+ * both. The stored item never carries `confirmedByUserId`, never equals the item
+ * built here, and a replace is sent on every confirmation. When those two fields
+ * are the only difference from the stored spec, that replace leaves the stored
+ * spec unchanged once pruned.
+ */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
   target: SlackApprovalTarget,
@@ -388,7 +401,21 @@ export async function addSlackTargetAssociation(
         ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
         userIds: [...userIds],
         confirmedByUserId: identity.userId,
-        confirmedAt,
+        confirmedAt: existing?.confirmedAt ?? confirmedAt,
+      }
+      const nextSettings = {
+        ...settings,
+        workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
+      }
+      if (
+        existing &&
+        isDeepStrictEqual(
+          { ...nextGroup, confirmedAt: undefined },
+          { ...existing, confirmedAt: undefined }
+        ) &&
+        isDeepStrictEqual(nextSettings, settings)
+      ) {
+        return null
       }
       if (existingIndex >= 0) {
         nextGroups[existingIndex] = nextGroup
@@ -398,10 +425,7 @@ export async function addSlackTargetAssociation(
       return {
         spec: {
           ...spec,
-          slackSettings: {
-            ...settings,
-            workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
-          },
+          slackSettings: nextSettings,
           slack: nextGroups,
         },
       }

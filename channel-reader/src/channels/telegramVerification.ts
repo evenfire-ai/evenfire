@@ -56,10 +56,6 @@ export function parseTelegramVerifyCommand(text: string): string | null {
   return match?.[1] ?? null
 }
 
-export function redactTelegramVerificationText(text: string): string {
-  return isTelegramVerifyCommand(text) ? '/verify [redacted]' : text
-}
-
 export async function handleTelegramVerificationCommand(params: {
   chatId: string
   chatType: string

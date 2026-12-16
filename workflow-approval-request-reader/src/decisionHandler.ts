@@ -96,6 +96,8 @@ export type ReaderMessageCommand = {
   providerConversationId?: string | null
   providerThreadRootId?: string | null
   providerReplyToMessageId?: string | null
+  /** Teams: `teamsSourceMessageId` of the activity; empty when a press names no card. */
+  providerSourceMessageId?: string
   providerEventId: string
   providerMessageTs: string
   /** `edited.ts` of a Slack edit; absent for every other message. */
@@ -386,14 +388,34 @@ function teamsText(payload: unknown): string {
   return stripTeamsMentions(asString(asRecord(payload).text))
 }
 
-function teamsActionValue(payload: unknown): string {
-  const body = asRecord(payload)
-  const value = asRecord(body.value)
-  const direct = asString(value.action) || asString(value.value)
-  if (direct) return direct
+/** The action a pressed card button carries in `value`; empty for a typed message. */
+function teamsPressedAction(payload: unknown): string {
+  const value = asRecord(asRecord(payload).value)
   const teams = asRecord(value.msteams)
   const nestedValue = asRecord(teams.value)
-  return asString(nestedValue.action) || asString(teams.text) || teamsText(payload)
+  return (
+    asString(value.action) ||
+    asString(value.value) ||
+    asString(nestedValue.action) ||
+    asString(teams.text)
+  )
+}
+
+function teamsActionValue(payload: unknown): string {
+  return teamsPressedAction(payload) || teamsText(payload)
+}
+
+/**
+ * The id of the message an activity is about, to compare with the thread root: the pressed
+ * card for a press, and the message itself for typed text. A press carries its card in
+ * `replyToId`, and its own activity id names only the press, so the result is empty for a
+ * press without `replyToId`. Typed text may also carry `replyToId`, which names another
+ * message and is not used.
+ */
+export function teamsSourceMessageId(payload: unknown): string {
+  return teamsPressedAction(payload)
+    ? asString(asRecord(payload).replyToId)
+    : teamsActivityId(payload)
 }
 
 function teamsMessageIdentity(payload: unknown): {
@@ -1026,6 +1048,7 @@ function teamsDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
     providerConversationId: identity.conversationId,
     providerThreadRootId: identity.threadRootId,
     providerReplyToMessageId: identity.replyToMessageId,
+    providerSourceMessageId: teamsSourceMessageId(payload),
     providerChannelType: identity.conversationType ?? null,
     providerEventId: teamsProviderEventId(identity),
     providerMessageTs: identity.activityId,
@@ -1057,6 +1080,7 @@ export function normalizeTeamsMessage(payload: unknown): ReaderMessageCommand | 
     providerConversationId: identity.conversationId,
     providerThreadRootId: identity.threadRootId,
     providerReplyToMessageId: identity.replyToMessageId,
+    providerSourceMessageId: teamsSourceMessageId(payload),
     providerChannelType: identity.conversationType ?? null,
     providerEventId: teamsProviderEventId(identity),
     providerMessageTs: identity.activityId,

@@ -1367,7 +1367,11 @@ class Deny403Cmd implements fc.AsyncCommand<Model, Real> {
     const lane = this.lane
     if (this.site === 'authorize') {
       const answer = await handleProviderMessageAuthorization({ providerIdentity: identity(lane) })
-      expect(answer).toEqual({ authorized: false, reason: 'unresolved' })
+      expect(answer).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason: 'missing_channel_grant',
+      })
     } else if (this.site === 'handleIncomingMessage') {
       const n = real.counter++
       const res = await fetch(`${await mainBaseUrl()}/v1/runtime/messages?async=true`, {
@@ -1424,7 +1428,11 @@ class UnlinkCmd implements fc.AsyncCommand<Model, Real> {
     pwc.mockReset()
     pwc.mockRejectedValueOnce(recordedRefusal(UNLINKED_ANSWER))
     const answer = await handleProviderMessageAuthorization({ providerIdentity: identity('sA') })
-    expect(answer).toEqual({ authorized: false, reason: 'unresolved' })
+    expect(answer).toEqual({
+      authorized: false,
+      reason: 'unresolved',
+      noticeReason: 'no_match',
+    })
     expect(pwc).toHaveBeenCalledTimes(1)
     reconcileWitness.revokes++
     if (endLaneTasks(m, ['sA', 'sB']) > 0) reconcileWitness.endingRecords++
