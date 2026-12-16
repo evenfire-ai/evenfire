@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { makeFakeConversation } from '../../core/conversation/__testing__/makeFakeConversation'
+import { PressureContextManager } from '../../core/extensions/contextManager'
 import type { LlmPort } from '../../core/interfaces'
 import type { TokenCounter } from '../../core/tokenizer/tokenCounter'
 import type { ChatMessage } from '../../core/types'
@@ -49,10 +50,49 @@ describe('helper context manager', () => {
     // Tokens are far under the window; only the parent's maxMessages makes it compact.
     const out = await manager.manage(input, makeFakeConversation())
     expect(out.length).toBeLessThan(input.length)
+    // 41 messages against maxMessages 10 is the truncate tier, which never
+    // calls the observer. The summarize-tier case below checks that the
+    // helper drops it.
     expect(onCompactionEffective).not.toHaveBeenCalled()
 
     const small = messages(2)
     expect(await manager.manage(small, makeFakeConversation())).toBe(small)
+  })
+
+  it('a summarizing helper compaction does not call the parent observer (positive control: the parent manager does)', async () => {
+    // 91 messages against maxMessages 100: pressure 0.91, the summarize tier.
+    const input = messages(45)
+    const port = () =>
+      ({
+        complete: vi.fn().mockResolvedValue({ content: 'SUMMARY', usage: undefined }),
+        completeWithTools: vi.fn(),
+        modelName: () => 'fake-model',
+      }) as unknown as LlmPort
+
+    const parentObserver = vi.fn()
+    const parent = new PressureContextManager(1_000_000, undefined, port(), tokenCounter, {
+      maxMessages: 100,
+      onCompactionEffective: parentObserver,
+    })
+    await parent.manage(input, makeFakeConversation())
+    expect(parentObserver).toHaveBeenCalledTimes(1)
+    expect(parentObserver.mock.calls[0][0]).toMatchObject({ tier: 'summarize' })
+
+    const onCompactionEffective = vi.fn()
+    const helperPort = port()
+    const helper = createHelperContextManager({
+      parentOptions: { maxMessages: 100, onCompactionEffective },
+      maxTokens: 1_000_000,
+      llmPort: helperPort,
+      tokenCounter,
+      events: { emit: () => {}, on: () => {}, off: () => {} },
+      taskId: 'T1',
+    })
+    const out = await helper.manage(input, makeFakeConversation())
+    expect(out.length).toBeLessThan(input.length)
+    // The summary ran, so the helper compacted on the summarize tier.
+    expect(vi.mocked(helperPort.complete)).toHaveBeenCalled()
+    expect(onCompactionEffective).not.toHaveBeenCalled()
   })
 
   it('has no workspace, so compaction writes no daily log', async () => {
