@@ -41,9 +41,10 @@ function isPerResourceAccessDenial(message: string): boolean {
  * design: it mounts the `Gfs*PreviewBody` matching the tab's `fileKind` (each
  * body owns its own fetch + size-guard) and wires the fail-closed behavior.
  *
- * Reload hookpoint (§3.B.3): `reloadToken` re-fetches the body from scratch (via
- * a `key` bump → remount); a newer server version (`reloadVersion`) is instead
- * re-downloaded in place by the body. The change watcher (spec 02) is
+ * Body ownership is keyed by the resource and session plus `reloadToken`, so
+ * authority revocation re-fetches from a fresh body. A newer server version
+ * (`reloadVersion`) is re-downloaded in place; manual Refresh is also in-place
+ * for Markdown and remounts the image/video body. The change watcher (spec 02) is
  * deferred, so it stays INERT with respect to file changes — but it is already
  * CONNECTED to the authority signal for the R-4 security requirement (§3.B.5):
  * this tab does NOT close when access is revoked; instead the authority
@@ -350,10 +351,11 @@ export function FilePreviewPage({
     return () => window.removeEventListener('focus', onFocus)
   }, [revalidateAccess])
 
-  // A manual refresh or a revoke remounts the body so no stale bytes survive
-  // (fail-closed); an unavailable verdict needs no key of its own, because the
-  // empty state below replaces the body and unmounts it. A newer server version
-  // only changes `contentVersion`, which the body re-downloads in place.
+  // Resource/session changes and authority revocation remount the body so no
+  // stale bytes survive (fail-closed). Manual Refresh re-downloads Markdown in
+  // place and remounts image/video bodies; a newer server version only changes
+  // `contentVersion`, which each body re-downloads in place. An unavailable
+  // verdict needs no key because the empty state below unmounts the body.
   const permissionLabel = previewResourceActions.pendingPermissionLabel
   const permissionProgress = (
     <PermissionStatusIndicator active={permissionLabel !== null} label={permissionLabel ?? ''} />
