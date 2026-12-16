@@ -501,9 +501,12 @@ spec:
                   # ROLLOUT ORDER — CRD FIRST. apiextensions/v1 silently PRUNES
                   # unknown fields: if the runtime writes a Host with `subAgents`
                   # while the OLD CRD (without this schema) is still applied, the
-                  # apiserver drops `subAgents` on admission with no error. Always
-                  # apply this CRD before rolling out any component that reads or
-                  # writes `spec.subAgents` (mcp-host, control-api).
+                  # apiserver drops `subAgents` on admission with no error. control-api
+                  # sends an approval change with strict field validation, so such a
+                  # write that also changes approval is refused with 422 instead and
+                  # nothing is stored. Always apply this CRD before rolling out any
+                  # component that reads or writes `spec.subAgents` (mcp-host,
+                  # control-api).
                   type: object
                   description: >-
                     Helper sub-agents (opt-in). When enabled, a channel task can
