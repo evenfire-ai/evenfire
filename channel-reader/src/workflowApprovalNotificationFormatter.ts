@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { escapeSlackText, inertTeamsMarkup, normalizeSlackLinks } from './channels/slackText'
+import { escapeSlackText } from './channels/slackText'
 import type {
   ApprovalRequestedNotificationDelivery,
   NotificationDelivery,
@@ -328,16 +328,11 @@ function formatWorkflowRunCompletedNotification(
 
 /**
  * Plugin Workload SDK notification (plan §4.3): the payload's title/body
- * were validated and authorized by control-api; channel-reader only makes
- * their markup safe for the delivery medium. No reply commands — these are
- * informational intents from recipe workloads. On Telegram the title and body
- * are sent unchanged. On Slack the text is escaped with `escapeSlackText`, so
- * markup a plugin author writes (`<!channel>`, `<@U…>`, `<url|label>`) is
- * shown as text instead of notifying or linking. On Teams Slack link syntax is
- * rewritten as `label (url)`, or the URL alone when the label equals it, and
- * the result is made inert by `inertTeamsMarkup`: word joiners break Markdown
- * link syntax, URL autolinks and HTML tags such as `<a href="…">`, so every
- * destination stays visible as text and no tag or link parses.
+ * were validated and authorized by control-api; channel-reader renders them
+ * verbatim with no reinterpretation. No reply commands — these are
+ * informational intents from recipe workloads. On Slack the text is escaped
+ * with `escapeSlackText`, so markup a plugin author writes (`<!channel>`,
+ * `<@U…>`, `<url|label>`) is shown as text instead of notifying or linking.
  */
 function formatPluginWorkloadSdkNotification(
   delivery: PluginWorkloadSdkNotificationDelivery
@@ -345,14 +340,7 @@ function formatPluginWorkloadSdkNotification(
   const title = delivery.payload.title?.trim() || 'Workflow notification'
   const body = delivery.payload.body?.trim() ?? ''
   const content = body ? `${title}\n${body}` : title
-  return {
-    content:
-      delivery.medium === 'slack'
-        ? escapeSlackText(content)
-        : delivery.medium === 'teams'
-          ? inertTeamsMarkup(normalizeSlackLinks(content))
-          : content,
-  }
+  return { content: delivery.medium === 'slack' ? escapeSlackText(content) : content }
 }
 
 export function formatNotificationDelivery(
