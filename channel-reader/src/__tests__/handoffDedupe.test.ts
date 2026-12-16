@@ -148,6 +148,27 @@ function duplicateWarnings(warn: { mock: { calls: unknown[][] } }): string[] {
     .filter(line => line.includes('Duplicate provider message ignored'))
 }
 
+const EMAIL_SENDER = 'sender-email-a@example.com'
+const EMAIL_MESSAGE_ID = 'fixture-message-77@example.com'
+
+function emailMessage(): Message {
+  return {
+    channelType: 'email',
+    channelId: 'INBOX',
+    sender: EMAIL_SENDER,
+    content: 'hello host',
+    timestamp: new Date('2026-11-30T10:00:00.000Z'),
+    messageId: EMAIL_MESSAGE_ID,
+  }
+}
+
+/** Every logged line, across all spied console methods, that names the email sender or Message-ID. */
+function emailIdentityLines(...spies: { mock: { calls: unknown[][] } }[]): string[] {
+  return spies
+    .flatMap(spy => spy.mock.calls.map(call => call.map(String).join(' ')))
+    .filter(line => line.includes(EMAIL_SENDER) || line.includes(EMAIL_MESSAGE_ID))
+}
+
 describe('ChannelReader provider event dedupe across CommunicationChannels', () => {
   it('same event id from two targets is processed twice, from one target once (Slack)', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
@@ -252,23 +273,35 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
   it('keys an email, which has no provider identity, by its message identity', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rpc = rpcClient()
     const reader = await readerBoundTo(rpc, 'email', { 'email-a': stubAdapter('email') })
-    const message: Message = {
-      channelType: 'email',
-      channelId: 'INBOX',
-      sender: 'sender-email-a@example.com',
-      content: 'hello host',
-      timestamp: new Date('2026-11-30T10:00:00.000Z'),
-      messageId: 'fixture-message-77@example.com',
-    }
+    const message = emailMessage()
 
     await reader.handleMessages([message, message])
 
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    // The key keeps the sender and the Message-ID; the warning names only the
+    // medium and the channel (F3).
     expect(duplicateWarnings(warn)).toEqual([
-      '[Main] Duplicate provider message ignored: message:email:INBOX:sender-email-a@example.com:fixture-message-77@example.com',
+      '[Main] Duplicate provider message ignored: message:email:INBOX',
     ])
     expect(providerEventLines(log)).toEqual([])
+    expect(emailIdentityLines(log, warn, error)).toEqual([])
+  })
+
+  it('logs an email without its sender or Message-ID', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    const reader = await readerBoundTo(rpc, 'email', { 'email-a': stubAdapter('email') })
+
+    await reader.handleMessages([emailMessage()])
+
+    // Liveness witness: the message entered handleMessages and was forwarded.
+    expect(log.mock.calls.map(call => String(call[0]))).toContain('[Main] New message from email')
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(emailIdentityLines(log, warn, error)).toEqual([])
   })
 })
