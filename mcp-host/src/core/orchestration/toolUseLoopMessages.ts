@@ -293,9 +293,10 @@ export function appendToolResults(
  * to carry the attachments through a cold restart. Appending those again
  * would add tool results that answer no open call (independent review round
  * 2, P1). They carry `answeredInSnapshot`, since a tool-call id cannot tell
- * the batches apart: some drivers restart ids on every response (round 3,
- * A-1). Approvals saved before that mark existed still go through the id
- * filter, which separates batches only when ids stay unique across responses.
+ * the batches apart: ids can repeat across responses, as in histories stored
+ * before the Vertex driver minted random ids (round 3, A-1). Approvals saved
+ * before that mark existed still go through the id filter, which separates
+ * batches only when ids stay unique across responses.
  * A pre-mark row whose ids restart still appends the earlier batch (round 4,
  * A-4), the same as before the mark.
  */

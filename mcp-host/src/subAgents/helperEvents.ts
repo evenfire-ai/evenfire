@@ -70,10 +70,10 @@ function occurrenceSegment(prefix: string, value: string): string {
  * `helperKey` is `<spawnSeq>-<index>`, two decimal numbers, so siblings never
  * share a prefix. The parent's own ids are `task:<id>:llm:<ms>-<i>`, which
  * starts with a digit, and `task:<id>:tool:<callId>` with the provider's call
- * id (`call_…`, `toolu_…`, `fc_…`, `tooluse_…`, a UUID, `call_<n>`), none of
- * which starts with `h<digits>-<digits>-`. No stronger separator exists: the
- * grammar allows every character but `:` in `<x>`, and a provider call id can
- * hold any of them.
+ * id (`call_…`, `toolu_…`, `fc_…`, `tooluse_…`, a UUID; the Vertex driver
+ * mints `call_<24 hex>`), none of which starts with `h<digits>-<digits>-`.
+ * No stronger separator exists: the grammar allows every character but `:`
+ * in `<x>`, and a provider call id can hold any of them.
  */
 export function helperLlmSourceEventId(
   taskId: string,

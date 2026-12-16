@@ -1832,10 +1832,11 @@ describe('TaskExecutor', () => {
   )
 
   it('A-1: a second suspension sends no answered result when tool-call ids restart per response', async () => {
-    // The Gemini driver numbers tool calls from call_0 on every response
-    // (googleGenerative.ts), so an id names a call only within its own batch
-    // and the earlier batch's call_0 is not the new call_0 (independent
-    // review round 3, A-1).
+    // Tool-call ids can repeat across responses: histories stored before the
+    // Gemini driver minted random ids number every response's calls from
+    // call_0, and no provider promises unique ids. Then an id names a call
+    // only within its own batch and the earlier batch's call_0 is not the new
+    // call_0 (independent review round 3, A-1).
     const frame = createImageAttachment({
       id: 'frame-1',
       mimeType: 'image/png',

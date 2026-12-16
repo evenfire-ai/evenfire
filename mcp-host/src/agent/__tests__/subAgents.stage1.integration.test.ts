@@ -23,8 +23,12 @@ import { DesktopScreenshotTool } from '../../core/tools/desktop/x11Tools'
 import { PersistentMemoryWriteTool } from '../../core/tools/memory'
 import { SystemInfoTool } from '../../core/tools/systemInfo'
 import { WorkflowTriggerTool } from '../../core/tools/workflowTriggerTool'
-import type { ToolCall } from '../../core/types'
+import type { ChatMessage, ToolCall } from '../../core/types'
 import { GfsDownloadStore } from '../../internalTools/gfsDownloadStore'
+import {
+  type GeminiGenerateClient,
+  GoogleGenerativeDriver,
+} from '../../llm/drivers/googleGenerative'
 import { logger } from '../../logger'
 import { MessageQueue } from '../../queue'
 import { SUB_AGENTS_DISABLED } from '../../subAgents/config'
@@ -227,6 +231,77 @@ function readsInOrder() {
         return read(id, rid)
       },
   }
+}
+
+type GeminiReply = Awaited<ReturnType<GeminiGenerateClient['generateContent']>>
+const geminiCall = (name: string, args: Record<string, unknown>): GeminiReply => ({
+  candidates: [{ content: { parts: [{ functionCall: { name, args } }] }, finishReason: 'STOP' }],
+  usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 },
+})
+const geminiText = (text: string): GeminiReply => ({
+  candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }],
+  usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 },
+})
+const SPILLOVER_REF = /spillover:\/\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\.json/g
+
+/**
+ * Three tool rounds through the real Vertex driver over a fake client, so the
+ * tool call ids are the ones the driver mints: two `shell_exec` calls whose
+ * output spills (about 35 KB each, over the 8192-byte threshold), then
+ * `clerum__spillover_read` of the first round's ref.
+ */
+function vertexSpilloverRounds(marker: string): {
+  steps: ScriptStep[]
+  readResult: () => string
+} {
+  let reply: GeminiReply | undefined
+  const driver = new GoogleGenerativeDriver(
+    { generateContent: async () => reply! },
+    'gemini-2.5-pro'
+  )
+  const step =
+    (make: (call: ModelCall) => GeminiReply): ScriptStep =>
+    async call => {
+      reply = make(call)
+      const res = await driver.completeSingleTurnWithTools(call.messages, call.tools)
+      return { content: res.content, tool_calls: res.tool_calls, usage: res.usage }
+    }
+  const big = (round: string) => `for i in $(seq 1 2500); do echo ${marker}-${round}-line; done`
+  const refsIn = (messages: ChatMessage[]) =>
+    messages.filter(m => m.role === 'tool').flatMap(m => m.content.match(SPILLOVER_REF) ?? [])
+  let readResult = ''
+  return {
+    steps: [
+      step(() => geminiCall('shell_exec', { command: big('A') })),
+      step(() => geminiCall('shell_exec', { command: big('B') })),
+      step(call => geminiCall('clerum__spillover_read', { ref: refsIn(call.messages)[0] })),
+      step(call => {
+        readResult = [...call.messages].reverse().find(m => m.role === 'tool')?.content ?? ''
+        return geminiText('done')
+      }),
+    ],
+    readResult: () => readResult,
+  }
+}
+
+/** Spillover entries of one loop: two refs, each holding its own round's output. */
+async function expectSeparateSpilloverRounds(
+  h: SubAgentHarness,
+  refs: string[],
+  readResult: string,
+  marker: string
+): Promise<void> {
+  const [a, b] = [`${marker}-A-line`, `${marker}-B-line`]
+  expect(refs).toHaveLength(2)
+  // The third round read the first round's ref.
+  expect(readResult).toContain(a)
+  expect(readResult).not.toContain(b)
+  const [blobA, blobB] = await Promise.all(refs.map(ref => h.spillover!.load(ref)))
+  expect(blobA?.content).toContain(a)
+  expect(blobA?.content).not.toContain(b)
+  expect(blobB?.content).toContain(b)
+  expect(blobB?.content).not.toContain(a)
+  expect(refs[0]).not.toBe(refs[1])
 }
 
 describe('helper sub-agents stage 1', () => {
@@ -1451,6 +1526,59 @@ describe('helper sub-agents stage 1', () => {
     expect(harness.toolSpy('jira__create').count).toBe(0)
     expect(long.answer).toBe(`${'x'.repeat(8000)}\n[truncated]`)
   })
+
+  it('[15] one helper on the Vertex driver: two large results in two rounds keep two spillover entries, a read of the first returns the first, and each tool call has its own governed id', async () => {
+    const rounds = vertexSpilloverRounds('HELPER')
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      spillover: true,
+      trace: true,
+      script: {
+        parent: [spawnCall([{ task: 'HK-va read two big outputs', label: 'va' }]), 'read'],
+        helpers: { 'HK-va': rounds.steps },
+      },
+    })
+    const refs: string[] = []
+    harness.agent.getCoreEvents().on('spillover:persisted', event => {
+      refs.push(String(event.data.ref))
+    })
+    await harness.runTurn()
+    expect(harness.spawnResult().results.map(r => r.status)).toEqual(['completed'])
+    expect(refs).toHaveLength(2)
+    // Soft, so a failure here still reports the spillover checks below.
+    const helperToolIds = harness.governedEvents
+      .filter(e => e.eventType === 'tool_call' && e.sourceEventId.includes(':tool:h'))
+      .map(e => e.sourceEventId)
+    expect.soft(helperToolIds).toHaveLength(3)
+    expect.soft(new Set(helperToolIds).size).toBe(helperToolIds.length)
+    await expectSeparateSpilloverRounds(harness, refs, rounds.readResult(), 'HELPER')
+  }, 60_000)
+
+  it('[15] parent control on the Vertex driver: the same three rounds keep two spillover entries, a read of the first returns the first, and each tool call has its own governed id', async () => {
+    const rounds = vertexSpilloverRounds('PARENT')
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      spillover: true,
+      trace: true,
+      script: { parent: rounds.steps, helpers: {} },
+    })
+    const refs: string[] = []
+    harness.agent.getCoreEvents().on('spillover:persisted', event => {
+      refs.push(String(event.data.ref))
+    })
+    await harness.runTurn()
+    expect(harness.modelCalls.every(c => c.role === 'parent')).toBe(true)
+    expect(refs).toHaveLength(2)
+    // Soft, so a failure here still reports the spillover checks below.
+    const toolIds = harness.governedEvents
+      .filter(e => e.eventType === 'tool_call')
+      .map(e => e.sourceEventId)
+    expect.soft(toolIds).toHaveLength(3)
+    expect.soft(new Set(toolIds).size).toBe(toolIds.length)
+    await expectSeparateSpilloverRounds(harness, refs, rounds.readResult(), 'PARENT')
+  }, 60_000)
 
   it('[17] hostChange turns the flag on without restart; off → next spawn disabled while a running helper finishes; bad value → tool absent + error logged + normal turn completes; helperApprovalCards:true changes nothing in this PR', async () => {
     const error = vi.spyOn(logger, 'error')
