@@ -323,13 +323,59 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
       expect(moved).toBe(true)
       await page.keyboard.press('Escape')
       await expect.poll(() => viewer.count()).toBe(0)
-      await page.mouse.up()
-      await openers.first().click()
+      await openers.first().evaluate(element => (element as HTMLButtonElement).click())
+      await viewer.waitFor()
+      const interruptedViewport = page.getByRole('region', { name: /Diagram canvas/ })
+      await page.getByRole('button', { name: '100%' }).click()
+      const interruptedZoomIn = page.getByRole('button', { name: 'Zoom in' })
+      for (let index = 0; index < 6 && !(await interruptedZoomIn.isDisabled()); index += 1)
+        await interruptedZoomIn.click()
+      const interruptedCanPan = await interruptedViewport.evaluate(element => {
+        const node = element as HTMLElement
+        return node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight
+      })
+      expect(interruptedCanPan).toBe(true)
+      const interruptedBounds = await interruptedViewport.boundingBox()
+      if (!interruptedBounds) throw new Error('diagram canvas has no browser bounds')
+      await interruptedViewport.evaluate(element => {
+        element.setPointerCapture = () => undefined
+        element.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            button: 0,
+            pointerId: 41,
+            clientX: 250,
+            clientY: 150,
+          })
+        )
+      })
+      expect(
+        await interruptedViewport.evaluate(element => element.classList.contains('is-dragging'))
+      ).toBe(true)
+      await page
+        .getByRole('button', { name: 'Close diagram preview' })
+        .evaluate(element => (element as HTMLButtonElement).click())
+      await expect.poll(() => viewer.count()).toBe(0)
+      await openers.first().evaluate(element => (element as HTMLButtonElement).click())
       await viewer.waitFor()
       expect(
         await page
           .locator('.da-gfs-mermaid-viewer__viewport')
           .evaluate(element => element.classList.contains('is-dragging'))
+      ).toBe(false)
+      const reopenedAfterInterrupt = page.getByRole('region', { name: /Diagram canvas/ })
+      await reopenedAfterInterrupt.evaluate(element =>
+        element.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            pointerId: 41,
+            clientX: 5,
+            clientY: 5,
+          })
+        )
+      )
+      expect(
+        await reopenedAfterInterrupt.evaluate(element => element.classList.contains('is-dragging'))
       ).toBe(false)
 
       await page.getByRole('button', { name: 'Fit' }).click()
@@ -370,6 +416,65 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
       const reopenedZoomIn = page.getByRole('button', { name: 'Zoom in' })
       for (let index = 0; index < 6 && !(await reopenedZoomIn.isDisabled()); index += 1)
         await reopenedZoomIn.click()
+      const reopenedCanPan = await reopenedViewport.evaluate(element => {
+        const node = element as HTMLElement
+        return node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight
+      })
+      expect(reopenedCanPan).toBe(true)
+      const reopenedBounds = await reopenedViewport.boundingBox()
+      if (!reopenedBounds) throw new Error('reopened diagram canvas has no browser bounds')
+      await reopenedViewport.evaluate(element => {
+        element.setPointerCapture = () => undefined
+        element.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            button: 0,
+            pointerId: 42,
+            clientX: 30,
+            clientY: 30,
+          })
+        )
+      })
+      expect(
+        await reopenedViewport.evaluate(element => element.classList.contains('is-dragging'))
+      ).toBe(true)
+      const beforeForeignPointer = await reopenedViewport.evaluate(element => ({
+        left: element.scrollLeft,
+        top: element.scrollTop,
+      }))
+      await reopenedViewport.evaluate(element => {
+        element.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            pointerId: 43,
+            clientX: 5,
+            clientY: 5,
+          })
+        )
+        element.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 43 }))
+      })
+      expect(
+        await reopenedViewport.evaluate(element => ({
+          left: element.scrollLeft,
+          top: element.scrollTop,
+          dragging: element.classList.contains('is-dragging'),
+        }))
+      ).toEqual({ ...beforeForeignPointer, dragging: true })
+      await reopenedViewport.evaluate(element =>
+        element.dispatchEvent(
+          new PointerEvent('lostpointercapture', { bubbles: true, pointerId: 42 })
+        )
+      )
+      expect(
+        await reopenedViewport.evaluate(element => element.classList.contains('is-dragging'))
+      ).toBe(false)
+      await reopenedViewport.evaluate(element => {
+        delete (
+          element as unknown as {
+            setPointerCapture?: typeof HTMLElement.prototype.setPointerCapture
+          }
+        ).setPointerCapture
+      })
       await page.evaluate(() => {
         const original = HTMLElement.prototype.setPointerCapture
         Object.defineProperty(window, '__originalSetPointerCapture', { value: original })
@@ -379,8 +484,17 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
       })
       const failedCaptureBounds = await reopenedViewport.boundingBox()
       if (!failedCaptureBounds) throw new Error('diagram canvas has no browser bounds')
-      await page.mouse.move(failedCaptureBounds.x + 30, failedCaptureBounds.y + 30)
-      await page.mouse.down()
+      await reopenedViewport.evaluate(element =>
+        element.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            button: 0,
+            pointerId: 44,
+            clientX: 30,
+            clientY: 30,
+          })
+        )
+      )
       expect(
         await reopenedViewport.evaluate(element => element.classList.contains('is-dragging'))
       ).toBe(false)
