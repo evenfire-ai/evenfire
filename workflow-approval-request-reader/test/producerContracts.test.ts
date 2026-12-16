@@ -13,25 +13,29 @@ import {
   waitForHandoffs,
 } from './helpers/fakeBoundaries.js'
 
-// The 200 bodies control-api's verify-signature route returns, for a request with
-// `botIdentity: 'required'` and for one with `not_required`; its own route tests
-// assert the route output equals these files.
+// The 200 body control-api's verify-signature route returns for a `required` request
+// that does not send `opensThread`, as a control-api older than the reader answers every
+// `required` request: no `threadState`. Its route tests assert the route output equals
+// this file. This package reads it only for the row "new reader, old control-api",
+// which the reader refuses with 502 `slack_thread_state_missing`.
 const CONTROL_API_VERIFY_SIGNATURE_BODY = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body.json',
   import.meta.url
 )
 // The 200 body control-api's verify-signature route returns for the required request
-// when it also sends `opensThread`; its route test asserts the route output equals it.
+// fixture, which carries `opensThread`; its route test asserts the route output equals it.
 const CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body-thread-state.json',
   import.meta.url
 )
+// The 200 body control-api's verify-signature route returns for a `not_required` request.
 const CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body-no-identity.json',
   import.meta.url
 )
 // The verify-signature request bodies this package sends, one per identity request;
-// control-api's route test re-signs each one and posts it to the real route.
+// control-api's route test re-signs each one and posts it to the real route. The
+// required one is the request the server sends for its raw body, captured below.
 const VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-request-body-required.json',
   import.meta.url
@@ -95,19 +99,52 @@ afterEach(() => {
 })
 
 describe('bodies exchanged with the real producers and consumers', () => {
-  it('the result follows the identity request: required reads the id control-api produces', async () => {
-    const body = readBody(CONTROL_API_VERIFY_SIGNATURE_BODY)
+  it('the result follows the identity request: required reads the id and the thread state control-api produces', async () => {
+    const body = readBody(CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE)
     expect(body.botUserId).toBe('U0FIXTUREA')
+    expect(body.threadState).toBe('none')
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
     vi.stubGlobal('fetch', fetchMock)
 
-    // Without `opensThread` the request asks for no thread state, and the result has none.
     await expect(
-      verifySlackTargetSignature(cfg(), { ...verifyRequest, botIdentity: 'required' })
-    ).resolves.toEqual({ ...readTarget(body), threadState: null })
+      verifySlackTargetSignature(cfg(), {
+        ...verifyRequest,
+        botIdentity: 'required',
+        opensThread: false,
+      })
+    ).resolves.toEqual(readTarget(body))
     expect(fetchMock).toHaveBeenCalledOnce()
     const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
-    expect(JSON.parse(String(init.body))).toMatchObject({ botIdentity: 'required' })
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      botIdentity: 'required',
+      opensThread: false,
+    })
+  })
+
+  // The one row that reads control-api's body without `threadState`: a reader that
+  // sends `opensThread` to a control-api older than it gets the bot's id and no thread
+  // state, and refuses rather than read the state as `none`.
+  it('new reader, old control-api: a required answer without threadState is refused with 502 slack_thread_state_missing', async () => {
+    const body = readBody(CONTROL_API_VERIFY_SIGNATURE_BODY)
+    expect(body.botUserId).toBe('U0FIXTUREA')
+    expect(body).not.toHaveProperty('threadState')
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      verifySlackTargetSignature(cfg(), {
+        ...verifyRequest,
+        botIdentity: 'required',
+        opensThread: false,
+      })
+    ).resolves.toEqual({ ok: false, status: 502, error: 'slack_thread_state_missing' })
+    // Witness: the request went out once and carried `opensThread`.
+    expect(fetchMock).toHaveBeenCalledOnce()
+    const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      botIdentity: 'required',
+      opensThread: false,
+    })
   })
 
   it('the result follows the identity request: required refuses the body without an identity', async () => {
@@ -125,9 +162,9 @@ describe('bodies exchanged with the real producers and consumers', () => {
 
   it.each([
     ['without an identity', CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY],
-    ['with an identity', CONTROL_API_VERIFY_SIGNATURE_BODY],
+    ['with an identity and a thread state', CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE],
   ])(
-    'the result follows the identity request: not_required gives no bot user id from the body %s',
+    'the result follows the identity request: not_required gives no bot user id and no thread state from the body %s',
     async (_name, file) => {
       const body = readBody(file)
       const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
@@ -143,42 +180,125 @@ describe('bodies exchanged with the real producers and consumers', () => {
     }
   )
 
-  it.each([
-    ['required', VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED, CONTROL_API_VERIFY_SIGNATURE_BODY],
-    [
-      'not_required',
-      VERIFY_SIGNATURE_REQUEST_BODY_NOT_REQUIRED,
-      CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY,
-    ],
-  ] as const)(
-    'posts the %s verify-signature request body control-api consumes',
-    async (botIdentity, requestFile, responseFile) => {
-      const fixture = readBody(requestFile)
-      expect(fixture.botIdentity).toBe(botIdentity)
-      const fetchMock = vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => readBody(responseFile),
+  it('posts the not_required verify-signature request body control-api consumes', async () => {
+    const fixture = readBody(VERIFY_SIGNATURE_REQUEST_BODY_NOT_REQUIRED)
+    expect(fixture.botIdentity).toBe('not_required')
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => readBody(CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await verifySlackTargetSignature(cfg(), {
+      targetId: 'slack:target-a',
+      timestamp: String(fixture.timestamp),
+      signature: String(fixture.signature),
+      rawBody: Buffer.from(String(fixture.rawBodyBase64), 'base64'),
+      waitMs: 1500,
+      botIdentity: 'not_required',
+    })
+
+    expect(result.ok).toBe(true)
+    expect(fetchMock).toHaveBeenCalledOnce()
+    const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+    expect(JSON.parse(String(init.body))).toEqual(fixture)
+  })
+
+  // S11 (X8): the required request fixture is the request the real server sends for the
+  // fixture's Slack bytes. The server computes `opensThread` itself (a text approval
+  // command opens no thread), so the fixture is checked against the producer, not
+  // written from the type. The request is captured at the fetch boundary, on its way to
+  // control-api, whose answer is the thread-state body its route test pins for this
+  // fixture.
+  it('the server sends the required verify-signature fixture', async () => {
+    const fixture = readBody(VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED)
+    expect(fixture.botIdentity).toBe('required')
+    const realFetch = globalThis.fetch
+    const verifyBodies: unknown[] = []
+    vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url.endsWith('/verify-signature')) verifyBodies.push(JSON.parse(String(init?.body)))
+      return realFetch(input, init)
+    })
+
+    vi.resetModules()
+    const { createServer } = await import('../src/server.js')
+    const controlApi = await startFakeControlApi({
+      slackTargets: [
+        {
+          targetId: 'slack:target-a',
+          hostRef: 'agent-a',
+          namespace: 'channels',
+          name: 'slack-app',
+          botUserId: 'U0FIXTUREA',
+          providerWorkspaceId: 'T0FIXTURE1',
+          replyOnlyWhenMentioned: true,
+          replyInThreads: true,
+        },
+      ],
+    })
+    controlApi.setSlackVerifyResponse('slack:target-a', {
+      status: 200,
+      body: readBody(CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE),
+    })
+    const channelReader = await startFakeChannelReader()
+    const reader: http.Server = createServer({
+      port: 0,
+      mcpHostBaseUrl: '',
+      mcpHostRef: '',
+      mcpHostTargets: [],
+      enabledMedia: new Set(['slack']),
+      mcpHostTimeoutMs: 5000,
+      mcpHostMessageTimeoutMs: 120_000,
+      rateLimitWindowMs: 60_000,
+      rateLimitMaxRequests: 120,
+      controlApiBaseUrl: controlApi.baseUrl,
+      controlApiToken: 'test-token',
+      controlApiTimeoutMs: 4000,
+      channelReaderUrlTemplate: channelReader.urlTemplate,
+      channelReaderHandoffToken: 'test-token',
+      channelReaderHandoffTimeoutMs: 4000,
+    })
+    try {
+      await new Promise<void>(resolve => reader.listen(0, '127.0.0.1', resolve))
+      const readerUrl = new URL('http://127.0.0.1')
+      readerUrl.port = String((reader.address() as AddressInfo).port)
+      readerUrl.pathname = `/webhooks/slack/${encodeURIComponent('slack:target-a')}`
+
+      // The fixture is signed at a fixed time, and control-api's fake refuses a timestamp
+      // more than 300 s from now. Put the clock at the fixture's signing time so the
+      // request the server sends carries the fixture's own timestamp.
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(Number(fixture.timestamp) * 1000)
+      const response = await realFetch(readerUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-slack-request-timestamp': String(fixture.timestamp),
+          'x-slack-signature': String(fixture.signature),
+        },
+        body: Buffer.from(String(fixture.rawBodyBase64), 'base64'),
       })
-      vi.stubGlobal('fetch', fetchMock)
-      const request = {
-        targetId: 'slack:target-a',
-        timestamp: String(fixture.timestamp),
-        signature: String(fixture.signature),
-        rawBody: Buffer.from(String(fixture.rawBodyBase64), 'base64'),
-      }
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ ok: true })
 
-      const result =
-        botIdentity === 'required'
-          ? await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
-          : await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'not_required' })
-
-      expect(result.ok).toBe(true)
-      expect(fetchMock).toHaveBeenCalledOnce()
-      const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
-      expect(JSON.parse(String(init.body))).toEqual(fixture)
+      // Witness: exactly one verify request left the server.
+      expect(verifyBodies).toHaveLength(1)
+      expect(verifyBodies[0]).toEqual(fixture)
+      expect(fixture.opensThread).toBe(false)
+      // control-api's fake received that one request, with the same `opensThread`.
+      expect(controlApi.slackVerifyRequests).toHaveLength(1)
+      expect(controlApi.slackVerifyRequests[0]!.opensThread).toBe(false)
+      await waitForHandoffs(channelReader, 1)
+    } finally {
+      vi.useRealTimers()
+      reader.closeAllConnections()
+      await new Promise<void>(resolve => reader.close(() => resolve()))
+      await controlApi.close()
+      await channelReader.close()
     }
-  )
+  })
 
   it("resolveTeamsTarget accepts the 200 body control-api's resolve route produces", async () => {
     const body = readBody(CONTROL_API_TEAMS_RESOLVE_BODY)
