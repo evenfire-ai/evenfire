@@ -666,8 +666,8 @@ message mentions this app, anywhere in it. Start the message with the mention,
 as in `@YourApp /approve` or `@YourApp /deny`, so that Slack does not take it
 for a slash command, as it does with `/verify`. In a 1:1 DM it counts without a
 mention; type it with a backslash (`\approve`, `\deny`), because Slack takes a
-message that starts with `/` for a slash command. Both hold whatever **Only
-reply when mentioned** says. The commands are `/approve`, `/approve always`, `/deny`, the
+message that starts with `/` for a slash command. Neither rule depends on a
+channel setting. The commands are `/approve`, `/approve always`, `/deny`, the
 same three with a backslash (`\approve`, `\approve always`, `\deny`), and
 `/approve <workflow>` / `/deny <workflow>` (also `\approve <workflow>` /
 `\deny <workflow>`). Case and extra spaces do not matter.
