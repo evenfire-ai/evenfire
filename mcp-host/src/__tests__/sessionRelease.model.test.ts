@@ -9,7 +9,9 @@
  * or the poll of a stored result) and `Unlink` the authorize handler, with the
  * resolve client (PWC) mocked at its boundary and answering with the recorded
  * control-api answers of `tests/contracts/control-api-resolve-response-bodies.json`;
- * `SameEvent` delivers one provider event through CC A and CC B. A channel
+ * `SameEvent` delivers one provider event through CC A and CC B; the delivery
+ * key carries `<namespace>/<name>` of the receiving CC, so each delivery is
+ * its own task in its CC's session. A channel
  * message may carry a retained file or image attachment, ingested first through
  * the real ingest handler. `fc.scheduler()` orders the LLM stub, the identity
  * resolver and the ingest's identity await, so a completion, a suspension and a
@@ -341,8 +343,13 @@ interface Real {
   asyncErrors: string[]
   counter: number
   suspensions: number
-  /** Each SameEvent: the first delivery's task and the second delivery's response. */
-  sameEvents: Array<{ firstTaskId: string; response?: MessageResponse }>
+  /** Each SameEvent: the task and key of the delivery through CC A and of the one through CC B. */
+  sameEvents: Array<{
+    firstTaskId: string
+    firstKey: string
+    secondTaskId: string
+    secondKey: string
+  }>
   /** Every attachment read of an executor: the executor's session key and the ids it read. */
   hydrations: Array<{ key: string; ids: string[] }>
   rt: Runtime
@@ -943,9 +950,13 @@ function checkSessionPerCc(m: Model, real: Real): void {
         .state
     ).toBe('ended')
   }
-  // The second delivery of one event attached to the first task.
+  // The second delivery of one event, through another CC, is its own task in
+  // that CC's session.
   for (const event of real.sameEvents) {
-    expect(event.response?.taskId).toBe(event.firstTaskId)
+    expect(event.secondTaskId).not.toBe(event.firstTaskId)
+    expect(event.secondKey).not.toBe(event.firstKey)
+    expect(m.taskKeys.get(event.firstTaskId)).toBe(event.firstKey)
+    expect(m.taskKeys.get(event.secondTaskId)).toBe(event.secondKey)
   }
 }
 
@@ -986,8 +997,15 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
   async run(m: Model, real: Real): Promise<void> {
     await this.runWithMessageId(m, real)
   }
-  /** Runs the enqueue and returns the delivery's messageId. */
-  async runWithMessageId(m: Model, real: Real): Promise<string> {
+  /**
+   * Runs the enqueue and returns the delivery's messageId and the task it
+   * queued. `eventMessageId` delivers an earlier provider event again.
+   */
+  async runWithMessageId(
+    m: Model,
+    real: Real,
+    eventMessageId?: string
+  ): Promise<{ messageId: string; taskId: string; key: string }> {
     const lane = this.lane
     const n = real.counter++
     if (lane === 'cron0' || lane === 'cron1' || lane === 'cronOrigin') {
@@ -1020,7 +1038,7 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
       plans.push(this.plan)
       real.plans.set(lane, plans)
     }
-    const messageId = `m-l20m-${n}`
+    const messageId = eventMessageId ?? `m-l20m-${n}`
     if (this.plan === 'identity_fail') real.transientMessageIds.add(messageId)
     // The attachment is ingested first, as channel-reader uploads it before the
     // message; the ingest's identity await runs under the scheduler.
@@ -1095,7 +1113,7 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
     if (attached) m.attachments.set(taskId, attached)
     modelKey(m, key).queue.push(task)
     advance(m, key)
-    return messageId
+    return { messageId, taskId, key }
   }
   toString(): string {
     return `Enqueue(${this.lane}, ${this.plan}, ${this.attachment})`
@@ -1427,44 +1445,30 @@ class UnlinkCmd implements fc.AsyncCommand<Model, Real> {
 
 /**
  * One provider event (one `messageId`) delivered through CC A and then CC B
- * in turn: the delivery dedupe key carries no CC, so the second delivery
- * attaches to the first task and admits nothing.
+ * in turn: the delivery dedupe key carries `<namespace>/<name>` of the
+ * receiving CC, so the second delivery is its own run, enqueued exactly once
+ * under CC B's key (the enqueue capture asserts one call) and tracked by the
+ * model like any other task of CC B.
  */
 class SameEventCmd implements fc.AsyncCommand<Model, Real> {
   private readonly first: EnqueueCmd
+  private readonly second: EnqueueCmd
   constructor(readonly plan: Plan) {
     this.first = new EnqueueCmd('sA', plan)
+    this.second = new EnqueueCmd('sB', plan)
   }
   check(m: Model): boolean {
-    return !m.revoked.has('sB') && this.first.check(m)
+    return this.first.check(m) && this.second.check(m)
   }
   async run(m: Model, real: Real): Promise<void> {
-    const messageId = await this.first.runWithMessageId(m, real)
-    // The first delivery's task: the last task recorded under CC A's key.
-    const taskId = [...m.taskKeys].filter(([, key]) => key === laneKey(m, 'sA')).at(-1)![0]
-    const enqueue = vi.spyOn(real.rt.sessionProcessor, 'enqueue')
-    const entry: Real['sameEvents'][number] = { firstTaskId: taskId }
-    real.sameEvents.push(entry)
-    try {
-      void real.rt
-        .send({
-          content: `Hello l20m-sA ${messageId} again`,
-          channelType: 'slack',
-          channelId: CHANNELS.sB.chat,
-          sender: CHANNELS.sB.sender,
-          timestamp: new Date().toISOString(),
-          messageId,
-          hostRef: 'ns/host-l20m',
-          admittedLinkedUserId: LINKED_USER,
-          providerIdentity: identity('sB'),
-        })
-        .then(response => {
-          entry.response = response
-        })
-      expect(enqueue).toHaveBeenCalledTimes(0)
-    } finally {
-      enqueue.mockRestore()
-    }
+    const first = await this.first.runWithMessageId(m, real)
+    const second = await this.second.runWithMessageId(m, real, first.messageId)
+    real.sameEvents.push({
+      firstTaskId: first.taskId,
+      firstKey: first.key,
+      secondTaskId: second.taskId,
+      secondKey: second.key,
+    })
   }
   toString(): string {
     return `SameEvent(sA,sB, ${this.plan})`

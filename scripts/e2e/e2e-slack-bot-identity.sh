@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Slack bot identity lane: two Slack agent apps in one workspace, both bound to
-# one Host with replyOnlyWhenMentioned true, receive the same channel messages.
+# one Host, receive the same channel messages. No replayed message is in a
+# one-to-one DM or a thread, or is only a mention, so the reader hands a
+# person's message (or edit) to a bot when its text mentions that bot in any
+# position or is a text approval command, and ignores it otherwise. The reader
+# does not read the channels' stored replyOnlyWhenMentioned, which
+# lane-objects.cjs still sets to true.
 # A fake Slack provider pod replays recorded Events API envelopes to the
 # approval reader's two Slack target routes and the lane checks which bot each
 # message reaches:

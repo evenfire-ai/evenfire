@@ -134,7 +134,7 @@ copy the new URL into the provider's settings.
 | `spec.slack[].title`                  | string   | no                         | Slack conversation title captured at setup.                                                                                                                                                                                                           |
 | `spec.slack[].userIds`                | string[] | yes for workflow approvals | Allowed Slack user IDs for this group (e.g. `U0123456789`). Workflow approval decisions use this stable identity.                                                                                                                                     |
 | `spec.slack[].userNames`              | string[] | legacy                     | Legacy allowed Slack usernames for non-workflow chat filtering. Usernames are not accepted as workflow approval identity.                                                                                                                             |
-| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | Not read for Slack apps. Slack messages arrive through `workflow-approval-request-reader`, which takes this setting from `spec.slackSettings.replyOnlyWhenMentioned`. |
+| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | Deprecated and not read. Slack messages arrive through `workflow-approval-request-reader`, which decides whether to answer from the mentions and the thread, not from this setting or from `spec.slackSettings.replyOnlyWhenMentioned`. |
 
 > **Schema constraint (`anyOf`).** `channelId` alone is not a valid Slack group.
 > Every `slack[]` entry must additionally supply **either** `userIds` **and**
@@ -149,7 +149,7 @@ copy the new URL into the provider's settings.
 | `spec.slackSettings`                        | object  | no       | Public Slack app metadata and global bot behavior for conversations confirmed later. App secrets stay in `credentialsSecretRef`. |
 | `spec.slackSettings.workspaceId`            | string  | no       | Slack workspace/team ID (pattern `^T[A-Z0-9]+$`) used while conversations are confirmed.                          |
 | `spec.slackSettings.botHandle`              | string  | no       | Slack App name shown to users during setup.                                                                       |
-| `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, a message in a channel or group DM is processed only when it mentions the app; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels and group DMs, whatever this flag says. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere. |
+| `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | Deprecated: no longer decides whether a message is answered, and the Slack reader does not read it. A stored value is kept for a previous release, which still reads it. A message in a channel or group DM is processed when it mentions the app, or when it is a follow-up in a thread this app follows alone and names no other bot; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels, group DMs and threads. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere. |
 | `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. If `false` or unset, responses are posted at the top level, except that a message sent inside a thread is answered in that thread, in a direct message too. |
 
 ### Microsoft Teams
@@ -178,7 +178,7 @@ recorded here as users confirm them.
 | `spec.teamsSettings.appName` | string | no | Teams app or bot name shown during user setup. |
 | `spec.teamsSettings.tenantId` | string (UUID) | no | Microsoft Entra tenant ID for the bot. |
 | `spec.teamsSettings.appId` | string (UUID) | no | Microsoft app (client) ID for the bot. The client secret stays in `credentialsSecretRef` as `teams-app-password`. |
-| `spec.teamsSettings.replyOnlyWhenMentioned` | boolean | no | If `true`, process Teams messages only when the bot is mentioned. |
+| `spec.teamsSettings.replyOnlyWhenMentioned` | boolean | no | Deprecated: no longer decides whether a message is answered. The Teams reader does not read it and processes Teams messages as if it were true. A stored value is kept for a previous release, which still reads it. |
 
 At least one channel group (`telegram`, `email`, `slack`, or `teams`) should be defined for the
 CRD to be useful, though the schema does not enforce this.
