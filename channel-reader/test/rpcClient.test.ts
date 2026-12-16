@@ -173,6 +173,7 @@ describe('RPCClient - sendMessage()', () => {
           requestId: 'req-1',
           userId: 'user-1',
           notification: 'Approve tool use?',
+          alwaysApproveAllowed: false,
         },
       })
     )
@@ -182,27 +183,47 @@ describe('RPCClient - sendMessage()', () => {
 
     expect(result.status).toBe('waiting_approval')
     expect(result.approval?.requestId).toBe('req-1')
+    expect(result.approval?.alwaysApproveAllowed).toBe(false)
   })
 
-  it('keeps alwaysApproveAllowed when the Host says the card cannot store a grant', async () => {
+  // An ordinary card: the Host sends alwaysApproveAllowed only when it is false
+  // (pendingApprovalWireFields, mcp-host/src/core/conversation/pendingApprovalView.ts),
+  // so this answer has no such key and channel-reader offers the lasting grant
+  // (lastingGrantAllowed, src/main.ts). The answer has the shape of the Host's
+  // synchronous approval answer (IncomingMessageHandler.attachListeners,
+  // mcp-host/src/messageHandler.ts) and the request id, user, notification and
+  // model of the Host's test 'resolves a generic waiting_approval without connect
+  // fields (back-compat, sync path)' (mcp-host/src/__tests__/messageHandler.test.ts).
+  // The Host generates the task id.
+  it('returns an approval answer without alwaysApproveAllowed as the Host sent it', async () => {
     mockFetch.mockReturnValueOnce(
       mockOkResponse({
         success: true,
         status: 'waiting_approval',
         approval: {
           taskId: 'task-1',
-          requestId: 'req-1',
+          requestId: 'req-generic',
           userId: 'user-1',
-          notification: 'Tool was denied and must be approved again.',
-          alwaysApproveAllowed: false,
+          notification: 'Approve shell_exec?',
         },
+        model: 'test-model',
       })
     )
 
     const client = new RPCClient('http://localhost:9999')
     const result = await client.sendMessage(makeMessage())
 
-    expect(result.approval?.alwaysApproveAllowed).toBe(false)
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(result.status).toBe('waiting_approval')
+    // A second literal: the client returns the parsed object itself, so comparing
+    // with the object given to mockOkResponse would pass after an in-place rewrite.
+    expect(result.approval).toStrictEqual({
+      taskId: 'task-1',
+      requestId: 'req-generic',
+      userId: 'user-1',
+      notification: 'Approve shell_exec?',
+    })
+    expect(result.approval).not.toHaveProperty('alwaysApproveAllowed')
   })
 
   it('returns error response on HTTP failure', async () => {
