@@ -1320,54 +1320,6 @@ describe('routes/resources', () => {
       })
     })
 
-    async function confirmTelegramChannel(
-      app: express.Express,
-      gateway: MockGateway,
-      hostName: string
-    ) {
-      const channelName = `${hostName}-telegram`
-      await request(app)
-        .post('/admin/communication-channels')
-        .send({ metadata: { name: channelName }, spec: { hostRef: hostName, telegram: [] } })
-        .expect(201)
-      await addTelegramTargetAssociation(
-        gateway as never,
-        {
-          id: `telegram:${channelName}`,
-          medium: 'telegram',
-          agentName: hostName,
-          channelName,
-          channelNamespace: config.communicationChannelsNamespace,
-          botLabel: 'Release bot',
-          botUsername: null,
-          botDeepLink: null,
-          replyOnlyWhenMentioned: false,
-          status: 'ready',
-        },
-        {
-          userId: 'user-1',
-          providerUserId: 'telegram-user-1',
-          providerChannelId: '-1001234567890',
-          providerChannelType: 'group',
-          providerChannelTitle: 'Release room',
-        }
-      )
-    }
-
-    async function seedEmailOnlyChannel(gateway: MockGateway, hostName: string) {
-      await gateway.createResource(
-        'communicationchannels',
-        {
-          metadata: { name: `${hostName}-email` },
-          spec: {
-            hostRef: hostName,
-            email: [{ channelId: 'support-inbox', emails: ['ops@example.com'] }],
-          },
-        },
-        config.communicationChannelsNamespace
-      )
-    }
-
     it('a version-less PUT does not restore a model another writer already removed', async () => {
       class ModelRacingGateway extends MockGateway {
         private hostReads = 0
