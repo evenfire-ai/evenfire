@@ -46,7 +46,7 @@ function optionalString(value: unknown): string | null {
   return normalized ? normalized : null
 }
 
-function normalizeTelegramIdentity(params: TelegramIdentity): TelegramIdentity | null {
+export function normalizeTelegramIdentity(params: TelegramIdentity): TelegramIdentity | null {
   const providerUserId = optionalString(params.providerUserId)
   const providerChannelId = optionalString(params.providerChannelId)
   const providerChannelType = optionalString(params.providerChannelType)
@@ -406,4 +406,9 @@ export async function isTelegramProviderEventChallengeForUser(params: {
     [params.challengeId, params.userId, TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID]
   )
   return (result.rowCount ?? 0) > 0
+}
+
+/** The limiter key of one sender's code confirm attempts through one Host. The sender id is last. */
+export function telegramCodeConfirmSenderKey(callerKey: string, providerUserId: string): string {
+  return `telegram-code-confirm:${callerKey}:${providerUserId}`
 }

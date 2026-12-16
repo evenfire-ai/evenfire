@@ -10,6 +10,7 @@ import type { K8sGateway } from '../src/k8s.js'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import { telegramCodeConfirmSenderKey } from '../src/services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
@@ -65,6 +66,8 @@ const NS = 'channels'
 const SCOPE = 'workflow:approval:resolve'
 const USER_A = '6b2e8d2b-4c3f-4b7a-8d92-6f3b8c4d5e02'
 const SENDER = '700000101'
+const SENDER_2 = '700000102'
+const ATTEMPTS = 5
 const FIXTURE_READ = '/* fixture read */'
 const CONFIRM_PATH = '/workflow-approval-mediums/telegram/challenges/confirm-provider-event'
 
@@ -292,6 +295,23 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     })
     resetIo()
     return { id: challenge.challengeId, code: challenge.code }
+  }
+
+  async function counterOf(key: string): Promise<number | null> {
+    const { rows } = await pool.query<{ count: number }>(
+      `${FIXTURE_READ} SELECT count FROM rate_limit_buckets WHERE bucket_key = $1`,
+      [key]
+    )
+    if (rows.length > 1) throw new Error(`more than one window counted for ${key}`)
+    return rows[0] ? Number(rows[0].count) : null
+  }
+
+  // Pins Date a few seconds after the start of a limiter window, so every
+  // request of a test lands in that window until the test moves Date on.
+  function pinToWindowStart(): number {
+    const windowStart = Math.ceil(Date.now() / 60_000) * 60_000
+    vi.useFakeTimers({ toFake: ['Date'], now: windowStart + 2_000 })
+    return windowStart
   }
 
   async function expectHostAConfirms(code: string, name = 'tg-a'): Promise<void> {
@@ -551,6 +571,142 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       expect(challengeReads()).toBe(0)
 
       await expectHostAConfirms(challenge.code)
+    })
+  })
+
+  describe('sender limit', () => {
+    async function sendWrongCodes(
+      caller: Caller,
+      code: string,
+      sender: string,
+      times: number
+    ): Promise<number[]> {
+      const statuses: number[] = []
+      for (let attempt = 0; attempt < times; attempt += 1) {
+        const res = await confirm(
+          caller,
+          confirmBody(otherCode(code), target('tg-a', HOST_A), undefined, sender)
+        )
+        statuses.push(res.status)
+      }
+      return statuses
+    }
+
+    it('answers 429 telegram_code_confirm_rate_limited at the sender limit without reading a challenge, and 200 in the next window', async () => {
+      const windowStart = pinToWindowStart()
+      const challenge = await createChallenge('tg-a')
+      const rowBefore = await challengeState(challenge.id)
+
+      expect(await sendWrongCodes('hostA', challenge.code, SENDER, ATTEMPTS)).toEqual(
+        Array(ATTEMPTS).fill(404)
+      )
+      // Witness: every admitted request read the challenges.
+      expect(challengeReads()).toBe(ATTEMPTS)
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_A, SENDER))).toBe(ATTEMPTS)
+      const readsBefore = challengeReads()
+      const channelReadsBefore = channelReads('tg-a')
+
+      const limited = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(limited.status).toBe(429)
+      expect(limited.body).toEqual({
+        error: 'telegram_code_confirm_rate_limited',
+        retryAfterSeconds: expect.any(Number),
+      })
+      expect(challengeReads()).toBe(readsBefore)
+      expect(channelReads('tg-a')).toBe(channelReadsBefore)
+      expect(await challengeState(challenge.id)).toEqual(rowBefore)
+
+      vi.setSystemTime(windowStart + 60_000 + 2_000)
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 404 challenge_not_found for a second sender id after the first is limited', async () => {
+      pinToWindowStart()
+      const challenge = await createChallenge('tg-a')
+      expect(await sendWrongCodes('hostA', challenge.code, SENDER, ATTEMPTS + 1)).toEqual([
+        ...Array(ATTEMPTS).fill(404),
+        429,
+      ])
+
+      const second = await confirm(
+        'hostA',
+        confirmBody(otherCode(challenge.code), target('tg-a', HOST_A), undefined, SENDER_2)
+      )
+
+      expect(second.status).toBe(404)
+      expect(second.body).toEqual({ error: 'challenge_not_found' })
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_A, SENDER_2))).toBe(1)
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_A, SENDER))).toBe(ATTEMPTS + 1)
+    })
+
+    it('answers 404 challenge_not_found for the same sender id through a second Host token after it is limited', async () => {
+      pinToWindowStart()
+      const challenge = await createChallenge('tg-a')
+      expect(await sendWrongCodes('hostA', challenge.code, SENDER, ATTEMPTS + 1)).toEqual([
+        ...Array(ATTEMPTS).fill(404),
+        429,
+      ])
+
+      const second = await confirm(
+        'hostB',
+        confirmBody(otherCode(challenge.code), target('tg-b', HOST_B))
+      )
+
+      expect(second.status).toBe(404)
+      expect(second.body).toEqual({ error: 'challenge_not_found' })
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_B, SENDER))).toBe(1)
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_A, SENDER))).toBe(ATTEMPTS + 1)
+    })
+
+    it('answers 503 rate_limit_unavailable without reading a challenge when the limiter cannot count', async () => {
+      const challenge = await createChallenge('tg-a')
+      const rowBefore = await challengeState(challenge.id)
+      expect(await sendWrongCodes('hostA', challenge.code, SENDER, 1)).toEqual([404])
+      // Witness: an admitted request reads the challenges.
+      expect(challengeReads()).toBeGreaterThan(0)
+      const readsBefore = challengeReads()
+      const channelReadsBefore = channelReads('tg-a')
+
+      failLimiterStatements = true
+      const unavailable = await confirm(
+        'hostA',
+        confirmBody(challenge.code, target('tg-a', HOST_A))
+      )
+      failLimiterStatements = false
+
+      expect(unavailable.status).toBe(503)
+      expect(unavailable.body).toMatchObject({ error: 'rate_limit_unavailable' })
+      expect(challengeReads()).toBe(readsBefore)
+      expect(channelReads('tg-a')).toBe(channelReadsBefore)
+      expect(await challengeState(challenge.id)).toEqual(rowBefore)
+
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('answers 400 without counting when the code or sender identity is malformed', async () => {
+      pinToWindowStart()
+      const challenge = await createChallenge('tg-a')
+      const statuses: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let attempt = 0; attempt < ATTEMPTS + 1; attempt += 1) {
+        statuses.push(await confirm('hostA', confirmBody('abc', target('tg-a', HOST_A))))
+      }
+      for (let attempt = 0; attempt < ATTEMPTS + 1; attempt += 1) {
+        statuses.push(
+          await confirm('hostA', {
+            ...confirmBody(otherCode(challenge.code), target('tg-a', HOST_A)),
+            providerChannelType: 'channel',
+          })
+        )
+      }
+
+      expect(statuses.map(answer => answer.status)).toEqual(Array(2 * (ATTEMPTS + 1)).fill(400))
+      expect(statuses[0]!.body).toEqual({ error: 'invalid_code' })
+      expect(statuses[ATTEMPTS + 1]!.body).toEqual({ error: 'invalid_provider_identity' })
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_A, SENDER))).toBeNull()
+
+      // Witness: a well-formed request is admitted and counted.
+      expect(await sendWrongCodes('hostA', challenge.code, SENDER, 1)).toEqual([404])
+      expect(await counterOf(telegramCodeConfirmSenderKey(HOST_A, SENDER))).toBe(1)
     })
   })
 })

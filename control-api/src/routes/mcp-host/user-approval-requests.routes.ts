@@ -49,7 +49,11 @@ import {
   addTeamsTargetAssociation,
   resolveTeamsCommunicationChannelTarget,
 } from '../../services/workflowApprovalMediumTeamsVerificationService.js'
-import { confirmTelegramProviderEventChallenge } from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
+import {
+  confirmTelegramProviderEventChallenge,
+  normalizeTelegramIdentity,
+  telegramCodeConfirmSenderKey,
+} from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
 import { userCanAccessTelegramCommunicationChannel } from '../../services/workflowApprovalMediumTelegramVerificationService.js'
 import { recordProviderApprovalDecision } from '../../services/workflowApprovalProviderDecisionService.js'
 import { verifyTelegramOperationalChannelBinding } from '../../services/workflowApprovalTelegramChannelGateService.js'
@@ -447,6 +451,8 @@ const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
 /** Code confirm attempts one sender may make in one channel per limiter window. */
 const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
+/** Telegram code confirm attempts one sender may make through one Host per limiter window. */
+const TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 
 function classifyMcpHostCaller(
   callerKey: string
@@ -491,6 +497,16 @@ export function createUserApprovalRequestsRoutes(
     onBackendUnavailable: 'closed',
     onLimited: (_req, res, retryAfterSeconds) => {
       res.status(429).json({ ok: false, error: 'link_session_rate_limited', retryAfterSeconds })
+    },
+  })
+  // Telegram code confirm attempts, counted per sender for each confirming Host
+  // in PostgreSQL only: a request that cannot be counted is refused.
+  const enforceTelegramCodeConfirmAttempts = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_telegram_code_confirm',
+    maxPerMinute: TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW,
+    onBackendUnavailable: 'closed',
+    onLimited: (_req, res, retryAfterSeconds) => {
+      res.status(429).json({ error: 'telegram_code_confirm_rate_limited', retryAfterSeconds })
     },
   })
   // channel-reader claims each polled Slack channel every cycle, so the claim,
@@ -1383,6 +1399,23 @@ export function createUserApprovalRequestsRoutes(
           const providerChannelHandle = nullableString(body.providerChannelHandle)
           if (!/^\d{6}$/.test(code)) {
             return res.status(400).json({ error: 'invalid_code' })
+          }
+          const identity = normalizeTelegramIdentity({
+            providerUserId,
+            providerChannelId,
+            providerChannelType,
+            providerChannelTitle,
+            providerChannelHandle,
+          })
+          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
+          if (
+            !(await enforceTelegramCodeConfirmAttempts(
+              req,
+              res,
+              telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
+            ))
+          ) {
+            return
           }
           const result = await confirmTelegramProviderEventChallenge({
             gateway,
