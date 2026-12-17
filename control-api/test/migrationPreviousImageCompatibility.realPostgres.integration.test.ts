@@ -462,7 +462,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
       communicationChannelRef: string | null
     }
 
-    it('the previous image acks a delivery the new claim wrote; after its claim, an ack matches only the stale medium, and through Slack only an owned, active stale channel', async () => {
+    it('the previous image acks a delivery the new claim wrote; after its claim, an ack matches only the stale medium, with Slack needing an owned, active stale channel and Teams its owned channel ref', async () => {
       vi.resetModules()
       const actualDb = await vi.importActual<typeof import('../src/db.js')>('../src/db.js')
       vi.doMock('../src/db.js', () => ({
@@ -525,7 +525,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
               providerUserId: `aad-prev-${tag}`,
               providerChannelId: `19:prev-${tag}@thread.tacv2`,
               providerWorkspaceId: 'tenant-prev',
-              communicationChannelRef: null,
+              communicationChannelRef: `channels/prev-teams-${tag}`,
             },
           }
           for (const account of Object.values(accounts)) {
@@ -671,8 +671,14 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           await previousClaim(stale.id)
           expect({ medium, row: await state(stale.id) }).toEqual({
             medium,
-            row: { status: 'retrying', attempts: 2, claimedMedium: medium, claimedRef: null },
+            row: {
+              status: 'retrying',
+              attempts: 2,
+              claimedMedium: medium,
+              claimedRef: medium === 'teams' ? stale.accounts.teams.communicationChannelRef : null,
+            },
           })
+          if (medium === 'teams') ownedRefs.add(stale.accounts.teams.communicationChannelRef!)
           expect({ medium, acked: await newAck(stale.id, stale.accounts[medium]) }).toEqual({
             medium,
             acked: true,
@@ -684,6 +690,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
         const staleTeams = await claimedDelivery('teams')
         await previousClaim(staleTeams.id)
         expect(await newAck(staleTeams.id, staleTeams.accounts.telegram)).toBe(false)
+        ownedRefs.add(staleTeams.accounts.teams.communicationChannelRef!)
         expect(await newAck(staleTeams.id, staleTeams.accounts.teams)).toBe(true)
       } finally {
         config.notificationsDesktopFirstEnabled = previousDesktopFirst
