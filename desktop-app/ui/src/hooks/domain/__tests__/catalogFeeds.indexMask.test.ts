@@ -103,4 +103,30 @@ describe('the index sample of an agent that leaves the access list', () => {
 
     expect(rowIn('k')?.title).not.toBe('Old')
   })
+
+  it('takes no read of the agent while it is out of the list (V-1)', async () => {
+    await harness(() => false)
+    await h.start(['agent:a'])
+    h.authority.agentNames = ['b']
+    h.feeds.agentNamesChanged()
+    await h.settle()
+
+    // A read of the agent issued and answered while it is out (a facade).
+    await h.track(h.store.renameChat('a', 'k', 'While out'))
+    const index = await h.store.getIndex('a')
+    h.feeds.facadeMerged(
+      'a',
+      { entries: index.chats, deletedChatIds: [] },
+      h.feeds.beginLocalRead()
+    )
+    await h.settle()
+    expect([...h.feeds.mask().localEntries.keys()].filter(key => key.startsWith('a:'))).toEqual([])
+
+    failReads = 1
+    h.authority.agentNames = ['a', 'b']
+    h.feeds.agentNamesChanged()
+    await h.settle()
+
+    expect(rowIn('k')).toMatchObject({ title: 'Chat k', titleSource: 'placeholder' })
+  })
 })
