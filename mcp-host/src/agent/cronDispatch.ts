@@ -6,10 +6,20 @@
  * sessionProcessor.enqueue after each cron fire.
  */
 import type { Attachment } from '../core/types'
+import { logger } from '../logger'
 import type { Task, TaskResponsePayload } from '../queue/types'
 import { type SessionProcessor, resolveCronTaskSessionKey, serializeSessionKey } from '../session'
 import type { CronScheduler } from './cronScheduler'
 import type { CronJob } from './types'
+
+/**
+ * channel-reader posts a stored result as it is and cannot tell a failure from an
+ * answer, so the text of a failed task is written here. The error's own message may be
+ * provider text: it goes to the log, never to the conversation.
+ */
+const CRON_FAILURE_TEMPORARY = "⚠️ A scheduled task couldn't finish because of a temporary problem."
+const CRON_FAILURE_OTHER =
+  "⚠️ A scheduled task couldn't finish. If it keeps happening, contact your admin."
 
 export type PendingCronResult = {
   origin: NonNullable<CronJob['origin']>
@@ -69,9 +79,20 @@ export function wireCronDispatch(cronScheduler: CronScheduler, deps: CronDispatc
       const origin = job.origin
       cronTask.responseCallback = async (payload: TaskResponsePayload) => {
         const attachments = deps.sanitizeAttachments(payload.attachments)
-        const response = payload.error
-          ? `Error: ${payload.error.message}`
-          : (payload.response ?? '')
+        let response = payload.response ?? ''
+        if (payload.error) {
+          response = payload.error.retryable ? CRON_FAILURE_TEMPORARY : CRON_FAILURE_OTHER
+          logger.error(
+            {
+              component: 'CronDispatch',
+              taskId: cronTask.id,
+              jobId: job.id,
+              errorCode: payload.error.code,
+              errorMessage: payload.error.message,
+            },
+            'Scheduled task failed'
+          )
+        }
         deps.pendingCronResults.set(cronTask.id, {
           origin,
           response,
@@ -81,8 +102,16 @@ export function wireCronDispatch(cronScheduler: CronScheduler, deps: CronDispatc
           timestamp: new Date(),
           status: 'completed',
         })
-        console.log(
-          `[CronDispatch] Cron result stored for delivery: task=${cronTask.id}, job=${job.name}, channel=${origin.channelType}:${origin.channelId}`
+        logger.info(
+          {
+            component: 'CronDispatch',
+            taskId: cronTask.id,
+            jobId: job.id,
+            jobName: job.name,
+            channelType: origin.channelType,
+            channelId: origin.channelId,
+          },
+          'Cron result stored for delivery'
         )
       }
     }
@@ -102,8 +131,9 @@ export function wireCronDispatch(cronScheduler: CronScheduler, deps: CronDispatc
       // Issue #529 safety net: a missing SessionProcessor would silently orphan
       // the cron task — the exact regression this module fixes. The optional
       // chain used to swallow this with no trace. Surface it loudly instead.
-      console.error(
-        `[CronDispatch] sessionProcessor unavailable — cron task ${cronTask.id} (job=${job.name}) was NOT dispatched`
+      logger.error(
+        { component: 'CronDispatch', taskId: cronTask.id, jobId: job.id, jobName: job.name },
+        'sessionProcessor unavailable — cron task was NOT dispatched'
       )
     }
   })

@@ -29,7 +29,11 @@ export interface ApprovalModeInputs {
   /** The Host's `statelessLifecycle`, as the approval gate reads it. */
   statelessLifecycle(): boolean
   classifierAvailable(args: Record<string, unknown>): boolean
-  classify(call: ToolCall, description: string): Promise<ShellVerdict>
+  /**
+   * `signal` is a caller's own cancellation (a helper's deadline), honoured
+   * alongside the task's abort. The loop's own admission passes none.
+   */
+  classify(call: ToolCall, description: string, signal?: AbortSignal): Promise<ShellVerdict>
   /**
    * The per-tool CRD overrides in force (`spec.approval.tools`), the same
    * source the native gate reads. Optional: when absent, the typed-git

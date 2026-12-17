@@ -18,12 +18,12 @@ import { CreatePageHeader } from '@components/CreatePageHeader'
 import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { IconBroadcast } from '@components/Sidebar/icons'
-import { SlackReplyToAllWarning } from '@components/SlackReplyToAllWarning'
 import { useToast } from '@components/Toast'
 import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicationChannelFlow'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { apiGet, apiSend, isSilentApiError } from '@lib/api'
 import {
+  type CredentialOperation,
   buildCredentialOperationPlan,
   cleanCredentialStates,
   credentialStateIsDirty,
@@ -107,6 +107,55 @@ function extractCredentialKeys(response: unknown): string[] | undefined {
   const keys = (response as { keys?: unknown }).keys
   if (!Array.isArray(keys)) return undefined
   return keys.filter((key): key is string => typeof key === 'string')
+}
+
+/** The provider types a channel spec configures, as the credential plan reads them. */
+function credentialChannelTypesOfSpec(
+  spec: ReturnType<typeof buildCommunicationChannelSpec>
+): ChannelType[] {
+  return [
+    ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
+    ...(spec.slack || spec.slackSettings ? (['slack'] as const) : []),
+    ...(spec.teams || spec.teamsSettings ? (['teams'] as const) : []),
+    ...(spec.email ? (['email'] as const) : []),
+  ]
+}
+
+/**
+ * What one Save learned about its channel spec `PUT`.
+ * - `accepted`: a 2xx answer.
+ * - `refused`: an answer the route gives before it writes the channel: any 4xx
+ *   other than `communication_channel_crd_outdated`, and the 503
+ *   `slack_app_check_unavailable` of the Slack app check.
+ * - `unknown`: no answer arrived (a timeout or a network error throws without
+ *   a `status`), a 5xx other than that 503, or the 409
+ *   `communication_channel_crd_outdated`, which the route sends after the write.
+ * - `notSent`: the spec was not dirty.
+ */
+type SpecOutcome = 'accepted' | 'refused' | 'unknown' | 'notSent'
+
+function specPutFailureOutcome(error: unknown): 'refused' | 'unknown' {
+  const answer =
+    error && typeof error === 'object' ? (error as { status?: unknown; code?: unknown }) : {}
+  if (typeof answer.status !== 'number') return 'unknown'
+  if (
+    answer.status >= 400 &&
+    answer.status <= 499 &&
+    answer.code !== 'communication_channel_crd_outdated'
+  ) {
+    return 'refused'
+  }
+  if (answer.status === 503 && answer.code === 'slack_app_check_unavailable') return 'refused'
+  return 'unknown'
+}
+
+function saveErrorText(error: unknown): string {
+  return error instanceof Error ? error.message : 'Failed to save communication channel'
+}
+
+/** An error text as a sentence: one final period, never two. */
+function asSentence(text: string): string {
+  return text.endsWith('.') ? text : `${text}.`
 }
 
 function conversationsForProvider(
@@ -335,13 +384,7 @@ export default function EditCommunicationChannelPage() {
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeTab], [activeTab])
   const validCredentialChannelTypes = useMemo<ChannelType[]>(() => {
     if (!draft) return []
-    const spec = buildCommunicationChannelSpec(draft)
-    return [
-      ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
-      ...(spec.slack || spec.slackSettings ? (['slack'] as const) : []),
-      ...(spec.teams || spec.teamsSettings ? (['teams'] as const) : []),
-      ...(spec.email ? (['email'] as const) : []),
-    ]
+    return credentialChannelTypesOfSpec(buildCommunicationChannelSpec(draft))
   }, [draft])
   const specDirty = useMemo(
     () =>
@@ -496,87 +539,169 @@ export default function EditCommunicationChannelPage() {
 
     setSaving(true)
     setSaveError('')
-    let mutationCommitted = saveRefreshPending
-    let channelSettingsSaved = false
+    const channelPath = `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
+    // Facts of this submit only. No message is chosen from what an earlier
+    // submit or a conversation delete did: `saveRefreshPending` says that the
+    // page owes a refresh, never what this submit saved.
+    let specOutcome: SpecOutcome = 'notSent'
+    let specError: unknown = undefined
+    let credentialsSaved = false
     const failedLabels: string[] = []
+    const successful: CredentialKey[] = []
+    const replacements = plan.operations.filter(operation => operation.kind === 'replace')
+    let clears: CredentialOperation[] = plan.operations.filter(
+      operation => operation.kind === 'clear'
+    )
+
+    async function readStoredChannel() {
+      const storedItem = extractChannel(await apiGet(channelPath), name)
+      if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
+      const storedDraft = createCommunicationChannelDraft(storedItem)
+      return {
+        storedItem,
+        storedDraft,
+        storedTypes: credentialChannelTypesOfSpec(buildCommunicationChannelSpec(storedDraft)),
+      }
+    }
+
+    async function sendCredentialOperation(operation: CredentialOperation) {
+      try {
+        if (operation.kind === 'replace') {
+          await apiSend('PUT', `${channelPath}/credentials`, { [operation.key]: operation.value })
+        } else {
+          await apiSend('DELETE', `${channelPath}/credentials/${encodeURIComponent(operation.key)}`)
+        }
+        successful.push(operation.key)
+        credentialsSaved = true
+      } catch {
+        // Not dropped: the label is named in this submit's message, and the
+        // field stays dirty so the next Save sends it again.
+        failedLabels.push(operation.label)
+      }
+    }
+
+    function cleanSavedCredentials() {
+      const saved = [...successful]
+      setCredentialEditStates(current => cleanCredentialStates(current, saved))
+      setSaveRefreshPending(true)
+    }
+
+    let storedItem: CommunicationChannelItem | null = null
     try {
-      if (specDirty) {
-        await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
-          spec,
-        })
-        mutationCommitted = true
-        channelSettingsSaved = true
-        setSavedDraft(draft)
-        setSaveRefreshPending(true)
-      }
-
-      const channelResponse = await apiGet(
-        `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
-      )
-      const authoritativeItem = extractChannel(channelResponse, name)
-      if (!authoritativeItem) throw new Error(`Communication channel ${name} was not found.`)
-      const authoritativeDraft = createCommunicationChannelDraft(authoritativeItem)
-      const authoritativeSpec = buildCommunicationChannelSpec(authoritativeDraft)
-      const authoritativeTypes: ChannelType[] = [
-        ...(authoritativeSpec.telegram || authoritativeSpec.telegramSettings
-          ? (['telegram'] as const)
-          : []),
-        ...(authoritativeSpec.slack || authoritativeSpec.slackSettings ? (['slack'] as const) : []),
-        ...(authoritativeSpec.teams || authoritativeSpec.teamsSettings ? (['teams'] as const) : []),
-        ...(authoritativeSpec.email ? (['email'] as const) : []),
-      ]
-      // The stored key list predates this save: it is re-read only after the
-      // credential writes below.
-      const validatedPlan = buildCredentialOperationPlan(
-        credentialEditStates,
-        authoritativeTypes,
-        storedCredentialKeys ?? null
-      )
-      if (validatedPlan.invalidLabels.length) {
-        setItem(authoritativeItem)
-        setDraft(authoritativeDraft)
-        setSavedDraft(authoritativeDraft)
-        setSaveError(
-          `${channelSettingsSaved ? 'Channel settings were saved, but ' : ''}credential changes are no longer valid for: ${validatedPlan.invalidLabels.join(', ')}.`
+      if (!specDirty) {
+        // A clean spec writes no provider, so every operation is checked
+        // against the providers the channel stores now, before any write.
+        const stored = await readStoredChannel()
+        storedItem = stored.storedItem
+        const storedPlan = buildCredentialOperationPlan(
+          credentialEditStates,
+          stored.storedTypes,
+          storedCredentialKeys ?? null
         )
-        return
-      }
-
-      const successful: CredentialKey[] = []
-      for (const operation of validatedPlan.operations) {
-        try {
-          if (operation.kind === 'replace') {
-            await apiSend(
-              'PUT',
-              `/api/v1/admin/communication-channels/${encodeURIComponent(name)}/credentials`,
-              { [operation.key]: operation.value }
-            )
-          } else {
-            await apiSend(
-              'DELETE',
-              `/api/v1/admin/communication-channels/${encodeURIComponent(name)}/credentials/${encodeURIComponent(operation.key)}`
-            )
-          }
-          successful.push(operation.key)
-          mutationCommitted = true
-        } catch {
-          failedLabels.push(operation.label)
+        if (storedPlan.invalidLabels.length) {
+          setItem(stored.storedItem)
+          setDraft(stored.storedDraft)
+          setSavedDraft(stored.storedDraft)
+          setSaveError(
+            `credential changes are no longer valid for: ${storedPlan.invalidLabels.join(', ')}.`
+          )
+          return
         }
       }
 
-      if (successful.length) {
-        setCredentialEditStates(current => cleanCredentialStates(current, successful))
-        setSaveRefreshPending(true)
+      // Replacements go before the spec: the server checks a spec against the
+      // stored Secret (the one-Slack-app check, the keys of a newly enabled
+      // provider), so a key the spec depends on must be stored first. A failed
+      // replacement does not stop the spec; the server refuses the spec when it
+      // depended on that key.
+      for (const operation of replacements) await sendCredentialOperation(operation)
+      if (successful.length) cleanSavedCredentials()
+
+      if (specDirty) {
+        try {
+          await apiSend('PUT', channelPath, { spec })
+          specOutcome = 'accepted'
+          setSavedDraft(draft)
+          setSaveRefreshPending(true)
+        } catch (error) {
+          // Not dropped: the outcome and the error choose this submit's message.
+          specOutcome = specPutFailureOutcome(error)
+          specError = error
+        }
       }
 
+      if (specOutcome === 'refused' || specOutcome === 'unknown') {
+        // No clear and no read back: the spec may not be stored, and a clear
+        // could leave a provider the stored spec keeps without its key. The
+        // spec stays dirty, so the next Save sends the same PUT again. A
+        // replacement stored here is read back into the key list, so the panel
+        // and the next plan see it; a failure of that read shows in the panel.
+        if (successful.length) await loadCredentialKeys(name)
+        const errorText = saveErrorText(specError)
+        const errorSentence = asSentence(errorText)
+        const labels = failedLabels.join(', ')
+        if (specOutcome === 'refused') {
+          setSaveError(
+            failedLabels.length
+              ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${errorSentence} Retry Save to apply the remaining changes.`
+              : credentialsSaved
+                ? `Credential changes were saved, but channel settings were not: ${errorSentence} Retry Save to apply the channel settings.`
+                : errorText
+          )
+        } else {
+          setSaveError(
+            failedLabels.length
+              ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${errorSentence} Retry Save to apply the remaining changes.`
+              : credentialsSaved
+                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence} Retry Save to send the channel settings again.`
+                : `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`
+          )
+        }
+        return
+      }
+
+      const settingsPrefix = specOutcome === 'accepted' ? 'Channel settings were saved, but ' : ''
+      if (specOutcome === 'accepted') {
+        // The channel is read back after the accepted spec, which may have
+        // removed a provider: each clear of this submit is checked against the
+        // providers now stored. The replacements were already sent and are not
+        // checked or sent again. The key list is the page's list when this
+        // submit started; a key this submit clears is never one it replaced.
+        const stored = await readStoredChannel()
+        storedItem = stored.storedItem
+        const clearStates: CredentialEditStates = Object.fromEntries(
+          clears.map(operation => [operation.key, { status: 'cleared' as const }])
+        )
+        const clearPlan = buildCredentialOperationPlan(
+          clearStates,
+          stored.storedTypes,
+          storedCredentialKeys ?? null
+        )
+        if (clearPlan.invalidLabels.length) {
+          setItem(stored.storedItem)
+          setDraft(stored.storedDraft)
+          setSavedDraft(stored.storedDraft)
+          setSaveError(
+            `${settingsPrefix}credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+          )
+          return
+        }
+        clears = clearPlan.operations
+      }
+
+      const savedBeforeClears = successful.length
+      for (const operation of clears) await sendCredentialOperation(operation)
+      if (successful.length > savedBeforeClears) cleanSavedCredentials()
+
       const [refreshedChannel, refreshedKeys] = await Promise.all([
-        apiGet(`/api/v1/admin/communication-channels/${encodeURIComponent(name)}`),
+        apiGet(channelPath),
         loadCredentialKeys(name),
       ])
       if (!refreshedKeys) {
         throw new Error('Could not refresh authoritative credential presence after saving.')
       }
-      const refreshedItem = extractChannel(refreshedChannel, name) ?? authoritativeItem
+      const refreshedItem = extractChannel(refreshedChannel, name) ?? storedItem
+      if (!refreshedItem) throw new Error(`Communication channel ${name} was not found.`)
       const refreshedDraft = createCommunicationChannelDraft(refreshedItem)
       setItem(refreshedItem)
       setDraft(refreshedDraft)
@@ -585,7 +710,7 @@ export default function EditCommunicationChannelPage() {
 
       if (failedLabels.length) {
         setSaveError(
-          `${channelSettingsSaved ? 'Channel settings were saved, but ' : ''}some credential changes failed: ${failedLabels.join(', ')}. Retry Save to apply the remaining changes.`
+          `${settingsPrefix}some credential changes failed: ${failedLabels.join(', ')}. Retry Save to apply the remaining changes.`
         )
         return
       }
@@ -593,20 +718,30 @@ export default function EditCommunicationChannelPage() {
       showToast(`Communication channel ${name} updated.`, { tone: 'success' })
       backToChannels()
     } catch (error) {
+      // A read of the stored channel or of the key list failed: before any
+      // write, after the accepted spec, or in the final refresh. Not dropped:
+      // the error is named in the message.
+      const settingsPrefix = specOutcome === 'accepted' ? 'Channel settings were saved, but ' : ''
       if (failedLabels.length) {
         const refreshError = error instanceof Error ? error.message : 'refresh failed'
         setSaveError(
-          `${channelSettingsSaved ? 'Channel settings were saved, but ' : ''}credential changes failed for: ${failedLabels.join(', ')}. The authoritative refresh also failed: ${refreshError}. Retry Save to apply remaining changes and refresh.`
+          `${settingsPrefix}credential changes failed for: ${failedLabels.join(', ')}. The authoritative refresh also failed: ${refreshError}. Retry Save to apply remaining changes and refresh.`
         )
-      } else if (mutationCommitted) {
+      } else if (specOutcome === 'accepted') {
         setSaveRefreshPending(true)
         setSaveError(
           'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
         )
-      } else {
+      } else if (credentialsSaved) {
+        setSaveRefreshPending(true)
         setSaveError(
-          error instanceof Error ? error.message : 'Failed to save communication channel'
+          'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
         )
+      } else {
+        // Nothing was written by this submit. `saveRefreshPending` keeps the
+        // value an earlier write left, so the form stays dirty when a refresh
+        // is still owed.
+        setSaveError(saveErrorText(error))
       }
     } finally {
       setSaving(false)
@@ -672,11 +807,6 @@ export default function EditCommunicationChannelPage() {
             </div>
           ) : item && draft ? (
             <form className="cu-channel-create-panel" onSubmit={handleSave}>
-              {/* Outside the per-step blocks, so it shows on load whatever the
-                  step and the provider tab. */}
-              {hasSlackSpecConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
-                <SlackReplyToAllWarning />
-              ) : null}
               <SlackEmailPermissionNotice view={slackEmailPermission} />
               <p className="cu-muted">
                 Credentials:{' '}
@@ -750,7 +880,6 @@ export default function EditCommunicationChannelPage() {
                     }
                     onProviderChange={setActiveTab}
                     saving={saving}
-                    slackReplyWarning={false}
                     slackRequestUrlOverride={slackRequestUrl}
                     teamsRequestUrlOverride={teamsRequestUrl}
                     showRequestUrls

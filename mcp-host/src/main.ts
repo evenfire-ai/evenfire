@@ -161,9 +161,8 @@ import {
   checkpointMcpHostActivityStreamAuthority,
   runtimeActionCheckpointDecision,
 } from './runtime/actionAuthorityCheckpointClient'
-import { markFileAttachmentsDelivered } from './runtime/fileAttachmentDelivery'
 import { startPr2ReadinessReporter } from './runtime/pr2ReadinessReporter'
-import { isUndeliveredResult, markResultDelivered } from './runtime/resultDelivery'
+import { isUndeliveredResult, markResultDelivered, readCronResults } from './runtime/resultDelivery'
 import { dispatchMcpHostRuntime } from './runtimeDispatch'
 import {
   ActivitySnapshotVisibility,
@@ -172,6 +171,7 @@ import {
   IncomingMessage,
   MessageResponse,
   ProviderMessageAuthorization,
+  ProviderMessageAuthorizationResult,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalResolve,
   ProviderWorkflowResultRequest,
@@ -204,6 +204,7 @@ import {
   resolveSessionDbPathFrom,
 } from './statelessBootGuard'
 import { StatelessCronPolicyError, assertStatelessCronPolicyConfig } from './statelessCronPolicy'
+import { publishHostPolicies } from './subAgents/hostConfig'
 import { ApiKeys, HostCRD, McpServerInfo, ProviderCredentials } from './types'
 import { ApprovalPromptHistoryClient } from './usage/approvalPromptHistoryClient'
 import {
@@ -1003,7 +1004,8 @@ async function initializeProvider(
 }
 
 /**
- * Publish this host's approval policy. Effective tools stay
+ * Publish this host's approval policy and sub-agents switch (see
+ * publishHostPolicies). Effective tools stay
  * `spec.approval || CLERUM_APPROVAL_CONFIG`. The ceiling and the channel switch
  * read `spec.approval` alone, except dev mode, which passes the env config. The
  * approver policy in the channel cap reads the effective policy.
@@ -1012,10 +1014,12 @@ async function initializeProvider(
  */
 function publishApproval(host: HostCRD): void {
   if (!agent) return
-  const effective = host.spec.approval || config.approvalConfig
-  const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval
-  agent.setApprovalConfig(effective, hostSpec, true)
-  validateApprovalConfig(effective, knownNativeToolNames, config.nativeTool.httpAllowlist)
+  publishHostPolicies(agent, host, {
+    approvalConfig: config.approvalConfig,
+    devMode: config.devMode,
+    knownNativeToolNames,
+    httpAllowlist: config.nativeTool.httpAllowlist,
+  })
 }
 
 const mcpFleetCoordinator = new AuthoritativeMcpFleetCoordinator(
@@ -2912,7 +2916,7 @@ export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'er
 
 export async function handleProviderMessageAuthorization(
   input: ProviderMessageAuthorization
-): Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }> {
+): Promise<ProviderMessageAuthorizationResult> {
   const identity = input.providerIdentity
   try {
     const context = await resolveProviderWorkflowCallerContext(
@@ -2972,6 +2976,12 @@ export async function handleProviderMessageAuthorization(
       fields: { reason: reason, err: error },
       message: '[Main] Provider message authorization failed closed ():',
     })
+    if (detailed === 'account_unresolved') {
+      return { authorized: false, reason, noticeReason: 'no_match' }
+    }
+    if (detailed === 'channel_access_denied') {
+      return { authorized: false, reason, noticeReason: 'missing_channel_grant' }
+    }
     return { authorized: false, reason }
   }
 }
@@ -3096,21 +3106,7 @@ function getCronResults(caller?: RuntimeCallerContext): Array<PendingCronResult 
       ? entries.filter(([, entry]) => sourceMatchesRuntimeCaller(entry.origin, caller))
       : entries
 
-  const results = filteredEntries.map(([id, entry]) => ({
-    id,
-    ...entry,
-  }))
-  for (const [id, entry] of filteredEntries) {
-    // D8 delivered-on-read: the caller fetched this cron result. Stamp it
-    // BEFORE markFileAttachmentsDelivered (which re-sets a spread copy) so
-    // the stamp survives. A read is delivery — the explicit ACK delete below
-    // remains the strong consumption signal; the stamp only unpins the
-    // stateless pendingResults idle gauge.
-    markResultDelivered(entry)
-    markFileAttachmentsDelivered(pendingCronResults, id, entry)
-  }
-
-  return results
+  return readCronResults(filteredEntries)
 }
 
 /**

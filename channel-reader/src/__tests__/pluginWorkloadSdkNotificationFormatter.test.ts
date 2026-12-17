@@ -26,10 +26,44 @@ const delivery = (
 })
 
 describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan §4.3)', () => {
-  it('renders the authorized title and body verbatim', () => {
+  it('renders the authorized title and body verbatim on Telegram', () => {
     const formatted = formatNotificationDelivery(delivery())
     expect(formatted.content).toBe('Follow up\nLead is due today')
   })
+
+  // Slack reads `<!channel>`, `<@U…>` and `<url|label>` in message text as
+  // live markup, so the Slack text is escaped; the other media keep it as is.
+  // Teams additionally marks the notice for a plain-text Adaptive Card.
+  const markupTitle = '<!channel> deploy'
+  const markupBody = 'see <https://example.invalid|docs> & ping <@U123>'
+  it.each([
+    {
+      medium: 'slack' as const,
+      expected:
+        '&lt;!channel&gt; deploy\nsee &lt;https://example.invalid|docs&gt; &amp; ping &lt;@U123&gt;',
+      expectedSendOptions: undefined,
+    },
+    {
+      medium: 'telegram' as const,
+      expected: `${markupTitle}\n${markupBody}`,
+      expectedSendOptions: undefined,
+    },
+    {
+      medium: 'teams' as const,
+      expected: `${markupTitle}\n${markupBody}`,
+      expectedSendOptions: { teamsPlainText: true },
+    },
+  ])(
+    'PB-R2-TEAMS: renders markup in the title and body for $medium',
+    ({ medium, expected, expectedSendOptions }) => {
+      const formatted = formatNotificationDelivery({
+        ...delivery({ title: markupTitle, body: markupBody }),
+        medium,
+      })
+      expect(formatted.content).toBe(expected)
+      expect(formatted.sendOptions).toEqual(expectedSendOptions)
+    }
+  )
 
   it('renders title-only notifications without a trailing newline', () => {
     const formatted = formatNotificationDelivery(delivery({ body: '' }))

@@ -233,7 +233,7 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
       userId,
       medium: options.medium ?? 'slack',
       providerWorkspaceId: WORKSPACE,
-      communicationChannelRef: options.channelRef,
+      communicationChannelRef: options.channelRef ?? CHANNEL_REF,
     })
   }
 
@@ -280,9 +280,9 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
   async function seed(row: SeedRow, target: Pool = pool): Promise<string> {
     const { rows } = await target.query<{ id: string }>(
       `INSERT INTO workflow_approval_medium_challenges
-         (id, user_id, medium, provider_user_id, provider_workspace_id, code_hash,
-          created_at, expires_at, consumed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         (id, user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          code_hash, created_at, expires_at, consumed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING id`,
       [
         row.id ?? randomUUID(),
@@ -290,6 +290,7 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
         row.medium ?? 'slack',
         row.providerUserId ?? SENTINEL,
         WORKSPACE,
+        CHANNEL_REF,
         row.codeHash,
         row.createdAt ?? new Date().toISOString(),
         row.expiresAt,
@@ -466,13 +467,15 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
   it('old consumed rows of a code do not shadow the live session', async () => {
     const userX = await createUser()
     const userA = await createUser()
-    for (const day of ['01', '02', '03']) {
+    // Inside the retention window, so a create keeps them.
+    for (const hoursAgo of [12, 8, 4]) {
+      const createdMs = Date.now() - hoursAgo * 3_600_000
       await seed({
         userId: userX,
         codeHash: hashOf(CODE_C),
-        createdAt: `2026-01-${day}T10:00:00Z`,
-        expiresAt: `2026-01-${day}T10:02:00Z`,
-        consumedAt: `2026-01-${day}T10:01:00Z`,
+        createdAt: new Date(createdMs).toISOString(),
+        expiresAt: new Date(createdMs + 120_000).toISOString(),
+        consumedAt: new Date(createdMs + 60_000).toISOString(),
       })
     }
     const before = await rowsOf(CODE_C)

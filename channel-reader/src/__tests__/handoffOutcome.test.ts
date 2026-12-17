@@ -415,10 +415,13 @@ function quietLogs(): void {
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
 }
 
-const UNABLE_TO_PROCESS = (message: string): string =>
-  `Unable to process your request right now (${message}). Please try again shortly.`
+const START_UNCONFIRMED =
+  "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
+const NOT_PROCESSED = "I couldn't process this message. If it keeps happening, contact your admin."
 const NO_PENDING_APPROVAL =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
+const DECISION_NOT_RECORDED =
+  "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
 const APPROVED = 'Approved. Processing...'
 /** The status message an async task posts first (main.ts handleMessageWithProgress). */
 const PROCESSING = '⏳ Processing your request...'
@@ -561,7 +564,7 @@ describe('authorization outcomes inside the job', () => {
       replies: () => [...h.sent.map(s => s.content), ...h.ephemeral.map(e => e.content)],
       unresolvedNotice:
         "I can't accept messages from this Slack account. Contact your organization's admin. " +
-        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'If you have an Evenfire account, link this Slack account from your Evenfire ' +
         'profile: Social channels > Slack.',
       marks: () => h.entries.size,
       acceptMarks: 1,
@@ -714,7 +717,7 @@ describe('create outcomes inside the job', () => {
   const httpRows: CreateRow[] = [429, 502, 503, 504, 400, 401, 404, 500].map(status => ({
     name: `${status}`,
     create: async () => json(status, { error: 'unavailable' }),
-    reply: UNABLE_TO_PROCESS(`HTTP ${status}: `),
+    reply: START_UNCONFIRMED,
     marked: false,
   }))
 
@@ -726,7 +729,7 @@ describe('create outcomes inside the job', () => {
       create: async () => {
         throw new TypeError('fetch failed')
       },
-      reply: UNABLE_TO_PROCESS('fetch failed'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     {
@@ -734,7 +737,7 @@ describe('create outcomes inside the job', () => {
       create: async () => {
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       },
-      reply: UNABLE_TO_PROCESS('The operation was aborted due to timeout'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     {
@@ -744,7 +747,7 @@ describe('create outcomes inside the job', () => {
           success: false,
           error: { code: 'LLM_API_CALL_FAILED', message: 'model overloaded', retryable: true },
         }),
-      reply: UNABLE_TO_PROCESS('model overloaded'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     {
@@ -754,7 +757,7 @@ describe('create outcomes inside the job', () => {
           success: false,
           error: { code: 'LLM_API_CALL_FAILED', message: 'model overloaded', retryable: true },
         }),
-      reply: UNABLE_TO_PROCESS('model overloaded'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     // R205c: a body that says it is not retryable ends the event.
@@ -765,7 +768,7 @@ describe('create outcomes inside the job', () => {
           success: false,
           error: { code: 'INVALID_REQUEST', message: 'message refused', retryable: false },
         }),
-      reply: 'Error: message refused',
+      reply: NOT_PROCESSED,
       marked: true,
     },
   ]
@@ -822,9 +825,7 @@ describe('create outcomes inside the job', () => {
       await drained
       // Liveness witness: the loop retried before it gave up.
       expect(host.createCount).toBeGreaterThan(1)
-      expect(sent.map(reply => reply.content)).toEqual([
-        UNABLE_TO_PROCESS('The assistant host is restarting. Please try again in a moment.'),
-      ])
+      expect(sent.map(reply => reply.content)).toEqual([START_UNCONFIRMED])
       expect(entries.has(entryKey('ev-draining'))).toBe(false)
     } finally {
       vi.useRealTimers()
@@ -956,11 +957,18 @@ describe('jobs of one sender run in order', () => {
     expect(shown()).toEqual([TASK_RESPONSE, TASK_RESPONSE])
     expect(host.taskResultCount).toBe(2)
     const error = vi.mocked(console.error)
-    const workerLines = error.mock.calls.filter(call =>
-      String(call[0]).includes('Unhandled error in conversation FIFO worker')
-    )
+    // T-LOG-2: one structured worker line, with the job's error message.
+    const workerLines = error.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.startsWith('{'))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(line => line.msg === 'conversation_worker_failed')
     expect(workerLines).toHaveLength(1)
-    expect(workerLines[0]?.[1]).toBe('chat.update failed')
+    expect(workerLines[0]).toMatchObject({
+      level: 'error',
+      msg: 'conversation_worker_failed',
+      message: 'chat.update failed',
+    })
 
     // The repeated click was refused at accept, before the second chat
     // message's job ran, and no job logged it as a duplicate.
@@ -1033,7 +1041,7 @@ describe('Slack hand-offs that report their own failures', () => {
     const workflowRunId = '11111111-2222-4333-8444-555555555555'
     const downloadPath = '/v1/runtime/workflow-results/latest'
 
-    // R126: a failed download posts the download's own failure text.
+    // A failed download posts a fixed text; the Host's error goes to the log.
     const failedDownload = await harness()
     failedDownload.host.workflowResult = async () => json(404, { error: 'run fixture not found' })
     await expect(
@@ -1044,7 +1052,9 @@ describe('Slack hand-offs that report their own failures', () => {
     ).resolves.toEqual({ ok: true })
     await flush()
     expect(failedDownload.host.count(downloadPath)).toBe(1)
-    expect(failedDownload.sent.map(reply => reply.content)).toEqual(['run fixture not found'])
+    expect(failedDownload.sent.map(reply => reply.content)).toEqual([
+      'Workflow result could not be downloaded.',
+    ])
     // The click was accepted before its delivery ran, so it keeps its accept
     // mark whatever the delivery's outcome; a user's new click is a new Key.
     expect([...failedDownload.entries.keys()]).toEqual([acceptKey('ev-download-404')])
@@ -1501,7 +1511,7 @@ describe('Slack tool-approval clicks', () => {
   // keep their failure text"; every case goes through the queue.
   it('other callers keep the failure text when an approval call throws', async () => {
     quietLogs()
-    const failure = 'Failed to send approval: fetch failed'
+    const failure = DECISION_NOT_RECORDED
 
     // Case 1: a tool-approval action through the Teams hand-off.
     const teamsHost = new FakeMcpHost()
@@ -1578,9 +1588,7 @@ describe('Slack tool-approval clicks', () => {
     await answered.reader.handleSlackHandoff(slackHandoff('ev-refused', `tool:a:${CLICK_TOKEN}`))
     await answered.reader.flushConversationQueues()
     expect(answered.host.approveCount).toBe(1)
-    expect(answered.sent.map(reply => reply.content)).toEqual([
-      'Failed to send approval: Approval request not found',
-    ])
+    expect(answered.sent.map(reply => reply.content)).toEqual([DECISION_NOT_RECORDED])
 
     // The deny button: a throw gets the same neutral copy.
     const denied = await harness()
@@ -1619,7 +1627,7 @@ describe('Slack tool-approval clicks', () => {
     await notPending.reader.flushConversationQueues()
     expect(notPending.host.approveCount).toBe(1)
     expect(notPending.sent.map(reply => reply.content)).toEqual([
-      'Failed to send approval: No pending approval for request request-fixture',
+      'This approval request is no longer pending.',
       NO_PENDING_APPROVAL,
     ])
 
@@ -1645,8 +1653,7 @@ describe('Slack tool-approval clicks', () => {
     )
     await notSaved.reader.flushConversationQueues()
     expect(notSaved.host.denyCount).toBe(2)
-    const deniedReply =
-      'Failed to send denial: The tool call was cancelled, but the denial could not be saved.'
+    const deniedReply = "The tool will not be executed, but I couldn't save your denial."
     expect(notSaved.sent.map(reply => reply.content)).toEqual([deniedReply, deniedReply])
     // Neither case gets the neutral copy.
     expect([...notPending.sent, ...notSaved.sent].map(reply => reply.content)).not.toContain(

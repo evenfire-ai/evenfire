@@ -389,11 +389,13 @@ function parseIngestBatch(raw) {
   if (raw.events.length > MAX_INGEST_EVENTS) return invalidBatch('too_many_events')
 
   // Ordering is an envelope property: checked first so a bad event cannot hide it and send
-  // the publisher into a bisection of a batch that is malformed as a whole.
+  // the publisher into a bisection of a batch that is malformed as a whole. A version that
+  // fails per-event validation (not a safe integer >= 1) is no ordering datum: it is left to
+  // validateCatalogEvent so the error keeps the index of the event that carries it.
   let previous = 0
   for (const candidate of raw.events) {
     const version = isPlainObject(candidate) ? candidate.version : undefined
-    if (!Number.isSafeInteger(version)) continue
+    if (!Number.isSafeInteger(version) || version < 1) continue
     if (version <= previous) return invalidBatch('versions_not_increasing')
     previous = version
   }

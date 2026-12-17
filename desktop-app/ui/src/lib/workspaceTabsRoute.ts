@@ -39,6 +39,8 @@ export function mapKindToRoute(tab: WorkspaceTab | undefined): NavItem {
       return DESKTOP_ROUTES.files
     case 'preview':
       return DESKTOP_ROUTES.preview
+    case 'editor':
+      return DESKTOP_ROUTES.editor
     case 'sessions':
       return DESKTOP_ROUTES.sessions
     case 'settings':
