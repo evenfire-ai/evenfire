@@ -1,10 +1,13 @@
-import type { PendingRename } from '@lib/resolveSessionTitle'
+import type { SessionTitleSources, TitleSource } from '@lib/resolveSessionTitle'
 import type { CatalogSessionItem } from '../../../src/types'
 
-export interface CatalogFeedRow {
+/**
+ * A stored row keeps the sources of its title, never a resolved title: the
+ * engine resolves it on every read (`CatalogFeedViewRow`).
+ */
+export interface CatalogFeedRow extends SessionTitleSources {
   agent: string
   chatId: string
-  title: string
   /** max(local, server) activity in ms; null for a provisional row not yet seen. */
   lastActivityAt: number | null
   /**
@@ -62,10 +65,12 @@ export interface CatalogFeedMergeOptions {
   now: number
   /** Module-wide chain counter; only called for a head. */
   nextChainId: () => number
-  renameState: (agent: string, chatId: string, issueSeq: number) => PendingRename
-  /** The title of a rename of the chat still waiting for the server, or null. */
-  renameTitle: (agent: string, chatId: string) => string | null
-  placeholderFor: (chatId: string) => string
+}
+
+/** A row as the engine's reads return it: its title resolved, with the source. */
+export interface CatalogFeedViewRow extends CatalogFeedRow {
+  title: string
+  titleSource: TitleSource
 }
 
 export interface CatalogFeedMergeResult {

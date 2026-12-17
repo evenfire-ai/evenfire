@@ -284,7 +284,9 @@ describe('local activity in the list', () => {
 })
 
 describe('rows the controller writes', () => {
-  it('S-114: a deep link with a title shows a provisional row at the end of its agent list, without a time', async () => {
+  // D-169: the deep link's title is not a source of the chat's title; the row
+  // shows what the engine knows (no page, no index entry: the placeholder).
+  it('S-114: a deep link shows a provisional row at the end of its agent list, without a time', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'listed', T)])
     clerum.rpc.loadSessionMessages.mockImplementation(() => new Promise(() => undefined))
     const view = renderController({ selectedAgent: A, agentNames: [A], navItem: 'chat' })
@@ -295,7 +297,7 @@ describe('rows the controller writes', () => {
     })
 
     await waitFor(() => expect(listIds(view)).toEqual(['listed', 'deep']))
-    expect(view.result.current.chatList[1]).toMatchObject({ title: 'Deep link', updatedAt: '' })
+    expect(view.result.current.chatList[1]).toMatchObject({ title: 'Chat deep', updatedAt: '' })
   })
 
   it('marks the row of a chat whose task ended while another chat was open as unread', async () => {
@@ -380,7 +382,31 @@ describe('opening a session keeps its place', () => {
     )
   })
 
-  it('S-62: the auto-title of a new chat shows before any head brings a server title', async () => {
+  // D-169: a new chat's title is its index entry's; the list reads it after the
+  // re-read that creating the entry asks for (C19-6), not a local title.
+  it('a new chat shows New Chat before its first message', async () => {
+    useRealIndex()
+    vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000003')
+    const view = renderController({ selectedAgent: A, agentNames: [A], navItem: 'chat' })
+    await waitFor(() => expect(view.result.current.chatListLoading).toBe(false))
+    clerum.catalogServer.holdCalls(true)
+    await act(async () => {
+      await view.result.current.handleCreateChat()
+    })
+
+    // Witness: the new chat is the active one and has a row.
+    await waitFor(() =>
+      expect(
+        view.result.current.chatList.find(chat => chat.id === view.result.current.activeChatId)
+          ?.title
+      ).toBe('New Chat')
+    )
+  })
+
+  // CE7 (D-169 × the first-send auto-title), closed: the send judges "still New
+  // Chat" on the entry on disk, writes the auto-title there and reads the index
+  // again (C19-6), so the list shows it.
+  it('S-62 (CE7 closed): the auto-title of a new chat shows before any head brings a server title', async () => {
     useRealIndex()
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000002')
     clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-2' })
@@ -479,7 +505,11 @@ describe('rename rollback', () => {
 })
 
 describe('rename rollback writes only a persistable title', () => {
-  it('rolls an untitled server session back to its index title, not to its first-turn title', async () => {
+  // D-169/D-11: the hydration writes the first-turn title to the index when it
+  // creates the entry, so the index title IS the first-turn title, and that is
+  // the persistable rollback target. The list reads it after the re-read the
+  // hydration asks for (C19-6).
+  it('rolls an untitled server session back to its index title, which the hydration wrote', async () => {
     useRealIndex()
     clerum.catalogServer.setRows([dbRow(A, 'c1', T, { title: null })])
     clerum.rpc.loadSessionMessages.mockImplementation((_h: string, agent: string, chatId: string) =>
@@ -503,7 +533,7 @@ describe('rename rollback writes only a persistable title', () => {
     // What reaches the index: the optimistic title, then the rollback target.
     expect(clerum.chat.rename.mock.calls.slice(writesBefore).map(call => call[2])).toEqual([
       'new',
-      'New Chat',
+      'first question',
     ])
   })
 })

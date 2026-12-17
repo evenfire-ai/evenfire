@@ -1,5 +1,9 @@
-import type { CatalogFeedChain, CatalogFeedRow } from '@lib/catalogFeedMerge.types'
-import type { PendingRename } from '@lib/resolveSessionTitle'
+import type {
+  CatalogFeedChain,
+  CatalogFeedRow,
+  CatalogFeedViewRow,
+} from '@lib/catalogFeedMerge.types'
+import type { PendingRenameView, SettledRename } from '@lib/resolveSessionTitle'
 import type {
   CatalogSessionItem,
   ChatAuthorityScope,
@@ -164,9 +168,10 @@ export interface CatalogFeedsDeps {
   /** Chats this device deleted, beyond the mask (the delete path writes them). */
   isDeletedLocally: (agentRef: string, chatId: string) => boolean
   getActiveChatKey: () => string | null
-  renameState: (agent: string, chatId: string, issueSeq: number) => PendingRename
-  /** The title of a rename of the chat still waiting for the server, or null. */
-  renameTitle: (agent: string, chatId: string) => string | null
+  /** The user's rename of the chat still waiting for the server, or null. */
+  pendingRename: (agent: string, chatId: string) => PendingRenameView | null
+  /** The user's last rename of the chat the server confirmed, or null. */
+  settledRename: (agent: string, chatId: string) => SettledRename | null
   placeholderFor: (chatId: string) => string
   /** Records in the local index that the server took a turn of these chats. */
   markServerAcknowledged: (
@@ -191,7 +196,7 @@ export interface CatalogFeedsDeps {
 }
 
 export interface CatalogFeedView {
-  rows: CatalogFeedRow[]
+  rows: CatalogFeedViewRow[]
   loading: boolean
   headState: CatalogFeedState['headState']
   hasMore: boolean

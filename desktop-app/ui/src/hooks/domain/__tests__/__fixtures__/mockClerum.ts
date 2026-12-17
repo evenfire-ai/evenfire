@@ -147,7 +147,10 @@ export function installMockClerum(): MockClerum {
       }
       return store.createChat(agentRef, chatId, sanitized)
     }),
-    rename: vi.fn(async () => undefined),
+    // Main renames the entry in the index; the binding generation is main's check.
+    rename: vi.fn((agentRef: string, chatId: string, title: string) =>
+      store.renameChat(agentRef, chatId, title)
+    ),
     getBindingGeneration: vi.fn(async () => 1),
     captureDeleteFence: vi.fn(async (authorityScope: unknown) => ({
       version: 1,

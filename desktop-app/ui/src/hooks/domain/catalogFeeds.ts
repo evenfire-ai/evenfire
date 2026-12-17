@@ -17,8 +17,8 @@ import {
   isLocalOnlyCandidate,
   mergeCatalogFeedPage,
 } from '@lib/catalogFeedMerge'
-import type { CatalogFeedRow } from '@lib/catalogFeedMerge.types'
-import { resolveLegacySessionTitle } from '@lib/legacyResolveSessionTitle'
+import type { CatalogFeedRow, CatalogFeedViewRow } from '@lib/catalogFeedMerge.types'
+import { resolveSessionTitle } from '@lib/resolveSessionTitle'
 import { CATALOG_HIDE_BATCH_MAX } from '../../../../src/sessionCatalogLimits'
 import type {
   CatalogSessionItem,
@@ -133,7 +133,9 @@ function localRowFrom(agent: string, entry: CatalogLocalEntry): CatalogFeedRow {
   return {
     agent,
     chatId: entry.id,
-    title: entry.title,
+    // The index title is read from the mask when the row is resolved.
+    serverTitle: null,
+    serverTitleSeq: null,
     lastActivityAt: updatedAt,
     chainId: null,
     serverActivityAt: null,
@@ -189,7 +191,7 @@ export interface CatalogFeeds {
   agentNamesChanged: () => void
   loadMore: (key: CatalogFeedKey) => void
   retryTail: (key: CatalogFeedKey) => void
-  visibleRows: (key: CatalogFeedKey) => CatalogFeedRow[]
+  visibleRows: (key: CatalogFeedKey) => CatalogFeedViewRow[]
   catalogFeed: (key: CatalogFeedKey) => CatalogFeedView
   /** Read-only view of the internal state, for the controller's projections. */
   feedState: (key: CatalogFeedKey) => Readonly<CatalogFeedState> | undefined
@@ -201,6 +203,15 @@ export interface CatalogFeeds {
   appendNewEntry: (agent: string, meta: CatalogLocalEntry) => void
   /** A server session opened here; joins only its agent's feed when missing. */
   upsertHydratedEntry: (agent: string, meta: CatalogLocalEntry, title: string) => void
+  /**
+   * Reads the agent's local index again, once for the event that asks: its
+   * entries (titles written to disk) reach the lists through the mask. A failed
+   * read is retried by the next event that asks; a read issued for another
+   * scope or mask is dropped when it lands.
+   */
+  refreshLocalIndex: (agent: string) => void
+  /** Whether a rename of this device (or its rollback) titled the chat in this scope. */
+  hasLocalTitle: (agent: string, chatId: string) => boolean
   /** A row for a chat opened before its feed lists it. */
   upsertProvisionalEntry: (agent: string, chatId: string, title: string) => void
   applyTitle: (agent: string, chatId: string, title: string) => void
@@ -222,7 +233,7 @@ export interface CatalogFeeds {
     agent: string,
     index: CatalogLocalIndex,
     token: CatalogLocalReadToken
-  ) => CatalogFeedRow[]
+  ) => CatalogFeedViewRow[]
   /** The server's activity for a chat, from any feed that lists it in chain. */
   serverActivityAt: (agent: string, chatId: string) => number | null
   /** The catalog's title for a chat, from any feed that lists it in chain. */
@@ -258,6 +269,36 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   // until then it may still be the previous identity's agents.
   let localReadPending = false
   let unreadSeq = 0
+  // The title of the user's last rename of each chat, or of its rollback, by
+  // agent and chat, shared by every feed: a feed that gets the row later (a
+  // tail, a copy) shows it too. Nothing else writes it: other local titles
+  // (a new chat's, a hydration's, the first-turn auto-title) are on disk and
+  // read from the index, and a navigation's title only echoes what a list
+  // showed. It lives as long as the scope; a deleted chat or an agent that
+  // leaves the access list drops its entries.
+  let localTitles = new Map<string, Map<string, string>>()
+
+  const localTitleOf = (_feed: CatalogFeedKey | null, agent: string, chatId: string) =>
+    localTitles.get(agent)?.get(chatId) ?? null
+
+  /**
+   * Its own guard, not the rows' `mayWrite`: the titles outlive the rows of a
+   * held host, so a hold must not drop a write (a rollback landing during the
+   * hold would leave the refused title). An agent outside the access list must
+   * not get one back from a writer that was still in flight when it left.
+   */
+  const mayWriteLocalTitle = (agent: string, chatId: string) =>
+    !disposed &&
+    generation >= 0 &&
+    deps.getAgentNames().includes(agent) &&
+    !isTombstoned(agent, chatId)
+
+  const writeLocalTitle = (agent: string, chatId: string, title: string) => {
+    if (!title || !mayWriteLocalTitle(agent, chatId)) return
+    const titles = localTitles.get(agent) ?? new Map<string, string>()
+    titles.set(chatId, title)
+    localTitles.set(agent, titles)
+  }
 
   const isCurrent = (token: { generation: number; scope: string }) =>
     token.generation === generation && token.scope === scope
@@ -309,17 +350,43 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     !feed.chain.tailError &&
     windowOpen()
 
-  const visibleRows = (key: CatalogFeedKey): CatalogFeedRow[] => {
+  /**
+   * The title a row shows, from its sources, the user's renames and the local
+   * index as the mask last read it. `indexTitle` overrides the mask for rows
+   * built from an index read the mask may not hold.
+   */
+  const resolveRow = (
+    feedKey: CatalogFeedKey | null,
+    row: CatalogFeedRow,
+    indexTitle?: string | null
+  ): CatalogFeedViewRow => {
+    const resolved = resolveSessionTitle({
+      row,
+      localTitle: localTitleOf(feedKey, row.agent, row.chatId),
+      pending: deps.pendingRename(row.agent, row.chatId),
+      settled: deps.settledRename(row.agent, row.chatId),
+      indexTitle:
+        indexTitle !== undefined
+          ? indexTitle
+          : (mask.localEntries.get(catalogFeedRowKey(row))?.title ?? null),
+      placeholder: deps.placeholderFor(row.chatId),
+    })
+    return { ...row, title: resolved.title, titleSource: resolved.source }
+  }
+
+  const visibleRows = (key: CatalogFeedKey): CatalogFeedViewRow[] => {
     const feed = feeds.get(key)
     if (!feed) return []
     const names = new Set(deps.getAgentNames())
-    return feed.rows.filter(
-      row =>
-        names.has(row.agent) &&
-        !deps.isHostAccessBlocked(row.agent) &&
-        !mask.failedAgents.has(row.agent) &&
-        !isTombstoned(row.agent, row.chatId)
-    )
+    return feed.rows
+      .filter(
+        row =>
+          names.has(row.agent) &&
+          !deps.isHostAccessBlocked(row.agent) &&
+          !mask.failedAgents.has(row.agent) &&
+          !isTombstoned(row.agent, row.chatId)
+      )
+      .map(row => resolveRow(key, row))
   }
 
   /** Step 3 of a page: what this page may say, judged with today's authority. */
@@ -359,9 +426,6 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       activeKey: agent !== null && active?.startsWith(`${agent}:`) ? active : null,
       now: deps.now(),
       nextChainId,
-      renameState: deps.renameState,
-      renameTitle: deps.renameTitle,
-      placeholderFor: deps.placeholderFor,
     }
   }
 
@@ -729,14 +793,13 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       const existing = byKey.get(key)
       if (existing) byKey.set(key, overlayLocal(existing))
       // After a head only a local candidate joins; before it, the index is the
-      // provisional view. The index read may predate a rename still in flight.
+      // provisional view.
       else {
         // Judged with this scope's marks, or the index read that predates the
         // mark's write would bring the chat back as a draft.
         const known = withAcknowledgement(local)
         if (published && !isLocalOnlyCandidate(known, now)) continue
-        const title = deps.renameTitle(local.agent, local.chatId) ?? local.title
-        byKey.set(key, overlayLocal({ ...known, title }))
+        byKey.set(key, overlayLocal(known))
       }
     }
     feed.rows = [...byKey.values()].sort(compareCatalogFeedRows)
@@ -812,6 +875,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     deps.raiseSnapshotFloor()
     for (const key of feeds.keys()) feeds.set(key, newFeedState(key))
     mask = newMask(generation)
+    localTitles = new Map()
     knownAgentNames = [...deps.getAgentNames()]
     readTombstones(generation)
     if (loadMenuData) readLocalIndexes(generation)
@@ -835,6 +899,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     deps.raiseSnapshotFloor()
     for (const key of feeds.keys()) feeds.set(key, newFeedState(key))
     mask = newMask(generation)
+    localTitles = new Map()
     knownAgentNames = []
     deps.onChange()
   }
@@ -893,6 +958,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     if (removed.length > 0) {
       const gone = new Set(removed)
       for (const agent of removed) feeds.delete(`agent:${agent}`)
+      for (const agent of removed) localTitles.delete(agent)
       for (const feed of feeds.values()) feed.rows = feed.rows.filter(row => !gone.has(row.agent))
     }
     // A removed agent's feed is gone with its requests; one still mounted comes
@@ -1114,50 +1180,45 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
         origin: meta.origin ?? 'local',
       })
     )
+    rereadIfUnknown(agent, meta.id)
     stampActivity(
       agent,
       meta.id,
       at,
-      (row, existed) => (existed ? hydrationFields(feedFor(agent), row, meta.title, meta) : {}),
+      (row, existed) => (existed ? hydrationFields(row, meta) : {}),
       fresh
     )
   }
 
-  const feedFor = (agent: string) => feeds.get(`agent:${agent}`) ?? feeds.get('all') ?? null
-
-  /**
-   * A local entry over a row the feed already has. The local index is not
-   * corrected by the catalog any more, so its title only wins while a local
-   * rename is pending or newer than the page that brought the row.
-   */
+  /** A local entry over a row the feed already has. */
   const hydrationFields = (
-    feed: CatalogFeedState | null,
     row: CatalogFeedRow,
-    title: string,
     entry: { updatedAt: string; messageCount: number }
-  ): Partial<CatalogFeedRow> => {
-    const resolved = resolveLegacySessionTitle({
-      inCache: true,
-      localTitle: title,
-      serverTitle: row.title,
-      pendingRename: deps.renameState(row.agent, row.chatId, feed?.lastHeadIssueSeq ?? 0),
-      placeholder: deps.placeholderFor(row.chatId),
-    })
-    return {
-      title: resolved.title,
-      lastActivityAt: maxOrNull(row.lastActivityAt, parseInstant(entry.updatedAt)),
-      messageCount: Math.max(row.messageCount, entry.messageCount),
-    }
+  ): Partial<CatalogFeedRow> => ({
+    lastActivityAt: maxOrNull(row.lastActivityAt, parseInstant(entry.updatedAt)),
+    messageCount: Math.max(row.messageCount, entry.messageCount),
+  })
+
+  const refreshLocalIndex: CatalogFeeds['refreshLocalIndex'] = agent => {
+    if (disposed || generation < 0 || !deps.getAgentNames().includes(agent)) return
+    readLocalIndex(agent, generation)
   }
 
-  const upsertHydratedEntry: CatalogFeeds['upsertHydratedEntry'] = (agent, meta, title) => {
+  /** After `createChat`: an entry the mask has not seen reaches it by a re-read. */
+  const rereadIfUnknown = (agent: string, chatId: string) => {
+    if (!mask.localEntries.has(`${agent}:${chatId}`)) refreshLocalIndex(agent)
+  }
+
+  // The title is not a source here: the entry's title is on disk (the index).
+  const upsertHydratedEntry: CatalogFeeds['upsertHydratedEntry'] = (agent, meta, _title) => {
+    rereadIfUnknown(agent, meta.id)
     if (!mayWrite(agent, meta.id)) return
     for (const feed of feedsOf(agent)) {
       const existing = findRow(feed, agent, meta.id)
       if (existing) {
         replaceRow(feed, {
           ...existing,
-          ...hydrationFields(feed, existing, title, meta),
+          ...hydrationFields(existing, meta),
           provisional: false,
         })
       } else if (feed.key !== 'all') {
@@ -1167,7 +1228,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
         replaceRow(
           feed,
           withUnreadWrite(
-            withAcknowledgement({ ...localRowFrom(agent, meta), title, localActivityAt: null })
+            withAcknowledgement({ ...localRowFrom(agent, meta), localActivityAt: null })
           )
         )
       }
@@ -1175,21 +1236,25 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     deps.onChange()
   }
 
-  const upsertProvisionalEntry: CatalogFeeds['upsertProvisionalEntry'] = (agent, chatId, title) => {
+  // A navigation's title echoes what a list showed (or names a chat nothing
+  // lists yet): it is not written as the chat's title.
+  const upsertProvisionalEntry: CatalogFeeds['upsertProvisionalEntry'] = (
+    agent,
+    chatId,
+    _title
+  ) => {
     if (!mayWrite(agent, chatId)) return
     const feed = feeds.get(`agent:${agent}`)
     if (!feed) return
-    const shown = deps.renameTitle(agent, chatId) ?? title
     const existing = findRow(feed, agent, chatId)
-    if (existing) {
-      if (title) replaceRow(feed, { ...existing, title: shown })
-    } else {
+    if (!existing) {
       replaceRow(
         feed,
         withUnreadWrite({
           agent,
           chatId,
-          title: shown,
+          serverTitle: null,
+          serverTitleSeq: null,
           lastActivityAt: null,
           chainId: null,
           serverActivityAt: null,
@@ -1208,17 +1273,12 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   }
 
   /**
-   * A title written as today (auto-titles, the title a navigation carries):
-   * never an insert. A rename still waiting for the server wins over it; the
-   * rename's own write and its rollback reach here after the queue changed.
+   * The title of the user's rename, or of its rollback: never an insert. It is
+   * the chat's local title in every feed, including one that lists it later.
    */
   const applyTitle: CatalogFeeds['applyTitle'] = (agent, chatId, title) => {
-    if (!title || !mayWrite(agent, chatId)) return
-    const shown = deps.renameTitle(agent, chatId) ?? title
-    for (const feed of feedsOf(agent)) {
-      const existing = findRow(feed, agent, chatId)
-      if (existing) replaceRow(feed, { ...existing, title: shown })
-    }
+    if (!title || !mayWriteLocalTitle(agent, chatId)) return
+    writeLocalTitle(agent, chatId, title)
     deps.onChange()
   }
 
@@ -1282,6 +1342,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     for (const feed of feedsOf(agent)) {
       feed.rows = feed.rows.filter(row => row.agent !== agent || row.chatId !== chatId)
     }
+    localTitles.get(agent)?.delete(chatId)
     deps.onChange()
   }
 
@@ -1307,7 +1368,13 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const feed = feeds.get(key)
     const locals = index.entries
       .filter(entry => !isTombstoned(agent, entry.id))
-      .map(entry => withUnreadWrite(withAcknowledgement(localRowFrom(agent, entry))))
+      .map(entry =>
+        resolveRow(
+          `agent:${agent}`,
+          withUnreadWrite(withAcknowledgement(localRowFrom(agent, entry))),
+          entry.title
+        )
+      )
     if (!feed || !hasPublishedHead(feed)) {
       deps.onChange()
       return locals.sort(compareCatalogFeedRows)
@@ -1341,10 +1408,11 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   const catalogTitle: CatalogFeeds['catalogTitle'] = (agent, chatId) => {
     for (const feed of feedsOf(agent).reverse()) {
       const row = findRow(feed, agent, chatId)
-      // A session the server has not titled shows the placeholder, which is
-      // not a title to store: the first turn names it instead.
+      // A session nothing titled shows the placeholder, which is not a title
+      // to store: the first turn names it instead.
       if (row && row.chainId === feed.chain.id) {
-        return row.title === deps.placeholderFor(chatId) ? null : row.title
+        const resolved = resolveRow(feed.key, row)
+        return resolved.titleSource === 'placeholder' ? null : resolved.title
       }
     }
     return null
@@ -1375,6 +1443,8 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     bumpActivity,
     appendNewEntry,
     upsertHydratedEntry,
+    refreshLocalIndex,
+    hasLocalTitle: (agent, chatId) => localTitleOf(null, agent, chatId) !== null,
     upsertProvisionalEntry,
     applyTitle,
     markUnread: (agent, chatId, write) => setUnread(agent, chatId, true, write),

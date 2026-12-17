@@ -34,13 +34,19 @@ export interface FeedsHarnessOptions {
   local?: (store: ChatStore) => Promise<void>
   /** Every engine read of a local index waits for this before it samples the disk. */
   readGate?: (agent: string) => Promise<void>
+  /** Every engine read of a local index answers through this, after it sampled the disk. */
+  readDeliver?: (agent: string, read: Promise<CatalogLocalIndex>) => Promise<CatalogLocalIndex>
+  /** Called with every page the engine publishes, after the harness records it. */
+  onPublish?: (publication: CatalogPublication) => void
+  /** The engine's clock and timers; the real ones (or vitest's fakes) by default. */
+  clock?: Pick<CatalogFeedsDeps, 'now' | 'setTimer' | 'clearTimer'>
   /** Main's answer to a mark; the real store writes it unless it rejects first. */
   markFails?: () => boolean
   /** The dependency throws before returning a promise (a broken bridge). */
   markThrowsAtOnce?: boolean
-  /** The controller's pending renames, as the merge asks for them. */
-  renameState?: CatalogFeedsDeps['renameState']
-  renameTitle?: CatalogFeedsDeps['renameTitle']
+  /** The controller's renames, as the engine's reads ask for them. */
+  pendingRename?: CatalogFeedsDeps['pendingRename']
+  settledRename?: CatalogFeedsDeps['settledRename']
 }
 
 /** How a write of the unread flag settles, as main answers it. */
@@ -141,6 +147,12 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     readLocalIndex: agent => {
       indexReads.push(agent)
       const gate = options.readGate
+      const deliver = options.readDeliver
+      if (gate && deliver)
+        return deliver(
+          agent,
+          gate(agent).then(() => track(readIndex(agent)))
+        )
       if (gate) return gate(agent).then(() => track(readIndex(agent)))
       if (holdIndexesAfterRead) {
         const sampled = track(readIndex(agent))
@@ -160,14 +172,15 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     getHostAuthorityEpoch: agent => authority.epochs.get(agent) ?? 0,
     isDeletedLocally: (agent, chatId) => authority.deleted.has(`${agent}:${chatId}`),
     getActiveChatKey: () => authority.activeKey,
-    renameState: options.renameState ?? (() => 'none'),
-    renameTitle: options.renameTitle ?? (() => null),
+    pendingRename: options.pendingRename ?? (() => null),
+    settledRename: options.settledRename ?? (() => null),
     placeholderFor: chatId => `Chat ${chatId}`,
     raiseSnapshotFloor: () => {
       floorRaisedAfter.push(server.calls.length)
     },
     onPublish: publication => {
       publications.push(publication)
+      options.onPublish?.(publication)
     },
     onFacadeSettled: (key, facade) => {
       facadeSettled.push({ key, facade })
@@ -178,9 +191,11 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     onChange: () => {
       changes.count += 1
     },
-    now: () => Date.now(),
-    setTimer: (callback, ms) => setTimeout(callback, ms),
-    clearTimer: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    now: options.clock?.now ?? (() => Date.now()),
+    setTimer: options.clock?.setTimer ?? ((callback, ms) => setTimeout(callback, ms)),
+    clearTimer:
+      options.clock?.clearTimer ??
+      (handle => clearTimeout(handle as ReturnType<typeof setTimeout>)),
   })
 
   /** Runs every promise and every timer due within `ms` of fake time. */
@@ -247,9 +262,23 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
   const shownUnread = (key: CatalogFeedKey, agent: string, chatId: string) =>
     feeds.visibleRows(key).find(row => row.agent === agent && row.chatId === chatId)?.unreadTerminal
 
+  /** Waits for the real disk I/O the harness tracks, without moving timers. */
+  const io = async () => {
+    for (let round = 0; round < 50; round += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+      if (pendingIo.size === 0) return
+      await Promise.allSettled([...pendingIo])
+    }
+    throw new Error('harness: disk I/O did not settle')
+  }
+
   return {
     feeds,
     server,
+    io,
+    /** Counts a promise of real disk I/O so `io()` and `settle()` wait for it. */
+    track,
+    readIndex,
     store,
     authority,
     publications,

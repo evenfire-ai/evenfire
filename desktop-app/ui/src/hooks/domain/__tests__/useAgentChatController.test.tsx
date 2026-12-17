@@ -355,7 +355,10 @@ describe('useAgentChatController — characterization (D.0)', () => {
         undefined,
         { limit: 40 }
       )
+      // D-169: the entry is born with the first user turn as its title (the
+      // catalog has none), so the lists read it from the index.
       expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-2', {
+        title: 'remote question',
         updatedAt: expect.any(String),
       })
       // Server is source of truth → replace, not append (nor upsert, which the
@@ -368,9 +371,77 @@ describe('useAgentChatController — characterization (D.0)', () => {
       // server title is authoritative and a persisted client-derived title would
       // linger as a stale case-D fallback.
       expect(clerum.chat.rename).not.toHaveBeenCalled()
-      expect(result.current.chatList.find(c => c.id === 'chat-2')?.title).toBe('remote question')
+      expect(
+        (await clerum.chat.getIndex('agent-x')).chats.find((c: { id: string }) => c.id === 'chat-2')
+          ?.title
+      ).toBe('remote question')
       expect(result.current.chatMessages).toHaveLength(2)
       expect(result.current.activeChatId).toBe('chat-2')
+    })
+
+    // D-169: the first-turn title is on disk; the hydration that created the
+    // entry reads the index again (C19-6), and the list shows it from there.
+    it('4.2c shows the first-turn title of a hydrated chat in the list', async () => {
+      clerum.chat.loadMessages.mockResolvedValue([])
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-2',
+        state: 'idle',
+        turns: [
+          {
+            number: 1,
+            user_input: 'remote question',
+            response: 'remote answer',
+            started_at: '2026-05-28T10:00:00Z',
+            completed_at: '2026-05-28T10:00:05Z',
+          },
+        ],
+      })
+      const { result } = renderController()
+      await settleMount()
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-2')
+      })
+      await waitFor(() =>
+        expect(result.current.chatList.find(c => c.id === 'chat-2')?.title).toBe('remote question')
+      )
+    })
+
+    // D-169: the first-turn title only names an entry the hydration creates
+    // (it goes in through `createChat`, which ignores the options of an entry
+    // that already exists). An existing entry keeps its own title.
+    it('4.2b does not auto-title an entry that already existed before the hydration', async () => {
+      await clerum.chat.create('agent-x', 'chat-3', { updatedAt: '2026-05-28T10:00:05Z' })
+      clerum.chat.create.mockClear()
+      clerum.chat.loadMessages.mockResolvedValue([]) // nothing cached locally
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-3',
+        state: 'idle',
+        turns: [
+          {
+            number: 1,
+            user_input: 'remote question',
+            response: 'remote answer',
+            started_at: '2026-05-28T10:00:00Z',
+            completed_at: '2026-05-28T10:00:05Z',
+          },
+        ],
+      })
+      const { result } = renderController()
+      await settleMount()
+
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-3')
+      })
+
+      // Witness: the hydration ran over the existing entry, which kept its title.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-3', expect.any(Object))
+      expect(await clerum.chat.create.mock.results[0]!.value).toMatchObject({ title: 'New Chat' })
+      expect(result.current.chatMessages).toHaveLength(2)
+      expect(result.current.chatList.find(c => c.id === 'chat-3')?.title).not.toBe(
+        'remote question'
+      )
     })
 
     it('opens a remote chat at the bottom after its empty cache hydrates', async () => {

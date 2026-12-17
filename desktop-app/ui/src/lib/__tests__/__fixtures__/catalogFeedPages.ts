@@ -176,7 +176,8 @@ export function servePage(
 
 export function localRow(overrides: Partial<CatalogFeedRow> & { agent: string; chatId: string }) {
   const row: CatalogFeedRow = {
-    title: 'Local',
+    serverTitle: null,
+    serverTitleSeq: null,
     lastActivityAt: 0,
     chainId: null,
     serverActivityAt: null,
