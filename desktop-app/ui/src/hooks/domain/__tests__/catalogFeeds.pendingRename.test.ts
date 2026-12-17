@@ -1,15 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionCatalogDbRow } from '@clerum/session-catalog-contract'
 import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
-import type { PendingRename } from '@lib/resolveSessionTitle'
 import type { CatalogFeedKey } from '../catalogFeeds.types'
 import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
 /**
  * A rename still waiting for the server, on rows the engine adds or rewrites
  * outside the merge of the feed that holds the chat. The pending renames are
- * the controller's: the test plays its queue (the title and state the merge
- * asks for) and its local step, which writes the new title through
+ * the controller's: the test plays its queue (the title and state the engine's
+ * reads ask for) and its local step, which writes the new title through
  * `applyTitle` before the PATCH leaves.
  */
 
@@ -33,9 +32,10 @@ afterEach(() => {
 function harness(options: Parameters<typeof createFeedsHarness>[0]) {
   return createFeedsHarness({
     ...options,
-    renameState: (agent, chatId): PendingRename =>
-      pending.has(`${agent}:${chatId}`) ? 'in-flight' : 'none',
-    renameTitle: (agent, chatId) => pending.get(`${agent}:${chatId}`) ?? null,
+    pendingRename: (agent, chatId) => {
+      const title = pending.get(`${agent}:${chatId}`)
+      return title === undefined ? null : { title, state: 'in-flight' }
+    },
   })
 }
 

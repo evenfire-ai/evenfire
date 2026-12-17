@@ -1,5 +1,9 @@
-import type { CatalogFeedChain, CatalogFeedRow } from '@lib/catalogFeedMerge.types'
-import type { PendingRename } from '@lib/resolveSessionTitle'
+import type {
+  CatalogFeedChain,
+  CatalogFeedRow,
+  CatalogFeedViewRow,
+} from '@lib/catalogFeedMerge.types'
+import type { PendingRenameView, SettledRename } from '@lib/resolveSessionTitle'
 import type {
   CatalogSessionItem,
   ChatAuthorityScope,
@@ -81,6 +85,8 @@ export interface CatalogLocalMask {
   failedAgents: Set<string>
   /** The unread flag this device set on a chat, by key; kept as long as the mask. */
   unreadWrites: Map<string, CatalogUnreadWrite>
+  /** The issue order of the last index read applied, by agent. */
+  appliedIssue: Map<string, number>
   /**
    * Chats born here that a page proved the server took (listed with messages)
    * while the index did not say so, by key. Their mark was sent to main once;
@@ -110,6 +116,11 @@ export interface CatalogUnreadWrite {
 export interface CatalogLocalReadToken {
   /** The mask the read was issued for; a read for another mask changes nothing. */
   mask: CatalogLocalMask
+  /**
+   * Engine-wide issue order of the read. Main answers index reads in any order:
+   * an agent's mask takes a read only if no read issued after it was applied.
+   */
+  issue: number
   /** Unread mutations issued before the read. */
   seq: number
   /** Chats with an unread write in flight when the read left. */
@@ -164,9 +175,10 @@ export interface CatalogFeedsDeps {
   /** Chats this device deleted, beyond the mask (the delete path writes them). */
   isDeletedLocally: (agentRef: string, chatId: string) => boolean
   getActiveChatKey: () => string | null
-  renameState: (agent: string, chatId: string, issueSeq: number) => PendingRename
-  /** The title of a rename of the chat still waiting for the server, or null. */
-  renameTitle: (agent: string, chatId: string) => string | null
+  /** The user's rename of the chat still waiting for the server, or null. */
+  pendingRename: (agent: string, chatId: string) => PendingRenameView | null
+  /** The user's last rename of the chat the server confirmed, or null. */
+  settledRename: (agent: string, chatId: string) => SettledRename | null
   placeholderFor: (chatId: string) => string
   /** Records in the local index that the server took a turn of these chats. */
   markServerAcknowledged: (
@@ -191,7 +203,7 @@ export interface CatalogFeedsDeps {
 }
 
 export interface CatalogFeedView {
-  rows: CatalogFeedRow[]
+  rows: CatalogFeedViewRow[]
   loading: boolean
   headState: CatalogFeedState['headState']
   hasMore: boolean

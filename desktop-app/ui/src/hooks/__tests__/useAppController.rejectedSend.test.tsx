@@ -271,8 +271,8 @@ describe('useAppController: a send the server rejects', () => {
   }
 
   async function reselect(app: App, clerum: MockClerum, chatId: string) {
-    clerum.rpc.listSessions.mockReset()
-    clerum.rpc.listSessions.mockResolvedValue({ items: [] })
+    // The catalog lists no session, so the newest chat is the one this device wrote.
+    clerum.catalogServer.setRows([])
     clerum.rpc.loadSessionMessages.mockReset()
     clerum.rpc.loadSessionMessages.mockResolvedValue({
       agent: AGENT,

@@ -1489,7 +1489,10 @@ kctl patch secret "$SECRET_NAME" -n "$MCP_HOST_NS" --type=merge \
   -p "{\"data\":${SECRET_DATA_BACKUP}}" >/dev/null 2>&1 || { fail "test 12b: failed to restore Secret ${SECRET_NAME}"; print_results; exit 1; }
 SECRET_ROTATED=0
 force_idle_and_suspend || { print_results; exit 1; }
-if send_turn_expect_ok "Reply with exactly: ROTATED_RESTORE_${RUN_ID}"; then
+# The last turn written on THREAD_ID: Desktop Scenario 0 opens this session
+# from the list and asserts this input in its transcript.
+SEEDED_MARKER="ROTATED_RESTORE_${RUN_ID}"
+if send_turn_expect_ok "Reply with exactly: ${SEEDED_MARKER}"; then
   assert_success_response "post-restore wake turn" || { print_results; exit 1; }
   ok "test 12b: restored Secret value served on wake (rotation re-read confirmed, not a broken host)"
 else
@@ -1546,6 +1549,7 @@ log "Handing off to Playwright (cycle 1) with E2E_HOST_REF=${HOST_REF}"
 PW_REPORT_CYCLE1="${SCRATCH}/playwright-cycle1.json"
 if E2E_HOST_REF="$HOST_REF" E2E_STATELESS_HOST_REF="$HOST_REF" E2E_STATELESS_SUSPENDED=1 \
    E2E_STATELESS_CYCLE=1 E2E_STATELESS_RUN_ID="$RUN_ID" \
+   E2E_STATELESS_SEEDED_CHAT_ID="$THREAD_ID" E2E_STATELESS_SEEDED_MARKER="$SEEDED_MARKER" \
    PLAYWRIGHT_JSON_OUTPUT_FILE="$PW_REPORT_CYCLE1" PLAYWRIGHT_HTML_OPEN=never \
    bash "${SCRIPT_DIR}/playwright-dev.sh" stateless-wake.test.ts --grep-invert "second cycle" "$PW_REPORTERS"; then
   report_playwright_pass "cycle 1" "$PW_REPORT_CYCLE1" || { print_results; exit 1; }

@@ -7,7 +7,6 @@ import type {
   CatalogFeedRow,
 } from '@lib/catalogFeedMerge.types'
 import { compareText } from '@lib/compareText'
-import { resolveSessionTitle } from '@lib/resolveSessionTitle'
 import type { CatalogSessionItem } from '../../../src/types'
 
 /**
@@ -95,18 +94,11 @@ function confirmedRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  const { title } = resolveSessionTitle({
-    inCache: true,
-    // The row's own title may predate a rename still in flight (written by a
-    // path that does not know about it), so the pending title is asked for.
-    localTitle: options.renameTitle(item.agent, item.chatId) ?? prev.title,
-    serverTitle: item.title,
-    pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
-    placeholder: options.placeholderFor(item.chatId),
-  })
+  // A row copied from another feed may carry a newer page's title than this one.
+  const newer = prev.serverTitleSeq === null || options.issueSeq >= prev.serverTitleSeq
   return {
     ...prev,
-    title,
+    ...(newer ? { serverTitle: item.title ?? null, serverTitleSeq: options.issueSeq } : {}),
     // A provisional row is born without activity (null); the page replaces that
     // instead of comparing against it. Activity stamped since is still kept.
     lastActivityAt:
@@ -127,20 +119,11 @@ function serverRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  // A row the feed does not have yet has no title of its own; a rename still in
-  // flight (made from another feed) is the only local title that can win.
-  const pendingTitle = options.renameTitle(item.agent, item.chatId)
-  const { title } = resolveSessionTitle({
-    inCache: pendingTitle !== null,
-    ...(pendingTitle !== null ? { localTitle: pendingTitle } : {}),
-    serverTitle: item.title,
-    pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
-    placeholder: options.placeholderFor(item.chatId),
-  })
   return {
     agent: item.agent,
     chatId: item.chatId,
-    title,
+    serverTitle: item.title ?? null,
+    serverTitleSeq: options.issueSeq,
     lastActivityAt: serverActivityAt,
     chainId,
     serverActivityAt,

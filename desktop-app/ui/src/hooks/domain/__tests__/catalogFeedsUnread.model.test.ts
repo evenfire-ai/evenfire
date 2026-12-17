@@ -177,13 +177,15 @@ class Terminal implements fc.AsyncCommand<Model, World> {
 
 /** An agent selected in the sidebar: the facade reads its index and folds it in. */
 class FacadeRead implements fc.AsyncCommand<Model, World> {
+  /** The read and its fold, settled; the disk read itself is not scheduled. */
+  merged: Promise<unknown> = Promise.resolve()
   constructor(readonly agent: string) {}
   check = () => true
   async run(_model: Model, world: World) {
     const { h, scheduler } = world
     const token = h.feeds.beginLocalRead()
     readBegins(world, this.agent)
-    void scheduler
+    this.merged = scheduler
       .schedule(Promise.resolve(), `facade ${this.agent}`)
       .then(() => h.store.getIndex(this.agent))
       .then(index =>
@@ -419,7 +421,9 @@ async function runOracle(
   initial: readonly boolean[],
   commands: Iterable<fc.AsyncCommand<Model, World>>,
   fillerCount: number,
-  reach?: PageReach
+  reach?: PageReach,
+  /** Checks run once their command and its settle are done, before rest. */
+  checkpoints?: ReadonlyMap<fc.AsyncCommand<Model, World>, (world: World) => Promise<void>>
 ) {
   const disk = new Map(CHATS.map((chat, i) => [keyOf(chat), initial[i]!]))
   // The engine's own index reads begin through the gate.
@@ -465,6 +469,7 @@ async function runOracle(
       if (!command.check(model)) continue
       await command.run(model, world)
       await h.settle()
+      await checkpoints?.get(command)?.(world)
     }
     await toRest(world)
     await checkAtRest(world)
@@ -497,20 +502,43 @@ for (const seed of seeds) {
 }
 
 it("a read begun once the previous session's refused mark settled brings the disk's flag back", async () => {
-  // The mark main refuses is still unanswered across the sign-in, so the new
-  // session's first read is excused; the facade read after it settled is not.
+  // Main writes the mark and refuses it after writing, unanswered across the
+  // sign-in: the new session's first read samples the disk before the mark
+  // lands, so the list shows the flag stale and the rest check excuses it. The
+  // facade read begun once the mark settled is not excused and must bring it back.
   const scheduler = fc.sample(fc.scheduler(), { seed: 3414, numRuns: 1 })[0]!
+  const [chat] = CHATS
+  const shownInAll = (world: World) => world.h.shownUnread('all', chat.agent, chat.chatId)
+  const markSettled = new Step(20)
+  const facade = new FacadeRead(X)
+  const facadeSettled = new Step(20)
   await runOracle(
     scheduler,
     [false, false, false],
-    [
-      new Terminal(CHATS[0], 'before-write'),
-      new Scope(),
-      new Step(20),
-      new FacadeRead(X),
-      new Step(20),
-    ],
-    0
+    [new Terminal(chat, 'after-write'), new Scope(), markSettled, facade, facadeSettled],
+    0,
+    undefined,
+    new Map([
+      [
+        markSettled,
+        async world => {
+          expect(await world.h.diskUnread(chat.agent, chat.chatId), 'the mark is on disk').toBe(
+            true
+          )
+          expect(shownInAll(world), 'the list shows the flag stale before the facade read').toBe(
+            false
+          )
+        },
+      ],
+      [
+        facadeSettled,
+        async world => {
+          await facade.merged
+          await world.h.settle()
+          expect(shownInAll(world), 'the facade read brings the flag back').toBe(true)
+        },
+      ],
+    ])
   )
 })
 

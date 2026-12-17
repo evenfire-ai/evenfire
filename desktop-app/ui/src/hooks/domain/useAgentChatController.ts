@@ -667,7 +667,6 @@ export function useAgentChatController({
     markUnreadInList,
     clearUnreadInList,
     upsertProvisionalEntry,
-    applyEntryTitle,
     upsertHydratedEntry,
     bumpActivity,
     appendNewEntry,
@@ -1899,6 +1898,10 @@ export function useAgentChatController({
     handleRenameChat,
     handleRenameChatForAgent,
     applyLocalTitleOnly,
+    persistEntryTitle,
+    refreshLocalIndex,
+    localIndexEntry,
+    userTitledChat,
     captureChatDeleteFence,
     handleDeleteChat,
     handleDeleteChatForAgent,
@@ -2223,10 +2226,6 @@ export function useAgentChatController({
           if (requestedSelection) clearServedPendingSelection()
           settleChatMessagesLoading(selectionIntentRevision)
           return
-        }
-
-        if (requestedSelection?.mode === 'specific' && requestedSelection.title) {
-          applyEntryTitle(selectedAgent, requestedSelection.chatId, requestedSelection.title)
         }
 
         clearServedPendingSelection()
@@ -2615,9 +2614,21 @@ export function useAgentChatController({
       // local and server activity, so an old session would otherwise sit at the
       // top for good. Only a first hydration writes these (an existing entry is
       // returned untouched).
+      //
+      // A fresh hydration (empty cache) of a session the catalog has no title
+      // for starts the entry with its first user turn, so the chat has a name on
+      // disk, which the lists read from the index. The server's own title wins
+      // over it as soon as a page reports one.
       const catalogEntry = catalogEntryFor(agentRef, chatId)
+      const firstTurnTitle =
+        !catalogEntry.title &&
+        localMessages.length === 0 &&
+        (resp.oldestTurnNumber ?? resp.turns[0]?.number) === 1
+          ? truncateTitle(resp.turns.find(t => t.user_input?.trim())?.user_input?.trim() || '')
+          : ''
+      const entryTitle = catalogEntry.title || firstTurnTitle
       const meta = await chatStore.createChat(agentRef, chatId, {
-        ...(catalogEntry.title ? { title: catalogEntry.title } : {}),
+        ...(entryTitle ? { title: entryTitle } : {}),
         updatedAt: hydratedActivityAt(catalogEntry.serverActivityAt, resp.turns),
       })
       if (!mayHydrate()) return staleResult(rendered)
@@ -2637,31 +2648,9 @@ export function useAgentChatController({
         return { rendered, replaced: true, cached: localMessages, stale: false }
       }
       loadedLocalMessageCountRef.current = rendered.length
-      // Auto-title a fresh hydration (empty cache) from the first user turn, so a
-      // server-only chat shows a meaningful name at open instead of "New Chat".
-      // spec 15 §2.2/A19: this is EPHEMERAL (sidebar state only) — NOT persisted
-      // via renameChat. The server title is authoritative (case C), so persisting
-      // a client-derived title would only (a) diverge from the server's own
-      // auto-title and (b) linger as a stale case-D fallback. On the next catalog
-      // load the §2.2 merge shows the server title when the host reports one.
-      // The index entry starts with the catalog's title when a feed lists the
-      // session, so the first user turn names the chat only while it has none.
-      let title = meta.title
-      if (
-        title === 'New Chat' &&
-        localMessages.length === 0 &&
-        (resp.oldestTurnNumber ?? resp.turns[0]?.number) === 1
-      ) {
-        const firstUserInput = resp.turns.find(t => t.user_input?.trim())?.user_input?.trim() || ''
-        const hydratedTitle = truncateTitle(firstUserInput)
-        if (hydratedTitle) {
-          title = hydratedTitle
-          applyEntryTitle(agentRef, chatId, hydratedTitle)
-        }
-      }
       // S4: upsert into the sidebar. A chat opened via a notification for the
       // already-selected agent may not be in chatList yet; a bare `.map` drops it.
-      upsertHydratedEntry(agentRef, meta, title)
+      upsertHydratedEntry(agentRef, meta, meta.title)
       return { rendered, replaced: true, cached: localMessages, stale: false }
     },
     [
@@ -2671,7 +2660,6 @@ export function useAgentChatController({
       chatStore.loadMessages,
       chatStore.createChat,
       chatStore.replaceMessages,
-      applyEntryTitle,
       upsertHydratedEntry,
       catalogEntryFor,
     ]
@@ -3919,6 +3907,9 @@ export function useAgentChatController({
       // list response cannot replace the chat created by this send. Capture this
       // intent only after validation has accepted the exact request.
       let sendChatId = currentChatId
+      // Whether the chat this send targets already showed messages: the
+      // auto-title is for the first send only.
+      const sendChatHadMessages = currentChatId !== null && chatMessagesRef.current.length > 0
       let movedBlankDraft = false
       let shouldPreserveComposerAttachmentHandoff = false
       let preserveComposerAttachmentHandoff = false
@@ -4070,39 +4061,61 @@ export function useAgentChatController({
       if (sendChatIsVisible()) {
         setChatMessages(prev => [...prev, userMessage])
       }
-      // Auto-title on first message
+      // Auto-title on the first send. Judged without IPC on the entry this send
+      // created, else on the index as last read for the lists, never on the
+      // title a list shows: a new chat's row may show a placeholder until then.
       if (selectedAgent && sendChatId) {
-        // B10: fall back to the meta just returned by createChat — the closure's
-        // `chatList` doesn't yet include a chat auto-created by this very send.
-        const chat =
-          chatList.find(c => c.id === sendChatId) ??
-          (autoCreatedMeta && autoCreatedMeta.id === sendChatId ? autoCreatedMeta : undefined)
-        if (chat && chat.title === 'New Chat') {
-          // Without text, the title names every kind of attachment the send
-          // carried: images and documents together, else the context references.
-          const attachmentTitleParts = [
-            effectiveAttachments.length > 0
-              ? `Images: ${effectiveAttachments.map(att => att.name).join(', ')}`
-              : '',
-            effectiveFiles.length > 0
-              ? `Files: ${effectiveFiles.map(file => file.filename).join(', ')}`
-              : '',
-          ].filter(Boolean)
-          const autoTitleSeed =
-            trimmedContent ||
-            (attachmentTitleParts.length > 0
-              ? attachmentTitleParts.join('; ')
-              : effectiveReferences.length > 0
-                ? `Context: ${effectiveReferences.map(ref => ref.label).join(', ')}`
-                : '')
-          const autoTitle = truncateTitle(autoTitleSeed)
-          if (autoTitle) {
-            // spec 15 §2.5/B19: the client-derived auto-title stays LOCAL only —
-            // it must not be pushed by RPC (un-redacted, and it would race the
-            // server's own COALESCE auto-title). Only an explicit user rename
-            // syncs. The server materializes the authoritative title on turn 1.
-            void applyLocalTitleOnly(selectedAgent, sendChatId, autoTitle)
-          }
+        // Without text, the title names every kind of attachment the send
+        // carried: images and documents together, else the context references.
+        const attachmentTitleParts = [
+          effectiveAttachments.length > 0
+            ? `Images: ${effectiveAttachments.map(att => att.name).join(', ')}`
+            : '',
+          effectiveFiles.length > 0
+            ? `Files: ${effectiveFiles.map(file => file.filename).join(', ')}`
+            : '',
+        ].filter(Boolean)
+        const autoTitleSeed =
+          trimmedContent ||
+          (attachmentTitleParts.length > 0
+            ? attachmentTitleParts.join('; ')
+            : effectiveReferences.length > 0
+              ? `Context: ${effectiveReferences.map(ref => ref.label).join(', ')}`
+              : '')
+        const autoTitle = truncateTitle(autoTitleSeed)
+        if (autoTitle) {
+          // spec 15 §2.5/B19: the client-derived auto-title stays LOCAL only —
+          // it must not be pushed by RPC (un-redacted, and it would race the
+          // server's own COALESCE auto-title). Only an explicit user rename
+          // syncs. It goes to the index, where the lists read it; it is not
+          // the chat's local title (only a rename writes that).
+          const titleAgent = selectedAgent
+          const titleChatId = sendChatId
+          const created =
+            autoCreatedMeta && autoCreatedMeta.id === titleChatId ? autoCreatedMeta : undefined
+          const entry = created ?? localIndexEntry(titleAgent, titleChatId)
+          // A title the user gave the chat (pending, confirmed or applied) is never
+          // replaced: the index the lists read may predate that rename.
+          const untitled = entry?.title === 'New Chat' && !userTitledChat(titleAgent, titleChatId)
+          const firstSend =
+            created !== undefined || (!sendChatHadMessages && entry?.messageCount === 0)
+          void (async () => {
+            if (untitled && firstSend) {
+              // The write asks for the re-read the lists need (C19-6).
+              await persistEntryTitle(titleAgent, titleChatId, autoTitle)
+            } else if (untitled && entry?.messageCount === 0) {
+              // The index as the lists read it predates this chat's first send
+              // (the auto-title's re-read did not land): this send asks again.
+              // It stops once a read lands with the chat's messages.
+              refreshLocalIndex(titleAgent)
+            }
+          })().catch(error => {
+            console.warn('[chat-history] failed to save the first-message title', {
+              agentRef: titleAgent,
+              chatId: titleChatId,
+              error,
+            })
+          })
         }
       }
       setActivityByAgentMessage(previous => ({
@@ -4884,7 +4897,10 @@ export function useAgentChatController({
       resetComposerAttachments,
       markRetainedSendReason,
       fsm,
-      applyLocalTitleOnly,
+      persistEntryTitle,
+      refreshLocalIndex,
+      localIndexEntry,
+      userTitledChat,
       pushToast,
       tracker,
       ensureAgentActivityStream,

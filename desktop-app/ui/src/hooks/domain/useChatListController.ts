@@ -2,11 +2,10 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import type { ChatDeleteOutcome } from '@contexts/AgentChatActionsContext'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
 import { isCatalogOutageError } from '@lib/catalogErrors'
-import type { CatalogFeedRow } from '@lib/catalogFeedMerge.types'
+import type { CatalogFeedViewRow } from '@lib/catalogFeedMerge.types'
 import { byUpdatedDesc } from '@lib/catalogMerge'
 import { agentChatPlaceholder } from '@lib/chatTitle'
 import { type HostWakeStore, PROBE_TIMEOUT_MS } from '@lib/hostWakeStore'
-import type { PendingRename } from '@lib/resolveSessionTitle'
 import { sessionUnion } from '@lib/sessionUnion'
 import type {
   ChatAuthorityScope,
@@ -20,12 +19,7 @@ import {
   isConfirmedHostAccessRevoked,
   isHostAvailabilityError,
 } from '../../lib/format'
-import {
-  currentCatalogSequence,
-  listCatalogSessionsPage,
-  nextCatalogSequence,
-  type useChatStore,
-} from '../useChatStore'
+import { currentCatalogSequence, listCatalogSessionsPage, type useChatStore } from '../useChatStore'
 import type {
   CatalogFacadeIntent,
   CatalogFeedKey,
@@ -37,6 +31,8 @@ import type {
 } from './catalogFeeds.types'
 import { type HiddenSessionsSync, createHiddenSessionsSync } from './hiddenSessionsSync'
 import { type SessionFsmEvent, type SessionFsmStore, seedCatalogSnapshots } from './sessionFsm'
+import { type SessionRenames, createSessionRenames } from './sessionRenames'
+import type { PendingRenameEntry } from './sessionRenames.types'
 import { useMountedCatalogFeeds } from './useMountedCatalogFeeds'
 
 // R1-M1: an 'offline' pending rename (a genuine network / 5xx failure) retries
@@ -222,38 +218,6 @@ interface RenameFlush {
   afterProofOfLife?: boolean
 }
 
-/** One user rename waiting for the server (spec 15 §2.5). */
-type PendingRenameEntry = {
-  agentRef: string
-  chatId: string
-  title: string
-  // Title BEFORE the first rename of the current pending chain (the last
-  // non-pending value) — the rollback target. Preserved across a re-rename
-  // so a rollback never restores an unconfirmed optimistic title (FIX 2).
-  previousTitle: string
-  state: PendingRename
-  // A PATCH for this exact entry is in flight right now (FIX 1), or the local
-  // write that precedes the first PATCH has not finished. Distinct from `state`
-  // (the durable 'in-flight'/'offline' pending kind): this gates re-entrancy so
-  // a flush never fires a duplicate or early PATCH.
-  sending: boolean
-  // R1-M1: count of GENUINE ('offline' network / 5xx) failed sync attempts
-  // for THIS entry (never reset while the entry lives). A 404 ('in-flight')
-  // does NOT increment it — that is a wait for materialization, not a
-  // failure. Drives the retry budget above.
-  failureCount: number
-  // 502/503 failures of retries fired by a proof of life that did not spend
-  // `failureCount` (no newer proof of life after the PATCH left); capped by
-  // MAX_RENAME_UNAVAILABLE_ATTEMPTS.
-  unavailableCount: number
-  // R1-M1: budget exhausted — keep the optimistic local title but stop
-  // auto-retrying on host answers/online. Only 'offline' entries can reach this;
-  // a fresh user rename makes a new entry.
-  retriesExhausted: boolean
-  // The entry has left the queue for good (confirmed, rejected or revoked),
-  // whether or not it was still the current entry for its key.
-  settled: boolean
-}
 function sameAuthorityScope(left: ChatAuthorityScope, right: ChatAuthorityScope): boolean {
   return (
     left.environmentKey === right.environmentKey &&
@@ -291,7 +255,7 @@ function toLocalIndex(index: ChatIndex, scope: ChatAuthorityScope): CatalogLocal
  * rather than a fabricated one, so it never reads as decades old.
  */
 function sidebarEntryFromRow(
-  row: CatalogFeedRow,
+  row: CatalogFeedViewRow,
   remote = false,
   local?: CatalogLocalEntry
 ): SidebarChatEntry {
@@ -392,11 +356,15 @@ export function useChatListController({
   // `pendingRename`: 'in-flight' (PATCH sent / awaiting the session to exist
   // server-side after a 404) or 'offline' (network failure, retried when the
   // host answers or connectivity returns).
-  const pendingRenamesRef = useRef<Map<string, PendingRenameEntry>>(new Map())
-  // When each chat's latest rename left the queue, on the catalog clock
-  // (`nextCatalogSequence`). A catalog page requested before that moment may
-  // still carry the title the rename replaced (#1091 A21).
-  const renameSettledSeqRef = useRef(new Map<string, number>())
+  // Also holds each chat's last rename the server confirmed, with the catalog
+  // sequence of the confirmation: a page requested before it may still carry
+  // the title the rename replaced (#1091 A21).
+  const renamesRef = useRef<SessionRenames | null>(null)
+  if (renamesRef.current === null) {
+    // The projection resolves titles with the renames: refresh it on every change (C19-9).
+    renamesRef.current = createSessionRenames(() => setFeedsVersion(version => version + 1))
+  }
+  const renames = renamesRef.current
   // The title each chat's last catalog page reported, with that page's
   // sequence: the rollback target of a rename that fails.
   const serverTitleByKeyRef = useRef(new Map<string, { title: string; issueSeq: number }>())
@@ -407,38 +375,6 @@ export function useChatListController({
   useEffect(() => {
     authUserKeyRef.current = authUserKey
   }, [authUserKey])
-
-  /**
-   * Takes `entry` out of the queue. Only the key's current entry deletes the key
-   * and stamps the settle time; a superseded entry is only marked settled, and
-   * the current entry's own settle stamps the key later. Returns whether `entry`
-   * was current.
-   */
-  const settlePendingRename = useCallback((key: string, entry: PendingRenameEntry): boolean => {
-    entry.settled = true
-    if (pendingRenamesRef.current.get(key) !== entry) return false
-    pendingRenamesRef.current.delete(key)
-    renameSettledSeqRef.current.set(key, nextCatalogSequence())
-    return true
-  }, [])
-
-  /**
-   * The rename state a catalog page must respect for one chat (§2.2 E/F): a
-   * pending rename's own state; 'in-flight' when the page was requested before
-   * the chat's last rename settled (its title may predate the rename, so the
-   * local title keeps winning); otherwise 'none'.
-   */
-  const catalogTitleRenameState = useCallback(
-    (agentRef: string, chatId: string, issueSeq: number): PendingRename => {
-      const key = pendingRenameKey(agentRef, chatId)
-      const pending = pendingRenamesRef.current.get(key)
-      if (pending) return pending.state
-      const settledSeq = renameSettledSeqRef.current.get(key)
-      if (settledSeq !== undefined && issueSeq <= settledSeq) return 'in-flight'
-      return 'none'
-    },
-    []
-  )
 
   // Indirection so the feeds (created before the queue) can retry pending
   // renames after a page without depending on the queue's identity.
@@ -477,9 +413,8 @@ export function useChatListController({
     isDeletedLocally: (agentRef, chatId) =>
       deletedChatIdsByAgentRef.current.get(agentRef)?.has(chatId) ?? false,
     getActiveChatKey: () => host.current?.getActiveChatKey() ?? null,
-    renameState: catalogTitleRenameState,
-    renameTitle: (agentRef, chatId) =>
-      pendingRenamesRef.current.get(pendingRenameKey(agentRef, chatId))?.title ?? null,
+    pendingRename: (agentRef, chatId) => renames.pending(pendingRenameKey(agentRef, chatId)),
+    settledRename: (agentRef, chatId) => renames.settled(pendingRenameKey(agentRef, chatId)),
     placeholderFor: agentChatPlaceholder,
     raiseSnapshotFloor: () => fsmRef.current.raiseCatalogSequenceFloor(currentCatalogSequence()),
     onPublish: (publication: CatalogPublication) => {
@@ -694,11 +629,10 @@ export function useChatListController({
   // (resolveSessionTitle case C). This hook is never unmounted on logout/team-switch
   // (it lives at App's root), so this effect is the queue's only identity teardown.
   // A PATCH still in flight when this runs no-ops on completion without re-inserting
-  // (attemptRenameRpc's `pendingRenamesRef.current.get(key) !== entry` guard).
+  // (attemptRenameRpc's `renames.current(key) !== entry` guard).
   useEffect(() => {
-    pendingRenamesRef.current.clear()
-    renameSettledSeqRef.current.clear()
-  }, [authUserKey])
+    renames.clear()
+  }, [authUserKey, renames])
 
   // A hold is enforced at read time (the projections filter held Hosts, and
   // every page compares its Host's epoch), so holding a Host needs no reload.
@@ -781,6 +715,10 @@ export function useChatListController({
         } catch (err) {
           if (attempt > 0) {
             console.warn('[loadChatList] failed after retry', { agentRef, err })
+            // No facade will ask the agent's feed for its head: ask once here,
+            // or the list waits for a later focus. Not forced, so it respects
+            // the cooldown and the 429 window like any other trigger.
+            feeds.requestHead(`agent:${agentRef}`)
             return null
           }
           await new Promise(resolve => setTimeout(resolve, 300))
@@ -947,12 +885,6 @@ export function useChatListController({
     [feeds]
   )
 
-  /** A title written as is (auto-titles, a requested selection's title); never inserts. */
-  const applyEntryTitle = useCallback(
-    (agentRef: string, chatId: string, title: string) => feeds.applyTitle(agentRef, chatId, title),
-    [feeds]
-  )
-
   /** A server session opened on this device (hydration). */
   const upsertHydratedEntry = useCallback(
     (agentRef: string, meta: ChatMetadata, title: string) =>
@@ -1107,27 +1039,73 @@ export function useChatListController({
   }, [chatStore, appendNewEntry, host, readPendingSelection])
 
   /**
-   * Optimistic LOCAL-only title update (spec 15 §2.5 / B19). Persists to the
-   * local index and every feed that lists the chat WITHOUT firing the rename RPC. Used by
-   * the first-turn auto-title path (which must NOT sync an un-redacted client
-   * title that would race the server's COALESCE) and, internally, by the
-   * user-rename handler before it syncs.
+   * Writes a chat's title to the local index only, without the rename RPC (an
+   * un-redacted client title must not race the server's COALESCE). Used by the
+   * first-turn auto-title: the lists read it from the index. Answers whether
+   * the write still belongs to the current scope.
    */
-  const applyLocalTitleOnly = useCallback(
-    async (agentRef: string, chatId: string, newTitle: string) => {
-      if (!agentRef || !isAuthenticated) return
+  const persistEntryTitle = useCallback(
+    async (agentRef: string, chatId: string, newTitle: string): Promise<boolean> => {
+      if (!agentRef || !isAuthenticated) return false
       const authorityScopeGeneration = authorityScopeGenerationRef.current
       const authorityScopeAtRename = currentAuthorityScopeRef.current
       const stillOwned = () =>
         authorityScopeGenerationRef.current === authorityScopeGeneration &&
         currentAuthorityScopeRef.current === authorityScopeAtRename
+      const authUserKeyAtWrite = authUserKeyRef.current
       const bindingGeneration = await chatStore.getBindingGeneration()
-      if (!stillOwned()) return
+      // Written even if the team changed meanwhile: a team switch keeps the
+      // same user's local store, and leaving a rollback unwritten would keep a
+      // refused title on disk for good. The store is the user's: once another
+      // user signed in, the generation main answers is theirs, so the write
+      // stops here; main's generation check only covers a later change.
+      if (authUserKeyRef.current !== authUserKeyAtWrite) return false
       await chatStore.renameChat(agentRef, chatId, newTitle, bindingGeneration)
-      // A rename is not activity: the row keeps its place.
-      if (stillOwned()) feeds.applyTitle(agentRef, chatId, newTitle)
+      // Whatever the scope now is, its lists read what the disk holds (C19-6).
+      feeds.refreshLocalIndex(agentRef)
+      return stillOwned()
     },
     [chatStore, feeds, isAuthenticated]
+  )
+
+  /** A chat's entry as the index was last read for the lists (no IPC). */
+  const localIndexEntry = useCallback(
+    (agentRef: string, chatId: string) => feeds.mask().localEntries.get(`${agentRef}:${chatId}`),
+    [feeds]
+  )
+
+  /** The user renamed the chat here: pending, confirmed, or its title (or rollback) applied. */
+  const userTitledChat = useCallback(
+    (agentRef: string, chatId: string) => {
+      const key = pendingRenameKey(agentRef, chatId)
+      return (
+        renames.current(key) !== undefined ||
+        renames.settled(key) !== null ||
+        feeds.hasLocalTitle(agentRef, chatId)
+      )
+    },
+    [feeds, renames]
+  )
+
+  /** The index of an agent, read again for the lists (C19-6: once per event that asks). */
+  const refreshLocalIndex = useCallback(
+    (agentRef: string) => feeds.refreshLocalIndex(agentRef),
+    [feeds]
+  )
+
+  /**
+   * The user's rename (before it syncs) and its rollback: the title goes to
+   * the local index and is the chat's local title in every feed, without the
+   * rename RPC. Nothing else writes the local title.
+   */
+  const applyLocalTitleOnly = useCallback(
+    async (agentRef: string, chatId: string, newTitle: string) => {
+      // A rename is not activity: the row keeps its place.
+      if (await persistEntryTitle(agentRef, chatId, newTitle)) {
+        feeds.applyTitle(agentRef, chatId, newTitle)
+      }
+    },
+    [feeds, persistEntryTitle]
   )
   /**
    * Sync one pending rename to the server (spec 15 §2.5). 200 confirms and clears
@@ -1146,7 +1124,7 @@ export function useChatListController({
       // this key — a newer rename may have replaced it, and that newer attempt
       // owns the key from here on. Both guards use object identity.
       if (entry.sending) return
-      if (pendingRenamesRef.current.get(key) !== entry) return
+      if (renames.current(key) !== entry) return
       entry.sending = true
       const authorityScopeGeneration = authorityScopeGenerationRef.current
       const hostAuthorityEpoch = getHostAuthorityEpoch(entry.agentRef)
@@ -1156,9 +1134,9 @@ export function useChatListController({
       const aliveAtSend = hostWakeStore?.lastAliveAt(entry.agentRef) ?? null
       try {
         await chatStore.renameSession(entry.agentRef, entry.chatId, entry.title)
-        // Only clear if this attempt still owns the key (a stale 200 must never
-        // delete a newer rename's marker — that would drop its case-E protection).
-        settlePendingRename(key, entry)
+        // Only a current entry settles the key (a stale 200 must never delete a
+        // newer rename's marker, nor stamp a title the user already replaced).
+        renames.confirm(key, entry)
       } catch (error) {
         if (
           isConfirmedHostAccessRevoked(error) &&
@@ -1166,14 +1144,14 @@ export function useChatListController({
           !isHostAccessBlocked(entry.agentRef)
         ) {
           onHostAccessRevoked(entry.agentRef)
-          settlePendingRename(key, entry)
+          renames.revoke(key, entry)
           return
         }
         if (isAuthorizationError(error)) {
           if (
             !requestStillCurrent() ||
             isHostAccessBlocked(entry.agentRef) ||
-            pendingRenamesRef.current.get(key) !== entry
+            renames.current(key) !== entry
           ) {
             return
           }
@@ -1190,7 +1168,7 @@ export function useChatListController({
             if (!requestStillCurrent() || isHostAccessBlocked(entry.agentRef)) return
             if (isConfirmedHostAccessRevoked(readError)) {
               onHostAccessRevoked(entry.agentRef)
-              settlePendingRename(key, entry)
+              renames.revoke(key, entry)
               return
             }
             readDenied = isAuthorizationError(readError)
@@ -1198,12 +1176,12 @@ export function useChatListController({
           if (
             !requestStillCurrent() ||
             isHostAccessBlocked(entry.agentRef) ||
-            pendingRenamesRef.current.get(key) !== entry
+            renames.current(key) !== entry
           ) {
             return
           }
           if (!readDenied) {
-            if (settlePendingRename(key, entry) && entry.previousTitle) {
+            if (renames.reject(key, entry) && entry.previousTitle) {
               await applyLocalTitleOnly(entry.agentRef, entry.chatId, entry.previousTitle)
             }
             host.current?.pushToast('You do not have permission to rename this chat.', 'error')
@@ -1213,7 +1191,7 @@ export function useChatListController({
           // may be a stale/missing write capability. If the probe is denied
           // too, preserve the existing uncertain-authority handling.
           onHostAuthorityUncertain(entry.agentRef)
-          if (pendingRenamesRef.current.get(key) === entry) {
+          if (renames.current(key) === entry) {
             entry.state = 'offline'
             entry.failureCount += 1
             if (entry.failureCount >= MAX_RENAME_SYNC_ATTEMPTS) {
@@ -1224,10 +1202,10 @@ export function useChatListController({
         }
         // A newer rename superseded this one: leave the key entirely to it — no
         // rollback, no re-mark (FIX 2).
-        if (pendingRenamesRef.current.get(key) !== entry) return
+        if (renames.current(key) !== entry) return
         const kind = classifyRenameError(error)
         if (kind === 'client-error') {
-          settlePendingRename(key, entry)
+          renames.reject(key, entry)
           // FIX 3: never roll back to an empty title (would blank the sidebar for
           // a chat that had no local cache entry). Clear the marker and let the
           // next catalog page re-resolve from the server title / placeholder.
@@ -1281,7 +1259,7 @@ export function useChatListController({
       isHostAccessBlocked,
       onHostAccessRevoked,
       onHostAuthorityUncertain,
-      settlePendingRename,
+      renames,
       hostWakeStore,
     ]
   )
@@ -1295,7 +1273,7 @@ export function useChatListController({
    */
   const flushPendingRenames = useCallback(
     async ({ inFlightKeys, agentRef, afterProofOfLife = false }: RenameFlush = {}) => {
-      for (const entry of [...pendingRenamesRef.current.values()]) {
+      for (const entry of renames.entries()) {
         if (agentRef !== undefined && entry.agentRef !== agentRef) continue
         // FIX 1: skip a key with a PATCH already in flight (attemptRenameRpc
         // guards this too, but skipping avoids spawning a no-op).
@@ -1334,7 +1312,7 @@ export function useChatListController({
       // If a rename is already pending for this key, preserve its `previousTitle`
       // (the last non-pending value) rather than re-reading the index — which now
       // holds the earlier rename's UNCONFIRMED optimistic title.
-      const existing = pendingRenamesRef.current.get(key)
+      const existing = renames.current(key)
       let previousTitle: string
       if (existing) {
         previousTitle = existing.previousTitle
@@ -1345,10 +1323,7 @@ export function useChatListController({
         // disk, so only a persistable title qualifies, never a placeholder or a
         // first-turn title shown only in the list.
         const reported = serverTitleByKeyRef.current.get(key)
-        if (
-          reported !== undefined &&
-          catalogTitleRenameState(agentRef, chatId, reported.issueSeq) === 'none'
-        ) {
+        if (reported !== undefined && renames.reportedTitleIsCurrent(key, reported.issueSeq)) {
           previousTitle = reported.title
         } else {
           const index = await chatStore.getIndex(agentRef)
@@ -1373,28 +1348,24 @@ export function useChatListController({
         retriesExhausted: false,
         settled: false,
       }
-      pendingRenamesRef.current.set(key, entry)
+      renames.register(key, entry)
       try {
         await applyLocalTitleOnly(agentRef, chatId, newTitle)
       } catch (error) {
         // The local title did not change, so this rename is over. When it is
         // still current, hand the key back to the rename it replaced while that
         // rename is unsettled, so its PATCH keeps protecting its title.
-        if (pendingRenamesRef.current.get(key) === entry && existing && !existing.settled) {
-          pendingRenamesRef.current.set(key, existing)
-        } else {
-          settlePendingRename(key, entry)
-        }
+        renames.restore(key, entry, existing)
         throw error
       }
       entry.sending = false
       if (authUserKeyRef.current !== authUserKeyAtRequest) {
-        settlePendingRename(key, entry)
+        renames.revoke(key, entry)
         return
       }
       await attemptRenameRpc(entry)
     },
-    [chatStore, applyLocalTitleOnly, attemptRenameRpc, settlePendingRename, catalogTitleRenameState]
+    [chatStore, applyLocalTitleOnly, attemptRenameRpc, renames]
   )
 
   const handleRenameChat = useCallback(
@@ -1624,7 +1595,7 @@ export function useChatListController({
     const { localRows, localEntries } = feeds.mask()
     const entryOf = (key: CatalogFeedKey) => {
       const chainId = feeds.feedState(key)?.chain.id
-      return (row: CatalogFeedRow) => {
+      return (row: CatalogFeedViewRow) => {
         const rowKey = `${row.agent}:${row.chatId}`
         return sidebarEntryFromRow(
           row,
@@ -1716,6 +1687,10 @@ export function useChatListController({
     handleRenameChat,
     handleRenameChatForAgent,
     applyLocalTitleOnly,
+    persistEntryTitle,
+    refreshLocalIndex,
+    localIndexEntry,
+    userTitledChat,
     captureChatDeleteFence,
     handleDeleteChat,
     handleDeleteChatForAgent,
@@ -1726,7 +1701,6 @@ export function useChatListController({
     markUnreadInList,
     clearUnreadInList,
     upsertProvisionalEntry,
-    applyEntryTitle,
     upsertHydratedEntry,
     bumpActivity,
     appendNewEntry,

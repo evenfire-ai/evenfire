@@ -7,7 +7,6 @@ import type {
   CatalogFeedPage,
   CatalogFeedRow,
 } from '@lib/catalogFeedMerge.types'
-import type { PendingRename } from '@lib/resolveSessionTitle'
 import { dbRow, localRow, pageOf, servePage } from './__fixtures__/catalogFeedPages'
 
 const NOW = Date.UTC(2026, 11, 2, 12)
@@ -24,9 +23,6 @@ function options(overrides: Partial<CatalogFeedMergeOptions> = {}): CatalogFeedM
     activeKey: null,
     now: NOW,
     nextChainId: () => next++,
-    renameState: () => 'none',
-    renameTitle: () => null,
-    placeholderFor: chatId => `Chat ${chatId}`,
     ...overrides,
   }
 }
@@ -99,22 +95,23 @@ describe('mergeCatalogFeedPage rows', () => {
     expect(keys(rows)).toEqual(['agent-b:z', 'agent-a:p'])
   })
 
-  it('row 1 keeps a local title while its rename is pending, and takes the server one after', () => {
-    const renamed = localRow({ agent: 'agent-a', chatId: 'y', title: 'Renamed', chainId: 5 })
+  it('row 1 records the page title and its sequence', () => {
+    const renamed = localRow({ agent: 'agent-a', chatId: 'y', chainId: 5 })
     const page = pageOf([dbRow('agent-a', 'y', NOW, { title: 'Old' })])
-    const pending = (state: PendingRename) => options({ renameState: () => state })
 
-    expect(head([renamed], page, pending('in-flight')).rows[0]!.title).toBe('Renamed')
-    expect(head([renamed], page, pending('none')).rows[0]!.title).toBe('Old')
+    expect(head([renamed], page).rows[0]).toEqual(
+      expect.objectContaining({ serverTitle: 'Old', serverTitleSeq: 3 })
+    )
   })
 
-  it('row 2 adds a server row in the new chain, titled by the placeholder when the server has none', () => {
+  it('row 2 adds a server row in the new chain, with no title when the server has none', () => {
     const { rows, chain } = head([], pageOf([dbRow('agent-a', 'n', NOW, { title: null })]))
     expect(rows).toEqual([
       expect.objectContaining({
         agent: 'agent-a',
         chatId: 'n',
-        title: 'Chat n',
+        serverTitle: null,
+        serverTitleSeq: 3,
         chainId: chain.id,
         serverActivityAt: NOW,
         localActivityAt: null,
@@ -311,69 +308,37 @@ describe('mergeCatalogFeedPage rows', () => {
     expect(keys(rows)).toEqual([`agent-a:age-${CATALOG_LAG_GRACE_MS - 1}`])
   })
 
-  // A rename made from another feed is still waiting for the server.
-  it('row 2 titles a new row with a rename still in flight, over the server title', () => {
-    const renamed = options({
-      renameState: () => 'in-flight',
-      renameTitle: (_agent, chatId) => (chatId === 'k' ? 'Pending' : null),
+  // `stampActivity` copies a row between feeds with the other feed's sequence.
+  it('row 1 keeps a newer page title over an older page', () => {
+    const copied = localRow({
+      agent: 'agent-a',
+      chatId: 'y',
+      serverTitle: 'Newer',
+      serverTitleSeq: 10,
+      chainId: 5,
     })
-    const { rows } = head(
-      [],
-      pageOf([dbRow('agent-a', 'k', NOW, { title: 'Old' }), dbRow('agent-a', 'x', NOW - MIN)]),
-      renamed
-    )
+    const page = pageOf([dbRow('agent-a', 'y', NOW, { title: 'Older' })])
 
-    expect(rows.map(row => [row.chatId, row.title])).toEqual([
-      ['k', 'Pending'],
-      ['x', 'agent-a x'],
-    ])
+    expect(head([copied], page, options({ issueSeq: 8 })).rows[0]).toEqual(
+      expect.objectContaining({ serverTitle: 'Newer', serverTitleSeq: 10 })
+    )
+    expect(head([copied], page, options({ issueSeq: 10 })).rows[0]).toEqual(
+      expect.objectContaining({ serverTitle: 'Older', serverTitleSeq: 10 })
+    )
   })
 
-  // A row whose own title was written by a path that did not know of the rename.
-  it('row 1 keeps a rename still in flight over the row’s own older title', () => {
-    const k = localRow({ agent: 'agent-a', chatId: 'k', title: 'Old', chainId: 5 })
-    const renamed = options({
-      renameState: () => 'in-flight',
-      renameTitle: () => 'Pending',
+  it('a page without a title replaces the title of an older page', () => {
+    const known = localRow({
+      agent: 'agent-a',
+      chatId: 'y',
+      serverTitle: 'Server',
+      serverTitleSeq: 2,
+      chainId: 5,
     })
+    const page = pageOf([dbRow('agent-a', 'y', NOW, { title: null })])
 
-    const { rows } = head([k], pageOf([dbRow('agent-a', 'k', NOW, { title: 'Old' })]), renamed)
-
-    expect(rows[0]!.title).toBe('Pending')
-  })
-
-  it('asks for the rename state as of the page issue sequence', () => {
-    const renamed = localRow({ agent: 'agent-a', chatId: 'y', title: 'Renamed', chainId: 5 })
-    const page = pageOf([dbRow('agent-a', 'y', NOW, { title: 'Old' })])
-    // A rename confirmed at sequence 4: older pages still carry the old title.
-    const renameState = (_agent: string, _chatId: string, seq: number): PendingRename =>
-      seq < 4 ? 'in-flight' : 'none'
-
-    expect(head([renamed], page, options({ issueSeq: 3, renameState })).rows[0]!.title).toBe(
-      'Renamed'
+    expect(head([known], page).rows[0]).toEqual(
+      expect.objectContaining({ serverTitle: null, serverTitleSeq: 3 })
     )
-    expect(head([renamed], page, options({ issueSeq: 4, renameState })).rows[0]!.title).toBe('Old')
-  })
-
-  // The title of a page row, by the precedence cases of the rename module.
-  it.each<[string, string | null, string | null, PendingRename, string]>([
-    ['A: new row, server title', null, 'Server', 'none', 'Server'],
-    ['A: new row, server title, a rename pending elsewhere', null, 'Server', 'in-flight', 'Server'],
-    ['B: new row, no server title', null, null, 'none', 'Chat y'],
-    ['C: known row, server title', 'Local', 'Server', 'none', 'Server'],
-    ['D: known row, no server title', 'Local', null, 'none', 'Local'],
-    ['E: known row, rename in flight', 'Local', 'Server', 'in-flight', 'Local'],
-    ['F: known row, rename queued offline', 'Local', 'Server', 'offline', 'Local'],
-    ['C: known row without a title of its own', '', 'Server', 'in-flight', 'Server'],
-  ])('%s', (_case, localTitle, serverTitle, state, expected) => {
-    const prev =
-      localTitle === null
-        ? []
-        : [localRow({ agent: 'agent-a', chatId: 'y', title: localTitle, chainId: 5 })]
-    const page = pageOf([dbRow('agent-a', 'y', NOW, { title: serverTitle })])
-
-    const { rows } = head(prev, page, options({ renameState: () => state }))
-
-    expect(rows[0]!.title).toBe(expected)
   })
 })

@@ -1554,8 +1554,10 @@ describe('switchToChat (unified, D.4)', () => {
       await result.current.switchToChat('agent-x', 'from-other-device')
     })
 
-    // No feed lists it: the index takes its last turn's time, never now.
+    // No feed lists it: the index takes its last turn's time, never now, and
+    // (D-169) the first user turn as its title.
     expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'from-other-device', {
+      title: 'started elsewhere',
       updatedAt: expect.any(String),
     })
     // Upserted into the sidebar, not silently dropped.

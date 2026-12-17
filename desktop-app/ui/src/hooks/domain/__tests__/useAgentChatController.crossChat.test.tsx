@@ -65,7 +65,6 @@ function installClerumHarness() {
   const messageKey = (agentRef: string, chatId: string) => `${agentRef}\u0000${chatId}`
   const progressHandlers = new Map<string, ProgressHandler>()
   const loadSessionMessages = vi.fn(async () => ({ agent: 'trader', chatId: '', turns: [] }))
-  const listSessions = vi.fn(async () => ({ items: [] }))
   // The send's 403 follow-up is the wake-free status probe.
   const getHostStatus = vi.fn(async () => ({ hostRef: 'trader' }))
   const appendMessages = vi.fn(async (agentRef: string, chatId: string, messages: unknown[]) => {
@@ -157,7 +156,6 @@ function installClerumHarness() {
         })),
       },
       rpc: {
-        listSessions,
         getHostStatus,
         loadSessionMessages,
         subscribeHostActivity: vi.fn(async () => async () => undefined),
@@ -184,7 +182,6 @@ function installClerumHarness() {
     upsertMessages,
     progressHandlers,
     loadSessionMessages,
-    listSessions,
     getHostStatus,
     seedMessage: (chatId: string, content: string) =>
       messagesByAgentChat.set(messageKey('trader', chatId), [

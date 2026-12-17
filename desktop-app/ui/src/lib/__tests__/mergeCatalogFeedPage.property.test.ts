@@ -9,7 +9,6 @@ import type {
   CatalogFeedPage,
   CatalogFeedRow,
 } from '@lib/catalogFeedMerge.types'
-import type { PendingRename } from '@lib/resolveSessionTitle'
 import { dbRow, pageOf, servePage } from './__fixtures__/catalogFeedPages'
 
 /**
@@ -35,7 +34,8 @@ const seqArb = fc.integer({ min: 0, max: 20 })
 const rowArb = (k: { agent: string; chatId: string }) =>
   fc
     .record({
-      title: fc.constantFrom('Local', 'Renamed', ''),
+      serverTitle: fc.constantFrom('Server', 'Other', null),
+      serverTitleSeq: fc.option(seqArb, { nil: null }),
       lastActivityAt: fc.option(timeArb, { nil: null }),
       chainId: fc.constantFrom(null, PREV_CHAIN_ID, OLD_CHAIN_ID),
       localActivityAt: fc.option(
@@ -78,17 +78,6 @@ const pageRowsArb = fc
     )
   )
 
-const renameArb = fc.dictionary(
-  fc.constantFrom(...AGENTS.flatMap(a => CHATS.map(c => key(a, c)))),
-  fc.constantFrom<PendingRename>('none', 'in-flight', 'offline')
-)
-
-/** Renames still waiting for the server, by key: their title. */
-const pendingTitleArb = fc.dictionary(
-  fc.constantFrom(...AGENTS.flatMap(a => CHATS.map(c => key(a, c)))),
-  fc.constantFrom('Pending A', 'Pending B')
-)
-
 interface Case {
   prev: CatalogFeedRow[]
   pageRows: SessionCatalogDbRow[]
@@ -99,11 +88,6 @@ interface Case {
   issueSeq: number
   filteredAgents: string[]
   activeKey: string | null
-  renames: Record<string, PendingRename>
-  /** A rename state holds for pages issued before this sequence only. */
-  renameUntil: number
-  /** Renames still in flight: their state is 'in-flight' whatever the page. */
-  pendingTitles: Record<string, string>
 }
 
 const caseArb: fc.Arbitrary<Case> = fc.record({
@@ -119,9 +103,6 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
     keyArb.map(k => key(k.agent, k.chatId)),
     { nil: null }
   ),
-  renames: renameArb,
-  renameUntil: seqArb,
-  pendingTitles: pendingTitleArb,
 })
 
 function page(c: Case): CatalogFeedPage {
@@ -145,34 +126,23 @@ function optionsOf(c: Case, firstChainId = 100): CatalogFeedMergeOptions {
     activeKey: c.activeKey,
     now: NOW,
     nextChainId: () => next++,
-    renameState: (agent, chatId, seq) =>
-      c.pendingTitles[key(agent, chatId)] !== undefined
-        ? 'in-flight'
-        : seq < c.renameUntil
-          ? (c.renames[key(agent, chatId)] ?? 'none')
-          : 'none',
-    renameTitle: (agent, chatId) => c.pendingTitles[key(agent, chatId)] ?? null,
-    placeholderFor: chatId => `Chat ${chatId}`,
   }
 }
 
 /**
- * The title precedence cases (A–F) of the rename module, written out. A rename
- * still in flight is the local title of the row, whether or not the feed had it.
+ * The title sources a page leaves on a row, written out: the page's title and
+ * sequence unless the row already holds a newer page's.
  */
-function expectedTitle(
+function expectedSources(
   prev: CatalogFeedRow | undefined,
   serverTitle: string | null,
-  pending: PendingRename,
-  chatId: string,
-  pendingTitle: string | undefined
-): string {
-  const ownTitle = pendingTitle ?? prev?.title
-  const local = ownTitle !== undefined && ownTitle.length > 0 ? ownTitle : null
-  if (pending !== 'none' && local !== null) return local // E, F
-  if (serverTitle) return serverTitle // A, C
-  if (local !== null) return local // D
-  return `Chat ${chatId}` // B
+  seq: number
+) {
+  const newer = prev === undefined || prev.serverTitleSeq === null || seq >= prev.serverTitleSeq
+  return {
+    serverTitle: newer ? serverTitle : prev!.serverTitle,
+    serverTitleSeq: newer ? seq : prev!.serverTitleSeq,
+  }
 }
 
 function run(c: Case, options = optionsOf(c)) {
@@ -247,13 +217,15 @@ describe('mergeCatalogFeedPage properties', () => {
     })
   })
 
-  it('shows a rename still in flight on every page row of the chat, new to the feed or not (T-R1)', () => {
+  it('never lowers the server title sequence of a row (M-1)', () => {
     property(c => {
       const out = new Map(run(c).rows.map(r => [catalogFeedRowKey(r), r]))
-      for (const server of c.pageRows) {
-        const k = key(server.hostRef, server.chatId)
-        const pendingTitle = c.pendingTitles[k]
-        if (pendingTitle !== undefined) expect(out.get(k)?.title).toBe(pendingTitle)
+      for (const row of c.prev) {
+        const kept = out.get(catalogFeedRowKey(row))
+        if (kept && row.serverTitleSeq !== null) {
+          expect(kept.serverTitleSeq).not.toBeNull()
+          expect(kept.serverTitleSeq!).toBeGreaterThanOrEqual(row.serverTitleSeq)
+        }
       }
     })
   })
@@ -292,31 +264,19 @@ describe('mergeCatalogFeedPage properties', () => {
     })
   })
 
-  it('gives every page row the server message count, its acknowledgement and the title the precedence cases pick', () => {
+  it('gives every page row the server message count, its acknowledgement and its title sources', () => {
     property(c => {
       const out = new Map(run(c).rows.map(r => [catalogFeedRowKey(r), r]))
       const prevByKey = new Map(c.prev.map(r => [catalogFeedRowKey(r), r]))
       for (const server of c.pageRows) {
         const k = key(server.hostRef, server.chatId)
-        const pending =
-          c.pendingTitles[k] !== undefined
-            ? 'in-flight'
-            : c.issueSeq < c.renameUntil
-              ? (c.renames[k] ?? 'none')
-              : 'none'
         // A listed session proves a server turn only when it lists messages.
         const acknowledged =
           (prevByKey.get(k)?.serverAcknowledged ?? false) || server.messageCount > 0
         expect(out.get(k)).toMatchObject({
           messageCount: server.messageCount,
           serverAcknowledged: acknowledged,
-          title: expectedTitle(
-            prevByKey.get(k),
-            server.title,
-            pending,
-            server.chatId,
-            c.pendingTitles[k]
-          ),
+          ...expectedSources(prevByKey.get(k), server.title, c.issueSeq),
         })
       }
     })
@@ -431,9 +391,6 @@ describe('mergeCatalogFeedPage against a model server', () => {
             activeKey: null,
             now: NOW,
             nextChainId: () => ids++,
-            renameState: () => 'none',
-            renameTitle: () => null,
-            placeholderFor: chatId => `Chat ${chatId}`,
           })
           // What the feed's page filter lets through for this set of agents.
           const filterPage = (p: CatalogFeedPage, agents: string[]): CatalogFeedPage => ({
@@ -464,7 +421,8 @@ describe('mergeCatalogFeedPage against a model server', () => {
           const leftovers = strays.map(k => ({
             agent: k.agent,
             chatId: `${k.chatId}-local`,
-            title: 'Stray',
+            serverTitle: null,
+            serverTitleSeq: null,
             lastActivityAt: NOW - 3_600_000,
             chainId: null,
             serverActivityAt: null,

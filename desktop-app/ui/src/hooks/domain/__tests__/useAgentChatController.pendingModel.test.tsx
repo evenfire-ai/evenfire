@@ -117,7 +117,6 @@ function installClerumHarness() {
           models: [{ name: HOST_DEFAULT_MODEL }],
           modelSelectionRevision,
         })),
-        listSessions: vi.fn(async () => ({ items: [] })),
         loadSessionMessages: vi.fn(async () => ({ agent: 'trader', chatId: '', turns: [] })),
         subscribeHostActivity: vi.fn(async () => async () => undefined),
         invokeHostMessage,
