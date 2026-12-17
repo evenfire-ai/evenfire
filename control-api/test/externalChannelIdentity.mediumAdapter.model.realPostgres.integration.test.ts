@@ -60,6 +60,9 @@ import './realPostgres.requirement.ts'
 // round, with no command in flight, the database is compared with a trivial
 // reference model: which person holds each provider account, which accounts
 // were blocked by an unlink or a removal, and the rows each person sees.
+// A command does not park inside a transaction; a separate two-client
+// property holds an email link inside its transaction while another client
+// links and ends the same key.
 
 const testState = vi.hoisted(() => ({
   databasePool: null as unknown,
@@ -391,6 +394,16 @@ type Actor = {
 
 const actorStore = new AsyncLocalStorage<Actor>()
 
+// Two-client park point: holds one transaction before the first statement that
+// matches, while another client runs.
+type ParkPoint = { pattern: RegExp; reached: Deferred; release: Deferred; hit: boolean }
+
+function parkPoint(pattern: RegExp): ParkPoint {
+  return { pattern, reached: deferred(), release: deferred(), hit: false }
+}
+
+const lockStore = new AsyncLocalStorage<{ park: ParkPoint }>()
+
 const gateParks = new Map<Gate, number>()
 
 class Interleaver {
@@ -653,6 +666,12 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     })
     // A resolve parks before it reads the person's Host grants.
     testState.beforeQuery = (text, viaPool) => {
+      const park = lockStore.getStore()?.park
+      if (park && !park.hit && park.pattern.test(text)) {
+        park.hit = true
+        park.reached.resolve()
+        return park.release.promise
+      }
       const actor = actorStore.getStore()
       if (!actor) return undefined
       if (/^\s*BEGIN/i.test(text)) actor.inTransaction = true
@@ -1773,4 +1792,124 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     ]
     expect(missing, JSON.stringify(reached)).toEqual([])
   }, 900_000)
+
+  // -------------------------------------------------------------------------
+  // Two pool clients.
+
+  async function settle<T>(promise: Promise<T>) {
+    try {
+      return { ok: true as const, value: await promise }
+    } catch (error) {
+      return { ok: false as const, error }
+    }
+  }
+
+  /** Whether `done` settles, or the database shows a lock waiter first. */
+  async function lockWaiterOrDone(done: Promise<unknown>): Promise<'waiting' | 'done'> {
+    let settled = false
+    done.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      }
+    )
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      await flushTicks()
+      if (settled) return 'done'
+      const { rows } = await adminPool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE NOT l.granted AND a.datname = $1`,
+        [database]
+      )
+      if (rows[0]!.n > 0) return 'waiting'
+      if (Date.now() > deadline) throw new Error('two_client_lock_wait_timeout')
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+  }
+
+  type Disabler = 'user unlink' | 'admin removal'
+  const DISABLED_REASON: Record<Disabler, string> = {
+    'user unlink': 'user_unlink',
+    'admin removal': 'admin_removal',
+  }
+
+  it('an email link held before its identity insert writes nothing for a key linked and ended meanwhile, on both media', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<Medium>('slack', 'teams'),
+        fc.constantFrom<Disabler>('user unlink', 'admin removal'),
+        fc.constantFrom<Person>(0, 1),
+        async (medium, disabler, confirmer) => {
+          await setupRun({
+            access: { TA: [0, 1, 2], TB: [0, 1, 2], SA: [0, 1, 2], SB: [0, 1, 2] },
+            grants: { own: [0, 1, 2], other: [0, 1, 2] },
+          })
+          const acct = ACCOUNTS_OF[medium][0]
+          const ch = CHANNELS_OF[medium][0]
+          // Hold the email link of person 0 after its read of the key's
+          // identities and before its identity insert.
+          const park = parkPoint(/INSERT INTO external_channel_identities/)
+          const resolving = settle(
+            lockStore.run({ park }, () =>
+              resolve({ kind: 'resolve', acct, ch, named: 'own', conv: 'x', upper: false })
+            )
+          )
+          await withTimeout(park.reached.promise, 10_000, 'email_link_park_not_reached')
+          // Meanwhile a second client links the key by code and ends it.
+          const linkAndEnd = settle(
+            (async () => {
+              const linked = await confirm({
+                kind: 'confirm',
+                person: confirmer,
+                acct,
+                ch,
+                upper: false,
+              })
+              const row = await rowOfKey(acct, 'active')
+              if (!row) return { linked, removed: null }
+              const removed =
+                disabler === 'user unlink'
+                  ? await disableVerifiedMediumAccountWithTelegramAssociations({
+                      gateway,
+                      userId: row.userId,
+                      accountId: row.id,
+                    })
+                  : await disableVerifiedMediumAccount({ userId: row.userId, accountId: row.id })
+              return { linked, removed }
+            })()
+          )
+          const witness = await lockWaiterOrDone(linkAndEnd)
+          park.release.resolve()
+          const resolved = await resolving
+          const ended = await linkAndEnd
+          // The held link reached its insert, and the second client finished
+          // while it was held: the key was linked and ended inside the gap.
+          expect(park.hit).toBe(true)
+          expect(witness).toBe('done')
+          expect(ended).toEqual({
+            ok: true,
+            value: { linked: expect.objectContaining({ ok: true }), removed: true },
+          })
+          expect(await invariantViolations()).toEqual([])
+          const identities = await pool.query(
+            `SELECT origin, disabled_reason, disabled_at IS NULL AS active
+               FROM external_channel_identities`
+          )
+          expect(identities.rows).toEqual([
+            { origin: 'code', disabled_reason: DISABLED_REASON[disabler], active: false },
+          ])
+          // The held link answers without a person and leaves no active row.
+          expect(resolved).toEqual({ ok: true, value: expect.objectContaining({ ok: false }) })
+          const activeRows = await pool.query(
+            `SELECT id FROM workflow_approval_medium_accounts WHERE disabled_at IS NULL`
+          )
+          expect(activeRows.rows).toEqual([])
+        }
+      ),
+      { numRuns: 16, seed: SEED }
+    )
+  }, 300_000)
 })
