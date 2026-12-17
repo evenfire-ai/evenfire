@@ -917,6 +917,7 @@ function checkAtRest(real: Real) {
     }
   }
   // L8 (buffer arm): every chat the completion buffer reached was decided.
+  witness('L8 buffered targets judged', real.expectedDecides.length)
   for (const expected of real.expectedDecides) {
     if (!real.decided.some(d => d.key === expected.key && d.requestId === expected.requestId)) {
       violation(real, 'L8', `${expected.key} reached the completion buffer but was not decided`)
@@ -1719,7 +1720,7 @@ class OauthCompleted extends Step {
       return waits?.server === this.server ? [{ key, requestId: waits.requestId }] : []
     })
     real.completions.push({ server: this.server, at: now(), buffered: targets.length === 0 })
-    count('L8 immediate targets', targets.length)
+    witness('L8 immediate targets', targets.length)
     const loads = real.clerum.rpc.loadSessionMessages.mock.calls.length
     const wakes = real.clerum.rpc.wakeHost.mock.calls.length
     const approvesBefore = real.approves.length
@@ -2528,6 +2529,7 @@ async function setup(
       ) {
         violation(real, 'K7', 'a transcript read or a wake left before the first decide')
       }
+      witness('K7 judged at a decide')
     }
     real.approves.push({ agent, taskId, requestId })
     // The decide converges through a reconcile: an own terminal forces heads (K3).
@@ -2804,6 +2806,12 @@ describe('session lists — reference model (F4d2)', () => {
       expect(witnessed.get('deletes resolved') ?? 0).toBeGreaterThan(0)
       expect(witnessed.get('catalog re-seed inside a delete') ?? 0).toBeGreaterThan(0)
       expect(witnessed.get('L3 deleted chats judged') ?? 0).toBeGreaterThan(0)
+      // K7 and both arms of L8 only judge a completion that finds a connect to
+      // resume. This mix is built around connects, so it carries their witnesses
+      // and the full mix keeps its draw free.
+      expect(witnessed.get('K7 judged at a decide') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('L8 immediate targets') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('L8 buffered targets judged') ?? 0).toBeGreaterThan(0)
     }
   }, 600_000)
 
