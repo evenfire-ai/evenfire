@@ -860,13 +860,16 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     expect(reclaimed.map(row => row.id)).toEqual([failed])
   })
 
-  // Teams claim, ack and fail keep the base behaviour; the decision cases
-  // follow X8 (R114 and R107).
+  // Teams claims by channel ref need the ref and an active Teams identity;
+  // ack matches the identity's recipient id. The decision cases follow X8
+  // (R114 and R107).
   describe('Teams base comparison', () => {
     async function teamsSetup() {
       const s = scenario()
-      const tenant = `tenant-${suffix()}`
-      const conversation = `19:${suffix()}@thread.tacv2`
+      const tenant = TEAMS_FIXTURE.tenantId
+      const conversation = TEAMS_FIXTURE.conversationId
+      const ref = TEAMS_FIXTURE.teamsRef
+      const objectId = TEAMS_FIXTURE.otherObjectUserId
       const userId = await createUser()
       await pool.query(
         `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
@@ -876,8 +879,9 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
         medium: 'teams',
         providerChannelId: conversation,
         providerWorkspaceId: tenant,
+        communicationChannelRef: ref,
       }
-      return { s, tenant, conversation, userId, binding }
+      return { s, tenant, conversation, ref, objectId, userId, binding }
     }
 
     async function teamsRow(userId: string, tenant: string, conversation: string, ref: string) {
@@ -890,60 +894,91 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       )
     }
 
-    it('Teams claim by poll-group conversations, then ack and fail through the real routes', async () => {
-      const { s, tenant, conversation, userId, binding } = await teamsSetup()
-      await teamsRow(userId, tenant, conversation, s.ref)
-      const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
-
-      const unlisted = await claimNotificationDeliveries({
-        medium: 'teams',
-        providerChannelIds: [`19:${suffix()}@thread.tacv2`],
-        providerWorkspaceId: tenant,
+    it('Teams claim by channel ref needs the ref and the approver Teams identity, then ack by identity answers 204 and fail of the sent delivery answers 404', async () => {
+      const { s, tenant, conversation, ref, objectId, userId, binding } = await teamsSetup()
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'teams', $2, $3, 'code')`,
+        [userId, tenant, objectId]
+      )
+      const delivery = await requestedDelivery({
         hostRef: s.hostRef,
+        audience: { userId },
+        binding,
       })
-      const listed = await claimNotificationDeliveries({
-        medium: 'teams',
-        providerChannelIds: [conversation],
-        providerWorkspaceId: tenant,
-        hostRef: s.hostRef,
-      })
-      expect(unlisted).toHaveLength(0)
-      expect(listed.map(row => row.id)).toEqual([acked])
-
-      const failed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
-      const second = await claimNotificationDeliveries({
-        medium: 'teams',
-        providerChannelIds: [conversation],
-        providerWorkspaceId: tenant,
-        hostRef: s.hostRef,
-      })
-      expect(second.map(row => row.id)).toEqual([failed])
-
-      const app = routeApp()
+      const app = routeApp(await gatewayWithChannel(ref, s.hostRef))
       const token = controlToken(s.hostRef)
+      const state = async () =>
+        (
+          await pool.query<{ status: string; attempts: number }>(
+            `SELECT status, attempts FROM notification_deliveries WHERE id = $1`,
+            [delivery]
+          )
+        ).rows[0]
+
+      // A Teams claim without a channel ref is refused and leaves the delivery
+      // queued.
+      const withoutRef = await request(app)
+        .get('/workflow-approval-notifications/deliveries')
+        .query({
+          medium: 'teams',
+          providerChannelIds: [conversation],
+          providerWorkspaceId: tenant,
+        })
+        .set('Authorization', `Bearer ${token}`)
+      expect(withoutRef.status).toBe(400)
+      expect(withoutRef.body).toEqual({ error: 'communication_channel_ref_required' })
+      expect(await state()).toMatchObject({ status: 'queued', attempts: 0 })
+
+      // The claim by channel ref matches the active Teams identity in the
+      // binding's tenant once, with the identity's object id as recipient.
+      const claimed = await request(app)
+        .get('/workflow-approval-notifications/deliveries')
+        .query({
+          medium: 'teams',
+          providerWorkspaceId: tenant,
+          communicationChannelRef: ref,
+          limit: '10',
+        })
+        .set('Authorization', `Bearer ${token}`)
+      expect(claimed.status).toBe(200)
+      const deliveries = claimed.body.deliveries as Array<{
+        id: string
+        medium: string
+        providerUserId: string
+        providerChannelId: string
+        providerWorkspaceId: string
+      }>
+      expect(deliveries).toHaveLength(1)
+      expect(deliveries[0]).toMatchObject({
+        id: delivery,
+        medium: 'teams',
+        providerUserId: objectId,
+        providerChannelId: conversation,
+        providerWorkspaceId: tenant,
+      })
+      expect(await state()).toMatchObject({ status: 'retrying', attempts: 1 })
+
       const fields = {
         medium: 'teams',
-        providerUserId: 'aad-teams-user',
+        providerUserId: deliveries[0].providerUserId,
         providerChannelId: conversation,
         providerWorkspaceId: tenant,
       }
       const ack = await request(app)
-        .post(`/workflow-approval-notifications/deliveries/${acked}/ack`)
+        .post(`/workflow-approval-notifications/deliveries/${delivery}/ack`)
         .send(fields)
         .set('Authorization', `Bearer ${token}`)
+      expect(ack.status).toBe(204)
+      expect(await state()).toMatchObject({ status: 'sent', attempts: 1 })
+
       const fail = await request(app)
-        .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
+        .post(`/workflow-approval-notifications/deliveries/${delivery}/fail`)
         .send({ ...fields, error: 'teams_post_failed' })
         .set('Authorization', `Bearer ${token}`)
-      expect(ack.status).toBe(204)
-      expect(fail.status).toBe(204)
-      const rows = await pool.query<{ id: string; status: string; attempts: number }>(
-        `SELECT id, status, attempts FROM notification_deliveries WHERE id = ANY($1::uuid[])`,
-        [[acked, failed]]
-      )
-      const state = new Map(rows.rows.map(row => [row.id, row]))
-      expect(state.get(acked)).toMatchObject({ status: 'sent', attempts: 1 })
-      expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
+      expect(fail.status).toBe(404)
+      expect(await state()).toMatchObject({ status: 'sent', attempts: 1 })
     })
 
     it('R114 refuses a Teams decision whose binding has no channel ref with or without a row in the origin, and R107 decides an active Teams identity with a matching binding ref without a row in the origin', async () => {
