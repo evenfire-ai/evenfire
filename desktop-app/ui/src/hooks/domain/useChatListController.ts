@@ -887,8 +887,7 @@ export function useChatListController({
 
   /** A server session opened on this device (hydration). */
   const upsertHydratedEntry = useCallback(
-    (agentRef: string, meta: ChatMetadata, title: string) =>
-      feeds.upsertHydratedEntry(agentRef, meta, title),
+    (agentRef: string, meta: ChatMetadata) => feeds.upsertHydratedEntry(agentRef, meta),
     [feeds]
   )
 

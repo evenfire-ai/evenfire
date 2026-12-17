@@ -352,7 +352,7 @@ describe('rows inserted without the local index', () => {
     await h.settle()
     expect(h.shownUnread(`agent:${A}`, A, K)).toBeUndefined()
 
-    h.feeds.upsertHydratedEntry(A, meta, 'Opened session')
+    h.feeds.upsertHydratedEntry(A, meta)
 
     expect(h.shownUnread(`agent:${A}`, A, K)).toBe(true)
     expect(await h.diskUnread(A, K)).toBe(true)

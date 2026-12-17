@@ -203,7 +203,7 @@ export interface CatalogFeeds {
   /** A chat created on this device. */
   appendNewEntry: (agent: string, meta: CatalogLocalEntry) => void
   /** A server session opened here; joins only its agent's feed when missing. */
-  upsertHydratedEntry: (agent: string, meta: CatalogLocalEntry, title: string) => void
+  upsertHydratedEntry: (agent: string, meta: CatalogLocalEntry) => void
   /**
    * Reads the agent's local index again, once for the event that asks: its
    * entries (titles written to disk) reach the lists through the mask. A failed
@@ -282,7 +282,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   // Issue order of local index reads; see `CatalogLocalReadToken.issue`.
   let readIssue = 0
 
-  const localTitleOf = (_feed: CatalogFeedKey | null, agent: string, chatId: string) =>
+  const localTitleOf = (agent: string, chatId: string) =>
     localTitles.get(agent)?.get(chatId) ?? null
 
   /**
@@ -362,14 +362,10 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
    * index as the mask last read it. `indexTitle` overrides the mask for rows
    * built from an index read the mask may not hold.
    */
-  const resolveRow = (
-    feedKey: CatalogFeedKey | null,
-    row: CatalogFeedRow,
-    indexTitle?: string | null
-  ): CatalogFeedViewRow => {
+  const resolveRow = (row: CatalogFeedRow, indexTitle?: string | null): CatalogFeedViewRow => {
     const resolved = resolveSessionTitle({
       row,
-      localTitle: localTitleOf(feedKey, row.agent, row.chatId),
+      localTitle: localTitleOf(row.agent, row.chatId),
       pending: deps.pendingRename(row.agent, row.chatId),
       settled: deps.settledRename(row.agent, row.chatId),
       indexTitle:
@@ -393,7 +389,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
           !mask.failedAgents.has(row.agent) &&
           !isTombstoned(row.agent, row.chatId)
       )
-      .map(row => resolveRow(key, row))
+      .map(row => resolveRow(row))
   }
 
   /** Step 3 of a page: what this page may say, judged with today's authority. */
@@ -1248,8 +1244,8 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     if (!mask.localEntries.has(`${agent}:${chatId}`)) refreshLocalIndex(agent)
   }
 
-  // The title is not a source here: the entry's title is on disk (the index).
-  const upsertHydratedEntry: CatalogFeeds['upsertHydratedEntry'] = (agent, meta, _title) => {
+  // The entry's title is on disk (the index) and read from the mask.
+  const upsertHydratedEntry: CatalogFeeds['upsertHydratedEntry'] = (agent, meta) => {
     rereadIfUnknown(agent, meta.id)
     if (!mayWrite(agent, meta.id)) return
     for (const feed of feedsOf(agent)) {
@@ -1426,11 +1422,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const locals = index.entries
       .filter(entry => !isTombstoned(agent, entry.id))
       .map(entry =>
-        resolveRow(
-          `agent:${agent}`,
-          withUnreadWrite(withAcknowledgement(localRowFrom(agent, entry))),
-          entry.title
-        )
+        resolveRow(withUnreadWrite(withAcknowledgement(localRowFrom(agent, entry))), entry.title)
       )
     if (!feed || !hasPublishedHead(feed)) {
       deps.onChange()
@@ -1468,7 +1460,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       // A session nothing titled shows the placeholder, which is not a title
       // to store: the first turn names it instead.
       if (row && row.chainId === feed.chain.id) {
-        const resolved = resolveRow(feed.key, row)
+        const resolved = resolveRow(row)
         return resolved.titleSource === 'placeholder' ? null : resolved.title
       }
     }
@@ -1501,7 +1493,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     appendNewEntry,
     upsertHydratedEntry,
     refreshLocalIndex,
-    hasLocalTitle: (agent, chatId) => localTitleOf(null, agent, chatId) !== null,
+    hasLocalTitle: (agent, chatId) => localTitleOf(agent, chatId) !== null,
     upsertProvisionalEntry,
     applyTitle,
     markUnread: (agent, chatId, write) => setUnread(agent, chatId, true, write),

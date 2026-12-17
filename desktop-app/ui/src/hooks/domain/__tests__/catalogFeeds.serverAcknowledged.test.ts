@@ -308,7 +308,7 @@ describe('rows inserted from the index count the marks of the scope', () => {
 
     // Opened from Latest: the hydration inserts k from its index entry.
     const entry = (await h.store.getIndex('a')).chats.find(chat => chat.id === 'k')!
-    h.feeds.upsertHydratedEntry('a', entry, entry.title)
+    h.feeds.upsertHydratedEntry('a', entry)
     expect(h.visibleKeys('agent:a')).toContain('a:k')
     vi.setSystemTime(T0 + 11 * 60_000)
     h.feeds.requestHead('agent:a', { forced: true })
@@ -351,7 +351,7 @@ describe('rows the index overlays count the marks of the scope', () => {
     )
     await h.settle()
     const entry = index.chats.find(chat => chat.id === 'k')!
-    h.feeds.upsertHydratedEntry('a', entry, entry.title)
+    h.feeds.upsertHydratedEntry('a', entry)
     expect(h.visibleKeys('agent:a')).toContain('a:k')
 
     vi.setSystemTime(T0 + 11 * 60_000)

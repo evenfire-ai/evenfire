@@ -2650,7 +2650,7 @@ export function useAgentChatController({
       loadedLocalMessageCountRef.current = rendered.length
       // S4: upsert into the sidebar. A chat opened via a notification for the
       // already-selected agent may not be in chatList yet; a bare `.map` drops it.
-      upsertHydratedEntry(agentRef, meta, meta.title)
+      upsertHydratedEntry(agentRef, meta)
       return { rendered, replaced: true, cached: localMessages, stale: false }
     },
     [
@@ -3929,10 +3929,8 @@ export function useAgentChatController({
       // asked for (issue #654), readable from the catch below.
       let requestModelForRetention: string | undefined
       let keepAttachmentHandoff = false
-      // B10: when a chat is auto-created by this send, the `chatList` captured in
-      // this closure predates it, so the auto-title lookup below would miss it and
-      // never title the chat on message 1 (then mis-title it on message 2). Keep
-      // the freshly-created meta so the lookup can fall back to it.
+      // A chat this send creates is not in the index mask until the creation's
+      // re-read lands, so the auto-title below decides on the created meta.
       let autoCreatedMeta: Awaited<ReturnType<typeof chatStore.createChat>> | undefined
       if (!sendChatId) {
         const wasSendChatVisible = sendChatIsVisible()
@@ -4892,7 +4890,6 @@ export function useAgentChatController({
       consumeComposerAttachments,
       hasPendingComposerAttachments,
       getComposerAttachmentRevision,
-      chatList,
       chatStore,
       resetComposerAttachments,
       markRetainedSendReason,
