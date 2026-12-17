@@ -339,6 +339,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     windowOpen() &&
     feed.headInFlight === null
 
+  const closedOnlyByWindow = (feed: CatalogFeedState) =>
+    !windowOpen() && isMounted(feed.key) && loadMenuData && feed.headInFlight === null
+
   const accumulate = (feed: CatalogFeedState, intent: CatalogDeferredHead) => {
     feed.deferred = {
       forced: (feed.deferred?.forced ?? false) || intent.forced,
@@ -563,6 +566,8 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       if (!ownsHead(feed, token)) return
       const facade = feed.deferred?.facade ?? token.facade
       if (token.forced || facade !== null) accumulate(feed, { forced: token.forced, facade })
+      // The 429 of a feed's first head: it goes out again when the window ends.
+      else if (!hasPublishedHead(feed)) accumulate(feed, { forced: false, facade: null })
       return
     }
     if (!ownsHead(feed, token)) return
@@ -639,6 +644,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     }
     if (!gateOpen(feed)) {
       if (intent.forced || intent.facade !== null) accumulate(feed, intent)
+      // A feed that never published waits for the window to end instead of
+      // showing "loading" until a later trigger: nothing else would ask again.
+      else if (!hasPublishedHead(feed) && closedOnlyByWindow(feed)) accumulate(feed, intent)
       return
     }
     if (!intent.forced && inCooldown(feed)) {
@@ -1102,7 +1110,10 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const failedHead = headState === 'failed' && !headPending
     return {
       rows,
+      // An agent feed whose agent left the access list asks nothing: it is
+      // not waiting for a head, whatever state it was recreated in.
       loading:
+        isListed(key) &&
         (headState === 'loading' ||
           headState === 'idle' ||
           (headState === 'failed' && headPending)) &&

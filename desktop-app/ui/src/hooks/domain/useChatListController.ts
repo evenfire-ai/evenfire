@@ -633,6 +633,10 @@ export function useChatListController({
         } catch (err) {
           if (attempt > 0) {
             console.warn('[loadChatList] failed after retry', { agentRef, err })
+            // No facade will ask the agent's feed for its head: ask once here,
+            // or the list waits for a later focus. Not forced, so it respects
+            // the cooldown and the 429 window like any other trigger.
+            feeds.requestHead(`agent:${agentRef}`)
             return null
           }
           await new Promise(resolve => setTimeout(resolve, 300))
