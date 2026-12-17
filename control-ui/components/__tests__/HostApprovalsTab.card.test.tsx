@@ -4650,3 +4650,25 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     })
   })
 })
+
+describe('Approvals tab column widths (#2007 review AL-5)', () => {
+  it('take their label column from a declared token, not a raw rem value', () => {
+    const selectors = [
+      '.cu-host-approvals-tab__row',
+      '.cu-host-approvals-tab__card-option',
+      '.cu-host-approvals-tab__card-result .cu-host-approvals-tab__row',
+    ]
+    for (const selector of selectors) {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const rule =
+        CONTROL_UI_CSS.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))?.[1] ?? ''
+      const columns = rule.match(/grid-template-columns:\s*([^;]+);/)?.[1] ?? ''
+      const token = columns.match(/^var\((--cu-[a-z-]+)\)/)?.[1]
+      expect(token, selector).toBeDefined()
+      expect(columns, selector).not.toMatch(/\d(?:\.\d+)?rem/)
+      expect(CONTROL_UI_CSS, `${token} is declared`).toMatch(
+        new RegExp(`\\n\\s*${token}:\\s*minmax\\([^;]+\\);`)
+      )
+    }
+  })
+})

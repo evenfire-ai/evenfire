@@ -66,6 +66,9 @@
   --cu-create-panel-padding-y: 1.1rem;
   --cu-create-panel-padding-x: 1.15rem;
   --cu-create-action-min-width: 8.5rem;
+  /* The label column of Host detail rows, and the narrower one of the Approvals card's Result lines. */
+  --cu-host-row-label-column: minmax(11rem, 16rem);
+  --cu-host-approvals-result-label-column: minmax(5rem, 7rem);
   --cu-create-flow-min-height: calc(100vh - 7rem);
   --cu-toast-top-offset: calc(var(--cu-space-5) * 3.5);
   --cu-preview-body-bg: #000000;
@@ -5617,7 +5620,7 @@ td.cu-registry-description {
 
 /* The card's Result lines, one per chat type, inside the Result row. */
 .cu-host-approvals-tab__card-result .cu-host-approvals-tab__row {
-  grid-template-columns: minmax(5rem, 7rem) minmax(0, 1fr);
+  grid-template-columns: var(--cu-host-approvals-result-label-column) minmax(0, 1fr);
   padding: var(--cu-space-1) 0;
   border-bottom: none;
 }
@@ -5642,7 +5645,7 @@ td.cu-registry-description {
 /* One radio: its label, the line beside it, and a mode's Details under the line. */
 .cu-host-approvals-tab__card-option {
   display: grid;
-  grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
+  grid-template-columns: var(--cu-host-row-label-column) minmax(0, 1fr);
   gap: var(--cu-space-05) var(--cu-space-3);
   align-items: start;
 }
@@ -5853,7 +5856,7 @@ td.cu-registry-description {
 
 .cu-host-approvals-tab__row {
   display: grid;
-  grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
+  grid-template-columns: var(--cu-host-row-label-column) minmax(0, 1fr);
   gap: var(--cu-space-3);
   padding: var(--cu-space-2) 0;
   border-bottom: 1px solid var(--cu-border-subtle);
@@ -8764,7 +8767,7 @@ td.cu-registry-description {
 
 .cu-host-overview-config__row {
   display: grid;
-  grid-template-columns: minmax(11rem, 16rem) 1fr;
+  grid-template-columns: var(--cu-host-row-label-column) 1fr;
   gap: var(--cu-space-3);
   padding: var(--cu-space-2) 0;
   border-top: 1px solid var(--cu-border-subtle);
