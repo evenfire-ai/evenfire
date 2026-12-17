@@ -92,7 +92,7 @@ export interface LatestSidebarChatEntry extends SidebarChatEntry {
 
 /**
  * The feed the All sessions table shows, as the table reads it: its visible
- * rows and what the table needs to page through it (C10's auto-pagination).
+ * rows and what the table needs to page through it (the table's auto-pagination).
  */
 export interface SessionsTableFeed {
   key: CatalogFeedKey
