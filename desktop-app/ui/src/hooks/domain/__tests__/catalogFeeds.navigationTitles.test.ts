@@ -5,12 +5,13 @@ import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFee
 import { rateLimited } from './__fixtures__/fakeCatalogServer'
 
 /**
- * G1 r2 of mini-spec 19 (red-team), copied as replays and adapted to D-169
- * (only a rename and its rollback write the chat's local title; the
+ * Adversarial counterexamples against the feeds engine, copied as replays and
+ * adapted to the rule that only a rename and its rollback write the chat's local title; the
  * navigation no longer calls `applyTitle`, and `chat:create` no longer answers
- * `created`: a fresh hydration puts its first-turn title into `createChat`).
- * r2-1 and r2-2 are closed by D-169. r2-3 is closed by C19-7. r2-4 now pins the producer side of
- * D-169: the first-turn title is on disk from the entry's birth.
+ * `created`: a fresh hydration puts its first-turn title into `createChat`.
+ * The first two are closed by that rule. The 429 case is closed by keeping the
+ * 429 of a feed's first head. The hydration case now pins the producer side of
+ * the rule: the first-turn title is on disk from the entry's birth.
  */
 
 const T0 = Date.parse('2026-12-01T12:00:00Z')
@@ -30,9 +31,9 @@ afterEach(() => {
 const rowIn = (key: CatalogFeedKey, chatId: string) =>
   h.feeds.visibleRows(key).find(row => row.chatId === chatId)
 
-describe('G1-19-r2', () => {
+describe('adversarial replays on the feeds engine', () => {
   /**
-   * G1-19-r2-1. SidebarNav (latest sessions) and AllSessionsPage open a session
+   * SidebarNav (latest sessions) and AllSessionsPage open a session
    * with `title: session.title`: the title the list SHOWS. For an untitled
    * server session that is the placeholder. `useAgentChatController` passes it
    * to `upsertProvisionalEntry` and, after `loadChatList`, to `applyEntryTitle`
@@ -42,7 +43,7 @@ describe('G1-19-r2', () => {
    * never runs. In the base, `catalogTitle` compared the string with the
    * placeholder and answered null.
    */
-  it('r2-1: opening an untitled session from the list makes its placeholder a title (T-4, 19-06)', async () => {
+  it('r2-1: opening an untitled session from the list makes its placeholder a title (T-4)', async () => {
     h = await createFeedsHarness({ agents: ['a', 'b'] })
     h.server.setRows([dbRow('a', 'k', T0, { title: null })])
     await h.start(['all', 'agent:a'])
@@ -53,7 +54,7 @@ describe('G1-19-r2', () => {
     expect(h.feeds.catalogTitle('a', 'k')).toBeNull()
 
     // The click: onSelectChatAgent('a', { chatId: 'k', title: session.title }).
-    // D-169: the controller only joins the row; it no longer calls `applyTitle`.
+    // Only renames write the local title: the controller only joins the row; it no longer calls `applyTitle`.
     h.feeds.upsertProvisionalEntry('a', 'k', shown.title)
 
     // Hydration: `createChat(agent, k, { title: catalogEntryFor(k).title })`.
@@ -66,7 +67,7 @@ describe('G1-19-r2', () => {
       source: rowIn('all', 'k')?.titleSource,
       catalogTitle,
       diskTitle: meta.title,
-      // D-169: a fresh hydration names the entry with its first turn when the
+      // A fresh hydration names the entry with its first turn when the
       // catalog has no title for it.
       autoTitleRuns: catalogTitle === null,
     }).toEqual({
@@ -78,7 +79,7 @@ describe('G1-19-r2', () => {
   })
 
   /**
-   * G1-19-r2-2. Same producer, pending rename: the list shows P; the click
+   * Same producer, pending rename: the list shows P; the click
    * writes P into V13. If the rename's local write then fails (`restore`, no
    * predecessor) nothing rolls V13 back: the title the user's rename never
    * wrote to disk nor sent stays as `local` (visible with Sv null).
@@ -101,7 +102,7 @@ describe('G1-19-r2', () => {
     const shown = rowIn('all', 'k')!
     expect(shown).toMatchObject({ title: 'Renamed', titleSource: 'pending' })
     // The user opens the chat from the list while the binding/disk write is out.
-    // D-169: only the row joins.
+    // Only the row joins: the navigation writes no title.
     h.feeds.upsertProvisionalEntry('a', 'k', shown.title)
     // `renameChat` fails → `restore(key, entry, undefined)`: no pending, no settled.
     pending = null
@@ -110,7 +111,7 @@ describe('G1-19-r2', () => {
   })
 
   /**
-   * G1-19-r2-4, after D-169. The first-turn title goes into `createChat`, so a
+   * The first-turn title goes into `createChat`, so a
    * hydration that stops after it (navigation away, host held, a newer
    * reconcile run) still leaves the chat named on disk for the next one.
    */
@@ -123,12 +124,13 @@ describe('G1-19-r2', () => {
   })
 
   /**
-   * G1-19-r2-3. C19-7's E-IF head is NOT forced. Before C19-7 `onHeadError`
-   * accumulated a 429 only for a forced head or a facade: if the E-IF head
-   * itself got the 429, the feed stayed `loading` with nothing in flight,
-   * parked or deferred (L-4). C19-7 keeps the 429 of a feed's first head.
+   * The head loadChatList asks for when it runs out of index reads is NOT
+   * forced. `onHeadError` once accumulated a 429 only for a forced head or a
+   * facade: if that head itself got the 429, the feed stayed `loading` with
+   * nothing in flight, parked or deferred. The engine now keeps the 429 of a
+   * feed's first head.
    */
-  it('r2-3 [C19-7]: a non-forced first head answered 429 does not leave the feed loading with nothing owed (L-4)', async () => {
+  it('r2-3: a non-forced first head answered 429 does not leave the feed loading with nothing owed', async () => {
     h = await createFeedsHarness({ agents: ['a', 'b'] })
     h.server.setRows([dbRow('a', 'k', T0, { title: 'S' })])
     await h.start([])
@@ -136,7 +138,7 @@ describe('G1-19-r2', () => {
     h.feeds.mountFeed('agent:a')
     expect(h.feeds.catalogFeed('agent:a').loading).toBe(true)
     h.server.failNext(await rateLimited('30'))
-    // E-IF (C19-7): loadChatList ran out of reads → requestHead(agent:a), not forced.
+    // loadChatList ran out of index reads → requestHead(agent:a), not forced.
     h.feeds.requestHead('agent:a')
     await h.settle()
     vi.advanceTimersByTime(31_000)

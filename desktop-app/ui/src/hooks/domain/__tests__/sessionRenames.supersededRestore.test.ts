@@ -5,10 +5,9 @@ import { createSessionRenames } from '../sessionRenames'
 import type { PendingRenameEntry } from '../sessionRenames.types'
 
 /**
- * G1-19 r1 (red-team): C19-5 when the successor of a superseded 200 never
- * reaches the server. Skipped: r1-5 is an accepted class (F-2): the title the
- * server took before the newer rename died locally is shown again only by the
- * next head.
+ * Settled renames when the successor of a superseded 200 never reaches the
+ * server. Skipped: this is an accepted class: the title the server took before
+ * the newer rename died locally is shown again only by the next head.
  */
 
 const entry = (title: string, previousTitle: string): PendingRenameEntry => ({
@@ -24,8 +23,8 @@ const entry = (title: string, previousTitle: string): PendingRenameEntry => ({
   settled: false,
 })
 
-describe('G1-19-r1-5 · restore after a superseded 200', () => {
-  it.skip('[C19-5, spec decision] keeps the title the server took when the newer rename dies locally', () => {
+describe('restore after a superseded 200', () => {
+  it.skip('[accepted: shown again by the next head] keeps the title the server took when the newer rename dies locally', () => {
     const renames = createSessionRenames()
     const key = 'a:k'
     // A page listed k with Old0 before anything happened.

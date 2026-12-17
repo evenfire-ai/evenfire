@@ -361,7 +361,7 @@ export function useChatListController({
   // the title the rename replaced (#1091 A21).
   const renamesRef = useRef<SessionRenames | null>(null)
   if (renamesRef.current === null) {
-    // The projection resolves titles with the renames: refresh it on every change (C19-9).
+    // The projection resolves titles with the renames: refresh it on every change.
     renamesRef.current = createSessionRenames(() => setFeedsVersion(version => version + 1))
   }
   const renames = renamesRef.current
@@ -1060,7 +1060,7 @@ export function useChatListController({
       // stops here; main's generation check only covers a later change.
       if (authUserKeyRef.current !== authUserKeyAtWrite) return false
       await chatStore.renameChat(agentRef, chatId, newTitle, bindingGeneration)
-      // Whatever the scope now is, its lists read what the disk holds (C19-6).
+      // Whatever the scope now is, its lists read what the disk holds.
       feeds.refreshLocalIndex(agentRef)
       return stillOwned()
     },
@@ -1086,7 +1086,7 @@ export function useChatListController({
     [feeds, renames]
   )
 
-  /** The index of an agent, read again for the lists (C19-6: once per event that asks). */
+  /** The index of an agent, read again for the lists: once per event that asks. */
   const refreshLocalIndex = useCallback(
     (agentRef: string) => feeds.refreshLocalIndex(agentRef),
     [feeds]
@@ -1264,7 +1264,7 @@ export function useChatListController({
   )
 
   /**
-   * Retry pending renames (spec 15 §2.5). With `inFlightKeys` (a catalog page
+   * Retry pending renames. With `inFlightKeys` (a catalog page
    * just listed those sessions) only the 'in-flight' entries (a 404 awaiting
    * the session) among them retry: a page proves the session exists, not that
    * a sleeping host is back. Without it (a host answered, or connectivity

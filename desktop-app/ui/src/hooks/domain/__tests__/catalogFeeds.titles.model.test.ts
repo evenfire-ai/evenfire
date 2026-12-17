@@ -10,7 +10,7 @@ import {
 } from './__fixtures__/titlesModel'
 
 /**
- * A6 of mini-spec 19: the session titles of the chat list against a trivial
+ * The session titles of the chat list against a trivial
  * reference model (world, commands and invariants in `__fixtures__/titlesModel`).
  * Counterexamples found so far are replayed in `catalogFeeds.titles.counterexamples.test.ts`.
  *
@@ -22,7 +22,7 @@ const RUNS = Number(process.env.TITLES_MODEL_RUNS ?? 150)
 const SEED =
   process.env.TITLES_MODEL_SEED === undefined ? 0x19a6 : Number(process.env.TITLES_MODEL_SEED)
 
-describe('session titles against the reference model (A6, mini-spec 19)', () => {
+describe('session titles against the reference model', () => {
   it('holds T-1…T-5, M-1, K-1 and N-1 at rest under any order of pages, reads, PATCHes and hydration awaits', async () => {
     const started = Date.now()
     await fc.assert(

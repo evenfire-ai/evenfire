@@ -194,7 +194,7 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     await waitFor(() => expect(modelReads()).toContainEqual([A, X]))
   })
 
-  it('a hold that clears the selection makes ChatPage re-pick the host without waking it (A3-50)', async () => {
+  it('a hold that clears the selection makes ChatPage re-pick the host without waking it', async () => {
     const bridge = installShellBridge()
     await bootApp()
     await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
@@ -237,7 +237,7 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
   })
 })
 
-describe('S-143 [comp] · Retry gives the open chat its re-rejoin quota back (A3-149)', () => {
+describe('S-143 [comp] · Retry gives the open chat its re-rejoin quota back', () => {
   const TASK = 'task-x'
 
   it('a live task capped offline by stream losses rejoins on Retry and the indicator goes away', async () => {

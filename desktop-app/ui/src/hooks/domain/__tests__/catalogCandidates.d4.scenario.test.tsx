@@ -150,7 +150,7 @@ async function openAndHydrate(world: World, agent: string, chatId: string) {
   return (await world.clerum.readIndex(agent)).chats.find(c => c.id === chatId)!
 }
 
-describe('D-4: a hydrated index entry is not local activity after the index is read again', () => {
+describe('a hydrated index entry is not local activity after the index is read again', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()

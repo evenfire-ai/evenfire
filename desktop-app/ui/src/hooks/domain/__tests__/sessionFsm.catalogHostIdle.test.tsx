@@ -6,7 +6,7 @@
  * through the real `settleIdle`; store scenarios build the snapshot with the
  * same `settleIdleSnapshot`. Pages come from the contract's producer. Every
  * Host read here carries its reconcile's epoch, so a read of another
- * incarnation (S-18-a5 b) is the one that exercises the epoch check.
+ * incarnation (an idle read of an earlier incarnation of the chat) is the one that exercises the epoch check.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
@@ -64,7 +64,7 @@ describe('store: the Host read over a catalog badge', () => {
     fsm = createSessionFsmStore({ now: () => now })
   })
 
-  it('S-18-a1 (send in the gap): the idle read before a send is dropped, the send stands', () => {
+  it('send in the gap: the idle read before a send is dropped, the send stands', () => {
     seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, now)
     const readEpoch = fsm.getState(KEY)!.epoch
     fsm.dispatch(KEY, { type: 'SEND_STARTED' })
@@ -72,7 +72,7 @@ describe('store: the Host read over a catalog badge', () => {
     expect(view(fsm)).toEqual({ phase: 'sending', source: 'local' })
   })
 
-  it('S-18-a4: once the Host lowered the badge, a lagging page within the grace does not raise it', () => {
+  it('once the Host lowered the badge, a lagging page within the grace does not raise it', () => {
     seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, now)
     fsm.dispatch(KEY, settleIdleSnapshot({ state: 'idle' }, fsm.getState(KEY)!.epoch))
     expect(view(fsm)).toEqual({ phase: 'idle', source: 'local' })
@@ -153,8 +153,8 @@ describe('controller: opening a chat with a catalog badge', () => {
   }
 
   it.each([
-    ['awaiting_approval', 'S-18-a1'],
-    ['processing', 'S-18-a2'],
+    ['awaiting_approval', 'pending approval'],
+    ['processing', 'running task'],
   ] as const)(
     '%s badge, Host idle (%s): the badge goes idle and the chat is followed here',
     async (state, _scenario) => {
@@ -168,7 +168,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     }
   )
 
-  it('S-18-a11 (a): the real settleIdle marks a Host idle, so the badge goes idle', async () => {
+  it('the real settleIdle marks a Host idle, so the badge goes idle', async () => {
     const { result, fsm } = await mount()
     act(() => seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, Date.now()))
     hostAnswers({ state: 'idle' })
@@ -181,7 +181,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     ['processing without a task', { state: 'processing' }],
     ['no state', {}],
   ] as const)(
-    'S-18-a10 / S-18-a11 (b): Host %s keeps the catalog badge, resume skips it, a page past the grace lands',
+    'Host %s keeps the catalog badge, resume skips it, a page past the grace lands',
     async (_label, answer) => {
       const { result, fsm } = await mount()
       act(() => seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, Date.now()))
@@ -197,7 +197,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     }
   )
 
-  it('S-18-a5 (b): an idle read of an earlier incarnation of the chat leaves the new badge', async () => {
+  it('an idle read of an earlier incarnation of the chat leaves the new badge', async () => {
     const { result, fsm } = await mount()
     // Two finished sends: the entry this device follows is at epoch 2.
     act(() => {

@@ -4,7 +4,7 @@ import type { CatalogFeedKey } from '../catalogFeeds.types'
 import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 import { rateLimited } from './__fixtures__/fakeCatalogServer'
 
-/** G0 premises of mini-spec 19 checked on the engine. */
+/** Behavior of the feeds engine that the title work relies on, pinned as it is. */
 
 const T0 = Date.parse('2026-12-01T12:00:00Z')
 let h: FeedsHarness
@@ -28,11 +28,11 @@ afterEach(() => {
 const titleIn = (key: CatalogFeedKey, chatId: string) =>
   h.feeds.visibleRows(key).find(row => row.chatId === chatId)?.title
 
-describe('G0 of mini-spec 19 on the engine', () => {
-  // G0-24 (F-12, 19-85): while the 429 window is open, an agent feed created
+describe('feeds engine premises', () => {
+  // While the 429 window is open, an agent feed created
   // again shows its index rows next to `all`, which keeps the page; once the
   // window opens, the deferred head brings the agent feed into line.
-  it('G0-24: the deferred head lines the feeds up after the 429 window', async () => {
+  it('the deferred head lines the feeds up after the 429 window', async () => {
     h = await createFeedsHarness({
       agents: ['a', 'b'],
       local: async store => {
@@ -71,7 +71,7 @@ describe('G0 of mini-spec 19 on the engine', () => {
   })
 })
 
-describe('CE9 (iteration 9)', () => {
+describe('CE9', () => {
   // T-5 · same shape as CE6 (F-11) with the agent in the list. After a scope
   // change both feeds start over; `all`'s head is answered before the first
   // send reaches the catalog, so it does not list k2. The send finds no row in

@@ -177,7 +177,7 @@ async function openChat(chatId: string) {
   await settle()
 }
 
-describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e/r16f)', () => {
+describe('OAuth connect completion over catalog-seeded chats', () => {
   it('S-169: resumes each chat suspended on that connect, and nothing else, without loading it first', async () => {
     clerum.catalogServer.setRows([
       connectRow('c1', 't1', X, 'r1'),
@@ -271,7 +271,7 @@ describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e
     expect(approves()).toHaveLength(2)
   })
 
-  it('S-169c (A3-190): a page that only adds the connect to a chat already awaiting resumes it', async () => {
+  it('S-169c: a page that only adds the connect to a chat already awaiting resumes it', async () => {
     clerum.catalogServer.setRows([approvalRow('c1', 't1')])
     await boot()
     await untilAwaiting('c1')
@@ -301,7 +301,7 @@ describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e
     await waitFor(() => expect(approves()).toEqual([{ taskId: 't1', requestId: 'r2' }]), SLOW)
   })
 
-  it('S-169d (A3-185 b): without a page in between, the stale request is refused and converges', async () => {
+  it('S-169d: without a page in between, the stale request is refused and converges', async () => {
     clerum.catalogServer.setRows([connectRow('c1', 't1', X, 'r1')])
     const refused = await hostApproveAnswer(
       new Response(
@@ -349,7 +349,7 @@ describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e
     await waitFor(() => expect(approves()).toEqual([{ taskId: 't1', requestId: 'r1' }]), SLOW)
   })
 
-  it('S-169g (A3-188): a failed approve restores the catalog connect, so the next completion resumes again', async () => {
+  it('S-169g: a failed approve restores the catalog connect, so the next completion resumes again', async () => {
     clerum.catalogServer.setRows([connectRow('c1', 't1', X, 'r1')])
     // The reconcile after the failure stays in flight: what resumes is the restored entry.
     clerum.rpc.loadSessionMessages.mockReturnValue(deferred<SessionMessagesResult>().promise)
@@ -366,7 +366,7 @@ describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e
     expect(approves()[1]).toEqual({ taskId: 't1', requestId: 'r1' })
   })
 
-  it('S-169g (A3-189): a page inside the grace after the approve does not bring the connect back', async () => {
+  it('S-169g: a page inside the grace after the approve does not bring the connect back', async () => {
     clerum.catalogServer.setRows([connectRow('c1', 't1', X, 'r1')])
     clerum.rpc.loadSessionMessages.mockReturnValue(deferred<SessionMessagesResult>().promise)
     await boot()
@@ -424,7 +424,7 @@ describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e
     expect(toastTexts()).not.toContain(REFUSED)
   })
 
-  it('S-169i (A3-192): a page past the grace naming another request replaces a stale local descriptor', async () => {
+  it('S-169i: a page past the grace naming another request replaces a stale local descriptor', async () => {
     clerum.catalogServer.setRows([approvalRow('c1', 't1')])
     clerum.rpc.loadSessionMessages.mockImplementation(() =>
       serverSessionMessages(AGENT, 'c1', {
@@ -472,7 +472,7 @@ describe('OAuth connect completion over catalog-seeded chats (spec 38 · C7 r16e
   })
 })
 
-describe('a click on an approval card a catalog page made stale (spec 38 · A3-195, r16i)', () => {
+describe('a click on an approval card a catalog page made stale', () => {
   /** The host's answer for c1 when the chat is reconciled. */
   let hostSession: () => Promise<SessionMessagesResult>
 

@@ -6,8 +6,8 @@ import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 /**
- * C19-9: the lists resolve titles with the pending and settled renames, so
- * every change of the renames refreshes their projection (19-83, 19-88).
+ * The lists resolve titles with the pending and settled renames, so every
+ * change of the renames refreshes their projection.
  */
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -32,8 +32,8 @@ afterEach(() => {
 const titleOf = (view: ReturnType<typeof renderController>, chatId: string) =>
   view.result.current.chatList.find(chat => chat.id === chatId)?.title
 
-describe('the list follows the renames (C19-9)', () => {
-  // 19-83: the rename's local write fails; `restore` takes the pending rename
+describe('the list follows the renames', () => {
+  // The rename's local write fails; `restore` takes the pending rename
   // out of the queue, and the list stops showing it at rest.
   it('stops showing a pending rename once its local write fails and it is restored', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'k', T, { title: 'Server title' })])
@@ -63,7 +63,7 @@ describe('the list follows the renames (C19-9)', () => {
   })
 })
 
-describe('a title write cut by a scope change (G1 r4-1)', () => {
+describe('a title write cut by a scope change', () => {
   /**
    * A refused rename rolls back; a team switch (same user, same local store)
    * lands while the rollback waits for the binding generation, and the new

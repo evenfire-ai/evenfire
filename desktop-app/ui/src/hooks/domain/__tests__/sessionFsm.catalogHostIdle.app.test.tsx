@@ -135,12 +135,12 @@ const connectRow = () =>
   })
 const sideRow = () => dbRow(AGENT, 'c2', ROW_AT - 1000, { state: 'idle' })
 
-describe('1876-R3-H2 on the catalog source: the Host read decides a catalog badge', () => {
+describe('on the catalog source, the Host read decides a catalog badge', () => {
   it.each([
     ['awaiting_approval', () => suspendedHostRow(AGENT, 'c1', ROW_AT, { activeTaskId: 't1' })],
     ['processing', () => dbRow(AGENT, 'c1', ROW_AT, { state: 'processing', activeTaskId: 't1' })],
   ] as const)(
-    'S-18-a7: a %s badge the catalog published goes idle once the Host says idle',
+    'a %s badge the catalog published goes idle once the Host says idle',
     async (state, row) => {
       clerum.catalogServer.setRows([row(), sideRow()])
       hostAnswers({ state: 'idle' })
@@ -151,7 +151,7 @@ describe('1876-R3-H2 on the catalog source: the Host read decides a catalog badg
     }
   )
 
-  it('S-18-a6: once lowered, a resume after leaving the chat does not read its Host', async () => {
+  it('once lowered, a resume after leaving the chat does not read its Host', async () => {
     clerum.catalogServer.setRows([
       suspendedHostRow(AGENT, 'c1', ROW_AT, { activeTaskId: 't1' }),
       sideRow(),
@@ -165,7 +165,7 @@ describe('1876-R3-H2 on the catalog source: the Host read decides a catalog badg
     expect(reads.c1).toBe(0)
   })
 
-  it('S-18-a3: the Host idle drops the connect the catalog named, so the OAuth resumes nothing', async () => {
+  it('the Host idle drops the connect the catalog named, so the OAuth resumes nothing', async () => {
     clerum.catalogServer.setRows([connectRow(), sideRow()])
     hostAnswers({ state: 'idle' })
     await boot()
@@ -176,7 +176,7 @@ describe('1876-R3-H2 on the catalog source: the Host read decides a catalog badg
     expect(approves()).toEqual([])
   })
 
-  it('S-18-a9: a live read of the same task without a descriptor keeps the connect: the OAuth resumes it', async () => {
+  it('a live read of the same task without a descriptor keeps the connect: the OAuth resumes it', async () => {
     clerum.catalogServer.setRows([connectRow(), sideRow()])
     hostAnswers({ state: 'awaiting_approval', activeTaskId: 't1' })
     await boot()
@@ -191,7 +191,7 @@ describe('1876-R3-H2 on the catalog source: the Host read decides a catalog badg
     ['awaiting_approval without a task', { state: 'awaiting_approval' }],
     ['no state', { state: undefined }],
   ] as const)(
-    'S-18-a10b: Host %s leaves the badge and its connect to the catalog: the OAuth resumes it',
+    'Host %s leaves the badge and its connect to the catalog: the OAuth resumes it',
     async (_label, answer) => {
       clerum.catalogServer.setRows([connectRow(), sideRow()])
       hostAnswers(answer as Partial<SessionMessagesResult>)

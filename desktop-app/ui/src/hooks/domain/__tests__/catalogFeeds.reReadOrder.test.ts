@@ -3,7 +3,7 @@ import type { CatalogLocalIndex } from '../catalogFeeds.types'
 import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
 /**
- * G1-19-r3, engine level. Index reads answer through a parking lot so the
+ * Adversarial replays at the engine level. Index reads answer through a parking lot so the
  * test decides the order in which they land (main does not order a read
  * behind another read: each `chat:getIndex` is its own async handler).
  */
@@ -44,13 +44,14 @@ async function harness(park: () => boolean) {
   await h.start(['all', 'agent:a'])
 }
 
-describe('G1-19-r3 engine', () => {
+describe('index re-reads answered out of order', () => {
   /**
-   * r3-4 · L-1/T-1 · C19-6 × Hr: dos relecturas de un mismo agente que llegan al
-   * revés. Primer envío de un chat nuevo: `appendNewEntry` pide la relectura A
-   * (muestrea `New Chat`); el autotítulo escribe el disco y pide B (muestrea
-   * `Auto`). B llega antes que A: la máscara se queda con `New Chat` en reposo y
-   * el autotítulo no llega nunca a la lista hasta otra lectura.
+   * r3-4: two index re-reads of the same agent that answer in reverse order.
+   * First send of a new chat: `appendNewEntry` asks for re-read A (it samples
+   * `New Chat`); the auto-title writes the disk and asks for re-read B (it
+   * samples `Auto`). If B answers before A and the last answer wins, the index
+   * mask rests on `New Chat` and the auto-title never reaches the list until
+   * another read.
    */
   it('r3-4: the first-send re-read answered after the auto-title re-read hides the auto-title at rest', async () => {
     let parking = false
@@ -59,7 +60,7 @@ describe('G1-19-r3 engine', () => {
     const meta = await h.track(h.store.createChat('a', 'k', {}))
     h.feeds.appendNewEntry('a', meta)
     await h.io()
-    // The auto-title of the first send: disk, then C19-6.
+    // The auto-title of the first send: disk, then the re-read it asks for.
     await h.track(h.store.renameChat('a', 'k', 'Auto'))
     h.feeds.refreshLocalIndex('a')
     await h.io()

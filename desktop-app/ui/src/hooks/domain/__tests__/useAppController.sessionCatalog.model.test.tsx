@@ -23,7 +23,7 @@
  * - `createSessionFsmStore`: every dispatch with the entry before and after,
  *   and the store, to read the FSM at rest.
  *
- * Invariants of this phase (spec 38 `05`, A4, reparto r16g):
+ * Invariants checked here:
  * - T-R1 at rest: a rename the host holds (`RenamePending`) shows on every row
  *   of its chat in either list, also rows a feed added after the rename;
  * - L1 after `FinalHead`, which includes L-F1: a chat created here whose first
@@ -31,7 +31,7 @@
  *   which chats the server took from its own commands, not from the index);
  *   S1 and S3 (scope) at rest after every settled
  *   command; S3 (no head published under a lower `issueSeq`) per publication;
- * - S4 and L7 per catalog dispatch, against the rule as A4 states it;
+ * - S4 and L7 per catalog dispatch, against the rule as the invariant states it;
  *   S11 at rest; S7 (no OS notification) always;
  * - L8, S10, K7 around the OAuth completion (E24);
  * - L3-del for a chat whose `chat:delete` resolved (E5, held by the scheduler):
@@ -534,7 +534,7 @@ type Real = {
    * here comes from a model command, so the chats the server never took are the
    * ones created here minus these: never read from the field under test. The
    * disk marks an accepted chat at once, a live row only from the next index
-   * read or a page that lists it (A4 Fuera), so its row is accepted either way.
+   * read or a page that lists it (an accepted gap), so its row is accepted either way.
    */
   acceptedHere: Set<string>
   /** Chats created here whose first send was answered at once, with no task. */
@@ -552,7 +552,7 @@ type Real = {
   marksLost: Set<string>
   /**
    * Chats whose mark was lost in an earlier scope (or before a restart): the
-   * disk still lacks it, so they may show as drafts again (A4 Fuera).
+   * disk still lacks it, so they may show as drafts again (an accepted gap).
    */
   marksLostEarlier: Set<string>
   /** Renames whose PATCH the host never answers (E12 pending): key → title. */
@@ -1190,7 +1190,7 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
       .map(s => ({ agent: selected, chatId: s.id }))
       .filter(pagedBeyondHead(`agent:${selected}`, expected))
     // The open chat keeps its row out of chain, also when the head that merged
-    // it auto-selected another one (A4 Fuera, r8).
+    // it auto-selected another one (an accepted gap).
     const withoutActive = (rows: Array<{ agent: string; chatId: string }>) =>
       rows.filter(r => key(r) !== active && key(r) !== activeAtHead)
     expect(label(withoutActive(actual)), `L1 agent:${selected}\n${trail(real)}`).toBe(
@@ -1475,7 +1475,7 @@ function loadsOf(real: Real, key: string): number {
 /**
  * T-R1: while a rename waits for the server, every row of the chat in either
  * list shows its title. Out of scope: the row a hydration of the chat writes,
- * until the feed's next head after that hydration landed (A4 Fuera).
+ * until the feed's next head after that hydration landed (an accepted gap).
  */
 function checkTR1(real: Real) {
   const v = view(real)
@@ -1561,7 +1561,7 @@ abstract class Step implements fc.AsyncCommand<Model, Real> {
       real.atRest = true
       await syncLocalIndex(real)
       checkAtRest(real)
-      // A facade's auto-select opens a chat and wakes its host (S6; A4 Fuera, G1r3-B15).
+      // A facade's auto-select opens a chat and wakes its host (S6; an accepted gap).
       const facadeSettled = probe.facadesSettled !== facades
       if (wasAtRest && !this.selects && !facadeSettled) {
         // S6: only a user selection or a facade moves the open chat.

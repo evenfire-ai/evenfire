@@ -6,10 +6,11 @@ import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFee
 import { rateLimited } from './__fixtures__/fakeCatalogServer'
 
 /**
- * G1-19 r1 (red-team): counterexamples against the engine, kept
- * as replays. r1-1 and r1-2 are closed by the local titles' own guard. r1-4 and
- * r1-9 changed meaning with D-169 (only renames write the local title): they
- * now pin that a navigation and a hydration do not. r1-3 is closed by C19-7.
+ * Adversarial counterexamples against the feeds engine, kept as replays. Two
+ * of them are closed by the local titles' own guard. The hydration-snapshot and
+ * provisional-row cases changed meaning once only renames write the local
+ * title: they now pin that a navigation and a hydration do not. The 429 case is
+ * closed by the head loadChatList asks for when it runs out of index reads.
  */
 
 const T0 = Date.parse('2026-12-01T12:00:00Z')
@@ -39,8 +40,8 @@ function catalog(): SessionCatalogDbRow[] {
   return [dbRow('a', 'k', T0 - 1000, { title: null }), dbRow('b', 'b-1', T0 - 2000)]
 }
 
-describe('G1-19-r1-1 · V-1: a writer that lands after its agent left the access list', () => {
-  it('leaves no local title behind (19-66: "vuelven I y Sv")', async () => {
+describe('a writer that lands after its agent left the access list', () => {
+  it('leaves no local title behind', async () => {
     h = await createFeedsHarness({ agents: ['a', 'b'] })
     h.server.setRows(catalog())
     await h.start(['agent:a'])
@@ -61,7 +62,7 @@ describe('G1-19-r1-1 · V-1: a writer that lands after its agent left the access
   })
 })
 
-describe('G1-19-r1-2 · N-1: a rollback that lands while the host is held', () => {
+describe('a rollback that lands while the host is held', () => {
   it('does not leave the refused title once the host is released', async () => {
     h = await createFeedsHarness({
       agents: ['a'],
@@ -95,8 +96,8 @@ describe('G1-19-r1-2 · N-1: a rollback that lands while the host is held', () =
   })
 })
 
-describe('G1-19-r1-3 · L-4: C19-7 head asked inside a 429 window', () => {
-  it('[C19-7] leaves once the window opens, so the feed does not stay loading', async () => {
+describe('the head loadChatList asks for, issued inside a 429 window', () => {
+  it('leaves once the window opens, so the feed does not stay loading', async () => {
     h = await createFeedsHarness({ agents: ['a'] })
     h.server.setRows(catalog())
     // The boot head of `all` is rate limited: a 30 s window for every head of the user.
@@ -104,7 +105,7 @@ describe('G1-19-r1-3 · L-4: C19-7 head asked inside a 429 window', () => {
     await h.start(['all'])
     // E-MT: the selected agent's feed mounts (drain: nothing deferred).
     h.feeds.mountFeed('agent:a')
-    // E-IF with C19-7: loadChatList exhausted its reads → requestHead(agent:a), not forced, no facade.
+    // loadChatList exhausted its index reads → requestHead(agent:a), not forced, no facade.
     h.feeds.requestHead('agent:a')
     await h.settle(31_000)
     await h.settle(31_000)
@@ -133,7 +134,7 @@ describe('controls', () => {
     h.feeds.applyTitle('a', 'k', 'Old')
     expect(rowIn('agent:a', 'k')).toMatchObject({ title: 'Old' })
   })
-  it('r1-3 without the 429: the C19-7 head leaves', async () => {
+  it('without the 429: the head loadChatList asks for leaves', async () => {
     h = await createFeedsHarness({ agents: ['a'] })
     h.server.setRows(catalog())
     await h.start(['all'])
@@ -144,7 +145,7 @@ describe('controls', () => {
   })
 })
 
-describe('G1-19-r1-4 · a hydration snapshot over a navigation title (D-169)', () => {
+describe('a hydration snapshot over a navigation title (only renames write the local title)', () => {
   it('neither the navigation nor the hydration writes the chat title: the disk entry shows', async () => {
     h = await createFeedsHarness({
       agents: ['a'],
@@ -170,7 +171,7 @@ describe('G1-19-r1-4 · a hydration snapshot over a navigation title (D-169)', (
   })
 })
 
-describe('G1-19-r1-9 · a provisional row with no agent feed (D-169)', () => {
+describe('a provisional row with no agent feed (only renames write the local title)', () => {
   it('does not make the navigation title the chat title in any feed', async () => {
     h = await createFeedsHarness({ agents: ['a', 'b'] })
     h.server.setRows(catalog())

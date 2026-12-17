@@ -4108,7 +4108,7 @@ export function useAgentChatController({
               : '')
         const autoTitle = truncateTitle(autoTitleSeed)
         if (autoTitle) {
-          // spec 15 §2.5/B19: the client-derived auto-title stays LOCAL only —
+          // The client-derived auto-title stays LOCAL only —
           // it must not be pushed by RPC (un-redacted, and it would race the
           // server's own COALESCE auto-title). Only an explicit user rename
           // syncs. It goes to the index, where the lists read it; it is not
@@ -4125,7 +4125,7 @@ export function useAgentChatController({
             created !== undefined || (!sendChatHadMessages && entry?.messageCount === 0)
           void (async () => {
             if (untitled && firstSend) {
-              // The write asks for the re-read the lists need (C19-6).
+              // The write asks for the index re-read the lists need.
               await persistEntryTitle(titleAgent, titleChatId, autoTitle)
             } else if (untitled && entry?.messageCount === 0) {
               // The index as the lists read it predates this chat's first send

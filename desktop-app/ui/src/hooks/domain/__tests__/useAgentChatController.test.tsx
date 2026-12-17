@@ -355,7 +355,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
         undefined,
         { limit: 40 }
       )
-      // D-169: the entry is born with the first user turn as its title (the
+      // The entry is born with the first user turn as its title (the
       // catalog has none), so the lists read it from the index.
       expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-2', {
         title: 'remote question',
@@ -379,8 +379,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(result.current.activeChatId).toBe('chat-2')
     })
 
-    // D-169: the first-turn title is on disk; the hydration that created the
-    // entry reads the index again (C19-6), and the list shows it from there.
+    // The first-turn title is on disk; the hydration that created the
+    // entry reads the index again, and the list shows it from there.
     it('4.2c shows the first-turn title of a hydrated chat in the list', async () => {
       clerum.chat.loadMessages.mockResolvedValue([])
       clerum.rpc.loadSessionMessages.mockResolvedValue({
@@ -407,7 +407,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       )
     })
 
-    // D-169: the first-turn title only names an entry the hydration creates
+    // The first-turn title only names an entry the hydration creates
     // (it goes in through `createChat`, which ignores the options of an entry
     // that already exists). An existing entry keeps its own title.
     it('4.2b does not auto-title an entry that already existed before the hydration', async () => {

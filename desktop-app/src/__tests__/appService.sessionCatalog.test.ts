@@ -182,7 +182,7 @@ describe('AppService.listCatalogSessions', () => {
     )
   })
 
-  // S-138 [main], A3-144/A3-155. Only the status and the Retry-After header are
+  // S-138 [main]: the rate-limit marker. Only the status and the Retry-After header are
   // contract here; the bodies are arbitrary on purpose (one tries to inject the
   // marker). external-rest-api, which writes the real 429, cannot be loaded in
   // the desktop tests.
@@ -214,7 +214,7 @@ describe('AppService.listCatalogSessions', () => {
 })
 
 describe('AppService.hideCatalogSessions', () => {
-  // A3-24c (pre-validation in main) and A3-168 (`hidden_limit` comes back by index).
+  // Main pre-validates the batch, and a `hidden_limit` rejection comes back by index.
   it('sends only valid items and maps every rejection to the position the renderer sent', async () => {
     const { calls } = stubRest({
       status: 200,

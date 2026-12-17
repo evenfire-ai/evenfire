@@ -86,8 +86,8 @@ function expectRefused(deps: DecideApprovalDeps, settled: unknown) {
   expect(deps.resolveApprovalNotification).not.toHaveBeenCalled()
 }
 
-describe('1899-R3-H2: step 1 over catalog-seeded entries (C18-2)', () => {
-  it('S-18-b3: a held chat reset and re-seeded past the grace: the bell sends one approve and leaves the badge', async () => {
+describe('step 1 over catalog-seeded entries', () => {
+  it('a held chat reset and re-seeded past the grace: the bell sends one approve and leaves the badge', async () => {
     suspendedHere('r1')
     fsm.dispatch(KEY, { type: 'RESET' })
     now += CATALOG_LAG_GRACE_MS + 1
@@ -103,7 +103,7 @@ describe('1899-R3-H2: step 1 over catalog-seeded entries (C18-2)', () => {
     expect(deps.reconcile).toHaveBeenCalledWith(KEY, 'approval_decided', 't1')
   })
 
-  it('S-18-b4: a decision in flight refuses a second surface', async () => {
+  it('a decision in flight refuses a second surface', async () => {
     suspendedHere('r1')
     const answer = deferred<{ success: boolean }>()
     const deps = buildDeps({ approve: vi.fn(() => answer.promise) })
@@ -116,13 +116,13 @@ describe('1899-R3-H2: step 1 over catalog-seeded entries (C18-2)', () => {
     expect(await first).toBe('ok')
   })
 
-  it('S-18-b5: a descriptor of another request refuses the stale one', async () => {
+  it('a descriptor of another request refuses the stale one', async () => {
     suspendedHere('r2')
     const deps = buildDeps()
     expectRefused(deps, await decideApproval(deps, bell('r1')))
   })
 
-  describe('S-18-b12: an entry that is not awaiting refuses, as before', () => {
+  describe('an entry that is not awaiting refuses, as before', () => {
     it.each([
       [
         'processing from the catalog',

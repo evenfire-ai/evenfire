@@ -229,8 +229,8 @@ async function bell(decision: 'approve' | 'deny') {
     : current().handleDenyNotification(item)
 }
 
-describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () => {
-  it('S-18-b1: after a team round trip the bell decides the request: one approve, resolved as approved', async () => {
+describe('a catalog re-seed without descriptor', () => {
+  it('after a team round trip the bell decides the request: one approve, resolved as approved', async () => {
     await reseededAfterTeamRoundTrip()
     approveMock().mockResolvedValue(await applied())
     await act(async () => {
@@ -243,7 +243,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
     expect(toasts()).not.toContain('That request was already handled.')
   })
 
-  it('S-18-b2: the OS notification decides it the same way', async () => {
+  it('the OS notification decides it the same way', async () => {
     await reseededAfterTeamRoundTrip()
     approveMock().mockResolvedValue(await applied())
     await act(async () => {
@@ -254,7 +254,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
     expect(notification().approvalState).toBe('approved')
   })
 
-  it('S-18-b6: a Deny on a request another device approved resolves neutral: no buttons, no "Denied"', async () => {
+  it('a Deny on a request another device approved resolves neutral: no buttons, no "Denied"', async () => {
     await reseededAfterTeamRoundTrip()
     denyMock().mockResolvedValue(await alreadyDecided())
     await act(async () => {
@@ -266,7 +266,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
     expect(toasts()).toContain('That request was already decided.')
   })
 
-  it('S-18-b11: once resolved neutral, the bell decides nothing more', async () => {
+  it('once resolved neutral, the bell decides nothing more', async () => {
     await reseededAfterTeamRoundTrip()
     denyMock().mockResolvedValue(await alreadyDecided())
     await act(async () => {
@@ -281,7 +281,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
     expect(panel().buttons).toBe(false)
   })
 
-  it('S-18-b7: the RPC fails and the reconcile finds the Host idle: the badge goes idle, the notification stays open', async () => {
+  it('the RPC fails and the reconcile finds the Host idle: the badge goes idle, the notification stays open', async () => {
     await reseededAfterTeamRoundTrip()
     const failure = await upstreamFailure()
     approveMock().mockRejectedValue(failure)
@@ -297,7 +297,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
     expect(toasts().some(text => text.startsWith('Failed to approve request'))).toBe(true)
   })
 
-  it('S-18-b9: a Deny the Host already took, with the Host idle: the badge settles idle and the notification resolves neutral', async () => {
+  it('a Deny the Host already took, with the Host idle: the badge settles idle and the notification resolves neutral', async () => {
     await reseededAfterTeamRoundTrip()
     denyMock().mockResolvedValue(await alreadyDecided())
     hostC1 = { state: 'idle' }
@@ -311,7 +311,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
   })
 
   it.each(['applied first', 'refused first'] as const)(
-    'S-18-b8 (b): Deny from the bell and from the OS (%s): two RPCs, the pill says Denied',
+    'Deny from the bell and from the OS (%s): two RPCs, the pill says Denied',
     async order => {
       await reseededAfterTeamRoundTrip()
       const bellAnswer = deferred<ApprovalDecisionResult>()
@@ -343,7 +343,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
     }
   )
 
-  it('S-18-b8 (c): both answers resolve in the same tick: the pill says Denied', async () => {
+  it('both answers resolve in the same tick: the pill says Denied', async () => {
     await reseededAfterTeamRoundTrip()
     const bellAnswer = deferred<ApprovalDecisionResult>()
     const osAnswer = deferred<ApprovalDecisionResult>()
@@ -367,7 +367,7 @@ describe('1899-R3-H2: a catalog re-seed without descriptor (C18-2, C18-2b)', () 
   })
 
   it.each(['card first', 'bell first'] as const)(
-    'S-18-b10: an Approve from the bell in flight, the chat opened, Deny on its card (%s answered first): the pill follows the Host',
+    'an Approve from the bell in flight, the chat opened, Deny on its card (%s answered first): the pill follows the Host',
     async order => {
       await reseededAfterTeamRoundTrip()
       const bellAnswer = deferred<ApprovalDecisionResult>()

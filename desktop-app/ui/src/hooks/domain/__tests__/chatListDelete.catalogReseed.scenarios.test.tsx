@@ -134,8 +134,8 @@ const connectRow = () =>
     pendingConnect: { mcpServerName: X, requestId: 'r1' },
   })
 
-describe('1899-R3-L3: the catalog does not re-seed a deleted chat (C18-3)', () => {
-  it('S-18-g1: a page inside the delete re-seeds nothing: no badge, and the OAuth resumes nothing', async () => {
+describe('the catalog does not re-seed a deleted chat', () => {
+  it('a page inside the delete re-seeds nothing: no badge, and the OAuth resumes nothing', async () => {
     clerum.catalogServer.setRows([connectRow()])
     await boot()
     await waitFor(() => expect(badge()).toBe('awaiting_approval'), SLOW)
@@ -150,7 +150,7 @@ describe('1899-R3-L3: the catalog does not re-seed a deleted chat (C18-3)', () =
     expect(badge()).toBeUndefined()
   })
 
-  it('S-18-g1 (γ10): an OAuth completion inside the delete leaves no target once it resolves', async () => {
+  it('an OAuth completion inside the delete leaves no target once it resolves', async () => {
     clerum.catalogServer.setRows([connectRow()])
     await boot()
     await waitFor(() => expect(badge()).toBe('awaiting_approval'), SLOW)
@@ -165,7 +165,7 @@ describe('1899-R3-L3: the catalog does not re-seed a deleted chat (C18-3)', () =
     expect(approves()).toHaveLength(sentInsideTheDelete)
   })
 
-  it('S-18-g2: the selected agent feed re-seeds nothing either (a processing row)', async () => {
+  it('the selected agent feed re-seeds nothing either (a processing row)', async () => {
     clerum.catalogServer.setRows([
       dbRow(AGENT, 'c1', ROW_AT, { state: 'processing', activeTaskId: 't1' }),
       dbRow(AGENT, 'c2', ROW_AT + 1000, { state: 'idle' }),
@@ -183,7 +183,7 @@ describe('1899-R3-L3: the catalog does not re-seed a deleted chat (C18-3)', () =
     expect(badge()).toBeUndefined()
   })
 
-  it('S-18-g3: a failed delete keeps the chat the catalog seeds again', async () => {
+  it('a failed delete keeps the chat the catalog seeds again', async () => {
     clerum.catalogServer.setRows([connectRow()])
     await boot()
     await waitFor(() => expect(badge()).toBe('awaiting_approval'), SLOW)
@@ -197,7 +197,7 @@ describe('1899-R3-L3: the catalog does not re-seed a deleted chat (C18-3)', () =
   })
 
   it.each(['inside the delete', 'after the delete'] as const)(
-    'S-18-g6: the chat’s own reconcile answering %s leaves no entry and no followed stream',
+    'the chat’s own reconcile answering %s leaves no entry and no followed stream',
     async when => {
       clerum.catalogServer.setRows([
         connectRow(),

@@ -170,7 +170,7 @@ describe('AppService.wakeHost', () => {
     await expect(makeService().wakeHost('chatllm')).resolves.toEqual({ status, ageMs: 0 })
   })
 
-  it('S-K2: concurrent wakes of one host share one request (A3-14)', async () => {
+  it('S-K2: concurrent wakes of one host share one request', async () => {
     const reply = deferred<Reply>()
     const { fetchMock } = stubWakeRoute(reply.promise)
     const svc = makeService()
@@ -341,7 +341,7 @@ describe('AppService.wakeHost', () => {
     ])
   })
 
-  it('S-K2b: a failing host is asked once per window (A3-52)', async () => {
+  it('S-K2b: a failing host is asked once per window', async () => {
     const { fetchMock } = stubWakeRoute(WAKE_UNAVAILABLE)
     const svc = makeService()
 
@@ -412,7 +412,7 @@ describe('AppService.wakeHost', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
-  it('S-20d: an admission 429 on the wake URL is unavailable, not rate-limited (A3-74)', async () => {
+  it('S-20d: an admission 429 on the wake URL is unavailable, not rate-limited', async () => {
     stubWakeRoute(ADMISSION_RATE_LIMITED)
     await expect(makeService().wakeHost('chatllm')).resolves.toMatchObject({
       status: 'unavailable',
@@ -432,7 +432,7 @@ describe('AppService.wakeHost', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('S-19c: a 403 missing scope refreshes the token and retries once (A3-77)', async () => {
+  it('S-19c: a 403 missing scope refreshes the token and retries once', async () => {
     const { calls } = stubWakeRoute(MISSING_SCOPE, WAKE_REQUESTED)
     mockGetOrIssue
       .mockResolvedValueOnce({ token: 'synthetic-stale-token' })
@@ -449,7 +449,7 @@ describe('AppService.wakeHost', () => {
     ])
   })
 
-  it('S-93: a wake request that never answers is unavailable timeout at 10s, cached (A3-93)', async () => {
+  it('S-93: a wake request that never answers is unavailable timeout at 10s, cached', async () => {
     const { fetchMock } = stubWakeRoute('hang')
     const svc = makeService()
 
@@ -467,7 +467,7 @@ describe('AppService.wakeHost', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('S-93: a token issuance that never finishes is also bounded by the 10s deadline (A3-111)', async () => {
+  it('S-93: a token issuance that never finishes is also bounded by the 10s deadline', async () => {
     const { fetchMock } = stubWakeRoute(ACTIVE)
     mockGetOrIssue.mockReturnValueOnce(new Promise(() => {}))
 
@@ -477,7 +477,7 @@ describe('AppService.wakeHost', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  describe('invalidateWake (A3-14b, A3-20b)', () => {
+  describe('invalidateWake', () => {
     it('S-20b: a cached 200 from before the hold is not reused; the fresh wake asks again', async () => {
       const { fetchMock } = stubWakeRoute(ACTIVE, HOST_ACCESS_REVOKED)
       const svc = makeService()
@@ -549,7 +549,7 @@ describe('AppService.wakeHost', () => {
     })
   })
 
-  describe('auth epoch (A3-13)', () => {
+  describe('auth epoch', () => {
     it('S-13: an answer that lands after an auth transition is returned but not cached', async () => {
       const reply = deferred<Reply>()
       const { fetchMock } = stubWakeRoute(reply.promise, ACTIVE)

@@ -48,7 +48,7 @@ function titlesOf(view: View, chatId: string) {
   }
 }
 
-describe('a confirmed rename over a page requested before the 200 (S-19-3a)', () => {
+describe('a confirmed rename over a page requested before the 200', () => {
   it('shows the confirmed title, not the one the page still carries', async () => {
     // The server's outbox has not caught up: its catalog still says `Old`.
     clerum.catalogServer.setRows([dbRow(A, 'k', T, { title: 'Old' })])
