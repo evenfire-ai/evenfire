@@ -790,7 +790,7 @@ describe('ChannelReader Teams handoff', () => {
       sender: 'teams-user-1',
       content: 'hello',
       timestamp: new Date(),
-      messageId: 'activity-1',
+      messageId: 'post-1',
       threadId: 'post-1',
       providerIdentity: {
         medium: 'teams',
@@ -1022,7 +1022,7 @@ describe('ChannelReader Teams final delivery', () => {
         sender: 'teams-user-1',
         content: 'Hello',
         timestamp: new Date('2026-07-10T17:09:33.539Z'),
-        messageId: 'activity-1',
+        messageId: 'post-1',
         threadId: 'post-1',
         providerIdentity: {
           medium: 'teams',
@@ -1043,7 +1043,9 @@ describe('ChannelReader Teams final delivery', () => {
     expect(sendMessage).toHaveBeenCalledWith(
       '19:channel-1@thread.tacv2',
       '\u23f3 Processing your request...',
-      undefined
+      undefined,
+      undefined,
+      { runId: 'teams-task-1' }
     )
   })
 
@@ -1105,13 +1107,15 @@ describe('ChannelReader Teams final delivery', () => {
       )
 
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(editMessage).toHaveBeenCalledTimes(1)
-      expect(editMessage).toHaveBeenLastCalledWith(
-        'conversation-1',
-        'teams-status-message',
-        'Final answer',
-        { runId: 'teams-task-1' }
-      )
+      expect(editMessage.mock.calls).toEqual([
+        ['conversation-1', 'teams-status-message', 'Final answer', { runId: 'teams-task-1' }],
+        [
+          'conversation-1',
+          'teams-status-message',
+          'The answer is in the following message.',
+          { runId: 'teams-task-1' },
+        ],
+      ])
       expect(sendMessage).toHaveBeenLastCalledWith(
         'conversation-1',
         'Final answer',
@@ -1362,11 +1366,6 @@ describe('TeamsAdapter authentication', () => {
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
-        json: vi.fn().mockResolvedValue({ id: 'bot-reply-1' }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
         json: vi.fn().mockResolvedValue({ id: 'bot-file-1' }),
       })
     vi.stubGlobal('fetch', fetchMock)
@@ -1380,7 +1379,7 @@ describe('TeamsAdapter authentication', () => {
       })
       adapter.rememberConversation('conversation-1', 'https://smba.trafficmanager.net/amer/')
 
-      await adapter.sendMessage('conversation-1', '', 'root-activity-1', [
+      const messageId = await adapter.sendMessage('conversation-1', '', 'root-activity-1', [
         {
           id: 'result-1',
           kind: 'file',
@@ -1392,12 +1391,15 @@ describe('TeamsAdapter authentication', () => {
         },
       ])
 
-      expect(String(fetchMock.mock.calls[2]?.[0])).toBe(
+      // The token request and the attachment: no blank message goes before it.
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
         'https://smba.trafficmanager.net/amer/v3/conversations/conversation-1/activities/root-activity-1'
       )
-      const body = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))
+      const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
       expect(body.replyToId).toBe('root-activity-1')
       expect(body.text).toContain('Generated file: result.txt')
+      expect(messageId).toBe('bot-file-1')
     } finally {
       vi.unstubAllGlobals()
     }
@@ -1416,7 +1418,8 @@ describe('ChannelReader cron result delivery', () => {
       response: 'cron output',
       cronJobId: 'job-1',
       cronJobName: 'HN News',
-      timestamp: new Date('2026-05-28T10:00:00.000Z').toISOString(),
+      // A result as mcp-host stores it: its age decides whether a failed Slack post is told.
+      timestamp: new Date().toISOString(),
       status: 'completed' as const,
       ...overrides,
     }
@@ -1653,6 +1656,7 @@ describe('ChannelReader cron result delivery', () => {
       origin: { channelType: 'telegram' as const, channelId: '424242', sender: '123456' },
       build: () => new TelegramAdapter(null),
       warnLine: '[Telegram] Bot not connected, cannot send message',
+      attempts: 1,
       errorName: 'telegram_not_connected',
     },
     {
@@ -1661,11 +1665,13 @@ describe('ChannelReader cron result delivery', () => {
       origin: { channelType: 'slack' as const, channelId: 'C0CRONTEST', sender: 'U0CRONTEST' },
       build: () => new SlackAdapter(),
       warnLine: '[Slack] Not connected, cannot send message',
-      errorName: 'slack_not_connected',
+      // Only the result: no error text for a result under 10 minutes old (R1-H1).
+      attempts: 1,
+      errorName: 'slack_cron_result_unposted',
     },
   ])(
     'does not acknowledge a result that $state cannot send',
-    async ({ medium, origin, build, warnLine, errorName }) => {
+    async ({ medium, origin, build, warnLine, attempts, errorName }) => {
       vi.spyOn(console, 'log').mockImplementation(() => undefined)
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1681,7 +1687,7 @@ describe('ChannelReader cron result delivery', () => {
 
       expect(rpc.acknowledgeCronResult).not.toHaveBeenCalled()
       // Witness 1: the send was attempted on the chosen adapter.
-      expect(warn.mock.calls.filter(([line]) => line === warnLine)).toHaveLength(1)
+      expect(warn.mock.calls.filter(([line]) => line === warnLine)).toHaveLength(attempts)
       // Witness 2: the per-result catch logged the failed send.
       expect(
         jsonErrorLines(error).filter(line => line.msg === 'cron_result_deliver_failed')
@@ -1785,7 +1791,7 @@ describe('ChannelReader cron result delivery', () => {
     )
   })
 
-  it('stops the poll when an acknowledgement fails', async () => {
+  it('goes on with the next result when an acknowledgement fails', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1806,18 +1812,18 @@ describe('ChannelReader cron result delivery', () => {
 
     await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
-    // Witnesses: the first result was sent, and its failed ack reached the
-    // outer catch of the poll. Only the conversation and the text are checked,
-    // so this test pins the same behaviour with and without the runId option.
-    expect(telegram.sendMessage).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(telegram.sendMessage).mock.calls[0]?.slice(0, 2)).toEqual([
-      '424242',
-      'cron output',
+    expect(vi.mocked(telegram.sendMessage).mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['424242', 'cron output'],
+      ['424242', 'cron output 2'],
     ])
-    expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(rpc.acknowledgeCronResult).mock.calls[0]?.[0]).toBe('cron-result-1')
+    expect(vi.mocked(rpc.acknowledgeCronResult).mock.calls.map(([id]) => id)).toEqual([
+      'cron-result-1',
+      'cron-result-2',
+    ])
     const lines = jsonErrorLines(error)
-    expect(lines.filter(line => line.msg === 'cron_poll_failed')).toHaveLength(1)
+    expect(lines.filter(line => line.msg === 'cron_result_ack_failed')).toEqual([
+      expect.objectContaining({ cronResultId: 'cron-result-1' }),
+    ])
     expect(lines.filter(line => line.msg === 'cron_result_deliver_failed')).toEqual([])
   })
 })
@@ -2162,9 +2168,8 @@ describe('ChannelReader shell card choices', () => {
   })
 })
 
-// After the Host accepted the async POST, a failed status message falls back to
-// one synchronous re-submit on every channel, as on dev (owner decision of
-// 2026-11-18, which overturns A16 X3).
+// After the Host accepted the async POST, a failed status message is logged and
+// the message is not submitted again: the Host already runs it.
 describe('ChannelReader progress-flow failure after an accepted POST', () => {
   function rejectingAdapter(channelType: 'telegram' | 'slack'): {
     adapter: ChannelAdapter
@@ -2196,7 +2201,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     return rpc
   }
 
-  it('falls back to one synchronous re-submit for Telegram', async () => {
+  it('submits the message once for Telegram', async () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rpc = acceptingRpc()
     const { adapter, statusSend } = rejectingAdapter('telegram')
@@ -2211,16 +2216,15 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     // The progress flow ran and its status send was rejected.
     expect(statusSend).toHaveBeenCalledOnce()
     await expect(statusSend.mock.results[0]?.value).rejects.toThrow('status message failed')
-    expect(
-      errorLog.mock.calls.some(([line]) => String(line).includes('progress_flow_failed'))
-    ).toBe(true)
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(errorLog.mock.calls.some(([line]) => String(line).includes('run_start_failed'))).toBe(
+      true
+    )
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
-    expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
   })
 
-  it('still falls back to one synchronous re-submit for Slack', async () => {
+  it('submits the message once for Slack', async () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rpc = acceptingRpc()
     const { adapter, statusSend } = rejectingAdapter('slack')
@@ -2234,10 +2238,9 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       telegramMessage({ channelType: 'slack', providerIdentity: undefined }),
     ])
 
-    expect(statusSend).toHaveBeenCalled()
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(statusSend).toHaveBeenCalledOnce()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
-    expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
   })
 })
@@ -2888,6 +2891,61 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
       await new Promise<void>((resolve, reject) =>
         server.close(error => (error ? reject(error) : resolve()))
       )
+    }
+  })
+})
+
+describe('ChannelReader synchronous answer log', () => {
+  it('T-P05-3: logs the length of a synchronous answer, never its text', async () => {
+    const marker = 'fixture-answer-marker example private reply'
+    const rpc = rpcClient()
+    rpc.sendMessage = vi.fn(async () => ({
+      success: true as const,
+      status: 'completed' as const,
+      response: marker,
+      model: 'fixture-model',
+    }))
+    const emailChannel = adapterTestChannel('email', 'sync-email')
+    const emailAdapter = stubAdapter('email')
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([[channelAdapterKey('email', emailChannel), emailAdapter]]),
+      channels: [emailChannel],
+    })
+    await reader.initializeAdapters(channelCredentials([emailChannel]))
+    const lines: string[] = []
+    for (const method of ['log', 'info', 'warn', 'error'] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(arg => String(arg)).join(' '))
+      })
+    }
+
+    try {
+      await reader.handleMessages([
+        {
+          channelType: 'email',
+          channelId: 'INBOX',
+          sender: 'fixture-sender@example.com',
+          content: 'list workflows',
+          timestamp: new Date('2026-05-28T10:00:00.000Z'),
+          messageId: 'fixture-sync-message-1@example.com',
+        },
+      ])
+
+      // Witnesses: the synchronous flow ran and the answer was sent as the reply.
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(emailAdapter.sendMessage).mock.calls.map(call => call[1])).toEqual([marker])
+      const received = lines
+        .filter(line => line.startsWith('{'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(entry => entry.msg === 'sync_answer_received')
+      expect(received).toEqual([
+        { level: 'info', msg: 'sync_answer_received', responseLength: marker.length },
+      ])
+      expect(lines.filter(line => line.includes('fixture-answer-marker'))).toEqual([])
+    } finally {
+      vi.restoreAllMocks()
     }
   })
 })

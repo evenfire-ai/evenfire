@@ -126,7 +126,8 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
       '0164_delivery_claimed_medium',
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
-      '0167_session_catalog',
+      '0167_communication_channel_thread_participation',
+      '0168_session_catalog',
     ])
   })
 

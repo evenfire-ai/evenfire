@@ -4,9 +4,9 @@ import React from 'react'
 export const SLACK_EMAIL_SCOPE = 'users:read.email'
 
 /**
- * The connect guide's section on turning on email linking. Like
- * SLACK_SHARED_WORKSPACE_RUNBOOK_URL, the anchor exists on `main` only from
- * the next promotion onward; until then the link opens the document.
+ * The connect guide's section on turning on email linking. The anchor exists
+ * on `main` only from the next promotion onward; until then the link opens the
+ * document.
  */
 export const SLACK_EMAIL_LINKING_RUNBOOK_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#turn-on-email-linking'
@@ -37,8 +37,8 @@ export function readSlackEmailPermissionState(response: unknown): SlackEmailPerm
 /**
  * The Slack email permission notice on the channel edit page. It makes no
  * request: the page reads the permission once per load and passes the result.
- * It never blocks saving; the fix is outside the page (add the scope, reinstall
- * the app, save the bot token).
+ * It never blocks saving; when email linking is wanted, the fix is outside the
+ * page (add the scope, reinstall the app, save the bot token).
  */
 export function SlackEmailPermissionNotice({ view }: { view: SlackEmailPermissionView }) {
   if (view.kind === 'none') return null
@@ -47,9 +47,11 @@ export function SlackEmailPermissionNotice({ view }: { view: SlackEmailPermissio
     return (
       <div className="cu-banner cu-banner--error" role="alert">
         <p>
-          This Slack app does not have the <code>{SLACK_EMAIL_SCOPE}</code> permission, which every
-          Slack channel requires. Without it the channel links nobody new by email; people already
-          linked keep working. Add the scope, reinstall the app, and save the bot token again.
+          This Slack app does not have the <code>{SLACK_EMAIL_SCOPE}</code> permission, which email
+          linking requires. Without it the channel links nobody new by email; people already linked
+          keep working, and new people link with a code. To turn on email linking, add the scope,
+          reinstall the app, and save the bot token again. In a workspace your company does not
+          administer, leave the scope out: this message then stays.
         </p>
         <p>
           <a

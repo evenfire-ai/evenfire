@@ -16,7 +16,6 @@ export type SlackTargetHandoffContext = {
   communicationChannelRef: string
   providerWorkspaceId: string
   replyInThreads: boolean
-  replyOnlyWhenMentioned: boolean
 }
 
 export type TeamsTargetHandoffContext = {
@@ -24,7 +23,6 @@ export type TeamsTargetHandoffContext = {
   hostRef: string
   communicationChannelRef: string
   providerWorkspaceId: string
-  replyOnlyWhenMentioned: boolean
 }
 
 function splitCommunicationChannelRef(
@@ -134,6 +132,9 @@ async function postHandoff(
  * `mentionedTargetBot` is true when the Slack event text contains the target's own
  * mention in any position. channel-reader acts on a mentioned text approval command,
  * and on a bare one in a 1:1 DM; it answers a bare one elsewhere with a notice.
+ * For an edit the text is the edited text, `providerEventId` carries the edit identity
+ * and `providerMessageEditTs` the edit's `edited.ts`; the key is absent for every other
+ * message.
  */
 export async function handoffSlackMessageToChannelReader(
   cfg: ReaderConfig,
@@ -159,6 +160,9 @@ export async function handoffSlackMessageToChannelReader(
     providerChannelId: command.providerChannelId,
     providerEventId: command.providerEventId,
     providerMessageTs: command.providerMessageTs,
+    ...(command.providerMessageEditTs
+      ? { providerMessageEditTs: command.providerMessageEditTs }
+      : {}),
     threadTs: command.threadTs ?? null,
     responseThreadTs,
     ...(command.slackEventKind ? { slackEventKind: command.slackEventKind } : {}),
@@ -185,7 +189,9 @@ export async function handoffSlackEnrollmentToChannelReader(
   if (!channelRef) {
     return { ok: false, status: 400, error: 'invalid_communication_channel_ref', retryable: false }
   }
-  const responseThreadTs = target.replyInThreads ? threadTs || providerMessageTs || null : null
+  // A code typed inside a thread is answered there; a top-level one is answered under
+  // itself only when the channel replies in threads.
+  const responseThreadTs = threadTs || (target.replyInThreads ? providerMessageTs || null : null)
   const body = {
     kind: 'slack.enrollment',
     nonce: enrollment.nonce,
@@ -229,6 +235,9 @@ export async function handoffTeamsMessageToChannelReader(
     providerConversationId: command.providerConversationId,
     providerThreadRootId: command.providerThreadRootId ?? null,
     providerReplyToMessageId: command.providerReplyToMessageId ?? command.providerMessageTs,
+    ...(command.providerSourceMessageId
+      ? { providerSourceMessageId: command.providerSourceMessageId }
+      : {}),
     providerChannelType: command.providerChannelType ?? null,
     providerEventId: command.providerEventId,
     providerMessageId: command.providerMessageTs,

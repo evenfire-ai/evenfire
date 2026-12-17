@@ -266,6 +266,7 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
           userId: userIds[op.user]!,
           medium: op.medium,
           providerWorkspaceId: WORKSPACE,
+          communicationChannelRef: 'channels/link-code-model',
         })
         return { result: `code ${session.nonce as Code}`, id: session.id }
       } catch (error) {

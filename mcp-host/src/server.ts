@@ -106,6 +106,7 @@ export type {
   IncomingMessage,
   MessageResponse,
   ProviderMessageAuthorization,
+  ProviderMessageAuthorizationResult,
   StatusResponse,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalResolve,

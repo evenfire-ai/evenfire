@@ -118,6 +118,7 @@ const REQUIRED_COVERAGE = [
   'model: snapshot row loses to a newer live row',
   'model: swap removes a row',
   'model: attempts exhausted',
+  'model: stale start at the cap',
   'rows 409 stale_epoch',
 ]
 function count(key: string): void {
@@ -532,13 +533,23 @@ function phaseOp(h: string, input: PhaseInput): ModelOp {
             ctx.reply = { status: 200, body: buildRebuildStartResponse({ attempt: r.attempt }) }
             return
           }
+          // C5: the epoch is decided before the cap, so a start the epoch rule
+          // rejects spends no attempt even at the cap (H55).
+          const decision = decide(meta, input.hostEpoch)
+          if (decision === 'stale') {
+            if (r.attempt >= 3) {
+              ctx.coverage = [
+                ...((ctx.coverage as string[]) ?? []),
+                'model: stale start at the cap',
+              ]
+            }
+            return void (ctx.reply = staleEpoch(meta))
+          }
           if (r.attempt >= 3) {
             ctx.coverage = [...((ctx.coverage as string[]) ?? []), 'model: attempts exhausted']
             finish(r, 'failed', 'attempts_exhausted', null, ctx)
             return void (ctx.reply = notActive(r))
           }
-          const decision = decide(meta, input.hostEpoch)
-          if (decision === 'stale') return void (ctx.reply = staleEpoch(meta))
           if (decision === 'adopt') adopt(meta, input.hostEpoch)
           Object.assign(r, {
             attempt: r.attempt + 1,
@@ -1483,13 +1494,14 @@ type CommandSpec =
   | { t: 'rbRetryEnd'; h: number }
   | { t: 'restart'; h: number }
   | { t: 'latePage'; h: number }
+  | { t: 'lateStart'; h: number }
   | { t: 'newDb'; h: number }
   | { t: 'checkpoint'; h: number }
   | { t: 'restore'; h: number; i: number }
   | { t: 'hide'; u2: boolean; items: Array<{ h: number; c: number }> }
   | { t: 'grant' }
   | { t: 'rbStep'; h: number; pages: number; steps?: number }
-  | { t: 'crashLoop'; h: number; n: number }
+  | { t: 'crashLoop'; h: number; n: number; late: boolean }
   | { t: 'raise'; h: number }
   | {
       t: 'racePage'
@@ -1908,6 +1920,22 @@ async function runCommand(env: Env, c: CommandSpec): Promise<void> {
       sim.rb = null
       sim.held = null
       return
+    case 'lateStart': {
+      // H55: the start of an attempt the Host abandoned, held up in control-api
+      // until after the next attempt started on a newer epoch.
+      const old = sim.oldRb
+      if (!old || old.attempt === null) return
+      await runSingle(
+        env,
+        phaseOperation(world, real, c.h, {
+          phase: 'start',
+          nonce: old.nonce,
+          hostEpoch: old.epoch,
+          snapshotVersion: old.snapshotVersion,
+        })
+      )
+      return
+    }
     case 'latePage': {
       const old = sim.oldRb
       if (!old || old.attempt === null || sim.ver < old.snapshotVersion) return
@@ -2012,6 +2040,7 @@ async function runCommand(env: Env, c: CommandSpec): Promise<void> {
       }
       await runCommand(env, { t: 'rbStep', h: c.h, pages: 2 })
       await runCommand(env, { t: 'rbStep', h: c.h, pages: 2 })
+      if (c.late) await runCommand(env, { t: 'lateStart', h: c.h })
       return
     }
     case 'raise': {
@@ -2173,7 +2202,20 @@ const commandArbs = [
   racePage,
   racePage,
   racePage,
-  fc.record({ t: fc.constant('crashLoop' as const), h, n: fc.integer({ min: 1, max: 4 }) }),
+  fc.record({
+    t: fc.constant('crashLoop' as const),
+    h,
+    n: fc.integer({ min: 1, max: 4 }),
+    late: fc.boolean(),
+  }),
+  // Two abandoned attempts leave the third running at the cap: the late start
+  // of the second one is the H55 interleaving 'model: stale start at the cap' needs.
+  fc.record({
+    t: fc.constant('crashLoop' as const),
+    h,
+    n: fc.constant(2),
+    late: fc.constant(true),
+  }),
   fc.record({ t: fc.constant('raise' as const), h }),
   mutate,
   mutate,
@@ -2234,6 +2276,7 @@ const commandArbs = [
   fc.record({ t: fc.constant('rbRetryEnd' as const), h }),
   fc.record({ t: fc.constant('restart' as const), h }),
   fc.record({ t: fc.constant('latePage' as const), h }),
+  fc.record({ t: fc.constant('lateStart' as const), h }),
   fc.record({ t: fc.constant('newDb' as const), h }),
   fc.record({ t: fc.constant('checkpoint' as const), h }),
   fc.record({ t: fc.constant('restore' as const), h, i: fc.nat(3) }),

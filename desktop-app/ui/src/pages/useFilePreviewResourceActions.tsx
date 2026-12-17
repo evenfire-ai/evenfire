@@ -1749,6 +1749,16 @@ export function useFilePreviewResourceActions({
           : null,
     canShare,
     canRename,
+    editorResource:
+      canResolve &&
+      resource?.kind === 'file' &&
+      resourceQuery.isSuccess &&
+      !resourceQuery.isFetching &&
+      affordancesQuery.isSuccess &&
+      !affordancesQuery.isFetching &&
+      affordances?.held.includes('write')
+        ? resource
+        : undefined,
     canMove,
     canDownload: Boolean(resource?.kind === 'file' && canResolve),
     canDelete,

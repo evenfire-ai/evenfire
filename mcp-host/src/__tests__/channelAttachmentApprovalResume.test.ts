@@ -764,7 +764,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const authC2 = await handleProviderMessageAuthorization({
         providerIdentity: makeIdentity('slack', 'U_SCOPED', 'C2', 'W1'),
       })
-      expect(authC2).toEqual({ authorized: false, reason: 'unresolved' })
+      expect(authC2).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason: 'missing_channel_grant',
+      })
       expect(pod.agent.getPendingApprovals().map(a => a.requestId)).toEqual([reqA1])
 
       // S80 Case 2: 404 medium_account_not_found in OTHER workspace W2 MUST leave A1 in W1 intact!
@@ -774,7 +778,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const authW2 = await handleProviderMessageAuthorization({
         providerIdentity: makeIdentity('slack', 'U_SCOPED', 'C1', 'W2'),
       })
-      expect(authW2).toEqual({ authorized: false, reason: 'unresolved' })
+      expect(authW2).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason: 'no_match',
+      })
       expect(pod.agent.getPendingApprovals().map(a => a.requestId)).toEqual([reqA1])
 
       // S74 Case B: User B resolves in W1 -> proactively cancels User A's A1 WITHOUT clicking the card, unblocking m2!
@@ -936,7 +944,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         )
         if (site === 'authorize') {
           expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual(
-            { authorized: false, reason: 'unresolved' }
+            { authorized: false, reason: 'unresolved', noticeReason: 'missing_channel_grant' }
           )
         } else if (site === 'handleIncomingMessage') {
           const res = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
@@ -1063,6 +1071,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual({
           authorized: false,
           reason: 'unresolved',
+          noticeReason: 'no_match',
         })
         // Witness: authorize asked the broker once and got the recorded 404.
         expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
@@ -1402,7 +1411,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         await handleProviderMessageAuthorization({
           providerIdentity: makeIdentity('slack', 'S41K-OTHER', 'C41K', 'W-S41K'),
         })
-      ).toEqual({ authorized: false, reason: 'unresolved' })
+      ).toEqual({ authorized: false, reason: 'unresolved', noticeReason: 'no_match' })
       expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(2)
       expect(t.pendingRequestIds()).toEqual([reqA])
       expect(t.sessionRow(t.keyA)?.state).toBe('awaiting_approval')
@@ -2091,7 +2100,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('one provider event delivered through CC A and CC B admits one task in the first CC session, and a 403 for A ends it', async () => {
+  it('one provider event delivered through CC A and CC B admits one task in each CC session, and a 403 for A ends only the task of A', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,
@@ -2134,13 +2143,19 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     try {
       const first = pod.sendAsync(event(identityA))
       await waitForSuspendedRun(pod.sessionProcessor, keyA)
+      // The delivery key names the receiving CC, so the delivery through CC B
+      // is its own run in CC B's session, not a join to CC A's task.
       const second = pod.sendAsync(event(identityB))
-      expect(second).toMatchObject({ status: 'pending', taskId: first.taskId })
+      expect(second).toMatchObject({ status: 'pending' })
+      expect(second.taskId).toEqual(expect.any(String))
+      expect(second.taskId).not.toBe(first.taskId)
+      await waitForSuspendedRun(pod.sessionProcessor, keyB)
       expect(pod.lifecycle.get(first.taskId!)).not.toBeNull()
-      expect(pod.agent.getPendingApprovals()).toHaveLength(1)
+      expect(pod.lifecycle.get(second.taskId!)).not.toBeNull()
+      expect(pod.agent.getPendingApprovals()).toHaveLength(2)
       expect(
         db.prepare('SELECT session_key FROM sessions WHERE session_key = ?').get(keyB)
-      ).toBeUndefined()
+      ).toEqual({ session_key: keyB })
 
       vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
         new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied A')
@@ -2148,8 +2163,9 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual({
         authorized: false,
         reason: 'unresolved',
+        noticeReason: 'missing_channel_grant',
       })
-      expect(pod.agent.getPendingApprovals()).toHaveLength(0)
+      expect(pod.agent.getPendingApprovals()).toHaveLength(1)
       expect(pod.lifecycle.get(first.taskId!)).toBeNull()
       expect(
         (
@@ -2158,6 +2174,15 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
           }
         ).state
       ).toBe('ended')
+      // Positive witness: the task of CC B is still alive and waiting.
+      expect(pod.lifecycle.get(second.taskId!)).not.toBeNull()
+      expect(
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(keyB) as {
+            state: string
+          }
+        ).state
+      ).not.toBe('ended')
     } finally {
       await pod.shutdown()
     }
