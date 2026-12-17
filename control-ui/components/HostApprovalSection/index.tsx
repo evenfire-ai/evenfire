@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { RecordList, RecordListRow } from '@clerum/frontend-components'
 import { MODES_CARD_TITLE, MODE_LABELS } from '@components/HostApprovalsTab/constants'
 import { IconAlertTriangle, IconX } from '@components/icons'
 import { Button, Field, SelectInput, TextInput } from '@components/ui'
@@ -478,11 +479,11 @@ function ReadView({ stored, ceiling }: ReadViewProps) {
   const names = Object.keys(tools).sort()
   if (names.length === 0) return <div className="cu-empty">{NO_OVERRIDES_TEXT}</div>
   return (
-    <div>
+    <RecordList>
       {names.map(name => (
         <ReadRow ceiling={ceiling} key={name} name={name} required={tools[name]} />
       ))}
-    </div>
+    </RecordList>
   )
 }
 
@@ -495,11 +496,7 @@ function ReadRow({ name, required, ceiling }: ReadRowProps) {
       : ROW_STATE_LABELS.required
     : ROW_STATE_LABELS.skip
   return (
-    <div
-      className="cu-access-row"
-      data-tool-row={name}
-      data-tool-state={required ? 'required' : 'skip'}
-    >
+    <RecordListRow data-tool-row={name} data-tool-state={required ? 'required' : 'skip'}>
       <span className="cu-host-approval-row__heading">
         <span className="cu-host-approval-row__name">{name}</span>
         {native?.desktopOnly ? <DesktopOnlyChip /> : null}
@@ -508,7 +505,7 @@ function ReadRow({ name, required, ceiling }: ReadRowProps) {
         {label}
         <OverrideMark ceiling={ceiling} name={name} override={required} />
       </span>
-    </div>
+    </RecordListRow>
   )
 }
 
@@ -525,7 +522,7 @@ function EditView({
     .sort()
   return (
     <>
-      <div>
+      <RecordList>
         {NATIVE_TOOLS.map(tool => (
           <EditRow
             ceiling={ceiling}
@@ -536,12 +533,11 @@ function EditView({
             tool={tool}
           />
         ))}
-      </div>
+      </RecordList>
       {customNames.length > 0 ? (
-        <div className="cu-host-approval-section__custom">
+        <RecordList className="cu-host-approval-section__custom">
           {customNames.map(name => (
-            <div
-              className="cu-access-row"
+            <RecordListRow
               data-tool-row={name}
               data-tool-state={draft[name] ? 'required' : 'skip'}
               key={name}
@@ -561,9 +557,9 @@ function EditView({
                   <IconX />
                 </Button>
               </span>
-            </div>
+            </RecordListRow>
           ))}
-        </div>
+        </RecordList>
       ) : null}
       <AddCustomTool customNames={customNames} disabled={saving} onAdd={onAddCustom} />
     </>
@@ -576,7 +572,7 @@ function EditRow({ tool, state, ceiling, disabled, onChange }: EditRowProps) {
     ? 'Default (varies)'
     : `Default (${tool.codeDefault === 'required' ? ROW_STATE_LABELS.required : ROW_STATE_LABELS.skip})`
   return (
-    <div className="cu-access-row" data-tool-row={tool.name} data-tool-state={state}>
+    <RecordListRow data-tool-row={tool.name} data-tool-state={state}>
       <div className="cu-host-approval-row__copy">
         <span className="cu-host-approval-row__heading">
           <label className="cu-host-approval-row__name" htmlFor={id}>
@@ -608,7 +604,7 @@ function EditRow({ tool, state, ceiling, disabled, onChange }: EditRowProps) {
           override={state === 'default' ? undefined : state === 'required'}
         />
       </span>
-    </div>
+    </RecordListRow>
   )
 }
 

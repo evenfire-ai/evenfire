@@ -74,8 +74,6 @@ import { useApprovalToolsSection } from '../HostApprovalSection/hooks'
 import type { HostApprovalSectionProps } from '../HostApprovalSection/types'
 import { MODES_CARD_TITLE, MODE_LABELS } from '../HostApprovalsTab/constants'
 
-const controlUiCss = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8')
-
 type WireAnswer = { status: number; body: unknown }
 
 function readWire(path: string): WireAnswer {
@@ -294,12 +292,25 @@ describe('HostApprovalSection — read view', () => {
     vi.unstubAllGlobals()
   })
 
-  it('keeps approval rows in a horizontal shared layout', () => {
-    const rowRule = controlUiCss.match(/(?:^|\n)\.cu-access-row\s*\{([^}]*)\}/)?.[1] ?? ''
+  it('shows each row as an item of the shared record list, read and edit views (#2007 review AL-3)', () => {
+    renderSection(createSectionFake({ tools: { http_request: false, my_tool: true } }))
 
-    expect(rowRule).toMatch(/display:\s*flex/)
-    expect(rowRule).toMatch(/align-items:\s*center/)
-    expect(rowRule).toMatch(/justify-content:\s*space-between/)
+    const expectRecordListRows = (count: number) => {
+      const rows = Array.from(section().querySelectorAll<HTMLElement>('[data-tool-row]'))
+      expect(rows).toHaveLength(count)
+      for (const row of rows) {
+        expect(row).toHaveAttribute('role', 'listitem')
+        expect(row).toHaveClass('eft-record-list__row')
+        expect(row.parentElement).toHaveAttribute('role', 'list')
+        expect(row.parentElement).toHaveClass('eft-record-list')
+      }
+    }
+    expectRecordListRows(2)
+
+    clickEdit()
+    // Every native row, plus the custom row in its own list.
+    expectRecordListRows(NATIVE_TOOLS.length + 1)
+    expect(within(section()).getAllByRole('list')).toHaveLength(2)
   })
 
   it('lists only the overrides, with Edit', () => {
