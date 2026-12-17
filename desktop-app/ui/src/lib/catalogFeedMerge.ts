@@ -7,7 +7,7 @@ import type {
   CatalogFeedRow,
 } from '@lib/catalogFeedMerge.types'
 import { compareText } from '@lib/compareText'
-import { resolveSessionTitle } from '@lib/resolveSessionTitle'
+import { resolveLegacySessionTitle } from '@lib/legacyResolveSessionTitle'
 import type { CatalogSessionItem } from '../../../src/types'
 
 /**
@@ -95,7 +95,7 @@ function confirmedRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  const { title } = resolveSessionTitle({
+  const { title } = resolveLegacySessionTitle({
     inCache: true,
     // The row's own title may predate a rename still in flight (written by a
     // path that does not know about it), so the pending title is asked for.
@@ -130,7 +130,7 @@ function serverRow(
   // A row the feed does not have yet has no title of its own; a rename still in
   // flight (made from another feed) is the only local title that can win.
   const pendingTitle = options.renameTitle(item.agent, item.chatId)
-  const { title } = resolveSessionTitle({
+  const { title } = resolveLegacySessionTitle({
     inCache: pendingTitle !== null,
     ...(pendingTitle !== null ? { localTitle: pendingTitle } : {}),
     serverTitle: item.title,

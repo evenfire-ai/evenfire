@@ -2,173 +2,126 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import {
   type PendingRename,
-  type ResolveSessionTitleInput,
+  type PendingRenameView,
+  type SettledRename,
   resolveSessionTitle,
 } from '@lib/resolveSessionTitle'
 
-const PLACEHOLDER = 'Remote · abcdefgh'
+/**
+ * T2 of the title resolver. The expected title is the decision table written
+ * out here, never computed by the module.
+ */
 
-describe('resolveSessionTitle — §2.2 decision table (cases A–D)', () => {
-  it('case A: server-only + server title -> server (kills the placeholder)', () => {
-    expect(
-      resolveSessionTitle({
-        inCache: false,
-        serverTitle: 'Deploy the staging cluster',
-        pendingRename: 'none',
-        placeholder: PLACEHOLDER,
-      })
-    ).toEqual({ title: 'Deploy the staging cluster', source: 'server' })
-  })
+const SEED = 0x19a6
+const RUNS = 2000
+const NOW = Date.UTC(2026, 11, 2, 12)
+const PLACEHOLDER = 'Chat k'
 
-  it('case B: server-only + no server title -> placeholder', () => {
-    expect(
-      resolveSessionTitle({
-        inCache: false,
-        pendingRename: 'none',
-        placeholder: PLACEHOLDER,
-      })
-    ).toEqual({ title: PLACEHOLDER, source: 'placeholder' })
-  })
+type Source = 'pending' | 'settled' | 'server' | 'local' | 'placeholder'
 
-  it('case C: cached + server title -> server (A picks up B’s rename)', () => {
-    expect(
-      resolveSessionTitle({
-        inCache: true,
-        localTitle: 'old local name',
-        serverTitle: 'renamed on device B',
-        pendingRename: 'none',
-        placeholder: PLACEHOLDER,
-      })
-    ).toEqual({ title: 'renamed on device B', source: 'server' })
-  })
+/** The table of the resolver, as the spec states it. */
+function tableTitle(input: {
+  serverTitle: string | null
+  serverTitleSeq: number | null
+  localTitle: string | null
+  pending: PendingRenameView | null
+  settled: SettledRename | null
+  indexTitle: string | null
+}): { title: string; source: Source } {
+  const text = (value: string | null | undefined): value is string => !!value
+  if (input.pending && input.pending.state !== 'none' && text(input.pending.title)) {
+    return { title: input.pending.title, source: 'pending' }
+  }
+  if (
+    input.settled &&
+    text(input.settled.title) &&
+    (input.serverTitleSeq === null || input.serverTitleSeq <= input.settled.seq)
+  ) {
+    return { title: input.settled.title, source: 'settled' }
+  }
+  if (text(input.serverTitle)) return { title: input.serverTitle, source: 'server' }
+  const local = input.localTitle !== null ? input.localTitle : input.indexTitle
+  if (text(local)) return { title: local, source: 'local' }
+  return { title: PLACEHOLDER, source: 'placeholder' }
+}
 
-  it('case D: cached + no server title -> local fallback', () => {
-    expect(
-      resolveSessionTitle({
-        inCache: true,
-        localTitle: 'my local name',
-        pendingRename: 'none',
-        placeholder: PLACEHOLDER,
-      })
-    ).toEqual({ title: 'my local name', source: 'local' })
-  })
+// The placeholder text is a possible real title (T-4).
+const titleArb = fc.constantFrom('Old', 'New', 'Other', '', PLACEHOLDER)
+const seqArb = fc.integer({ min: 1, max: 12 })
+const pendingArb = fc.option(
+  fc.record({
+    title: titleArb,
+    state: fc.constantFrom<PendingRename>('in-flight', 'offline', 'none'),
+  }),
+  { nil: null }
+)
+const settledArb = fc.option(fc.record({ seq: seqArb, title: titleArb }), { nil: null })
+const optionalTitle = fc.option(titleArb, { nil: null })
 
-  it('treats an empty/whitespace-stripped server title as absent (falls to local)', () => {
-    expect(
-      resolveSessionTitle({
-        inCache: true,
-        localTitle: 'keep me',
-        serverTitle: '',
-        pendingRename: 'none',
-        placeholder: PLACEHOLDER,
-      })
-    ).toEqual({ title: 'keep me', source: 'local' })
-  })
+const property = <T>(arb: fc.Arbitrary<T>, body: (value: T) => void) =>
+  fc.assert(fc.property(arb, body), { seed: SEED, numRuns: RUNS })
+
+const inputArb = fc.record({
+  serverTitle: optionalTitle,
+  serverTitleSeq: fc.option(seqArb, { nil: null }),
+  localTitle: optionalTitle,
+  pending: pendingArb,
+  settled: settledArb,
+  indexTitle: optionalTitle,
 })
 
-describe('resolveSessionTitle — Fase B branches reachable (cases E/F)', () => {
-  it('a pending local rename wins over the server (in-flight / offline)', () => {
-    for (const pendingRename of ['in-flight', 'offline'] as PendingRename[]) {
-      expect(
-        resolveSessionTitle({
-          inCache: true,
-          localTitle: 'optimistic name',
-          serverTitle: 'stale server name',
-          pendingRename,
-          placeholder: PLACEHOLDER,
-        })
-      ).toEqual({ title: 'optimistic name', source: 'local' })
-    }
-  })
-})
-
-// ── Property-based (pr-discipline T2) ────────────────────────────────────────
-
-const nonEmpty = fc.string({ minLength: 1 }).filter(s => s.length > 0)
-
-const arbInput: fc.Arbitrary<ResolveSessionTitleInput> = fc.record({
-  inCache: fc.boolean(),
-  localTitle: fc.option(fc.string(), { nil: undefined }),
-  serverTitle: fc.option(fc.string(), { nil: undefined }),
-  pendingRename: fc.constantFrom<PendingRename>('none', 'in-flight', 'offline'),
-  placeholder: nonEmpty,
-})
-
-describe('resolveSessionTitle — properties (T2)', () => {
-  it('is deterministic', () => {
-    fc.assert(
-      fc.property(arbInput, input => {
-        expect(resolveSessionTitle(input)).toEqual(resolveSessionTitle(input))
-      })
-    )
+const resolve = (input: {
+  serverTitle: string | null
+  serverTitleSeq: number | null
+  localTitle: string | null
+  pending: PendingRenameView | null
+  settled: SettledRename | null
+  indexTitle: string | null
+}) =>
+  resolveSessionTitle({
+    row: { serverTitle: input.serverTitle, serverTitleSeq: input.serverTitleSeq },
+    localTitle: input.localTitle,
+    pending: input.pending,
+    settled: input.settled,
+    indexTitle: input.indexTitle,
+    placeholder: PLACEHOLDER,
   })
 
-  it('server title (non-empty) + no pending rename => source is server', () => {
-    fc.assert(
-      fc.property(arbInput, nonEmpty, (input, serverTitle) => {
-        const result = resolveSessionTitle({
-          ...input,
-          serverTitle,
-          pendingRename: 'none',
-        })
-        expect(result).toEqual({ title: serverTitle, source: 'server' })
-      })
-    )
+describe('resolveSessionTitle (T2)', () => {
+  it('follows the decision table, with the placeholder only when no source has text (T-4)', () => {
+    property(inputArb, input => {
+      const resolved = resolve(input)
+      expect(resolved).toEqual(tableTitle(input))
+      // A title equal to the placeholder text is still a title.
+      if (resolved.source !== 'placeholder') expect(resolved.title.length).toBeGreaterThan(0)
+    })
   })
 
-  it('no server title + a non-empty local cache => never a placeholder (case D)', () => {
-    fc.assert(
-      fc.property(
-        nonEmpty,
-        nonEmpty,
-        fc.constantFrom<PendingRename>('none', 'offline', 'in-flight'),
-        (localTitle, placeholder, pendingRename) => {
-          const result = resolveSessionTitle({
-            inCache: true,
-            localTitle,
-            serverTitle: undefined,
-            pendingRename,
-            placeholder,
-          })
-          expect(result.source).toBe('local')
-          expect(result.title).toBe(localTitle)
-        }
-      )
-    )
+  it('precedence: a pending rename with text wins; without one, a settled rename no newer page replaced (G)', () => {
+    property(inputArb, input => {
+      const resolved = resolve(input)
+      const { pending, settled } = input
+      if (pending && pending.state !== 'none' && pending.title) {
+        expect(resolved).toEqual({ title: pending.title, source: 'pending' })
+        return
+      }
+      if (
+        settled?.title &&
+        (input.serverTitleSeq === null || input.serverTitleSeq <= settled.seq)
+      ) {
+        expect(resolved).toEqual({ title: settled.title, source: 'settled' })
+      }
+    })
   })
 
-  it('server-only + no server title => placeholder (case B)', () => {
-    fc.assert(
-      fc.property(
-        nonEmpty,
-        fc.constantFrom<PendingRename>('none', 'offline', 'in-flight'),
-        (placeholder, pendingRename) => {
-          const result = resolveSessionTitle({
-            inCache: false,
-            serverTitle: undefined,
-            pendingRename,
-            placeholder,
-          })
-          expect(result).toEqual({ title: placeholder, source: 'placeholder' })
-        }
-      )
-    )
-  })
-
-  it('is idempotent: feeding the resolved title back as the local cache is stable', () => {
-    fc.assert(
-      fc.property(arbInput, input => {
-        const first = resolveSessionTitle(input)
-        // Model the catalog merge applied twice: the resolved chat is now cached
-        // with the resolved title, while the server input and the pending state
-        // are unchanged. Re-resolving must not drift the shown title.
-        const second = resolveSessionTitle({
-          ...input,
-          inCache: true,
-          localTitle: first.title,
-        })
-        expect(second.title).toBe(first.title)
-      })
-    )
+  it('the server title beats the local and index titles, and the local title beats the index (A/C before D)', () => {
+    property(inputArb, input => {
+      const resolved = resolve({ ...input, pending: null, settled: null })
+      if (input.serverTitle) {
+        expect(resolved).toEqual({ title: input.serverTitle, source: 'server' })
+      } else if (input.localTitle !== null && input.localTitle !== '') {
+        expect(resolved).toEqual({ title: input.localTitle, source: 'local' })
+      }
+    })
   })
 })

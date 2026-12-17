@@ -18,7 +18,7 @@ import {
   mergeCatalogFeedPage,
 } from '@lib/catalogFeedMerge'
 import type { CatalogFeedRow } from '@lib/catalogFeedMerge.types'
-import { resolveSessionTitle } from '@lib/resolveSessionTitle'
+import { resolveLegacySessionTitle } from '@lib/legacyResolveSessionTitle'
 import { CATALOG_HIDE_BATCH_MAX } from '../../../../src/sessionCatalogLimits'
 import type {
   CatalogSessionItem,
@@ -1136,7 +1136,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     title: string,
     entry: { updatedAt: string; messageCount: number }
   ): Partial<CatalogFeedRow> => {
-    const resolved = resolveSessionTitle({
+    const resolved = resolveLegacySessionTitle({
       inCache: true,
       localTitle: title,
       serverTitle: row.title,
