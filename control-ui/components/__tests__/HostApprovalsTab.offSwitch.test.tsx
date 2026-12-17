@@ -595,7 +595,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
         manualMessage({ already: false, skip: 'custom_lookup, http_request' }),
       ])
       // Linked: the Skip tools to the per-tool section, what keeps running to
-      // the how-to's kill-switch section.
+      // the how-to's Set to Manual now section, which lists it in full.
       const result = offSwitchResult() as HTMLElement
       expect(within(result).getByRole('link', { name: 'tools set to Skip' })).toHaveAttribute(
         'href',
@@ -604,7 +604,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       expect(document.getElementById(PER_TOOL_ANCHOR)).toContainElement(perToolSection())
       expect(
         within(result).getByRole('link', { name: 'Still running without a card' })
-      ).toHaveAttribute('href', `${HOW_TO}#kill-switch`)
+      ).toHaveAttribute('href', `${HOW_TO}#set-to-manual-now`)
       tab.unmount()
     })
 

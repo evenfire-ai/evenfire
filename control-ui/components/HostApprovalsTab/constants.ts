@@ -409,8 +409,11 @@ const APPROVALS_HOW_TO_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/configure-approvals.md'
 /** "How approvals work": the how-to's Approval modes section, which sets each of them on the Host. */
 export const HOW_TO_CHANGE_URL = `${APPROVALS_HOW_TO_URL}#approval-modes`
-/** The how-to's kill-switch section, which says what the switch does not stop. */
-export const KILL_SWITCH_HOW_TO_URL = `${APPROVALS_HOW_TO_URL}#kill-switch`
+/**
+ * "Still running without a card": the how-to's Set to Manual now section,
+ * whose "What it does not stop" lists each item the message names, in full.
+ */
+export const STILL_RUNNING_HOW_TO_URL = `${APPROVALS_HOW_TO_URL}#set-to-manual-now`
 /** "How to find these IDs", beside the card's listed people: the how-to's section on the policy. */
 export const HOW_TO_FIND_IDS_URL = `${APPROVALS_HOW_TO_URL}#approver-policy`
 

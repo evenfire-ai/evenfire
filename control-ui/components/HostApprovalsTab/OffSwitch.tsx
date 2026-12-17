@@ -19,7 +19,6 @@ import {
   CREATED_BLOCK_TEXT,
   HOW_TO_CHANGE_LABEL,
   HOW_TO_CHANGE_URL,
-  KILL_SWITCH_HOW_TO_URL,
   MANUAL_SAVED_TEXT,
   NEVER_ASK_LISTED_BELOW_TEXT,
   NO_EFFECT_WHEN_OFF_TEXT,
@@ -28,6 +27,7 @@ import {
   SETTING_MANUAL_LABEL,
   SET_MANUAL_LABEL,
   SKIP_TOOLS_TEXT,
+  STILL_RUNNING_HOW_TO_URL,
   STILL_RUNNING_TEXT,
   offSwitchCommandLines,
   offSwitchFailedText,
@@ -57,7 +57,7 @@ function SavedMessage({ outcome }: SavedResultProps) {
   return (
     <p>
       {`${lead} `}
-      <a className="cu-link" href={KILL_SWITCH_HOW_TO_URL} rel="noreferrer" target="_blank">
+      <a className="cu-link" href={STILL_RUNNING_HOW_TO_URL} rel="noreferrer" target="_blank">
         {STILL_RUNNING_TEXT}
       </a>
       {': '}
