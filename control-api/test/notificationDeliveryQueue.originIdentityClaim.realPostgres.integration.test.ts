@@ -8,6 +8,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import {
   enqueueApprovalRequestedNotification,
@@ -338,6 +339,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
   }) {
     return claimNotificationDeliveries({
       medium: 'slack',
+      adapter: slackChannelMediumAdapter,
       communicationChannelRef: input.ref,
       providerWorkspaceId: input.workspaceId,
       hostRef: input.hostRef,
@@ -1125,6 +1127,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     await expect(
       claimNotificationDeliveries({
         medium: 'slack',
+        adapter: slackChannelMediumAdapter,
         providerWorkspaceId: s.workspaceId,
         providerChannelIds: [s.channelId],
         hostRef: s.hostRef,

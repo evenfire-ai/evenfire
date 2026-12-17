@@ -472,13 +472,19 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
         withTransaction: <T>(work: (client: PoolClient) => Promise<T>) =>
           withDatabaseTransaction(databasePool, work),
       }))
-      const [{ config }, { enqueuePluginWorkloadSdkNotification }, queue, terminal] =
-        await Promise.all([
-          import('../src/config.js'),
-          import('../src/services/notificationEmitter.js'),
-          import('../src/services/notificationDeliveryQueueService.js'),
-          import('../src/services/notificationDeliveryTerminalService.js'),
-        ])
+      const [
+        { config },
+        { enqueuePluginWorkloadSdkNotification },
+        queue,
+        terminal,
+        { externalChannelMediumAdapterFor },
+      ] = await Promise.all([
+        import('../src/config.js'),
+        import('../src/services/notificationEmitter.js'),
+        import('../src/services/notificationDeliveryQueueService.js'),
+        import('../src/services/notificationDeliveryTerminalService.js'),
+        import('../src/services/externalChannelMediumAdapters.js'),
+      ])
       const db = databasePool as unknown as import('../src/db.js').DbClient
       const previousDesktopFirst = config.notificationsDesktopFirstEnabled
       // With desktop-first off a plugin delivery is claimable at once.
@@ -559,6 +565,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           const claimed = await queue.claimNotificationDeliveries({
             medium: claimMedium,
             hostRef: HOST,
+            adapter: externalChannelMediumAdapterFor(claimMedium),
             providerChannelIds: claimMedium === 'slack' ? [] : [claimAccount.providerChannelId],
             providerWorkspaceId: claimAccount.providerWorkspaceId ?? undefined,
             communicationChannelRef: claimAccount.communicationChannelRef ?? undefined,
@@ -593,6 +600,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           providerWorkspaceId: account.providerWorkspaceId,
           hostRef: HOST,
           ownsCommunicationChannel,
+          adapter: externalChannelMediumAdapterFor(account.medium),
         })
         const newAck = (id: string, account: Account) =>
           terminal.acknowledgeNotificationDelivery(terminalValues(id, account), db)

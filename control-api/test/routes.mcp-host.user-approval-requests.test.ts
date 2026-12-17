@@ -2561,6 +2561,7 @@ describe('User Approval Request Routes', () => {
         communicationChannelRef: null,
         hostRef: SANDBOX_CALLER,
         limit: '10',
+        adapter: null,
       })
       expect(getResourceSpy).not.toHaveBeenCalled()
     })
@@ -2603,6 +2604,7 @@ describe('User Approval Request Routes', () => {
           providerWorkspaceId: null,
           hostRef: SANDBOX_CALLER,
           ownsCommunicationChannel: expect.any(Function),
+          adapter: null,
         }
       )
       expect(notificationDeliveryQueueService.failNotificationDelivery).toHaveBeenCalledWith({
@@ -2613,6 +2615,7 @@ describe('User Approval Request Routes', () => {
         providerWorkspaceId: null,
         hostRef: SANDBOX_CALLER,
         ownsCommunicationChannel: expect.any(Function),
+        adapter: null,
       })
     })
   })
