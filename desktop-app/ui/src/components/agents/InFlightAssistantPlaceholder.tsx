@@ -38,6 +38,11 @@ interface Props {
     inputPreview?: ApprovalInputPreview
     shellCard?: ShellCardDescriptor
   }
+  /**
+   * Request a local approve/deny already closed. A tracker that still says
+   * suspended for this id is stale; the placeholder must not offer the buttons.
+   */
+  settledApprovalRequestId?: string
   agentContextByName?: AccessCatalog['agentContextByName']
 }
 
@@ -55,6 +60,7 @@ export function InFlightAssistantPlaceholder({
   onCancelTask,
   decideApproval,
   pendingApproval,
+  settledApprovalRequestId,
   agentContextByName,
 }: Props) {
   const tracker = useAgentTaskTracker()
@@ -80,18 +86,26 @@ export function InFlightAssistantPlaceholder({
   if (localMessageIds.has(state.userMessageId)) return null
 
   // Tracker-held approval wins; else the FSM optimistic paint (§8-R2).
-  const si = progress.suspendedInfo ?? pendingApproval
+  // A settled request id means this gate was already approved or denied. The
+  // tracker can still be suspended when its terminal event was dropped, and
+  // every view of the conversation must stop offering the buttons.
+  const candidate = progress.suspendedInfo ?? pendingApproval
+  const settled =
+    Boolean(settledApprovalRequestId) && candidate?.requestId === settledApprovalRequestId
+  const si = settled ? undefined : candidate
   const taskId = state.taskId
+  const displayedProgress =
+    settled && progress.status === 'suspended'
+      ? { ...progress, status: 'active' as const, suspendedInfo: undefined }
+      : si && !progress.suspendedInfo
+        ? { ...progress, status: 'suspended' as const, suspendedInfo: si }
+        : progress
 
   return (
     <section className="chat-group assistant" data-task-id={taskId}>
       <div className="chat-bubble assistant chat-message--in-flight">
         <ProgressStepper
-          progress={
-            si && !progress.suspendedInfo
-              ? { ...progress, status: 'suspended', suspendedInfo: si }
-              : progress
-          }
+          progress={displayedProgress}
           hostRef={agentRef}
           onApprove={
             si

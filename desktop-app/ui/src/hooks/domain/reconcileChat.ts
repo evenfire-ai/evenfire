@@ -70,7 +70,13 @@ export interface ReconcileChatDeps {
      * `attach`/dispatch, or a `reset()` (logout / team-switch) mid-await would
      * resurrect a stream in a torn-down session (R-F13 / spec §4.5-3).
      */
-    stillRelevant: () => boolean
+    stillRelevant: () => boolean,
+    /**
+     * `approvalConfirmSeq` captured when this fetch started. The idle/live
+     * snapshot carries it so a read that began before the host confirmed an
+     * approve or deny cannot settle the running phase.
+     */
+    approvalConfirmSeq: number
   ) => Promise<ReconcileOutcome>
   /**
    * Server reports `idle`: seed the snapshot, merge turns (replace-never-append),
@@ -83,7 +89,9 @@ export interface ReconcileChatDeps {
     snapshotEpoch: number,
     taskIdHint: string | undefined,
     /** Same post-await teardown guard as `attachLiveTask` (see there). */
-    stillRelevant: () => boolean
+    stillRelevant: () => boolean,
+    /** Same confirmation anchor as `attachLiveTask` (see there). */
+    approvalConfirmSeq: number
   ) => Promise<ReconcileOutcome>
   /** Hide protected data after an explicit authorization rejection. */
   revokeAccess: (chatKey: string) => void
@@ -205,6 +213,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     // R2 anchor: the epoch at the START of the fetch, so a snapshot that a newer
     // local SEND_STARTED superseded is dropped by the reducer.
     const snapshotEpoch = deps.fsm.getState(chatKey)?.epoch ?? 0
+    const approvalConfirmSeq = deps.fsm.getState(chatKey)?.approvalConfirmSeq ?? 0
     // Same anchor for the approval mode: taken before the fetch, not when the
     // branch runs, so a mode write that completes in between wins (R6-MJ2).
     const approvalReadEpoch = hostApprovalModeEpoch(agentRef, chatId)
@@ -223,14 +232,22 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       const serverLive =
         (resp.state === 'processing' || resp.state === 'awaiting_approval') && !!resp.activeTaskId
       outcome = serverLive
-        ? await deps.attachLiveTask(chatKey, resp, snapshotEpoch, approvalReadEpoch, stillRelevant)
+        ? await deps.attachLiveTask(
+            chatKey,
+            resp,
+            snapshotEpoch,
+            approvalReadEpoch,
+            stillRelevant,
+            approvalConfirmSeq
+          )
         : await deps.settleIdle(
             chatKey,
             resp,
             snapshotEpoch,
             // Prefer a hint a coalesced caller merged in (M6) over this run's own.
             inFlightHint.get(chatKey) ?? args.taskIdHint,
-            stillRelevant
+            stillRelevant,
+            approvalConfirmSeq
           )
       return outcome
     } catch (err) {

@@ -661,6 +661,10 @@ export function useAppController() {
             // in-app bell on a NON-active chat (which previously did nothing until
             // the chat was reopened). `taskId` drives the idle durable fallback
             // (GAP-H1). Single-flight + backoff live in the gate.
+            // A reconcile that started on the click captured the pre-confirmation
+            // sequence. Supersede it so this follow-up fetch starts after the
+            // host confirmation and can settle the running badge.
+            if (chat.reconcileChat.isInFlight(chatKey)) chat.reconcileChat.supersede(chatKey)
             void chat.reconcileChat(chatKey, { reason, taskIdHint: taskId })
           },
           resolveApprovalNotification: notif.resolveApprovalNotification,

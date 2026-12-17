@@ -76,7 +76,8 @@ describe('reconcileChat — precedence branches', () => {
       expect.anything(),
       expect.any(Number),
       'task-3',
-      expect.any(Function)
+      expect.any(Function),
+      expect.any(Number)
     )
     expect(deps.telemetry).toHaveBeenCalledWith('stream_recovery', {
       reason: 'approval_decided',
@@ -265,7 +266,8 @@ describe('reconcileChat — single-flight', () => {
       expect.objectContaining({ totalTurns: 2 }),
       expect.any(Number),
       undefined,
-      expect.any(Function)
+      expect.any(Function),
+      expect.any(Number)
     )
   })
 
@@ -364,7 +366,8 @@ describe('reconcileChat — single-flight', () => {
       expect.anything(),
       expect.any(Number),
       'task-7',
-      expect.any(Function)
+      expect.any(Function),
+      expect.any(Number)
     )
   })
 

@@ -81,6 +81,11 @@ describe('decideApproval — happy path (5 steps)', () => {
     expect(await decideApproval(deps, target)).toBe('ok')
 
     expect(deps.fsm.getState(chatKey)?.phase).toBe('processing')
+    expect(deps.fsm.getState(chatKey)?.settledApproval).toEqual({
+      requestId: 'req-1',
+      outcome: 'approve',
+      confirmed: true,
+    })
     expect(deps.approve).toHaveBeenCalledWith(target)
     expect(deps.resolveApprovalNotification).toHaveBeenCalledWith({
       agentName: 'agent-a',
@@ -104,6 +109,27 @@ describe('decideApproval — guard (step 1)', () => {
     expect(await decideApproval(deps, target)).toBe('not_awaiting')
     expect(deps.approve).not.toHaveBeenCalled()
     expect(deps.pushToast).toHaveBeenCalledWith('That request was already handled.', 'info')
+  })
+
+  it('a second approve or deny of a settled request does not call the RPC again', async () => {
+    const deps = buildDeps()
+    seedAwaiting(deps)
+    expect(await decideApproval(deps, { ...target, decision: 'deny' })).toBe('ok')
+    deps.fsm.dispatch(chatKey, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: deps.fsm.getState(chatKey)?.epoch ?? 0,
+      approvalConfirmSeq: deps.fsm.getState(chatKey)?.approvalConfirmSeq,
+    })
+    expect(deps.fsm.getState(chatKey)?.phase).toBe('idle')
+    deps.deny.mockClear()
+    deps.approve.mockClear()
+    expect(await decideApproval(deps, { ...target, decision: 'deny' })).toBe('not_awaiting')
+    expect(await decideApproval(deps, target)).toBe('not_awaiting')
+    expect(deps.deny).not.toHaveBeenCalled()
+    expect(deps.approve).not.toHaveBeenCalled()
+    expect(deps.fsm.getState(chatKey)?.phase).toBe('idle')
+    expect(deps.fsm.getState(chatKey)?.pendingApproval).toBeUndefined()
   })
 
   it('skips the guard AND the optimistic dispatch when the chatKey has no entry (bell)', async () => {
@@ -145,6 +171,28 @@ describe('decideApproval — failure (step 5)', () => {
       'Failed to approve request: Agent not initialized',
       'error'
     )
+  })
+
+  it('a failed deny restores the card and does not confirm the decision', async () => {
+    const deps = buildDeps({
+      deny: vi.fn(async () => {
+        throw new Error('fetch failed')
+      }),
+    })
+    seedAwaiting(deps)
+    expect(await decideApproval(deps, { ...target, decision: 'deny' })).toBe('failed')
+    const restored = deps.fsm.getState(chatKey)
+    expect(restored?.phase).toBe('awaiting_approval')
+    expect(restored?.settledApproval).toBeUndefined()
+    expect(restored?.pendingApproval?.requestId).toBe('req-1')
+    deps.fsm.dispatch(chatKey, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: restored?.epoch ?? 0,
+      approvalConfirmSeq: restored?.approvalConfirmSeq,
+    })
+    expect(deps.fsm.getState(chatKey)?.phase).toBe('awaiting_approval')
+    expect(deps.fsm.getState(chatKey)?.pendingApproval?.requestId).toBe('req-1')
   })
 
   it('5b thrown error (network/HTTP): revert + reconcile + error toast', async () => {

@@ -474,7 +474,12 @@ export function ProgressStepper({
         setDeciding(current => (current?.requestId === requestId ? null : current))
       // The executor runs `handler` synchronously; a sync throw becomes a rejection.
       void new Promise(resolve => resolve(handler())).then(outcome => {
-        if (outcome === 'failed') release()
+        // A failure can be retried. A decision the session already settled
+        // (`not_awaiting`, `already_decided`) must not leave the button stuck
+        // on "Denying..." when this card is still mounted; clicking again is a
+        // no-op. A void handler keeps the latch, matching the previous contract.
+        if (outcome === 'failed' || outcome === 'not_awaiting' || outcome === 'already_decided')
+          release()
       }, release)
     }
     return (
