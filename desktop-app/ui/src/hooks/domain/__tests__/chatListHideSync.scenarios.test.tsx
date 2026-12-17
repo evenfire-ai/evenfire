@@ -318,7 +318,7 @@ describe('the hide sync', () => {
     await waitFor(() => expect(latestIds(view)).toEqual(['keep']))
   })
 
-  it('1900-R1-L3: a team switch of the same user keeps the 429 window; the hide goes out once it ends', async () => {
+  it('a team switch of the same user keeps the 429 window; the hide goes out once it ends', async () => {
     await deletedBeforeMount('x')
     clerum.catalogServer.failNextHides(await hideRateLimited('60'))
     const view = renderController(BASE)
@@ -340,7 +340,7 @@ describe('the hide sync', () => {
     expect(clerum.catalogServer.hideCalls).toHaveLength(2)
   })
 
-  it("1900-R1-L3: a user switch drops the previous user's 429 window; the next user's hide goes out at once", async () => {
+  it("a user switch drops the previous user's 429 window; the next user's hide goes out at once", async () => {
     await deletedBeforeMount('x')
     clerum.catalogServer.failNextHides(await hideRateLimited('60'))
     const view = renderController(BASE)

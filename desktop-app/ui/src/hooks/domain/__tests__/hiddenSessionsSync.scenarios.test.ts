@@ -404,7 +404,7 @@ describe('migration', () => {
     await vi.waitFor(() => expect(clerum.catalogServer.hiddenKeys()).toHaveLength(150))
   })
 
-  it('1900-R1-L5: hides over the hidden limit are reported once their batch is acknowledged, even when a later batch fails', async () => {
+  it('hides over the hidden limit are reported once their batch is acknowledged, even when a later batch fails', async () => {
     clerum.bindIdentity(USER_A)
     for (let n = 0; n < 150; n += 1) await deleteLocally(USER_A, `c-${n}`)
     clerum.catalogServer.setHiddenLimit(90)

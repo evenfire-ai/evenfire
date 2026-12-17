@@ -756,7 +756,7 @@ describe('All sessions labels and agent filter', () => {
     )
   })
 
-  it('1874-R3-M3: a session past the sidebar preview shows its state badge in the table, described on the row without changing its name', async () => {
+  it('a session past the sidebar preview shows its state badge in the table, described on the row without changing its name', async () => {
     const bridge = installShellBridge()
     addOlderChatsOfA()
     // Two sessions older than every session the sidebar previews, served only
@@ -805,7 +805,7 @@ describe('All sessions labels and agent filter', () => {
     }
 
     expectState(
-      '1874-R3-M3 badges past the preview',
+      'state badges past the sidebar preview',
       {
         running: shown(B, 'chat-b-running'),
         idle: shown(B, 'chat-b-idle'),

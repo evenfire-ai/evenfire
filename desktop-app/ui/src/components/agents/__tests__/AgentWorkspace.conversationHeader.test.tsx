@@ -257,7 +257,7 @@ describe('AgentWorkspace chat — conversation header', () => {
     expect(navMock.handleSelectChatAgent).toHaveBeenCalledWith('alpha', { selectLatest: false })
   })
 
-  it('shows the title of the cross-agent list when both lists describe the conversation, as the sidebar does (A3-164)', () => {
+  it('shows the title of the cross-agent list when both lists describe the conversation, as the sidebar does', () => {
     chatMock.chatList = [listedEntry('chat-1', 'From the chat list')]
     chatMock.latestChatSessions = [
       { ...listedEntry('chat-1', 'From the latest sessions'), agentRef: 'alpha' },

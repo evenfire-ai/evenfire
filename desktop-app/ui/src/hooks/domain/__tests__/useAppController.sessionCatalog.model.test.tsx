@@ -193,7 +193,7 @@ const probe = vi.hoisted(() => ({
   onReset: null as null | (() => void),
 }))
 
-/** Runs of the #1651 allocator, read by K6. */
+/** Runs of the label allocator (`agentDisplayLabels`), read by K6. */
 const allocator = vi.hoisted(() => ({ agents: 0, sessions: 0 }))
 vi.mock('@lib/agentDisplayLabels', async importOriginal => {
   const mod = await importOriginal<typeof import('@lib/agentDisplayLabels')>()
@@ -626,7 +626,7 @@ type Real = {
   hideLimitedKeys: Set<string>
   /**
    * Chats created here whose delete started while no server turn of theirs was
-   * known (A3-235): the delete still sends their hide.
+   * known: the delete still sends their hide.
    */
   deletedUnacknowledged: Set<string>
   /** Chats a `SendFirst` created here, whatever its outcome. */
@@ -2473,7 +2473,7 @@ async function deleteRow(real: Real, row: { agentRef: string; id: string }, afte
 }
 
 /**
- * E5 on a chat created here that no server turn proved (A3-235): its first
+ * E5 on a chat created here that no server turn proved: its first
  * send failed, was withdrawn, or was answered and not listed yet. The delete
  * still sends its hide; the catalog takes a key it never listed, and the chat
  * never shows again (S2, L3).
@@ -2510,9 +2510,9 @@ class DeleteLocalChat extends Step {
 }
 
 /**
- * A3-235 with the catalog behind: a chat answered at once (the server has it,
- * nothing stored says so) is deleted here while the hide POST fails, and only
- * then the catalog lists it. Its tombstone keeps it out of every list (S2)
+ * The same unproved delete with the catalog behind: a chat answered at once
+ * (the server has it, nothing stored says so) is deleted here while the hide
+ * POST fails, and only then the catalog lists it. Its tombstone keeps it out of every list (S2)
  * until the retried hide lands (L3).
  */
 class ListAfterLocalDelete extends Step {
@@ -4425,7 +4425,7 @@ describe('session lists — reference model (F4d2)', () => {
     }
   }, 600_000)
 
-  // A3-235: a chat the server never took, deleted here. Its hide still goes
+  // A chat the server never took, deleted here. Its hide still goes
   // out (also again after a failed POST) and the catalog takes the unknown key;
   // the chat never shows again, across restarts and team switches (S2, L3).
   it('hides and keeps out a chat deleted here before the server took it', async () => {

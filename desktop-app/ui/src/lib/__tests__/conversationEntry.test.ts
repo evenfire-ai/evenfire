@@ -39,7 +39,7 @@ describe('findConversationEntry', () => {
     expect(findConversationEntry(sessionUnion([], [[open]]), 'alpha', 'chat-1')).toBe(open)
   })
 
-  it('takes the row of `all` for a chat both feeds list (A3-164)', () => {
+  it('takes the row of `all` for a chat both feeds list', () => {
     const fromAll = entry('alpha', 'chat-1', 'Bar')
     const fromAgent = entry('alpha', 'chat-1', 'Foo')
 

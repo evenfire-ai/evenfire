@@ -73,9 +73,9 @@ describe('a confirmed rename over a page requested before the 200 (S-19-3a)', ()
   })
 })
 
-// In #1900 the union prefers the row of `all`, so a stale page of `all` reached
-// the header, the agent list's union entry and the All sessions table (19-18).
-describe('a confirmed rename in the All sessions table and the header (S-19-3a, 19-18)', () => {
+// The union prefers the row of `all`, so a stale page of `all` would reach the
+// header, the agent list's union entry and the All sessions table at once.
+describe('a confirmed rename in the All sessions table and the header', () => {
   it('patch first: a page of `all` sent before the 200 does not bring the old title back', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'k', T, { title: 'Old' })])
     clerum.catalogServer.holdCalls(true)

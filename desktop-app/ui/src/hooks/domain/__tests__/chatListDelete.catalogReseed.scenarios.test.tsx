@@ -254,17 +254,17 @@ describe('1899-R3-L3: the catalog does not re-seed a deleted chat (C18-3)', () =
 })
 
 /**
- * The same delete with surfaces #1900 adds: the All sessions table's own feed
+ * The same delete with the hide tab's surfaces: the All sessions table's own feed
  * and a team switch, each landing inside the held `chat:delete`.
  */
-describe('1900-R3-L2: neither the sessions table nor a new team re-seeds a deleted chat (C18-3)', () => {
+describe('neither the sessions table nor a new team re-seeds a deleted chat', () => {
   const OTHER = 'agent-b'
 
   it.each([
     { filter: AGENT, feed: `agent ${AGENT}` },
     { filter: null, feed: 'all' },
   ] as const)(
-    'S-18-g4: the table feed ($feed) mounted inside the delete re-seeds nothing',
+    'the table feed ($feed) mounted inside the delete re-seeds nothing',
     async ({ filter }) => {
       clerum.catalogServer.setRows([
         connectRow(),
@@ -311,7 +311,7 @@ describe('1900-R3-L2: neither the sessions table nor a new team re-seeds a delet
     }
   )
 
-  it('S-18-g5: a team switch inside the delete leaves no entry in the new scope', async () => {
+  it('a team switch inside the delete leaves no entry in the new scope', async () => {
     clerum.catalogServer.setRows([connectRow()])
     await boot()
     await waitFor(() => expect(badge()).toBe('awaiting_approval'), SLOW)

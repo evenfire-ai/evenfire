@@ -295,7 +295,7 @@ describe('S-143 [comp] · Retry gives the open chat its re-rejoin quota back (A3
   })
 })
 
-// ─── All sessions table over its own feed (C10) and one presentation (C11) ──
+// ─── All sessions table over its own feed, and one presentation per chat ────
 
 /**
  * The table's viewport: it shows `rows` rows from `scrollTop`, and the sentinel
@@ -526,7 +526,7 @@ async function holdHost(bridge: Bridge, agentRef: string, chatId: string) {
   expect(recorder.vm?.isHostAccessBlocked(agentRef), `${agentRef} held`).toBe(true)
 }
 
-describe('All sessions table (C10) [comp]', () => {
+describe('All sessions table [comp]', () => {
   it('S-8: the table pages its agent filter from that agent’s own feed, to the last session, without reading `all`', async () => {
     const bridge = installShellBridge()
     installViewport(20)
@@ -604,7 +604,7 @@ describe('All sessions table (C10) [comp]', () => {
     }
   }
 
-  it('1900-R3-L3: a scroll to the end pages once; a tail slower than a frame adds at most one page before the observer reports', async () => {
+  it('a scroll to the end pages once; a tail slower than a frame adds at most one page before the observer reports', async () => {
     const paged = await scrollOnceWithLateObserver(40)
     expect(paged.afterScroll).toBeGreaterThanOrEqual(1)
     expect(paged.afterScroll, 'the page asked for, and at most one more').toBeLessThanOrEqual(2)
@@ -612,7 +612,7 @@ describe('All sessions table (C10) [comp]', () => {
     expect(paged.rows).toBe(CATALOG_PAGE_LIMIT * (1 + paged.afterScroll))
   })
 
-  it('1900-R3-L3: tails that answer within a frame page on only until the observer reports, then stop', async () => {
+  it('tails that answer within a frame page on only until the observer reports, then stop', async () => {
     const paged = await scrollOnceWithLateObserver(0)
     expect(paged.afterScroll).toBeGreaterThanOrEqual(1)
     expect(paged.settled, 'nothing more once the sentinel is reported off screen').toBe(
@@ -622,7 +622,7 @@ describe('All sessions table (C10) [comp]', () => {
     expect(paged.rows).toBe(CATALOG_PAGE_LIMIT * (1 + paged.afterScroll))
   })
 
-  it('1874-R3-L2: session 51 of an agent, past the first page, is reached by scrolling the table and opens with its transcript', async () => {
+  it('session 51 of an agent, past the first page, is reached by scrolling the table and opens with its transcript', async () => {
     const bridge = installShellBridge()
     installViewport(20)
     const rowsOfA = sessionsOf(A, 'a', 80, DEC_1)
@@ -785,7 +785,7 @@ describe('All sessions table (C10) [comp]', () => {
     await settleTable()
   }
 
-  it('S-9c/S-31c (own 429, A3-197): the table’s first head, held and then rate-limited, shows loading, never empty, and goes out again when the window ends', async () => {
+  it('S-9c/S-31c (own 429): the table’s first head, held and then rate-limited, shows loading, never empty, and goes out again when the window ends', async () => {
     const bridge = installShellBridge()
     installViewport(20)
     const { server, faults, held } = bootWithoutLocalRowsOfB(bridge)
@@ -804,7 +804,7 @@ describe('All sessions table (C10) [comp]', () => {
     expect(tableRows()).toEqual(keysOf(inServerOrder(server.rows().filter(r => r.hostRef === B))))
   }, 30_000)
 
-  it('S-9c/S-31c (another feed’s window, A3-197): a table opened inside a Retry-After window shows loading, then its head goes out when the window ends', async () => {
+  it('S-9c/S-31c (another feed’s window): a table opened inside a Retry-After window shows loading, then its head goes out when the window ends', async () => {
     const bridge = installShellBridge()
     installViewport(20)
     const { server, faults } = bootWithoutLocalRowsOfB(bridge)
@@ -838,7 +838,7 @@ describe('All sessions table (C10) [comp]', () => {
   })
   const firstHeadFailedShown = { loading: false, empty: false, failure: true }
 
-  it('A3-198: a focus kept through a window does not skip the back-off of a first head that failed; the table offers Retry, which loads the agent’s sessions', async () => {
+  it('a focus kept through a window does not skip the back-off of a first head that failed; the table offers Retry, which loads the agent’s sessions', async () => {
     const bridge = installShellBridge()
     installViewport(20)
     const { server, faults, held } = bootWithoutLocalRowsOfB(bridge)
@@ -879,7 +879,7 @@ describe('All sessions table (C10) [comp]', () => {
     expect(failedMoreRow()).toBeNull()
   }, 30_000)
 
-  it('A3-198 (local rows): a first head that failed under the agent’s local sessions says the sessions did not load, not that more did not', async () => {
+  it('with local rows: a first head that failed under the agent’s local sessions says the sessions did not load, not that more did not', async () => {
     const bridge = installShellBridge()
     installViewport(20)
     const { server, faults } = serveCatalog(bridge, [
@@ -927,7 +927,7 @@ describe('Sidebar over the paged `all` feed (L4) [comp]', () => {
   })
 })
 
-describe('All sessions presentation and agent selector (C10, C11) [comp]', () => {
+describe('All sessions presentation and agent selector [comp]', () => {
   it('S-161: the selector offers every agent of the access list, also one with no session in the loaded pages, and its filter pages its feed', async () => {
     const bridge = installShellBridge()
     installViewport(20)
@@ -990,7 +990,7 @@ describe('All sessions presentation and agent selector (C10, C11) [comp]', () =>
     expect(tableRowButton(A, 'a-plan').getAttribute('aria-label')).toBe(label)
   })
 
-  it('1900-R1-M2: filtering the table by an agent does not rename a row of `all` in the sidebar; the table-only row sharing its title is the one told apart', async () => {
+  it('filtering the table by an agent does not rename a row of `all` in the sidebar; the table-only row sharing its title is the one told apart', async () => {
     const bridge = installShellBridge()
     installViewport(20)
     // `all`'s first page is all A: B's sessions, one titled like A's newest,
@@ -1067,7 +1067,7 @@ describe('All sessions presentation and agent selector (C10, C11) [comp]', () =>
   })
 })
 
-describe('All sessions table — chains, holds and retries (C10) [comp]', () => {
+describe('All sessions table — chains, holds and retries [comp]', () => {
   const tailsOf = (bridge: Bridge, feed: string) =>
     catalogCalls(bridge).filter(call => call.feed === feed && call.tail).length
   const headsOf = (bridge: Bridge, feed: string) =>
@@ -1219,7 +1219,7 @@ describe('All sessions table — chains, holds and retries (C10) [comp]', () => 
   })
 })
 
-describe('One title per chat across surfaces (C11) [comp]', () => {
+describe('One title per chat across surfaces [comp]', () => {
   it('S-157: a chat renamed elsewhere that only its agent’s feed has seen keeps the title of `all` in the sidebar, the table, the header and the rename editor', async () => {
     const bridge = installShellBridge()
     installViewport(20)

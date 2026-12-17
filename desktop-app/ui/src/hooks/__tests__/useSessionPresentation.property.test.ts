@@ -6,9 +6,9 @@ import { sessionUnion } from '@lib/sessionUnion'
 import { presentAgents, presentSessions } from '../useSessionPresentation'
 
 /**
- * Properties of the input of `useSessionPresentation` (spec 38 `05` C11, M11
- * and M13): the session union of the mounted feeds, built by the controller's
- * producer (`sessionUnion`), through the real allocator of #1651. Feeds share
+ * Properties of the input of `useSessionPresentation` (M11 and M13 below):
+ * the session union of the mounted feeds, built by the controller's producer
+ * (`sessionUnion`), through the real label allocator. Feeds share
  * keys with different titles, titles repeat and imitate generated labels,
  * agents lack catalog names or use another agent's name as their ref.
  */
@@ -71,7 +71,7 @@ function present(
   return { agentLabels, union, sessions: presentSessions(all, union, agentLabels) }
 }
 
-describe('useSessionPresentation input — properties (C11)', () => {
+describe('useSessionPresentation input — properties', () => {
   it('M11: session labels are unique over the union, one per key, and agent labels are unique', () => {
     fc.assert(
       fc.property(scenarioArb, ({ all, others, displayByName, agentNames }) => {

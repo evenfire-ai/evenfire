@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
- * The All sessions table filtered by an agent that leaves the access list
- * (S-19-5c). The agent's feed asks nothing while its agent is out, so the
+ * The All sessions table filtered by an agent that leaves the access list.
+ * The agent's feed asks nothing while its agent is out, so the
  * table shows it empty, not loading; when the agent comes back the feed asks
  * a head again. The table reads `loading` from the engine's feed view, which
  * already requires the agent to be listed. Driven through the real chat
@@ -41,7 +41,7 @@ async function settle() {
   })
 }
 
-describe('the All sessions table filtered by an agent that leaves the access list (S-19-5c)', () => {
+describe('the All sessions table filtered by an agent that leaves the access list', () => {
   it('shows the feed empty and not loading while the agent is out, and loads it again when it returns', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'k', T), dbRow(B, 'b', T)])
     clerum.catalogServer.holdCalls(true)
