@@ -215,7 +215,6 @@ function producerParams(
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(message.from.id),
-    senderUsername: message.from.username ?? 'no-username',
     senderIsBot: message.from.is_bot,
     hasSenderChat: false,
     messageId: message.message_id,
@@ -252,7 +251,6 @@ function buildButtonPressThrough(
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(SENDER.id),
-    senderUsername: SENDER.username ?? 'no-username',
     senderIsBot: false,
     hasSenderChat: false,
     messageId: nextCallbackId,
@@ -1099,46 +1097,49 @@ describe('S14: email, two prompts in one slot', () => {
 
 // ── S33: one chat message forwarded by two bots ──────────────────────────────
 
-describe('S33: one chat message through bots A and B, one task id', () => {
-  it("the prompt of B does not replace the entry of A; A's button decides and B's is refused", async () => {
+describe('S33: one chat message through bots A and B', () => {
+  it("each bot's prompt holds its own task and request, and each bot's button decides its own", async () => {
     const h = await harness()
-    // mcp-host answers the second delivery of one chat message with the task
-    // id of the first (mcp-host/src/messageHandler.ts:414-421); both progress
-    // streams suspend on the same request.
-    tasks.set('task-shared', {
-      requestId: 'approval-shared',
-      userId: String(SENDER.id),
-      serverText: SERVER_TEXT,
-    })
+    // mcp-host admits each bot's delivery of one chat message as its own task
+    // (mcp-host/src/queue/messageQueue.ts:223-233); each task's progress
+    // stream suspends on its own request.
+    for (const [taskId, requestId] of [
+      ['task-a', 'approval-a'],
+      ['task-b', 'approval-b'],
+    ]) {
+      tasks.set(taskId, { requestId, userId: String(SENDER.id), serverText: SERVER_TEXT })
+    }
     const chatMessage = update(BASIC_GROUP, 'run the tool')
-    const promptA = await triggerTelegramThroughStream(h, BOT_A, chatMessage, 'task-shared')
-    const promptB = await triggerTelegramThroughStream(h, BOT_B, chatMessage, 'task-shared')
+    const promptA = await triggerTelegramThroughStream(h, BOT_A, chatMessage, 'task-a')
+    const promptB = await triggerTelegramThroughStream(h, BOT_B, chatMessage, 'task-b')
+    expect(approveButton(promptA)).not.toBe(approveButton(promptB))
 
+    // The prompt of B did not replace the entry of A: A's button through B
+    // reaches the handler, which finds no entry of B for it and makes no RPC.
+    const crossPress = await telegramPress(h, BOT_B, chatMessage, approveButton(promptA))
+    expect(crossPress.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
+    expect(decisions(h)).toEqual([['approve', 'approval-b']])
+    expect(pressB.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+
+    // B's decision left A's entry in place: A's button decides A's own request.
     const pressA = await telegramPress(h, BOT_A, chatMessage, approveButton(promptA))
-    expect(decisions(h)).toEqual([['approve', 'approval-shared']])
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-b'],
+      ['approve', 'approval-a'],
+    ])
     expect(pressA.map(reply => reply.content)).toEqual(['Approved. Processing...'])
 
-    // mcp-host already decided the request, so it refuses B's decision with
-    // the code of X13.
-    vi.mocked(h.rpc.sendApproval).mockResolvedValueOnce({
-      success: false,
-      error: 'No pending approval for request approval-shared',
-      code: 'approval_not_pending',
-      outcomeUnknown: false,
-    })
-    const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
-    expect(decisions(h)).toEqual([
-      ['approve', 'approval-shared'],
-      ['approve', 'approval-shared'],
-    ])
-    expect(pressB.map(reply => reply.content)).toEqual([
-      'This approval request is no longer pending.',
-    ])
-
-    // B's entry was removed: its button now reaches the handler, which finds
-    // nothing and makes no RPC.
+    // Each decision removed its own entry: a further press of each button
+    // reaches the handler, which finds nothing and makes no RPC.
+    const pressAAgain = await telegramPress(h, BOT_A, chatMessage, approveButton(promptA))
     const pressBAgain = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
-    expect(pressBAgain.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect([...pressAAgain, ...pressBAgain].map(reply => reply.content)).toEqual([
+      NO_PENDING_REPLY,
+      NO_PENDING_REPLY,
+    ])
     expect(decisions(h)).toHaveLength(2)
   })
 
@@ -1636,11 +1637,13 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
   const rows: Row[] = [
     {
       name: 'Telegram group',
-      // One chat message through bots A and B: one task, one entry per bot.
+      // One chat message through bots A and B: mcp-host admits each bot's
+      // delivery as its own task (mcp-host/src/queue/messageQueue.ts:223-233),
+      // so one task, one request and one entry per bot.
       primeTwoEntries: async h => {
         const chatMessage = update(BASIC_GROUP, 'run the tool')
         await triggerTelegram(h, BOT_A, chatMessage, 'task-1', 'approval-1')
-        await triggerTelegram(h, BOT_B, chatMessage, 'task-1', 'approval-1')
+        await triggerTelegram(h, BOT_B, chatMessage, 'task-2', 'approval-2')
       },
       send: (h, _suffix, content) => telegramText(h, BOT_A, update(BASIC_GROUP, content)),
     },
