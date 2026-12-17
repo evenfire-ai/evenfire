@@ -139,6 +139,7 @@ function confirmBody(
     medium: 'teams',
     providerUserId: `29:${sender}`,
     providerWorkspaceId: TENANT,
+    providerDirectoryUserId: '00000000-0000-4000-8000-0000000000b1',
     providerChannelId: TEAMS_CONV,
     providerChannelType: 'channel',
     communicationChannelRef: TEAMS_REF,
