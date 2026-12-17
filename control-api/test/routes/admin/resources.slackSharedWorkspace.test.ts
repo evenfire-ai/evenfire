@@ -651,4 +651,113 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.updateResource).toHaveBeenCalledTimes(2)
     expect(fake.requests).toHaveLength(0)
   })
+
+  it('header-refused tokens are a verdict, and no log line holds a token or an error message', async () => {
+    const tokenMarker = 'fixture-header-refused-marker'
+    const refusedToken = `${['xoxb', 'fixture', tokenMarker].join('-')}\n${'more'}`
+    const error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
+    const info = vi.spyOn(slackSharedWorkspaceLogger, 'info')
+    const capturedLines = () =>
+      JSON.stringify([...warn.mock.calls, ...error.mock.calls, ...info.mock.calls])
+    const expectNoTokenOrMarker = (tokens: string[], marker?: string) => {
+      const logged = capturedLines()
+      for (const token of tokens) expect(logged).not.toContain(token)
+      if (marker) expect(logged).not.toContain(marker)
+    }
+
+    // (1) An enabling spec PUT whose stored Secret holds a header-refused
+    // token: 400 slack_bot_token_rejected, providerError invalid_token_format.
+    const firstCluster = fakeSlackChannelCluster()
+    firstCluster.addSlackSecret('cc-own-credentials', refusedToken)
+    firstCluster.addChannel('own', {
+      hostRef: 'agent-a',
+      credentialsSecretRef: { name: 'cc-own-credentials' },
+    })
+    const rejected = await request(firstCluster.app())
+      .put('/admin/communicationchannels/own')
+      .send({ spec: slackSpec({ flag: true }) })
+    expect(rejected.status).toBe(400)
+    expect(rejected.body).toMatchObject({
+      code: 'slack_bot_token_rejected',
+      providerError: 'invalid_token_format',
+    })
+    // Witness: the verdict line is in the capture, and nothing was written.
+    expect(warnEvents()).toContainEqual({
+      event: 'slack_app_check_own_token_rejected',
+      channel: 'channels/own',
+      providerError: 'invalid_token_format',
+    })
+    expect(firstCluster.gateway.updateResource).not.toHaveBeenCalled()
+    expectNoTokenOrMarker([refusedToken], tokenMarker)
+
+    // (2) A create whose peer's stored token is header-refused: the peer is
+    // skipped and logged, and the save passes.
+    warn.mockClear()
+    error.mockClear()
+    info.mockClear()
+    fake.requests.length = 0
+    const secondCluster = fakeSlackChannelCluster()
+    secondCluster.addSlackSecret('cc-peer-credentials', refusedToken)
+    secondCluster.addChannel('peer', slackSpec({ flag: true, secret: 'cc-peer-credentials' }))
+    const savedToken = fixtureBotToken('saved')
+    fake.identity(savedToken, T1, BOT_C)
+    const saved = await request(secondCluster.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': savedToken, 'slack-signing-secret': signingSecret() },
+      })
+    expect(saved.status).toBe(201)
+    // Witness: the skipped-channel line is the one captured, and the clean
+    // saved token was the only one sent to Slack.
+    expect(warnEvents()).toEqual([
+      {
+        event: 'slack_app_check_channel_skipped',
+        channel: 'channels/peer',
+        savedChannel: 'channels/saved',
+        providerError: 'invalid_token_format',
+      },
+    ])
+    expect(fake.requests.map(entry => entry.token)).toEqual([savedToken])
+    expect(secondCluster.gateway.createResource).toHaveBeenCalledOnce()
+    expectNoTokenOrMarker([refusedToken, savedToken], tokenMarker)
+
+    // (3) A network error whose message holds a marker: 503 with network_error
+    // and the error class, and no captured field holds the marker.
+    warn.mockClear()
+    error.mockClear()
+    info.mockClear()
+    fake.requests.length = 0
+    const networkMarker = 'fixture-network-error-marker'
+    const thirdCluster = fakeSlackChannelCluster()
+    const networkToken = fixtureBotToken('network')
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error(`${networkMarker} from the transport`))
+    const unavailable = await request(thirdCluster.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: {
+          'slack-bot-token': networkToken,
+          'slack-signing-secret': signingSecret(),
+        },
+      })
+    expect(unavailable.status).toBe(503)
+    expect(unavailable.body).toMatchObject({ code: 'slack_app_check_unavailable' })
+    expect(fetchSpy).toHaveBeenCalledOnce()
+    expect(warnEvents()).toEqual([
+      {
+        event: 'slack_app_check_slack_unavailable',
+        channel: 'channels/saved',
+        savedChannel: 'channels/saved',
+        providerError: 'network_error',
+        errorName: 'Error',
+      },
+    ])
+    expect(thirdCluster.gateway.createSecret).not.toHaveBeenCalled()
+    expectNoTokenOrMarker([networkToken], networkMarker)
+  })
 })

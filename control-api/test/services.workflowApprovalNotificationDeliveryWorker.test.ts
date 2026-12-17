@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import {
   claimUserBoundNotificationDeliveries,
@@ -9,6 +9,9 @@ import {
 import {
   type DeliveryWorkerConfig,
   deliverWorkflowApprovalNotificationsOnce,
+  startWorkflowApprovalNotificationDeliveryWorker,
+  stopWorkflowApprovalNotificationDeliveryWorker,
+  workflowApprovalNotificationDeliveryLogger,
 } from '../src/services/workflowApprovalNotificationDeliveryWorker.js'
 
 vi.mock('../src/services/notificationDeliveryQueueService.js', () => ({
@@ -79,6 +82,10 @@ describe('workflowApprovalNotificationDeliveryWorker', () => {
       ok: true,
       json: async () => ({ ok: true, channel: { id: 'D-figure-d' } }),
     } as Response)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
   })
 
   it('claims both media without global provider credentials', async () => {
@@ -507,5 +514,268 @@ describe('workflowApprovalNotificationDeliveryWorker', () => {
         'sandbox-recipes/runtime-recipe'
       )}:${routeAlias('channels/cc-a')}`
     )
+  })
+
+  it('a header-refused Slack token fails the delivery without a request and without logging the token', async () => {
+    const tokenMarker = 'fixture-worker-delivery-marker'
+    const refusedToken = `${['xoxb', 'fixture', tokenMarker].join('-')}\n${'more'}`
+    const warnSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'warn')
+    const errorSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'error')
+    const infoSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'info')
+    const debugSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'debug')
+    const consoleSpies = [
+      vi.spyOn(console, 'error').mockImplementation(() => {}),
+      vi.spyOn(console, 'warn').mockImplementation(() => {}),
+      vi.spyOn(console, 'log').mockImplementation(() => {}),
+      vi.spyOn(console, 'info').mockImplementation(() => {}),
+      vi.spyOn(console, 'debug').mockImplementation(() => {}),
+    ]
+
+    const runCase = async (delivery: ReturnType<typeof approvalDelivery>) => {
+      claimMock.mockReset()
+      sentMock.mockReset().mockResolvedValue(true)
+      failedMock.mockReset().mockResolvedValue(true)
+      skippedMock.mockReset().mockResolvedValue(true)
+      claimMock.mockResolvedValueOnce([]).mockResolvedValueOnce([delivery])
+      warnSpy.mockClear()
+      errorSpy.mockClear()
+      infoSpy.mockClear()
+      debugSpy.mockClear()
+      for (const spy of consoleSpies) spy.mockClear()
+      vi.mocked(global.fetch).mockClear()
+      const resolver = { resolve: vi.fn().mockResolvedValue({ slackBotToken: refusedToken }) }
+
+      await expect(deliverWorkflowApprovalNotificationsOnce(baseConfig, resolver)).resolves.toBe(1)
+
+      expect(failedMock).toHaveBeenCalledExactlyOnceWith('delivery-1')
+      expect(sentMock).not.toHaveBeenCalled()
+      expect(global.fetch).not.toHaveBeenCalled()
+      // Witness: the invalid-format warning line is captured.
+      expect(warnSpy).toHaveBeenCalledOnce()
+      expect(warnSpy.mock.calls[0]![0]).toEqual({
+        event: 'workflow_approval_delivery_slack_token_invalid_format',
+        deliveryId: 'delivery-1',
+        channelRef: 'channels/slack-a',
+      })
+      expect(errorSpy).not.toHaveBeenCalled()
+      expect(infoSpy).not.toHaveBeenCalled()
+      expect(debugSpy).not.toHaveBeenCalled()
+      for (const spy of consoleSpies) expect(spy).not.toHaveBeenCalled()
+      // Negative: no logger line and no console call holds any part of the token.
+      const loggerLogged = JSON.stringify([
+        warnSpy.mock.calls,
+        errorSpy.mock.calls,
+        infoSpy.mock.calls,
+        debugSpy.mock.calls,
+      ])
+      expect(loggerLogged).not.toContain(refusedToken)
+      expect(loggerLogged).not.toContain(tokenMarker)
+      const consoleLogged = JSON.stringify(consoleSpies.map(spy => spy.mock.calls))
+      expect(consoleLogged).not.toContain(refusedToken)
+      expect(consoleLogged).not.toContain(tokenMarker)
+    }
+
+    // Case 1: a row with a channel id.
+    await runCase(
+      approvalDelivery({
+        medium: 'slack',
+        providerUserId: 'U123',
+        providerWorkspaceId: 'T-figure-d',
+        providerChannelId: 'D-figure-d',
+        communicationChannelRef: 'channels/slack-a',
+      })
+    )
+    // Case 2: a row without a channel id, which goes through openSlackDm.
+    await runCase(
+      approvalDelivery({
+        medium: 'slack',
+        providerUserId: 'U123',
+        providerWorkspaceId: 'T-figure-d',
+        providerChannelId: null,
+        communicationChannelRef: 'channels/slack-a',
+      })
+    )
+  })
+
+  it('the worker logs through the service logger, never console', async () => {
+    const warnSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'warn')
+    const errorSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'error')
+    const infoSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'info')
+    const debugSpy = vi.spyOn(workflowApprovalNotificationDeliveryLogger, 'debug')
+    const consoleSpies = [
+      vi.spyOn(console, 'error').mockImplementation(() => {}),
+      vi.spyOn(console, 'warn').mockImplementation(() => {}),
+      vi.spyOn(console, 'log').mockImplementation(() => {}),
+      vi.spyOn(console, 'info').mockImplementation(() => {}),
+      vi.spyOn(console, 'debug').mockImplementation(() => {}),
+    ]
+
+    const resetCapture = () => {
+      warnSpy.mockClear()
+      errorSpy.mockClear()
+      infoSpy.mockClear()
+      debugSpy.mockClear()
+      for (const spy of consoleSpies) spy.mockClear()
+      infoSpy.mockClear()
+      vi.mocked(global.fetch).mockReset()
+      vi.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({ ok: true, channel: { id: 'D-figure-d' } }),
+      } as Response)
+    }
+    const expectConsoleUntouched = () => {
+      for (const spy of consoleSpies) expect(spy).not.toHaveBeenCalled()
+    }
+    const loggerLineOf = (spy: typeof warnSpy | typeof errorSpy) =>
+      spy.mock.calls[0]?.[0] as Record<string, unknown>
+
+    // Case 1: provider rejects the send.
+    resetCapture()
+    claimMock.mockReset()
+    sentMock.mockReset().mockResolvedValue(true)
+    failedMock.mockReset().mockResolvedValue(true)
+    skippedMock.mockReset().mockResolvedValue(true)
+    claimMock
+      .mockResolvedValueOnce([approvalDelivery({ communicationChannelRef: 'channels/cc-a' })])
+      .mockResolvedValueOnce([])
+    const providerRejectsResolver = {
+      resolve: vi.fn().mockResolvedValue({ telegramBotToken: 'cc-a-token' }),
+    }
+    vi.mocked(global.fetch).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: false,
+        error_code: 400,
+        description: 'Bad Request: chat not found',
+      }),
+    } as Response)
+    await expect(
+      deliverWorkflowApprovalNotificationsOnce(baseConfig, providerRejectsResolver)
+    ).resolves.toBe(1)
+    expect(failedMock).toHaveBeenCalledOnce()
+    expect(warnSpy).toHaveBeenCalledOnce()
+    expect(loggerLineOf(warnSpy)).toEqual({
+      event: 'workflow_approval_delivery_provider_rejected',
+      status: 200,
+      providerErrorCode: 400,
+      providerDescription: 'Bad Request: chat not found',
+    })
+    expect(errorSpy).not.toHaveBeenCalled()
+    expectConsoleUntouched()
+
+    // Case 2: the resolver throws an error whose message holds a marker.
+    resetCapture()
+    claimMock.mockReset()
+    sentMock.mockReset().mockResolvedValue(true)
+    failedMock.mockReset().mockResolvedValue(true)
+    skippedMock.mockReset().mockResolvedValue(true)
+    claimMock
+      .mockResolvedValueOnce([approvalDelivery({ communicationChannelRef: 'channels/cc-a' })])
+      .mockResolvedValueOnce([])
+    const resolveFailureMarker = 'fixture-tb9-pollute-marker'
+    const throwingResolver = {
+      resolve: vi
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error(resolveFailureMarker), { code: 'fixture-code' })
+        ),
+    }
+    await expect(
+      deliverWorkflowApprovalNotificationsOnce(baseConfig, throwingResolver)
+    ).resolves.toBe(1)
+    expect(failedMock).toHaveBeenCalledOnce()
+    expect(errorSpy).toHaveBeenCalledOnce()
+    const resolveSendLine = loggerLineOf(errorSpy)
+    expect(resolveSendLine).toEqual({
+      event: 'workflow_approval_delivery_resolve_send_failed',
+      deliveryId: 'delivery-1',
+      medium: 'telegram',
+      errorName: 'Error',
+      errorCode: 'fixture-code',
+    })
+    expect(resolveSendLine).not.toHaveProperty('message')
+    expect(warnSpy).not.toHaveBeenCalled()
+    expect(JSON.stringify([...errorSpy.mock.calls, ...warnSpy.mock.calls])).not.toContain(
+      resolveFailureMarker
+    )
+    expectConsoleUntouched()
+
+    // Case 3: no bot for the channel.
+    resetCapture()
+    claimMock.mockReset()
+    sentMock.mockReset().mockResolvedValue(true)
+    failedMock.mockReset().mockResolvedValue(true)
+    skippedMock.mockReset().mockResolvedValue(true)
+    claimMock
+      .mockResolvedValueOnce([approvalDelivery({ communicationChannelRef: 'channels/cc-a' })])
+      .mockResolvedValueOnce([])
+    const noBotResolver = { resolve: vi.fn().mockResolvedValue({}) }
+    await expect(deliverWorkflowApprovalNotificationsOnce(baseConfig, noBotResolver)).resolves.toBe(
+      1
+    )
+    expect(skippedMock).toHaveBeenCalledExactlyOnceWith('delivery-1')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(warnSpy).toHaveBeenCalledOnce()
+    expect(loggerLineOf(warnSpy)).toEqual({
+      event: 'workflow_approval_delivery_skipped_no_bot',
+      deliveryId: 'delivery-1',
+      channelRef: 'channels/cc-a',
+      medium: 'telegram',
+    })
+    expect(errorSpy).not.toHaveBeenCalled()
+    expectConsoleUntouched()
+
+    // Case 4: a terminal write throws.
+    resetCapture()
+    claimMock.mockReset()
+    sentMock.mockReset().mockResolvedValue(true)
+    failedMock.mockReset().mockRejectedValue(new Error('fixture-tb9-terminal-write'))
+    skippedMock.mockReset().mockResolvedValue(true)
+    const terminalDelivery = approvalDelivery({
+      communicationChannelRef: 'channels/cc-a',
+      payload: {
+        ...approvalDelivery().payload,
+        actions: [{ id: 'fixture-invalid-action-id', label: 'Approve' }],
+      },
+    })
+    claimMock.mockResolvedValueOnce([terminalDelivery]).mockResolvedValueOnce([])
+    const terminalResolver = {
+      resolve: vi.fn().mockResolvedValue({ telegramBotToken: 'cc-a-token' }),
+    }
+    await expect(
+      deliverWorkflowApprovalNotificationsOnce(baseConfig, terminalResolver)
+    ).resolves.toBe(1)
+    expect(failedMock).toHaveBeenCalledExactlyOnceWith('delivery-1')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(errorSpy).toHaveBeenCalledOnce()
+    expect(loggerLineOf(errorSpy)).toEqual({
+      event: 'workflow_approval_delivery_terminal_write_failed',
+      deliveryId: 'delivery-1',
+      medium: 'telegram',
+      err: 'fixture-tb9-terminal-write',
+    })
+    expect(warnSpy).not.toHaveBeenCalled()
+    expectConsoleUntouched()
+
+    // Case 5: the claim throws through the tick of startWorkflowApprovalNotificationDeliveryWorker.
+    resetCapture()
+    claimMock.mockReset()
+    claimMock.mockRejectedValueOnce(new Error('fixture-tb9-claim'))
+    stopWorkflowApprovalNotificationDeliveryWorker()
+    try {
+      startWorkflowApprovalNotificationDeliveryWorker({ ...baseConfig, intervalMs: 60_000 })
+      await vi.waitFor(() => expect(errorSpy).toHaveBeenCalled())
+      expect(errorSpy).toHaveBeenCalledOnce()
+      expect(loggerLineOf(errorSpy)).toEqual({
+        event: 'workflow_approval_delivery_tick_failed',
+        err: 'fixture-tb9-claim',
+      })
+      expect(claimMock).toHaveBeenCalledOnce()
+      expect(warnSpy).not.toHaveBeenCalled()
+      expectConsoleUntouched()
+    } finally {
+      stopWorkflowApprovalNotificationDeliveryWorker()
+    }
   })
 })

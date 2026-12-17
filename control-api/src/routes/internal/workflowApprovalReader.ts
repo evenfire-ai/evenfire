@@ -23,6 +23,7 @@ import {
   createSlackBotUserIdCache,
   createSlackUserIsBotCache,
   slackAuthTest,
+  slackBotTokenHeaders,
   slackUserIsBot,
 } from '../../services/slackAuthTest.js'
 import { type SlackPersonMessage, slackPersonMessage } from '../../services/slackEventFields.js'
@@ -1019,12 +1020,24 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           res.status(409).json({ error: 'slack_bot_token_missing' })
           return
         }
+        const tokenHeaders = slackBotTokenHeaders(botToken)
+        if (!tokenHeaders.ok) {
+          log.warn(
+            { event: 'slack_bot_token_invalid_format', route: 'send-message' },
+            'Slack send-message refused: the stored bot token cannot be sent as an HTTP header'
+          )
+          res.status(502).json({
+            error: 'slack_send_failed',
+            providerError: tokenHeaders.providerError,
+          })
+          return
+        }
 
         const response = await fetch(
           `${config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')}/chat.postMessage`,
           {
             method: 'POST',
-            headers: providerJsonHeaders(botToken),
+            headers: tokenHeaders.headers,
             body: JSON.stringify({
               channel: channelId,
               text,
@@ -1076,12 +1089,24 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           res.status(409).json({ error: 'slack_bot_token_missing' })
           return
         }
+        const tokenHeaders = slackBotTokenHeaders(botToken)
+        if (!tokenHeaders.ok) {
+          log.warn(
+            { event: 'slack_bot_token_invalid_format', route: 'update-message' },
+            'Slack update-message refused: the stored bot token cannot be sent as an HTTP header'
+          )
+          res.status(502).json({
+            error: 'slack_update_failed',
+            providerError: tokenHeaders.providerError,
+          })
+          return
+        }
 
         const response = await fetch(
           `${config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')}/chat.update`,
           {
             method: 'POST',
-            headers: providerJsonHeaders(botToken),
+            headers: tokenHeaders.headers,
             body: JSON.stringify({
               channel: channelId,
               ts: messageTs,

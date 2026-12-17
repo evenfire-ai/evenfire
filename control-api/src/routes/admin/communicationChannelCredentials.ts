@@ -42,6 +42,13 @@ export function validateCommunicationChannelCredentials(
       return { ok: false, error: `credentials["${key}"] must be a string` }
     }
     const trimmed = value.trim()
+    if (key === 'slack-bot-token' && trimmed && !/^[\x21-\x7e]+$/.test(trimmed)) {
+      return {
+        ok: false,
+        error:
+          'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces',
+      }
+    }
     if (trimmed) cleaned[key] = trimmed
   }
   if (Object.keys(cleaned).length === 0) {

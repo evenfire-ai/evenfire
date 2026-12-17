@@ -53,6 +53,28 @@ function slackAuthHeaders(botToken: string): Headers {
   return headers
 }
 
+export type SlackBotTokenHeaders =
+  | { ok: true; headers: Headers }
+  | { ok: false; providerError: 'invalid_token_format' }
+
+/**
+ * The JSON request headers for a Slack bot token: `Content-Type` and the
+ * bearer `Authorization` header. A token the Fetch header layer refuses (it
+ * cannot be a header value) answers `invalid_token_format` without building
+ * headers, so no caller has to place the token in a header or receive the
+ * header layer's error, whose message quotes the header value.
+ */
+export function slackBotTokenHeaders(botToken: string): SlackBotTokenHeaders {
+  try {
+    return { ok: true, headers: slackAuthHeaders(botToken) }
+  } catch {
+    // The header layer refused the token as a header value. Its error message
+    // quotes that value, so the error is dropped on purpose and replaced by a
+    // fixed code: the token cannot be sent, whatever Slack would answer.
+    return { ok: false, providerError: 'invalid_token_format' }
+  }
+}
+
 function isTimeout(err: unknown): boolean {
   return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
 }
@@ -65,8 +87,9 @@ type SlackCallAnswer =
  * One Slack Web API call, aborted after `timeoutMs` (3000 ms unless the caller
  * names another limit). `providerError` is Slack's `error` for `ok: false`,
  * `http_<status>` for a non-2xx answer or for a 2xx answer whose body is not a
- * JSON object, or `timeout`. A network failure other than the timeout is
- * thrown to the caller.
+ * JSON object, `timeout`, or `invalid_token_format` when the request header
+ * layer refuses the token (no request is sent). A network failure other than
+ * the timeout is thrown to the caller.
  */
 async function callSlack(
   botToken: string,
@@ -74,6 +97,9 @@ async function callSlack(
   query?: URLSearchParams,
   timeoutMs: number = SLACK_AUTH_TEST_TIMEOUT_MS
 ): Promise<SlackCallAnswer> {
+  const tokenHeaders = slackBotTokenHeaders(botToken)
+  if (!tokenHeaders.ok) return tokenHeaders
+  const requestHeaders = tokenHeaders.headers
   let status: number
   let headers: Headers
   let parsed: unknown
@@ -81,7 +107,7 @@ async function callSlack(
     const root = config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')
     const response = await fetch(`${root}/${method}${query ? `?${query.toString()}` : ''}`, {
       method: method === 'auth.test' ? 'POST' : 'GET',
-      headers: slackAuthHeaders(botToken),
+      headers: requestHeaders,
       signal: AbortSignal.timeout(timeoutMs),
     })
     status = response.status
@@ -131,7 +157,9 @@ function grantedScopes(headers: Headers): string[] | null {
  * startup check calls it once per channel, the verify-signature route calls it
  * through `createSlackBotUserIdCache`, and the sender resolve, the
  * permission route and the link-session issuance for a channel without a
- * configured workspace call it once per request. Errors as `callSlack`.
+ * configured workspace call it once per request. Answers
+ * `invalid_token_format` without a request for a token the header layer
+ * refuses; errors as `callSlack`.
  */
 export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
   const answer = await callSlack(botToken, 'auth.test')

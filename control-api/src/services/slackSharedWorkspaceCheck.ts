@@ -184,7 +184,7 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
         {
           event: 'slack_shared_workspace_startup_channel_unreadable',
           channel: channel.ref,
-          err: safeErrorLogMessage(err),
+          errorName: err instanceof Error ? err.name : typeof err,
         },
         'Slack shared-workspace check could not read the workspace of a channel'
       )
@@ -253,15 +253,18 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
 }
 
 /**
- * The `auth.test` errors that are Slack's verdict on the token itself: the
- * token is missing, invalid, expired, revoked, of a type the method refuses, or
- * belongs to a deleted bot or workspace (Slack's `auth.test` error table,
- * https://docs.slack.dev/reference/methods/auth.test). Any other error
- * (`internal_error`, `fatal_error`, `service_unavailable`, `ratelimited`, a
- * workspace migration, and errors the table does not list) says nothing about
- * which app the token belongs to.
+ * The `auth.test` errors that are a verdict on the token itself: Slack's token
+ * errors (the token is missing, invalid, expired, revoked, of a type the method
+ * refuses, or belongs to a deleted bot or workspace; Slack's `auth.test` error
+ * table, https://docs.slack.dev/reference/methods/auth.test), plus
+ * `invalid_token_format`, which is control-api's own verdict: the request
+ * header layer refused the token, so it cannot be sent whatever Slack would
+ * answer. Any other error (`internal_error`, `fatal_error`,
+ * `service_unavailable`, `ratelimited`, a workspace migration, and errors the
+ * table does not list) says nothing about which app the token belongs to.
  */
 const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
+  'invalid_token_format',
   'invalid_auth',
   'not_authed',
   'account_inactive',
@@ -271,16 +274,19 @@ const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Slack's answer about one bot token, for the save check. `rejected` is Slack's
- * own verdict on the token: `ok: false` with one of `TOKEN_VERDICT_ERRORS`.
- * `noAnswer` is every case without that verdict: a timeout, an HTTP failure or
- * a body that is not a JSON object (`http_<status>`), a network failure, any
- * other Slack error, and a success without a bot user id.
+ * What is known about one bot token, for the save check. `rejected` is a
+ * verdict on the token: `ok: false` with one of `TOKEN_VERDICT_ERRORS`, which
+ * includes `invalid_token_format` (the header layer refused the token, so no
+ * request was sent). `noAnswer` is every case without that verdict: a timeout,
+ * an HTTP failure or a body that is not a JSON object (`http_<status>`), a
+ * network failure (logged as `network_error` with the error's class in
+ * `errorName`), any other Slack error, and a success without a bot user id.
+ * `errorName` is null when no error was thrown.
  */
 type TokenApp =
   | { kind: 'app'; userId: string }
   | { kind: 'rejected'; providerError: string }
-  | { kind: 'noAnswer'; providerError: string }
+  | { kind: 'noAnswer'; providerError: string; errorName: string | null }
 
 async function appOfToken(botToken: string): Promise<TokenApp> {
   let result: Awaited<ReturnType<typeof slackAuthTest>>
@@ -288,14 +294,23 @@ async function appOfToken(botToken: string): Promise<TokenApp> {
     result = await slackAuthTest(botToken)
   } catch (err) {
     // A network failure before Slack answered: Slack gave no verdict on the
-    // token. The caller logs it and the save is answered 503, never accepted.
-    return { kind: 'noAnswer', providerError: safeErrorLogMessage(err) }
+    // token. The caller logs its class and the save is answered 503, never
+    // accepted.
+    return {
+      kind: 'noAnswer',
+      providerError: 'network_error',
+      errorName: err instanceof Error ? err.name : typeof err,
+    }
   }
   if (!result.ok) {
     const verdict = TOKEN_VERDICT_ERRORS.has(result.providerError)
-    return { kind: verdict ? 'rejected' : 'noAnswer', providerError: result.providerError }
+    return verdict
+      ? { kind: 'rejected', providerError: result.providerError }
+      : { kind: 'noAnswer', providerError: result.providerError, errorName: null }
   }
-  if (!result.userId) return { kind: 'noAnswer', providerError: 'missing_user_id' }
+  if (!result.userId) {
+    return { kind: 'noAnswer', providerError: 'missing_user_id', errorName: null }
+  }
   return { kind: 'app', userId: result.userId }
 }
 
@@ -375,6 +390,7 @@ export async function checkSlackAppPerChannel(
         channel: savedRef,
         savedChannel: savedRef,
         providerError: own.providerError,
+        ...(own.errorName === null ? {} : { errorName: own.errorName }),
       },
       'Slack gave no answer for a bot token while a channel save was checked'
     )
@@ -424,6 +440,7 @@ export async function checkSlackAppPerChannel(
         channel: channel.ref,
         savedChannel: savedRef,
         providerError: app.providerError,
+        ...(app.errorName === null ? {} : { errorName: app.errorName }),
       },
       'Slack gave no answer for a bot token while a channel save was checked'
     )

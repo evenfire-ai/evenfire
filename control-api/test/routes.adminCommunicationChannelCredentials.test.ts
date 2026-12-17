@@ -557,4 +557,91 @@ describe('admin communicationchannels — credentials cascade', () => {
       'channels/foo'
     )
   })
+
+  it('a slack-bot-token outside printable ASCII is refused; other keys are not', async () => {
+    const expectedError =
+      'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces'
+    const badTokens = [
+      ['inner line break', `${['xoxb', 'fixture', 'line-break'].join('-')}\n${'more'}`],
+      ['space', ['xoxb', 'fixture', 'with space'].join('-')],
+      ['non-ASCII', ['xoxb', 'fixture', 'café'].join('-')],
+    ] as const
+
+    for (const [label, badToken] of badTokens) {
+      const res = await request(makeApp())
+        .put('/admin/communication-channels/foo/credentials')
+        .send({ 'slack-bot-token': badToken })
+      expect(res.status, label).toBe(400)
+      expect(res.body.error, label).toBe(expectedError)
+      expect(JSON.stringify(res.body), label).not.toContain(badToken)
+      // Negative: the refused token is never written; the 400 names the key.
+      expect(gatewayMock.mergeSecret, label).not.toHaveBeenCalled()
+      expect(gatewayMock.createSecret, label).not.toHaveBeenCalled()
+      expect(gatewayMock.getResource, label).not.toHaveBeenCalled()
+    }
+
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+    })
+    gatewayMock.mergeSecret.mockResolvedValue({
+      name: 'cc-foo-credentials',
+      namespace: 'channels',
+      keys: ['slack-bot-token'],
+    })
+    const cleanToken = ['xoxb', 'fixture', 'clean-token'].join('-')
+    const clean = await request(makeApp())
+      .put('/admin/communication-channels/foo/credentials')
+      .send({ 'slack-bot-token': cleanToken })
+    expect(clean.status).toBe(200)
+    expect(clean.body).toMatchObject({ rotated: true, rotatedKeys: ['slack-bot-token'] })
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledOnce()
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledWith(
+      expect.objectContaining({ stringData: { 'slack-bot-token': cleanToken } })
+    )
+
+    gatewayMock.mergeSecret.mockClear()
+    const emailPassword = 'fixture pässword with space'
+    const email = await request(makeApp())
+      .put('/admin/communication-channels/foo/credentials')
+      .send({ 'email-password': emailPassword })
+    expect(email.status).toBe(200)
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledOnce()
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledWith(
+      expect.objectContaining({ stringData: { 'email-password': emailPassword } })
+    )
+
+    const badToken = badTokens[0][1]
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('fixture-unexpected-slack-request'))
+    try {
+      const created = await request(makeApp())
+        .post('/admin/communicationchannels')
+        .send({
+          metadata: { name: 'bot' },
+          spec: {
+            hostRef: 'h1',
+            slackSettings: {
+              botHandle: 'Fixture Bot',
+              replyInThreads: true,
+              replyOnlyWhenMentioned: true,
+            },
+          },
+          credentials: {
+            'slack-bot-token': badToken,
+            'slack-signing-secret': 'fixture-signing-secret',
+          },
+        })
+      expect(created.status).toBe(400)
+      expect(created.body.error).toBe(expectedError)
+      expect(JSON.stringify(created.body)).not.toContain(badToken)
+      // Negative: the create never reached Slack or wrote anything.
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(gatewayMock.createSecret).not.toHaveBeenCalled()
+      expect(gatewayMock.createResource).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
