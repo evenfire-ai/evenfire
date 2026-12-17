@@ -217,6 +217,83 @@ describe('C5 · composer.focus in the drawer (S-K1 [comp], controller half)', ()
     })
     expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(wakes)
   })
+
+  it("restoring the drawer's last blank chat tab selects and wakes that tab's agent (App half: App.chatDrawer.test.tsx)", async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await openChat(app, 'c1')
+    // A blank drawer tab of OTHER, made without a wake so the count below is
+    // the restoration's alone.
+    act(() => {
+      app.result.current.handleSelectChatAgent(OTHER, {
+        selectLatest: false,
+        keepNavItem: true,
+        wake: false,
+      })
+    })
+    await waitFor(() => expect(app.result.current.selectedAgent).toBe(OTHER))
+    const blankOfOther = () =>
+      app.result.current.workspaceTabs.tabs.find(
+        tab => tab.kind === 'chat' && tab.chat?.agentRef === OTHER && !tab.chat?.chatId
+      )
+    const blank = blankOfOther()
+    expect(blank).toBeDefined()
+    // The drawer moves back to AGENT's chat; OTHER's blank tab stays.
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, {
+        chatId: 'c1',
+        selectLatest: false,
+        keepNavItem: true,
+      })
+    })
+    await waitFor(() => expect(app.result.current.selectedAgent).toBe(AGENT))
+    expect(blankOfOther()?.id).toBe(blank!.id)
+    clerum.rpc.wakeHost.mockClear()
+    // The call App's openChatDrawer makes to restore that tab.
+    act(() => {
+      app.result.current.handleSelectChatAgent(OTHER, {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: blank!.id,
+      })
+    })
+    await waitFor(() => expect(app.result.current.selectedAgent).toBe(OTHER))
+    await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledWith(OTHER, { fresh: false }))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(1)
+  })
+
+  it('a drawer selection addressed to a tab that is no longer a blank chat aborts without waking its agent', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    const selectedBefore = app.result.current.selectedAgent
+    expect(selectedBefore).not.toBe(OTHER)
+    clerum.rpc.wakeHost.mockClear()
+    act(() => {
+      app.result.current.handleSelectChatAgent(OTHER, {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: 'tab-that-is-not-a-blank-chat',
+      })
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    // The selection was dropped by the blank-tab guard...
+    expect(app.result.current.selectedAgent).toBe(selectedBefore)
+    // ...and so was its wake: nobody opened that host.
+    expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
+
+    // Control: the same drawer pick without a stale tab is selected and wakes.
+    act(() => {
+      app.result.current.handleSelectChatAgent(OTHER, { selectLatest: false, keepNavItem: true })
+    })
+    await waitFor(() => expect(app.result.current.selectedAgent).toBe(OTHER))
+    await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledWith(OTHER, { fresh: false }))
+    expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('C5 · verifyHostAccess', () => {

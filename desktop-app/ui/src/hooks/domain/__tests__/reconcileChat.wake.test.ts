@@ -22,7 +22,12 @@ import {
   createReconcileWakeDeps,
 } from '../reconcileChat'
 import { createSessionFsmStore } from '../sessionFsm'
-import { ipcHostAccessRevoked, ipcHostWaking, ipcHttpError } from './__fixtures__/ipcErrors'
+import {
+  ipcGenericForbidden,
+  ipcHostAccessRevoked,
+  ipcHostWaking,
+  ipcHttpError,
+} from './__fixtures__/ipcErrors'
 
 const AGENT = 'agent-x'
 const CHAT = 'chat-1'
@@ -267,6 +272,52 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     expect(t.fsm.getState(KEY)?.phase).not.toBe('offline')
     t.store.dispose()
   })
+
+  it.each([
+    ['revoked', 'revokeAccess', () => ipcHostAccessRevoked('rpc:getTaskResult')],
+    ['authority_unverified', 'holdAccess', () => ipcGenericForbidden('rpc:getTaskResult')],
+  ] as const)(
+    'A3-92(b): an authorization rejection while settling the read after a discarded wake ends %s',
+    async (expected, accessDep, rejection) => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const denial = await rejection()
+      let releaseWake!: () => void
+      let calls = 0
+      const t = setup({
+        load: async () => {
+          calls += 1
+          if (calls === 1) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+          return idle()
+        },
+        wakeHost: () =>
+          new Promise<WakeHostResult>(resolve => {
+            releaseWake = () => resolve({ status: 'wake-requested', ageMs: 50 })
+          }),
+        // The idle settle's durable task-result fallback is what the Host denies.
+        settleIdle: async () => {
+          throw denial
+        },
+      })
+      const pending = t.reconcile.detailed(KEY, {
+        reason: 'switch_to_chat',
+        wakeAware: true,
+        opening: opening(),
+        taskIdHint: 'task-1',
+      })
+      await vi.waitFor(() => expect(t.wakeHost).toHaveBeenCalledTimes(1))
+      t.advance(100)
+      t.store.noteHostAlive(AGENT, t.store.scopeGeneration())
+      releaseWake()
+      const result = await pending
+      expect(t.load).toHaveBeenCalledTimes(2)
+      expect(result.outcome).toBe(expected)
+      expect(t.deps[accessDep]).toHaveBeenCalledWith(KEY)
+      // The entry is torn down like on the first read's rejection, not left
+      // showing a transcript the Host just refused.
+      expect(t.fsm.getState(KEY)).toBeUndefined()
+      t.store.dispose()
+    }
+  )
 
   it('A3-92(c): a host_access_revoked answer of the wake revokes the host', async () => {
     const revoked = await ipcHostAccessRevoked('rpc:wakeHost')

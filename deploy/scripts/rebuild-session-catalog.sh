@@ -296,6 +296,9 @@ read_failures=0
 START=$SECONDS
 DEADLINE=$((START + TIMEOUT_SECONDS))
 while :; do
+  # A read past the deadline would report a result after the timeout: it ends
+  # the wait as timed out instead.
+  [ "$SECONDS" -gt "$DEADLINE" ] && break
   read_status=0
   read_results || read_status=$?
   if [ "$read_status" -eq 2 ]; then
@@ -343,8 +346,15 @@ while :; do
     i=$((i + 1))
   done
   [ "$pending" -eq 0 ] && break
-  [ "$SECONDS" -ge "$DEADLINE" ] && break
-  sleep "$POLL_SECONDS"
+  remaining=$((DEADLINE - SECONDS))
+  [ "$remaining" -le 0 ] && break
+  # Never sleep past the deadline: the last read lands at it, not a poll later.
+  # A fractional poll interval cannot be compared in bash; it sleeps as given.
+  if [ "$remaining" -lt "$POLL_SECONDS" ] 2>/dev/null; then
+    sleep "$remaining"
+  else
+    sleep "$POLL_SECONDS"
+  fi
 done
 
 print_table

@@ -111,6 +111,61 @@ describe('HostReconciler session catalog rebuild registration', () => {
     expect(registrar.snapshot('chatllm')).toMatchObject({ inFlight: true, dirty: true })
   })
 
+  it('a Host replaced while its wake fast-path runs is not registered with the old Host annotation', async () => {
+    const NEW_NONCE = '261202010102-bbbb0002'
+    const oldHost = { ...annotatedHost(), uid: 'chatllm-uid-1', generation: 1 } as HostCRD
+    const newHost = {
+      ...annotatedHost(),
+      uid: 'chatllm-uid-2',
+      generation: 1,
+      annotations: { [REBUILD_REQUEST_ANNOTATION]: NEW_NONCE },
+    } as HostCRD
+    let current: HostCRD = oldHost
+    const posted: string[] = []
+    const registrar = new SessionCatalogRebuildRegistrar({
+      controlApiBaseUrl: 'https://control-api.example',
+      signToken: () => 'hcc-internal-token',
+      getCachedHost: () => current,
+      fetchFn: (async (_url: string | URL, init?: RequestInit) => {
+        if (init?.method === 'POST') posted.push(JSON.parse(String(init.body)).nonce)
+        return new Promise<Response>(() => undefined)
+      }) as typeof fetch,
+    })
+    const reconciler = new HostReconciler({} as k8s.KubeConfig, {
+      appsApi: asAppsApi(createMockAppsApi()),
+      coreApi: asCoreApi(createMockCoreApi()),
+      networkingApi: asNetworkingApi(createMockNetworkingApi()),
+      rbacApi: asRbacApi(createMockRbacApi()),
+      sessionCatalogRebuildObserver: registrar,
+    })
+    reconciler.setResolveCurrentHost(name => (name === current.name ? current : undefined))
+    reconciler.setHostMutationAuthority(() => ({
+      known: true,
+      hostRevision: 1,
+      contextRevision: 1,
+    }))
+    const lifecycle = (reconciler as unknown as { lifecycle: { handleWakeFastPath: unknown } })
+      .lifecycle
+    let fastPaths = 0
+    vi.spyOn(
+      lifecycle as { handleWakeFastPath: () => Promise<boolean> },
+      'handleWakeFastPath'
+    ).mockImplementation(async () => {
+      fastPaths += 1
+      // The watch delivers a new Host with the same name while this await runs.
+      if (fastPaths === 1) current = newHost
+      return false
+    })
+
+    await expect(reconciler.reconcile(oldHost)).rejects.toThrow(/Host identity changed/)
+    expect(fastPaths).toBe(1)
+    expect(posted).toEqual([])
+
+    // The reconcile of the new Host registers its own nonce.
+    await reconciler.reconcile(newHost).catch(() => undefined)
+    expect(posted).toEqual([NEW_NONCE])
+  })
+
   it('a deleted Host is forgotten by the registrar', async () => {
     const observer = { observe: vi.fn(), forget: vi.fn() }
     const reconciler = new HostReconciler({} as k8s.KubeConfig, {

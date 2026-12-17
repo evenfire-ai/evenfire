@@ -54,6 +54,7 @@ export function SidebarNav({
   onVisibleExpandedFoldersChange,
   onGfsMenuOpenChange,
   onOpenPreviewSection,
+  onEditFile,
   pushToast,
   toggleRequestId = 0,
 }: SidebarNavProps) {
@@ -667,6 +668,14 @@ export function SidebarNav({
                     onOpenPreviewSection(preview)
                     closeCompactMenu()
                   }}
+                  onEdit={
+                    onEditFile
+                      ? resource => {
+                          onEditFile(resource)
+                          closeCompactMenu()
+                        }
+                      : undefined
+                  }
                   pushToast={pushToast}
                   onVisibleExpandedFoldersChange={onVisibleExpandedFoldersChange}
                   onGfsMenuOpenChange={onGfsMenuOpenChange}

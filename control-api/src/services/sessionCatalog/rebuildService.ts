@@ -125,10 +125,11 @@ function rebuildColumns(deadlineParam: string): string {
 
 // The latest rebuild of a Host is the active one when there is one (at most
 // one: registration supersedes under the Host lock). Otherwise it is the most
-// recently registered. registered_at alone is not enough: it is the start of
-// the registering transaction, so a registration that waited for the Host lock
-// can insert the active rebuild with a lower registered_at than the one it
-// superseded.
+// recently registered: registered_at is set with clock_timestamp() after the
+// Host lock is taken, so it follows the real order of registration, also once
+// every rebuild is terminal. now() would not: it is the start of the
+// registering transaction, and one that began earlier and waited for the lock
+// would insert its rebuild below the one it superseded.
 const LATEST_ORDER = `(status IN ('pending','running')) DESC, registered_at DESC, nonce DESC`
 
 function timeoutMs(deps: SessionCatalogRebuildDeps): number {
@@ -357,7 +358,8 @@ export async function registerSessionCatalogRebuild(
         )
       }
       await db.query(
-        `INSERT INTO session_catalog_rebuilds (host_ref, nonce, status) VALUES ($1, $2, 'pending')`,
+        `INSERT INTO session_catalog_rebuilds (host_ref, nonce, status, registered_at)
+         VALUES ($1, $2, 'pending', clock_timestamp())`,
         [hostRef, nonce]
       )
       transitions.entered.push('pending')
@@ -494,6 +496,13 @@ async function applyStart(
   ) {
     return { kind: 'started', attempt: row.attempt }
   }
+  // The epoch is decided before the cap: a late start of an abandoned attempt
+  // (q < S) is rejected without spending the cap, so it cannot fail the
+  // attempt that is running now. Only a start that would be accepted counts.
+  const decision = decideEpoch(host, phase)
+  if (decision === 'stale') {
+    return { kind: 'stale_epoch', currentEpochSeq: Number(host.current_epoch_seq) }
+  }
   if (row.attempt >= MAX_ATTEMPTS) {
     const failed = await finish(
       db,
@@ -504,10 +513,6 @@ async function applyStart(
       transitions
     )
     return notActive(failed)
-  }
-  const decision = decideEpoch(host, phase)
-  if (decision === 'stale') {
-    return { kind: 'stale_epoch', currentEpochSeq: Number(host.current_epoch_seq) }
   }
   if (decision === 'adopt') {
     await adoptHostEpoch(db, hostRef, phase)

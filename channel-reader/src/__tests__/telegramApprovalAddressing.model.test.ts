@@ -133,10 +133,8 @@ type Outcome =
   | 'chat'
   | 'workflow'
 
-/** mcp-host's answer to a second decision of one request (stateMachine.ts:1204-1206, :1230). */
-function refusedReply(requestId: string): string {
-  return `Failed to send approval: No pending approval for request ${requestId}`
-}
+/** The reply when mcp-host refuses a second decision of one request. */
+const REFUSED_REPLY = 'This approval request is no longer pending.'
 
 type Copy = {
   key: string
@@ -236,7 +234,6 @@ function buildCopy(
     chatId: String(SUPERGROUP_CHAT.id),
     chatType: SUPERGROUP_CHAT.type,
     senderId: String(SENDER.id),
-    senderUsername: SENDER.username,
     senderIsBot: false,
     hasSenderChat: false,
     messageId,
@@ -679,9 +676,8 @@ function violationsAtRest(model: Model, real: Real): string[] {
       notWaitingPrompt: replies.filter(content => content === NOT_WAITING_PROMPT_REPLY).length,
       ambiguous: replies.filter(content => content === AMBIGUOUS_NOTICE_REPLY).length,
       approved: replies.filter(content => content === APPROVED_REPLY).length,
-      refused: replies.filter(
-        content => copy.requestId !== null && content === refusedReply(copy.requestId)
-      ).length,
+      refused: replies.filter(content => copy.requestId !== null && content === REFUSED_REPLY)
+        .length,
       replies: replies.length,
     }
     const reached = copy.outcome !== 'dropped'

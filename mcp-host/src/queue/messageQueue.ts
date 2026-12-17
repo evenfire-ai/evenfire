@@ -59,7 +59,8 @@ export class MessageQueue extends EventEmitter {
 
   /**
    * Delivery-identity index for cross-delivery duplicate suppression:
-   * deliveryKey (channelType:channelId:sender:messageId) → admitted task id.
+   * deliveryKey (see deliveryKeyOf: the receiving channel when the message
+   * names one, then channelType:channelId:sender:messageId) → admitted task id.
    * Entries live exactly as long as the lifecycle record: purged eagerly on
    * 'record:evicted' and lazily when admit() hits a stale mapping.
    */
@@ -209,15 +210,41 @@ export class MessageQueue extends EventEmitter {
    * Delivery identity for cross-delivery duplicate suppression. Only tasks
    * carrying a non-empty client-supplied messageId participate — tasks
    * without a sourceMessage (internal) or with an empty messageId never dedupe.
+   *
+   * Two CommunicationChannels on one Host can receive the same provider
+   * message (two bots in one Slack channel, Teams chat or Telegram group), so
+   * the key names the receiving channel (`<namespace>/<name>` of
+   * `providerIdentity.providerTarget`) when both parts are non-empty strings,
+   * for every medium: one channel's delivery never joins another channel's
+   * run. Without them (Control UI, cron, a message without a target) the key
+   * is the base key. The top-level `providerTarget` a cron task carries is
+   * not read.
    */
   static deliveryKeyOf(msg: IncomingMessage | undefined): string | null {
     if (!msg) return null
     const messageId = msg.messageId?.trim()
     if (!messageId) return null
-    if (isExternalChannelType(msg.channelType) && msg.admittedLinkedUserId?.trim()) {
-      return `${msg.channelType}:${msg.channelId}:${msg.sender}:${msg.admittedLinkedUserId.trim()}:${messageId}`
-    }
-    return `${msg.channelType}:${msg.channelId}:${msg.sender}:${messageId}`
+    const base =
+      isExternalChannelType(msg.channelType) && msg.admittedLinkedUserId?.trim()
+        ? `${msg.channelType}:${msg.channelId}:${msg.sender}:${msg.admittedLinkedUserId.trim()}:${messageId}`
+        : `${msg.channelType}:${msg.channelId}:${msg.sender}:${messageId}`
+    const receivingChannel = MessageQueue.receivingChannelOf(msg)
+    return receivingChannel ? `${receivingChannel}|${base}` : base
+  }
+
+  /**
+   * `<namespace>/<name>` of the channel that received the message, or null
+   * when either part is missing or not a non-empty string. The message body is
+   * not schema-validated, so both parts are checked at runtime.
+   */
+  private static receivingChannelOf(msg: IncomingMessage): string | null {
+    const target: unknown = msg.providerIdentity?.providerTarget
+    if (!target || typeof target !== 'object') return null
+    const { communicationChannelNamespace: namespace, communicationChannelName: name } =
+      target as Record<string, unknown>
+    if (typeof namespace !== 'string' || typeof name !== 'string') return null
+    if (namespace.trim().length === 0 || name.trim().length === 0) return null
+    return `${namespace.trim()}/${name.trim()}`
   }
 
   /** Read-only replay check before model-selection side effects. */
@@ -233,8 +260,8 @@ export class MessageQueue extends EventEmitter {
    *
    * Rejects duplicates BEFORE any registration or queueing:
    *   1. duplicate_task_id — the id already has a lifecycle record.
-   *   2. duplicate_delivery — the same delivery identity
-   *      (channelType:channelId:sender:messageId) was already admitted under a
+   *   2. duplicate_delivery — the same delivery identity (deliveryKeyOf:
+   *      receiving channel, channelType:channelId:sender:messageId) was already admitted under a
    *      different task id whose lifecycle record is still live.
    * Then applies the legacy queue-full bound, and finally admits: mirrors
    * task.status, pushes to the ordering queue, registers the lifecycle record

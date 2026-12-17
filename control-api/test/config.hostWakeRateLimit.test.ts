@@ -61,13 +61,45 @@ const DESKTOP_CONCURRENT_DEVICES_BUDGET = 4
 //     answers younger than WAKE_FRESH_MIN_INTERVAL_MS are reused.
 //   Explicit pick of a held host: 1 fresh wake (verifyHostAccess); its
 //     answer fills the cache, so the pick's own intent wake goes no further.
+// A host that answers `not-stateless` breaks the availability line above: the
+// answer clears the wake instead of arming it, so the host stays idle and every
+// new opening of one of its chats (a user gesture, each with its own opening
+// token) asks its own fresh availability wake. Only the main-process fresh floor
+// spaces them: a host answer younger than WAKE_FRESH_MIN_INTERVAL_MS is reused.
+// With no arm there is no re-emission, so that device's worst case is the intent
+// wake plus one availability wake per floor interval.
 const DEVICE_INTENT_CALLS_PER_MIN = Math.ceil(60_000 / DESKTOP_WAKE_CACHE_TTL_MS)
 const DEVICE_AVAILABILITY_CALLS_PER_MIN = 1
 const DEVICE_REEMIT_CALLS_PER_MIN = DESKTOP_WAKE_REEMIT_AFTER_MS < 60_000 ? 1 : 0
 const DEVICE_AUTOMATIC_CALLS_PER_MIN =
   DEVICE_INTENT_CALLS_PER_MIN + DEVICE_AVAILABILITY_CALLS_PER_MIN + DEVICE_REEMIT_CALLS_PER_MIN
+const DEVICE_NOT_STATELESS_OPENING_CALLS_PER_MIN = Math.floor(
+  60_000 / DESKTOP_WAKE_FRESH_MIN_INTERVAL_MS
+)
+const DEVICE_WORST_CALLS_PER_MIN = Math.max(
+  DEVICE_AUTOMATIC_CALLS_PER_MIN,
+  DEVICE_INTENT_CALLS_PER_MIN + DEVICE_NOT_STATELESS_OPENING_CALLS_PER_MIN
+)
 const RETRY_CALLS_PER_CLICK = 3
 const HELD_HOST_PICK_CALLS = 1
+
+/**
+ * Raw availability wakes of one device for openings of a `not-stateless` host
+ * at `openingsMs`: an opening reuses the cached host answer while it is younger
+ * than the fresh floor, otherwise it sends a new wake.
+ */
+function notStatelessAvailabilityCalls(openingsMs: number[]): number {
+  let calls = 0
+  let lastIssuedAt: number | undefined
+  for (const at of openingsMs) {
+    if (lastIssuedAt !== undefined && at - lastIssuedAt < DESKTOP_WAKE_FRESH_MIN_INTERVAL_MS) {
+      continue
+    }
+    calls += 1
+    lastIssuedAt = at
+  }
+  return calls
+}
 
 // Worst case of the wake-and-hold mechanism alone, in raw calls:
 //   per instance: 1 initial + floor(maxHold / retrigger) retriggers = 4
@@ -159,6 +191,18 @@ describe('host-wake rate limit budget (cross-service derivation guard)', () => {
       /if \(reason === '(reemit)'\) return 'none'/,
       'desktop one-shot wake re-emission'
     )
+    // A not-stateless answer clears the wake: the host stays idle.
+    extractOne(
+      wakeStore,
+      /if \(status === '(not-stateless)'\) return 'clear'/,
+      'desktop not-stateless wake clear'
+    )
+    // A fresh caller reuses only a host answer younger than the fresh floor.
+    extractOne(
+      appService,
+      /now - cached\.issuedAt < (WAKE_FRESH_MIN_INTERVAL_MS)\)/,
+      'desktop fresh wake floor'
+    )
   })
 
   it('default budget covers the derived worst case with headroom', async () => {
@@ -175,24 +219,36 @@ describe('host-wake rate limit budget (cross-service derivation guard)', () => {
     expect(DESKTOP_WAKE_REEMIT_AFTER_MS).toBeLessThan(DESKTOP_WAKE_DEADLINE_MS)
     expect(DESKTOP_WAKE_FRESH_MIN_INTERVAL_MS).toBeLessThan(DESKTOP_WAKE_REEMIT_AFTER_MS)
     expect(DEVICE_AUTOMATIC_CALLS_PER_MIN).toBe(3)
+    // Openings of a not-stateless host at 0/6/12/18s each pass the fresh floor:
+    // four availability wakes, more than the single one an arming answer allows.
+    expect(notStatelessAvailabilityCalls([0, 6_000, 12_000, 18_000])).toBe(4)
+    // The densest schedule is bounded by the floor alone.
+    expect(
+      notStatelessAvailabilityCalls(Array.from({ length: 60 }, (_, second) => second * 1_000))
+    ).toBe(DEVICE_NOT_STATELESS_OPENING_CALLS_PER_MIN)
+    expect(DEVICE_NOT_STATELESS_OPENING_CALLS_PER_MIN).toBe(12)
+    expect(DEVICE_WORST_CALLS_PER_MIN).toBe(13)
 
     // Invariant 1: >=3x the single-hold mechanism volume, so the backstop
     // alone can never come close to exhausting the bucket.
     expect(config.hostWakeRlPerMin).toBeGreaterThanOrEqual(3 * MECHANISM_CALLS_PER_MIN)
 
-    // Invariant 2: one held wake + the automatic desktop wakes of a few
-    // concurrent devices + one Retry click + one pick of a held host + at
-    // least one real message must fit in a single minute.
+    // Invariant 2: one held wake + the worst-case desktop wakes of a few
+    // concurrent devices (repeat openings of a not-stateless host included) +
+    // one Retry click + one pick of a held host + at least one real message
+    // must fit in a single minute. Summing the hold with not-stateless openings
+    // over-counts (the hold only runs for a stateless host), which keeps it an
+    // upper bound.
     expect(
       MECHANISM_CALLS_PER_MIN +
-        DEVICE_AUTOMATIC_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
+        DEVICE_WORST_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
         RETRY_CALLS_PER_CLICK +
         HELD_HOST_PICK_CALLS +
         1
-    ).toBe(27)
+    ).toBe(67)
     expect(config.hostWakeRlPerMin).toBeGreaterThanOrEqual(
       MECHANISM_CALLS_PER_MIN +
-        DEVICE_AUTOMATIC_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
+        DEVICE_WORST_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
         RETRY_CALLS_PER_CLICK +
         HELD_HOST_PICK_CALLS +
         1

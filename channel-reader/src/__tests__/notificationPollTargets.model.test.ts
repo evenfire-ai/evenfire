@@ -54,7 +54,11 @@ const POOL: Array<{ name: string; medium: 'telegram' | 'slack' }> = [
   { name: 'sl-1', medium: 'slack' },
 ]
 
-/** `revision` changes the spec without changing the channel's claim, so a restart swaps the adapters. */
+/**
+ * `revision` changes the spec without changing the channel's claim. The faked
+ * `connect` leaves every adapter unable to send (`canDeliver()` false), so a
+ * restart swaps the adapters even when their plan stays the same.
+ */
 function channelCrd(entry: (typeof POOL)[number], revision: number): CommunicationChannelCRD {
   return entry.medium === 'telegram'
     ? {

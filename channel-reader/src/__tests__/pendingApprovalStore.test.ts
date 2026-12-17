@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { runErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -214,7 +215,6 @@ function producerParams(
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(message.from.id),
-    senderUsername: message.from.username ?? 'no-username',
     senderIsBot: message.from.is_bot,
     hasSenderChat: false,
     messageId: message.message_id,
@@ -251,7 +251,6 @@ function buildButtonPressThrough(
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(SENDER.id),
-    senderUsername: SENDER.username ?? 'no-username',
     senderIsBot: false,
     hasSenderChat: false,
     messageId: nextCallbackId,
@@ -452,13 +451,19 @@ type ReaderInternals = {
     attachments?: unknown,
     options?: SendMessageOptions
   ) => Promise<string | undefined>
+  sendSlackAnswerReply: (
+    msg: Message,
+    adapter: ChannelAdapter,
+    answer: string,
+    attachments?: unknown
+  ) => Promise<void>
 }
 
 /**
  * One channel-reader serving both Telegram bots, a Slack, a Teams and an
  * email channel. The RPC client and the adapters are the only replaced
- * boundaries; replies are recorded through a call-through wrapper of
- * sendReply.
+ * boundaries; replies are recorded through call-through wrappers of
+ * sendReply and sendSlackAnswerReply.
  */
 async function harness(
   options: { telegramUnderMediumKey?: boolean; extraChannels?: CommunicationChannelCRD[] } = {}
@@ -484,9 +489,15 @@ async function harness(
       // under the medium key.
       ['email', adapters.email],
       // Each extra channel has its own token, and its replies go to the fake
-      // adapter of its medium.
+      // adapter of its medium: Slack, Teams, or Telegram for any other channel.
+      // initializeAdapters looks the adapter up under the channel's own medium
+      // key, so a channel stored under another medium's key gets a real adapter.
       ...extraChannels.map((channel): [string, ChannelAdapter] => {
-        const medium = channel.spec.slackSettings ? 'slack' : 'telegram'
+        const medium = channel.spec.slackSettings
+          ? 'slack'
+          : channel.spec.teamsSettings
+            ? 'teams'
+            : 'telegram'
         return [channelAdapterKey(medium, channel), adapters[medium]]
       }),
       // A message whose provider target is absent or names no channel gets the
@@ -524,6 +535,14 @@ async function harness(
     const messageId = await sendReply(msg, content, attachments, options)
     if (messageId) reply.messageId = messageId
     return messageId
+  }
+  const sendSlackAnswerReply = internals.sendSlackAnswerReply.bind(reader)
+  internals.sendSlackAnswerReply = async (msg, adapter, answer, attachments) => {
+    replies.push({
+      bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? msg.channelType,
+      content: answer,
+    })
+    return sendSlackAnswerReply(msg, adapter, answer, attachments)
   }
   return { reader, rpc, adapters, replies }
 }
@@ -735,6 +754,65 @@ function teamsChannelThreadHandoff(
   }
 }
 
+/**
+ * A Teams channel root post whose conversation id has no `;messageid=` suffix,
+ * and a reply to it whose conversation id has the suffix: the bodies the
+ * approval reader hands off for those two activities, copied from
+ * `workflow-approval-request-reader/test/inboundAttachments.test.ts`
+ * (`hands_off_a_teams_channel_root_post_and_its_replies_with_and_without_the_messageid_suffix`),
+ * which asserts them with `toEqual`. Not hand-written: copy any change from
+ * that test. Only `content`, the reply's activity id and `providerTarget` (the
+ * receiving CommunicationChannel) vary here.
+ */
+const TEAMS_A_TARGET: ProviderTargetIdentity = {
+  hostRef: 'test-host',
+  communicationChannelNamespace: 'channels',
+  communicationChannelName: 'teams-a',
+}
+
+function teamsRootPostHandoff(
+  content: string,
+  providerTarget: ProviderTargetIdentity = TEAMS_A_TARGET
+): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2',
+    providerThreadRootId: 'root-post-1',
+    providerReplyToMessageId: 'root-post-1',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:root-post-1',
+    providerMessageId: 'root-post-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget,
+  }
+}
+
+function teamsSuffixedReplyHandoff(
+  activityId: string,
+  content: string,
+  providerTarget: ProviderTargetIdentity = TEAMS_A_TARGET
+): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+    providerThreadRootId: 'root-post-1',
+    providerReplyToMessageId: 'root-post-1',
+    providerChannelType: 'channel',
+    providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+    providerMessageId: activityId,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget,
+  }
+}
+
 // ── S11: a new prompt retires the earlier entries of its session ─────────────
 
 /**
@@ -816,6 +894,28 @@ const SESSION_CASES: SessionCase[] = [
     press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
   },
   {
+    // The first prompt comes from the root post, whose conversation id is the
+    // channel alone; the second prompt, the typed command and the press are
+    // replies whose conversation id carries the suffix. mcp-host strips the
+    // suffix, so it is one session.
+    name: 'Teams channel thread: the root post without the ;messageid= suffix, replies with it',
+    trigger: (h, n) =>
+      triggerWaiting(
+        h,
+        () =>
+          h.reader.handleTeamsHandoff(
+            n === 1
+              ? teamsRootPostHandoff(`run tool ${n}`)
+              : teamsSuffixedReplyHandoff(`trigger-${n}`, `run tool ${n}`)
+          ),
+        `task-${n}`,
+        `approval-${n}`,
+        'teams-user-1'
+      ),
+    typeCommand: h => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('command', '/approve')),
+    press: (h, value) => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('press', value)),
+  },
+  {
     // A Teams personal chat is one mcp-host session: channel-reader sets no
     // thread id for personal and group chats (teamsMessageFromHandoff).
     name: 'Teams personal chat',
@@ -850,6 +950,15 @@ describe('S11: a second prompt of another task in the same session', () => {
       expect(decisions(h)).toEqual([['approve', 'approval-2']])
     }
   )
+
+  it('the Teams root post and its suffixed reply, as the approval reader hands them off, name one channel', () => {
+    const rootPost = teamsRootPostHandoff('run tool 1')
+    const reply = teamsSuffixedReplyHandoff('trigger-2', 'run tool 2')
+    expect(rootPost.providerChannelId).toBe('19:channel-1@thread.tacv2')
+    expect(reply.providerChannelId).toBe(rootPost.providerChannelId)
+    // The conversation ids differ: only the reply carries the suffix.
+    expect(reply.providerConversationId).not.toBe(rootPost.providerConversationId)
+  })
 })
 
 // ── S12: two sessions in one slot ────────────────────────────────────────────
@@ -923,17 +1032,17 @@ describe('S12: two prompts of two sessions in one slot', () => {
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('Telegram: a reply to the prompt the synchronous fallback posted decides that prompt', async () => {
+  it('Telegram: a reply to the prompt of an answer without a task id decides that prompt', async () => {
     const h = await harness()
     const first = buildThrough(BOT_A, firstTrigger())
     if (!first) throw new Error('the trigger was dropped by the producer')
-    // The asynchronous send fails, so the reader falls back to the
-    // synchronous send, which answers with the waiting approval.
-    vi.mocked(h.rpc.sendMessage)
-      .mockRejectedValueOnce(new Error('async send refused'))
-      .mockResolvedValueOnce(waitingApproval('task-1', 'approval-1', first.sender))
-    const fallback = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
-    const prompt1 = fallback.find(reply => reply.content === SERVER_TEXT)
+    // mcp-host answers the send with the waiting approval itself, so the
+    // prompt is a new message and not an edit of a status message.
+    vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce(
+      waitingApproval('task-1', 'approval-1', first.sender)
+    )
+    const answers = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
+    const prompt1 = answers.find(reply => reply.content === SERVER_TEXT)
     expect(prompt1?.messageId).toBeDefined()
     await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
     expect(storedEntries(h)).toBe(2)
@@ -988,46 +1097,49 @@ describe('S14: email, two prompts in one slot', () => {
 
 // ── S33: one chat message forwarded by two bots ──────────────────────────────
 
-describe('S33: one chat message through bots A and B, one task id', () => {
-  it("the prompt of B does not replace the entry of A; A's button decides and B's is refused", async () => {
+describe('S33: one chat message through bots A and B', () => {
+  it("each bot's prompt holds its own task and request, and each bot's button decides its own", async () => {
     const h = await harness()
-    // mcp-host answers the second delivery of one chat message with the task
-    // id of the first (mcp-host/src/messageHandler.ts:414-421); both progress
-    // streams suspend on the same request.
-    tasks.set('task-shared', {
-      requestId: 'approval-shared',
-      userId: String(SENDER.id),
-      serverText: SERVER_TEXT,
-    })
+    // mcp-host admits each bot's delivery of one chat message as its own task
+    // (mcp-host/src/queue/messageQueue.ts:223-233); each task's progress
+    // stream suspends on its own request.
+    for (const [taskId, requestId] of [
+      ['task-a', 'approval-a'],
+      ['task-b', 'approval-b'],
+    ]) {
+      tasks.set(taskId, { requestId, userId: String(SENDER.id), serverText: SERVER_TEXT })
+    }
     const chatMessage = update(BASIC_GROUP, 'run the tool')
-    const promptA = await triggerTelegramThroughStream(h, BOT_A, chatMessage, 'task-shared')
-    const promptB = await triggerTelegramThroughStream(h, BOT_B, chatMessage, 'task-shared')
+    const promptA = await triggerTelegramThroughStream(h, BOT_A, chatMessage, 'task-a')
+    const promptB = await triggerTelegramThroughStream(h, BOT_B, chatMessage, 'task-b')
+    expect(approveButton(promptA)).not.toBe(approveButton(promptB))
 
+    // The prompt of B did not replace the entry of A: A's button through B
+    // reaches the handler, which finds no entry of B for it and makes no RPC.
+    const crossPress = await telegramPress(h, BOT_B, chatMessage, approveButton(promptA))
+    expect(crossPress.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
+    expect(decisions(h)).toEqual([['approve', 'approval-b']])
+    expect(pressB.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+
+    // B's decision left A's entry in place: A's button decides A's own request.
     const pressA = await telegramPress(h, BOT_A, chatMessage, approveButton(promptA))
-    expect(decisions(h)).toEqual([['approve', 'approval-shared']])
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-b'],
+      ['approve', 'approval-a'],
+    ])
     expect(pressA.map(reply => reply.content)).toEqual(['Approved. Processing...'])
 
-    // mcp-host already decided the request, so it refuses B's decision with
-    // the code of X13.
-    vi.mocked(h.rpc.sendApproval).mockResolvedValueOnce({
-      success: false,
-      error: 'No pending approval for request approval-shared',
-      code: 'approval_not_pending',
-      outcomeUnknown: false,
-    })
-    const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
-    expect(decisions(h)).toEqual([
-      ['approve', 'approval-shared'],
-      ['approve', 'approval-shared'],
-    ])
-    expect(pressB.map(reply => reply.content)).toEqual([
-      'Failed to send approval: No pending approval for request approval-shared',
-    ])
-
-    // B's entry was removed: its button now reaches the handler, which finds
-    // nothing and makes no RPC.
+    // Each decision removed its own entry: a further press of each button
+    // reaches the handler, which finds nothing and makes no RPC.
+    const pressAAgain = await telegramPress(h, BOT_A, chatMessage, approveButton(promptA))
     const pressBAgain = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
-    expect(pressBAgain.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect([...pressAAgain, ...pressBAgain].map(reply => reply.content)).toEqual([
+      NO_PENDING_REPLY,
+      NO_PENDING_REPLY,
+    ])
     expect(decisions(h)).toHaveLength(2)
   })
 
@@ -1119,7 +1231,9 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       approveRouteAnswers.push({ success: true })
 
       const first = await typeApprove(h, stalePrompt)
-      expect(first.map(reply => reply.content)).toEqual([`Failed to send approval: ${error}`])
+      expect(first.map(reply => reply.content)).toEqual([
+        'This approval request is no longer pending.',
+      ])
       const second = await typeApprove(h)
       expect(second.map(reply => reply.content)).toEqual(['Approved. Processing...'])
       expect(decisions(h)).toEqual([
@@ -1151,7 +1265,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       })
     )
     expect(denial.map(reply => reply.content)).toEqual([
-      'Failed to send denial: No pending approval for request approval-2',
+      'This approval request is no longer pending.',
     ])
     const approval = await typeApprove(h)
     expect(approval.map(reply => reply.content)).toEqual(['Approved. Processing...'])
@@ -1165,14 +1279,11 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     [
       'an answer without the code',
       { success: false, error: 'No pending approval for request approval-2' },
-      'Failed to send approval: No pending approval for request approval-2',
     ],
-    [
-      'a thrown fetch',
-      new Error('connect ECONNREFUSED'),
-      'Failed to send approval: connect ECONNREFUSED',
-    ],
-  ])('control, %s: the entry stays', async (_name, answer, reply) => {
+    ['a thrown fetch', new Error('connect ECONNREFUSED')],
+  ])('control, %s: the entry stays', async (_name, answer) => {
+    const reply =
+      "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
     const h = await harness()
     const stalePrompt = await staleNewerEntry(h)
     approveRouteAnswers.push(answer, answer)
@@ -1241,7 +1352,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     await press2
     expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
       'Approved. Processing...',
-      'Failed to send approval: No pending approval for request approval-1',
+      'This approval request is no longer pending.',
     ])
     expect(storedEntries(h)).toBe(1)
 
@@ -1428,7 +1539,7 @@ describe('S17: after the task asks again, ends or is cancelled, a prompt of anot
             error: { code: 'llm_error', message: 'boom', retryable: false, provider: 'fixture' },
           })
         )
-        await waitForEdit(h, statusMessageId, content => content === 'Error: boom')
+        await waitForEdit(h, statusMessageId, content => content === runErrorText(false))
       },
       afterwards: 'miss',
     },
@@ -1526,11 +1637,13 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
   const rows: Row[] = [
     {
       name: 'Telegram group',
-      // One chat message through bots A and B: one task, one entry per bot.
+      // One chat message through bots A and B: mcp-host admits each bot's
+      // delivery as its own task (mcp-host/src/queue/messageQueue.ts:223-233),
+      // so one task, one request and one entry per bot.
       primeTwoEntries: async h => {
         const chatMessage = update(BASIC_GROUP, 'run the tool')
         await triggerTelegram(h, BOT_A, chatMessage, 'task-1', 'approval-1')
-        await triggerTelegram(h, BOT_B, chatMessage, 'task-1', 'approval-1')
+        await triggerTelegram(h, BOT_B, chatMessage, 'task-2', 'approval-2')
       },
       send: (h, _suffix, content) => telegramText(h, BOT_A, update(BASIC_GROUP, content)),
     },
@@ -1956,7 +2069,11 @@ function vectorChannels(pair: SessionKeyVectors['pairs'][number]): Communication
   for (const fields of [pair.a, pair.b]) {
     const name = fields.providerTarget?.communicationChannelName
     if (!name) continue
-    if (fields.channelType !== 'slack' && fields.channelType !== 'telegram') {
+    if (
+      fields.channelType !== 'slack' &&
+      fields.channelType !== 'teams' &&
+      fields.channelType !== 'telegram'
+    ) {
       throw new Error(`no fake channel for a vector of type ${fields.channelType}`)
     }
     channels.set(name, adapterTestChannel(fields.channelType, name))
@@ -1964,9 +2081,39 @@ function vectorChannels(pair: SessionKeyVectors['pairs'][number]): Communication
   return [...channels.values()]
 }
 
+/** The session fields of a message mcp-host received; the target is projected to the three fields mcp-host reads. */
+function sessionFieldsOf(msg: Message): SessionFields {
+  const target = msg.providerIdentity?.providerTarget
+  return {
+    sender: msg.sender,
+    channelType: msg.channelType,
+    channelId: msg.channelId,
+    ...(msg.threadId === undefined ? {} : { threadId: msg.threadId }),
+    ...(target
+      ? {
+          providerTarget: {
+            hostRef: target.hostRef,
+            communicationChannelNamespace: target.communicationChannelNamespace,
+            communicationChannelName: target.communicationChannelName,
+          },
+        }
+      : {}),
+  }
+}
+
+/** The one Teams pair of the shared vectors; fails loud unless there is exactly one. */
+function theTeamsPair(): SessionKeyVectors['pairs'][number] {
+  const teamsPairs = SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams')
+  if (teamsPairs.length !== 1) {
+    throw new Error(`expected one Teams pair in the vectors, found ${teamsPairs.length}`)
+  }
+  return teamsPairs[0]
+}
+
 describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
   it('has the pairs to check', () => {
     expect(SESSION_KEY_VECTORS.pairs.length).toBeGreaterThanOrEqual(6)
+    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams').length).toBe(1)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
   })
@@ -2017,6 +2164,106 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
       )
     }
   )
+
+  it("the Teams pair's prompts go out through the Teams fake", async () => {
+    const pair = theTeamsPair()
+    const errors = vi.spyOn(console, 'error')
+    const h = await harness({
+      telegramUnderMediumKey: true,
+      extraChannels: vectorChannels(pair),
+    })
+    // The Teams pair, run as the vectors case above runs it.
+    const promptA = await triggerWaiting(
+      h,
+      () => h.reader.handleMessages([vectorMessage(pair.a, 'run tool 1', 'vector-trigger-a')]),
+      'task-1',
+      'approval-1',
+      pair.a.sender
+    )
+    const promptB = await triggerWaiting(
+      h,
+      () => h.reader.handleMessages([vectorMessage(pair.b, 'run tool 2', 'vector-trigger-b')]),
+      'task-2',
+      'approval-2',
+      pair.b.sender
+    )
+    await deliverAndCollect(h, () =>
+      h.reader.handleMessages([vectorMessage(pair.a, approveButton(promptA), 'vector-press-a')])
+    )
+    await deliverAndCollect(h, () =>
+      h.reader.handleMessages([vectorMessage(pair.b, approveButton(promptB), 'vector-press-b')])
+    )
+
+    // No reply failed to go out: a real TeamsAdapter would fail its sends
+    // and log reply_send_failed (logCaughtError writes it to console.error).
+    const errorLines = errors.mock.calls.map(call => call.map(String).join(' '))
+    expect(errorLines.filter(line => line.includes('"msg":"reply_send_failed"'))).toEqual([])
+    // Liveness witness: every reply went through the Teams fake, in order:
+    // both prompts, the miss reply to the press of prompt A (one session),
+    // and the answer to the press of prompt B.
+    expect(vi.mocked(h.adapters.teams.sendMessage).mock.calls.map(call => call[1])).toEqual([
+      SERVER_TEXT,
+      SERVER_TEXT,
+      NO_PENDING_REPLY,
+      'Approved. Processing...',
+    ])
+  })
+
+  it("the Teams pair built from the approval reader's handoff bodies has the vector's session fields and grouping", async () => {
+    const pair = theTeamsPair()
+    const target = pair.a.providerTarget
+    if (!target) throw new Error('the Teams pair has no providerTarget')
+    const errors = vi.spyOn(console, 'error')
+    const h = await harness({ extraChannels: vectorChannels(pair) })
+
+    // The root post raises prompt 1, its suffixed reply prompt 2.
+    const prompt1 = await triggerWaiting(
+      h,
+      () => h.reader.handleTeamsHandoff(teamsRootPostHandoff('run tool 1', target)),
+      'task-1',
+      'approval-1',
+      'teams-user-1'
+    )
+    await triggerWaiting(
+      h,
+      () => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('reply-1', 'run tool 2', target)),
+      'task-2',
+      'approval-2',
+      'teams-user-1'
+    )
+    const received = (messageId: string) => {
+      const messages = vi
+        .mocked(h.rpc.sendMessage)
+        .mock.calls.map(call => call[0] as Message)
+        .filter(msg => msg.messageId === messageId)
+      expect(messages).toHaveLength(1)
+      return messages[0]
+    }
+    // The root post is the vector's side b, the suffixed reply its side a.
+    expect(sessionFieldsOf(received('root-post-1'))).toStrictEqual(pair.b)
+    expect(sessionFieldsOf(received('reply-1'))).toStrictEqual(pair.a)
+
+    // The grouping: the vector puts the two in one session, so prompt 2
+    // retired prompt 1 and its button gets the miss reply.
+    expect(pair.sameSession).toBe(true)
+    const press1 = await deliverAndCollect(h, () =>
+      h.reader.handleTeamsHandoff(
+        teamsSuffixedReplyHandoff('press-1', approveButton(prompt1), target)
+      )
+    )
+    // Liveness witness: the press reached the handler, which answered it.
+    expect(press1.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    // No reply failed to go out, and every reply went through the Teams fake.
+    const errorLines = errors.mock.calls.map(call => call.map(String).join(' '))
+    expect(errorLines.filter(line => line.includes('"msg":"reply_send_failed"'))).toEqual([])
+    expect(vi.mocked(h.adapters.teams.sendMessage).mock.calls.map(call => call[1])).toEqual([
+      SERVER_TEXT,
+      SERVER_TEXT,
+      NO_PENDING_REPLY,
+    ])
+  })
 })
 
 // ── One mcp-host session per CommunicationChannel ──────────

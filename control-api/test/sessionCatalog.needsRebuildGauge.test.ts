@@ -40,6 +40,29 @@ describe('session_catalog_hosts_needing_rebuild gauge', () => {
     expect(reads).toBe(2)
   })
 
+  it('tries the database once per window while it is down, not once per scrape', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    let reads = 0
+    let fail = true
+    setSessionCatalogNeedsRebuildSource(async () => {
+      reads += 1
+      if (fail) throw new Error('database unavailable')
+      return 4
+    })
+    expect(await gauge()).toBeNaN()
+    expect(await gauge()).toBeNaN()
+    vi.advanceTimersByTime(29_999)
+    expect(await gauge()).toBeNaN()
+    expect(reads).toBe(1)
+    vi.advanceTimersByTime(1)
+    expect(await gauge()).toBeNaN()
+    expect(reads).toBe(2)
+    fail = false
+    vi.advanceTimersByTime(30_000)
+    expect(await gauge()).toBe(4)
+    expect(reads).toBe(3)
+  })
+
   it('keeps the last value when a read fails, and NaN when it never read', async () => {
     let fail = true
     setSessionCatalogNeedsRebuildSource(

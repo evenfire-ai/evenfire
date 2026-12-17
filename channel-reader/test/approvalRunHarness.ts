@@ -13,7 +13,13 @@ import type {
   SuspendedEventData,
   TerminalEventData,
 } from '../src/progressClient'
-import type { ChannelAdapter, Message, ProgressStep, SendMessageOptions } from '../src/types'
+import type {
+  ChannelAdapter,
+  Message,
+  ProgressStep,
+  RunStatus,
+  SendMessageOptions,
+} from '../src/types'
 
 export interface Deferred<T> {
   promise: Promise<T>
@@ -86,7 +92,6 @@ export function fakeCreateProgressStream(options: ProgressStreamOptions) {
 
 export type ChannelType = 'slack' | 'teams' | 'telegram'
 
-export const TIMED_OUT_TEXT = "couldn't finish this request (timed out)"
 export const TASK_ID = 'task-pause'
 export const SENDER = 'user-1'
 
@@ -214,19 +219,40 @@ export function hasButtons(options?: SendMessageOptions): boolean {
  * A mocked channel adapter. Every edit is recorded when it is called (`edits`)
  * and, when it succeeds, again when the channel applies it (`applied`): the chat
  * shows the last applied edit. `holdNextEdit()` makes the next edit wait, and
- * `failNextEdit(error)` makes it reject.
+ * `failNextEdit(error)` makes it reject; the send and status helpers do the same
+ * for a post and for a native status call.
+ *
+ * With `nativeStatus` it has `setRunStatus`, as the Slack adapter does. `calls`
+ * is the order in which the posts and status calls were made, and `ended` the
+ * order in which they ended.
  */
+export type ChannelCall =
+  | { kind: 'post'; content: string; replyTo?: string; options?: SendMessageOptions }
+  | { kind: 'status'; threadTs: string; status: RunStatus }
+
+type Plan = { kind: 'hold'; gate: Deferred<void> } | { kind: 'fail'; error: unknown }
+
+async function follow(plan: Plan | undefined): Promise<void> {
+  if (plan?.kind === 'fail') throw plan.error
+  if (plan) await plan.gate.promise
+}
+
 export class FakeAdapter {
+  readonly calls: ChannelCall[] = []
+  readonly ended: ChannelCall[] = []
+  private sendPlan: Array<Plan | { kind: 'no-id' }> = []
+  private statusPlan: Plan[] = []
   readonly edits: EditCall[] = []
   readonly applied: EditCall[] = []
   readonly sent: Array<{ content: string; options?: SendMessageOptions }> = []
-  private editPlan: Array<
-    { kind: 'hold'; gate: Deferred<void> } | { kind: 'fail'; error: unknown }
-  > = []
+  private editPlan: Plan[] = []
   private nextMessage = 0
   readonly adapter: ChannelAdapter
 
-  constructor(readonly channelType: ChannelType | 'email') {
+  constructor(
+    readonly channelType: ChannelType | 'email',
+    options: { nativeStatus?: boolean } = {}
+  ) {
     this.adapter = {
       channelType,
       connect: vi.fn(async () => undefined),
@@ -236,15 +262,31 @@ export class FakeAdapter {
         async (
           _channelId: string,
           content: string,
-          _reply?: string,
+          replyTo?: string,
           _att?: unknown,
           options?: SendMessageOptions
         ) => {
+          const call: ChannelCall = { kind: 'post', content, replyTo, options }
+          this.calls.push(call)
+          const plan = this.sendPlan.shift()
+          if (plan?.kind === 'no-id') return undefined
+          await follow(plan)
+          this.ended.push(call)
           this.sent.push({ content, options })
           this.nextMessage += 1
           return `${channelType}-bot-${this.nextMessage}`
         }
       ),
+      ...(options.nativeStatus
+        ? {
+            setRunStatus: vi.fn(async (_channelId: string, threadTs: string, status: RunStatus) => {
+              const call: ChannelCall = { kind: 'status', threadTs, status }
+              this.calls.push(call)
+              await follow(this.statusPlan.shift())
+              this.ended.push(call)
+            }),
+          }
+        : {}),
       editMessage: vi.fn(
         async (
           _channelId: string,
@@ -254,9 +296,7 @@ export class FakeAdapter {
         ) => {
           const call = { messageId, content, options }
           this.edits.push(call)
-          const step = this.editPlan.shift()
-          if (step?.kind === 'fail') throw step.error
-          if (step) await step.gate.promise
+          await follow(this.editPlan.shift())
           this.applied.push(call)
         }
       ),
@@ -271,6 +311,53 @@ export class FakeAdapter {
 
   failNextEdit(error: unknown): void {
     this.editPlan.push({ kind: 'fail', error })
+  }
+
+  holdNextPost(): Deferred<void> {
+    const gate = deferred<void>()
+    this.sendPlan.push({ kind: 'hold', gate })
+    return gate
+  }
+
+  failNextPost(error: unknown): void {
+    this.sendPlan.push({ kind: 'fail', error })
+  }
+
+  /** The next post returns no message id, as an adapter does that posted nothing. */
+  dropNextPost(): void {
+    this.sendPlan.push({ kind: 'no-id' })
+  }
+
+  holdNextStatus(): Deferred<void> {
+    const gate = deferred<void>()
+    this.statusPlan.push({ kind: 'hold', gate })
+    return gate
+  }
+
+  failNextStatus(error: unknown): void {
+    this.statusPlan.push({ kind: 'fail', error })
+  }
+
+  /** The status calls in the order they were made. */
+  statuses(): RunStatus[] {
+    return this.calls.flatMap(call => (call.kind === 'status' ? [call.status] : []))
+  }
+
+  /** The posts that carry approval buttons, failed ones included. */
+  promptPosts(): Array<Extract<ChannelCall, { kind: 'post' }>> {
+    return this.calls.flatMap(call =>
+      call.kind === 'post' && hasButtons(call.options) ? [call] : []
+    )
+  }
+
+  /** What was asked of the channel, one short line per call. */
+  callLines(calls: ChannelCall[] = this.calls): string[] {
+    return calls.map(call => {
+      if (call.kind === 'post') {
+        return hasButtons(call.options) ? 'prompt' : `post:${call.content}`
+      }
+      return call.status.kind === 'step' ? `step:${call.status.text}` : call.status.kind
+    })
   }
 
   lastEdit(): EditCall | undefined {
@@ -364,15 +451,32 @@ export interface RunOptions extends ReaderOptions {
   channelType?: ChannelType
   /** Further adapters the reader serves, for entries on other channels. */
   extraAdapters?: ChannelAdapter[]
+  /** The adapter can show a native run status. */
+  nativeStatus?: boolean
+  /** Replaces fields of the message that starts the run, such as its thread. */
+  message?: Partial<Message>
+  /** Plans the first calls of the run, before it starts. */
+  beforeStart?: (fake: FakeAdapter) => void
 }
+
+/** The thread of a Slack run that shows Slack's own status. */
+export const THREAD_TS = '1710000000.000001'
+
+/** The options of a Slack run in native mode. */
+export const NATIVE_RUN = {
+  channelType: 'slack',
+  nativeStatus: true,
+  message: { threadId: THREAD_TS },
+} satisfies RunOptions
 
 /** Starts one progress run and returns the handles a test drives it with. */
 export async function startRun(ChannelReader: ChannelReaderClass, options: RunOptions = {}) {
   const channelType = options.channelType ?? 'slack'
-  const fake = new FakeAdapter(channelType)
+  const fake = new FakeAdapter(channelType, { nativeStatus: options.nativeStatus })
+  options.beforeStart?.(fake)
   const ctx = buildReader(ChannelReader, [fake.adapter, ...(options.extraAdapters ?? [])], options)
   const { reader } = ctx
-  const message = channelMessage(channelType, 'run the tool')
+  const message = { ...channelMessage(channelType, 'run the tool'), ...options.message }
   const before = streams.length
   const started = reader.handleMessageWithProgress(message, fake.adapter)
   // The run sends its status message before it opens the stream.
@@ -389,7 +493,10 @@ export async function startRun(ChannelReader: ChannelReaderClass, options: RunOp
     entry: () => [...reader.pendingApprovals.values()][0],
     approvalKey,
     decide: (command: '/approve' | '/approve always' | '/deny') =>
-      reader.handleApprovalCommand(channelMessage(channelType, command), command),
+      reader.handleApprovalCommand(
+        { ...channelMessage(channelType, command), ...options.message },
+        command
+      ),
     suspended: (requestId: string) => stream.emitSuspended(suspendedEvent(requestId)),
     terminal: (status: TerminalEventData['status'], reason?: string) =>
       stream.emitTerminal({

@@ -7,7 +7,11 @@
  */
 import { randomUUID } from 'node:crypto'
 import { quotePromptValue } from '@clerum/gfs-interaction-policy'
-import { snapshotTaskTokenBaseline } from '../budget/taskBrake'
+import {
+  TaskBrakeTripError,
+  evaluateTaskBrake,
+  snapshotTaskTokenBaseline,
+} from '../budget/taskBrake'
 import type { TaskTokenBaseline } from '../budget/taskBrake'
 import { BRIDGE_TOOL_NAMES } from '../capabilities/toolCatalogTools'
 import { config as appConfig } from '../config'
@@ -19,6 +23,7 @@ import { CompositeToolRegistry, McpToolRegistryAdapter } from '../core/adapters/
 import {
   type ApprovalConfigSnapshot,
   type ApprovalMode,
+  effectiveApprovalMode,
   readChannelCap,
   readModeCeiling,
   requestedApprovalMode,
@@ -39,6 +44,7 @@ import {
 } from '../core/attachments/attachmentReadBudget'
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
+import type { SessionTokenUsage } from '../core/conversation/conversationStore'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
 import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
@@ -48,6 +54,7 @@ import type { ApprovalConfig } from '../core/extensions/approvalTypes'
 import {
   COMPACTION_PRESSURE_THRESHOLD,
   PressureContextManager,
+  type PressureContextManagerOptions,
   tierDecisionTokens,
   toolMessageBudgetTokens,
 } from '../core/extensions/contextManager'
@@ -57,7 +64,13 @@ import {
   extractConnectRequiredMarker,
 } from '../core/extensions/mcpApprovalGateController'
 import { type GuardrailsConfig, buildToolLaneGuardrail } from '../core/guardrails'
-import type { AgentEventEmitter, LlmPort, LoopController, ToolRegistry } from '../core/interfaces'
+import type {
+  AgentEventEmitter,
+  ContextManager,
+  LlmPort,
+  LoopController,
+  ToolRegistry,
+} from '../core/interfaces'
 import { DeferrableToolController } from '../core/orchestration/deferrableToolController'
 import type { SimpleEventEmitter } from '../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../core/orchestration/loopConfig'
@@ -83,6 +96,7 @@ import {
   collectToolAttachments,
   mergeCollectedAttachments,
   requestImageUsage,
+  unansweredBatchResults,
 } from '../core/orchestration/toolUseLoopMessages'
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
@@ -154,6 +168,7 @@ import type { GfsDownloadStore } from '../internalTools/gfsDownloadStore'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../llm'
 import type { ImageInputResolver } from '../llm/imageInput'
+import { chainUsesOauthBroker } from '../llm/oauthBroker'
 import type { PromptCache } from '../llm/promptCache'
 import { stampStableHashGauge } from '../llm/promptCacheMetrics'
 import { descriptorFor, isLlmProvider, resolveContextWindow } from '../llm/registryCore'
@@ -181,6 +196,12 @@ import {
   serializeSessionKey,
 } from '../session'
 import { sessionChannelIdFor } from '../session/types'
+import type { HelperCapacity } from '../subAgents/capacity'
+import type { SubAgentsConfig } from '../subAgents/config'
+import type { HelperModelGate } from '../subAgents/modelGate'
+import { helperSurface, runHelper } from '../subAgents/runHelper'
+import { SpawnAgentTool } from '../subAgents/spawnAgentTool'
+import { HelperFileWriteGuard, HelperGeneratorNaming } from '../subAgents/toolPolicy'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
@@ -205,6 +226,12 @@ import {
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
+import { buildHelperLoop } from './helperLoopBuilder'
+import type {
+  HelperLoopContext,
+  HelperRegistryOptions,
+  SharedLoopSettings,
+} from './helperLoopBuilder'
 import {
   type ProviderWorkflowAccessDenialReason,
   isProviderWorkflowChannel,
@@ -295,6 +322,36 @@ export function generatedOutputsRoot(
   return callerRoot
 }
 
+const GENERATOR_TOOL_PREFIX = 'clerum__generate_'
+
+/**
+ * A helper registry's copies of the native tools that write files: `file_write`
+ * behind the memory guard, bound to the root the tool writes under, and each
+ * generator with the helper's file-name prefix, so siblings writing to the
+ * shared output folder never replace each other's files. Registering under
+ * the same name replaces the tool.
+ */
+function wrapHelperNativeTools(registry: NativeToolRegistry, fileNamePrefix: string): void {
+  const fileWrite = registry.get('file_write')
+  if (fileWrite) {
+    const root = registry.fileToolsRoot
+    // file_write is registered only with a root, so this cannot happen; a
+    // guard with no root to check against must not fall back to no guard.
+    if (root === undefined) throw new Error('helper file_write guard has no file tools root')
+    registry.register(new HelperFileWriteGuard(fileWrite, root))
+  }
+  for (const definition of registry.listDefinitions()) {
+    if (!definition.name.startsWith(GENERATOR_TOOL_PREFIX)) continue
+    const generator = registry.get(definition.name)
+    if (generator) registry.register(new HelperGeneratorNaming(generator, fileNamePrefix))
+  }
+}
+
+/** True when any message of a model request carries an image part. */
+function requestCarriesImage(messages: readonly ChatMessage[]): boolean {
+  return messages.some(message => message.contentParts?.some(part => part.type === 'image'))
+}
+
 export interface TaskExecutorDeps {
   conversationManager: ConversationManager
   llmProvider: SingleTurnProvider
@@ -326,6 +383,12 @@ export interface TaskExecutorDeps {
    * ceiling and the channel cap (switch and approver policy) through this.
    */
   approvalConfigProvider: () => ApprovalConfigSnapshot
+  /** Live helper sub-agents switch. A getter, so a Host edit reaches running executors. Absent means disabled. */
+  subAgentsProvider?: () => SubAgentsConfig
+  /** Host-wide running-helper counter, shared by every executor of this process. */
+  helperCapacity?: HelperCapacity
+  /** Host-wide helper model-call gate, shared by every executor of this process. */
+  helperModelGate?: HelperModelGate
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null
@@ -415,7 +478,7 @@ export interface TaskExecutorDeps {
   onFail: (task: Task, error: TaskError, attachments?: Attachment[]) => void
 }
 
-interface TaskToolRegistry {
+export interface TaskToolRegistry {
   registry: ToolRegistry
   nativeRegistry: NativeToolRegistry
   loopController: LoopController
@@ -424,35 +487,6 @@ interface TaskToolRegistry {
   bridge?: LoopConfig['bridge']
   /** Exact internal membership from the task's completed native registration. */
   nativeNames: ReadonlySet<string>
-}
-
-/**
- * The batch results a resume appends after its frozen messages. A suspension
- * inside a resumed turn freezes messages that already hold the earlier batch;
- * when the turn has attachments, its `completed_results` keep that batch too,
- * to carry the attachments through a cold restart. Appending those again
- * would add tool results that answer no open call (independent review round
- * 2, P1). They carry `answeredInSnapshot`, since a tool-call id cannot tell
- * the batches apart: some drivers restart ids on every response (round 3,
- * A-1). Approvals saved before that mark existed still go through the id
- * filter, which separates batches only when ids stay unique across responses.
- * A pre-mark row whose ids restart still appends the earlier batch (round 4,
- * A-4), the same as before the mark.
- */
-function unansweredBatchResults(snapshot: ChatMessage[], results: ToolResult[]): ToolResult[] {
-  const current = results.filter(result => result.answeredInSnapshot !== true)
-  let callIndex = snapshot.length - 1
-  while (callIndex >= 0) {
-    const message = snapshot[callIndex]!
-    if (message.role === 'assistant' && (message.tool_calls?.length ?? 0) > 0) break
-    callIndex -= 1
-  }
-  if (callIndex < 0) return current
-  const open = new Set(snapshot[callIndex]!.tool_calls!.map(call => call.id))
-  for (const message of snapshot.slice(callIndex + 1)) {
-    if (message.role === 'tool' && message.tool_call_id) open.delete(message.tool_call_id)
-  }
-  return current.filter(result => open.has(result.tool_call_id))
 }
 
 export class TaskExecutor {
@@ -508,6 +542,12 @@ export class TaskExecutor {
    * Purely observational — never affects control flow (fail-safe recorder).
    */
   private turnTiming: TurnTimingRecorder | null = null
+  /**
+   * Settings of the last loop config this executor built, for helper loops.
+   * A helper is spawned from inside the parent's loop, so it is always set by
+   * then; `helperLoopContext()` refuses to run before it.
+   */
+  private sharedLoopSettings?: SharedLoopSettings
 
   // Completion tracking for graceful shutdown
   private resolveCompletion: (() => void) | null = null
@@ -2121,7 +2161,10 @@ export class TaskExecutor {
    * accounting + `usage_events` stay correct) and a per-pair token counter.
    * Returns the primary unchanged when no policy / no fallbacks (byte-identical).
    */
-  private wrapFailoverPort(primaryPort: LlmPortAdapter, conversation: Conversation): LlmPort {
+  private wrapFailoverPort(
+    primaryPort: LlmPortAdapter,
+    onUsageRecorded: (usage: SessionTokenUsage) => void
+  ): LlmPort {
     const support = this.deps.failover
     if (!support || support.policy.fallbacks.length === 0) return primaryPort
     const primaryProvider = this.deps.llmProvider.getProviderType()
@@ -2152,12 +2195,7 @@ export class TaskExecutor {
           this.deps.usageStaticContext,
           this.buildDefaultUsageContext(),
           counter,
-          usage => {
-            this.deps.conversationManager.recordSessionUsage(conversation, usage)
-            if (conversation.contextBreakdown && usage.input_tokens > 0) {
-              conversation.contextBreakdown.totalInputTokens = usage.input_tokens
-            }
-          },
+          onUsageRecorded,
           this.deps.imageInput
         )
         const authorityBinding = this.task.sourceMessage?.authorityV2
@@ -2190,48 +2228,14 @@ export class TaskExecutor {
     // the closure) so a later reassignment of `this.conversation` can't re-point
     // the usage sink at a different session.
     const conversation = this.conversation!
-    const llmPort = new LlmPortAdapter(
-      this.deps.llmProvider,
-      this.deps.modelName,
-      this.deps.llmProvider.getProviderType(),
-      this.deps.usageReporter,
-      this.deps.usageStaticContext,
-      this.buildDefaultUsageContext(),
+    const { llmPort, effectiveLlmPort, hookedLlmPort } = this.buildLlmPorts({
       tokenCounter,
-      usage => {
-        this.deps.conversationManager.recordSessionUsage(conversation, usage)
-        // F1.3b — finalize the send-time breakdown's provisional total
-        // (Σbuckets) with the provider's authoritative `input_tokens` from the
-        // SAME call. Runs inside the usage sink so there is no lag/race (#8).
-        if (conversation.contextBreakdown && usage.input_tokens > 0) {
-          conversation.contextBreakdown.totalInputTokens = usage.input_tokens
-        }
-      },
-      this.deps.imageInput
-    )
+      usageConversation: conversation,
+      breakdownConversation: conversation,
+      signal: this.abortController.signal,
+    })
 
-    // R5 — wrap the primary port with provider-failover when a policy is wired.
-    // Each fallback entry gets its OWN adapter (built with the SAME per-task
-    // usage sink + a per-pair token counter) so `usage_events` records the pair
-    // really served. No policy → returns `llmPort` unchanged (byte-identical).
-    const effectiveLlmPort = this.wrapFailoverPort(llmPort, conversation)
-    // LLM-lane guardrails (spec §7): wrap ABOVE failover so built-in request
-    // shaping fires once per logical request, not per fallback attempt. Inert
-    // (returns the port unchanged) when no built-ins are configured (§5).
-    const hookedLlmPort = bindTaskSignal(
-      maybeWrapHookedLlmPort(effectiveLlmPort, this.deps.guardrailsConfig),
-      this.abortController.signal
-    )
-
-    const metadata: Record<string, unknown> = {}
-    if (this.task.sourceMessage) {
-      if (this.task.sourceMessage.channelType === 'rpc') {
-        metadata.channelType = 'desktop'
-      } else {
-        metadata.channelType = this.task.sourceMessage.channelType
-        metadata.sender = this.task.sourceMessage.sender
-      }
-    }
+    const metadata = this.reasoningMetadata()
 
     const {
       registry,
@@ -2260,19 +2264,12 @@ export class TaskExecutor {
     // `SystemPromptParts` once per session via the cache and ship them
     // out-of-band through `ReasoningPort`. Otherwise fall back to the legacy
     // single-string identity built by `buildSystemIdentity`.
-    const reasoningFactory = new DefaultReasoningFactory(
+    const reasoningFactory = this.createReasoningFactory(
       hookedLlmPort,
-      new DefaultPromptBuilder({
-        nativeToolPresentation: appConfig.nativeToolPresentation,
-        discoverableNatives,
-      }),
-      metadata,
-      // F1.4 — wire the send-time context-window-breakdown capture. The sink is
-      // bound to the captured `conversation` local (not `this.conversation!`) so
-      // a later reassignment can't re-point it at a different session.
       tokenCounter,
-      raw => this.deps.conversationManager.recordContextBreakdown(conversation, raw),
-      this.contextMaxTokens()
+      discoverableNatives,
+      metadata,
+      conversation
     )
     const parts = await this.maybeGetOrBuildParts(actionRegistry.listDefinitions())
     const identity = parts ? undefined : await this.buildSystemIdentity(llmPort)
@@ -2295,50 +2292,47 @@ export class TaskExecutor {
       const cachedPrompt = [parts.stable, parts.context].filter(s => s.length > 0).join('\n\n')
       systemPromptFor = () => cachedPrompt
     } else {
-      const promptBuilder = new DefaultPromptBuilder({
-        nativeToolPresentation: appConfig.nativeToolPresentation,
-        discoverableNatives,
-      })
-      systemPromptFor = tools => promptBuilder.buildSystemPrompt(tools, identity, metadata).content
+      systemPromptFor = this.legacySystemPromptFor(discoverableNatives, identity, metadata)
     }
 
+    const contextManagerOptions: PressureContextManagerOptions = {
+      dryRun: appConfig.tokenizerDryrun,
+      ineffectiveRatio: appConfig.compactionIneffectiveRatio,
+      ineffectiveMaxRun: appConfig.compactionIneffectiveMaxRun,
+      events: this.deps.coreEvents,
+      taskId: this.taskId,
+      prePruneEnabled: appConfig.compactionPrePruneEnabled,
+      prePruneOptions: {
+        protectedTailTurns: appConfig.compactionPrePruneProtectedTailTurns,
+        summaryThresholdTokens: appConfig.compactionPrePruneSummaryTokens,
+        maxArgsBytes: appConfig.compactionPrePruneMaxArgsBytes,
+        dedupEnabled: appConfig.compactionPrePruneDedup,
+        oneLineSummariesEnabled: appConfig.compactionPrePruneOneLine,
+        jsonSafeTruncateEnabled: appConfig.compactionPrePruneJsonTruncate,
+        stripMediaEnabled: appConfig.compactionPrePruneStripMedia,
+      },
+      // T1.1 — structured summary template. Default OFF until the
+      // bake-week confirms ≥80% `parseStatus:'ok'` on the configured model.
+      structuredSummaryEnabled: appConfig.compactionStructuredSummary,
+      // T2.2 — when a `summarize` tier runs we invalidate the prompt cache
+      // (P0-005 §5.7): the daily-log snapshot is now stale (the summary just
+      // got appended to it), and the next turn should re-snapshot.
+      onCompactionEffective: this.deps.promptCache
+        ? () => {
+            const key = this.sessionKey
+            if (key) this.deps.promptCache!.invalidate(key, 'compact')
+          }
+        : undefined,
+      // #731 — the subscription contracts refuse a request on message count
+      // alone; the registry carries that bound from each contract's LIMITS.
+      maxMessages: this.contractMaxMessages(),
+    }
     const unguardedContextManager = new PressureContextManager(
       this.contextMaxTokens(),
       this.deps.workspaceService,
       hookedLlmPort,
       tokenCounter,
-      {
-        dryRun: appConfig.tokenizerDryrun,
-        ineffectiveRatio: appConfig.compactionIneffectiveRatio,
-        ineffectiveMaxRun: appConfig.compactionIneffectiveMaxRun,
-        events: this.deps.coreEvents,
-        taskId: this.taskId,
-        prePruneEnabled: appConfig.compactionPrePruneEnabled,
-        prePruneOptions: {
-          protectedTailTurns: appConfig.compactionPrePruneProtectedTailTurns,
-          summaryThresholdTokens: appConfig.compactionPrePruneSummaryTokens,
-          maxArgsBytes: appConfig.compactionPrePruneMaxArgsBytes,
-          dedupEnabled: appConfig.compactionPrePruneDedup,
-          oneLineSummariesEnabled: appConfig.compactionPrePruneOneLine,
-          jsonSafeTruncateEnabled: appConfig.compactionPrePruneJsonTruncate,
-          stripMediaEnabled: appConfig.compactionPrePruneStripMedia,
-        },
-        // T1.1 — structured summary template. Default OFF until the
-        // bake-week confirms ≥80% `parseStatus:'ok'` on the configured model.
-        structuredSummaryEnabled: appConfig.compactionStructuredSummary,
-        // T2.2 — when a `summarize` tier runs we invalidate the prompt cache
-        // (P0-005 §5.7): the daily-log snapshot is now stale (the summary just
-        // got appended to it), and the next turn should re-snapshot.
-        onCompactionEffective: this.deps.promptCache
-          ? () => {
-              const key = this.sessionKey
-              if (key) this.deps.promptCache!.invalidate(key, 'compact')
-            }
-          : undefined,
-        // #731 — the subscription contracts refuse a request on message count
-        // alone; the registry carries that bound from each contract's LIMITS.
-        maxMessages: this.contractMaxMessages(),
-      }
+      contextManagerOptions
     )
     const contextManager = authorityBinding
       ? withRuntimeActionAuthorityForContextManager(
@@ -2367,29 +2361,33 @@ export class TaskExecutor {
       toolProgressInterval: appConfig.nativeTool.toolProgressInterval,
     })
     loopConfig.abortSignal = this.abortController.signal
-    loopConfig.providerName = this.deps.llmProvider.getProviderType()
+    const providerName = this.deps.llmProvider.getProviderType()
+    loopConfig.providerName = providerName
     // Only a wrapped port reports the served pair's model, so only then may the
     // provider come from the engine.
     if (effectiveLlmPort !== llmPort) {
       loopConfig.servedProviderName = () => this.deps.failover?.engine.servedBy()?.provider
     }
+    const resolveCapability: SharedLoopSettings['resolveCapability'] = signal =>
+      effectiveLlmPort.getImageInputCapability?.(signal) ??
+      Promise.resolve({ status: 'unknown' as const })
     loopConfig.visualInput = {
       budget: this.executionBudget.visualInputs,
-      resolveCapability: signal =>
-        effectiveLlmPort.getImageInputCapability?.(signal) ??
-        Promise.resolve({ status: 'unknown' as const }),
+      resolveCapability,
     }
     loopConfig.systemPromptFor = systemPromptFor
-    loopConfig.imageSourceIdentity = this.providerChainRequiresImageSourceIdentity()
+    const imageSourceIdentity = this.providerChainRequiresImageSourceIdentity()
+    loopConfig.imageSourceIdentity = imageSourceIdentity
     loopConfig.onAttachments = attachments =>
       mergeCollectedAttachments(this.completedAttachments, attachments)
     // Guardrails (spec §6) — build the tool-lane guardrail from the Host block.
     // Undefined when no rules are configured (no-config compatibility, §5); a
     // malformed set throws here (fail-closed admission, §3/§5).
-    loopConfig.guardrails = buildToolLaneGuardrail(this.deps.guardrailsConfig)
+    const guardrails = buildToolLaneGuardrail(this.deps.guardrailsConfig)
+    loopConfig.guardrails = guardrails
     // §6.3: a run with no human to answer an approval must fail safe to deny.
     loopConfig.executionMode = executionModeForSource(this.task.source)
-    if (appConfig.enableApproval && this.task.source !== 'cron') {
+    if (this.approvalModeApplies()) {
       loopConfig.approvalMode = this.approvalModeInputs(conversation)
     }
     loopConfig.skipContextManager =
@@ -2398,38 +2396,320 @@ export class TaskExecutor {
     // oversized outputs and stamp `spillover_ref` on the result.
     loopConfig.spilloverStorage = this.deps.spilloverStorage
     loopConfig.taskId = this.taskId
-    if (this.resolvedLinkedUserId) {
-      loopConfig.spilloverScope = {
-        linkedUserId: this.resolvedLinkedUserId,
-        sessionKey: this.sessionKey ?? null,
-      }
-    }
+    const spilloverScope = this.spilloverScope()
+    if (spilloverScope) loopConfig.spilloverScope = spilloverScope
     // C15/C16 — the exact synchronous measurement the bounded native readers
     // use for a result: the full tool message (framing + the larger applicable
     // provider/BPE estimate), never a content-only shortcut.
     // Page limits are enforced even when compaction is in tokenizer dry-run.
     // Use the largest applicable synchronous estimate for every destination;
     // emitted pages can survive a provider change in a later reasoning round.
-    loopConfig.measureToolMessage = message =>
+    const measureToolMessage = (message: ChatMessage): number =>
       Math.max(...toolCounters.map(counter => toolMessageBudgetTokens(message, counter, false)))
+    loopConfig.measureToolMessage = measureToolMessage
     // F3 (dynamic-tool-loading): context the `clerum__tool_call` bridge intercept
     // needs in `executeToolCalls`. Undefined when the registry registered no
     // bridge tools (no MCP discovery with an McpManager, and native `direct`).
     loopConfig.bridge = bridge
-    // P2 token budgets (§5.2): wire the per-task emergency brake when the P1
-    // verdict carried a per-task cap AND we captured a start-of-task baseline.
-    // Same baseline is reused across resumeAfterApproval (set once in run()), so
-    // the delta spans the whole task. Left undefined otherwise → loop no-op.
-    const verdict = this.task.budgetVerdict
-    if (this.taskTokenBaseline && this.hasTaskBudgetCap() && verdict) {
-      loopConfig.taskBrake = {
-        maxTaskTokens: verdict.maxTaskTokens ?? null,
-        maxTaskCost: verdict.maxTaskCost ?? null,
-        price: verdict.price ?? null,
-        baseline: this.taskTokenBaseline,
-      }
+    const taskBrake = this.taskBrakeConfig()
+    if (taskBrake) loopConfig.taskBrake = taskBrake
+    // Helper loops reuse these as they are. Recorded on every build, so the
+    // helpers of a resumed turn read the settings of the loop they run inside.
+    this.sharedLoopSettings = {
+      servedProviderName: loopConfig.servedProviderName,
+      resolveCapability,
+      measureToolMessage,
+      guardrails,
+      imageSourceIdentity,
+      providerName,
+      parentContextManagerOptions: contextManagerOptions,
+      contextMaxTokens: this.contextMaxTokens(),
+      oauthBroker: chainUsesOauthBroker(
+        providerName,
+        (this.deps.failover?.policy.fallbacks ?? []).map(entry => entry.provider)
+      ),
     }
     return loopConfig
+  }
+
+  /** The interactive approval mode applies: approval on and not a cron run. */
+  private approvalModeApplies(): boolean {
+    return appConfig.enableApproval && this.task.source !== 'cron'
+  }
+
+  /**
+   * The parent's construction code for a helper loop (`buildHelperLoop`). It
+   * reads the settings of the parent's last loop config, so it runs only after
+   * that config was built: the spawn tool calls it from inside the parent loop.
+   */
+  helperLoopContext(): HelperLoopContext {
+    const shared = this.sharedLoopSettings
+    const parentConversation = this.conversation
+    if (!shared || !parentConversation) {
+      throw new Error('helperLoopContext() needs the parent loop config; build it first')
+    }
+    const modelGate = this.deps.helperModelGate
+    if (!modelGate) {
+      // A per-executor gate would drop the Host-wide bound on helper model calls.
+      throw new Error('helperLoopContext() needs the Host helper model gate')
+    }
+    const authorityBinding = this.task.sourceMessage?.authorityV2
+    const checkpoint = this.deps.actionAuthorityCheckpoint ?? (async () => 'unavailable' as const)
+    return {
+      taskId: this.taskId,
+      parentConversation,
+      workspace: this.deps.workspaceService,
+      coreEvents: this.deps.coreEvents,
+      createToolRegistry: opts => this.createToolRegistry(opts),
+      createLlmPort: opts => this.createHelperLlmPort(opts, modelGate, shared.oauthBroker),
+      createReasoning: (llmPort, identity, discoverableNatives, breakdownConversation) => {
+        const metadata = this.reasoningMetadata()
+        const reasoning = this.createReasoningFactory(
+          llmPort,
+          llmPort.getTokenCounter?.() ?? this.createHelperTokenCounter(),
+          discoverableNatives,
+          metadata,
+          breakdownConversation
+        ).create(identity)
+        return {
+          reasoning: authorityBinding
+            ? withRuntimeActionAuthority(reasoning, authorityBinding, checkpoint)
+            : reasoning,
+          systemPromptFor: this.legacySystemPromptFor(discoverableNatives, identity, metadata),
+        }
+      },
+      approvalModeInputs: () =>
+        this.approvalModeApplies() ? this.approvalModeInputs(parentConversation) : undefined,
+      safety: new BasicSafety(this.deps.secretEntriesProvider),
+      shared,
+      ...(authorityBinding
+        ? {
+            wrapAuthority: {
+              toolRegistry: (registry: ToolRegistry) =>
+                withRuntimeActionAuthorityForToolRegistry(registry, authorityBinding, checkpoint),
+              contextManager: (contextManager: ContextManager) =>
+                withRuntimeActionAuthorityForContextManager(
+                  contextManager,
+                  authorityBinding,
+                  checkpoint
+                ),
+            },
+          }
+        : {}),
+      visualInput: {
+        budget: this.executionBudget.visualInputs,
+        resolveCapability: shared.resolveCapability,
+      },
+      spillover: { storage: this.deps.spilloverStorage, scope: this.spilloverScope() },
+      taskBrake: this.taskBrakeConfig(),
+      toolTimeout: appConfig.nativeTool.toolTimeout,
+      createTokenCounter: () => this.createHelperTokenCounter(),
+      consumeParentIteration: () => this.executionBudget.consumeIteration(),
+      governed: {
+        // The emitter's payload already holds only allowlisted keys; `model`
+        // is added on `llm_call`, as on the parent's own `llm_call`.
+        record: (kind, key, payload, at) =>
+          this.enqueueGovernedRunEvent(
+            kind,
+            key,
+            kind === 'llm_call' ? { ...payload, model: this.deps.modelName } : payload,
+            at
+          ),
+      },
+      modelGate,
+    }
+  }
+
+  /**
+   * A helper's LLM port: the parent's adapter, failover wrap and LLM-lane
+   * hooks over a fresh token counter, bound to the helper's signal, with every
+   * request run through the Host's helper model gate. A request whose task is
+   * over its per-task cap once the slot is granted is refused with
+   * `TaskBrakeTripError` and never sent.
+   */
+  private createHelperLlmPort(
+    opts: {
+      signal: AbortSignal
+      usageConversation: Conversation
+      breakdownConversation: Conversation
+    },
+    modelGate: HelperModelGate,
+    oauthBroker: boolean
+  ): LlmPort {
+    const { hookedLlmPort: bound } = this.buildLlmPorts({
+      tokenCounter: this.createHelperTokenCounter(),
+      usageConversation: opts.usageConversation,
+      breakdownConversation: opts.breakdownConversation,
+      signal: opts.signal,
+    })
+    const gated = <T>(messages: readonly ChatMessage[], call: () => Promise<T>): Promise<T> =>
+      modelGate.run(
+        async () => {
+          // The loop checks the brake before each iteration, but this request
+          // may have waited for a slot while a sibling helper's response
+          // pushed the task over its cap. Check again now that the slot is
+          // held. The refusal is thrown above the failover wrap and the
+          // adapter, so it causes no fallback, cooldown or provider error.
+          const brake = this.taskBrakeConfig()
+          const trip = brake ? evaluateTaskBrake(brake, opts.usageConversation) : null
+          if (trip) throw new TaskBrakeTripError(trip)
+          return call()
+        },
+        { signal: opts.signal, carriesImage: requestCarriesImage(messages), oauthBroker }
+      )
+    return {
+      modelName: () => bound.modelName(),
+      ...(bound.getTokenCounter ? { getTokenCounter: () => bound.getTokenCounter!() } : {}),
+      complete: request => gated(request.messages, () => bound.complete(request)),
+      completeWithTools: request => gated(request.messages, () => bound.completeWithTools(request)),
+    }
+  }
+
+  /**
+   * One helper's own token counter. The adapter records each response's input
+   * tokens on it, so sharing the parent's would replace the parent's last
+   * observed count with a helper's.
+   */
+  private createHelperTokenCounter(): TokenCounter {
+    const counter = createTokenCounter(this.deps.llmProvider, this.deps.modelName, {
+      offline: appConfig.tokenizerOffline,
+    })
+    void counter.warmup().catch(err => {
+      logger.warn({ taskId: this.taskId, err }, 'Helper token counter warmup failed')
+    })
+    return counter
+  }
+
+  /**
+   * The LLM port chain a loop of this task uses: the provider adapter, the
+   * failover wrap and the LLM-lane hooks, bound to `signal`. Usage is recorded
+   * on `usageConversation`; the authoritative total of a send-time breakdown
+   * is written to `breakdownConversation`. The parent passes its conversation
+   * for both.
+   */
+  private buildLlmPorts(opts: {
+    tokenCounter: TokenCounter
+    usageConversation: Conversation
+    breakdownConversation: Conversation
+    signal: AbortSignal
+  }): { llmPort: LlmPortAdapter; effectiveLlmPort: LlmPort; hookedLlmPort: LlmPort } {
+    const { usageConversation, breakdownConversation } = opts
+    const onUsageRecorded = (usage: SessionTokenUsage): void => {
+      this.deps.conversationManager.recordSessionUsage(usageConversation, usage)
+      // F1.3b — finalize the send-time breakdown's provisional total
+      // (Σbuckets) with the provider's authoritative `input_tokens` from the
+      // SAME call. Runs inside the usage sink so there is no lag/race (#8).
+      if (breakdownConversation.contextBreakdown && usage.input_tokens > 0) {
+        breakdownConversation.contextBreakdown.totalInputTokens = usage.input_tokens
+      }
+    }
+    const llmPort = new LlmPortAdapter(
+      this.deps.llmProvider,
+      this.deps.modelName,
+      this.deps.llmProvider.getProviderType(),
+      this.deps.usageReporter,
+      this.deps.usageStaticContext,
+      this.buildDefaultUsageContext(),
+      opts.tokenCounter,
+      onUsageRecorded,
+      this.deps.imageInput
+    )
+
+    // R5 — wrap the primary port with provider-failover when a policy is wired.
+    // Each fallback entry gets its OWN adapter (built with the SAME usage sink
+    // + a per-pair token counter) so `usage_events` records the pair really
+    // served. No policy → returns `llmPort` unchanged (byte-identical).
+    const effectiveLlmPort = this.wrapFailoverPort(llmPort, onUsageRecorded)
+    // LLM-lane guardrails (spec §7): wrap ABOVE failover so built-in request
+    // shaping fires once per logical request, not per fallback attempt. Inert
+    // (returns the port unchanged) when no built-ins are configured (§5).
+    const hookedLlmPort = bindTaskSignal(
+      maybeWrapHookedLlmPort(effectiveLlmPort, this.deps.guardrailsConfig),
+      opts.signal
+    )
+    return { llmPort, effectiveLlmPort, hookedLlmPort }
+  }
+
+  /** Channel and sender metadata the system prompt carries for this task. */
+  private reasoningMetadata(): Record<string, unknown> {
+    const metadata: Record<string, unknown> = {}
+    if (this.task.sourceMessage) {
+      if (this.task.sourceMessage.channelType === 'rpc') {
+        metadata.channelType = 'desktop'
+      } else {
+        metadata.channelType = this.task.sourceMessage.channelType
+        metadata.sender = this.task.sourceMessage.sender
+      }
+    }
+    return metadata
+  }
+
+  /**
+   * The reasoning factory over `llmPort`, with the host's native-tool
+   * presentation. F1.4 — the send-time context-window breakdown is recorded on
+   * `breakdownConversation`, bound here (not `this.conversation!`) so a later
+   * reassignment can't re-point it at a different session.
+   */
+  private createReasoningFactory(
+    llmPort: LlmPort,
+    tokenCounter: TokenCounter,
+    discoverableNatives: ToolDefinition[],
+    metadata: Record<string, unknown>,
+    breakdownConversation: Conversation
+  ): DefaultReasoningFactory {
+    return new DefaultReasoningFactory(
+      llmPort,
+      new DefaultPromptBuilder({
+        nativeToolPresentation: appConfig.nativeToolPresentation,
+        discoverableNatives,
+      }),
+      metadata,
+      tokenCounter,
+      raw => this.deps.conversationManager.recordContextBreakdown(breakdownConversation, raw),
+      this.contextMaxTokens()
+    )
+  }
+
+  /**
+   * R9-14 / R21-1 — the legacy (non-cache) system prompt text for a request
+   * that presents `tools`, as `DefaultReasoningPort` builds it.
+   */
+  private legacySystemPromptFor(
+    discoverableNatives: ToolDefinition[],
+    identity: string | undefined,
+    metadata: Record<string, unknown>
+  ): (tools: ToolDefinition[]) => string {
+    const promptBuilder = new DefaultPromptBuilder({
+      nativeToolPresentation: appConfig.nativeToolPresentation,
+      discoverableNatives,
+    })
+    return tools => promptBuilder.buildSystemPrompt(tools, identity, metadata).content
+  }
+
+  /** The `(linkedUserId, sessionKey)` spillover scope, when the turn has a linked user. */
+  private spilloverScope(): LoopConfig['spilloverScope'] {
+    if (!this.resolvedLinkedUserId) return undefined
+    return {
+      linkedUserId: this.resolvedLinkedUserId,
+      sessionKey: this.sessionKey ?? null,
+    }
+  }
+
+  /**
+   * P2 token budgets (§5.2): the per-task emergency brake when the P1 verdict
+   * carried a per-task cap AND we captured a start-of-task baseline. Same
+   * baseline is reused across resumeAfterApproval (set once in run()), so the
+   * delta spans the whole task. Undefined otherwise → loop no-op.
+   */
+  private taskBrakeConfig(): LoopConfig['taskBrake'] {
+    const verdict = this.task.budgetVerdict
+    if (!this.taskTokenBaseline || !this.hasTaskBudgetCap() || !verdict) return undefined
+    return {
+      maxTaskTokens: verdict.maxTaskTokens ?? null,
+      maxTaskCost: verdict.maxTaskCost ?? null,
+      price: verdict.price ?? null,
+      baseline: this.taskTokenBaseline,
+    }
   }
 
   private buildTrackingEventEmitter(): AgentEventEmitter {
@@ -2829,7 +3109,8 @@ export class TaskExecutor {
    * remote OAuth partitions (per-user and SHARED oauth-context) so their tools
    * are in the catalog this turn builds — a failure only forfeits that head start
    * and falls back to lazy admission, so it NEVER throws. It runs once per task
-   * (createToolRegistry is cached by toolRegistryPromise), and the abort only cuts
+   * (the no-argument buildToolRegistry call is cached by toolRegistryPromise;
+   * a call with options builds a fresh registry), and the abort only cuts
    * this turn's wait: the admissions belong to the manager, are coalesced there,
    * and outlive the turn.
    */
@@ -2915,6 +3196,10 @@ export class TaskExecutor {
     return { provider: built, providerType: built.getProviderType(), modelName: pair.modelName }
   }
 
+  /**
+   * A classifier call's own `signal` cancels it on top of the task abort. The
+   * parent loop passes none; a helper passes its own signal on each call.
+   */
   private approvalModeInputs(conversation: Conversation): ApprovalModeInputs {
     return {
       storedMode: () =>
@@ -2934,7 +3219,7 @@ export class TaskExecutor {
         return isClassifierAvailable(caller.providerType, caller.modelName, args)
       },
       approvalTools: () => this.approvalSnapshot().effective?.tools,
-      classify: (call, description) => {
+      classify: (call, description, callSignal) => {
         const caller = this.classifierCaller()
         // `setUsageReporter` sets the reporter and the static context
         // together. Without both, usage reporting is not wired, and the call
@@ -2949,6 +3234,7 @@ export class TaskExecutor {
           providerType: caller.providerType,
           modelName: caller.modelName,
           taskSignal: this.abortController.signal,
+          ...(callSignal ? { signal: callSignal } : {}),
           usage:
             reporter && staticContext
               ? { reporter, context: this.buildDefaultUsageContext(), staticContext }
@@ -2959,7 +3245,78 @@ export class TaskExecutor {
     }
   }
 
-  private async createToolRegistry(): Promise<TaskToolRegistry> {
+  /**
+   * The helper spawn tool, on interactive channel turns with the Host switch
+   * on. The tool reads the switch again on every call, so a Host edit that
+   * turns it off stops new spawns without a new registry.
+   */
+  private registerSpawnAgentTool(registry: ToolRegistry): void {
+    const subAgents = this.deps.subAgentsProvider
+    if (!subAgents?.().enabled || this.task.source !== 'channel') return
+    const capacity = this.deps.helperCapacity
+    if (!capacity) {
+      // A per-executor counter would drop the Host-wide bound on running helpers.
+      logger.warn(
+        { taskId: this.taskId },
+        'Helpers are enabled but the Host helper capacity is not wired; spawn_agent not registered'
+      )
+      return
+    }
+    const safety = new BasicSafety(this.deps.secretEntriesProvider)
+    registry.register(
+      new SpawnAgentTool({
+        taskId: this.taskId,
+        config: subAgents,
+        interactive: this.task.source === 'channel',
+        capacity,
+        safety,
+        parentIterationsLeft: () => this.executionBudget.remainingIterations,
+        startHelper: async (task, helperKey, signals) => {
+          const context = this.helperLoopContext()
+          const loop = await buildHelperLoop(context, {
+            helperKey,
+            index: task.index,
+            task: task.task,
+            context: task.context,
+            signal: signals.signal,
+          })
+          return runHelper(
+            {
+              taskId: this.taskId,
+              label: task.label,
+              helperKey,
+              signal: signals.signal,
+              timeoutSignal: signals.timeoutSignal,
+              safety,
+              metrics: {
+                mode: () => this.helperMetricsMode(),
+                surface: helperSurface(this.task.sourceMessage?.channelType),
+              },
+            },
+            loop
+          )
+        },
+      })
+    )
+  }
+
+  /** The parent's effective approval mode now, as the tool policy computes it. */
+  private helperMetricsMode(): ApprovalMode {
+    const conversation = this.conversation
+    if (!this.approvalModeApplies() || !conversation) return 'allow_all'
+    const inputs = this.approvalModeInputs(conversation)
+    return effectiveApprovalMode(inputs.storedMode(), inputs.ceiling(), inputs.channelCap())
+  }
+
+  /**
+   * Without `opts`, the parent's registry (memoised by `buildToolRegistry`).
+   * With `opts`, a fresh, unmemoised helper registry from the same inputs: the
+   * name filter and a per-helper read ledger on the native registry, no MCP
+   * catalog bootstrap (the parent's already ran), `file_write` behind the
+   * memory guard, generator outputs prefixed per helper, and the approval
+   * chain and presentation over `opts.conversation`.
+   */
+  private async createToolRegistry(opts?: HelperRegistryOptions): Promise<TaskToolRegistry> {
     const workflowCallerContext =
       this.workflowCallerContextOverride === undefined
         ? await this.prepareChannelWorkflowCallerContext()
@@ -3023,7 +3380,7 @@ export class TaskExecutor {
         maxBytes: appConfig.attachmentMaxBytes,
         secretEntriesProvider: this.deps.secretEntriesProvider,
         // Keep the ledger and bound pages for every model this task may serve.
-        ledger: this.attachmentReadLedger,
+        ledger: opts?.attachmentLedger ?? this.attachmentReadLedger,
         contextWindowTokens: attachmentContextWindow(
           this.contextMaxTokens(),
           this.deps.llmProvider.getProviderType(),
@@ -3054,14 +3411,20 @@ export class TaskExecutor {
       // only one that survives into shell_exec's child env.
       this.deps.llmProvider.getProviderType(),
       gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable: gfsDeliveryEligible } : undefined,
-      generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath)
+      generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath),
+      opts?.toolNameFilter
     )
     await registerDesktopTools(nativeRegistry)
-    // Eagerly open this caller's remote OAuth partitions before the catalog is
-    // read, so grant-backed tools exist in the very first turn instead of after a
-    // failed lazy call. Best-effort: a failure here must never invalidate the
-    // registry promise or the task.
-    await this.bootstrapMcpCatalog()
+    if (opts) {
+      wrapHelperNativeTools(nativeRegistry, opts.fileNamePrefix)
+    } else {
+      this.registerSpawnAgentTool(nativeRegistry)
+      // Eagerly open this caller's remote OAuth partitions before the catalog is
+      // read, so grant-backed tools exist in the very first turn instead of after a
+      // failed lazy call. Best-effort: a failure here must never invalidate the
+      // registry promise or the task.
+      await this.bootstrapMcpCatalog()
+    }
     const mcpRegistry = this.deps.mcpManager
       ? // Thread the authenticated caller identity so oauth grantScope='user'
         // tools dispatch to the caller's per-user partition (fail-closed when
@@ -3124,7 +3487,7 @@ export class TaskExecutor {
         ? new Set(['clerum__gfs_download'])
         : undefined
     const innerController = approvalGate
-      ? new ApprovalController(this.conversation!, approvalGate, {
+      ? new ApprovalController(opts?.conversation ?? this.conversation!, approvalGate, {
           honorDenials: !cronManageGateApplies,
           toolRegistry: compositeRegistry,
           liveApprovalTools,
@@ -3194,7 +3557,8 @@ export class TaskExecutor {
     // per-task controller, so a server connecting/disconnecting BETWEEN turns
     // cannot flip `tools[]` and re-introduce cache invalidation. Ephemeral RAM
     // (not a DB column), recomputed on cold-load — consistent with #3.
-    const conversation = this.conversation!
+    // A helper's latch is its own conversation view's.
+    const conversation = opts?.conversation ?? this.conversation!
     const loopController: LoopController = new DeferrableToolController(
       innerController,
       nativeNames,

@@ -462,6 +462,10 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       try {
         return await settle(retried)
       } catch (settleErr) {
+        // Settling may read the durable task result; a Host denial there is
+        // the same authority answer as one on the read itself.
+        const access = classifyAccess(settleErr)
+        if (access) return access
         logFailure(settleErr)
         return 'error'
       }

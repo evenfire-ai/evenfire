@@ -13,10 +13,11 @@ Endpoints (plain `node:http`, no framework):
 - `GET /health`
 - `POST /webhooks/telegram` — Telegram bot webhook updates
 - `POST /webhooks/slack/:targetId` — Slack events / interactivity, per target
+- `POST /webhooks/teams/:targetId` — Microsoft Teams activities, per target
 
 In the cluster, provider traffic reaches these routes through `webhook-proxy`
-(`/webhooks/telegram` and `/webhooks/slack/:targetId` are forwarded to this
-service — the path-forwarding rule lives in
+(`/webhooks/telegram`, `/webhooks/slack/:targetId` and
+`/webhooks/teams/:targetId` are forwarded to this service — the path-forwarding rule lives in
 `isWorkflowApprovalReaderRoute` in `webhook-proxy/src/server.ts`; the proxy
 deployment is
 `../deploy/base/webhook-ingress/webhook-proxy.yaml`).
@@ -54,18 +55,18 @@ Normalized payloads become one of:
   (`/v1/runtime/workflow-approval-mediums/link-sessions/confirm`), resolving
   the CommunicationChannel ref via control-api first; Slack enrollments are
   handed off to the per-host channel-reader.
-- **Slack message** — ordinary channel messages for the bot (mention-gated
-  only when the target's `replyOnlyWhenMentioned` flag is set — default false —
-  and DMs bypass the gate; with the flag set, a channel message passes as an
-  `app_mention` event or when its text starts with a mention of the target's
-  own bot, the `botUserId` that control-api's verify-signature reads with Slack
-  `auth.test`; a leading mention of anyone else does not count)
+- **Slack message** — ordinary channel messages for the bot (a 1:1 DM always
+  passes; in a channel or group DM a message passes when its text mentions the
+  target's own bot in any position, the `botUserId` that control-api's
+  verify-signature reads with Slack `auth.test`, or, for a reply in a thread,
+  when verify-signature answers `threadState: 'sole'`, meaning this bot follows
+  that thread alone; a mention of anyone else does not count, and the stored
+  `replyOnlyWhenMentioned` is not read)
   are handed off to `channel-reader-{host}:8099/internal/slack/handoff` with a
   bearer handoff token. A typed approval command (`/approve`, `/approve always`,
   `/deny`, their `\` forms, and `/approve <target>` / `/deny <target>`) is
   recognised on the text left after every mention of the own bot is removed,
-  and is handed off as that command text in every conversation, whatever the
-  flag; the hand-off's `mentionedTargetBot` says whether the text mentioned the
+  and is handed off as that command text in every conversation; the hand-off's `mentionedTargetBot` says whether the text mentioned the
   own bot, and channel-reader answers a command without it with a notice,
   except in a 1:1 DM, where it decides. The reader asks verify-signature for the bot identity
   (`botIdentity: 'required'`) only for a human message, the only payload it
@@ -83,10 +84,11 @@ Normalized payloads become one of:
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
 decision is recorded, or when the click finds the approval no longer pending.
-Any other result is sent as a separate message, placed per the channel's
-reply-in-threads setting (Slack and Teams), through control-api's target proxy
-endpoints, and the original message keeps its buttons. A decision is submitted
-once; the reader does not send it again.
+Any other result is sent as a separate message through control-api's target
+proxy endpoints, and the original message keeps its buttons. For a decision
+made inside a thread that message goes to the same thread; for a top-level one
+the channel's reply-in-threads setting decides (Slack and Teams). A decision is
+submitted once; the reader does not send it again.
 
 Slack hand-offs (messages, enrollments, and clicks handed to channel-reader)
 are answered only after the hand-off ends, within a 2.5 s budget from the
@@ -207,3 +209,13 @@ control-api token, channel-reader handoff token) come from the
 Deploy channel-reader to every Host first, then this reader.
 [Upgrade order in Connect Slack](../docs/how-to/connect-slack.md#upgrade-order)
 gives the full order and what each mix of versions does.
+
+This reader sends `opensThread` with every verify-signature request for a
+message or mention from a person, and refuses an answer without a known
+`threadState` with `502 slack_thread_state_missing`. A control-api from before
+the release that adds Slack threads does not send it, so while that control-api
+runs with this reader (deployed before it, or left after control-api is rolled
+back on its own) those messages, `verify` codes included, do not reach the
+agent; `url_verification` challenges, button clicks and other events keep
+working. Deploy control-api first, and to roll the release back, roll back this
+reader before control-api.

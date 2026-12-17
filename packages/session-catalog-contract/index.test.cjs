@@ -373,6 +373,25 @@ test('parseIngestBatch envelope failures carry no eventIndex', () => {
   }
 })
 
+test('a version below 1 is a per-event error with its index, never an ordering error', () => {
+  for (const version of [0, -1]) {
+    assert.deepEqual(
+      c.parseIngestBatch(batch([upsert({}, version)])),
+      { ok: false, error: 'invalid_catalog_batch', reason: 'invalid_version', eventIndex: 0 },
+      `single event, version ${version}`,
+    )
+    assert.deepEqual(
+      c.parseIngestBatch(batch([upsert({ chatId: 'a' }, 4), upsert({ chatId: 'b' }, version)])),
+      { ok: false, error: 'invalid_catalog_batch', reason: 'invalid_version', eventIndex: 1 },
+      `second event, version ${version}`,
+    )
+  }
+  assert.equal(
+    c.parseIngestBatch(batch([upsert({ chatId: 'a' }, 0), upsert({ chatId: 'b' }, 3), upsert({ chatId: 'c' }, 3)])).reason,
+    'versions_not_increasing',
+  )
+})
+
 test('parseIngestBatch epoch limits: dbId 16/64 chars and seq 15 digits', () => {
   const ok = [upsert({}, 1)]
   assert.equal(c.parseIngestBatch(batch(ok, `${'a'.repeat(16)}.1`)).ok, true)

@@ -178,6 +178,11 @@ export interface Tool {
    * configured threshold.
    */
   spilloverExempt?(): boolean
+  /**
+   * Optional. This tool's own execution deadline in milliseconds. When present
+   * it replaces `LoopConfig.toolTimeout` for this tool only.
+   */
+  executionTimeoutMs?(): number
   /** Final budget/revocation fence, after result transforms and before publication. */
   finalizeResult?(
     result: ToolResult,
