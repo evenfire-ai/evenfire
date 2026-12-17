@@ -20,6 +20,8 @@ import {
   issueMcpHostControlJwt,
 } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
+import { TEAMS_FIXTURE, teamsFixtureChannel } from './helpers/teamsIdentityFixtures.js'
 import { MockGateway } from './mockGateway.js'
 import './realPostgres.requirement.ts'
 
@@ -856,8 +858,8 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     expect(reclaimed.map(row => row.id)).toEqual([failed])
   })
 
-  // The same test runs on the base SHA and on the change; Teams keeps the
-  // base claim, ack, fail and decision behaviour in this change.
+  // Teams claim, ack and fail keep the base behaviour; the decision cases
+  // follow X8 (R114 and R107).
   describe('Teams base comparison', () => {
     async function teamsSetup() {
       const s = scenario()
@@ -942,49 +944,168 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
     })
 
-    it('a Teams button decision without a row in C is refused; with the row it is recorded', async () => {
+    it('R114 refuses a Teams decision whose binding has no channel ref with or without a row in the origin, and R107 decides an active Teams identity with a matching binding ref without a row in the origin', async () => {
       const alias = (ref: string) => createHash('sha256').update(ref).digest('hex').slice(0, 16)
-      const decide = async (setup: Awaited<ReturnType<typeof teamsSetup>>) => {
-        const approvalRequestId = await createApproval({
-          hostRef: setup.s.hostRef,
-          audience: { userId: setup.userId },
-          binding: setup.binding,
-        })
-        const providerEventId = `teams:${setup.tenant}:${setup.conversation}:evt-${suffix()}`
-        const claims = jwt.decode(controlToken(setup.s.hostRef)) as McpHostControlClaims
+      const tenant = TEAMS_FIXTURE.tenantId
+      const conversation = TEAMS_FIXTURE.conversationId
+      const ref = TEAMS_FIXTURE.teamsRef
+      const senderId = TEAMS_FIXTURE.senderId
+      const objectId = TEAMS_FIXTURE.objectUserId
+      const hostRef = `${SANDBOX_NS}/caller-${suffix()}`
+      const decide = async (input: {
+        approvalRequestId: string
+        userId: string
+        gateway: unknown
+        mediumIdentity: Record<string, unknown>
+        claims: McpHostControlClaims
+      }) => {
+        const providerEventId = `teams:${tenant}:${conversation}:evt-${suffix()}`
         const result = await recordProviderApprovalDecision({
-          approvalRequestId,
-          mediumIdentity: {
-            medium: 'teams',
-            providerUserId: 'aad-teams-user',
-            providerWorkspaceId: setup.tenant,
-            providerChannelId: setup.conversation,
-            providerTarget: { communicationChannelAlias: alias(setup.s.ref) },
-          },
+          approvalRequestId: input.approvalRequestId,
+          mediumIdentity: input.mediumIdentity as never,
           providerEventId,
           decision: 'approve',
-          caller: claims,
-          gateway: new MockGateway() as never,
+          caller: input.claims,
+          gateway: input.gateway as never,
           note: null,
         })
         const event = await pool.query<{ result: string | null }>(
           `SELECT result FROM workflow_approval_provider_events WHERE provider_event_id = $1`,
           [providerEventId]
         )
-        return { result, eventResult: event.rows[0]?.result ?? null }
+        const approval = await pool.query<{ status: string }>(
+          `SELECT status FROM workflow_approval_requests WHERE id = $1`,
+          [input.approvalRequestId]
+        )
+        return {
+          result,
+          eventResult: event.rows[0]?.result ?? null,
+          status: approval.rows[0]?.status,
+        }
+      }
+      const claimsFor = (): McpHostControlClaims => {
+        const claims = jwt.decode(controlToken(hostRef)) as McpHostControlClaims
+        return { ...claims, hostRefs: [hostRef, TEAMS_FIXTURE.hostRef] }
+      }
+      const addUserWithTrigger = async () => {
+        const userId = await createUser()
+        await pool.query(
+          `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+          [userId, SANDBOX_NS]
+        )
+        return userId
       }
 
-      const withoutRow = await teamsSetup()
-      const refused = await decide(withoutRow)
-      const withRow = await teamsSetup()
-      await teamsRow(withRow.userId, withRow.tenant, withRow.conversation, withRow.s.ref)
-      const contrast = await decide(withRow)
+      // R114: no binding ref, with and without an account row in the origin.
+      const noRefBinding = {
+        medium: 'teams',
+        providerChannelId: conversation,
+        providerWorkspaceId: tenant,
+      }
+      const noRowUser = await addUserWithTrigger()
+      const noRowApproval = await createApproval({
+        hostRef,
+        audience: { userId: noRowUser },
+        binding: noRefBinding,
+      })
+      const rejectedWithoutRow = await decide({
+        approvalRequestId: noRowApproval,
+        userId: noRowUser,
+        gateway: createTeamsGatewayFake().gateway,
+        mediumIdentity: {
+          medium: 'teams',
+          providerUserId: senderId,
+          providerDirectoryUserId: objectId,
+          providerWorkspaceId: tenant,
+          providerChannelId: conversation,
+          providerTarget: { communicationChannelAlias: alias(ref) },
+        },
+        claims: claimsFor(),
+      })
 
-      expect(refused).toEqual({
+      const rowUser = await addUserWithTrigger()
+      await teamsRow(rowUser, tenant, conversation, ref)
+      const rowApproval = await createApproval({
+        hostRef,
+        audience: { userId: rowUser },
+        binding: noRefBinding,
+      })
+      const rejectedWithRow = await decide({
+        approvalRequestId: rowApproval,
+        userId: rowUser,
+        gateway: createTeamsGatewayFake().gateway,
+        mediumIdentity: {
+          medium: 'teams',
+          providerUserId: senderId,
+          providerDirectoryUserId: objectId,
+          providerWorkspaceId: tenant,
+          providerChannelId: conversation,
+          providerTarget: { communicationChannelAlias: alias(ref) },
+        },
+        claims: claimsFor(),
+      })
+
+      expect(rejectedWithoutRow).toEqual({
         result: { ok: false, status: 403, error: 'medium_identity_not_verified' },
         eventResult: 'unverified_medium',
+        status: 'pending',
       })
-      expect(contrast.result).toEqual({ ok: true, duplicate: false })
+      expect(rejectedWithRow).toEqual({
+        result: { ok: false, status: 403, error: 'medium_identity_not_verified' },
+        eventResult: 'unverified_medium',
+        status: 'pending',
+      })
+
+      // R107: an active Teams identity with the object id and a binding whose
+      // ref matches the click's alias is decided with no row in the origin.
+      const linkedUser = await addUserWithTrigger()
+      await pool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, $2)`, [
+        linkedUser,
+        TEAMS_FIXTURE.hostRef,
+      ])
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'teams', $2, $3, 'code')`,
+        [linkedUser, tenant, objectId]
+      )
+      const gatewayFake = createTeamsGatewayFake()
+      gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [linkedUser] }))
+      const matchingRefBinding = {
+        medium: 'teams',
+        providerChannelId: conversation,
+        providerWorkspaceId: tenant,
+        communicationChannelRef: ref,
+      }
+      const linkedApproval = await createApproval({
+        hostRef,
+        audience: { userId: linkedUser },
+        binding: matchingRefBinding,
+      })
+      const decided = await decide({
+        approvalRequestId: linkedApproval,
+        userId: linkedUser,
+        gateway: gatewayFake.gateway,
+        mediumIdentity: {
+          medium: 'teams',
+          providerUserId: senderId,
+          providerDirectoryUserId: objectId,
+          providerWorkspaceId: tenant,
+          providerChannelId: conversation,
+          providerTarget: { communicationChannelAlias: alias(ref) },
+        },
+        claims: claimsFor(),
+      })
+      expect(decided).toEqual({
+        result: { ok: true, duplicate: false },
+        eventResult: 'decided',
+        status: 'approved',
+      })
+      const rows = await pool.query(
+        `SELECT 1 FROM workflow_approval_medium_accounts WHERE user_id = $1 AND medium = 'teams'`,
+        [linkedUser]
+      )
+      expect(rows.rowCount).toBe(0)
     })
   })
 
