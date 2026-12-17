@@ -232,7 +232,7 @@ function notifications(effects: SessionFsmEffect[]) {
 
 /**
  * The reference rule for a Host snapshot, followed by the real dispatch and the
- * A4 predicates that do not depend on the model (S1, S2, S3, L1, L1b).
+ * invariant predicates that do not depend on the model (S1, S2, S3, L1, L1b).
  * `hostIdle` is the model's own Host answer, never read from the event: the
  * event's mark is the producer's output under test.
  */
@@ -666,7 +666,7 @@ function applyPage(m: Model, r: Real, page: Model['pages'][number], label: strin
       rule = 'live-approval'
       if (m.card !== undefined) stats.liveCardKept += 1
     } else {
-      // General rule (D-17): the catalog's phase replaces the entry's, also
+      // General rule: the catalog's phase replaces the entry's, also
       // downwards, and the entry becomes a catalog badge.
       rule = 'general'
       if (m.source !== 'catalog' && m.task !== undefined && pageTask === m.task) {

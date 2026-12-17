@@ -124,7 +124,7 @@ describe('ChatStore.listTombstones', () => {
     await expect(fs.readFile(indexPath('agent-a'), 'utf-8')).resolves.toBe('{ torn')
   })
 
-  // A3-166: one unreadable agent does not fail the call.
+  // One unreadable agent does not fail the call.
   it('reports an agent with a future index version instead of failing the call', async () => {
     await deleteChat('agent-a', 'chat-a')
     await deleteChat('agent-r', 'chat-r')
