@@ -22,3 +22,14 @@ export const HOST_TABS = [
 ] as const
 
 export type HostTab = (typeof HOST_TABS)[number]
+
+/** The URL segment of each Host tab (/agents/<name>/<segment>). */
+export const HOST_TAB_SLUGS: Record<HostTab, string> = {
+  details: 'overview',
+  model: 'model',
+  approvals: 'approval-settings',
+  advanced: 'advanced',
+  connectors: 'connectors',
+  access: 'access',
+  identity: 'identity',
+}

@@ -1,4 +1,5 @@
 import { notFound } from 'next/navigation'
+import { HOST_TAB_SLUGS } from '@constants/hostDetails'
 import HostDetailsPage from '../page'
 
 interface HostTabPageProps {
@@ -7,16 +8,7 @@ interface HostTabPageProps {
 
 export default async function HostTabPage({ params }: HostTabPageProps) {
   const { tab } = await params
-  const tabs = [
-    'overview',
-    'identity',
-    'model',
-    'connectors',
-    'access',
-    'approval-settings',
-    'advanced',
-  ]
-  if (!tabs.includes(tab)) notFound()
+  if (!Object.values(HOST_TAB_SLUGS).includes(tab)) notFound()
 
   return <HostDetailsPage />
 }
