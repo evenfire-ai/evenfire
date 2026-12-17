@@ -16478,6 +16478,7 @@ pre {
 /* File preview in a workspace tab (spec 18 §3.B.3). Its actions live in the
  * title bar; this frame contains only the preview body, without modal chrome. */
 .da-gfs-preview-page {
+  position: relative;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -16493,7 +16494,7 @@ pre {
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -16542,6 +16543,7 @@ pre {
 }
 
 .da-gfs-markdown-preview-dialog__body {
+  position: relative;
   min-width: 0;
   min-height: 0;
   overflow: auto;
@@ -16568,6 +16570,188 @@ pre {
 .da-gfs-markdown-preview__content img {
   max-width: 100%;
   height: auto;
+}
+
+.da-gfs-markdown-preview__content .da-gfs-markdown-mermaid {
+  max-width: 100%;
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid rgba(var(--edge-rgb), 0.3);
+  border-radius: var(--radius-sm);
+  background: var(--diagram-surface);
+}
+
+.da-gfs-markdown-preview__content .da-gfs-markdown-mermaid img {
+  display: block;
+  margin: 0 auto;
+}
+
+.da-gfs-markdown-mermaid__open {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: zoom-in;
+}
+
+.da-gfs-markdown-mermaid__open:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.85);
+  outline-offset: 3px;
+}
+
+.da-gfs-mermaid-viewer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  padding: 0;
+  background: transparent;
+}
+
+.da-gfs-mermaid-viewer__region {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel);
+  box-shadow: none;
+}
+
+.da-gfs-mermaid-viewer__actions {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+}
+
+.da-gfs-mermaid-viewer__header {
+  box-sizing: border-box;
+  height: calc(var(--space-3) * 2 + var(--control-height-lg) + 1px);
+  min-height: 0;
+}
+
+.da-gfs-mermaid-viewer__preset.ui-button,
+.da-gfs-mermaid-viewer__zoom-button.ui-icon-button {
+  flex: 0 0 auto;
+  border: 1px solid rgba(var(--edge-rgb), 0.56);
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.da-gfs-mermaid-viewer__preset.ui-button:hover:enabled,
+.da-gfs-mermaid-viewer__zoom-button.ui-icon-button:hover:enabled {
+  border-color: rgba(var(--accent-rgb), 0.68);
+  background: var(--surface-hover);
+}
+
+.da-gfs-mermaid-viewer__zoom {
+  min-width: 7rem;
+  flex: 0 1 10rem;
+}
+
+.da-gfs-mermaid-viewer__zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.da-gfs-mermaid-viewer__zoom-slider-wrap {
+  position: relative;
+  min-width: 4rem;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  padding-block: var(--space-2);
+}
+
+.da-gfs-mermaid-viewer__zoom-slider {
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  accent-color: var(--accent-strong);
+  cursor: pointer;
+}
+
+.da-gfs-mermaid-viewer__zoom-slider:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.85);
+  outline-offset: 3px;
+}
+
+.da-gfs-mermaid-viewer__zoom-tooltip {
+  position: absolute;
+  bottom: calc(100% - var(--space-0-5));
+  z-index: 1;
+  padding: var(--space-0-5) var(--space-1-5);
+  transform: translateX(-50%);
+  border: 1px solid rgba(var(--edge-rgb), 0.5);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-soft);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-tight);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.da-gfs-mermaid-viewer__zoom-tooltip::after {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  width: var(--space-1-5);
+  height: var(--space-1-5);
+  transform: translate(-50%, -50%) rotate(45deg);
+  border-right: 1px solid rgba(var(--edge-rgb), 0.5);
+  border-bottom: 1px solid rgba(var(--edge-rgb), 0.5);
+  background: var(--bg-elev);
+  content: '';
+}
+
+.da-gfs-mermaid-viewer__viewport {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  touch-action: auto;
+  background: var(--diagram-surface);
+  cursor: auto;
+  user-select: none;
+}
+
+.da-gfs-mermaid-viewer__viewport:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.85);
+  outline-offset: -2px;
+}
+
+.da-gfs-mermaid-viewer__viewport.is-zoomed {
+  cursor: grab;
+}
+
+.da-gfs-mermaid-viewer__viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.da-gfs-mermaid-viewer__viewport img {
+  max-width: none;
+  display: block;
+  margin: auto;
+  pointer-events: none;
+}
+
+.da-gfs-markdown-preview__content .da-gfs-markdown-mermaid__note {
+  margin: 0 0 var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
 }
 
 .da-gfs-markdown-preview__content .gfs-markdown-table-scroll {
@@ -17622,6 +17806,21 @@ pre {
   .da-gfs-markdown-preview-dialog__body,
   .da-gfs-video-preview-dialog__body {
     padding: var(--space-2);
+  }
+
+  .da-gfs-mermaid-viewer {
+    padding: 0;
+  }
+
+  .da-gfs-mermaid-viewer__actions {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: var(--space-1);
+  }
+
+  .da-gfs-mermaid-viewer__zoom {
+    min-width: 5rem;
+    flex: 0 1 8rem;
   }
 
   .da-gfs-manage-dialog__header {

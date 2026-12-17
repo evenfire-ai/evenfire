@@ -57,6 +57,7 @@ DEFAULT_CLUSTER_VITEST_SUITES=(
   mcp-host/artifacts.e2e.test.ts
   mcp-host/crd.test.ts
   mcp-host/health.test.ts
+  mcp-host/tool-discovery.test.ts
 )
 DEFAULT_VITEST_SUITES=("${DEFAULT_CLUSTER_VITEST_SUITES[@]}")
 

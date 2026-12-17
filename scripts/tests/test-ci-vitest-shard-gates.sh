@@ -561,7 +561,10 @@ SHELL_GATE_ID = "shell-syntax-gate".freeze
 SHELL_GATE_NAME = "Shell script syntax (bash -n)".freeze
 SHELL_PART_COUNT = 3
 SHELL_PART_NAME = /\AShell script syntax \(part (\d+)\/(\d+)\)\z/
-SHELL_ALONE = { "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh" }.freeze
+SHELL_ALONE = {
+  "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh",
+  "Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR" => "TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh"
+}.freeze
 
 group("shell syntax gate") do |errors|
   parts = jobs.select { |_, j| j["name"].to_s.match?(SHELL_PART_NAME) }.keys
@@ -745,6 +748,7 @@ mutation 'continue-on-error on a shell part' 'shell-syntax-part-2 has continue-o
 mutation 'an if on a shell part' 'shell-syntax-part-3 has an if:' shell-syntax-part-3 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    if: github.event_name == \'push\'\n'
 mutation 'a shell step skipped' 'has an if: false' shell-syntax-part-1 $'      - name: Run bash -n on all .sh files\n' $'      - name: Run bash -n on all .sh files\n        if: false\n'
 mutation 'another step beside the Minikube contract' 'shell-syntax-part-3 steps are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n      - name: Test the image manifest\n        run: bash scripts/tests/test-images-manifest.sh\n'
+mutation 'the trailing-slash TMPDIR contract step dropped' "shell-syntax-part-3 'Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR' runs []" shell-syntax-part-3 $'      - name: Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR\n        # macOS gives TMPDIR a trailing slash, so "${TMPDIR:-/tmp}/x" holds an\n        # interior "//"; run the contract suite in that shape too (#1942).\n        run: TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh\n' ''
 mutation 'a shell part without full history' 'does not start with a full-history checkout' shell-syntax-part-2 'fetch-depth: 0' 'fetch-depth: 1'
 mutation 'shell gate step softened' 'a gate step has continue-on-error' shell-syntax-gate $'      - name: Every part succeeded\n' $'      - name: Every part succeeded\n        continue-on-error: true\n'
 mutation 'concurrency never cancels' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: false'

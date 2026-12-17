@@ -99,7 +99,6 @@ interface PendingMediaGroupEntry {
   chatId: string
   chatType: string
   senderId: string
-  senderUsername: string
   senderIsBot: boolean
   hasSenderChat: boolean
   mediaGroupId: string
@@ -637,7 +636,6 @@ export class TelegramAdapter implements ChannelAdapter {
     const chatType = callbackMessage?.chat?.type || 'unknown'
     const rawSenderId = (ctx.from as { id?: number | string } | undefined)?.id
     const senderId = rawSenderId === undefined || rawSenderId === null ? null : String(rawSenderId)
-    const senderUsername = ctx.from?.username || 'no-username'
     const senderIsBot = (ctx.from as { is_bot?: boolean } | undefined)?.is_bot === true
     const callbackId = callbackQuery?.id || `unknown-${Date.now()}`
     const messageId = callbackMessage?.message_id ?? callbackId
@@ -675,7 +673,6 @@ export class TelegramAdapter implements ChannelAdapter {
       chatId,
       chatType,
       senderId,
-      senderUsername,
       senderIsBot,
       hasSenderChat: false,
       messageId,
@@ -845,7 +842,6 @@ export class TelegramAdapter implements ChannelAdapter {
       chatId: entry.chatId,
       chatType: entry.chatType,
       senderId: entry.senderId,
-      senderUsername: entry.senderUsername,
       senderIsBot: entry.senderIsBot,
       hasSenderChat: entry.hasSenderChat,
       messageId: first.messageId,
@@ -905,7 +901,6 @@ export class TelegramAdapter implements ChannelAdapter {
 
     const rawSenderId = (ctx.from as { id?: number | string } | undefined)?.id
     const senderId = rawSenderId === undefined || rawSenderId === null ? null : String(rawSenderId)
-    const senderUsername = ctx.from?.username || 'no-username'
     const chatId = ctx.chat?.id.toString() || ''
     const chatType = ctx.chat?.type || 'unknown'
     const chatRecord = (ctx.chat ?? {}) as {
@@ -1014,7 +1009,6 @@ export class TelegramAdapter implements ChannelAdapter {
         chatId,
         chatType,
         senderId,
-        senderUsername,
         senderIsBot,
         hasSenderChat,
         mediaGroupId,
@@ -1033,7 +1027,6 @@ export class TelegramAdapter implements ChannelAdapter {
       chatId,
       chatType,
       senderId,
-      senderUsername,
       senderIsBot,
       hasSenderChat,
       messageId: rawMsg.message_id ?? Date.now(),

@@ -1,20 +1,23 @@
 // @vitest-environment jsdom
-import { useReducer } from 'react'
+import { type ComponentProps, useReducer } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { EditorEntryReadOwner } from '../lib/editor/entry'
 import { EditorMarkdownPreview } from './EditorMarkdownPreview'
 
 const rendererFault = vi.hoisted(() => ({ attempts: 0 }))
+const editorMarkdown =
+  '# private\n\n| Name | Value |\n| --- | --- |\n| Row | Kept |\n\n```mermaid\nflowchart LR\n  A --> B\n```'
 vi.mock('./GfsMarkdownPreview/GfsMarkdownContent', async importOriginal => {
   const original = await importOriginal<typeof import('./GfsMarkdownPreview/GfsMarkdownContent')>()
   return {
-    GfsMarkdownContent: ({ source }: { source: string }) => {
+    GfsMarkdownContent: (props: ComponentProps<typeof original.GfsMarkdownContent>) => {
+      const { source } = props
       if (source === '# controlled failure') {
         rendererFault.attempts += 1
         throw new Error('controlled renderer failure')
       }
-      return <original.GfsMarkdownContent source={source} />
+      return <original.GfsMarkdownContent {...props} />
     },
   }
 })
@@ -25,9 +28,9 @@ it('renders the current entry Preview, returns to Edit, and removes it on concea
   const owner = new EditorEntryReadOwner({
     read: async () => ({
       kind: 'content',
-      text: '# private',
+      text: editorMarkdown,
       version: 1,
-      bytes: new TextEncoder().encode('# private'),
+      bytes: new TextEncoder().encode(editorMarkdown),
       codec: { bom: false, newline: 'lf' },
       resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
     }),
@@ -74,6 +77,13 @@ it('renders the current entry Preview, returns to Edit, and removes it on concea
     expect(screen.queryByRole('heading', { name: 'private' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
     expect(screen.getByRole('heading', { name: 'private' })).not.toBeNull()
+    const editorPreview = screen.getByRole('region', { name: 'Markdown Preview' })
+    expect(editorPreview.querySelector('[aria-label="Scrollable Markdown table"]')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Open Mermaid diagram preview' })).toBeNull()
+    expect(screen.queryByRole('img', { name: 'Mermaid diagram' })).toBeNull()
+    expect(editorPreview.querySelector('pre > code.language-mermaid')?.textContent).toContain(
+      'flowchart LR'
+    )
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     expect(screen.queryByRole('heading', { name: 'private' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
