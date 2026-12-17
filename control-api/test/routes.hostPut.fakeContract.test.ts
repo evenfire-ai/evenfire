@@ -17,7 +17,11 @@
  * Both sides start from one object: it is seeded in the in-memory apiserver,
  * read through the real GET, and that answer seeds the fake.
  *
- * The script runs once per Host CRD version. On the current CRD it also records
+ * The script runs once per Host CRD version, and so does a second one on strict
+ * field validation: a Host write that changes `spec.approval` is sent with
+ * `fieldValidation: 'Strict'`, so on the v0.12.1 CRD a field that CRD lacks is
+ * refused with `422 approval_field_unsupported` instead of pruned. On the
+ * current CRD the first script also records
  * the bodies Control UI tests consume, in test/fixtures/wire/: with
  * UPDATE_WIRE_GOLDENS=1 it writes them; otherwise it asserts they are unchanged.
  * Two of them are not script steps, and both are recorded with
@@ -33,6 +37,7 @@ import {
   type HostObject,
   createFakeControlApi,
 } from '../../control-ui/test/fixtures/fakeControlApi'
+import { config } from '../src/config.js'
 import {
   ADMINISTRATIVE_INTENT_ANNOTATION,
   ADMINISTRATIVE_INTENT_GENERATION_ANNOTATION,
@@ -45,6 +50,7 @@ import {
   type HostRouteHarness,
   buildHostRouteHarness,
   kubernetesStatus,
+  seedConfirmedTelegramChannel,
 } from './helpers/hostRouteHarness.js'
 
 const UPDATE = process.env.UPDATE_WIRE_GOLDENS === '1'
@@ -81,10 +87,16 @@ const SEED: HarnessObject = {
 }
 
 type Answer = { status: number; body: unknown }
+// What the STATUS step writes: the seed's own status. The fake's `bumpVersion`
+// moves the version and nothing else, so the real side writes the status the
+// Host already has; the harness moves the version on every status write.
+const STATUS_WRITTEN = SEED.status
 type Answers = Record<string, Answer>
 type Step = {
   label: string
-  method: 'GET' | 'PUT'
+  // STATUS is a write to the status subresource: the apiserver moves the
+  // version and leaves metadata.generation, and control-api answers nothing.
+  method: 'GET' | 'PUT' | 'STATUS'
   path: string
   body?: (answers: Answers) => unknown
 }
@@ -148,7 +160,8 @@ const SCRIPT: Step[] = [
     }),
   },
   {
-    // Versioned: a version-less write could not change spec.approval.
+    // Versioned: a version-less write could not change spec.approval. Every
+    // field it sets is one both CRDs declare, so both store it.
     label: VERSIONED_APPROVAL_CHANGE,
     method: 'PUT',
     path: HOST_PATH,
@@ -158,7 +171,6 @@ const SCRIPT: Step[] = [
         ...specOf(a, NO_APPROVAL_CHANGE),
         approval: {
           defaultPolicy: 'cli_only',
-          modeCeiling: 'manual',
           channels: { telegram: { enabled: true } },
           tools: { shell_exec: false },
         },
@@ -166,7 +178,8 @@ const SCRIPT: Step[] = [
     }),
   },
   {
-    // v0.12.1 prunes modeCeiling, so there this write leaves the spec unchanged.
+    // v0.12.1 lacks modeCeiling: there strict field validation refuses this
+    // write with 422 approval_field_unsupported, and nothing is stored.
     label: CURRENT_CRD_ONLY_CHANGE,
     method: 'PUT',
     path: HOST_PATH,
@@ -266,34 +279,20 @@ const SCRIPT: Step[] = [
   },
 ]
 
-// The approval lock's script (hostSpecValidation.ts hostApprovalLockIssue),
-// run on a Host with an active Telegram channel. Its seed has an open policy,
-// so a more restricting one is a candidate, and no ceiling, which the lock
+// The capping check's scripts (hostSpecValidation.ts hostApprovalCappingWarnings),
+// run on a Host with an active Telegram channel, once with a working
+// CommunicationChannel list and once while that list fails. They run on the
+// current Host CRD only: their subject is the capping check. Each step reads
+// the Host, then PUTs one change versioned from that read, so no step meets a
+// stale version. The seed has an open policy and no ceiling, which the check
 // ranks allow_all.
-const LOCK_SEED: HarnessObject = {
+const CAPPING_SEED: HarnessObject = {
   ...SEED,
   spec: {
     ...(SEED.spec as Record<string, unknown>),
     approval: { defaultPolicy: 'channel_users', channels: {} },
   },
 }
-const ACTIVE_TELEGRAM_CHANNEL: HarnessObject = {
-  apiVersion: 'clerum.io/v1alpha1',
-  kind: 'CommunicationChannel',
-  metadata: { name: 'foo-telegram' },
-  spec: {
-    hostRef: 'foo',
-    telegram: [{ channelId: '-1001234567890', chatType: 'group', title: 'Release room' }],
-  },
-}
-const LOCK_READ = 'lock: read'
-const LOCK_LOWERED = 'lock: versioned PUT lowering the ceiling'
-const LOCK_RE_READ = 'lock: re-read'
-const LOCK_RAISED = 'lock: versioned PUT raising the ceiling'
-const LOCK_RE_READ_2 = 'lock: second re-read'
-const LOCK_POLICY = 'lock: versioned PUT restricting the policy'
-const LOCK_SWITCH_AND_CEILING = 'lock: versioned PUT lowering the ceiling and a channel switch'
-const LOCK_VERSIONLESS_LOWERED = 'lock: version-less PUT lowering the ceiling'
 
 function withApproval(answers: Answers, label: string, change: Record<string, unknown>) {
   const spec = specOf(answers, label)
@@ -303,89 +302,158 @@ function withApproval(answers: Answers, label: string, change: Record<string, un
   }
 }
 
-const LOCK_SCRIPT: Step[] = [
-  { label: LOCK_READ, method: 'GET', path: HOST_PATH },
-  {
-    label: LOCK_LOWERED,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => withApproval(a, LOCK_READ, { modeCeiling: 'manual' }),
+const CAPPING_STEPS = [
+  'lower the ceiling to manual',
+  'raise it to allow_all',
+  'restrict the policy to cli_only',
+  'open it to channel_users',
+  "turn Telegram's switch off",
+  'save the capped Host again with only contextRef changed',
+  'all together, with a raise',
+] as const
+type CappingStep = (typeof CAPPING_STEPS)[number]
+const SAVED_AGAIN: CappingStep = 'save the capped Host again with only contextRef changed'
+const TELEGRAM_OFF: CappingStep = "turn Telegram's switch off"
+const ALL_TOGETHER: CappingStep = 'all together, with a raise'
+
+/** Each capping step's PUT body, built from the read just before it. */
+const CAPPING_BODIES: Record<CappingStep, (answers: Answers, read: string) => unknown> = {
+  'lower the ceiling to manual': (a, read) => withApproval(a, read, { modeCeiling: 'manual' }),
+  'raise it to allow_all': (a, read) => withApproval(a, read, { modeCeiling: 'allow_all' }),
+  'restrict the policy to cli_only': (a, read) =>
+    withApproval(a, read, { defaultPolicy: 'cli_only' }),
+  'open it to channel_users': (a, read) =>
+    withApproval(a, read, { defaultPolicy: 'channel_users' }),
+  "turn Telegram's switch off": (a, read) =>
+    withApproval(a, read, { channels: { telegram: { allowModeChange: false } } }),
+  'save the capped Host again with only contextRef changed': (a, read) => ({
+    metadata: { resourceVersion: versionOf(a, read) },
+    spec: { ...specOf(a, read), contextRef: 'ctx-b' },
+  }),
+  // withApproval merges shallowly: `channels` is built from the read, so the
+  // read's Telegram block is kept.
+  'all together, with a raise': (a, read) => {
+    const approval = specOf(a, read).approval as Record<string, unknown>
+    return withApproval(a, read, {
+      modeCeiling: 'auto',
+      defaultPolicy: 'designated_approvers',
+      channels: {
+        ...(approval.channels as Record<string, unknown>),
+        slack: { allowModeChange: false },
+        teams: { allowModeChange: false },
+        email: { allowModeChange: true },
+      },
+    })
   },
-  { label: LOCK_RE_READ, method: 'GET', path: HOST_PATH },
-  {
-    // v0.12.1 pruned the stored manual, so there this PUT leaves the spec unchanged.
-    label: LOCK_RAISED,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => withApproval(a, LOCK_RE_READ, { modeCeiling: 'allow_all' }),
-  },
-  { label: LOCK_RE_READ_2, method: 'GET', path: HOST_PATH },
-  {
-    label: LOCK_POLICY,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => withApproval(a, LOCK_RE_READ_2, { defaultPolicy: 'cli_only' }),
-  },
-  {
-    label: LOCK_SWITCH_AND_CEILING,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a =>
-      withApproval(a, LOCK_RE_READ_2, {
-        modeCeiling: 'auto',
-        channels: { telegram: { allowModeChange: false } },
-      }),
-  },
-  {
-    // The lock runs before the version rule, which then refuses the write.
-    label: LOCK_VERSIONLESS_LOWERED,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => {
-      const { spec } = withApproval(a, LOCK_RE_READ_2, { modeCeiling: 'manual' })
-      return { spec }
+}
+
+const cappingReadLabel = (script: string, step: CappingStep) => `${script}: read before ${step}`
+const cappingPutLabel = (script: string, step: CappingStep) => `${script}: versioned PUT to ${step}`
+
+function cappingScript(script: string): Step[] {
+  return CAPPING_STEPS.flatMap((step): Step[] => [
+    { label: cappingReadLabel(script, step), method: 'GET', path: HOST_PATH },
+    {
+      label: cappingPutLabel(script, step),
+      method: 'PUT',
+      path: HOST_PATH,
+      body: a => CAPPING_BODIES[step](a, cappingReadLabel(script, step)),
+    },
+  ])
+}
+
+const CAPPING = 'capping'
+const CAPPING_FAILED_LIST = 'capping, failed list'
+const CAPPING_SCRIPT = cappingScript(CAPPING)
+const CAPPING_FAILED_LIST_SCRIPT = cappingScript(CAPPING_FAILED_LIST)
+
+const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
+const CEILING_WARNING = {
+  code: 'approval_ceiling_lowered',
+  field: 'spec.approval.modeCeiling',
+  message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+}
+const POLICY_WARNING = {
+  code: 'approval_policy_restricted',
+  field: 'spec.approval.defaultPolicy',
+  message: `spec.approval.defaultPolicy limits who runs above Manual ${ACTIVE}: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again`,
+}
+const switchWarning = (channel: 'telegram' | 'slack' | 'teams', Type: string) => ({
+  code: 'approval_channel_capped',
+  field: `spec.approval.channels.${channel}.allowModeChange`,
+  message: `spec.approval.channels.${channel}.allowModeChange is false ${ACTIVE}: the ${Type} sessions of this Host will get approval cards again`,
+})
+const UNCHECKED_CEILING = {
+  code: 'approval_channels_unchecked',
+  field: 'spec.approval.modeCeiling',
+  message:
+    'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
+}
+const UNCHECKED_POLICY = {
+  code: 'approval_channels_unchecked',
+  field: 'spec.approval.defaultPolicy',
+  message:
+    'spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again',
+}
+const uncheckedSwitch = (channel: 'telegram' | 'slack' | 'teams', Type: string) => ({
+  code: 'approval_channels_unchecked',
+  field: `spec.approval.channels.${channel}.allowModeChange`,
+  message: `spec.approval.channels.${channel}.allowModeChange is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its ${Type} sessions will get approval cards again`,
+})
+
+type CappingRun = 'active' | 'failedList'
+
+const CAPPING_RUNS: Record<
+  CappingRun,
+  { script: string; steps: Step[]; warnings: Record<CappingStep, unknown[] | undefined> }
+> = {
+  active: {
+    script: CAPPING,
+    steps: CAPPING_SCRIPT,
+    warnings: {
+      'lower the ceiling to manual': [CEILING_WARNING],
+      'raise it to allow_all': undefined,
+      'restrict the policy to cli_only': [POLICY_WARNING],
+      'open it to channel_users': undefined,
+      "turn Telegram's switch off": [switchWarning('telegram', 'Telegram')],
+      'save the capped Host again with only contextRef changed': undefined,
+      'all together, with a raise': [
+        CEILING_WARNING,
+        POLICY_WARNING,
+        switchWarning('slack', 'Slack'),
+        switchWarning('teams', 'Teams'),
+      ],
     },
   },
-]
+  failedList: {
+    script: CAPPING_FAILED_LIST,
+    steps: CAPPING_FAILED_LIST_SCRIPT,
+    warnings: {
+      'lower the ceiling to manual': [UNCHECKED_CEILING],
+      'raise it to allow_all': undefined,
+      'restrict the policy to cli_only': [UNCHECKED_POLICY],
+      'open it to channel_users': undefined,
+      "turn Telegram's switch off": [uncheckedSwitch('telegram', 'Telegram')],
+      'save the capped Host again with only contextRef changed': undefined,
+      'all together, with a raise': [
+        UNCHECKED_CEILING,
+        UNCHECKED_POLICY,
+        uncheckedSwitch('slack', 'Slack'),
+        uncheckedSwitch('teams', 'Teams'),
+      ],
+    },
+  },
+}
 
-// The approval lock's script while control-api's CommunicationChannel list
-// fails, on the same seed and channel: a write that only lowers the ceiling is
-// accepted with the unchecked-channels warning, one with a refusal candidate
-// answers 500, and one with no candidate never reads the list.
-const FAILED_LIST_READ = 'failed list: read'
-const FAILED_LIST_LOWERED = 'failed list: versioned PUT lowering the ceiling'
-const FAILED_LIST_RE_READ = 'failed list: re-read'
-const FAILED_LIST_POLICY = 'failed list: versioned PUT restricting the policy'
-const FAILED_LIST_RAISED = 'failed list: versioned PUT raising the ceiling'
-
-const FAILED_LIST_SCRIPT: Step[] = [
-  { label: FAILED_LIST_READ, method: 'GET', path: HOST_PATH },
-  {
-    label: FAILED_LIST_LOWERED,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => withApproval(a, FAILED_LIST_READ, { modeCeiling: 'manual' }),
-  },
-  { label: FAILED_LIST_RE_READ, method: 'GET', path: HOST_PATH },
-  {
-    label: FAILED_LIST_POLICY,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => withApproval(a, FAILED_LIST_RE_READ, { defaultPolicy: 'cli_only' }),
-  },
-  {
-    label: FAILED_LIST_RAISED,
-    method: 'PUT',
-    path: HOST_PATH,
-    body: a => withApproval(a, FAILED_LIST_RE_READ, { modeCeiling: 'allow_all' }),
-  },
-]
+const CAPPING_WIRE_SOURCE =
+  "control-api/test/routes.hostPut.fakeContract.test.ts: the `warnings` of the capping scripts' all-together step, a versioned PUT /api/v1/admin/hosts/foo on the current Host CRD whose spec.approval is { modeCeiling: 'auto', defaultPolicy: 'designated_approvers', channels: { telegram: { allowModeChange: false }, slack: { allowModeChange: false }, teams: { allowModeChange: false }, email: { allowModeChange: true } } } over a stored { modeCeiling: 'allow_all', defaultPolicy: 'channel_users', channels: { telegram: { allowModeChange: false } } }, on a Host with an active Telegram channel: `active` with a working CommunicationChannel list, `failedList` while that list fails"
 
 /** What the routes did at the apiserver and the administrative-operation service during one step. */
 type StepEffects = {
   replaces: HarnessWrite[]
   patches: HarnessWrite[]
   operations: AdministrativeOperationCall[]
+  listCalls: HostRouteHarness['listCalls']
 }
 
 type Observation = Answer & {
@@ -393,6 +461,8 @@ type Observation = Answer & {
   method: Step['method']
   stored: HostObject
   storedMoved: boolean
+  /** Whether the stored Host's metadata.generation moved: only a spec change moves it. */
+  generationMoved: boolean
   /** Whether the answer's Host carries the stored version; null when it has no Host. */
   answerIsStored: boolean | null
 }
@@ -412,7 +482,7 @@ async function runScript(side: Side, script: Step[] = SCRIPT): Promise<Observati
   const answers: Answers = {}
   const observations: Observation[] = []
   for (const step of script) {
-    const before = side.stored().metadata.resourceVersion
+    const { resourceVersion: before, generation: generationBefore } = side.stored().metadata
     const answer = await side.send(step, step.body?.(answers))
     answers[step.label] = answer
     const stored = side.stored()
@@ -423,6 +493,7 @@ async function runScript(side: Side, script: Step[] = SCRIPT): Promise<Observati
       method: step.method,
       stored,
       storedMoved: stored.metadata.resourceVersion !== before,
+      generationMoved: stored.metadata.generation !== generationBefore,
       answerIsStored: version === undefined ? null : version === stored.metadata.resourceVersion,
     })
   }
@@ -435,6 +506,11 @@ function realSide(harness: HostRouteHarness, effects: Map<string, StepEffects>):
       const replaces = harness.replaceBodies.length
       const patches = harness.patchBodies.length
       const operations = harness.adminOperations.length
+      const lists = harness.listCalls.length
+      if (step.method === 'STATUS') {
+        harness.store.writeStatus('hosts', 'foo', STATUS_WRITTEN)
+        return { status: 204, body: null }
+      }
       const call =
         step.method === 'GET'
           ? request(harness.app).get(step.path)
@@ -446,6 +522,7 @@ function realSide(harness: HostRouteHarness, effects: Map<string, StepEffects>):
         replaces: harness.replaceBodies.slice(replaces),
         patches: harness.patchBodies.slice(patches),
         operations: harness.adminOperations.slice(operations),
+        listCalls: harness.listCalls.slice(lists),
       })
       return { status: res.status, body: res.body as unknown }
     },
@@ -460,6 +537,10 @@ function realSide(harness: HostRouteHarness, effects: Map<string, StepEffects>):
 function fakeSide(fake: FakeControlApi): Side {
   return {
     async send(step, body) {
+      if (step.method === 'STATUS') {
+        fake.bumpVersion('foo', 'status')
+        return { status: 204, body: null }
+      }
       const response = await fake.fetch(
         `/control-api${step.path}`,
         step.method === 'GET'
@@ -514,6 +595,7 @@ function comparable(observation: Observation) {
     body: normalizeBody(observation.body),
     stored: normalizeHost(observation.stored),
     storedMoved: observation.storedMoved,
+    generationMoved: observation.generationMoved,
     answerIsStored: observation.answerIsStored,
   }
 }
@@ -550,7 +632,7 @@ const RBAC_FORBIDDEN_MESSAGE =
   'hosts.clerum.io "foo" is forbidden: User "system:serviceaccount:control-plane:control-api" cannot update resource "hosts" in API group "clerum.io" in the namespace "mcp-host"'
 
 // Accepted PUTs whose stored spec changes (a new generation) or stays the same,
-// per Host CRD: v0.12.1 prunes the only change CURRENT_CRD_ONLY_CHANGE makes.
+// per Host CRD: v0.12.1 refuses CURRENT_CRD_ONLY_CHANGE, so it is in neither.
 const SPEC_CHANGING_PUTS = {
   current: [
     NO_APPROVAL_CHANGE,
@@ -570,8 +652,81 @@ const SPEC_CHANGING_PUTS = {
 }
 const SPEC_UNCHANGED_PUTS = {
   current: [UNCHANGED_FIRST, UNCHANGED_SECOND],
-  'v0.12.1': [CURRENT_CRD_ONLY_CHANGE, UNCHANGED_FIRST, UNCHANGED_SECOND],
+  'v0.12.1': [UNCHANGED_FIRST, UNCHANGED_SECOND],
 }
+
+// control-api's 422 for a write strict field validation refused over one field
+// under spec.approval (hostFieldValidation.ts hostSchemaFieldsRejectedBody).
+const MODE_CEILING_UNSUPPORTED = {
+  error: 'approval_field_unsupported',
+  fields: ['spec.approval.modeCeiling'],
+  errors: [
+    {
+      field: 'spec.approval.modeCeiling',
+      message: "spec.approval.modeCeiling is not in this cluster's Host schema",
+    },
+  ],
+}
+
+// The apiserver's strict field validation refusals, captured on a v0.12.1 Host CRD.
+const STRICT_CAPTURE = JSON.parse(
+  readFileSync(new URL('host-strict-field-validation.v0.12.1.wire.json', WIRE_DIR), 'utf8')
+) as {
+  rejections: Array<{ case: string; named: string[] }>
+  ordering: { first: string }
+}
+const capturedNamed = (name: string): string[] => {
+  const entry = STRICT_CAPTURE.rejections.find(rejection => rejection.case === name)
+  if (!entry) throw new Error(`no captured rejection "${name}"`)
+  return entry.named
+}
+
+// The strict script: each Host CRD stores what it declares and refuses the
+// rest, and a stale write that also carries an undeclared field meets the
+// apiserver's checks in the order Task 1 captured.
+const STRICT_READ = 'strict: read'
+const STRICT_TWO_FIELDS = "strict: versioned PUT adding Teams' switch and a ceiling"
+const STRICT_RE_READ = 'strict: re-read'
+const STRICT_COPIED = 'strict: versioned PUT copying the block, contextRef changed'
+const STRICT_STALE = "strict: PUT with the first read's stale version and a ceiling"
+
+const STRICT_SCRIPT: Step[] = [
+  { label: STRICT_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: STRICT_TWO_FIELDS,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => {
+      const approval = specOf(a, STRICT_READ).approval as Record<string, unknown>
+      return withApproval(a, STRICT_READ, {
+        modeCeiling: 'auto',
+        channels: {
+          ...(approval.channels as Record<string, unknown>),
+          teams: { allowModeChange: false },
+        },
+      })
+    },
+  },
+  { label: STRICT_RE_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: STRICT_COPIED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      metadata: { resourceVersion: versionOf(a, STRICT_RE_READ) },
+      spec: { ...specOf(a, STRICT_RE_READ), contextRef: 'ctx-strict' },
+    }),
+  },
+  {
+    label: STRICT_STALE,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      ...withApproval(a, STRICT_RE_READ, { modeCeiling: 'manual' }),
+      metadata: { resourceVersion: versionOf(a, STRICT_READ) },
+    }),
+  },
+]
 
 describe.each(['current', 'v0.12.1'] as const)(
   'fake control-api against the real Host routes (%s Host CRD)',
@@ -681,6 +836,20 @@ describe.each(['current', 'v0.12.1'] as const)(
       expect(intentOf(UNCHANGED_FIRST)).not.toBe(intentOf(UNCHANGED_SECOND))
     })
 
+    // Registered for the v0.12.1 CRD only, so no run reports a skipped test.
+    if (crd === 'v0.12.1') {
+      it('real routes: on the v0.12.1 CRD, an approval change the CRD cannot store answers approval_field_unsupported and stores nothing', () => {
+        const observation = observed(CURRENT_CRD_ONLY_CHANGE)
+        expect(observation.status).toBe(422)
+        expect(observation.body).toEqual(MODE_CEILING_UNSUPPORTED)
+        expect(observation.storedMoved).toBe(false)
+        // The replace was sent, with Strict, and refused.
+        expect(
+          effects.get(CURRENT_CRD_ONLY_CHANGE)?.replaces.map(write => write.fieldValidation)
+        ).toEqual(['Strict'])
+      })
+    }
+
     // Registered for the current CRD only, so no run reports a skipped test.
     if (crd !== 'current') return
 
@@ -772,166 +941,285 @@ describe.each(['current', 'v0.12.1'] as const)(
   }
 )
 
-describe.each(['current', 'v0.12.1'] as const)(
-  'fake control-api against the real Host routes while a Telegram channel is active (%s Host CRD)',
-  crd => {
-    let harness: HostRouteHarness
-    let real: Observation[] = []
-    let faked: Observation[] = []
-    const observed = (label: string): Observation => {
-      const observation = real.find(candidate => candidate.label === label)
-      if (!observation) throw new Error(`no real observation for "${label}"`)
-      return observation
-    }
-
-    beforeAll(async () => {
-      harness = buildHostRouteHarness({ crd, allowedModels: ALLOWED_MODELS })
-      harness.store.seed('hosts', LOCK_SEED)
-      harness.store.seed('communicationchannels', ACTIVE_TELEGRAM_CHANNEL)
-      const seedRead = await request(harness.app)
-        .get(HOST_PATH)
-        .set('x-correlation-id', CORRELATION_ID)
-      expect(seedRead.status).toBe(200)
-      const fake = createFakeControlApi({
-        hosts: { foo: seedRead.body as HostObject },
-        crd,
-        versionRule: true,
-        activeFixedModeChannels: ['foo'],
-      })
-      real = await runScript(realSide(harness, new Map()), LOCK_SCRIPT)
-      faked = await runScript(fakeSide(fake), LOCK_SCRIPT)
-    })
-
-    afterAll(() => harness?.dispose())
-
-    it('answers and stores as the real routes at every step of the lock script', () => {
-      expect(faked.map(observation => observation.label)).toEqual(
-        LOCK_SCRIPT.map(step => step.label)
-      )
-      for (const [index, observation] of real.entries()) {
-        expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
-      }
-    })
-
-    it('real routes: a lower ceiling is written with its warning, and the other lock items are refused', () => {
-      const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
-      const lowered = observed(LOCK_LOWERED)
-      expect(lowered.status).toBe(200)
-      expect(lowered.storedMoved).toBe(true)
-      expect((lowered.body as { warnings?: unknown }).warnings).toEqual([
-        {
-          code: 'approval_ceiling_lowered',
-          field: 'spec.approval.modeCeiling',
-          message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
-        },
-      ])
-      const raised = observed(LOCK_RAISED)
-      expect(raised.status).toBe(200)
-      expect((raised.body as { warnings?: unknown }).warnings).toBeUndefined()
-      for (const label of [LOCK_POLICY, LOCK_SWITCH_AND_CEILING]) {
-        expect(observed(label).status, label).toBe(422)
-        expect(observed(label).storedMoved, label).toBe(false)
-      }
-      expect(observed(LOCK_SWITCH_AND_CEILING).body).toEqual({
-        errors: [
-          {
-            field: 'spec.approval.channels.telegram.allowModeChange',
-            message: `spec.approval.channels.telegram.allowModeChange cannot be false ${ACTIVE}`,
-          },
-        ],
-      })
-      // The lock ran before the version rule, which refused the write: the
-      // 409 carries no warning, on the real routes and on the fake alike.
-      const versionless = {
-        status: 409,
-        body: { error: 'conflict', reason: 'approval_requires_version' },
-      }
-      const fakeVersionless = faked.find(
-        observation => observation.label === LOCK_VERSIONLESS_LOWERED
-      )
-      for (const observation of [observed(LOCK_VERSIONLESS_LOWERED), fakeVersionless]) {
-        expect(observation && { status: observation.status, body: observation.body }).toEqual(
-          versionless
-        )
-      }
-    })
+describe('fake control-api against the real Host routes on capping approval changes (current Host CRD)', () => {
+  const effects: Record<CappingRun, Map<string, StepEffects>> = {
+    active: new Map(),
+    failedList: new Map(),
   }
-)
+  const real: Record<CappingRun, Observation[]> = { active: [], failedList: [] }
+  const faked: Record<CappingRun, Observation[]> = { active: [], failedList: [] }
+  const putLabel = (run: CappingRun, step: CappingStep) =>
+    cappingPutLabel(CAPPING_RUNS[run].script, step)
+  const observed = (run: CappingRun, step: CappingStep): Observation => {
+    const label = putLabel(run, step)
+    const observation = real[run].find(candidate => candidate.label === label)
+    if (!observation) throw new Error(`no real observation for "${label}"`)
+    return observation
+  }
+  const warningsOf = (observation: Observation) =>
+    (observation.body as { warnings?: unknown }).warnings
 
-describe.each(['current', 'v0.12.1'] as const)(
-  'fake control-api against the real Host routes while the CommunicationChannel list fails (%s Host CRD)',
-  crd => {
-    let harness: HostRouteHarness
-    let real: Observation[] = []
-    let faked: Observation[] = []
-    const observed = (label: string): Observation => {
-      const observation = real.find(candidate => candidate.label === label)
-      if (!observation) throw new Error(`no real observation for "${label}"`)
-      return observation
-    }
-
-    beforeAll(async () => {
-      harness = buildHostRouteHarness({ crd, allowedModels: ALLOWED_MODELS })
-      harness.store.seed('hosts', LOCK_SEED)
-      harness.store.seed('communicationchannels', ACTIVE_TELEGRAM_CHANNEL)
-      const seedRead = await request(harness.app)
-        .get(HOST_PATH)
-        .set('x-correlation-id', CORRELATION_ID)
-      expect(seedRead.status).toBe(200)
-      const fake = createFakeControlApi({
-        hosts: { foo: seedRead.body as HostObject },
-        crd,
-        versionRule: true,
-        activeFixedModeChannels: ['foo'],
-        failedChannelLists: ['foo'],
-      })
-      // The fake models the 500 deployed control-api answers:
-      // clerumErrorHandler reads NODE_ENV per request, and production omits `message`.
-      vi.stubEnv('NODE_ENV', 'production')
-      harness.failLists('communicationchannels', new Error('communicationchannels list failed'))
+  beforeAll(async () => {
+    for (const run of ['active', 'failedList'] as const) {
+      const harness = buildHostRouteHarness({ crd: 'current', allowedModels: ALLOWED_MODELS })
       try {
-        real = await runScript(realSide(harness, new Map()), FAILED_LIST_SCRIPT)
+        harness.store.seed('hosts', CAPPING_SEED)
+        await seedConfirmedTelegramChannel(harness, 'foo')
+        const seedRead = await request(harness.app)
+          .get(HOST_PATH)
+          .set('x-correlation-id', CORRELATION_ID)
+        expect(seedRead.status).toBe(200)
+        const fake = createFakeControlApi({
+          hosts: { foo: seedRead.body as HostObject },
+          crd: 'current',
+          versionRule: true,
+          activeFixedModeChannels: ['foo'],
+          ...(run === 'failedList' ? { failedChannelLists: ['foo'] } : {}),
+        })
+        if (run === 'failedList') {
+          harness.failLists('communicationchannels', new Error('communicationchannels list failed'))
+        }
+        real[run] = await runScript(realSide(harness, effects[run]), CAPPING_RUNS[run].steps)
+        faked[run] = await runScript(fakeSide(fake), CAPPING_RUNS[run].steps)
       } finally {
-        harness.failLists('communicationchannels')
-        vi.unstubAllEnvs()
+        harness.dispose()
       }
-      faked = await runScript(fakeSide(fake), FAILED_LIST_SCRIPT)
+    }
+  })
+
+  it.each(['active', 'failedList'] as const)(
+    'answers and stores as the real routes at every step of the %s capping script',
+    run => {
+      expect(faked[run].map(observation => observation.label)).toEqual(
+        CAPPING_RUNS[run].steps.map(step => step.label)
+      )
+      for (const [index, observation] of real[run].entries()) {
+        expect
+          .soft(comparable(faked[run][index]), observation.label)
+          .toEqual(comparable(observation))
+      }
+    }
+  )
+
+  it.each(['active', 'failedList'] as const)(
+    'real routes: every capping step is stored with its warnings (%s)',
+    run => {
+      for (const step of CAPPING_STEPS) {
+        const observation = observed(run, step)
+        expect(observation.status, step).toBe(200)
+        expect(warningsOf(observation), step).toEqual(CAPPING_RUNS[run].warnings[step])
+        expect(observation.storedMoved, step).toBe(true)
+      }
+      const listCallsOf = (step: CappingStep) => effects[run].get(putLabel(run, step))?.listCalls
+      // A save with no checked change reads no list.
+      expect(listCallsOf(SAVED_AGAIN)).toEqual([])
+      // A checked change reads the one channels namespace once. In the
+      // failed-list script that list threw and is still counted, so the empty
+      // delta above means no list was read.
+      expect(listCallsOf(TELEGRAM_OFF)).toEqual([
+        { plural: 'communicationchannels', namespace: config.communicationChannelsNamespace },
+      ])
+    }
+  )
+
+  it('records the capping warnings Control UI tests consume', () => {
+    // The state the all-together step starts from: fakeControlApi.test.ts seeds
+    // its BEFORE_ALL_TOGETHER with this block, so the recorded warnings answer it.
+    const readBefore = cappingReadLabel(CAPPING, ALL_TOGETHER)
+    expect(
+      real.active.find(observation => observation.label === readBefore)?.stored.spec.approval
+    ).toEqual({
+      modeCeiling: 'allow_all',
+      defaultPolicy: 'channel_users',
+      channels: { telegram: { allowModeChange: false } },
+    })
+    expect(observed('active', ALL_TOGETHER).stored.spec.approval).toEqual({
+      modeCeiling: 'auto',
+      defaultPolicy: 'designated_approvers',
+      channels: {
+        telegram: { allowModeChange: false },
+        slack: { allowModeChange: false },
+        teams: { allowModeChange: false },
+        email: { allowModeChange: true },
+      },
+    })
+    pinWire('host-put-approval-warnings.wire.json', {
+      _source: CAPPING_WIRE_SOURCE,
+      active: warningsOf(observed('active', ALL_TOGETHER)),
+      failedList: warningsOf(observed('failedList', ALL_TOGETHER)),
+    })
+  })
+})
+
+describe.each(['current', 'v0.12.1'] as const)(
+  'fake control-api against the real Host routes on strict field validation (%s Host CRD)',
+  crd => {
+    const effects = new Map<string, StepEffects>()
+    let real: Observation[] = []
+    let faked: Observation[] = []
+    const observed = (label: string): Observation => {
+      const observation = real.find(candidate => candidate.label === label)
+      if (!observation) throw new Error(`no real observation for "${label}"`)
+      return observation
+    }
+
+    beforeAll(async () => {
+      const harness = buildHostRouteHarness({ crd, allowedModels: ALLOWED_MODELS })
+      try {
+        harness.store.seed('hosts', SEED)
+        const seedRead = await request(harness.app)
+          .get(HOST_PATH)
+          .set('x-correlation-id', CORRELATION_ID)
+        expect(seedRead.status).toBe(200)
+        const fake = createFakeControlApi({
+          hosts: { foo: seedRead.body as HostObject },
+          crd,
+          versionRule: true,
+        })
+        real = await runScript(realSide(harness, effects), STRICT_SCRIPT)
+        faked = await runScript(fakeSide(fake), STRICT_SCRIPT)
+      } finally {
+        harness.dispose()
+      }
     })
 
-    afterAll(() => harness?.dispose())
-
-    it('answers and stores as the real routes at every step of the failed-list script', () => {
+    it('answers and stores as the real routes at every step of the strict script', () => {
       expect(faked.map(observation => observation.label)).toEqual(
-        FAILED_LIST_SCRIPT.map(step => step.label)
+        STRICT_SCRIPT.map(step => step.label)
       )
       for (const [index, observation] of real.entries()) {
         expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
       }
     })
 
-    it('real routes: a lower ceiling is written with the unchecked-channels warning, and a refusal candidate stops the write', () => {
-      const lowered = observed(FAILED_LIST_LOWERED)
-      expect(lowered.status).toBe(200)
-      expect(lowered.storedMoved).toBe(true)
-      expect((lowered.body as { warnings?: unknown }).warnings).toEqual([
-        {
-          code: 'approval_channels_unchecked',
-          field: 'spec.approval.modeCeiling',
-          message:
-            'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
-        },
-      ])
-      const policy = observed(FAILED_LIST_POLICY)
-      expect(policy.status).toBe(500)
-      expect(policy.storedMoved).toBe(false)
-      expect(Object.keys(policy.body as object).sort(), 'the production body').toEqual([
-        'correlationId',
-        'error',
-      ])
-      // No candidate: the list is not read, so its failure changes nothing.
-      const raised = observed(FAILED_LIST_RAISED)
-      expect(raised.status).toBe(200)
-      expect((raised.body as { warnings?: unknown }).warnings).toBeUndefined()
+    it('real routes: each CRD stores what it declares, and refuses the rest in the captured order', () => {
+      const sentWith = (label: string) =>
+        effects.get(label)?.replaces.map(write => write.fieldValidation)
+      const twoFields = observed(STRICT_TWO_FIELDS)
+      const stale = observed(STRICT_STALE)
+      if (crd === 'current') {
+        expect(twoFields.status).toBe(200)
+        expect(twoFields.storedMoved).toBe(true)
+        expect(stale).toMatchObject({
+          status: 409,
+          body: { error: 'conflict', reason: 'resource_changed' },
+        })
+      } else {
+        expect(twoFields.status).toBe(422)
+        expect(twoFields.body).toMatchObject({
+          error: 'approval_field_unsupported',
+          fields: capturedNamed('replaceTwoApprovalPaths'),
+        })
+        expect(twoFields.storedMoved).toBe(false)
+        // Strict is checked before the stale version; a recapture that flips the
+        // captured order must fail here, not switch this test.
+        expect(STRICT_CAPTURE.ordering.first).toBe('strict')
+        expect(stale).toMatchObject({ status: 422, body: MODE_CEILING_UNSUPPORTED })
+      }
+      expect(stale.storedMoved).toBe(false)
+      expect(sentWith(STRICT_TWO_FIELDS)).toEqual(['Strict'])
+      expect(sentWith(STRICT_STALE)).toEqual(['Strict'])
+      // A write that copies the stored block is sent without the option, and stored.
+      expect(observed(STRICT_COPIED).status).toBe(200)
+      expect(observed(STRICT_COPIED).storedMoved).toBe(true)
+      expect(effects.get(STRICT_COPIED)?.replaces).toHaveLength(1)
+      expect(effects.get(STRICT_COPIED)?.replaces[0]).not.toHaveProperty('fieldValidation')
     })
   }
 )
+
+// A status write moves the version and not metadata.generation; a spec change
+// moves generation by one; a write that leaves the spec as it is moves the
+// version only. B1's raise guard compares generation, so the fake must agree
+// with the apiserver on each.
+const GENERATION_READ = 'generation: read'
+const GENERATION_STATUS = 'generation: status write'
+const GENERATION_AFTER_STATUS = 'generation: read after the status write'
+const GENERATION_SPEC_CHANGE = 'generation: versioned PUT changing contextRef'
+const GENERATION_AFTER_CHANGE = 'generation: read after the spec change'
+const GENERATION_UNCHANGED = 'generation: versioned PUT with the spec unchanged'
+
+const GENERATION_SCRIPT: Step[] = [
+  { label: GENERATION_READ, method: 'GET', path: HOST_PATH },
+  { label: GENERATION_STATUS, method: 'STATUS', path: HOST_PATH },
+  { label: GENERATION_AFTER_STATUS, method: 'GET', path: HOST_PATH },
+  {
+    label: GENERATION_SPEC_CHANGE,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      metadata: { resourceVersion: versionOf(a, GENERATION_AFTER_STATUS) },
+      spec: { ...specOf(a, GENERATION_AFTER_STATUS), contextRef: 'ctx-generation' },
+    }),
+  },
+  { label: GENERATION_AFTER_CHANGE, method: 'GET', path: HOST_PATH },
+  {
+    label: GENERATION_UNCHANGED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      metadata: { resourceVersion: versionOf(a, GENERATION_AFTER_CHANGE) },
+      spec: specOf(a, GENERATION_AFTER_CHANGE),
+    }),
+  },
+]
+
+describe('fake control-api against the real Host routes on metadata.generation (current Host CRD)', () => {
+  const effects = new Map<string, StepEffects>()
+  let real: Observation[] = []
+  let faked: Observation[] = []
+  const observed = (label: string): Observation => {
+    const observation = real.find(candidate => candidate.label === label)
+    if (!observation) throw new Error(`no real observation for "${label}"`)
+    return observation
+  }
+
+  beforeAll(async () => {
+    const harness = buildHostRouteHarness({ crd: 'current', allowedModels: ALLOWED_MODELS })
+    try {
+      harness.store.seed('hosts', SEED)
+      const seedRead = await request(harness.app)
+        .get(HOST_PATH)
+        .set('x-correlation-id', CORRELATION_ID)
+      expect(seedRead.status).toBe(200)
+      const fake = createFakeControlApi({
+        hosts: { foo: seedRead.body as HostObject },
+        crd: 'current',
+        versionRule: true,
+      })
+      real = await runScript(realSide(harness, effects), GENERATION_SCRIPT)
+      faked = await runScript(fakeSide(fake), GENERATION_SCRIPT)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('answers, stores and moves generation as the real routes at every step of the generation script', () => {
+    expect(faked.map(observation => observation.label)).toEqual(
+      GENERATION_SCRIPT.map(step => step.label)
+    )
+    for (const [index, observation] of real.entries()) {
+      expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
+    }
+  })
+
+  it('real routes: only a spec change moves metadata.generation', () => {
+    expect(observed(GENERATION_STATUS)).toMatchObject({
+      status: 204,
+      storedMoved: true,
+      generationMoved: false,
+    })
+    expect(observed(GENERATION_SPEC_CHANGE)).toMatchObject({
+      status: 200,
+      storedMoved: true,
+      generationMoved: true,
+    })
+    expect(observed(GENERATION_UNCHANGED)).toMatchObject({
+      status: 200,
+      storedMoved: true,
+      generationMoved: false,
+    })
+    const generations = real.map(observation => observation.stored.metadata.generation)
+    expect(generations).toEqual([1, 1, 1, 2, 2, 2])
+  })
+})

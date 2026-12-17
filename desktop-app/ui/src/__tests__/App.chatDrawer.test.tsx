@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { type ReactElement, type ReactNode, useLayoutEffect, useReducer } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
 import {
   QueryClient,
@@ -19,6 +20,7 @@ import { CHAT_GFS_LINK_UNAVAILABLE_MESSAGE } from '@lib/chatLinkActivation'
 import { getComposerDraft, resetComposerDraftStore } from '@lib/composerDraftStore'
 import type { EmbedOwnershipMachine } from '@lib/embedOwnershipMachine.types'
 import type { GfsPreviewResource } from '@lib/gfsPreview'
+import { presentationLifetimeFor } from '@lib/presentationLifetime'
 import { desktopQueryClient, desktopQueryDefaults } from '@lib/queryClient'
 import {
   activeWorkspaceTab,
@@ -102,6 +104,30 @@ const sandboxUiPageHarness = vi.hoisted(() => ({
   },
 }))
 const chatLinkHarness = vi.hoisted(() => ({ href: '' }))
+const semanticViewHarness = vi.hoisted(() => ({
+  enabled: false,
+  searchEnabled: false,
+  canShow: null as null | ((id: string, source: string) => boolean),
+}))
+const semanticFailureAttempts = vi.hoisted(() => vi.fn())
+vi.mock('unified', async importOriginal => {
+  const actual = await importOriginal<typeof import('unified')>()
+  return {
+    ...actual,
+    unified: () => {
+      const processor = actual.unified()
+      const parse = processor.parse.bind(processor)
+      processor.parse = ((input: Parameters<typeof processor.parse>[0]) => {
+        if (typeof input === 'string' && input.includes('fixture-semantic-failure')) {
+          semanticFailureAttempts()
+          throw new Error('fixture semantic failure')
+        }
+        return parse(input)
+      }) as typeof processor.parse
+      return processor
+    },
+  }
+})
 const appHeaderHarness = vi.hoisted(() => ({
   props: null as null | {
     notificationTrayMode?: 'drawer' | 'overlay'
@@ -133,7 +159,13 @@ vi.mock('@components/AppHeader', () => ({
     return null
   },
 }))
-vi.mock('@components/ChatLocalSearch', () => ({ ChatLocalSearch: () => null }))
+vi.mock('@components/ChatLocalSearch', async importOriginal => {
+  const actual = await importOriginal<typeof import('@components/ChatLocalSearch')>()
+  return {
+    ChatLocalSearch: (props: Parameters<typeof actual.ChatLocalSearch>[0]) =>
+      semanticViewHarness.searchEnabled ? <actual.ChatLocalSearch {...props} /> : null,
+  }
+})
 vi.mock('@components/CommandPalette', () => ({ CommandPalette: () => null }))
 vi.mock('@components/BootSplash', () => ({ BootSplash: () => null }))
 vi.mock('@components/ConfirmDialog', () => ({ ConfirmDialog: () => null }))
@@ -157,12 +189,16 @@ vi.mock('@pages/ChatPage', async () => {
   const { useNavigationContext } = await import('@contexts/NavigationContext')
   const { useComposerDraft } = await import('@hooks/useComposerDraft')
   const { useChatLinkActivation } = await import('@contexts/ChatLinkActivationContext')
+  const { useChatThreadStateContext } = await import('@contexts/ChatThreadStateContext')
+  const { ChatThread } = await import('@components/agents/ChatThread')
   return {
     ChatPage: () => {
       const activateChatLink = useChatLinkActivation()
       const { activeChatId, composerFocusRequestId, workspaceChatTabId, composerDraftOwnerId } =
         useChatComposerStateContext()
       const { selectedAgent } = useNavigationContext()
+      const semantic = useChatThreadStateContext()
+      semanticViewHarness.canShow = semantic.canShowSemanticFailure ?? null
       const [draft, setDraft, ownerConflictTabId] = useComposerDraft(
         activeChatId,
         selectedAgent ?? undefined,
@@ -175,7 +211,12 @@ vi.mock('@pages/ChatPage', async () => {
           data-composer-focus-request-id={composerFocusRequestId}
           data-workspace-chat-tab-id={workspaceChatTabId ?? ''}
           data-composer-draft={draft}
+          data-semantic-successes={Array.from(semantic.semanticModelsByMessageId.keys()).join(',')}
+          data-semantic-failures={Array.from(
+            semantic.semanticFailuresByMessageId?.keys() ?? []
+          ).join(',')}
         >
+          {semanticViewHarness.enabled && <ChatThread />}
           <textarea
             aria-label="App drawer composer"
             disabled={Boolean(ownerConflictTabId)}
@@ -422,6 +463,15 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     handleEnsureTeamContext: vi.fn(async () => false),
     getCurrentTeamId: vi.fn(() => 'team-a'),
     isHostAccessBlocked: vi.fn(() => false),
+    artifactPresentationScope: 'fixture-scope',
+    artifactPresentationRevision: 1,
+    getHostAuthorityEpoch: vi.fn(() => 0),
+    isArtifactPresentationScopeCurrent: vi.fn(() => true),
+    chatPresentationRevision: 0,
+    isChatPresentationCurrent: (chatId: string | null, agent: string | null, revision: number) =>
+      controller.activeChatId === chatId &&
+      controller.selectedAgent === agent &&
+      controller.chatPresentationRevision === revision,
     handleSelectChatAgent,
     handleOpenNotification,
     handleNavSelect,
@@ -481,7 +531,9 @@ function renderApp(ui: ReactElement) {
   const queryClient = new QueryClient({ defaultOptions: desktopQueryDefaults })
   return render(ui, {
     wrapper: ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
+      </QueryClientProvider>
     ),
   })
 }
@@ -523,6 +575,150 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     cleanup()
     delete (window as { clerum?: unknown }).clerum
     resetComposerDraftStore()
+    semanticViewHarness.enabled = false
+    semanticViewHarness.searchEnabled = false
+    semanticViewHarness.canShow = null
+  })
+
+  it('contains a single failed semantic build at the real App model seam', () => {
+    const lifetime = presentationLifetimeFor(document)
+    lifetime.reset()
+    lifetime.publish(
+      { account: 'fixture-account', epoch: 9000, generation: 9000 },
+      lifetime.capture()
+    )
+    currentController.selectedAgent = 'agent-x'
+    currentController.activeChatId = 'chat-1'
+    currentController.activeMessages = [
+      { id: 'broken', role: 'assistant', content: 'fixture-semantic-failure', timestamp: 1 },
+      { id: 'neighbor', role: 'assistant', content: 'neighbor remains', timestamp: 2 },
+    ]
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    semanticViewHarness.enabled = true
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const view = renderApp(<App />)
+    const page = screen.getByTestId('chat-page-surface')
+    expect(page.getAttribute('data-semantic-successes')).toBe('neighbor')
+    expect(page.getAttribute('data-semantic-failures')).toBe('broken')
+    expect(screen.getByRole('status').textContent).toBe('Could not display Markdown.')
+    expect(document.getElementById('chat-message-broken')).not.toBeNull()
+    expect(screen.getByText('neighbor remains')).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: 'Copy text' })).toHaveLength(2)
+    expect(screen.queryByText('fixture semantic failure')).toBeNull()
+    expect(semanticFailureAttempts).toHaveBeenCalled()
+    const before = semanticFailureAttempts.mock.calls.length
+    const loaded = currentController.activeMessages
+    currentController.chatMessagesLoading = true
+    currentController.activeMessages = []
+    view.rerender(<App />)
+    currentController.chatMessagesLoading = false
+    currentController.activeMessages = loaded
+    view.rerender(<App />)
+    expect(semanticFailureAttempts.mock.calls.length).toBe(before)
+    currentController.activeMessages = [
+      ...currentController.activeMessages,
+      { id: 'other', role: 'assistant', content: 'another message', timestamp: 3 },
+    ]
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    view.rerender(<App />)
+    expect(semanticFailureAttempts.mock.calls.length).toBe(before)
+    expect(screen.getByTestId('chat-page-surface').getAttribute('data-semantic-failures')).toBe(
+      'broken'
+    )
+    currentController.activeMessages = currentController.activeMessages.map(message =>
+      message.id === 'broken' ? { ...message, content: 'recovered message' } : message
+    )
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    view.rerender(<App />)
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.getByText('recovered message')).toBeTruthy()
+    act(() => lifetime.reset())
+  })
+
+  it('keeps failed Markdown out of real local search while adjacent and recovered messages remain searchable', async () => {
+    const lifetime = presentationLifetimeFor(document)
+    lifetime.reset()
+    lifetime.publish(
+      { account: 'fixture-account', epoch: 9000, generation: 9000 },
+      lifetime.capture()
+    )
+    currentController.selectedAgent = 'agent-x'
+    currentController.activeChatId = 'chat-1'
+    currentController.activeMessages = [
+      {
+        id: 'broken',
+        role: 'assistant',
+        content: 'fixture-semantic-failure uniqueneedle',
+        timestamp: 1,
+      },
+      { id: 'neighbor', role: 'assistant', content: 'neighbor remains', timestamp: 2 },
+    ]
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    semanticViewHarness.enabled = true
+    semanticViewHarness.searchEnabled = true
+    let openSearch: (() => void) | undefined
+    window.clerum.shortcuts.onCommand = vi.fn(callback => {
+      openSearch = () => callback('search.current', 'host')
+      return () => {}
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const view = renderApp(<App />)
+    expect(semanticFailureAttempts).toHaveBeenCalled()
+    expect(screen.getByTestId('chat-page-surface').getAttribute('data-semantic-failures')).toBe(
+      'broken'
+    )
+    expect(openSearch).toBeDefined()
+    act(() => openSearch!())
+    const search = await screen.findByRole('textbox', { name: 'Find in current chat' })
+    const searchBox = screen.getByRole('search', { name: 'Search loaded chat messages' })
+    fireEvent.change(search, { target: { value: 'neighbor' } })
+    await waitFor(() => expect(searchBox.textContent).toContain('1/1'))
+    fireEvent.change(search, { target: { value: 'uniqueneedle' } })
+    await waitFor(() => expect(searchBox.textContent).toContain('0/0'))
+    currentController.activeMessages = currentController.activeMessages.map(message =>
+      message.id === 'broken' ? { ...message, content: 'recovered uniqueneedle' } : message
+    )
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    view.rerender(<App />)
+    await waitFor(() => expect(searchBox.textContent).toContain('1/1'))
+    act(() => lifetime.reset())
+  })
+
+  it('rejects an old semantic status after a same-host chat switch and return', () => {
+    const lifetime = presentationLifetimeFor(document)
+    lifetime.reset()
+    lifetime.publish(
+      { account: 'fixture-account', epoch: 9000, generation: 9000 },
+      lifetime.capture()
+    )
+    currentController.selectedAgent = 'agent-x'
+    currentController.activeChatId = 'chat-1'
+    currentController.activeMessages = [
+      { id: 'broken', role: 'assistant', content: 'fixture-semantic-failure', timestamp: 1 },
+    ]
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const view = renderApp(<App />)
+    const old = semanticViewHarness.canShow!
+    expect(old('broken', 'fixture-semantic-failure')).toBe(true)
+    currentController.activeChatId = 'chat-2'
+    currentController.chatPresentationRevision += 1
+    view.rerender(<App />)
+    expect(old('broken', 'fixture-semantic-failure')).toBe(false)
+    currentController.activeChatId = 'chat-1'
+    currentController.chatPresentationRevision += 1
+    view.rerender(<App />)
+    expect(old('broken', 'fixture-semantic-failure')).toBe(false)
+    act(() => lifetime.reset())
   })
 
   it('reopening the drawer keeps the switched-to chat instead of re-seeding the origin', () => {

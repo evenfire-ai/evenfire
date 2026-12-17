@@ -265,6 +265,34 @@ test('a later manual nonce does not end the wait; this run completing does', () 
   assert.deepEqual(row(r.stdout, 'agent-a').slice(0, 3), ['agent-a', 'completed', '7'])
 })
 
+test('M3: a result that lands after the timeout is not reported as success', () => {
+  // The poll interval is longer than the timeout; the result shows on the
+  // second read. Each sleep is logged and really waits.
+  const startedAt = Date.now()
+  const r = run(
+    ['--host', 'agent-a', '--timeout', '1s'],
+    {
+      hcc: hcc([]),
+      results: { 'agent-a': [{}, { [RESULT]: result('{N}', 'completed', 4, null) }] },
+    },
+    { REBUILD_SESSION_CATALOG_POLL_SECONDS: '3' },
+    { bin: { sleep: '#!/bin/bash\necho "slept $1" >&2\nexec /bin/sleep "$1"\n' } }
+  )
+  const elapsedMs = Date.now() - startedAt
+  const slept = [...r.stderr.matchAll(/^slept (\S+)$/gm)].map(m => Number(m[1]))
+  assert.ok(slept.length > 0, r.stderr)
+  assert.ok(slept.every(s => s <= 1), `slept past the 1s timeout: ${slept.join(', ')}`)
+  // Read at the deadline, the result counts; past it, the run times out.
+  // Either way the answer comes at the timeout, never a poll interval later.
+  assert.ok(elapsedMs < 2_900, `answered after ${elapsedMs} ms with a 1s timeout`)
+  if (r.status === 0) {
+    assert.deepEqual(row(r.stdout, 'agent-a').slice(0, 3), ['agent-a', 'completed', '4'])
+  } else {
+    assert.equal(r.status, 3, r.stderr)
+    assert.equal(row(r.stdout, 'agent-a')[1], 'pending')
+  }
+})
+
 test('--all annotates every Host of the namespace read from HCC with one nonce', () => {
   const r = run(['--all'], {
     hcc: hcc([{ name: 'CONTEXT_MAPPER_HOST_NAMESPACE', value: 'hosts-ns' }]),

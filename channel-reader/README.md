@@ -6,7 +6,7 @@ A Node.js/TypeScript application that receives messages from Telegram, Email (IM
 
 ### Production Mode (default)
 
-Watches CommunicationChannel CRDs in Kubernetes, filtered by `hostRef`. Auto-restarts when CRDs change.
+Watches CommunicationChannel CRDs in Kubernetes, filtered by `hostRef`. Reloads when CRDs change: it keeps the connected adapters when the change needs the same provider connections, and rebuilds them otherwise.
 
 ### Dev Mode
 
@@ -156,7 +156,7 @@ spec:
         - U01234567
 ```
 
-When you create, update, or delete this CRD, the channel-reader automatically detects the change and restarts.
+When you create, update, or delete this CRD, the channel-reader automatically detects the change and reloads its channels. The adapters are rebuilt only when the set of provider connections changes.
 
 ## Local Development
 
@@ -234,7 +234,7 @@ kubectl apply -k deploy/overlays/minikube   # or your own overlay
 
 3. **Create the credentials Secret** in the `channels` namespace, named `cc-<channel-name>-credentials`, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `teams-app-password`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
 
-4. **Create a CommunicationChannel** with a `hostRef` matching an existing `Host` (see the example above). HCC reconciles the per-Host channel-reader Deployment; the reader picks up the CRD and restarts on change.
+4. **Create a CommunicationChannel** with a `hostRef` matching an existing `Host` (see the example above). HCC reconciles the per-Host channel-reader Deployment; the reader picks up the CRD and reloads on change.
 
 5. **Check logs**:
 

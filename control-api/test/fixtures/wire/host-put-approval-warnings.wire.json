@@ -1,0 +1,47 @@
+{
+  "_source": "control-api/test/routes.hostPut.fakeContract.test.ts: the `warnings` of the capping scripts' all-together step, a versioned PUT /api/v1/admin/hosts/foo on the current Host CRD whose spec.approval is { modeCeiling: 'auto', defaultPolicy: 'designated_approvers', channels: { telegram: { allowModeChange: false }, slack: { allowModeChange: false }, teams: { allowModeChange: false }, email: { allowModeChange: true } } } over a stored { modeCeiling: 'allow_all', defaultPolicy: 'channel_users', channels: { telegram: { allowModeChange: false } } }, on a Host with an active Telegram channel: `active` with a working CommunicationChannel list, `failedList` while that list fails",
+  "active": [
+    {
+      "code": "approval_ceiling_lowered",
+      "field": "spec.approval.modeCeiling",
+      "message": "spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again"
+    },
+    {
+      "code": "approval_policy_restricted",
+      "field": "spec.approval.defaultPolicy",
+      "message": "spec.approval.defaultPolicy limits who runs above Manual while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again"
+    },
+    {
+      "code": "approval_channel_capped",
+      "field": "spec.approval.channels.slack.allowModeChange",
+      "message": "spec.approval.channels.slack.allowModeChange is false while a Telegram, Slack or Teams channel is active for this Host: the Slack sessions of this Host will get approval cards again"
+    },
+    {
+      "code": "approval_channel_capped",
+      "field": "spec.approval.channels.teams.allowModeChange",
+      "message": "spec.approval.channels.teams.allowModeChange is false while a Telegram, Slack or Teams channel is active for this Host: the Teams sessions of this Host will get approval cards again"
+    }
+  ],
+  "failedList": [
+    {
+      "code": "approval_channels_unchecked",
+      "field": "spec.approval.modeCeiling",
+      "message": "spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again"
+    },
+    {
+      "code": "approval_channels_unchecked",
+      "field": "spec.approval.defaultPolicy",
+      "message": "spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again"
+    },
+    {
+      "code": "approval_channels_unchecked",
+      "field": "spec.approval.channels.slack.allowModeChange",
+      "message": "spec.approval.channels.slack.allowModeChange is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its Slack sessions will get approval cards again"
+    },
+    {
+      "code": "approval_channels_unchecked",
+      "field": "spec.approval.channels.teams.allowModeChange",
+      "message": "spec.approval.channels.teams.allowModeChange is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its Teams sessions will get approval cards again"
+    }
+  ]
+}

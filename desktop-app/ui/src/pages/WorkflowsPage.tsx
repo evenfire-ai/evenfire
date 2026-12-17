@@ -156,10 +156,8 @@ function WorkflowRow({
         <span className="action-row">
           <Button
             color="primary"
-            // While the Trigger modal is open, every row's Trigger is disabled:
-            // ConfirmDialog has no focus trap yet, so a keyboard user could
-            // otherwise Shift+Tab out and activate another row, resetting the
-            // modal's global selection state. (Central focus-trap is follow-up.)
+            // While the Trigger modal is open, every row's Trigger is disabled
+            // to prevent another row from resetting the modal's global selection.
             disabled={!wf.triggerableByUser || anotherPending || triggerModalOpen}
             loading={isTriggering}
             onClick={() => onTrigger(wf)}

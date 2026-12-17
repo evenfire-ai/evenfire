@@ -197,7 +197,6 @@ function buildThrough(bot: TelegramBot, message: TelegramUpdateMessage): Message
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(message.from.id),
-    senderUsername: message.from.username ?? 'no-username',
     senderIsBot: message.from.is_bot,
     hasSenderChat: false,
     messageId: message.message_id,

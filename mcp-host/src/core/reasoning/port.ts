@@ -1,3 +1,4 @@
+import { TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { RuntimeActionAuthorityError } from '../../runtime/actionAuthority'
 import { LlmError, LlmErrorCode } from '../errors'
@@ -83,7 +84,9 @@ export class DefaultReasoningPort implements ReasoningPort {
 
       return this.classifyResponse(response)
     } catch (err) {
-      if (err instanceof RuntimeActionAuthorityError) {
+      // A per-task brake refusal is not a model failure: the loop maps it to
+      // its task_budget result, so it must reach the loop unwrapped.
+      if (err instanceof RuntimeActionAuthorityError || err instanceof TaskBrakeTripError) {
         return { type: 'error', error: err }
       }
       if (err instanceof LlmError) {
@@ -128,7 +131,9 @@ export class DefaultReasoningPort implements ReasoningPort {
 
       return this.classifyResponse(response)
     } catch (err) {
-      if (err instanceof RuntimeActionAuthorityError) {
+      // A per-task brake refusal is not a model failure: the loop maps it to
+      // its task_budget result, so it must reach the loop unwrapped.
+      if (err instanceof RuntimeActionAuthorityError || err instanceof TaskBrakeTripError) {
         return { type: 'error', error: err }
       }
       if (err instanceof LlmError) {

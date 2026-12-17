@@ -87,8 +87,11 @@ node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-doc
   bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh" >"$tmp/docker-env.out" 2>&1 &
 docker_env_pid=$!
 # Keep these suites in order and give their fixtures the parent's cleanup.
+# The trailing slash is deliberate: macOS sets TMPDIR with one, and a suite
+# that builds `${TMPDIR}/name` then holds `//` in its paths. Passing it here
+# runs that shape on every host, not only on macOS.
 mkdir "$tmp/fixtures"
-TMPDIR="$tmp/fixtures" node "$MINIKUBE_DIR/run-with-deadline.mjs" \
+TMPDIR="$tmp/fixtures/" node "$MINIKUBE_DIR/run-with-deadline.mjs" \
   --timeout-seconds 1200 --label t0-auth-and-build -- \
   bash -euo pipefail -c 'bash "$1"; bash "$2"; bash "$3"; "$4"' bash \
   "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh" \

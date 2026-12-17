@@ -100,6 +100,78 @@ export function notStoredMessage(fields: readonly string[]): string {
   return `This cluster's Host schema is older than this Control UI and did not store: ${fields.join(', ')}. Ask your platform team to apply the current CRDs.`
 }
 
+/**
+ * The older-CRD message (spec §6.3, §6.9): for `{ kind: 'unsupported' }` in
+ * place of step 11's field list, and for the switch's failure at its step 6.
+ * `fields` are the 422's `fields`, the paths under `spec.approval` the
+ * cluster's Host CRD does not declare.
+ */
+export function fieldsUnsupportedMessage(fields: readonly string[]): string {
+  return `This cluster's Host schema is older than this Control UI and cannot store: ${fields.join(', ')}. Nothing was saved. Ask your platform team to apply the current CRDs.`
+}
+
+/**
+ * control-api's `error` for an approval change the cluster's Host CRD cannot
+ * store (hostFieldValidation.ts `APPROVAL_FIELD_UNSUPPORTED`).
+ */
+const APPROVAL_FIELD_UNSUPPORTED = 'approval_field_unsupported'
+
+/**
+ * control-api's approval warning codes (hostSpecValidation.ts
+ * `hostApprovalCappingWarnings`). Each names one change that caps Telegram,
+ * Slack or Teams sessions: a lower ceiling, a more restricting policy, or a
+ * channel switch turned off while such a channel is active; or any of those
+ * when control-api could not check whether one is
+ * (`approval_channels_unchecked`, on that change's own field).
+ */
+export type ApprovalWarningCode =
+  | 'approval_ceiling_lowered'
+  | 'approval_policy_restricted'
+  | 'approval_channel_capped'
+  | 'approval_channels_unchecked'
+
+/**
+ * Step 10's sentence for `approval_ceiling_lowered`, `approval_policy_restricted`
+ * and `approval_channel_capped` (spec §6.9).
+ */
+export const APPROVAL_LOWERED_SENTENCE =
+  'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
+/** Step 10's sentence for `approval_channels_unchecked` (spec §6.9). */
+export const APPROVAL_UNCHECKED_SENTENCE =
+  'Could not check whether this agent has a Telegram, Slack or Teams channel. If it has one, chats this change lowers will show approval cards again.'
+
+/** The page's sentence for each code, in place of control-api's message, which names spec paths. */
+const APPROVAL_WARNING_SENTENCES: Readonly<Record<ApprovalWarningCode, string>> = {
+  approval_ceiling_lowered: APPROVAL_LOWERED_SENTENCE,
+  approval_policy_restricted: APPROVAL_LOWERED_SENTENCE,
+  approval_channel_capped: APPROVAL_LOWERED_SENTENCE,
+  approval_channels_unchecked: APPROVAL_UNCHECKED_SENTENCE,
+}
+
+function isApprovalWarningCode(value: unknown): value is ApprovalWarningCode {
+  return typeof value === 'string' && Object.hasOwn(APPROVAL_WARNING_SENTENCES, value)
+}
+
+/**
+ * The approval codes of a PUT answer's `warnings`, in answer order; other
+ * codes (stale_model_assigned) are skipped.
+ */
+export function approvalWarningCodesOf(answer: unknown): ApprovalWarningCode[] {
+  const warnings = isPlainObject(answer) ? answer.warnings : undefined
+  // No list, no warning: control-api adds `warnings` to a Host answer only
+  // when it has one (resources.ts `{ ...host, warnings }`). A value that is
+  // no list carries no code to show, and the Host beside it is read on its own.
+  if (!Array.isArray(warnings)) return []
+  return warnings.flatMap(entry =>
+    isPlainObject(entry) && isApprovalWarningCode(entry.code) ? [entry.code] : []
+  )
+}
+
+/** The step-10 sentence of each code, each sentence once, in order of first appearance. */
+export function approvalWarningSentences(codes: readonly ApprovalWarningCode[]): string[] {
+  return [...new Set(codes.map(code => APPROVAL_WARNING_SENTENCES[code]))]
+}
+
 export type ToolsSaveInput = {
   /** The agent (Host) name. */
   host: string
@@ -129,6 +201,12 @@ export type ToolsSaveInput = {
  * - `saved`: the Host holds the draft. `stored` is the PUT's answer
  *   (`via: 'response'`), or a read of this save that already held it
  *   (`via: 'reread'`): the step-4 read, or the step-13 re-read.
+ *   `approvalWarnings` are the approval codes of that answer's `warnings`
+ *   (`approvalWarningCodesOf`), set only with `via: 'response'` and only
+ *   when there is one: the write capped Telegram, Slack or Teams sessions
+ *   (a first save choosing `cli_only`), and the caller shows step 10's
+ *   sentence for each (`approvalWarningSentences`). A read carries no
+ *   warnings, so a save whose answer was lost shows none.
  * - `conflict`: `tools` changed since the base (`TOOLS_CHANGED_MESSAGE`).
  * - `created_elsewhere`: the block appeared or disappeared since the base
  *   (`APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
@@ -137,8 +215,13 @@ export type ToolsSaveInput = {
  * - `not_stored`: the PUT was applied, but the cluster did not keep `fields`
  *   (`notStoredMessage`). `live` maps each to its effective value now stored
  *   (./approvalEffective; null for a tool with no override, or the default
- *   shell judge).
- * - `refused`: control-api's 422, field by field.
+ *   shell judge). Since B0 control-api refuses such a write instead
+ *   (`unsupported`), so this needs an older control-api, or an apiserver
+ *   that ignores strict field validation.
+ * - `unsupported`: control-api's 422 `approval_field_unsupported`: the
+ *   cluster's Host CRD does not declare `fields`, the 422's paths under
+ *   `spec.approval`, so nothing was written (`fieldsUnsupportedMessage`).
+ * - `refused`: any other 422 of control-api, field by field.
  * - `error`: nothing was written. `message` is the formatted error of a read
  *   before the PUT (`REQUEST_TIMED_OUT_MESSAGE` when the 10 s timer ended it),
  *   of a 4xx PUT other than 409 and 422 (a 401 has already gone down the
@@ -148,11 +231,17 @@ export type ToolsSaveInput = {
  * - `gave_up`: every attempt's PUT met a 409. Nothing was written.
  */
 export type ToolsSaveOutcome =
-  | { kind: 'saved'; stored: HostResource; via: 'response' | 'reread' }
+  | {
+      kind: 'saved'
+      stored: HostResource
+      via: 'response' | 'reread'
+      approvalWarnings?: ApprovalWarningCode[]
+    }
   | { kind: 'conflict' }
   | { kind: 'created_elsewhere' }
   | { kind: 'reconfirm'; items: LooseningItem[] }
   | { kind: 'not_stored'; fields: string[]; live: Record<string, unknown> }
+  | { kind: 'unsupported'; fields: string[] }
   | { kind: 'refused'; errors: Array<{ field: string; message: string }> }
   | { kind: 'error'; message: string }
   | { kind: 'maybe'; message: 'The save may not have applied. Reload to check.' }
@@ -242,11 +331,14 @@ function holdsSave(block: Record<string, unknown> | undefined, input: ToolsSaveI
 
 /**
  * Step 9: each leaf whose effective value the stored block does not hold, with
- * the value it holds. A CRD-defaulted value, and a pruned value whose default
- * is the value sent, read the same on both sides: they count as stored. An
- * absent ceiling has no single effective value (mcp-host reads it per
- * channel), so the ceiling compares as its stored mode or null when absent:
- * a pruned `manual` is not stored, and its live value is null.
+ * the value it holds. Since B0 control-api refuses a field the cluster's Host
+ * CRD lacks (step 11's `unsupported`), so a field is pruned only by an older
+ * control-api, or by an apiserver that ignores strict field validation; this
+ * check stays for those. A CRD-defaulted value, and a pruned value whose
+ * default is the value sent, read the same on both sides: they count as
+ * stored. An absent ceiling has no single effective value (mcp-host reads it
+ * per channel), so the ceiling compares as its stored mode or null when
+ * absent: a pruned `manual` is not stored, and its live value is null.
  */
 function unstoredLeaves(
   sent: Record<string, unknown>,
@@ -275,11 +367,16 @@ function unstoredLeaves(
 }
 
 /**
- * The Host a PUT answers. control-api answers `{ ...host, warnings }` when a
- * write newly assigns a stale model, or lowers the ceiling while a Telegram,
- * Slack or Teams channel is active or while it cannot check whether one is
- * (resources.ts); `ceilingWarningOf` reads the latter two before this drops
- * the list. A body with no `spec` is no Host.
+ * The Host a PUT answers, without its `warnings`. control-api answers
+ * `{ ...host, warnings }` when a write newly assigns a stale model, or makes
+ * an approval change that caps Telegram, Slack or Teams sessions (a lower
+ * ceiling, a more restricting policy, a channel switch turned off) while
+ * such a channel is active or while it cannot check whether one is
+ * (resources.ts, hostSpecValidation.ts `hostApprovalCappingWarnings`). One
+ * answer can carry several, one per change. Each caller reads the approval
+ * warnings from the answer itself: the per-tool save's step 10
+ * (`approvalWarningCodesOf`) and the switch's step 5 (`ceilingWarningOf`). A
+ * body with no `spec` is no Host.
  */
 function answeredHost(value: unknown): HostResource | undefined {
   if (!isPlainObject(value) || !isPlainObject(value.spec)) return undefined
@@ -305,8 +402,29 @@ function fieldErrors(error: unknown): Array<{ field: string; message: string }> 
   }))
 }
 
+/**
+ * The `fields` of control-api's 422 for an approval change the cluster's Host
+ * CRD cannot store (per-tool step 11, switch step 6): a body with `error:
+ * 'approval_field_unsupported'` and a non-empty list of paths. undefined for
+ * any other body, which keeps the field-list handling. Nothing is dropped
+ * then: control-api's `errors` name the same paths, and a control-api from
+ * before B0 (dev builds only), during a rollout, answers its lock's 422 with
+ * `errors` only.
+ */
+function unsupportedFields(error: unknown): string[] | undefined {
+  const body = isPlainObject(error) ? error.body : undefined
+  if (!isPlainObject(body) || body.error !== APPROVAL_FIELD_UNSUPPORTED) return undefined
+  const { fields } = body
+  if (!Array.isArray(fields) || fields.length === 0) return undefined
+  return fields.every((field): field is string => typeof field === 'string') ? fields : undefined
+}
+
 /** Step 11. */
-function refusal(error: unknown): ToolsSaveOutcome {
+function refusal(
+  error: unknown
+): Extract<ToolsSaveOutcome, { kind: 'refused' | 'error' | 'unsupported' }> {
+  const fields = unsupportedFields(error)
+  if (fields) return { kind: 'unsupported', fields }
   const errors = fieldErrors(error)
   // Not the list this step shows: the formatted error says what control-api answered.
   return errors ? { kind: 'refused', errors } : { kind: 'error', message: messageOf(error) }
@@ -415,8 +533,14 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
           live: Object.fromEntries(unstored),
         }
       }
-      // Step 10.
-      return { kind: 'saved', stored, via: 'response' }
+      // Step 10, with the answer's approval warnings: `stored` is without them.
+      const approvalWarnings = approvalWarningCodesOf(put.value)
+      return {
+        kind: 'saved',
+        stored,
+        via: 'response',
+        ...(approvalWarnings.length > 0 ? { approvalWarnings } : {}),
+      }
     }
 
     const status = put.timedOut ? undefined : statusOf(put.error)
@@ -457,9 +581,16 @@ const KUBERNETES_NAME =
 /** The last error of an attempt whose read, or whose PUT's 2xx answer, held no Host. */
 const NO_HOST_MESSAGE = 'Control API answered without a Host.'
 /**
- * control-api's codes for its warnings on a lower ceiling: one while a
- * fixed-mode channel is active, and one when it could not check whether one
- * is (its CommunicationChannel list failed). A PUT's answer carries at most one.
+ * control-api's warnings on a lower ceiling name this field. Since B0 an
+ * answer carries one approval warning per capping change, each on its own
+ * field, and `approval_channels_unchecked` also names a policy or a channel
+ * switch change, so the code alone does not tell the ceiling's warning apart.
+ */
+const CEILING_WARNING_FIELD = 'spec.approval.modeCeiling'
+/**
+ * control-api's codes for a warning on that field: one while a fixed-mode
+ * channel is active, and one when it could not check whether one is (its
+ * CommunicationChannel list failed).
  */
 const CEILING_WARNING_CODES: ReadonlySet<unknown> = new Set([
   'approval_ceiling_lowered',
@@ -486,23 +617,31 @@ export const NO_APPROVAL_BLOCK_MESSAGE =
  *   write, showed a manifest managing `spec.approval`: the apiserver moves a
  *   field's ownership to the manager whose Update changed it, so the answer
  *   can show no Apply ownership after the switch's own write.
- *   `ceilingWarning` is the message of control-api's `approval_ceiling_lowered`
- *   or `approval_channels_unchecked` warning, when the PUT's answer carried
- *   one: the write lowered the ceiling while a Telegram, Slack or Teams
- *   channel of the agent is active, or control-api could not check whether
- *   one is.
+ *   `ceilingWarning` is the message of control-api's warning on
+ *   `spec.approval.modeCeiling`, `approval_ceiling_lowered` or
+ *   `approval_channels_unchecked`, when the PUT's answer carried one: the
+ *   write lowered the ceiling while a Telegram, Slack or Teams channel of the
+ *   agent is active, or control-api could not check whether one is.
  * - `already`: the run's read found the ceiling Manual, and no attempt of
  *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
  *   is the last error: the client's formatted error of the last request,
- *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, each
- *   `field: message` of a 422, the step-9 message for a PUT answer that does
- *   not hold Manual, or "Reload the page to save" for a read with no
- *   version. `fallback` is the how-to's kubectl command (step 6).
+ *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, the older-CRD
+ *   message (`fieldsUnsupportedMessage`) for control-api's 422
+ *   `approval_field_unsupported`, each `field: message` of any other 422,
+ *   the step-9 message for a PUT answer that does not hold Manual, or
+ *   "Reload the page to save" for a read with no version. `fallback` is the
+ *   how-to's kubectl command (step 6), or null after that older-CRD 422
+ *   (spec §6.3): on such a cluster the command's JSON patch stores nothing
+ *   either, and step 3's merge patch would store an empty `spec.approval`,
+ *   which replaces the cluster default.
  *   `mayHaveSaved` is true when a PUT of this run may still have stored
  *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
  *   with no Host, and no later answer of the run settled the ceiling. The run
- *   ended on another error after that, so the ceiling may be Manual now.
+ *   ended on another error after that, so the ceiling may be Manual now. Two
+ *   answers settle it as not stored: a PUT answer holding a Host that is not
+ *   Manual (step 5), and the older-CRD 422 (step 6), since every PUT of the
+ *   run sends the `modeCeiling` that cluster's Host CRD lacks.
  *   `noApprovalBlock` marks step 3's outcome for an agent with no
  *   `spec.approval` (absent or null): the switch never creates the block, so
  *   it writes nothing; `message` is `NO_APPROVAL_BLOCK_MESSAGE` and
@@ -519,7 +658,7 @@ export type OffSwitchOutcome =
   | {
       kind: 'failed'
       message: string
-      fallback: string
+      fallback: string | null
       mayHaveSaved: boolean
       noApprovalBlock?: true
     }
@@ -711,8 +850,10 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
       return { kind: 'retry', message: NO_HOST_MESSAGE, retryAfterMs: 0 }
     }
     // Step 5: the step-9 prune check on the switch's one leaf, on effective
-    // values. An older CRD prunes modeCeiling, and an absent ceiling is not
-    // Manual for Telegram, Slack and Teams sessions: not stored.
+    // values. Since B0 control-api refuses a modeCeiling an older CRD lacks
+    // (step 6's older-CRD 422); an older control-api, or an apiserver that
+    // ignores strict field validation, prunes it instead. An absent ceiling
+    // is not Manual for Telegram, Slack and Teams sessions: not stored.
     if (ceilingIsManual(approvalBlockOf(stored))) {
       const ceilingWarning = ceilingWarningOf(put.value)
       return { kind: 'saved', stored, ...(ceilingWarning ? { ceilingWarning } : {}) }
@@ -723,7 +864,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // 409. If it left the object as it was, something rewrites the ceiling the
     // switch sends, and it would rewrite an earlier PUT's the same way. So
     // Manual was not saved, even after a PUT whose answer was lost.
-    return offSwitchFailed(run, notStoredMessage(['modeCeiling']), false)
+    return offSwitchFailed(run, notStoredMessage(['modeCeiling']), { mayHaveSaved: false })
   }
 
   const status = put.timedOut ? undefined : statusOf(put.error)
@@ -733,7 +874,22 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   if (status === 409) return { kind: 'retry', message, retryAfterMs: 0 }
   if (status === 429) return { kind: 'retry', message, retryAfterMs: retryAfterMsOf(put.error) }
   // Step 6. apiSend has already sent a 401 down the session path.
-  if (status === 422) return offSwitchFailed(run, fieldErrorsMessage(put.error) ?? message)
+  if (status === 422) {
+    const fields = unsupportedFields(put.error)
+    // The older-CRD 422 settles the ceiling as not stored. Every PUT of the
+    // run sends the same modeCeiling, which this cluster's Host CRD lacks:
+    // control-api refused an earlier one the same way, and an older
+    // control-api, during a rollout, pruned it. So Manual was not saved, even
+    // after a PUT whose answer was lost. It shows no command: on that cluster
+    // the command stores nothing either.
+    if (fields) {
+      return offSwitchFailed(run, fieldsUnsupportedMessage(fields), {
+        mayHaveSaved: false,
+        command: false,
+      })
+    }
+    return offSwitchFailed(run, fieldErrorsMessage(put.error) ?? message)
+  }
   if (status !== undefined && status < 500) return offSwitchFailed(run, message)
   // Step 4: no answer (the 8 s timer included), or a 5xx, 502 or 504. The
   // write may have landed, so from here this run never says "already".
@@ -753,15 +909,20 @@ function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
 }
 
 /**
- * The message of control-api's `approval_ceiling_lowered` or
- * `approval_channels_unchecked` warning in a PUT's answer, or undefined when
- * it carries neither. Other warnings (a stale model) are not the switch's.
+ * The message of control-api's warning on the ceiling in a PUT's answer:
+ * `approval_ceiling_lowered`, or `approval_channels_unchecked` on
+ * `spec.approval.modeCeiling`. undefined when it carries neither. The
+ * answer's other warnings (a policy or channel switch warning, a stale
+ * model) are not the switch's, which changes only the ceiling.
  */
 function ceilingWarningOf(answer: unknown): string | undefined {
   const warnings = isPlainObject(answer) ? answer.warnings : undefined
   if (!Array.isArray(warnings)) return undefined
   const warning = warnings.find(
-    entry => isPlainObject(entry) && CEILING_WARNING_CODES.has(entry.code)
+    entry =>
+      isPlainObject(entry) &&
+      entry.field === CEILING_WARNING_FIELD &&
+      CEILING_WARNING_CODES.has(entry.code)
   )
   return isPlainObject(warning) && typeof warning.message === 'string' ? warning.message : undefined
 }
@@ -814,17 +975,22 @@ function fieldErrorsMessage(error: unknown): string | undefined {
 
 /**
  * A failed run. `mayHaveSaved` is whether a PUT of the run may still have
- * stored Manual: by default, whether one may have been applied.
+ * stored Manual: by default, whether one may have been applied. `command`
+ * is whether the outcome carries the how-to's kubectl command as its
+ * `fallback`: always, except after control-api's older-CRD 422 (step 6).
  */
 function offSwitchFailed(
   run: OffSwitchRun,
   message: string,
-  mayHaveSaved: boolean = run.mayHaveWritten
+  {
+    mayHaveSaved = run.mayHaveWritten,
+    command = true,
+  }: { mayHaveSaved?: boolean; command?: boolean } = {}
 ): OffSwitchOutcome {
   return {
     kind: 'failed',
     message,
-    fallback: offSwitchFallback(run.host, run.namespace ?? run.callerNamespace),
+    fallback: command ? offSwitchFallback(run.host, run.namespace ?? run.callerNamespace) : null,
     mayHaveSaved,
   }
 }
