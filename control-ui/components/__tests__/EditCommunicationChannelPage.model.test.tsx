@@ -1055,6 +1055,58 @@ it('M2 R70: a refused token replacement and a failed refresh keep the refusal se
   })
 })
 
+it('M2 R72: saved credentials and a one-app refused spec show the refusal without Retry Save', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Replace('slack-signing-secret'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'spec',
+          ending: '409 slack_app_shared',
+          lands: false,
+        }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: 409 Conflict - ${SLACK_APP_SHARED_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+  })
+})
+
+it('M2 R73: a failed credential and a one-app refused spec show both, with no Retry Save', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Replace('telegram-bot-token'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'credential write',
+          ending: 'refused 4xx',
+          lands: false,
+        }),
+        new NextRequestEnds({
+          kind: 'spec',
+          ending: '400 slack_bot_token_rejected',
+          lands: false,
+        }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toContain('Some credential changes failed: Telegram bot token,')
+    expect(saveMessage()).toContain(SLACK_BOT_REJECTED_TEXT)
+    expect(saveMessage()).not.toContain('Retry Save')
+  })
+})
+
 it('M2 R77: a refused credential and a one-app refused spec show both, with no Retry Save', async () => {
   await withFixedModel(async (model, real) => {
     await applyFixedCommands(
