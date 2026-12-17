@@ -66,6 +66,26 @@ const MAX_PAGES = 1
 // Few nonces, so phases mostly address the registered one.
 const NONCES = 2
 const RUNS = Number(process.env.SESSION_CATALOG_DIFF_RUNS ?? 200)
+// The seeded coverage run: fixed seed and run count, so its outcomes never vary.
+const COVERAGE_SEED = 1
+const COVERAGE_RUNS = 200
+const COVERAGE_WITNESSES = [
+  'ingest:200',
+  'ingest:409:stale_epoch',
+  'start:200',
+  'start:409:stale_epoch',
+  'start:409:rebuild_not_active',
+  'rows:204',
+  'rows:400:version_below_snapshot',
+  'rows:409:rebuild_not_active',
+  'end:200:completed',
+  'end:200:failed',
+  'rows:400:too_many_pages',
+  'poll:200',
+  'status:200',
+  'status:200:timeout',
+  'rows:409:rebuild_not_active:timeout',
+] as const
 
 type Answer = { status: number; body: unknown }
 
@@ -602,10 +622,8 @@ describeRealPostgres('session catalog control-api models vs the real services (T
     await pair.apply({ t: 'status' })
   })
 
-  it('random sequences of ingest, register, status, poll, phases and expiry answer and end alike', async () => {
-    // Only the property's own outcomes: the fixed scenarios above must not
-    // stand in for what the generator reaches.
-    const reached = new Set<string>()
+  /** Runs random sequences through both sides; `reached` collects the model's outcomes. */
+  async function explore(reached: Set<string>, numRuns: number, seed?: number): Promise<void> {
     await fc.assert(
       fc.asyncProperty(
         fc.array(actionArb, { minLength: 1, maxLength: 40, size: 'max' }),
@@ -614,29 +632,29 @@ describeRealPostgres('session catalog control-api models vs the real services (T
           for (const action of actions) await run.apply(action)
         }
       ),
-      { numRuns: RUNS }
+      { numRuns, ...(seed === undefined ? {} : { seed }) }
     )
-    for (const outcome of [
-      'ingest:200',
-      'ingest:409:stale_epoch',
-      'start:200',
-      'start:409:stale_epoch',
-      'start:409:rebuild_not_active',
-      'rows:204',
-      'rows:400:version_below_snapshot',
-      'rows:409:rebuild_not_active',
-      'end:200:completed',
-      'end:200:failed',
-      'rows:400:too_many_pages',
-      'poll:200',
-      'status:200',
-      'status:200:timeout',
-      'rows:409:rebuild_not_active:timeout',
-    ]) {
+  }
+
+  // Exploration: a fresh seed each run, so every CI run tries new sequences.
+  // It asserts only that both sides agree; which outcomes a given seed happens
+  // to reach varies, and requiring them here turned a rare miss into a red run.
+  it('random sequences of ingest, register, status, poll, phases and expiry answer and end alike', async () => {
+    await explore(new Set<string>(), RUNS)
+  }, 300_000)
+
+  // Coverage: a fixed seed reaches every outcome below, so a generator change
+  // that stops producing one of them fails here deterministically.
+  it('the seeded sequences reach every outcome the differential has to compare', async () => {
+    // Only the property's own outcomes: the fixed scenarios above must not
+    // stand in for what the generator reaches.
+    const reached = new Set<string>()
+    await explore(reached, COVERAGE_RUNS, COVERAGE_SEED)
+    for (const outcome of COVERAGE_WITNESSES) {
       // A label may carry the rebuild error after it (`…:superseded`, `…:timeout`).
       expect(
         [...reached].some(label => label === outcome || label.startsWith(`${outcome}:`)),
-        `the random sequences never reached ${outcome}: ${[...reached].sort().join(' ')}`
+        `seed ${COVERAGE_SEED} never reached ${outcome}: ${[...reached].sort().join(' ')}`
       ).toBe(true)
     }
   }, 300_000)

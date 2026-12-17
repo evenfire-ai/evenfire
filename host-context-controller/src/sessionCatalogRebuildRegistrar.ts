@@ -199,8 +199,13 @@ export class SessionCatalogRebuildRegistrar implements SessionCatalogRebuildObse
     entry.posted.push(nonce)
     if (entry.posted.length > POSTED_NONCES_PER_HOST) entry.posted.shift()
     // A registration can only open the follow-up: closing it needs a terminal
-    // read and the result already in the cache.
-    if (!isTerminal(parsed.latest.status)) entry.latestOpen = true
+    // read and the result already in the cache. A terminal latest still opens
+    // it while its result is missing: when the first answer was lost, this retry
+    // may find the rebuild already ended with a failed result write, and only
+    // a read rewrites that result.
+    if (!isTerminal(parsed.latest.status) || !this.resultCached(name, entry, parsed.latest)) {
+      entry.latestOpen = true
+    }
     log.info('[SessionCatalogRebuildRegistrar] rebuild registered', {
       host: name,
       nonce,

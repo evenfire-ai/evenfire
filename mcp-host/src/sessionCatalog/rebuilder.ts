@@ -421,6 +421,11 @@ export class SessionCatalogRebuilder implements SnapshotPageWatermarks {
     try {
       const minSeq = await this.minSeqFor(currentEpoch)
       if (signal.aborted) return 'cancelled'
+      // Read again after the last await before the rotation: a drain that
+      // started meanwhile must not get a rebuild without an owner. Never after
+      // `begin`: the epoch is rotated and the hold armed, so the run finishes
+      // under the hold rather than leave a rotated epoch with no start.
+      if (this.getLifecycleState() !== 'active') return 'not_active'
       const begun = await this.runOp<CatalogRebuildBegin>({
         kind: 'catalog_rebuild_begin',
         ...(minSeq !== undefined ? { minSeq } : {}),

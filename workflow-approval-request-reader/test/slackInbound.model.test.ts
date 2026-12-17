@@ -34,6 +34,7 @@ import {
   type FakeControlApi,
   type FakeSlackTarget,
   type FakeTeamsTarget,
+  type FakeThreadState,
   startFakeChannelReader,
   startFakeControlApi,
 } from './helpers/fakeBoundaries.js'
@@ -44,8 +45,12 @@ vi.mock('../src/teamsAuth.js', () => ({
 
 type BotKey = 'A' | 'B'
 
+/**
+ * A Slack target with the stored option on or off. control-api still sends the option for
+ * one release; the reader's gate never reads it, so the model ignores it.
+ */
 function slackTarget(bot: BotKey, replyOnlyWhenMentioned: boolean): FakeSlackTarget {
-  const suffix = `${bot.toLowerCase()}-${replyOnlyWhenMentioned ? 'gated' : 'open'}`
+  const suffix = `${bot.toLowerCase()}-${replyOnlyWhenMentioned ? 'option-on' : 'option-off'}`
   return {
     targetId: `slack:model-${suffix}`,
     hostRef: `host-model-${suffix}`,
@@ -75,6 +80,14 @@ const SLACK_ALIASES = new Map(
     target => [target.targetId, aliasOf(target)]
   )
 )
+/** Every Slack target id the model's deliveries can name, aliases included. */
+const SLACK_MODEL_TARGET_IDS = [
+  SLACK_TARGETS.A.gated,
+  SLACK_TARGETS.A.open,
+  SLACK_TARGETS.B.gated,
+  SLACK_TARGETS.B.open,
+  ...SLACK_ALIASES.values(),
+].map(target => target.targetId)
 /** The other URL of a delivery's channel: the alias of a target, the target of an alias. */
 const SLACK_OTHER_URL = new Map<string, FakeSlackTarget>(
   [SLACK_TARGETS.A.gated, SLACK_TARGETS.A.open, SLACK_TARGETS.B.gated, SLACK_TARGETS.B.open].flatMap(
@@ -167,15 +180,17 @@ type SlackDelivery = {
   retry: boolean
 }
 
+/**
+ * The gate for the model's messages, which are all top-level: a text approval command, a
+ * one-to-one DM, or the target bot's own mention in any position. A top-level message is
+ * never admitted for its thread state, and the stored option is never read.
+ */
 function modelPassesGate(delivery: SlackDelivery): boolean {
-  const { target, eventType, message } = delivery
+  const { target, message } = delivery
   if (!message) return false
   if (modelIsCommand(message.text, target.botUserId)) return true
-  if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (message.dm) return true
-  // Outside a DM an app_mention counts only when its text mentions this target's bot.
-  if (eventType === 'app_mention') return message.text.includes(mention(target.botUserId))
-  return modelLeadsWithOwnMention(message.text, target.botUserId)
+  return message.text.includes(mention(target.botUserId))
 }
 
 function modelContent(delivery: SlackDelivery): string {
@@ -187,9 +202,7 @@ function modelContent(delivery: SlackDelivery): string {
   }
   const stripsLeadingMention =
     eventType === 'app_mention' ||
-    (target.replyOnlyWhenMentioned &&
-      !message.dm &&
-      modelLeadsWithOwnMention(message.text, target.botUserId))
+    (!message.dm && modelLeadsWithOwnMention(message.text, target.botUserId))
   if (stripsLeadingMention && message.text.startsWith(own)) {
     return message.text.slice(own.length).trim()
   }
@@ -570,18 +583,26 @@ describe('inbound Slack and Teams deliveries across channels, under any verifica
     let slackGateIgnored = 0
     let teamsRepeatsIgnored = 0
     let restarts = 0
+    let soleRuns = 0
     const exampleScheduler = fc.schedulerFor([1, 2])
     await fc.assert(
       fc.asyncProperty(
         fc.record({
           gatedA: fc.boolean(),
           gatedB: fc.boolean(),
+          threadState: fc.constantFrom<FakeThreadState>('none', 'sole', 'shared'),
           messages: fc.array(messageSpecArb, { minLength: 1, maxLength: 4 }),
           commands: commandsArb,
           scheduler: fc.scheduler(),
         }),
-        async ({ gatedA, gatedB, messages, commands, scheduler }) => {
+        async ({ gatedA, gatedB, threadState, messages, commands, scheduler }) => {
           runs += 1
+          // Every model message is top-level, so the state control-api answers must not
+          // change what the gate admits (SF-10).
+          for (const targetId of SLACK_MODEL_TARGET_IDS) {
+            controlApi.setSlackThreadState(targetId, threadState)
+          }
+          if (threadState === 'sole') soleRuns += 1
           controlApi.slackVerifyCalls.length = 0
           controlApi.slackVerifyRequests.length = 0
           controlApi.teamsResolveCalls.length = 0
@@ -762,16 +783,12 @@ describe('inbound Slack and Teams deliveries across channels, under any verifica
               `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
             )!
             const { target, message } = entry
-            // At a mention-only target outside a DM, a hand-off needs an app_mention,
-            // a leading own mention or a text approval command.
-            if (target.replyOnlyWhenMentioned && !message.dm) {
+            // Outside a DM, whatever the stored option and the thread state, a top-level
+            // hand-off needs the target bot's own mention or a text approval command.
+            if (!message.dm) {
               expect(
-                entry.gateAllowedBy.some(
-                  delivery =>
-                    delivery.eventType === 'app_mention' ||
-                    modelLeadsWithOwnMention(message.text, target.botUserId) ||
-                    modelIsCommand(message.text, target.botUserId)
-                )
+                message.text.includes(mention(target.botUserId)) ||
+                  modelIsCommand(message.text, target.botUserId)
               ).toBe(true)
             }
             // The hand-off carries its own target and its own bot's mention flag.
@@ -808,6 +825,7 @@ describe('inbound Slack and Teams deliveries across channels, under any verifica
             {
               gatedA: false,
               gatedB: false,
+              threadState: 'sole' as const,
               messages: [{ text: `${mention(BOT_A_USER_ID)} status please`, dm: false }],
               commands: [
                 new DeliverSlackMessage(0, 'A', 'message'),
@@ -824,6 +842,7 @@ describe('inbound Slack and Teams deliveries across channels, under any verifica
             {
               gatedA: false,
               gatedB: false,
+              threadState: 'sole' as const,
               messages: [{ text: 'status of the nightly build please', dm: false }],
               commands: [
                 new DeliverTeamsActivity(0, 0),
@@ -852,6 +871,8 @@ describe('inbound Slack and Teams deliveries across channels, under any verifica
     expect(slackGateIgnored).toBeGreaterThan(0)
     expect(teamsRepeatsIgnored).toBeGreaterThan(0)
     expect(restarts).toBeGreaterThan(0)
+    // Liveness witness for SF-10: some run answered `sole` to every top-level message.
+    expect(soleRuns).toBeGreaterThan(0)
   }, 120_000)
 })
 

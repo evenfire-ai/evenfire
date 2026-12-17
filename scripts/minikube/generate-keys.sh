@@ -37,8 +37,24 @@ ok()  { echo -e "${GREEN}  OK${NC} — $*"; }
 TMPDIR=$(mktemp -d)
 trap "rm -rf $TMPDIR" EXIT
 
+# Reads a Secret with --ignore-not-found, so a missing Secret is empty output
+# with exit 0 and any non-zero exit is a real read failure (API server down,
+# RBAC, wrong context). Treating that failure as "missing" would generate a
+# fresh value and write it over the one the cluster already holds, which
+# invalidates every token and stored ciphertext keyed to it. Abort instead.
+read_secret_or_die() {
+  local out
+  if ! out=$($KC get secret "$@" --ignore-not-found); then
+    echo "ERROR: could not read Secret ($*); refusing to generate keys that could replace existing ones" >&2
+    exit 1
+  fi
+  printf '%s' "$out"
+}
+
 ensure_control_ui_secret() {
-  if $KC get secret control-ui-secrets -n control-plane >/dev/null 2>&1; then
+  local existing
+  existing=$(read_secret_or_die control-ui-secrets -n control-plane -o name)
+  if [ -n "$existing" ]; then
     ok "control-ui-secrets already exists"
     return
   fi
@@ -56,9 +72,8 @@ ensure_control_ui_secret() {
 # when it is missing, without touching the keys already there.
 ensure_control_api_encryption_key() {
   local key_name="$1" label="$2" present key encoded patch_file
-  present=$($KC get secret control-api-secrets -n control-plane \
-    -o go-template="{{if index .data \"${key_name}\"}}present{{end}}" \
-    2>/dev/null || true)
+  present=$(read_secret_or_die control-api-secrets -n control-plane \
+    -o go-template="{{if index .data \"${key_name}\"}}present{{end}}")
   if [ "$present" = "present" ]; then
     ok "${label} already exists"
     return
@@ -81,7 +96,7 @@ ensure_control_api_encryption_key() {
 # admin login (password hash was signed with old key). Only generate
 # keys if the Secret does NOT already exist in the cluster.
 # ───────────────────────────────────────────────────────────────────────
-EXISTING_SECRET=$($KC get secret control-api-secrets -n control-plane -o name 2>/dev/null || true)
+EXISTING_SECRET=$(read_secret_or_die control-api-secrets -n control-plane -o name)
 if [ -n "$EXISTING_SECRET" ] && [ "${FORCE_REGEN:-}" != "true" ]; then
   log "JWT signing keys already exist in cluster (control-api-secrets)."
   log "Skipping key generation to preserve existing tokens and sessions."

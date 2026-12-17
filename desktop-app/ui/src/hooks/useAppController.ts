@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type {
   AccessCatalog,
@@ -8,12 +16,14 @@ import type {
   WorkflowRecipeResource,
   WorkflowRunsResult,
 } from '../../../src/types'
+import type { SessionState } from '../../../src/types'
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '../constants/navigation'
 import { pickLatestAgent } from '../lib/agents'
 import {
   isComposerDraftOwnerAttachmentLive,
   isComposerDraftOwnerHandoffActive,
 } from '../lib/composerDraftStore'
+import { type EditorPublicationReceipt, editorDocumentOwner } from '../lib/editor/documentOwner'
 import { toPrettyJson } from '../lib/format'
 import { gfsSessionScope } from '../lib/gfsSessionAuthority'
 import {
@@ -22,6 +32,13 @@ import {
   createHostAuthorityStore,
 } from '../lib/hostAuthorityStore'
 import { PROBE_TIMEOUT_MS } from '../lib/hostWakeStore'
+import { reportPresentationError } from '../lib/presentationInvalidation'
+import {
+  type PresentationIdentity,
+  type PresentationReceipt,
+  presentationLifetimeFor,
+} from '../lib/presentationLifetime'
+import { publishDocumentLifetimes, resetDocumentLifetimes } from '../lib/presentationTransitions'
 import { selectUnauthenticatedView } from '../lib/unauthenticatedView'
 import { summarizeWorkflowResource } from '../lib/workflows'
 import type {
@@ -186,6 +203,96 @@ export function useAppController() {
   const authenticatedSessionIdentityRef = useRef<string | null>(null)
   const sessionGenerationRef = useRef<number | null>(null)
   const [publishedSessionGeneration, setPublishedSessionGeneration] = useState<number | null>(null)
+  // The owner survives React presentation remounts; unmount only unsubscribes.
+  const editorOwner = editorDocumentOwner(document)
+  const editorPresentation = useRef(Symbol('editor presentation')).current
+  const presentationLifetime = presentationLifetimeFor(document)
+  const currentPresentationIdentity = useSyncExternalStore(
+    presentationLifetime.subscribe,
+    presentationLifetime.current,
+    presentationLifetime.current
+  )
+  const [acceptedPresentationIdentity, setAcceptedPresentationIdentity] =
+    useState<typeof currentPresentationIdentity>(null)
+  const acceptedPresentationIdentityRef = useRef<{
+    identity: PresentationIdentity
+    receipt: PresentationReceipt
+  } | null>(null)
+  const presentationMount = useRef(Symbol('notification presentation')).current
+  useLayoutEffect(
+    () => editorOwner.attachPresentation(editorPresentation),
+    [editorOwner, editorPresentation]
+  )
+  useLayoutEffect(
+    () => presentationLifetime.attachPresentation(presentationMount),
+    [presentationLifetime, presentationMount]
+  )
+  const editorWorkspaceRevision = useSyncExternalStore(
+    editorOwner.subscribe,
+    editorOwner.getSnapshot,
+    editorOwner.getSnapshot
+  )
+  const retireEditorWorkspace = useCallback(() => {
+    try {
+      resetDocumentLifetimes(
+        editorOwner,
+        presentationLifetime,
+        editorPresentation,
+        presentationMount
+      )
+    } catch (error) {
+      reportPresentationError(error)
+    }
+  }, [editorOwner, editorPresentation, presentationLifetime, presentationMount])
+  const getEditorWorkspace = editorOwner.getWorkspace
+  const invalidateEditorWorkspace = useCallback(
+    (generation: number) => {
+      try {
+        editorOwner.invalidate(generation)
+      } catch (error) {
+        reportPresentationError(error)
+      }
+    },
+    [editorOwner]
+  )
+  const classifyEditorEntry = editorOwner.classifyEntry.bind(editorOwner)
+  const publishEditorWorkspace = useCallback(
+    (
+      session: SessionState,
+      receipt: EditorPublicationReceipt,
+      presentationReceipt: PresentationReceipt
+    ) => {
+      try {
+        const accepted = publishDocumentLifetimes(
+          editorOwner,
+          presentationLifetime,
+          session,
+          receipt,
+          presentationReceipt,
+          editorOwner.isCurrentPresentation(editorPresentation),
+          presentationLifetime.isCurrentPresentation(presentationMount)
+        )
+        return accepted ? { identity: accepted, receipt: presentationLifetime.capture() } : null
+      } catch (error) {
+        reportPresentationError(error)
+        return null
+      }
+    },
+    [editorOwner, editorPresentation, presentationLifetime, presentationMount]
+  )
+  const commitPresentationProjection = useCallback(
+    (proof: { identity: PresentationIdentity; receipt: PresentationReceipt } | null) => {
+      const accepted =
+        proof &&
+        presentationLifetime.current() === proof.identity &&
+        presentationLifetime.isCurrentReceipt(proof.receipt)
+          ? proof
+          : null
+      acceptedPresentationIdentityRef.current = accepted
+      setAcceptedPresentationIdentity(accepted?.identity ?? null)
+    },
+    [presentationLifetime]
+  )
   const catalogRefreshPromiseRef = useRef<Promise<AccessCatalog> | null>(null)
   const onExternalSessionEnded = useCallback(() => {
     sessionGenerationRef.current = null
@@ -193,8 +300,9 @@ export function useAppController() {
     activeAuthenticatedSessionIdentityRef.current = null
     authenticatedSessionIdentityRef.current = null
     setPostPaintDataReady(false)
+    retireEditorWorkspace()
     nav.resetSessionNavigation()
-  }, [nav.resetSessionNavigation])
+  }, [nav.resetSessionNavigation, retireEditorWorkspace])
 
   const onSessionNeedsLoad = useCallback(async (options?: { preserveNav?: boolean }) => {
     return loadSessionRef.current(options)
@@ -341,6 +449,16 @@ export function useAppController() {
   )
   const authorityScope = `${auth.runtimeConfigState?.envKey ?? ''}:${auth.isAuthenticated}:${authenticatedPrincipalIdentity ?? ''}:${currentTeamId}`
   const authorityScopeRef = useRef(authorityScope)
+  const presentationAuthenticatedRef = useRef(auth.isAuthenticated)
+  const presentationAccountRef = useRef(auth.me?.id)
+  presentationAuthenticatedRef.current = auth.isAuthenticated
+  presentationAccountRef.current = auth.me?.id
+  const artifactScopeFenceRef = useRef({ scope: authorityScope, revision: 0 })
+  if (artifactScopeFenceRef.current.scope !== authorityScope)
+    artifactScopeFenceRef.current = {
+      scope: authorityScope,
+      revision: artifactScopeFenceRef.current.revision + 1,
+    }
   authorityScopeRef.current = authorityScope
   const navigationIntentEpochRef = useRef(0)
   // Lazy-init: the factory must run once per mount, like the FSM store.
@@ -357,6 +475,19 @@ export function useAppController() {
   const getHostAuthorityEpoch = useCallback(
     (agentRef: string) => hostAuthority.getEpoch(agentRef),
     [hostAuthority]
+  )
+  const isArtifactPresentationScopeCurrent = useCallback(
+    (scope: string, revision: number, agentRef: string, epoch: number) =>
+      presentationAuthenticatedRef.current &&
+      acceptedPresentationIdentityRef.current !== null &&
+      acceptedPresentationIdentityRef.current.identity === presentationLifetime.current() &&
+      presentationLifetime.isCurrentReceipt(acceptedPresentationIdentityRef.current.receipt) &&
+      presentationLifetime.matchesCurrentAccount(presentationAccountRef.current) &&
+      authorityScopeRef.current === scope &&
+      artifactScopeFenceRef.current.revision === revision &&
+      !hostAuthority.isBlocked(agentRef) &&
+      hostAuthority.getEpoch(agentRef) === epoch,
+    [hostAuthority, presentationLifetime]
   )
   useEffect(() => {
     hostAuthority.reset()
@@ -809,6 +940,8 @@ export function useAppController() {
     async (teamId: string, options: { announce?: boolean } = {}) => {
       const { announce = true } = options
       auth.setBusy(true)
+      const editorReceipt = editorOwner.capture()
+      const presentationReceipt = presentationLifetime.capture()
       try {
         if (!teamId) throw new Error('Select a team')
         const sessionState = await window.clerum.team.switch(teamId)
@@ -829,6 +962,12 @@ export function useAppController() {
         // refresh below repopulates) so the previous team's grants cannot show,
         // even for the frame between the confirmed switch and the refetch.
         connectorsData.reset()
+        const presentationProof = publishEditorWorkspace(
+          sessionState,
+          editorReceipt,
+          presentationReceipt
+        )
+        commitPresentationProjection(presentationProof)
         auth.setIsAuthenticated(true)
         auth.setMe(sessionState.me)
         setPublishedSessionGeneration(sessionGenerationRef.current)
@@ -859,8 +998,10 @@ export function useAppController() {
       auth.setIsAuthenticated,
       auth.setMe,
       chat.teardownTeamActivity,
+      commitPresentationProjection,
       connectorsData.reset,
       fullSetStatus,
+      publishEditorWorkspace,
       refreshAuthenticatedData,
       setPostPaintDataReady,
       teamsData.teams,
@@ -928,6 +1069,8 @@ export function useAppController() {
   const loadSession = useCallback(
     async (options: { preserveNav?: boolean } = {}) => {
       const { preserveNav = false } = options
+      const editorReceipt = editorOwner.capture()
+      const presentationReceipt = presentationLifetime.capture()
       try {
         void window.clerum.auth
           .getDependenciesHealth()
@@ -964,6 +1107,9 @@ export function useAppController() {
           previousPrincipal !== null &&
           nextPrincipal === previousPrincipal &&
           currentTeamIdRef.current !== (sessionState.me?.teamId || '')
+        let presentationProof = !authenticated
+          ? publishEditorWorkspace(sessionState, editorReceipt, presentationReceipt)
+          : null
         if (previousPrincipal !== null && (nextPrincipal === null || principalChanged)) {
           // Invalidate the prior workspace before publishing another principal
           // or a confirmed signed-out state, and before its asynchronous catalog
@@ -977,6 +1123,13 @@ export function useAppController() {
           await chat.teardownTeamActivity()
           connectorsData.reset()
         }
+        if (authenticated)
+          presentationProof = publishEditorWorkspace(
+            sessionState,
+            editorReceipt,
+            presentationReceipt
+          )
+        commitPresentationProjection(presentationProof)
         auth.setIsAuthenticated(authenticated)
         auth.setMe(sessionState.me)
         currentTeamIdRef.current = authenticated ? String(sessionState.me?.teamId ?? '').trim() : ''
@@ -1080,11 +1233,13 @@ export function useAppController() {
       chat.resetChat,
       chat.stopAllActivityStreams,
       chat.teardownTeamActivity,
+      commitPresentationProjection,
       contextsData.reset,
       mcpServersData.reset,
       nav.handleNavSelect,
       nav.resetSessionNavigation,
       notif.resetNotifications,
+      publishEditorWorkspace,
       queryClient,
       refreshAuthenticatedData,
       resetWorkflowsData,
@@ -1135,6 +1290,7 @@ export function useAppController() {
       authenticatedSessionIdentityRef.current = null
       sessionGenerationRef.current = null
       setPublishedSessionGeneration(null)
+      retireEditorWorkspace()
       await attemptCleanup(() => nav.resetSessionNavigation())
       await attemptCleanup(() => auth.setDesktopReleaseStatus(null))
       await attemptCleanup(() => setPostPaintDataReady(false))
@@ -1194,6 +1350,7 @@ export function useAppController() {
     notif.resetNotifications,
     queryClient,
     resetWorkflowsData,
+    retireEditorWorkspace,
     teamsData.reset,
   ])
   const handleLogout = useCallback(async (): Promise<void> => {
@@ -1269,9 +1426,6 @@ export function useAppController() {
     ) => {
       if (!agentName) return
       const targetChatId = String(options.chatId || '').trim()
-      if (!targetChatId && options.wake !== false) {
-        void hostWakeStore.requestWake(agentName, { reason: 'intent' })
-      }
       // Fast path — ONLY when we are already on the chat route. `switchToChat`
       // sets the active chat imperatively and leaves no pending selection behind,
       // which is safe exactly while the agent-selection effect
@@ -1333,6 +1487,10 @@ export function useAppController() {
         if (options.workspaceTabId && !prepared) return
       } else if (options.keepNavItem && targetChatId) {
         nav.rememberDrawerChatBinding(agentName, targetChatId)
+      }
+      // After the blank-tab guard: a selection it drops opens no host to wake.
+      if (!targetChatId && options.wake !== false) {
+        void hostWakeStore.requestWake(agentName, { reason: 'intent' })
       }
       const pendingSelectionOptions: {
         selectLatest: boolean
@@ -1454,6 +1612,18 @@ export function useAppController() {
       handleSelectChatAgent,
       nav.handleNavSelect,
     ]
+  )
+
+  // Entering All sessions must retire a held agent selection or workspace open:
+  // otherwise a verify that lands after the click steals focus from the list the
+  // user just opened. The other section navigations do not bump this epoch yet;
+  // widening it is a separate change because each one has its own callers.
+  const openSessionsSection = useCallback(
+    (agentFilter: string | null = null) => {
+      ++navigationIntentEpochRef.current
+      nav.openSessionsSection(agentFilter)
+    },
+    [nav.openSessionsSection]
   )
 
   const openAgentConversationTarget = useCallback(
@@ -1750,6 +1920,10 @@ export function useAppController() {
     // Auth
     booting: auth.booting,
     sessionGeneration: publishedSessionGeneration,
+    editorWorkspaceRevision,
+    getEditorWorkspace,
+    classifyEditorEntry,
+    invalidateEditorWorkspace,
     initialExperienceLoading:
       auth.isAuthenticated &&
       !auth.hasDependencyOutage &&
@@ -1824,14 +1998,29 @@ export function useAppController() {
     isHostAccessBlocked,
     hostAuthorityRevision,
     hostWakeStore,
+    presentationLifetimeId:
+      auth.isAuthenticated &&
+      currentPresentationIdentity &&
+      acceptedPresentationIdentity === currentPresentationIdentity &&
+      acceptedPresentationIdentityRef.current?.identity === currentPresentationIdentity &&
+      presentationLifetime.isCurrentReceipt(acceptedPresentationIdentityRef.current.receipt) &&
+      presentationLifetime.matchesCurrentAccount(auth.me?.id)
+        ? currentPresentationIdentity.id
+        : null,
+    artifactPresentationScope: authorityScope,
+    artifactPresentationRevision: artifactScopeFenceRef.current.revision,
+    getHostAuthorityEpoch,
+    isArtifactPresentationScopeCurrent,
     selectedAgentRoute: nav.selectedAgentRoute,
     setSelectedAgent: nav.setSelectedAgent,
     handleNavSelect,
     // Universal tab store (single writer; App composes the strip/reveal/reconcile
     // over these — `navItem` above is its read-only projection).
     workspaceTabs: nav.workspaceTabs,
+    getWorkspaceTabsSnapshot: nav.getWorkspaceTabsSnapshot,
     getWorkspaceTabs: nav.getWorkspaceTabs,
     setWorkspaceTabs: nav.setWorkspaceTabs,
+    transitionWorkspaceTabs: nav.transitionWorkspaceTabs,
     captureWorkspaceNavigation: nav.captureWorkspaceNavigation,
     restoreWorkspaceNavigation: nav.restoreWorkspaceNavigation,
     navigationIntentSequence: nav.navigationIntentSequence,
@@ -1849,7 +2038,7 @@ export function useAppController() {
     rememberDrawerChatTab: nav.rememberDrawerChatTab,
     openFilesSection: nav.openFilesSection,
     openPreviewSection: nav.openPreviewSection,
-    openSessionsSection: nav.openSessionsSection,
+    openSessionsSection,
     setSessionsFilter: nav.setSessionsFilter,
     beginConfirmedGfsResourceNavigation: nav.beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent: nav.isGfsResourceNavigationCurrent,
@@ -1898,6 +2087,8 @@ export function useAppController() {
 
     // Chat
     activeChatId: chat.activeChatId,
+    chatPresentationRevision: chat.chatPresentationRevision,
+    isChatPresentationCurrent: chat.isChatPresentationCurrent,
     chatList: chat.chatList,
     sessionStateByChatId: chat.sessionStateByChatId,
     sessionStateByChatKey: chat.sessionStateByChatKey,

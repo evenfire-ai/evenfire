@@ -580,9 +580,33 @@ async function readStatelessSessionIds(
   }, HOST_REF)
 }
 
-// Loads the host-level model list through the wake-capable RPC (`GET …/models`,
-// now `host:session:read` + `host:wake:write`). A structured error surfaces a
-// wake 403; a `null` model list is a legitimate compat outcome, not a failure.
+// rpc-proxy's answers to a read that reaches a cold host, as the main-process
+// RpcProxyClient projects them (`<op> failed (<status>): <body excerpt>`).
+// A wake-capable read (listSessions carries host:wake:write) holds until the
+// host is up or the hold deadline answers the structured 503 host_waking. A
+// held read whose retry runs out of the remaining hold budget on a host that
+// is up but slow gets the 504 instead (respondUpstreamUnavailable). Both apply
+// to any read riding a hold.
+const HOST_WAKING_REJECTION = /\(503\): \{"code":"host_waking"/
+const HELD_RETRY_TIMEOUT = /\(504\): \{"error":"Gateway Timeout"\}/
+// The chat-less model list deliberately carries no wake scope (it loads on
+// mount and focus, which are not gestures that may wake the host). Before any
+// wake entry exists rpc-proxy answers it with the pre-wake 502
+// (respondUpstreamUnavailable); riding an existing hold it gets the 503.
+const NO_WAKE_READ_REJECTION = /\(502\): \{"error":"Upstream host unavailable"\}/
+
+// A read during a cold wake succeeds or gets the answer its scopes allow; null
+// is success. A 401/403 or any other error fails the burst.
+function isColdReadOutcome(error: string | null, wakeCapable: boolean): boolean {
+  if (error === null || HOST_WAKING_REJECTION.test(error) || HELD_RETRY_TIMEOUT.test(error)) {
+    return true
+  }
+  return !wakeCapable && NO_WAKE_READ_REJECTION.test(error)
+}
+
+// Loads the host-level model list with no chat (`GET …/models`, observation
+// scope `host:session:read`, no wake scope). A structured error surfaces a 403;
+// a `null` model list is a legitimate compat outcome, not a failure.
 async function probeStatelessHostModels(
   appPage: import('@playwright/test').Page
 ): Promise<{ error: string | null; modelCount: number | null }> {
@@ -798,10 +822,11 @@ async function logoutViaUi(appPage: import('@playwright/test').Page): Promise<vo
 // list-sessions + load-models + send-message burst driven against the FIRST cold
 // wake (chat A, replicas 0), the VISIBLE session list carrying both identities
 // before and after navigation, VISIBLE transcript continuity, a usable model
-// picker, and a logout/login continuity cycle. The session/model reads now carry
-// host:wake:write, so the reads must not 403, must not fabricate an empty session
-// list, and must not lose either chat's identity across navigation or the auth
-// cycle. The repeat suspend/wake cycle (step 11) is Scenario 5, driven by the
+// picker, and a logout/login continuity cycle. The session read carries
+// host:wake:write and the chat-less model read only host:session:read; neither
+// may 403, the session read must not fabricate an empty session list, and
+// neither chat's identity may be lost across navigation or the auth cycle.
+// The repeat suspend/wake cycle (step 11) is Scenario 5, driven by the
 // bash gate's second pass after a fresh suspension.
 test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-chat continuity across nav + login', async ({
   appPage,
@@ -819,7 +844,7 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // it back to 0. No early probe send during the idle — a probe is itself a wake
   // that would burn the cold state. SF1: the concurrent list-sessions +
   // load-models burst then runs against THIS in-flight cold wake, so the
-  // wake-scoped reads are exercised while the host is actually waking — not
+  // session and model reads are exercised while the host is actually waking — not
   // against an already-warm host.
   await openStatelessAgent(appPage)
   const chatInput = appPage.getByTestId('chat-input')
@@ -853,7 +878,7 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   const markerA = `WAKE_S4_A_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerA}`)
   // FOUR concurrent ops as the first touch against the (now re-suspended) host: the
-  // authoritative wake (wakeHost) + the two wake-scoped reads + the send. Keep
+  // authoritative wake (wakeHost) + the session and model reads + the send. Keep
   // the click LAST so the explicit wake and reads race the send's own
   // server-side reactive wake (rpc-proxy wake-and-hold) — a strictly harder
   // exercise of the coordinator dedup (the Desktop mirror of bash Test 6). The
@@ -865,14 +890,18 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
     probeStatelessHostModels(appPage),
     sendButton.click(),
   ])
+  // listSessions may outlast the wake hold (503 host_waking); the chat-less
+  // model list cannot wake the host and may get the pre-wake 502. A 403 or any
+  // other error still fails the burst, and both reads must succeed once the
+  // host has answered the send (below).
   expect(
-    sessionsDuringColdWake.error,
+    isColdReadOutcome(sessionsDuringColdWake.error, true),
     `[stateless-wake] concurrent listSessions during the COLD wake must not 403/fail — ${sessionsDuringColdWake.error}`
-  ).toBeNull()
+  ).toBe(true)
   expect(
-    modelsDuringColdWake.error,
+    isColdReadOutcome(modelsDuringColdWake.error, false),
     `[stateless-wake] concurrent getHostModels during the COLD wake must not 403/fail — ${modelsDuringColdWake.error}`
-  ).toBeNull()
+  ).toBe(true)
 
   // Authoritative cold/warm classification from the app's own wake response
   // (control-api Postgres-backed). 'wake-requested' (202) proves the host was
@@ -913,6 +942,21 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // the visible-waking-state retry paths; its return value is intentionally NOT the
   // mode oracle — the wake status above is authoritative.
   await resolveWakeOutcome(appPage, markerA)
+  // The host has answered the send, so it is up: the burst's reads now succeed.
+  // Polled (bounded) so a read still settling behind the proof of life is not a
+  // false red; a persistent failure, 403 included, still fails with its message.
+  await expect
+    .poll(async () => (await readStatelessSessionIds(appPage)).error, {
+      message: '[stateless-wake] listSessions after the COLD wake must succeed',
+      timeout: TURN_TIMEOUT,
+    })
+    .toBeNull()
+  await expect
+    .poll(async () => (await probeStatelessHostModels(appPage)).error, {
+      message: '[stateless-wake] getHostModels after the COLD wake must succeed',
+      timeout: TURN_TIMEOUT,
+    })
+    .toBeNull()
   // Scenario 4 is the runtime proof of THIS PR's core contract — a CONCURRENT
   // session/model/message burst against a SUSPENDED host (the wake-displacement
   // fix). A warm burst proves nothing about it, so fail loud rather than record a
@@ -968,7 +1012,7 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   await openExistingSession(appPage, titleB, chatIdB)
 
   // SF3 — the model list must be genuinely usable, not merely "did not 403".
-  // Assert a positive model count over the wake-capable RPC AND drive the visible
+  // Assert a positive model count over the model-list RPC AND drive the visible
   // model picker to prove selectable options render.
   const modelsWarm = await probeStatelessHostModels(appPage)
   expect(
@@ -982,8 +1026,8 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   await exerciseVisibleModelPicker(appPage)
 
   // Post-warm concurrent burst (kept — one warm turn): list sessions + load
-  // models while a third send drives the composer, proving the wake-capable reads
-  // stay 200 even while a send is in flight, and the send is not double-forwarded
+  // models while a third send drives the composer, proving the session and model
+  // reads stay 200 even while a send is in flight, and the send is not double-forwarded
   // (SF4).
   const markerC = `WAKE_S4_C_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerC}`)

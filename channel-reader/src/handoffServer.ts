@@ -18,6 +18,12 @@ export type SlackMessageHandoff = {
   providerChannelId: string
   providerEventId: string
   providerMessageTs: string
+  /**
+   * `edited.ts` of an edited message; absent for every other message. With it
+   * the Host `messageId` is the edit identity `<providerMessageTs>:edited:<ts>`;
+   * `providerMessageTs` stays the original message's ts.
+   */
+  providerMessageEditTs?: string
   threadTs?: string | null
   responseThreadTs?: string | null
   slackEventKind?: 'event_callback' | 'block_actions'
@@ -54,6 +60,12 @@ export type TeamsMessageHandoff = {
   providerConversationId: string
   providerThreadRootId?: string | null
   providerReplyToMessageId?: string | null
+  /**
+   * The message this hand-off acts on: the pressed card for a press, the message
+   * itself for typed text. Absent when the press names no card, and from a reader
+   * that predates the field.
+   */
+  providerSourceMessageId?: string
   providerChannelType?: string | null
   providerEventId: string
   providerMessageId: string

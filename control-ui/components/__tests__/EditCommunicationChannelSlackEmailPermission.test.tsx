@@ -180,6 +180,11 @@ describe('Slack email permission on the channel edit page', () => {
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('users:read.email')
     expect(alert).toHaveTextContent(/does not have the users:read\.email permission/)
+    expect(alert).toHaveTextContent('which email linking requires')
+    expect(alert).toHaveTextContent(
+      'In a workspace your company does not administer, leave the scope out'
+    )
+    expect(alert).not.toHaveTextContent('every Slack channel requires')
     expect(within(alert).getByRole('link', { name: 'Turn on email linking' })).toHaveAttribute(
       'href',
       RUNBOOK_URL

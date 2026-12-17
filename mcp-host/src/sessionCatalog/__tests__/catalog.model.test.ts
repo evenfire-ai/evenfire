@@ -332,6 +332,8 @@ class CatalogSystem {
       requestTimeoutMs: 600_000,
       fetchImpl: this.publishFetch,
       now: () => this.clock.now,
+      // As main.ts wires it: read on each answer, the rebuilder is built below.
+      getSnapshotPageWatermarks: () => this.rebuilder,
     })
     const generation = this.generation
     this.rebuilder = new SessionCatalogRebuilder({

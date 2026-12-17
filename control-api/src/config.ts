@@ -1349,15 +1349,18 @@ export const config: Config = {
   // dedup, so the mechanism alone can emit 8 calls / 48s (10.0/min) per
   // host. The desktop wakes on demand: up to 3 automatic calls per device
   // and minute (open, availability, one 45s re-emission) plus user gestures
-  // (up to 3 per Retry click, 1 per explicit pick of a held host).
+  // (up to 3 per Retry click, 1 per explicit pick of a held host). A
+  // not-stateless answer leaves the host idle, so each new opening of its
+  // chats asks again, spaced only by the desktop's 5s fresh floor: up to
+  // 1 + 12 = 13 calls per device and minute.
   // Middleware order in routes/rpc-access/hosts.ts is limiter BEFORE
   // handler, and the hostWakeCoalesceWindowMs coalescer runs INSIDE the
   // handler (it coalesces annotation projections, not calls) — coalesced
   // calls therefore still consume rate-limit budget, so this budget must
   // cover RAW calls (the arithmetic above counts raw calls). 150/min is >=3x
   // the single-hold mechanism volume and covers one held wake plus the
-  // automatic desktop wakes of a few concurrent devices (4 x 3 = 12), one
-  // Retry click (3), one pick of a held host (1) and a real message (1): 27
+  // worst-case desktop wakes of a few concurrent devices (4 x 13 = 52), one
+  // Retry click (3), one pick of a held host (1) and a real message (1): 67
   // calls per minute in all.
   // Derivation is regression-guarded by test/config.hostWakeRateLimit.test.ts.
   hostWakeRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_WAKE_RL_PER_MIN', 150),

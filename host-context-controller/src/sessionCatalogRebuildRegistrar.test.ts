@@ -40,6 +40,8 @@ class FakeControlApi {
   writeResult = true
   hold: Promise<void> | null = null
   failNext = 0
+  /** Calls whose answer is lost after control-api committed them (a transport error on the way back). */
+  loseNextAnswer = 0
 
   constructor(private readonly cache: Map<string, HostCRD>) {}
 
@@ -95,6 +97,10 @@ class FakeControlApi {
         created = true
       }
       const latest = this.latest()!
+      if (this.loseNextAnswer > 0) {
+        this.loseNextAnswer -= 1
+        throw new TypeError('fetch failed')
+      }
       return json(
         created ? 201 : 200,
         buildRebuildRegisterResponse({
@@ -389,6 +395,35 @@ describe('SessionCatalogRebuildRegistrar', () => {
     await reconcile(registrar)
     expect(api.posts()).toEqual([N1, N1])
     expect(registrar.snapshot(HOST)).toMatchObject({ posted: [N1], latestOpen: true })
+  })
+
+  it('a registration whose answer was lost is followed until the result lands, even when the retry finds it terminal', async () => {
+    const { api, cache, make, reconcile } = setup()
+    const registrar = make()
+    // An earlier rebuild, followed to its end: the boot read is spent.
+    await reconcile(registrar, { [REBUILD_REQUEST_ANNOTATION]: N1 })
+    api.finish(N1, 'completed', null)
+    await reconcile(registrar)
+    expect(registrar.snapshot(HOST)).toMatchObject({ bootstrapped: true, latestOpen: false })
+
+    api.loseNextAnswer = 1
+    await reconcile(registrar, {
+      ...cache.get(HOST)!.annotations,
+      [REBUILD_REQUEST_ANNOTATION]: N2,
+    })
+    expect(api.rebuilds.map(r => r.nonce)).toEqual([N1, N2])
+    // The rebuild ends before the resync retries, and its result write fails.
+    api.writeResult = false
+    api.finish(N2, 'completed', null)
+    await reconcile(registrar)
+    expect(api.posts()).toEqual([N1, N2, N2])
+    // From here the result writes land: only a read can put it on the Host.
+    api.writeResult = true
+    await reconcile(registrar)
+    await reconcile(registrar)
+
+    expect(cache.get(HOST)?.annotations?.[REBUILD_RESULT_ANNOTATION]).toBe(`${N2}:completed:3:-`)
+    expect(registrar.snapshot(HOST)).toMatchObject({ latestOpen: false })
   })
 
   it('U-C7-6: observe returns at once while control-api hangs; reconciles meanwhile only mark the Host dirty', async () => {

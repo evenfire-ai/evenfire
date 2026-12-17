@@ -438,7 +438,7 @@ function isAllowedSender(sender: string, allowedSenders: Set<string>): boolean {
 while (running) {
   if (needsRestart)
     // CRD changed (production only)
-    restart() // Shutdown adapters, reload CRDs, reinitialize
+    restart() // Reload CRDs; rebuild the adapters only when the set of provider connections changed
   if (channels.length > 0) pollCycle() // Fetch and process messages
   sleep(pollIntervalSeconds)
 }
@@ -466,7 +466,7 @@ slack/teams: pushed via hand-off server, not polled
 - On ADDED/MODIFIED: JSON diff to detect real changes, sets `needsRestart` flag
 - On DELETED: removes from map, sets `needsRestart`
 - Auto-reconnect on watch errors (5-second retry)
-- Restart gracefully shuts down adapters and reinitializes with new config
+- A reload whose channels need the same provider connections keeps the connected adapters and updates their routes. Any other reload gracefully shuts the adapters down and reinitializes with the new config
 
 ### RPC Client (Communication with mcp-host)
 
