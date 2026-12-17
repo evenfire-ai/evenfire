@@ -106,6 +106,7 @@ function newMask(generation: number): CatalogLocalMask {
     localEntries: new Map(),
     failedAgents: new Set(),
     unreadWrites: new Map(),
+    appliedIssue: new Map(),
     acknowledged: new Set(),
   }
 }
@@ -277,6 +278,8 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   // showed. It lives as long as the scope; a deleted chat or an agent that
   // leaves the access list drops its entries.
   let localTitles = new Map<string, Map<string, string>>()
+  // Issue order of local index reads; see `CatalogLocalReadToken.issue`.
+  let readIssue = 0
 
   const localTitleOf = (_feed: CatalogFeedKey | null, agent: string, chatId: string) =>
     localTitles.get(agent)?.get(chatId) ?? null
@@ -808,7 +811,8 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   const beginLocalRead = (): CatalogLocalReadToken => {
     const pending = new Set<string>()
     for (const [key, write] of mask.unreadWrites) if (write.pending > 0) pending.add(key)
-    return { mask, seq: unreadSeq, pending }
+    readIssue += 1
+    return { mask, seq: unreadSeq, pending, issue: readIssue }
   }
 
   const applyLocalIndex = (
@@ -817,6 +821,13 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     token: CatalogLocalReadToken
   ) => {
     for (const chatId of index.deletedChatIds) mask.tombstones.add(`${agent}:${chatId}`)
+    // The mask follows the access list like the local titles: an agent out of it
+    // keeps no index sample that could come back when it returns.
+    if (!deps.getAgentNames().includes(agent)) return
+    // Main answers reads in any order: a read issued before one already applied
+    // may hold an older sample of the disk.
+    if (token.issue < (mask.appliedIssue.get(agent) ?? 0)) return
+    mask.appliedIssue.set(agent, token.issue)
     for (const entry of index.entries) {
       const row = localRowFrom(agent, entry)
       const key = catalogFeedRowKey(row)
@@ -959,6 +970,16 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       const gone = new Set(removed)
       for (const agent of removed) feeds.delete(`agent:${agent}`)
       for (const agent of removed) localTitles.delete(agent)
+      // The index sample of a removed agent goes with its local titles (V3 = V13).
+      for (const [key, row] of [...mask.localRows]) {
+        if (!gone.has(row.agent)) continue
+        mask.localEntries.delete(key)
+        mask.localRows.delete(key)
+      }
+      // Nor can a read issued before it left: even if the read when it comes
+      // back fails, an older answer still in flight is not taken.
+      readIssue += 1
+      for (const agent of removed) mask.appliedIssue.set(agent, readIssue)
       for (const feed of feeds.values()) feed.rows = feed.rows.filter(row => !gone.has(row.agent))
     }
     // A removed agent's feed is gone with its requests; one still mounted comes
