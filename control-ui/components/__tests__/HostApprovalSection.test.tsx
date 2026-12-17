@@ -59,6 +59,7 @@ import {
   writes,
 } from '../../test/fixtures/approvalSection'
 import { createFakeControlApi } from '../../test/fixtures/fakeControlApi'
+import { TOOL_PARITY_EXCLUSIONS } from '../../test/fixtures/toolParityExclusions'
 import { HostApprovalSection } from '../HostApprovalSection'
 import {
   CLUSTER_DEFAULT_TEXT,
@@ -68,7 +69,6 @@ import {
   LOOSENING_DIALOG_TITLE,
   NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
-  TOOL_PARITY_EXCLUSIONS,
 } from '../HostApprovalSection/constants'
 import { useApprovalToolsSection } from '../HostApprovalSection/hooks'
 import type { HostApprovalSectionProps } from '../HostApprovalSection/types'

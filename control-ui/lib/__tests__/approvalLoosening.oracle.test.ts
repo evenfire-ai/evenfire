@@ -67,10 +67,8 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import {
-  NATIVE_TOOLS,
-  TOOL_PARITY_EXCLUSIONS,
-} from '../../components/HostApprovalSection/constants'
+import { NATIVE_TOOLS } from '../../components/HostApprovalSection/constants'
+import { TOOL_PARITY_EXCLUSIONS } from '../../test/fixtures/toolParityExclusions'
 import { effectiveApproval } from '../approvalEffective'
 import {
   LOOSENING_RULES,
