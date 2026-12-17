@@ -17,8 +17,10 @@ export function credentialStateIsDirty(state: SecretEditState | undefined): bool
  * A field is writable when the proposed channel configures its provider, or
  * when the channel's Secret already holds that key. The second case is a
  * channel whose provider the edit page does not count (a stale Slack label with
- * stored Slack keys and no Slack settings): the credentials API checks only the
- * key allowlist, so replacing or clearing a key it already holds is valid, and
+ * stored Slack keys and no Slack settings): the credentials API checks the key
+ * allowlist, the characters of a Slack bot token and, for a channel that is a
+ * Slack channel, the one-app rule; a channel with no Slack settings is not a
+ * Slack channel, so replacing or clearing a key it already holds is valid, and
  * refusing it left the operator no way to change a stored token from the page.
  * A key that is not stored, for a provider the channel does not configure,
  * stays refused, and so does a blank replacement.

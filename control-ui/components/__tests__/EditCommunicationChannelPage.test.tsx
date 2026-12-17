@@ -2154,8 +2154,9 @@ describe('EditCommunicationChannelPage combined save order', () => {
    *  by the page's own `formatApiError`. */
   const SLACK_APP_SHARED_TEXT =
     'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
-    'Each External channel needs its own Slack app. Update the bot token of one of these ' +
-    "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again."
+    'Each External channel needs its own Slack app. Enter the bot token of another Slack app in this ' +
+    "channel's credentials and save again."
+  const SLACK_BOT_REJECTED_TEXT = "Slack rejected this channel's bot token: token_revoked."
   /** The 503 text with the X18 sentence. */
   const SLACK_APP_CHECK_TEXT =
     'Slack did not answer while this save checked that no other External channel uses the ' +
@@ -2172,6 +2173,12 @@ describe('EditCommunicationChannelPage combined save order', () => {
       code: 'slack_app_shared',
       error: SLACK_APP_SHARED_TEXT,
       conflictingChannels: ['channels/other-channel'],
+    })
+  const slackBotTokenRejected = () =>
+    answer(400, 'Bad Request', {
+      code: 'slack_bot_token_rejected',
+      error: SLACK_BOT_REJECTED_TEXT,
+      providerError: 'token_revoked',
     })
   const slackAppCheckUnavailable = () =>
     answer(503, 'Service Unavailable', {
@@ -2352,7 +2359,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(navigation.push).toHaveBeenCalledWith('/external-channels')
   })
 
-  it('case 2: a spec refused after the token was stored says only the credentials were saved', async () => {
+  it('case 2: a spec refused after the token was stored says only the credentials were saved, with no Retry Save', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
@@ -2361,8 +2368,9 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: ${SHARED_ERROR} Retry Save to apply the channel settings.`
+      `Credential changes were saved, but channel settings were not: ${SHARED_ERROR}`
     )
+    expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
 
     // The stored token is no longer dirty: the retry sends the settings alone.
@@ -2390,7 +2398,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     )
   })
 
-  it('case 4: a failed Slack token and a refused spec name both, with one period before Retry Save', async () => {
+  it('case 4: a failed Slack token and a one-app refused spec name both, with no Retry Save', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
@@ -2403,8 +2411,9 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
     expect(saveMessage()).toBe(
-      `Some credential changes failed: Slack Bot User OAuth Token, and channel settings were not saved: ${SHARED_ERROR} Retry Save to apply the remaining changes.`
+      `Some credential changes failed: Slack Bot User OAuth Token, and channel settings were not saved: ${SHARED_ERROR}`
     )
+    expect(saveMessage()).not.toContain('Retry Save')
     expect(server.keys.has('slack-signing-secret')).toBe(true)
   })
 
@@ -2869,5 +2878,174 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(saveMessage()).toBe(
       'Channel settings were saved, but credential changes are no longer valid for: Slack Signing Secret.'
     )
+  })
+
+  it('F1a: a token replacement refused with slack_app_shared shows the server sentence and no Retry Save', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token was not saved: ${SLACK_APP_SHARED_TEXT}`)
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).not.toContain('409 Conflict')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+
+    // The refused field stayed dirty: the next Save sends its PUT again.
+    await save(server)
+    expect(requests(server, 2)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+  })
+
+  it('F1b: a token replacement refused with slack_bot_token_rejected shows the server sentence and no Retry Save', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackBotTokenRejected() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      `Slack Bot User OAuth Token was not saved: ${SLACK_BOT_REJECTED_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).not.toContain('400 Bad Request')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+    expect(screen.getByRole('button', { name: 'Restore Slack Bot User OAuth Token' })).toBeEnabled()
+  })
+
+  it('F1c: a refused token with an accepted spec says the settings were saved, then the refusal sentence', async () => {
+    const server = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'PUT key slack-bot-token',
+      'PUT spec',
+      'GET channel',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      `Channel settings were saved, but Slack Bot User OAuth Token was not saved: ${SLACK_APP_SHARED_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+  })
+
+  it('F1d: a failed Telegram token is named, then the refused Slack token sentence follows', async () => {
+    const server = await loadPage()
+    replaceTelegramToken()
+    replaceSlackToken()
+    server.faults.push(
+      {
+        request: 'PUT key telegram-bot-token',
+        error: answer(500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+          correlationId: 'fixture-correlation',
+        }),
+      },
+      { request: 'PUT key slack-bot-token', error: slackAppShared() }
+    )
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key telegram-bot-token',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      'some credential changes failed: Telegram bot token. Retry Save to apply the remaining changes. ' +
+        `Slack Bot User OAuth Token was not saved: ${SLACK_APP_SHARED_TEXT}`
+    )
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+  })
+
+  it('F1e: a 503 Slack app check on the credentials PUT stays a retryable failure', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({
+      request: 'PUT key slack-bot-token',
+      error: slackAppCheckUnavailable(),
+    })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      'some credential changes failed: Slack Bot User OAuth Token. Retry Save to apply the remaining changes.'
+    )
+    expect(saveMessage()).toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('F1f: a refused token with an accepted spec and a clear the read-back invalidates keeps the refusal sentence', async () => {
+    const server = await loadPage()
+    await clearSigningSecret()
+    server.faults.push({
+      request: 'DELETE key slack-signing-secret',
+      error: noAnswer(),
+      lands: true,
+    })
+    await save(server)
+    expect(saveMessage()).toBe(
+      'some credential changes failed: Slack Signing Secret. Retry Save to apply the remaining changes.'
+    )
+
+    changeSetting()
+    replaceSlackToken()
+    server.afterSpecPut = stored => {
+      const withoutSlack = { ...stored }
+      delete withoutSlack.slackSettings
+      delete withoutSlack.slack
+      return withoutSlack
+    }
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(requests(server, 2)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET channel'])
+    expect(saveMessage()).toBe(
+      'Channel settings were saved, but credential changes are no longer valid for: Slack Signing Secret. ' +
+        `Slack Bot User OAuth Token was not saved: ${SLACK_APP_SHARED_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
   })
 })

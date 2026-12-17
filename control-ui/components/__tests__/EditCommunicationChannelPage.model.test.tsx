@@ -67,11 +67,53 @@ const FIELDS = {
 type FieldKey = keyof typeof FIELDS
 const FIELD_KEYS = Object.keys(FIELDS) as FieldKey[]
 
+/** The two one-app refusal codes of control-api's save check. */
+type OneAppRefusalCode = 'slack_app_shared' | 'slack_bot_token_rejected'
+
+/** Fixed server sentence of the 409 `slack_app_shared` body. */
+const SLACK_APP_SHARED_TEXT =
+  'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
+  'Each External channel needs its own Slack app. Enter the bot token of another Slack app in this ' +
+  "channel's credentials and save again."
+/** Fixed server sentence of the 400 `slack_bot_token_rejected` body. */
+const SLACK_BOT_REJECTED_TEXT = "Slack rejected this channel's bot token: token_revoked."
+/** Body of control-api's 400 `providerTransitionError` for a spec PUT. */
+const PROVIDER_TRANSITION_TEXT =
+  'credentials["slack-bot-token"] is required to enable the slack provider on this CommunicationChannel'
+
+function oneAppRefusalCode(error: unknown): OneAppRefusalCode | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const code = (error as { code?: unknown }).code
+  return code === 'slack_app_shared' || code === 'slack_bot_token_rejected' ? code : undefined
+}
+
+function oneAppRefusalBodyText(error: unknown): string {
+  const body = (error as { body?: { error?: unknown } }).body
+  const text = body?.error
+  if (typeof text !== 'string') {
+    throw new Error('a one-app refusal error must carry body.error')
+  }
+  return text
+}
+
 /** Request kinds of the C6 command "the next request of kind K ends as E". */
 type Kind = 'credential write' | 'credential delete' | 'spec' | 'read'
-type Ending = 'refused 4xx' | 'no answer' | '5xx' | '409 crd_outdated'
+type Ending =
+  | 'refused 4xx'
+  | 'no answer'
+  | '5xx'
+  | '409 crd_outdated'
+  | '409 slack_app_shared'
+  | '400 slack_bot_token_rejected'
 const KINDS: Kind[] = ['credential write', 'credential delete', 'spec', 'read']
-const ENDINGS: Ending[] = ['refused 4xx', 'no answer', '5xx', '409 crd_outdated']
+const ENDINGS: Ending[] = [
+  'refused 4xx',
+  'no answer',
+  '5xx',
+  '409 crd_outdated',
+  '409 slack_app_shared',
+  '400 slack_bot_token_rejected',
+]
 
 function answer(status: number, statusText: string, body: Record<string, unknown>): Error {
   return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
@@ -79,8 +121,9 @@ function answer(status: number, statusText: string, body: Record<string, unknown
 
 /**
  * The error each ending throws, built by `formatApiError` from bodies control-api
- * sends: the spec 4xx is `sendSlackAppCheckRefusal`'s 409 and the crd_outdated 409
- * is `sendPrunedProviderSettingError`'s (control-api/src/routes/admin/resources.ts);
+ * sends: the 4xx bodies are `sendSlackAppCheckRefusal`'s 409 and 400, the spec
+ * 400 is `providerTransitionError`'s, the crd_outdated 409 is
+ * `sendPrunedProviderSettingError`'s (control-api/src/routes/admin/resources.ts);
  * the other 4xx are the credential routes' 400 and 404
  * (control-api/src/routes/admin/communicationChannelCredentials.ts); the 5xx is the
  * error handler's production body (control-api/src/http/errorHandler.ts).
@@ -101,16 +144,21 @@ function endingError(kind: Kind, ending: Ending): Error {
           'CommunicationChannel spec.slackSettings.replyInThreads was not persisted by Kubernetes. ' +
           'Apply the latest clerum-crds before creating or updating this provider.',
       })
+    case '409 slack_app_shared':
+      return answer(409, 'Conflict', {
+        code: 'slack_app_shared',
+        error: SLACK_APP_SHARED_TEXT,
+        conflictingChannels: ['channels/other-channel'],
+      })
+    case '400 slack_bot_token_rejected':
+      return answer(400, 'Bad Request', {
+        code: 'slack_bot_token_rejected',
+        error: SLACK_BOT_REJECTED_TEXT,
+        providerError: 'token_revoked',
+      })
     case 'refused 4xx':
       if (kind === 'spec') {
-        return answer(409, 'Conflict', {
-          code: 'slack_app_shared',
-          error:
-            'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
-            'Each External channel needs its own Slack app. Update the bot token of one of these ' +
-            "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again.",
-          conflictingChannels: ['channels/other-channel'],
-        })
+        return answer(400, 'Bad Request', { error: PROVIDER_TRANSITION_TEXT })
       }
       if (kind === 'read')
         return answer(404, 'Not Found', { error: 'credentials_secret_not_found' })
@@ -140,7 +188,12 @@ type Model = {
   saving: boolean
   submit: number
   edits: number
-  atSubmit: { specDirty: boolean; pending: Model['pending']; handle: string } | null
+  atSubmit: {
+    specDirty: boolean
+    pending: Model['pending']
+    handle: string
+    storedKeys: string[]
+  } | null
 }
 
 type Real = {
@@ -149,6 +202,7 @@ type Real = {
   faults: Fault[]
   server: { spec: Spec; keys: Set<string> }
   armed: boolean
+  afterSpecPut?: (spec: Spec) => Spec
 }
 
 const counts: Record<string, number> = {}
@@ -175,9 +229,12 @@ async function serve<T>(real: Real, model: Model, request: string, apply: () => 
   real.log.push(entry)
   await real.scheduler.schedule(Promise.resolve(), request)
   const error = fault ? endingError(fault.kind, fault.ending) : undefined
-  // A refused 4xx never writes; the crd_outdated 409 answers after the write.
-  const lands =
-    !fault || fault.ending === '409 crd_outdated' || (fault.lands && fault.ending !== 'refused 4xx')
+  // A refusal never writes; the crd_outdated 409 answers after the write.
+  const refusalEnding =
+    fault?.ending === 'refused 4xx' ||
+    fault?.ending === '409 slack_app_shared' ||
+    fault?.ending === '400 slack_bot_token_rejected'
+  const lands = !fault || fault.ending === '409 crd_outdated' || (fault.lands && !refusalEnding)
   let value: T | undefined
   if (lands) {
     value = apply()
@@ -216,6 +273,7 @@ function installApi(real: Real, model: Model) {
     if (method === 'PUT' && path === CHANNEL_API) {
       return serve(real, model, 'PUT spec', () => {
         real.server.spec = structuredClone((body as { spec: Spec }).spec)
+        if (real.afterSpecPut) real.server.spec = real.afterSpecPut(real.server.spec)
         return {}
       })
     }
@@ -257,82 +315,135 @@ function asSentence(text: string) {
 const SAVED_PREFIX = 'Channel settings were saved, but '
 const REFRESH_KEYS_ERROR = 'Could not refresh authoritative credential presence after saving.'
 
+type Submitted = NonNullable<Model['atSubmit']>
+
+/** The clears an accepted spec's read-back invalidates (`clearPlan.invalidLabels`). */
+function clearInvalidLabels(serverSpec: Spec, submitted: Submitted): string[] {
+  const invalid: string[] = []
+  for (const key of FIELD_KEYS) {
+    if (submitted.pending[key]?.kind !== 'clear') continue
+    const providerStored =
+      FIELDS[key].provider === 'Telegram'
+        ? Boolean(serverSpec.telegramSettings || (serverSpec as { telegram?: unknown }).telegram)
+        : Boolean(serverSpec.slackSettings || serverSpec.slack)
+    if (!providerStored && !submitted.storedKeys.includes(key)) invalid.push(FIELDS[key].label)
+  }
+  return invalid
+}
+
 /**
  * The message row of the C0 save-order table for the facts of one submit's
  * request log, or `null` for the success path (no banner).
  */
 function expectedMessage(
-  entries: Entry[]
+  entries: Entry[],
+  context: { serverSpec: Spec; submitted: Submitted }
 ): { exact?: string; check?: (text: string) => void } | null {
   const spec = entries.find(entry => entry.kind === 'spec')
   const outcome = specOutcome(entries)
   const credentialEntries = entries.filter(
     entry => entry.kind === 'credential write' || entry.kind === 'credential delete'
   )
+  const refused = credentialEntries.filter(
+    entry => entry.result === 'error' && oneAppRefusalCode(entry.error) !== undefined
+  )
   const failed = credentialEntries
-    .filter(entry => entry.result === 'error')
+    .filter(entry => entry.result === 'error' && oneAppRefusalCode(entry.error) === undefined)
     .map(entry => FIELDS[entry.request.split(' ')[2] as FieldKey].label)
   const labels = failed.join(', ')
   const credentialsSaved = credentialEntries.some(entry => entry.result === 'ok')
+  const refusalSentences = refused
+    .map(entry => {
+      const key = entry.request.split(' ')[2] as FieldKey
+      return `${FIELDS[key].label} was not saved: ${asSentence(oneAppRefusalBodyText(entry.error))}`
+    })
+    .join(' ')
+  const appendRefusals = (message: string) => {
+    if (!refusalSentences) return message
+    return message ? `${message} ${refusalSentences}` : refusalSentences
+  }
   const prefix = outcome === 'accepted' ? SAVED_PREFIX : ''
+  const specOneAppRefusal = spec?.error !== undefined && oneAppRefusalCode(spec.error) !== undefined
 
   if (outcome === 'refused' || outcome === 'unknown') {
     const errorText = spec!.error!.message
     const sentence = asSentence(errorText)
     if (outcome === 'refused') {
-      return {
-        exact: failed.length
-          ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${sentence} Retry Save to apply the remaining changes.`
-          : credentialsSaved
-            ? `Credential changes were saved, but channel settings were not: ${sentence} Retry Save to apply the channel settings.`
-            : errorText,
-      }
+      const base = failed.length
+        ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${sentence}${specOneAppRefusal ? '' : ' Retry Save to apply the remaining changes.'}`
+        : credentialsSaved
+          ? `Credential changes were saved, but channel settings were not: ${sentence}${specOneAppRefusal ? '' : ' Retry Save to apply the channel settings.'}`
+          : errorText
+      return { exact: appendRefusals(base) }
     }
     return {
-      exact: failed.length
-        ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${sentence} Retry Save to apply the remaining changes.`
-        : credentialsSaved
-          ? `Credential changes were saved, but channel settings may not have been saved: ${sentence} Retry Save to send the channel settings again.`
-          : `Channel settings may not have been saved: ${sentence} Retry Save to send them again.`,
+      exact: appendRefusals(
+        failed.length
+          ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${sentence} Retry Save to apply the remaining changes.`
+          : credentialsSaved
+            ? `Credential changes were saved, but channel settings may not have been saved: ${sentence} Retry Save to send the channel settings again.`
+            : `Channel settings may not have been saved: ${sentence} Retry Save to send them again.`
+      ),
     }
   }
 
   const readErrors = entries
     .filter(entry => entry.kind === 'read' && entry.result === 'error')
     .map(entry => entry.error!.message)
+
+  if (outcome === 'accepted' && !readErrors.length) {
+    const invalid = clearInvalidLabels(context.serverSpec, context.submitted)
+    if (invalid.length) {
+      return {
+        exact: appendRefusals(
+          `${SAVED_PREFIX}credential changes are no longer valid for: ${invalid.join(', ')}.`
+        ),
+      }
+    }
+  }
+
   if (readErrors.length) {
     const refreshErrors = [...readErrors, REFRESH_KEYS_ERROR]
     if (failed.length) {
       return {
         check: text => {
           const head = `${prefix}credential changes failed for: ${labels}. The authoritative refresh also failed: `
-          expect(text.startsWith(head)).toBe(true)
-          const rest = text.slice(head.length)
-          expect(
-            refreshErrors.some(
-              error => rest === `${error}. Retry Save to apply remaining changes and refresh.`
-            )
-          ).toBe(true)
+          const expected = refreshErrors.map(
+            error =>
+              `${head}${error}. Retry Save to apply remaining changes and refresh.${refusalSentences ? ` ${refusalSentences}` : ''}`
+          )
+          expect(expected).toContain(text)
         },
       }
     }
     if (outcome === 'accepted') {
       return {
-        exact:
-          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.',
+        exact: appendRefusals(
+          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+        ),
       }
     }
     if (credentialsSaved) {
       return {
-        exact:
-          'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.',
+        exact: appendRefusals(
+          'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+        ),
       }
     }
-    return { check: text => expect(refreshErrors).toContain(text) }
+    return {
+      check: text => expect(refreshErrors.map(error => appendRefusals(error))).toContain(text),
+    }
   }
   if (failed.length) {
     return {
-      exact: `${prefix}some credential changes failed: ${labels}. Retry Save to apply the remaining changes.`,
+      exact: appendRefusals(
+        `${prefix}some credential changes failed: ${labels}. Retry Save to apply the remaining changes.`
+      ),
+    }
+  }
+  if (refusalSentences) {
+    return {
+      exact: outcome === 'accepted' ? `${SAVED_PREFIX}${refusalSentences}` : refusalSentences,
     }
   }
   return null
@@ -429,7 +540,7 @@ async function settle(model: Model, real: Real) {
   const message = saveMessage()
   const specAccepted = entries.some(entry => entry.kind === 'spec' && entry.result === 'ok')
   if (message.includes('Channel settings were saved')) expect(specAccepted).toBe(true)
-  const expected = expectedMessage(entries)
+  const expected = expectedMessage(entries, { serverSpec: real.server.spec, submitted })
   if (expected === null) {
     expect(message).toBe('')
     expect(navigation.push).toHaveBeenCalled()
@@ -464,6 +575,49 @@ async function settle(model: Model, real: Real) {
     model.savedHandle = model.storedHandle
     model.draftHandle = model.storedHandle
   }
+
+  // The four properties of mini-spec A.4, at rest for every submit, against the
+  // submit's own answers. A read answer that carries a one-app code is a read
+  // failure (C3 R70), not a refusal of a credential operation or the spec PUT.
+  const oneAppAnswers = entries.filter(
+    entry =>
+      entry.kind !== 'read' &&
+      entry.result === 'error' &&
+      oneAppRefusalCode(entry.error) !== undefined
+  )
+  for (const entry of oneAppAnswers) {
+    const answerText = oneAppRefusalBodyText(entry.error)
+    // (1) the message contains the answer's server text.
+    expect(message).toContain(answerText)
+    if (entry.kind === 'spec') {
+      // (2) a one-app refused spec never suggests Retry Save.
+      expect(message).not.toContain('Retry Save')
+      count('spec one-app refusal')
+    }
+    // (4) the refused key stays pending unchanged and no later request clears it.
+    const key = entry.request.split(' ')[2] as FieldKey
+    expect(model.pending[key]).toEqual(submitted.pending[key])
+    const later = entries.slice(entries.indexOf(entry) + 1)
+    expect(
+      later.some(
+        laterEntry =>
+          laterEntry.request === `DELETE key ${key}` || laterEntry.request === `PUT key ${key}`
+      )
+    ).toBe(false)
+    count('refused credential answer')
+  }
+  const errorEntries = entries.filter(entry => entry.result === 'error')
+  if (
+    errorEntries.length === 1 &&
+    errorEntries[0].kind === 'credential write' &&
+    oneAppRefusalCode(errorEntries[0].error) !== undefined
+  ) {
+    // (3) a refused replacement that is the submit's only failure never says Retry
+    // Save; (1) above is the same check's witness that the refusal text is shown.
+    expect(message).not.toContain('Retry Save')
+    count('only refused replacement')
+  }
+
   for (const key of FIELD_KEYS) {
     const { provider, label } = FIELDS[key]
     selectProvider(provider)
@@ -553,7 +707,12 @@ class Submit implements fc.AsyncCommand<Model, Real> {
     }
     m.submit += 1
     m.saving = true
-    m.atSubmit = { specDirty, pending: structuredClone(m.pending), handle: m.draftHandle }
+    m.atSubmit = {
+      specDirty,
+      pending: structuredClone(m.pending),
+      handle: m.draftHandle,
+      storedKeys: [...m.storedKeys],
+    }
     r.armed = true
     await act(async () => {
       fireEvent.click(button)
@@ -628,6 +787,74 @@ class NextRequestEnds implements fc.AsyncCommand<Model, Real> {
   }
   toString() {
     return `next ${this.fault.kind} ends as ${this.fault.ending}${this.fault.lands ? ' (lands)' : ''}`
+  }
+}
+
+function freshModel(): Model {
+  return {
+    storedHandle: SAVED_HANDLE,
+    storedKeys: new Set(ALL_KEYS),
+    draftHandle: SAVED_HANDLE,
+    savedHandle: SAVED_HANDLE,
+    pending: {},
+    saving: false,
+    submit: 0,
+    edits: 0,
+    atSubmit: null,
+  }
+}
+
+function freshReal(scheduler: fc.Scheduler): Real {
+  return {
+    scheduler,
+    log: [],
+    faults: [],
+    server: { spec: structuredClone(BASE_SPEC), keys: new Set(ALL_KEYS) },
+    armed: false,
+  }
+}
+
+async function renderModelPage() {
+  navigation.params = { name: CHANNEL }
+  render(
+    <ToastProvider>
+      <EditCommunicationChannelPage />
+    </ToastProvider>
+  )
+  await waitFor(() =>
+    expect(screen.queryByText('Loading communication channel...')).not.toBeInTheDocument()
+  )
+  fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
+  selectProvider('Slack')
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Clear Slack Signing Secret' })).toBeEnabled()
+  )
+}
+
+async function applyFixedCommands(
+  commands: fc.AsyncCommand<Model, Real>[],
+  model: Model,
+  real: Real
+) {
+  for (const command of commands) {
+    if (!command.check(model)) throw new Error(`fixed command not runnable: ${String(command)}`)
+    await command.run(model, real)
+  }
+}
+
+async function withFixedModel(run: (model: Model, real: Real) => Promise<void>) {
+  const scheduler = fc.sample(fc.scheduler(), 1)[0]
+  const model = freshModel()
+  const real = freshReal(scheduler)
+  installApi(real, model)
+  try {
+    await renderModelPage()
+    await run(model, real)
+  } finally {
+    await act(async () => {
+      await scheduler.waitIdle()
+    })
+    cleanup()
   }
 }
 
@@ -756,3 +983,143 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     expect(counts[name] ?? 0, name).toBeGreaterThan(0)
   }
 }, 240000)
+
+it('M2 R68: a refused token replacement and another 4xx spec refusal keep the refusal sentence', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Replace('telegram-bot-token'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'credential write',
+          ending: '409 slack_app_shared',
+          lands: false,
+        }),
+        new NextRequestEnds({ kind: 'spec', ending: 'refused 4xx', lands: false }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toContain(PROVIDER_TRANSITION_TEXT)
+    expect(saveMessage()).toContain(`Telegram bot token was not saved: ${SLACK_APP_SHARED_TEXT}`)
+  })
+})
+
+it('M2 R69: a refused token replacement and an unknown spec outcome keep the refusal sentence', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Replace('telegram-bot-token'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'credential write',
+          ending: '400 slack_bot_token_rejected',
+          lands: false,
+        }),
+        new NextRequestEnds({ kind: 'spec', ending: 'no answer', lands: false }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toContain('Channel settings may not have been saved:')
+    expect(saveMessage()).toContain(`Telegram bot token was not saved: ${SLACK_BOT_REJECTED_TEXT}`)
+  })
+})
+
+it('M2 R70: a refused token replacement and a failed refresh keep the refusal sentence', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Replace('telegram-bot-token'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'credential write',
+          ending: '409 slack_app_shared',
+          lands: false,
+        }),
+        new NextRequestEnds({ kind: 'read', ending: '5xx', lands: false }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toContain(
+      'Channel settings were saved, but the authoritative refresh failed.'
+    )
+    expect(saveMessage()).toContain(`Telegram bot token was not saved: ${SLACK_APP_SHARED_TEXT}`)
+  })
+})
+
+it('M2 R77: a refused credential and a one-app refused spec show both, with no Retry Save', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Replace('telegram-bot-token'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'credential write',
+          ending: '409 slack_app_shared',
+          lands: false,
+        }),
+        new NextRequestEnds({
+          kind: 'spec',
+          ending: '400 slack_bot_token_rejected',
+          lands: false,
+        }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toContain(SLACK_BOT_REJECTED_TEXT)
+    expect(saveMessage()).toContain(`Telegram bot token was not saved: ${SLACK_APP_SHARED_TEXT}`)
+    expect(saveMessage()).not.toContain('Retry Save')
+  })
+})
+
+it('M2 R108: a refused token, an accepted spec and an invalidated clear keep the refusal sentence', async () => {
+  await withFixedModel(async (model, real) => {
+    await applyFixedCommands(
+      [
+        new Clear('slack-signing-secret'),
+        new NextRequestEnds({ kind: 'credential delete', ending: 'no answer', lands: true }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    real.afterSpecPut = spec => {
+      const withoutSlack = { ...spec }
+      delete withoutSlack.slackSettings
+      delete withoutSlack.slack
+      return withoutSlack
+    }
+    await applyFixedCommands(
+      [
+        new Replace('telegram-bot-token'),
+        new ChangeSetting(false),
+        new NextRequestEnds({
+          kind: 'credential write',
+          ending: '409 slack_app_shared',
+          lands: false,
+        }),
+        new Submit(),
+        new Settle(),
+      ],
+      model,
+      real
+    )
+    expect(saveMessage()).toBe(
+      'Channel settings were saved, but credential changes are no longer valid for: Slack Signing Secret. ' +
+        `Telegram bot token was not saved: ${SLACK_APP_SHARED_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+  })
+})

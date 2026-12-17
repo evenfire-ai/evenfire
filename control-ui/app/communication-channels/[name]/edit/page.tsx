@@ -149,6 +149,27 @@ function specPutFailureOutcome(error: unknown): 'refused' | 'unknown' {
   return 'unknown'
 }
 
+/** The two one-app refusal codes of control-api's save check. */
+function isSlackAppRefusal(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const code = (error as { code?: unknown }).code
+  return code === 'slack_app_shared' || code === 'slack_bot_token_rejected'
+}
+
+/**
+ * The server's refusal sentence: the response body's `error` string, which the
+ * error thrown by `apiSend` keeps as `body.error`. It is not `error.message`,
+ * which starts with the status. Both refusal bodies carry the string.
+ */
+function slackAppRefusalText(error: unknown): string {
+  const body = error && typeof error === 'object' ? (error as { body?: unknown }).body : undefined
+  const text = body && typeof body === 'object' ? (body as { error?: unknown }).error : undefined
+  if (typeof text !== 'string') {
+    throw new Error('A one-app refusal response must carry its error text.')
+  }
+  return text
+}
+
 function saveErrorText(error: unknown): string {
   return error instanceof Error ? error.message : 'Failed to save communication channel'
 }
@@ -547,11 +568,21 @@ export default function EditCommunicationChannelPage() {
     let specError: unknown = undefined
     let credentialsSaved = false
     const failedLabels: string[] = []
+    const refusedCredentials: { label: string; text: string }[] = []
     const successful: CredentialKey[] = []
     const replacements = plan.operations.filter(operation => operation.kind === 'replace')
     let clears: CredentialOperation[] = plan.operations.filter(
       operation => operation.kind === 'clear'
     )
+
+    /** Appends every refused credential's sentence to the base message, one space apart. */
+    function withRefusalSentences(message: string): string {
+      const refusals = refusedCredentials
+        .map(refusal => `${refusal.label} was not saved: ${asSentence(refusal.text)}`)
+        .join(' ')
+      if (!refusals) return message
+      return message ? `${message} ${refusals}` : refusals
+    }
 
     async function readStoredChannel() {
       const storedItem = extractChannel(await apiGet(channelPath), name)
@@ -573,10 +604,19 @@ export default function EditCommunicationChannelPage() {
         }
         successful.push(operation.key)
         credentialsSaved = true
-      } catch {
-        // Not dropped: the label is named in this submit's message, and the
-        // field stays dirty so the next Save sends it again.
-        failedLabels.push(operation.label)
+      } catch (error) {
+        if (isSlackAppRefusal(error)) {
+          // A final refusal: the server sentence is shown apart from the
+          // retryable failures, and the field stays dirty.
+          refusedCredentials.push({
+            label: operation.label,
+            text: slackAppRefusalText(error),
+          })
+        } else {
+          // Not dropped: the label is named in this submit's message, and the
+          // field stays dirty so the next Save sends it again.
+          failedLabels.push(operation.label)
+        }
       }
     }
 
@@ -641,20 +681,25 @@ export default function EditCommunicationChannelPage() {
         const errorSentence = asSentence(errorText)
         const labels = failedLabels.join(', ')
         if (specOutcome === 'refused') {
+          const slackAppRefusal = isSlackAppRefusal(specError)
           setSaveError(
-            failedLabels.length
-              ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${errorSentence} Retry Save to apply the remaining changes.`
-              : credentialsSaved
-                ? `Credential changes were saved, but channel settings were not: ${errorSentence} Retry Save to apply the channel settings.`
-                : errorText
+            withRefusalSentences(
+              failedLabels.length
+                ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${errorSentence}${slackAppRefusal ? '' : ' Retry Save to apply the remaining changes.'}`
+                : credentialsSaved
+                  ? `Credential changes were saved, but channel settings were not: ${errorSentence}${slackAppRefusal ? '' : ' Retry Save to apply the channel settings.'}`
+                  : errorText
+            )
           )
         } else {
           setSaveError(
-            failedLabels.length
-              ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${errorSentence} Retry Save to apply the remaining changes.`
-              : credentialsSaved
-                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence} Retry Save to send the channel settings again.`
-                : `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`
+            withRefusalSentences(
+              failedLabels.length
+                ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${errorSentence} Retry Save to apply the remaining changes.`
+                : credentialsSaved
+                  ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence} Retry Save to send the channel settings again.`
+                  : `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`
+            )
           )
         }
         return
@@ -682,7 +727,9 @@ export default function EditCommunicationChannelPage() {
           setDraft(stored.storedDraft)
           setSavedDraft(stored.storedDraft)
           setSaveError(
-            `${settingsPrefix}credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+            withRefusalSentences(
+              `${settingsPrefix}credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+            )
           )
           return
         }
@@ -710,7 +757,17 @@ export default function EditCommunicationChannelPage() {
 
       if (failedLabels.length) {
         setSaveError(
-          `${settingsPrefix}some credential changes failed: ${failedLabels.join(', ')}. Retry Save to apply the remaining changes.`
+          withRefusalSentences(
+            `${settingsPrefix}some credential changes failed: ${failedLabels.join(', ')}. Retry Save to apply the remaining changes.`
+          )
+        )
+        return
+      }
+      if (refusedCredentials.length) {
+        setSaveError(
+          specOutcome === 'accepted'
+            ? withRefusalSentences('Channel settings were saved, but')
+            : withRefusalSentences('')
         )
         return
       }
@@ -725,23 +782,29 @@ export default function EditCommunicationChannelPage() {
       if (failedLabels.length) {
         const refreshError = error instanceof Error ? error.message : 'refresh failed'
         setSaveError(
-          `${settingsPrefix}credential changes failed for: ${failedLabels.join(', ')}. The authoritative refresh also failed: ${refreshError}. Retry Save to apply remaining changes and refresh.`
+          withRefusalSentences(
+            `${settingsPrefix}credential changes failed for: ${failedLabels.join(', ')}. The authoritative refresh also failed: ${refreshError}. Retry Save to apply remaining changes and refresh.`
+          )
         )
       } else if (specOutcome === 'accepted') {
         setSaveRefreshPending(true)
         setSaveError(
-          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          withRefusalSentences(
+            'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          )
         )
       } else if (credentialsSaved) {
         setSaveRefreshPending(true)
         setSaveError(
-          'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          withRefusalSentences(
+            'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          )
         )
       } else {
         // Nothing was written by this submit. `saveRefreshPending` keeps the
         // value an earlier write left, so the form stays dirty when a refresh
         // is still owed.
-        setSaveError(saveErrorText(error))
+        setSaveError(withRefusalSentences(saveErrorText(error)))
       }
     } finally {
       setSaving(false)
