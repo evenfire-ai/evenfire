@@ -11,13 +11,14 @@ import {
   disableCommunicationChannelAccounts,
   resolveExternalChannelSender,
 } from '../src/services/externalChannelIdentityService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
-import { matchSlackButtonDecisionIdentity } from '../src/services/workflowApprovalMediumOperationalIdentityService.js'
+import { matchButtonDecisionIdentity } from '../src/services/workflowApprovalMediumOperationalIdentityService.js'
 import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
@@ -889,6 +890,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         providerChannelId: conversation(key, bot),
         communicationChannelRef: ref(bot),
       },
+      adapter: slackChannelMediumAdapter,
     })
   }
 
@@ -897,6 +899,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       {
         providerUserId: PROVIDER_USER[key],
         providerWorkspaceId: WORKSPACE,
+        providerDirectoryUserId: null,
+        serviceUrl: null,
         providerChannelId: conversation(key, bot),
         providerChannelType: 'im',
         providerTarget: {
@@ -905,7 +909,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
           communicationChannelName: CHANNEL_NAME[bot],
         },
       },
-      { gateway }
+      { gateway },
+      slackChannelMediumAdapter
     )
   }
 
@@ -1210,7 +1215,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       if (
         actor?.kind === 'message' &&
         interleaver &&
-        /FROM external_channel_identities\s+WHERE medium = 'slack' AND provider_scope_id = \$1 AND provider_account_id = \$2\s+AND user_id = \$3 AND disabled_at IS NULL/.test(
+        /FROM external_channel_identities\s+WHERE medium = \$1 AND provider_scope_id = \$2 AND provider_account_id = \$3\s+AND user_id = \$4 AND disabled_at IS NULL/.test(
           text
         )
       ) {
@@ -1673,6 +1678,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
                   providerChannelId: conversation(key, bot),
                   communicationChannelRef: ref(bot),
                 },
+                adapter: slackChannelMediumAdapter,
               })
             let confirmResult: Awaited<ReturnType<typeof confirm>> | null = null
             let witness: 'waiting' | 'done'
@@ -1873,7 +1879,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
                   return value
                 },
               } as unknown as K8sGateway
-              const match = await matchSlackButtonDecisionIdentity({
+              const match = await matchButtonDecisionIdentity({
                 db: client,
                 approvalRequestId: approval.rows[0]!.id,
                 providerUserId: PROVIDER_USER[key],
@@ -1882,6 +1888,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
                 gateway: heldGateway,
                 lockIdentity: true,
                 allowedHostRefs: [HOST],
+                adapter: slackChannelMediumAdapter,
               })
               await client.query('COMMIT')
               events.push('decision committed')
@@ -1966,6 +1973,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
                 providerChannelId: `D0MEMBER${slot}`,
                 communicationChannelRef: ref('A'),
               },
+              adapter: slackChannelMediumAdapter,
             })
             expect(linkedResult.ok).toBe(true)
           }

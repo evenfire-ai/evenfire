@@ -13,6 +13,7 @@ import type { K8sGateway } from '../src/k8s.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
@@ -650,8 +651,8 @@ describeRealPostgres(
         body: { userId: MEMBER_U },
       })
       await expect(resolveThroughRoute([HOST], teamsBody(HOST))).resolves.toEqual({
-        status: 200,
-        body: { userId: MEMBER_U },
+        status: 404,
+        body: { error: 'medium_account_not_found' },
       })
 
       const traceBound = {
@@ -903,6 +904,7 @@ describeRealPostgres(
             providerChannelId: CONV,
             communicationChannelRef: `${NS}/slack-a`,
           },
+          adapter: slackChannelMediumAdapter,
         })
       ).resolves.toMatchObject({ ok: true })
 
@@ -982,6 +984,7 @@ describeRealPostgres(
             providerChannelId: CONV,
             communicationChannelRef: `${NS}/slack-a`,
           },
+          adapter: slackChannelMediumAdapter,
         })
       ).resolves.toMatchObject({ ok: true })
       const actorId = randomUUID()
@@ -1203,6 +1206,7 @@ describeRealPostgres(
             providerChannelId: CONV,
             communicationChannelRef: `${NS}/slack-a`,
           },
+          adapter: slackChannelMediumAdapter,
         })
       ).resolves.toMatchObject({ ok: true })
       const linked = await pool.query(

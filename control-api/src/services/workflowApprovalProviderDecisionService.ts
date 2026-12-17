@@ -2,6 +2,7 @@ import { config } from '../config.js'
 import { type DbClient, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { type McpHostControlClaims, getMcpHostCallerKey } from '../utils/auth/mcpHostJwtToken.js'
+import { externalChannelMediumAdapterFor } from './externalChannelMediumAdapters.js'
 import { enqueueWorkflowApprovalTraceProjection } from './tracing/workflowApprovalTraceProjector.js'
 import {
   ApprovalConsumeError,
@@ -14,7 +15,7 @@ import { normalizeMediumIdentity } from './workflowApprovalMediumIdentityService
 import {
   type OperationalMediumIdentityInput,
   findVerifiedOperationalMediumAccount,
-  matchSlackButtonDecisionIdentity,
+  matchButtonDecisionIdentity,
   normalizeTelegramProviderChannelType,
 } from './workflowApprovalMediumOperationalIdentityService.js'
 import { verifyTelegramOperationalChannelBinding } from './workflowApprovalTelegramChannelGateService.js'
@@ -316,41 +317,52 @@ export async function recordProviderApprovalDecision(
     }
 
     const eventRef = { db, medium: identity.medium, providerEventId }
-    // A Slack button (alias only, no direct ref) for a request whose
-    // binding carries its CommunicationChannel ref is matched through the
-    // clicker's identity; every other decision keeps the account-row match.
+    // A button decision whose request binding carries its CommunicationChannel
+    // ref is matched through the clicker's identity: Slack for an alias without
+    // a direct ref, Teams for an alias or a direct ref. Every other decision
+    // keeps the account-row match.
     const providerTarget = input.mediumIdentity.providerTarget
-    const slackButtonAlias =
-      identity.medium === 'slack' &&
-      !(providerTarget?.communicationChannelNamespace && providerTarget?.communicationChannelName)
-        ? providerTarget?.communicationChannelAlias?.trim() || null
+    const directChannelRef =
+      providerTarget?.communicationChannelNamespace && providerTarget?.communicationChannelName
+        ? `${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}`
         : null
-    const slackMatch = slackButtonAlias
-      ? await matchSlackButtonDecisionIdentity({
+    const channelAlias = providerTarget?.communicationChannelAlias?.trim() || null
+    const adapter = externalChannelMediumAdapterFor(identity.medium)
+    const usesIdentityMatch =
+      adapter !== null &&
+      (adapter.directRefDecisionByRow
+        ? channelAlias !== null && directChannelRef === null
+        : channelAlias !== null || directChannelRef !== null)
+    const buttonMatch = usesIdentityMatch
+      ? await matchButtonDecisionIdentity({
           db,
           approvalRequestId: input.approvalRequestId,
           providerUserId: identity.providerUserId,
           providerWorkspaceId: identity.providerWorkspaceId,
-          channelAlias: slackButtonAlias,
+          providerDirectoryUserId: identity.providerDirectoryUserId,
+          channelAlias,
+          directChannelRef,
           gateway: input.gateway,
           lockIdentity: true,
           allowedHostRefs: input.caller.hostRefs ?? [],
+          adapter,
         })
       : ({ status: 'not_applicable' } as const)
-    if (slackMatch.status === 'refused') {
+    if (buttonMatch.status === 'refused') {
       await markProviderEvent({ ...eventRef, result: 'unverified_medium' })
       return { ok: false, status: 403, error: 'medium_identity_not_verified' }
     }
     const account =
-      slackMatch.status === 'accepted'
-        ? { userId: slackMatch.userId, communicationChannelRef: null }
+      buttonMatch.status === 'accepted'
+        ? { userId: buttonMatch.userId, communicationChannelRef: null }
         : await findVerifiedOperationalMediumAccount(
             {
               ...identity,
               providerChannelType: input.mediumIdentity.providerChannelType,
               providerTarget: input.mediumIdentity.providerTarget,
             },
-            db
+            db,
+            null
           )
     if (!account) {
       await markProviderEvent({ ...eventRef, result: 'unverified_medium' })

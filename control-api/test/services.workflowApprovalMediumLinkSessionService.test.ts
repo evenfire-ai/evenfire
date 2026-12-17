@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
@@ -172,6 +173,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerChannelId: '456',
           communicationChannelRef: 'channels/cc-a',
         },
+        adapter: null,
       })
     ).resolves.toEqual({ ok: false, error: 'telegram_target_required' })
 
@@ -188,6 +190,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerWorkspaceId: 'T123',
           providerChannelId: 'D123',
         },
+        adapter: slackChannelMediumAdapter,
       })
     ).resolves.toEqual({ ok: false, error: 'communication_channel_ref_required' })
 
@@ -204,6 +207,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerChannelId: 'D123',
           communicationChannelRef: 'channels/slack-a',
         },
+        adapter: slackChannelMediumAdapter,
       })
     ).resolves.toEqual({ ok: false, error: 'slack_workspace_id_required' })
 
@@ -211,7 +215,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   // The confirm reads the session unlocked, locks the session's user, re-reads
-  // the session `FOR UPDATE`, then writes the Slack identity before the account.
+  // the session `FOR UPDATE`, then writes the key identity before the account.
   // The fake answers by statement so each test names what it returns.
   function scriptedConfirmDb(answers: {
     sessionWorkspace: string | null
@@ -290,6 +294,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerChannelId: 'D123',
           communicationChannelRef: 'channels/slack-a',
         },
+        adapter: slackChannelMediumAdapter,
       })
     ).resolves.toEqual({ ok: false, error: 'link_session_workspace_mismatch' })
 
@@ -313,6 +318,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerChannelId: 'D123',
           communicationChannelRef: 'channels/slack-a',
         },
+        adapter: slackChannelMediumAdapter,
       })
     ).resolves.toEqual({ ok: true, account: slackAccount })
 
@@ -325,6 +331,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
 
     expect(callsMatching(db, 'INSERT INTO external_channel_identities')[0]?.[1]).toEqual([
       'user-1',
+      'slack',
       'T123',
       'U123',
       'code',
@@ -333,6 +340,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       'user-1',
       'slack',
       'U123',
+      null,
       'T123',
       'D123',
       'channels/slack-a',
@@ -368,6 +376,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerChannelId: 'D123',
           communicationChannelRef: 'channels/slack-a',
         },
+        adapter: slackChannelMediumAdapter,
       })
     ).resolves.toEqual({ ok: false, error })
 
@@ -394,6 +403,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
           providerChannelId: 'D123',
           communicationChannelRef: 'channels/slack-a',
         },
+        adapter: slackChannelMediumAdapter,
       })
     ).resolves.toEqual({ ok: false, error: 'medium_identity_already_bound' })
 

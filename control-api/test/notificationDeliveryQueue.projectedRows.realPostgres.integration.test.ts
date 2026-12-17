@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
@@ -472,6 +473,8 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         {
           providerUserId: sender,
           providerWorkspaceId: WORKSPACE,
+          providerDirectoryUserId: null,
+          serviceUrl: null,
           providerChannelId: conversation,
           providerChannelType: conversation.startsWith('D') ? 'im' : 'channel',
           providerTarget: {
@@ -480,7 +483,8 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
             communicationChannelName: channelName,
           },
         },
-        { gateway }
+        { gateway },
+        slackChannelMediumAdapter
       )
     }
 
@@ -505,6 +509,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
           providerChannelId: conversation,
           communicationChannelRef: `${NS}/${channelName}`,
         },
+        adapter: slackChannelMediumAdapter,
       })
     }
 

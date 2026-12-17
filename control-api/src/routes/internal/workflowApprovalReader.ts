@@ -7,6 +7,7 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
+import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
 import {
   SLACK_BOT_USER_ID_MAX_ENTRIES,
   SLACK_BOT_USER_ID_TTL_MS,
@@ -17,7 +18,7 @@ import {
   teamsBotAccessTokenForTarget,
   teamsServiceBase,
 } from '../../services/teamsBotConnectorClient.js'
-import { matchSlackButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
+import { matchButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
 import { type SlackTargetIdParts, tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -835,6 +836,18 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const channelAlias = String(req.query.channelAlias || '')
           .trim()
           .toLowerCase()
+        const rawProviderDirectoryUserId = req.query.providerDirectoryUserId
+        let providerDirectoryUserId: string | null = null
+        if (rawProviderDirectoryUserId !== undefined) {
+          if (
+            typeof rawProviderDirectoryUserId !== 'string' ||
+            !UUID_RE.test(rawProviderDirectoryUserId.trim())
+          ) {
+            res.status(400).json({ error: 'invalid_provider_directory_user_id' })
+            return
+          }
+          providerDirectoryUserId = rawProviderDirectoryUserId.trim()
+        }
 
         if (medium !== 'telegram' && medium !== 'slack' && medium !== 'teams') {
           res.status(400).json({ error: 'unsupported_medium' })
@@ -885,25 +898,29 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           return
         }
 
-        // A Slack request whose binding carries its CommunicationChannel
-        // ref is decided through the clicker's identity (the same predicate as
-        // the strict decision path, advisory here: no lock, no host check).
-        if (medium === 'slack') {
-          const slackMatch = await matchSlackButtonDecisionIdentity({
+        // A request whose binding carries its CommunicationChannel ref is
+        // decided through the clicker's identity (the same predicate as the
+        // strict decision path, advisory here: no lock, no host check).
+        const adapter = externalChannelMediumAdapterFor(medium)
+        if (adapter) {
+          const identityMatch = await matchButtonDecisionIdentity({
             db: pool,
             approvalRequestId,
             providerUserId,
             providerWorkspaceId: providerWorkspaceId || null,
+            providerDirectoryUserId,
             channelAlias,
+            directChannelRef: null,
             gateway,
             lockIdentity: false,
             allowedHostRefs: null,
+            adapter,
           })
-          if (slackMatch.status === 'refused') {
-            deny(slackMatch.reason)
+          if (identityMatch.status === 'refused') {
+            deny(identityMatch.reason)
             return
           }
-          if (slackMatch.status === 'accepted') {
+          if (identityMatch.status === 'accepted') {
             res.status(200).json({ canApprove: true })
             return
           }
