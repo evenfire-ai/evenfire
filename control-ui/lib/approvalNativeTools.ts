@@ -304,7 +304,7 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     codeDefault: 'required',
     description: 'Outbound HTTP requests (GET/POST/PUT/DELETE).',
     riskHint:
-      'Skip is safe only if your platform team set an HTTP allowlist. Check with them before saving.',
+      'Skip relies on an HTTP allowlist that your platform team sets. Check that it is set before saving.',
   },
   {
     name: 'json_transform',
