@@ -1611,7 +1611,10 @@ export function useChatListController({
       agentRef: row.agent,
     }))
     const selectedFeed = selectedFeedKey ? feeds.catalogFeed(selectedFeedKey) : null
-    const latestOf = (key: CatalogFeedKey, rows: CatalogFeedRow[]): LatestSidebarChatEntry[] => {
+    const latestOf = (
+      key: CatalogFeedKey,
+      rows: CatalogFeedViewRow[]
+    ): LatestSidebarChatEntry[] => {
       const entry = entryOf(key)
       return rows.map(row => ({ ...entry(row), agentRef: row.agent }))
     }
