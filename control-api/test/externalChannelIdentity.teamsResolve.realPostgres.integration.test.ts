@@ -557,10 +557,12 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       await grantAccess(user, F_T)
       await insertTeamsIdentity({ userId: user })
 
+      const readsBefore = gatewayFake.resourceReads(F_T)
       const answer = await resolveThroughRoute(resolveBodyFor())
 
       expect(answer).toEqual({ status: 200, body: { userId: user } })
       expect(botFake.calls.member).toHaveLength(0)
+      expect(gatewayFake.resourceReads(F_T)).toBe(readsBefore + 1)
       expect(await identities()).toHaveLength(1)
       expect(await accounts()).toEqual([
         expect.objectContaining({
@@ -726,7 +728,9 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(botFake.calls.token).toHaveLength(1)
       expect(await identities()).toHaveLength(1)
       expect(await accounts()).toHaveLength(1)
-      expect(gatewayFake.resourceReads(F_T)).toBeGreaterThanOrEqual(3)
+      // One access read per resolve: the email link resolve reads host owner,
+      // lookup channel and access channel; the row resolves read access once.
+      expect(gatewayFake.resourceReads(F_T)).toBe(5)
     })
 
     it('accepts a member answer whose aadObjectId differs from the asked object id only in letter case', async () => {
@@ -939,13 +943,25 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       async (_label, scripted) => {
         if ('token' in scripted) botFake.setTokenAnswer(scripted.token as never)
         if ('member' in scripted) botFake.setMemberAnswer(scripted.member as never)
+        const capture = captureLogs()
+        try {
+          const answer = await resolveThroughRoute(resolveBodyFor())
 
-        const answer = await resolveThroughRoute(resolveBodyFor())
-
-        expect(answer).toEqual({ status: 502, body: { error: 'email_lookup_failed' } })
-        expect(await identities()).toEqual([])
-        expect(await accounts()).toEqual([])
-        expect(await remembered()).toEqual([])
+          expect(answer).toEqual({ status: 502, body: { error: 'email_lookup_failed' } })
+          expect(await identities()).toEqual([])
+          expect(await accounts()).toEqual([])
+          expect(await remembered()).toEqual([])
+          expect(
+            capture.lines.some(
+              line =>
+                line.fields.communicationChannelRef === TEAMS_FIXTURE.teamsRef &&
+                line.fields.outcome === 'failed'
+            )
+          ).toBe(true)
+          expect(JSON.stringify(capture.lines)).not.toContain('sentinel')
+        } finally {
+          capture.restore()
+        }
       }
     )
 
@@ -956,13 +972,25 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         body: { error: 'MemberNotFoundInConversation' },
       })
 
-      const answer = await resolveThroughRoute(resolveBodyFor())
+      const capture = captureLogs()
+      try {
+        const answer = await resolveThroughRoute(resolveBodyFor())
 
-      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
-      expect(botFake.calls.member).toHaveLength(1)
-      expect(await identities()).toEqual([])
-      expect(await accounts()).toEqual([])
-      expect(await remembered()).toEqual([])
+        expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+        expect(botFake.calls.member).toHaveLength(1)
+        expect(await identities()).toEqual([])
+        expect(await accounts()).toEqual([])
+        expect(await remembered()).toEqual([])
+        expect(
+          capture.lines.some(
+            line =>
+              line.fields.communicationChannelRef === TEAMS_FIXTURE.teamsRef &&
+              line.fields.outcome === 'refused_unremembered'
+          )
+        ).toBe(true)
+      } finally {
+        capture.restore()
+      }
     })
 
     it.each([
@@ -977,26 +1005,38 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       'R47: %s answers 404 and remembers provider_only with no email stored',
       async (_label, override) => {
         botFake.setMemberAnswer(memberAnswer(override))
+        const capture = captureLogs()
+        try {
+          const answer = await resolveThroughRoute(resolveBodyFor())
 
-        const answer = await resolveThroughRoute(resolveBodyFor())
-
-        expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
-        expect(botFake.calls.member).toHaveLength(1)
-        expect(botFake.calls.token).toHaveLength(1)
-        const rows = await remembered()
-        expect(rows).toEqual([
-          expect.objectContaining({
-            medium: 'teams',
-            provider_scope_id: TENANT,
-            provider_account_id: OBJECT_ID,
-            attempt_count: 1,
-            outcome: 'provider_only',
-            matched_user_id: null,
-          }),
-        ])
-        expect(JSON.stringify(rows)).not.toContain('sentinel')
-        expect(await identities()).toEqual([])
-        expect(await accounts()).toEqual([])
+          expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+          expect(botFake.calls.member).toHaveLength(1)
+          expect(botFake.calls.token).toHaveLength(1)
+          const rows = await remembered()
+          expect(rows).toEqual([
+            expect.objectContaining({
+              medium: 'teams',
+              provider_scope_id: TENANT,
+              provider_account_id: OBJECT_ID,
+              attempt_count: 1,
+              outcome: 'provider_only',
+              matched_user_id: null,
+            }),
+          ])
+          expect(JSON.stringify(rows)).not.toContain('sentinel')
+          expect(
+            capture.lines.some(
+              line =>
+                line.fields.communicationChannelRef === TEAMS_FIXTURE.teamsRef &&
+                line.fields.outcome === 'refused_remembered'
+            )
+          ).toBe(true)
+          expect(JSON.stringify(capture.lines)).not.toContain('sender-fixture@example.test')
+          expect(await identities()).toEqual([])
+          expect(await accounts()).toEqual([])
+        } finally {
+          capture.restore()
+        }
       }
     )
 
@@ -1006,51 +1046,76 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       void first
       void second
       botFake.setMemberAnswer(memberAnswer({ email: 'two@example.test' }))
+      const capture = captureLogs()
+      try {
+        const two = await resolveThroughRoute(resolveBodyFor())
+        expect(two).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+        expect(botFake.calls.member).toHaveLength(1)
+        expect(await remembered()).toEqual([
+          expect.objectContaining({
+            outcome: 'no_user_match',
+            matched_user_id: null,
+            attempt_count: 1,
+          }),
+        ])
+        expect(await identities()).toEqual([])
+        expect(await accounts()).toEqual([])
 
-      const two = await resolveThroughRoute(resolveBodyFor())
-      expect(two).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
-      expect(botFake.calls.member).toHaveLength(1)
-      expect(await remembered()).toEqual([
-        expect.objectContaining({
+        // One user whose email matches none of the active users.
+        await pool.query('DELETE FROM users')
+        await insertUser('other@example.test')
+        botFake.setMemberAnswer(memberAnswer({ email: 'nobody@example.test' }))
+        const none = await resolveThroughRoute(resolveBodyFor())
+        expect(none).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+        expect((await remembered())[0]).toMatchObject({
           outcome: 'no_user_match',
           matched_user_id: null,
-          attempt_count: 1,
-        }),
-      ])
-      expect(await identities()).toEqual([])
-      expect(await accounts()).toEqual([])
-
-      // One user whose email matches none of the active users.
-      await pool.query('DELETE FROM users')
-      await insertUser('other@example.test')
-      botFake.setMemberAnswer(memberAnswer({ email: 'nobody@example.test' }))
-      const none = await resolveThroughRoute(resolveBodyFor())
-      expect(none).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
-      expect((await remembered())[0]).toMatchObject({
-        outcome: 'no_user_match',
-        matched_user_id: null,
-        attempt_count: 2,
-      })
+          attempt_count: 2,
+        })
+        expect(
+          capture.lines.some(
+            line =>
+              line.fields.communicationChannelRef === TEAMS_FIXTURE.teamsRef &&
+              line.fields.outcome === 'email'
+          )
+        ).toBe(true)
+        expect(JSON.stringify(capture.lines)).not.toContain('two@example.test')
+        expect(JSON.stringify(capture.lines)).not.toContain('nobody@example.test')
+      } finally {
+        capture.restore()
+      }
     })
 
     it('R49: one user without access answers 403 and remembers match_denied with the user and no email', async () => {
       const user = await insertUser('r49@example.test')
       botFake.setMemberAnswer(memberAnswer({ email: 'r49@example.test' }))
+      const capture = captureLogs()
+      try {
+        const answer = await resolveThroughRoute(resolveBodyFor())
 
-      const answer = await resolveThroughRoute(resolveBodyFor())
-
-      expect(answer).toEqual({
-        status: 403,
-        body: { error: 'communication_channel_access_denied' },
-      })
-      expect(botFake.calls.member).toHaveLength(1)
-      const rows = await remembered()
-      expect(rows).toEqual([
-        expect.objectContaining({ outcome: 'match_denied', matched_user_id: user }),
-      ])
-      expect(JSON.stringify(rows)).not.toContain('r49@example.test')
-      expect(await identities()).toEqual([])
-      expect(await accounts()).toEqual([])
+        expect(answer).toEqual({
+          status: 403,
+          body: { error: 'communication_channel_access_denied' },
+        })
+        expect(botFake.calls.member).toHaveLength(1)
+        const rows = await remembered()
+        expect(rows).toEqual([
+          expect.objectContaining({ outcome: 'match_denied', matched_user_id: user }),
+        ])
+        expect(JSON.stringify(rows)).not.toContain('r49@example.test')
+        expect(
+          capture.lines.some(
+            line =>
+              line.fields.communicationChannelRef === TEAMS_FIXTURE.teamsRef &&
+              line.fields.outcome === 'email'
+          )
+        ).toBe(true)
+        expect(JSON.stringify(capture.lines)).not.toContain('r49@example.test')
+        expect(await identities()).toEqual([])
+        expect(await accounts()).toEqual([])
+      } finally {
+        capture.restore()
+      }
     })
 
     it('a Teams lookup on the Slack-only F-S channel fails without a Secret, token or member call', async () => {
