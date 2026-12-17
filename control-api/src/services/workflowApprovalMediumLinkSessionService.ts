@@ -16,6 +16,8 @@ const LINK_SESSION_PROVIDER_USER_ID = '__reader_link__'
 const LINK_SESSION_HASH_PREFIX = 'reader-link-sha256'
 const LINK_SESSION_TTL_SECONDS = 2 * 60
 const LINK_SESSION_CODE_ATTEMPTS = 5
+/** How long after its expiry a Slack or Teams link session row is kept. */
+const LINK_SESSION_RETENTION_HOURS = 24
 
 export type WorkflowApprovalLinkSession = {
   id: string
@@ -32,39 +34,35 @@ function randomVerificationCode(): string {
   return String(randomInt(0, 1_000_000)).padStart(6, '0')
 }
 
-function assertFigureDMedium(medium: string): 'telegram' | 'slack' | 'teams' {
-  const normalized = medium.trim().toLowerCase()
-  if (normalized === 'telegram' || normalized === 'slack' || normalized === 'teams') {
-    return normalized
-  }
-  throw new Error('unsupported_medium')
-}
-
-function normalizeLinkSessionWorkspace(value: unknown): string | null {
-  if (value === undefined || value === null) return null
-  const normalized = String(value).trim()
-  if (normalized.length > 256) throw new Error('invalid_provider_workspace_id')
-  return normalized || null
-}
-
+/**
+ * A Slack or Teams link session is bound to one channel and to its workspace
+ * (Slack) or tenant (Teams); both are required.
+ */
 export async function createMediumLinkSession(params: {
   userId: string
-  medium: string
-  providerWorkspaceId?: unknown
-  communicationChannelRef?: unknown
-  replyInThreads?: unknown
+  medium: 'slack' | 'teams'
+  providerWorkspaceId: string
+  communicationChannelRef: string
 }): Promise<WorkflowApprovalLinkSession> {
-  const medium = assertFigureDMedium(params.medium)
-  if (medium === 'telegram') {
-    throw new Error('telegram_target_required')
+  const medium = params.medium
+  const providerWorkspaceId = params.providerWorkspaceId.trim()
+  const communicationChannelRef = params.communicationChannelRef.trim()
+  if (!providerWorkspaceId) {
+    throw new Error(medium === 'slack' ? 'slack_workspace_id_required' : 'teams_tenant_id_required')
   }
-  const providerWorkspaceId = normalizeLinkSessionWorkspace(params.providerWorkspaceId)
-  const communicationChannelRef = normalizeLinkSessionWorkspace(params.communicationChannelRef)
-  if (params.replyInThreads !== undefined && typeof params.replyInThreads !== 'boolean') {
-    throw new Error('reply_in_threads_must_be_boolean')
+  if (!communicationChannelRef) throw new Error('communication_channel_ref_required')
+  if (providerWorkspaceId.length > 256 || communicationChannelRef.length > 256) {
+    throw new Error('invalid_provider_workspace_id')
   }
-  const replyInThreads =
-    medium === 'teams' && params.replyInThreads !== undefined ? params.replyInThreads : null
+
+  // Rows of Slack and Teams link sessions are kept for a day after they expire.
+  await pool.query(
+    `DELETE FROM workflow_approval_medium_challenges
+      WHERE medium IN ('slack', 'teams')
+        AND provider_user_id = '${LINK_SESSION_PROVIDER_USER_ID}'
+        AND expires_at < NOW() - interval '1 hour' * $1`,
+    [LINK_SESSION_RETENTION_HOURS]
+  )
 
   // idx_wamc_unconsumed_link_code admits one unconsumed session per medium and
   // code, so a code another session holds is drawn again. The sentinel is part
@@ -88,8 +86,8 @@ export async function createMediumLinkSession(params: {
     const result = await pool.query(
       `INSERT INTO workflow_approval_medium_challenges
          (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash,
-          expires_at, reply_in_threads)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '1 second' * $7, $8)
+          expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '1 second' * $7)
        ON CONFLICT (medium, code_hash)
          WHERE provider_user_id = '${LINK_SESSION_PROVIDER_USER_ID}' AND consumed_at IS NULL
          DO NOTHING
@@ -102,7 +100,6 @@ export async function createMediumLinkSession(params: {
         communicationChannelRef,
         codeHash,
         LINK_SESSION_TTL_SECONDS,
-        replyInThreads,
       ]
     )
     const row = result.rows[0] as { id: string; expiresAt: string } | undefined
@@ -111,17 +108,27 @@ export async function createMediumLinkSession(params: {
   throw new Error('link_session_code_unavailable')
 }
 
-export async function confirmMediumLinkSessionFromReader(params: {
+/** A reader confirm request that passed `parseLinkSessionConfirmRequest`. */
+export type LinkSessionConfirmRequest = {
+  nonce: string
+  identity: ReturnType<typeof normalizeMediumIdentity> & {
+    medium: 'slack' | 'teams'
+    providerWorkspaceId: string
+    providerChannelId: string
+    communicationChannelRef: string
+  }
+}
+
+/**
+ * The body checks of a reader confirm, run before any session is read: a
+ * Slack or Teams identity with its workspace or tenant, its conversation and
+ * its channel ref, and a six-digit code. Throws what `normalizeMediumIdentity`
+ * throws.
+ */
+export function parseLinkSessionConfirmRequest(params: {
   nonce: string
   identity: MediumIdentityInput
-  validateSession?: (
-    userId: string,
-    identity: ReturnType<typeof normalizeMediumIdentity>
-  ) => Promise<{ ok: true } | { ok: false; error: string }>
-}): Promise<
-  | { ok: true; account: VerifiedMediumAccount; replyInThreads: boolean | null }
-  | { ok: false; error: string }
-> {
+}): { ok: true; request: LinkSessionConfirmRequest } | { ok: false; error: string } {
   const identity = normalizeMediumIdentity(params.identity)
   if (
     identity.medium !== 'telegram' &&
@@ -133,21 +140,59 @@ export async function confirmMediumLinkSessionFromReader(params: {
   if (identity.medium === 'telegram') {
     return { ok: false, error: 'telegram_target_required' }
   }
-  if (identity.medium === 'slack' && !identity.providerWorkspaceId) {
-    return { ok: false, error: 'slack_workspace_id_required' }
+  const { providerWorkspaceId, providerChannelId, communicationChannelRef } = identity
+  if (!providerWorkspaceId) {
+    return {
+      ok: false,
+      error:
+        identity.medium === 'slack' ? 'slack_workspace_id_required' : 'teams_tenant_id_required',
+    }
   }
-  if (identity.medium === 'teams' && !identity.providerWorkspaceId) {
-    return { ok: false, error: 'teams_tenant_id_required' }
-  }
-  if (!identity.providerChannelId) {
+  if (!providerChannelId) {
     return { ok: false, error: 'provider_channel_id_required' }
   }
-  if (!identity.communicationChannelRef) {
+  if (!communicationChannelRef) {
     return { ok: false, error: 'communication_channel_ref_required' }
   }
   const nonce = params.nonce.trim()
   if (!nonce) return { ok: false, error: 'invalid_nonce' }
   if (!/^\d{6}$/.test(nonce)) return { ok: false, error: 'invalid_nonce' }
+  return {
+    ok: true,
+    request: {
+      nonce,
+      identity: {
+        ...identity,
+        medium: identity.medium,
+        providerWorkspaceId,
+        providerChannelId,
+        communicationChannelRef,
+      },
+    },
+  }
+}
+
+/**
+ * The limiter key of one sender's confirm attempts in one channel. The sender
+ * id is last because Teams ids contain `:`.
+ */
+export function linkSessionConfirmSenderKey(
+  identity: LinkSessionConfirmRequest['identity']
+): string {
+  return `link-session-confirm:${identity.medium}:${identity.communicationChannelRef}:${identity.providerUserId}`
+}
+
+export async function confirmMediumLinkSessionFromReader(params: {
+  nonce: string
+  identity: MediumIdentityInput
+  validateSession?: (
+    userId: string,
+    identity: ReturnType<typeof normalizeMediumIdentity>
+  ) => Promise<{ ok: true } | { ok: false; error: string }>
+}): Promise<{ ok: true; account: VerifiedMediumAccount } | { ok: false; error: string }> {
+  const parsed = parseLinkSessionConfirmRequest(params)
+  if (!parsed.ok) return parsed
+  const { nonce, identity } = parsed.request
 
   try {
     return await withTransaction(async db =>
@@ -173,15 +218,12 @@ class ConfirmRolledBack extends Error {
 async function confirmMediumLinkSessionInTransaction(
   db: DbClient,
   nonce: string,
-  identity: ReturnType<typeof normalizeMediumIdentity>,
+  identity: LinkSessionConfirmRequest['identity'],
   validateSession?: (
     userId: string,
     identity: ReturnType<typeof normalizeMediumIdentity>
   ) => Promise<{ ok: true } | { ok: false; error: string }>
-): Promise<
-  | { ok: true; account: VerifiedMediumAccount; replyInThreads: boolean | null }
-  | { ok: false; error: string }
-> {
+): Promise<{ ok: true; account: VerifiedMediumAccount } | { ok: false; error: string }> {
   // Lock order shared with the retire and the email match: the session's
   // user `FOR SHARE` before the session `FOR UPDATE`. Old sessions keep their
   // code, so the peek chooses the unconsumed session that holds the code, else
@@ -208,7 +250,6 @@ async function confirmMediumLinkSessionInTransaction(
             user_id AS "userId",
             provider_workspace_id AS "providerWorkspaceId",
             provider_channel_id AS "communicationChannelRef",
-            reply_in_threads AS "replyInThreads",
             expires_at <= NOW() AS "isExpired",
             consumed_at AS "consumedAt"
        FROM workflow_approval_medium_challenges
@@ -222,7 +263,6 @@ async function confirmMediumLinkSessionInTransaction(
         userId: string
         providerWorkspaceId: string | null
         communicationChannelRef: string | null
-        replyInThreads: boolean | null
         isExpired: boolean
         consumedAt: string | null
       }
@@ -230,15 +270,13 @@ async function confirmMediumLinkSessionInTransaction(
   if (!row) return { ok: false, error: 'link_session_not_found' }
   if (row.consumedAt) return { ok: false, error: 'link_session_consumed' }
   if (row.isExpired) return { ok: false, error: 'link_session_expired' }
-  if (
-    identity.medium === 'slack' &&
-    row.providerWorkspaceId &&
-    row.providerWorkspaceId !== identity.providerWorkspaceId
-  ) {
+  // A session is confirmed only in the workspace or tenant and the channel it
+  // was issued for; a session that records neither is never confirmed.
+  if (!row.providerWorkspaceId || row.providerWorkspaceId !== identity.providerWorkspaceId) {
     return { ok: false, error: 'link_session_workspace_mismatch' }
   }
   if (
-    row.communicationChannelRef &&
+    !row.communicationChannelRef ||
     row.communicationChannelRef !== identity.communicationChannelRef
   ) {
     return { ok: false, error: 'link_session_channel_mismatch' }
@@ -267,7 +305,7 @@ async function confirmMediumLinkSessionInTransaction(
       WHERE id = $1`,
     [row.id]
   )
-  return { ok: true, account: accountResult.account, replyInThreads: row.replyInThreads }
+  return { ok: true, account: accountResult.account }
 }
 
 /**

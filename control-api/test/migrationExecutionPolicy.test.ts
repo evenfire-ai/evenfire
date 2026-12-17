@@ -243,6 +243,7 @@ describe('D34 migration execution policy', () => {
       '0164_delivery_claimed_medium',
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
+      '0167_communication_channel_thread_participation',
       '0167_session_catalog',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
@@ -1204,6 +1205,7 @@ describe('PR1 earlier-head guard', () => {
       '0164_delivery_claimed_medium',
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
+      '0167_communication_channel_thread_participation',
       '0167_session_catalog',
     ])
   })

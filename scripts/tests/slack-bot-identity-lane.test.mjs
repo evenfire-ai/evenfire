@@ -665,7 +665,7 @@ function scenarioId(results, name) {
 }
 
 const SCENARIO_1 = 'a mention of bot A reaches both apps, B first'
-const SCENARIO_2 = 'a human mention leads, then a mention of bot A'
+const SCENARIO_BARE_APPROVE = 'a bare /approve reaches both apps'
 
 test('a run that matches every expectation is green', async () => {
   const { results, log, accepted } = await headRun()
@@ -753,12 +753,12 @@ test('accepted: Duplicate lines are green at the expected count, red with one mo
   assert.deepEqual(red1.lines.filter(l => l.startsWith('SCENARIO FAIL')), [
     `SCENARIO FAIL: ${SCENARIO_1}: expected 1 accepted: Duplicate provider message line(s), saw 2`,
   ])
-  const id2 = scenarioId(results, SCENARIO_2)
+  const id2 = scenarioId(results, SCENARIO_BARE_APPROVE)
   const extra2 = `[Main] Duplicate provider message ignored: accepted:channels/lane-slack-a:${id2}`
   const red2 = evaluator.evaluate(results, [...log, ...accepted, extra2].join('\n'))
   assert.equal(red2.exitCode, 1)
   assert.deepEqual(red2.lines.filter(l => l.startsWith('SCENARIO FAIL')), [
-    `SCENARIO FAIL: ${SCENARIO_2}: expected 0 accepted: Duplicate provider message line(s), saw 1`,
+    `SCENARIO FAIL: ${SCENARIO_BARE_APPROVE}: expected 0 accepted: Duplicate provider message line(s), saw 1`,
   ])
 })
 

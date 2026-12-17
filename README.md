@@ -414,9 +414,13 @@ The code uses the internal name clerum for the same project (`clerum.io` CRDs,
 ## Community and license
 
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: dev loop, what we accept
+- **[CLA.md](CLA.md)**: contributions stay under MPL-2.0; no agreement to sign
+- **[TRADEMARK.md](TRADEMARK.md)**: names and logos
 - **[SECURITY.md](SECURITY.md)**: private vulnerability disclosure
 - **[GOVERNANCE.md](GOVERNANCE.md)**: project governance
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)**: community standards
 
 Evenfire is **open source** under the [Mozilla Public License 2.0](LICENSE)
-(MPL-2.0), an OSI-approved, file-level copyleft license.
+(MPL-2.0), an OSI-approved, file-level copyleft license. Files in this
+repository stay under that license. Keyper Labs does not relicense them under
+proprietary terms.

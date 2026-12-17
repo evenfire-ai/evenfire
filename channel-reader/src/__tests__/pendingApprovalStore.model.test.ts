@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../channels/slackText'
+import { runErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -71,10 +71,8 @@ const AMBIGUOUS_NOTICE =
 const NOT_WAITING_PROMPT_NOTICE_TELEGRAM =
   'The message you replied to has no approval waiting. Use the buttons on a current ' +
   'approval message, or reply to that message with the command.'
-function refusal(kind: Decision, requestId: string): string {
-  const verb = kind === 'approve' ? 'approval' : 'denial'
-  return `Failed to send ${verb}: No pending approval for request ${requestId}`
-}
+/** The reply to a decision that mcp-host refuses as no longer pending. */
+const NOT_PENDING_REPLY = 'This approval request is no longer pending.'
 
 type Decision = 'approve' | 'deny'
 
@@ -199,7 +197,6 @@ function buildThrough(bot: BotName, message: TelegramUpdateMessage): Message {
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(message.from.id),
-    senderUsername: message.from.username ?? 'no-username',
     senderIsBot: message.from.is_bot,
     hasSenderChat: false,
     messageId: message.message_id,
@@ -235,7 +232,6 @@ function buildPressThrough(bot: BotName, trigger: TelegramUpdateMessage, data: s
     chatId: String(trigger.chat.id),
     chatType: trigger.chat.type,
     senderId: String(SENDER.id),
-    senderUsername: SENDER.username ?? 'no-username',
     senderIsBot: false,
     hasSenderChat: false,
     messageId: nextCallbackId,
@@ -485,11 +481,22 @@ class Real {
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
+      sendSlackAnswerReply: (
+        msg: Message,
+        adapter: ChannelAdapter,
+        answer: string,
+        ...rest: unknown[]
+      ) => Promise<void>
     }
     const sendReply = internals.sendReply.bind(this.reader)
     internals.sendReply = async (msg, content, ...rest) => {
       this.replies.push({ label: labelOf(msg), content })
       return sendReply(msg, content, ...rest)
+    }
+    const sendSlackAnswerReply = internals.sendSlackAnswerReply.bind(this.reader)
+    internals.sendSlackAnswerReply = async (msg, adapter, answer, ...rest) => {
+      this.replies.push({ label: labelOf(msg), content: answer })
+      return sendSlackAnswerReply(msg, adapter, answer, ...rest)
     }
     vi.stubGlobal(
       'fetch',
@@ -1003,11 +1010,7 @@ async function runDecision(
   // L1, S-A, S-B, S-D: exactly one decision, for the entry the model holds.
   expect(decided).toEqual([{ kind: decision, requestId: expected.requestId, success }])
   expect(replies.map(r => r.content)).toEqual([
-    success
-      ? typed
-        ? typedAck(decision, expected)
-        : ACK[decision]
-      : refusal(decision, expected.requestId),
+    success ? (typed ? typedAck(decision, expected) : ACK[decision]) : NOT_PENDING_REPLY,
   ])
   bump(model, 'decisionRpcs')
   if (!success) bump(model, 'refusals')
@@ -1660,11 +1663,11 @@ class TerminalCommand implements Cmd {
       })
     )
     await settle(real)
-    // A failed run on Slack shows the run error text (main.ts onTerminal,
-    // channelRunErrorText); the other channels show `Error: <message>`.
+    // A failed run shows the fixed run error text on every channel (main.ts
+    // onTerminal); the Host's message is only logged.
     const text = {
       completed: 'All done.',
-      failed: task.kind === 'slack' ? channelRunErrorText('boom') : 'Error: boom',
+      failed: runErrorText(false),
       cancelled: 'Request cancelled.',
     }[this.status]
     for (const [i, copy] of task.copies.entries()) {
@@ -1858,9 +1861,9 @@ class SecondDecisionWhileTaskAsksAgainCommand implements Cmd {
     expect(replies).toHaveLength(2)
     expect(replies.filter(r => r === ACK.approve)).toHaveLength(1)
     for (const reply of replies.filter(r => r !== ACK.approve)) {
-      expect([refusal('approve', r1), NO_PENDING_REPLY]).toContain(reply)
+      expect([NOT_PENDING_REPLY, NO_PENDING_REPLY]).toContain(reply)
     }
-    expect(replies.filter(r => r === refusal('approve', r1)).length).toBe(decided.length - 1)
+    expect(replies.filter(r => r === NOT_PENDING_REPLY).length).toBe(decided.length - 1)
     for (const copy of task.copies) modelDecide(model, copy.scope, task.id, r1)
     // Two replies; the decided press also edits its copy's status and starts its poll.
     expectIO(model, 2, 1)
@@ -1965,9 +1968,7 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     } else {
       const success = predictedSuccess(model, before)
       expect(decided).toEqual([{ kind: this.decision, requestId: before.requestId, success }])
-      expect(replies).toEqual([
-        success ? typedAck(this.decision, before) : refusal(this.decision, before.requestId),
-      ])
+      expect(replies).toEqual([success ? typedAck(this.decision, before) : NOT_PENDING_REPLY])
       applyDecision(model, before, success, this.decision)
     }
     await recordPrompts(model, real, task, r2)
@@ -1982,9 +1983,11 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
 /**
  * LateDuplicate (task): the chat message that started a task through one bot
  * reaches the second bot only after the first bot's prompt is stored (S33).
- * mcp-host answers the duplicate with the same task, and the late subscriber
- * gets the task's sticky `suspended`, so the second bot stores a prompt with
- * the same task id and request id.
+ * mcp-host's delivery key names the receiving channel
+ * (mcp-host/src/queue/messageQueue.ts:223-233), so it admits the second bot's
+ * copy as a task of its own, which waits on its own request; the second bot's
+ * stream subscriber gets that task's sticky `suspended`, so the second bot
+ * stores a prompt with its own task id and request id.
  */
 class LateDuplicateCommand implements Cmd {
   constructor(readonly index: Pick) {}
@@ -1998,6 +2001,10 @@ class LateDuplicateCommand implements Cmd {
         task.state === 'waiting' &&
         first.bot !== null &&
         !botBlocked(model, first.bot === 'A' ? 'B' : 'A') &&
+        // The second bot's copy of this chat message has not been delivered yet.
+        !model.tasks.some(other =>
+          other.copies.some(c => c !== first && c.update === first.update)
+        ) &&
         model.entries.some(
           e => e.scope === first.scope && e.taskId === task.id && e.requestId === task.requestId
         )
@@ -2015,9 +2022,16 @@ class LateDuplicateCommand implements Cmd {
     const update = first.update
     if (!isTelegram(task.kind) || !update) throw new Error('late duplicate of a non-Telegram task')
     const bot: BotName = first.bot === 'A' ? 'B' : 'A'
-    const requestId = task.requestId ?? ''
     const firstEntry = model.entries.find(e => e.scope === first.scope && e.taskId === task.id)
-    real.sendAnswers.push({ success: true, taskId: task.id, status: 'pending' })
+    // The second bot's copy is a task of its own that waits on its own request.
+    model.nextId += 1
+    const ownTaskId = `task-${model.nextId}`
+    model.nextId += 1
+    const ownRequestId = `req-${model.nextId}`
+    const firstMcp = real.mcp.get(task.id)
+    if (!firstMcp) throw new Error(`mcp-host has no ${task.id}`)
+    real.mcp.set(ownTaskId, { waiting: ownRequestId, rendered: firstMcp.rendered })
+    real.sendAnswers.push({ success: true, taskId: ownTaskId, status: 'pending' })
     const adapter = real.adapters.telegram
     const postsBefore = vi.mocked(adapter.sendMessage).mock.results.length
     const sendsBefore = vi.mocked(real.rpc.sendMessage).mock.calls.length
@@ -2042,17 +2056,30 @@ class LateDuplicateCommand implements Cmd {
       triggerPending,
     }
     expectIO(model, 1, 0)
-    task.copies.push(copy)
-    // The replayed `suspended` stores the second bot's prompt for the same request.
-    await recordPrompt(model, real, task, copy, requestId)
-    // Reference model (S33, X16): the second bot's prompt of the same task
-    // does not replace the first bot's entry; the session retires only the
-    // entries of other tasks. Both bots hold the request.
+    // The second task belongs to the same conversation, so the model's
+    // one-task-per-session rule holds new triggers there until both resolve.
+    const ownTask: Task = {
+      id: ownTaskId,
+      kind: task.kind,
+      session: task.session,
+      copies: [copy],
+      state: 'waiting',
+      requestId: ownRequestId,
+      everSuspended: true,
+      sessionPick: task.sessionPick,
+    }
+    model.tasks.push(ownTask)
+    // The sticky `suspended` stores the second bot's prompt for its own request.
+    await recordPrompt(model, real, ownTask, copy, ownRequestId)
+    // Reference model (S33, X16): the second bot's prompt does not replace the
+    // first bot's entry, which belongs to another session (its bot's
+    // CommunicationChannel). Each bot holds its own task's request.
     expect(model.entries).toContain(firstEntry)
-    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([
-      first.scope,
-      scope,
-    ])
+    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([first.scope])
+    expect(
+      model.entries.filter(e => e.taskId === ownTaskId).map(e => [e.scope, e.requestId])
+    ).toEqual([[scope, ownRequestId]])
+    expect(ownRequestId).not.toBe(task.requestId)
     bump(model, 'lateDuplicates')
   }
 

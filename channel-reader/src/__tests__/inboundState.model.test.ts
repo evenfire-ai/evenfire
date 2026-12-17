@@ -26,7 +26,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../channels/slackText'
+import { runErrorText } from '../channels/slackText'
 import { config } from '../config'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -1000,7 +1000,7 @@ describe('channel-reader inbound state model (X302, X305)', () => {
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -1089,10 +1089,11 @@ const D22_ACKS: ReadonlySet<string> = new Set([
   'Approved. Processing...',
   'Denied. The tool will not be executed.',
 ])
+// Retryable, unlike the revoked answer, so the two end in different texts.
 const D22_FAILED_ERROR = {
   code: 'task_failed',
   message: 'Failed',
-  retryable: false,
+  retryable: true,
   provider: 'mcp-host',
 }
 
@@ -1532,26 +1533,20 @@ async function drainD22ToRest(w: D22World): Promise<void> {
 }
 
 type D22Edit =
-  | { kind: 'final'; cause: 'answer' | 'error' | 'cancelled' | 'gone'; read?: number }
+  | { kind: 'final'; cause: 'answer' | 'cancelled' | 'gone'; read?: number }
+  | { kind: 'final'; cause: 'error'; error: 'revoked' | 'failed' }
   | { kind: 'prompt'; read?: number; event?: number }
   | { kind: 'ack' }
   | { kind: 'other' }
 type D22LoggedEdit = { text: string; seq: number } & D22Edit
 
-const D22_REVOKED_TEXT_RE = new RegExp(
-  `^${channelRunErrorText('Revoked READ_NUMBER')
-    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    .replace('READ_NUMBER', '(\\d+)')}$`
-)
-
 function classifyD22Edit(text: string): D22Edit {
   let match = /^answer (\d+)$/.exec(text)
   if (match) return { kind: 'final', cause: 'answer', read: Number(match[1]) }
-  // A Slack run error is rendered by channelRunErrorText, never as `Error: …`.
-  match = D22_REVOKED_TEXT_RE.exec(text)
-  if (match) return { kind: 'final', cause: 'error', read: Number(match[1]) }
-  if (text === channelRunErrorText(D22_FAILED_ERROR.message)) {
-    return { kind: 'final', cause: 'error' }
+  // A run error shows one of two fixed texts, by `retryable`, and no cause.
+  if (text === runErrorText(false)) return { kind: 'final', cause: 'error', error: 'revoked' }
+  if (text === runErrorText(D22_FAILED_ERROR.retryable)) {
+    return { kind: 'final', cause: 'error', error: 'failed' }
   }
   if (text === 'Request cancelled.') return { kind: 'final', cause: 'cancelled' }
   if (text === TASK_NO_LONGER_AVAILABLE_TEXT) return { kind: 'final', cause: 'gone' }
@@ -1595,8 +1590,8 @@ function checkD22AtRest(w: D22World): Set<D22Exclusion> {
       caused = read?.answer === 'completed' && resolvedBefore(read, edit.seq)
     } else if (edit.cause === 'error') {
       caused =
-        edit.read !== undefined
-          ? w.reads[edit.read]?.answer === 'revoked' && resolvedBefore(w.reads[edit.read], edit.seq)
+        edit.error === 'revoked'
+          ? someRead('revoked')
           : terminalBefore('failed') || someRead('failed')
     } else if (edit.cause === 'cancelled') {
       caused = terminalBefore('cancelled') || someRead('cancelled')
@@ -1731,7 +1726,7 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717)', () =>
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -2212,7 +2207,7 @@ describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }

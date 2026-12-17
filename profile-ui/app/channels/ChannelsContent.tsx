@@ -4,6 +4,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
+import {
+  DataTable,
+  RowActionMenu,
+  TableHeaderCell,
+  TableViewport,
+} from '@clerum/frontend-components'
 import { Button } from '@components/Button'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { useProfileAccess } from '@components/ProfileAccessContext'
@@ -16,9 +22,14 @@ import { isSilentApiError } from '@lib/api'
 import {
   activeApprovalAccounts,
   disconnectWorkflowApprovalMedium,
-  listWorkflowApprovalMediums,
+  listWorkflowApprovalMediumsAndIdentities,
+  providerLabel as mediumLabel,
+  removeWorkflowApprovalMediumIdentity,
 } from '@lib/approvalChannels'
-import type { WorkflowApprovalMediumAccount } from '@/app/types/approvalChannels'
+import type {
+  WorkflowApprovalMediumAccount,
+  WorkflowApprovalMediumIdentity,
+} from '@/app/types/approvalChannels'
 import { TelegramVerificationPanel } from './TelegramVerificationPanel'
 import { PROFILE_SOCIAL_CHANNEL_TABS } from './constants'
 import type { SocialChannelTabKey } from './types'
@@ -36,6 +47,7 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
   const [accounts, setAccounts] = useState<WorkflowApprovalMediumAccount[]>([])
+  const [identities, setIdentities] = useState<WorkflowApprovalMediumIdentity[]>([])
   const [state, setState] = useState<LoadState>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -68,8 +80,25 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
       : currentChannel?.key === 'teams'
         ? teamsTargets
         : telegramTargets
+  const currentIdentities = useMemo(
+    () => identities.filter(identity => identity.medium === currentChannel?.key),
+    [identities, currentChannel?.key]
+  )
   const hasSocialAccess = visibleSocialTabs.length > 0
   const formDisabled = busy || state === 'loading'
+
+  const applyApprovalList = useCallback(
+    (next: {
+      accounts: WorkflowApprovalMediumAccount[]
+      identities: WorkflowApprovalMediumIdentity[]
+    }): WorkflowApprovalMediumAccount[] => {
+      const nextAccounts = activeApprovalAccounts(next.accounts)
+      setAccounts(nextAccounts)
+      setIdentities(next.identities)
+      return nextAccounts
+    },
+    []
+  )
 
   async function loadAll(forceAccess = false) {
     setState('loading')
@@ -77,8 +106,8 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     try {
       await Promise.all([
         refreshApprovalTargets({ force: forceAccess }),
-        listWorkflowApprovalMediums(),
-      ]).then(([, nextAccounts]) => setAccounts(activeApprovalAccounts(nextAccounts)))
+        listWorkflowApprovalMediumsAndIdentities(),
+      ]).then(([, next]) => applyApprovalList(next))
       setState('ready')
     } catch (err) {
       if (isSilentApiError(err)) return
@@ -91,13 +120,11 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     void loadAll()
   }, [])
 
-  const refreshApprovalAccounts = useCallback(async (): Promise<
-    WorkflowApprovalMediumAccount[]
-  > => {
-    const next = activeApprovalAccounts(await listWorkflowApprovalMediums())
-    setAccounts(next)
-    return next
-  }, [])
+  const refreshApprovalAccounts = useCallback(
+    async (): Promise<WorkflowApprovalMediumAccount[]> =>
+      applyApprovalList(await listWorkflowApprovalMediumsAndIdentities()),
+    [applyApprovalList]
+  )
 
   async function removeApprovalMediumAccount(accountId: string, isDisconnected: boolean) {
     const account = accounts.find(item => item.id === accountId)
@@ -122,7 +149,7 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     setError('')
     try {
       await disconnectWorkflowApprovalMedium(accountId)
-      setAccounts(activeApprovalAccounts(await listWorkflowApprovalMediums()))
+      applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
       showToast(
         isDisconnected
           ? `Disconnected ${providerLabel} verification record removed.`
@@ -133,6 +160,39 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
       setError(
         err instanceof Error ? err.message : `Failed to update ${providerLabel} verification`
       )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function removeLinkedIdentity(identity: WorkflowApprovalMediumIdentity) {
+    const label = mediumLabel(identity.medium)
+    const shouldRemove = await confirm({
+      title: `Remove ${label} identity?`,
+      message: `Remove this linked ${label} identity and stop using it with Evenfire?`,
+      confirmLabel: 'Remove identity',
+      tone: 'danger',
+    })
+    if (!shouldRemove) return
+    setBusy(true)
+    setError('')
+    try {
+      try {
+        await removeWorkflowApprovalMediumIdentity(identity.id)
+      } catch (err) {
+        // 404 (already ended elsewhere) and 409 (the identity has a conversation again) mean
+        // the listed row is stale: reload the list, then show the removal error below. A
+        // failed reload shows its own error instead.
+        const status = (err as { status?: unknown } | null | undefined)?.status
+        if (status === 404 || status === 409) {
+          applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
+        }
+        throw err
+      }
+      applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
+      showToast(`${label} identity removed.`, { tone: 'success' })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to remove ${label} identity`)
     } finally {
       setBusy(false)
     }
@@ -229,6 +289,50 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
                   onRemoveAccount={removeApprovalMediumAccount}
                   connectRequestCount={connectRequestCount}
                 />
+              ) : null}
+              {currentIdentities.length > 0 ? (
+                <div className="settings-social-channel-content">
+                  <div className="settings-section-head">
+                    <div>
+                      <h2 className="section-title">Linked identities without a conversation</h2>
+                    </div>
+                  </div>
+                  <TableViewport>
+                    <DataTable className="eft-table eft-table--wide">
+                      <thead>
+                        <tr>
+                          <TableHeaderCell label="Medium" />
+                          <TableHeaderCell label="Workspace" />
+                          <TableHeaderCell label="Linked" />
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {currentIdentities.map(identity => (
+                          <tr key={identity.id}>
+                            <td>{mediumLabel(identity.medium)}</td>
+                            <td>{identity.providerWorkspaceId}</td>
+                            <td>{new Date(identity.createdAt).toLocaleDateString()}</td>
+                            <td className="eft-table__cell--actions">
+                              <RowActionMenu
+                                ariaLabel={`Actions for ${mediumLabel(identity.medium)} identity in ${identity.providerWorkspaceId}`}
+                                actions={[
+                                  {
+                                    key: 'remove',
+                                    label: 'Remove',
+                                    danger: true,
+                                    disabled: formDisabled,
+                                    onSelect: () => void removeLinkedIdentity(identity),
+                                  },
+                                ]}
+                              />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </DataTable>
+                  </TableViewport>
+                </div>
               ) : null}
             </>
           ) : state === 'ready' ? (

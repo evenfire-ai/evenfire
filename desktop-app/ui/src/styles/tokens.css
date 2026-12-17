@@ -32,6 +32,9 @@
 
   /* Media surfaces (full-bleed dark background for video/image previews). */
   --media-surface: #000000;
+  /* Diagram surface: Mermaid diagrams in the GFS Markdown preview use the
+     fixed `neutral` theme, so they sit on a fixed light surface in both themes. */
+  --diagram-surface: #ffffff;
 
   --accent-rgb: 67, 119, 250;
   --accent-soft-rgb: 67, 119, 250;
@@ -256,6 +259,9 @@
 
   /* Media surfaces (full-bleed dark background for video/image previews). */
   --media-surface: #000000;
+  /* Diagram surface: Mermaid diagrams in the GFS Markdown preview use the
+     fixed `neutral` theme, so they sit on a fixed light surface in both themes. */
+  --diagram-surface: #ffffff;
 
   --accent-rgb: 67, 119, 250;
   --accent-soft-rgb: 67, 119, 250;

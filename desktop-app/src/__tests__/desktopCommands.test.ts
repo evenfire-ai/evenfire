@@ -129,6 +129,7 @@ describe('Desktop command registry', () => {
       composerAvailable: false,
       appMounted: false,
       applicationBusy: false,
+      editorWorkAvailable: false,
     }
     expect(isDesktopCommandEligible(getDesktopCommand('tabs.select1'), context)).toBe(true)
     expect(isDesktopCommandEligible(getDesktopCommand('tabs.select2'), context)).toBe(false)
@@ -137,6 +138,13 @@ describe('Desktop command registry', () => {
     expect(isDesktopCommandEligible(getDesktopCommand('composer.focus'), context)).toBe(false)
     expect(isDesktopCommandEligible(getDesktopCommand('search.open'), context)).toBe(true)
     expect(isDesktopCommandEligible(getDesktopCommand('auth.logout'), context)).toBe(true)
+    expect(isDesktopCommandEligible(getDesktopCommand('editor.unsavedEdits'), context)).toBe(false)
+    expect(
+      isDesktopCommandEligible(getDesktopCommand('editor.unsavedEdits'), {
+        ...context,
+        editorWorkAvailable: true,
+      })
+    ).toBe(true)
     expect(
       isDesktopCommandEligible(getDesktopCommand('auth.logout'), {
         ...context,

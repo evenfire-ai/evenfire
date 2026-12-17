@@ -473,9 +473,11 @@ describe('reader credential denial', () => {
       } else {
         expect(internals(reader).channels.find(c => c.name === 'c3')).toEqual(editedC3)
       }
-      const newC3Adapter = telegramAdapterOf(reader, 'c3')!
-      expect(newC3Adapter).not.toBe(oldC3Adapter)
-      expect(newC3Adapter.connect).toHaveBeenCalledTimes(1)
+      const c3Adapter = telegramAdapterOf(reader, 'c3')!
+      expect(c3Adapter.connect).toHaveBeenCalledTimes(1)
+      // Another list of users needs no other connection; a channel that left does.
+      if (change === 'c1 is deleted') expect(c3Adapter).not.toBe(oldC3Adapter)
+      else expect(c3Adapter).toBe(oldC3Adapter)
 
       const connects = connectCalls()
       const disconnects = disconnectCalls()

@@ -1310,7 +1310,7 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
       caption: '@test_bot look at these',
       captionEntities: [{ type: 'mention', offset: 0, length: 9 }],
       expectDelivered: false,
-      dropLog: '[Telegram] Ignoring message from unauthorized user 999999',
+      dropLog: '{"level":"info","msg":"telegram_sender_refused"',
     },
   ] as const
 
@@ -1322,6 +1322,7 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
         vi.useFakeTimers()
         const logSpy = vi.spyOn(console, 'log')
         const warnSpy = vi.spyOn(console, 'warn')
+        const errorSpy = vi.spyOn(console, 'error')
         const adapter = new TelegramAdapter(null)
         await adapter.connect({ telegramBotToken: TEST_TOKEN })
         const handler = getMessageHandler(grammy.instances[0]!)
@@ -1363,9 +1364,18 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
         } else {
           expect(fetched).toEqual([])
           // Liveness witness: the flush ran and the gate rejected the album.
-          expect(
-            logSpy.mock.calls.some(args => String(args[0]).startsWith(gateCase.dropLog!))
-          ).toBe(true)
+          const dropLines = logSpy.mock.calls
+            .map(args => String(args[0]))
+            .filter(line => line.startsWith(gateCase.dropLog!))
+          expect(dropLines.length).toBeGreaterThan(0)
+          if (gateCase.senderId === 999999) {
+            // The refusal line carries ids only: never the sender's @username.
+            expect(JSON.parse(dropLines[0]!).senderId).toBe('999999')
+            const captured = [...logSpy.mock.calls, ...warnSpy.mock.calls, ...errorSpy.mock.calls]
+              .flat()
+              .map(arg => String(arg))
+            expect(captured.some(line => line.includes('user999999'))).toBe(false)
+          }
         }
         // The identity was still set when the gate ran.
         expect(

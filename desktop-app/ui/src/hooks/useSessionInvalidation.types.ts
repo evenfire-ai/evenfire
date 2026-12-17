@@ -37,7 +37,8 @@ export interface SessionInvalidationSubscriptionOptions {
    * a field that must still be current after an await has to be in the effect's dependencies
    * (a change cancels the stale run) or be read from a ref.
    */
-  vm: Pick<AppController, 'sessionGeneration'>
+  vm: Pick<AppController, 'sessionGeneration'> &
+    Partial<Pick<AppController, 'invalidateEditorWorkspace'>>
   refs: SessionInvalidationRefs
   setSessionInvalidation: Dispatch<SetStateAction<SandboxUiSessionInvalidation | null>>
   setSessionInvalidationReadFailed: Dispatch<SetStateAction<boolean>>

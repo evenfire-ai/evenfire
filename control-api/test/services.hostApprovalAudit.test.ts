@@ -241,7 +241,52 @@ describe('buildHostApprovalChange', () => {
       expect(summaryTools(buildApprovalChangeSummary({ before, after }))).toContain('shell_exec')
     })
 
-    it('worst case: every field changed, escaping-heavy strings, approvers on every channel, all natives and decoys: every native entry stays within 4096 characters', () => {
+    // clerum__spawn_agent is native although mcp-host registers it outside its
+    // native registry: keys that sort before it must not push it out of the
+    // line or the stored summary, while file_write stays.
+    it.each([MAX_TOOL_KEYS - 1, MAX_TOOL_KEYS])(
+      '%i other keys sorting before clerum__spawn_agent leave it listed first, beside file_write, in the line',
+      preceding => {
+        const before = { tools: { file_write: true, clerum__spawn_agent: false } }
+        const after = {
+          tools: { file_write: false, clerum__spawn_agent: true, ...decoys(preceding, 3, true) },
+        }
+        const change = buildHostApprovalChange({ before: block(before), after: block(after) })
+        expect(change?.tools.slice(0, 2)).toEqual([
+          { name: 'clerum__spawn_agent', old: false, new: true },
+          { name: 'file_write', old: true, new: false },
+        ])
+        expect(toolNames(change).filter(name => name.startsWith('a'))).toHaveLength(preceding)
+        expect(change?.tools).toHaveLength(preceding + 2)
+        expect(change?.toolsTruncated).toBe(0)
+        expect(summaryTools(buildApprovalChangeSummary({ before, after }))).toContain(
+          'clerum__spawn_agent'
+        )
+      }
+    )
+
+    it('45 other keys of 64 characters sorting before clerum__spawn_agent leave it, beside file_write, in the stored summary', () => {
+      const long: Record<string, boolean> = {}
+      for (let i = 0; i < 45; i += 1) long[`a${String(i).padStart(2, '0')}${'x'.repeat(61)}`] = true
+      const before = { tools: { file_write: true, clerum__spawn_agent: false } }
+      const after = { tools: { file_write: false, clerum__spawn_agent: true, ...long } }
+      const change = buildHostApprovalChange({ before: block(before), after: block(after) })
+      expect(change?.tools).toHaveLength(47)
+      expect(change?.toolsTruncated).toBe(0)
+      const summary = buildApprovalChangeSummary({ before, after })
+      const kept = summaryTools(summary)
+      expect(kept.slice(0, 2)).toEqual(['clerum__spawn_agent', 'file_write'])
+      // Tier 1 dropped other keys to fit and counted them, so a cut happened.
+      const parsed = JSON.parse(summary as string) as {
+        truncated?: boolean
+        toolsTruncated: number
+      }
+      expect(parsed.truncated).toBeUndefined()
+      expect(parsed.toolsTruncated).toBeGreaterThan(0)
+      expect(parsed.toolsTruncated).toBe(47 - kept.length)
+    })
+
+    it('worst case: every field changed, escaping-heavy strings, approvers on every channel, all natives and decoys: the counts-only summary keeps every native entry and decision field within 4096 characters', () => {
       const toolsBefore: Record<string, boolean> = {}
       const toolsAfter: Record<string, boolean> = { ...decoys(60, 3, true) }
       for (const name of MCP_HOST_NATIVE_TOOL_NAMES) {
@@ -275,24 +320,36 @@ describe('buildHostApprovalChange', () => {
       const summary = buildApprovalChangeSummary({ before, after })
       const kept = summaryTools(summary)
       for (const name of MCP_HOST_NATIVE_TOOL_NAMES) expect(kept).toContain(name)
-      // Ruling 73: the long strings became markers, the other 10 fields keep
-      // their values, and nothing fell back to counts.
+      // With every native of the catalog changed, even the shortened values
+      // leave no room: the summary is counts-only. It keeps every native
+      // entry and the old and new of the 10 decision fields; only the
+      // free-text model falls to the count.
       const parsed = JSON.parse(summary as string) as {
         truncated?: boolean
-        valuesShortened?: boolean
+        nativeToolsTruncated?: number
+        fieldCount: number
         fields: Record<string, { old: unknown; new: unknown }>
       }
-      expect(parsed.truncated).toBeUndefined()
-      expect(Object.keys(parsed.fields)).toHaveLength(11)
-      expect(parsed.fields.shellClassifierModel).toEqual({
-        old: '(value too long)',
-        new: '(value too long)',
-      })
+      expect(parsed.truncated).toBe(true)
+      expect(parsed.nativeToolsTruncated).toBeUndefined()
+      expect(parsed.fieldCount).toBe(11)
+      expect(parsed.fields.shellClassifierModel).toBeUndefined()
       expect(parsed.fields.modeCeiling).toEqual({ old: 'manual', new: 'allow_all' })
       // A CRD enum value is never replaced, however long it is.
       expect(parsed.fields.defaultPolicy).toEqual({ old: 'cli_only', new: 'designated_approvers' })
-      expect(parsed.valuesShortened).toBe(true)
       expect(parsed.fields['channels.teams.enabled']).toEqual({ old: true, new: false })
+      expect(parsed.fields).toEqual({
+        modeCeiling: { old: 'manual', new: 'allow_all' },
+        defaultPolicy: { old: 'cli_only', new: 'designated_approvers' },
+        ...Object.fromEntries(
+          channels.flatMap(channel =>
+            ['enabled', 'allowModeChange'].map(field => [
+              `channels.${channel}.${field}`,
+              { old: true, new: false },
+            ])
+          )
+        ),
+      })
     })
 
     it('a ceiling raise survives a summary that overflows with 46 natives and an escaped model', () => {
@@ -372,22 +429,29 @@ describe('buildHostApprovalChange', () => {
       ),
     }
 
-    // The tier-2 boundary: with one approver per channel the same change still
-    // fits once the escape-heavy model becomes VALUE_TOO_LONG, with every
-    // field and every native kept.
+    // With every native of the catalog changed, one approver per channel is
+    // already too much for tier 2, even once the escape-heavy model becomes
+    // VALUE_TOO_LONG: the summary is counts-only, and it still keeps every
+    // native and every loosened decision field.
     it.each([16, 128])(
-      'with one approver per channel, a %i-character escape-heavy model still fits in tier 2',
+      'with one approver per channel, a %i-character escape-heavy model falls to the counts-only tier with every native and decision field kept',
       modelLength => {
         const { before, after } = worstChange(modelLength, [], 1)
         const change = buildHostApprovalChange({ before, after })
         const text = serializeApprovalChangeSummary(change as NonNullable<typeof change>)
         expect(text.length).toBeLessThanOrEqual(4096)
-        const parsed = JSON.parse(text) as Parsed
-        expect(parsed.truncated).toBeUndefined()
-        expect(parsed.valuesShortened).toBe(true)
-        expect(Object.keys(parsed.fields)).toHaveLength(11)
-        expect(parsed.fields.shellClassifierModel?.new).toBe('(value too long)')
+        const parsed = JSON.parse(text) as Parsed & {
+          fieldCount: number
+          approversAdded: number
+          nativeToolsTruncated?: number
+        }
+        expect(parsed.truncated).toBe(true)
+        expect(parsed.nativeToolsTruncated).toBeUndefined()
+        expect(parsed.fieldCount).toBe(11)
+        expect(parsed.approversAdded).toBe(4)
+        expect(parsed.fields.shellClassifierModel).toBeUndefined()
         expect(parsed.fields['channels.slack.allowModeChange']).toEqual({ old: false, new: true })
+        expect(parsed.fields).toEqual(LOOSENED_DECISION_FIELDS)
         expect(parsed.tools).toHaveLength(MCP_HOST_NATIVE_TOOL_NAMES.length)
       }
     )
@@ -418,15 +482,15 @@ describe('buildHostApprovalChange', () => {
       }
     )
 
-    // Measured on this worst case: three more native tools still fit in tier
-    // 3; from the fourth on, tier 4 cuts native entries and keeps every
-    // decision field. A new native tool in mcp-host moves this boundary. Once
-    // mcp-host registers four or more natives, a worst-case save loses native
+    // Measured on this worst case: two more native tools still fit in tier 3;
+    // from the third on, tier 4 cuts native entries and keeps every decision
+    // field. A new native tool in mcp-host moves this boundary. Once mcp-host
+    // registers three or more further natives, a worst-case save loses native
     // entries from the end of their alphabetical order, so `shell_exec` and
     // the `workflow_*` tools go first whether they were tightened or
     // loosened. Before that lands, decide the cut order: for example, cut
     // entries that tighten approval before entries that loosen it.
-    it.each([1, 3])(
+    it.each([1, 2])(
       'tier 3 with %i extra natives keeps every decision field beside the counts',
       extraCount => {
         const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)
@@ -449,7 +513,7 @@ describe('buildHostApprovalChange', () => {
       }
     )
 
-    it.each([4, 10])(
+    it.each([3, 10])(
       'tier 4 with %i extra natives cuts native entries, never a decision field',
       extraCount => {
         const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)
