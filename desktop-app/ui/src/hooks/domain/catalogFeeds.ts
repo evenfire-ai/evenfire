@@ -1247,14 +1247,31 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const feed = feeds.get(`agent:${agent}`)
     if (!feed) return
     const existing = findRow(feed, agent, chatId)
+    // The list the user opened it from may be another feed (Latest, the table):
+    // its page observation, with its sequence, is what this row knows of the
+    // server until its own feed's head; the newer observation wins (max-seq),
+    // also over a row the agent feed already shows from the index.
+    const allFeed = feeds.get('all')
+    const listed = allFeed ? findRow(allFeed, agent, chatId) : undefined
+    if (
+      existing &&
+      listed?.serverTitleSeq != null &&
+      (existing.serverTitleSeq === null || existing.serverTitleSeq < listed.serverTitleSeq)
+    ) {
+      replaceRow(feed, {
+        ...existing,
+        serverTitle: listed.serverTitle,
+        serverTitleSeq: listed.serverTitleSeq,
+      })
+    }
     if (!existing) {
       replaceRow(
         feed,
         withUnreadWrite({
           agent,
           chatId,
-          serverTitle: null,
-          serverTitleSeq: null,
+          serverTitle: listed?.serverTitle ?? null,
+          serverTitleSeq: listed?.serverTitleSeq ?? null,
           lastActivityAt: null,
           chainId: null,
           serverActivityAt: null,
