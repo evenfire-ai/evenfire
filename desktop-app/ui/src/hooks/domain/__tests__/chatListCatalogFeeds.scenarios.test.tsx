@@ -284,7 +284,7 @@ describe('local activity in the list', () => {
 })
 
 describe('rows the controller writes', () => {
-  // D-169: the deep link's title is not a source of the chat's title; the row
+  // Only renames write a chat's local title: the deep link's title is not a source of the chat's title; the row
   // shows what the engine knows (no page, no index entry: the placeholder).
   it('S-114: a deep link shows a provisional row at the end of its agent list, without a time', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'listed', T)])
@@ -382,8 +382,8 @@ describe('opening a session keeps its place', () => {
     )
   })
 
-  // D-169: a new chat's title is its index entry's; the list reads it after the
-  // re-read that creating the entry asks for (C19-6), not a local title.
+  // A new chat's title is its index entry's; the list reads it after the
+  // re-read that creating the entry asks for, not a local title.
   it('a new chat shows New Chat before its first message', async () => {
     useRealIndex()
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000003')
@@ -403,10 +403,10 @@ describe('opening a session keeps its place', () => {
     )
   })
 
-  // CE7 (D-169 × the first-send auto-title), closed: the send judges "still New
-  // Chat" on the entry on disk, writes the auto-title there and reads the index
-  // again (C19-6), so the list shows it.
-  it('S-62 (CE7 closed): the auto-title of a new chat shows before any head brings a server title', async () => {
+  // A new chat whose title only lives on disk, against the first-send
+  // auto-title: the send judges "still New Chat" on the entry on disk, writes
+  // the auto-title there and reads the index again, so the list shows it.
+  it('S-62: the auto-title of a new chat shows before any head brings a server title', async () => {
     useRealIndex()
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000002')
     clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-2' })
@@ -505,10 +505,10 @@ describe('rename rollback', () => {
 })
 
 describe('rename rollback writes only a persistable title', () => {
-  // D-169/D-11: the hydration writes the first-turn title to the index when it
+  // The hydration writes the first-turn title to the index when it
   // creates the entry, so the index title IS the first-turn title, and that is
   // the persistable rollback target. The list reads it after the re-read the
-  // hydration asks for (C19-6).
+  // hydration asks for.
   it('rolls an untitled server session back to its index title, which the hydration wrote', async () => {
     useRealIndex()
     clerum.catalogServer.setRows([dbRow(A, 'c1', T, { title: null })])

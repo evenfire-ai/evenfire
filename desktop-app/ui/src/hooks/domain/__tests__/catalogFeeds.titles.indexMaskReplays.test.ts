@@ -42,9 +42,9 @@ const hold: { re: RegExp | null; parked: Array<() => void>; release: () => void 
 }
 
 /**
- * G1-19-r3: replays against the A6 model world (same scheduler as the
- * counterexamples file). Copied from the red-team; after D-176 (the index mask
- * follows the access list and an issue order) r3-1, r3-1b and r3-4 hold, and
+ * Adversarial replays against the title model world (same scheduler as the
+ * counterexamples file). Since the index mask follows the access list and an
+ * issue order, r3-1, r3-1b and r3-4 hold, and
  * r3-3 checks the narrowed N-1 masks.
  */
 function replayScheduler(script: RegExp[] = []): fc.Scheduler {
@@ -105,7 +105,7 @@ async function replay(
 const titleIn = (w: World, feed: 'all' | 'agent:a', chatId: string) =>
   w.h.feeds.visibleRows(feed).find(row => row.chatId === chatId)
 
-describe('G1-19-r3 (model world)', () => {
+describe('index mask replays (model world)', () => {
   /**
    * r3-1 · N-1 · V13 vaciado por E-AN × V3 (máscara) no vaciada × F-5.
    * Rename y rollback con el agente EN la lista (V13 = rollback, sin taint CE8).
@@ -215,7 +215,7 @@ describe('G1-19-r3 (model world)', () => {
     })
   })
 
-  it('r3-1b + failed comeback re-read (G1 r4 col-1): an answer issued before the agent left is not taken (N-1)', async () => {
+  it('r3-1b + failed comeback re-read: an answer issued before the agent left is not taken (N-1)', async () => {
     hold.re = null
     world = await createWorld(
       replayScheduler([
@@ -292,7 +292,7 @@ describe('G1-19-r3 (model world)', () => {
       ]
     )
     const row = titleIn(w, 'agent:a', 'k2')
-    // CE8 is retired (D-176: the mask follows the access list), and N-1 masks are
+    // CE8 is retired (the mask follows the access list), and N-1 masks are
     // per refused title: the oracle sees a later refused title of the key.
     checkAtRest(w)
     // ...while a refused title shows with nothing pending (N-1).

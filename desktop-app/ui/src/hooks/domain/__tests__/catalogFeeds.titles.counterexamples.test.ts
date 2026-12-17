@@ -19,19 +19,19 @@ import {
 } from './__fixtures__/titlesModel'
 
 /**
- * Counterexamples the A6 model run of mini-spec 19 found, shrunk and replayed
+ * Counterexamples the title model run found, shrunk and replayed
  * with a scheduler that follows the shrunk order where it matters. Each test
  * asserts a witness that the path ran, then the invariant.
  *
- * - CE1a/CE1b: closed by the engine's per-chat local title (D-157); regression.
- * - CE2 (#1136), CE4a, CE4b (#1998): out of scope (D-157: A4 Fuera). Skipped;
- *   they fail if run.
- * - CE3: closed: a hydration does not write the local title at all (D-169);
+ * - CE1a/CE1b: closed by the engine's per-chat local title; regression.
+ * - CE2 (#1136), CE4a, CE4b (#1998): accepted known gaps. Skipped; they fail
+ *   if run.
+ * - CE3: closed: a hydration does not write the local title at all;
  *   regression.
- * - CE5: out of scope (D-160). Skipped; it fails if run.
- * - CE6: out of scope (D-167); pinned as closing with the next head that lists
+ * - CE5: accepted known gap. Skipped; it fails if run.
+ * - CE6: accepted known gap; pinned as closing with the next head that lists
  *   the chat (F-11's exit).
- * - CE8: closed by D-176 (the index mask follows the access list); regression.
+ * - CE8: closed by the index mask following the access list; regression.
  */
 
 /**
@@ -96,38 +96,38 @@ async function replay(
 const titleIn = (w: World, feed: 'all' | 'agent:a', chatId: string) =>
   w.h.feeds.visibleRows(feed).find(row => row.chatId === chatId)?.title
 
-describe('A6 counterexamples of mini-spec 19', () => {
-  // CE1a · T-5 · C19-3 (appendNewEntry over an existing row) × stampActivity's copy.
+describe('title model counterexamples', () => {
+  // CE1a · T-5 · local title (appendNewEntry over an existing row) × stampActivity's copy.
   // k2 lies beyond the first page of `all`. The first send stamps it: the agent
   // feed's row takes the entry's title as `localTitle`, while `all` gets a copy
   // of that row as it was before the stamp, without it. With no server title
   // the two feeds resolve D and B.
-  // After D-169 the first send writes no local title: both feeds read the
+  // Since only renames write the local title, the first send writes none: both feeds read the
   // same sources (the index, the page) and agree.
-  it('CE1a (closed, D-157 → D-169): a first send over an existing row titles every feed alike (T-5)', async () => {
+  it('CE1a (closed): a first send over an existing row titles every feed alike (T-5)', async () => {
     const w = await replay(UNTITLED, [new AppendExisting('k2', 3), new IndexRead(0)])
     // Witness: both feeds list k2, and the index read brought its entry.
     expect(titleIn(w, 'agent:a', 'k2')).toBe('New Chat')
     expect(titleIn(w, 'all', 'k2')).toBe(titleIn(w, 'agent:a', 'k2'))
   })
 
-  // CE1b · T-5 · C19-3 (applyTitle) × row 2 of a later page. A title written
+  // CE1b · T-5 · local title (applyTitle) × row 2 of a later page. A title written
   // only here (navigation, auto-title, never in the index) reaches the feeds
   // that hold the row; `all` gets the row later from a tail with no server
   // title and no local title, and shows the placeholder.
-  // After D-169 a navigation writes no title, so there is nothing for a feed
+  // Since only renames write the local title, a navigation writes none, so there is nothing for a feed
   // that lists the row later to miss.
-  it('CE1b (closed, D-157 → D-169): a feed that lists the row later shows what the other shows (T-5)', async () => {
+  it('CE1b (closed): a feed that lists the row later shows what the other shows (T-5)', async () => {
     const w = await replay(UNTITLED, [new NavTitle('k2', 0), new Tail(0)])
     // Witness: `all` got k2 from its tail.
     expect(titleIn(w, 'all', 'k2')).toBeDefined()
     expect(titleIn(w, 'all', 'k2')).toBe(titleIn(w, 'agent:a', 'k2'))
   })
 
-  // CE2 · N-1 (the claim behind D-19-3) · FIX 3. A chat with no server title
+  // CE2 · N-1 · no rollback target. A chat with no server title
   // and no index entry: the refused rename has no title to roll back to, so its
   // title stays the row's `localTitle` and shows by D after the next head.
-  it.skip('CE2 [out of scope, D-157; #1136]: a refused rename with nothing to roll back to keeps showing its title (N-1)', async () => {
+  it.skip('CE2 [known gap, #1136]: a refused rename with nothing to roll back to keeps showing its title (N-1)', async () => {
     const w = await replay(UNTITLED, [new Rename('k1', '4xx', 0), new Head('all', 0)])
     expect(w.model.refused.size).toBe(1)
     const refused = [...w.model.refused][0]
@@ -135,12 +135,12 @@ describe('A6 counterexamples of mini-spec 19', () => {
     expect(titleIn(w, 'agent:a', 'k1')).not.toBe(refused)
   })
 
-  // CE3 · N-1 · C19-3 (hydration writes `localTitle` from its snapshot) × E-RB.
+  // CE3 · N-1 · local title (hydration writes `localTitle` from its snapshot) × E-RB.
   // A rename is waiting for its PATCH; a hydration reads the entry (the rename's
   // title) before the 4xx rolls it back, and writes it as the row's local title
   // after the rollback. With no server title, D shows the refused title. No
-  // outbox lag is involved, so it is not F-1 (A5 accepts the snapshot only there).
-  it('CE3 (closed, D-169): a hydration snapshot taken before a rollback brings the refused title back (N-1)', async () => {
+  // outbox lag is involved, so it is not F-1 (the only case where a stale snapshot is accepted).
+  it('CE3 (closed): a hydration snapshot taken before a rollback brings the refused title back (N-1)', async () => {
     const w = await replay({ ...UNTITLED, k1Index: 'New Chat' }, [
       new Rename('k1', '4xx', 3),
       new Hydrate('k1', false, 0),
@@ -153,12 +153,12 @@ describe('A6 counterexamples of mini-spec 19', () => {
     expect(titleIn(w, 'all', 'k1')).not.toBe(refused)
   })
 
-  // CE4 · N-1 · controller (`handleRenameChatForAgent`), not a C19 change. Two
+  // CE4 · N-1 · controller (`handleRenameChatForAgent`), not the feeds engine. Two
   // renames of one chat start together: both look for a pending entry before
   // awaiting the index, so the second reads the first one's unconfirmed title
   // from disk as its rollback target (the first one's PATCH is already out).
   // Both refused: the rollback shows the first refused title.
-  it.skip('CE4a [out of scope, D-157; #1998]: two renames started together roll back to the first one’s refused title (N-1)', async () => {
+  it.skip('CE4a [known gap, #1998]: two renames started together roll back to the first one’s refused title (N-1)', async () => {
     const w = await replay(
       { ...UNTITLED, k1Index: 'Saved' },
       [new Rename('k1', '4xx', 0), new Rename('k1', '4xx', 0)],
@@ -181,7 +181,7 @@ describe('A6 counterexamples of mini-spec 19', () => {
   // A refused rename leaves the queue before its rollback reaches the disk; a
   // rename started in between finds nothing pending and reads the refused title
   // from the index as its rollback target.
-  it.skip('CE4b [out of scope, D-157; #1998]: a rename started while a rollback is written rolls back to the refused title (N-1)', async () => {
+  it.skip('CE4b [known gap, #1998]: a rename started while a rollback is written rolls back to the refused title (N-1)', async () => {
     const w = await replay(
       { ...UNTITLED, k1Index: 'Saved' },
       [new Rename('k1', '4xx', 4), new Rename('k1', '4xx', 0)],
@@ -203,12 +203,12 @@ describe('A6 counterexamples of mini-spec 19', () => {
     }
   })
 
-  // CE5 · T-5 · C19-5 (settled = the current entry's 200) × the host's order.
+  // CE5 · T-5 · settled renames (settled = the current entry's 200) × the host's order.
   // R1's PATCH is out when R3 replaces it; the host applies R3, then R1, so it
   // ends on R1. R1's late 200 writes nothing (superseded) and R3's 200 settles
   // R3. A row of `all` from a tail issued before the settle shows R3 (G); the
   // agent feed's head after it shows the server's R1 (A).
-  it.skip('CE5 [out of scope, D-160]: two renames applied out of order by the host leave one title per feed (T-5)', async () => {
+  it.skip('CE5 [known gap]: two renames applied out of order by the host leave one title per feed (T-5)', async () => {
     const w = await replay(
       { ...UNTITLED, k2Server: 'S2' },
       [new Rename('k2', '200', 1), new Tail(0), new Rename('k2', '200', 6), new Head('agent:a', 0)],
@@ -233,7 +233,7 @@ describe('A6 counterexamples of mini-spec 19', () => {
   // agent comes back, `all` holds it out of chain until a head lists it; the
   // send moved the session up in the catalog, so the next head does (F-11's
   // exit) and the feeds agree. The divergence before that head is not at rest.
-  it('CE6 [out of scope, D-167]: the head that lists the chat again brings `all` into line (F-11)', async () => {
+  it('CE6 [known gap]: the head that lists the chat again brings `all` into line (F-11)', async () => {
     const w = await replay({ ...UNTITLED, k2Server: 'S2' }, [
       new AccessList(false, 0),
       new AppendExisting('k2', 0),
@@ -248,12 +248,12 @@ describe('A6 counterexamples of mini-spec 19', () => {
     expect(titleIn(w, 'all', 'k2')).toBe('S2')
   })
 
-  // CE8 · N-1 · V13 guard (E-AN) × F-5, closed by D-176. A rename and its 4xx
+  // CE8 · N-1 · V13 guard (E-AN) × F-5, closed by the index mask following the access list. A rename and its 4xx
   // rollback run while the agent is out of the list; a facade read sampled the
   // index between the two disk writes; the re-read when the agent comes back
   // fails. The mask no longer takes or keeps an agent's sample while it is out
   // of the list, so the refused title cannot come back from it.
-  it('CE8 (closed, D-176): a rollback while the agent is out of the list leaves no stale index sample (N-1)', async () => {
+  it('CE8 (closed): a rollback while the agent is out of the list leaves no stale index sample (N-1)', async () => {
     const w = await replay(
       UNTITLED,
       [

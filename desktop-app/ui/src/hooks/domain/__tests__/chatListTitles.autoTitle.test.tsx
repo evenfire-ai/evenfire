@@ -5,7 +5,7 @@ import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 /**
- * The first-send auto-title (G1 r3-4, r3-9): the first send only, judged
+ * The first-send auto-title: the first send only, judged
  * without IPC on the entry it created or on the index as the lists last read
  * it; a re-read that failed is asked for again by the next send.
  */
@@ -47,7 +47,7 @@ async function newChat() {
 }
 
 describe('the first-send auto-title', () => {
-  it('names a new chat on its first send and reads no index for the next one (r3-4a)', async () => {
+  it('names a new chat on its first send and reads no index for the next one', async () => {
     const view = await newChat()
     await act(async () => {
       await view.result.current.handleSendAgentMessage('Plan the quarterly review')
@@ -67,7 +67,7 @@ describe('the first-send auto-title', () => {
     expect(activeTitle(view)).toBe('Plan the quarterly review')
   })
 
-  it('does not name a chat whose entry says New Chat but already has messages (r3-4b)', async () => {
+  it('does not name a chat whose entry says New Chat but already has messages', async () => {
     // An entry that stayed New Chat while it got messages (an earlier session of this chat).
     await clerum.chat.create(A, 'old', {})
     await clerum.chat.upsertMessages(A, 'old', [
@@ -93,7 +93,7 @@ describe('the first-send auto-title', () => {
     expect(await diskTitle('old')).toBe('New Chat')
   })
 
-  it('asks for the re-read again on the next send when the auto-title re-read failed (r3-9)', async () => {
+  it('asks for the re-read again on the next send when the auto-title re-read failed', async () => {
     const view = await newChat()
     const chatId = view.result.current.activeChatId!
     // The auto-title's re-read fails once.
@@ -115,9 +115,9 @@ describe('the first-send auto-title', () => {
     expect(clerum.chat.rename.mock.calls.length).toBe(renamesBefore)
   })
 
-  // G1 r4-3: a rename made before the first send is the user's title; the
+  // A rename made before the first send is the user's title; the
   // auto-title does not replace it on disk.
-  it('does not replace on disk a rename made before the first send (r4-3)', async () => {
+  it('does not replace on disk a rename made before the first send', async () => {
     clerum.rpc.renameSession.mockResolvedValue(undefined)
     const view = await newChat()
     const chatId = view.result.current.activeChatId!

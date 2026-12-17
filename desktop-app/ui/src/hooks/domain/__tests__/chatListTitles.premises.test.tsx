@@ -8,8 +8,8 @@ import { ipcHttpError } from './__fixtures__/ipcErrors'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 /**
- * G0 premises of mini-spec 19 checked on the real controllers (the engine's
- * own premises are in `catalogFeeds.g0.test.ts`).
+ * Behavior of the real controllers that the title work relies on, pinned as
+ * it is (the engine's own premises are in `catalogFeeds.premises.test.ts`).
  */
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -39,10 +39,10 @@ function turnOne(text: string) {
   return [{ number: 1, user_input: text, started_at: new Date(T).toISOString() }]
 }
 
-describe('G0 of mini-spec 19 on the controllers', () => {
-  // G0-22 (F-5): a hydration cut after `createChat`, before its upsert (the
+describe('chat list controller premises', () => {
+  // A hydration cut after `createChat`, before its upsert (the
   // user moved on), asks for no re-read; the next event that asks re-reads.
-  it('G0-22: after a hydration cut before its re-read, the next hydration reads the index again', async () => {
+  it('after a hydration cut before its re-read, the next hydration reads the index again', async () => {
     // `other` is already known to the index; `k` is a server session with no title.
     await clerum.chat.create(A, 'other', {
       title: 'Other',
@@ -95,10 +95,10 @@ describe('G0 of mini-spec 19 on the controllers', () => {
     await waitFor(() => expect(titleOf(view, 'k')).toBe('hello there'))
   })
 
-  // G0-25 (19-86): the only way an entry loses its local messages without
+  // The only way an entry loses its local messages without
   // being deleted is a withdrawn first send; that send has already written its
   // auto-title to the entry, so the entry is not left as 'New Chat'.
-  it('G0-25: a first send the server took but the client gave up on leaves the entry titled', async () => {
+  it('a first send the server took but the client gave up on leaves the entry titled', async () => {
     clerum.rpc.invokeHostMessage.mockRejectedValue(new Error('network down'))
     const view = renderController({ selectedAgent: A, agentNames: [A], navItem: 'chat' })
     await waitFor(() => expect(view.result.current.chatListLoading).toBe(false))
@@ -124,10 +124,10 @@ describe('G0 of mini-spec 19 on the controllers', () => {
     )
   })
 
-  // G0-18 (CE2 on the controller): a refused rename of a chat with no server
+  // CE2 on the controller: a refused rename of a chat with no server
   // title and no index entry has no title to roll back to (FIX 3); the list keeps
-  // showing it. Accepted out of scope (D-157, #1136); this pins that it exists.
-  it('G0-18: CE2 exists on the controller: a refused rename with nothing to roll back to stays shown', async () => {
+  // showing it. Accepted as a known gap (#1136); this pins that it exists.
+  it('CE2 exists on the controller: a refused rename with nothing to roll back to stays shown', async () => {
     clerum.catalogServer.setRows([dbRow(A, 'k', T, { title: null })])
     clerum.rpc.renameSession.mockRejectedValue(
       await ipcHttpError('rpc:renameSession', 400, 'Bad Request', { error: 'invalid title' })

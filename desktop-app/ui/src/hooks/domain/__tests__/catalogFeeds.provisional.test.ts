@@ -3,7 +3,7 @@ import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import type { CatalogFeedKey } from '../catalogFeeds.types'
 import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
-/** A provisional row and the page another feed already has (G1 r3 col-1). */
+/** A provisional row and the page another feed already has. */
 
 const T0 = Date.parse('2026-12-01T12:00:00Z')
 let h: FeedsHarness
@@ -43,7 +43,7 @@ describe('a provisional row opened from another feed', () => {
     expect(rowIn('agent:a', 'k')).toMatchObject({ title: 'Server title', titleSource: 'server' })
   })
 
-  // G1 r4 col-2: the agent feed already shows the chat from the index (its
+  // The agent feed already shows the chat from the index (its
   // provisional view before its first head); the provisional row still takes
   // the newer observation `all` has.
   it('also over a row the agent feed shows from the index before its head', async () => {

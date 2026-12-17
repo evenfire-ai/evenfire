@@ -38,7 +38,7 @@ function loadingIsOwed(key: 'agent:a') {
   return { loading, owed }
 }
 
-describe('an agent feed whose agent left the access list (S-19-5a)', () => {
+describe('an agent feed whose agent left the access list', () => {
   it('is not loading while its agent is out, and loads when the agent comes back', async () => {
     h = await createFeedsHarness({ agents: ['a', 'b'] })
     h.server.setRows([dbRow('a', 'k', T0, { title: 'S' }), dbRow('b', 'm', T0)])
@@ -62,7 +62,7 @@ describe('an agent feed whose agent left the access list (S-19-5a)', () => {
 })
 
 describe('the head loadChatList asks for when it runs out of index reads (E-IF)', () => {
-  it('asked inside a 429 window, it goes out when the window ends (S-19-5d)', async () => {
+  it('asked inside a 429 window, it goes out when the window ends', async () => {
     h = await createFeedsHarness({ agents: ['a'] })
     h.server.setRows([dbRow('a', 'k', T0, { title: 'S' })])
     // The boot head of `all` is rate limited: a 30 s window for every head of the user.
@@ -85,7 +85,7 @@ describe('the head loadChatList asks for when it runs out of index reads (E-IF)'
     expect(h.feeds.catalogFeed('agent:a').rows.map(row => row.chatId)).toEqual(['k'])
   })
 
-  it('answered 429 itself as the feed’s first head, it goes out again after the window (S-19-5e)', async () => {
+  it('answered 429 itself as the feed’s first head, it goes out again after the window', async () => {
     h = await createFeedsHarness({ agents: ['a', 'b'] })
     h.server.setRows([dbRow('a', 'k', T0, { title: 'S' })])
     await h.start([])

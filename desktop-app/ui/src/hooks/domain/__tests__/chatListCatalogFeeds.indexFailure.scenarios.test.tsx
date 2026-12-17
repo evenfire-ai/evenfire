@@ -2,7 +2,7 @@
 /**
  * When `loadChatList` runs out of index reads it asks the selected agent's
  * feed for a head (not forced, no facade), so the list does not stay loading
- * until a later focus (S-19-5b). Driven through the real chat controller; the
+ * until a later focus. Driven through the real chat controller; the
  * catalog pages come from the contract's producer.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -33,7 +33,7 @@ const agentHeads = () =>
   clerum.catalogServer.calls.filter(call => call.query.agent === A && !call.query.cursor).length
 
 describe('loadChatList out of index reads (E-IF)', () => {
-  it('asks the agent feed for one head, so the list leaves loading (S-19-5b)', async () => {
+  it('asks the agent feed for one head, so the list leaves loading', async () => {
     clerum.catalogServer.setRows([
       dbRow(A, 'k', T, { title: 'Server title' }),
       dbRow(B, 'm', T - 1000, { title: 'Other' }),

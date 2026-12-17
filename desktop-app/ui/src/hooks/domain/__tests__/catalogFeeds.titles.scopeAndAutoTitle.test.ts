@@ -19,7 +19,7 @@ import {
 } from './__fixtures__/titlesModel'
 
 /**
- * G1-19-r4 red-team replays (model world, real engine/merge/resolver/renames),
+ * Adversarial replays (model world, real engine/merge/resolver/renames),
  * kept as regression tests. The r4-3 oracle variant now runs the disk
  * invariant (an auto-title never replaces a title this device's rename wrote).
  */
@@ -117,7 +117,7 @@ afterEach(() => {
 const titleIn = (w: World, feed: 'all' | 'agent:a', chatId: string) =>
   w.h.feeds.visibleRows(feed).find(row => row.chatId === chatId)
 
-describe('G1-19-r4 red-team', () => {
+describe('scope changes, facade samples and the first-send auto-title (model world)', () => {
   /**
    * r4-1 · N-1 · E-SC (same user, team switch) while a refused rename rolls back.
    * The new scope's first index read samples the disk with the refused title;
@@ -205,7 +205,7 @@ describe('G1-19-r4 red-team', () => {
   })
 
   /**
-   * r4-2b (iteration 10): since G1 r4-1 the rollback asks for a re-read after
+   * r4-2b: since r4-1 was closed, the rollback asks for a re-read after
    * its write; issued after the facade's and answered while the agent is
    * listed, it raises the floor and drops the facade before the agent leaves,
    * so r4-2 no longer reaches the leave. Here every engine read of the agent
@@ -315,7 +315,7 @@ describe('G1-19-r4 red-team', () => {
   })
 
   /**
-   * r4-3b (iteration 10): after G1 r4-1 a finished rename re-reads the index, so
+   * r4-3b: since r4-1 was closed, a finished rename re-reads the index, so
    * r4-3 needs that re-read to fail for the mask to still say New Chat. The
    * auto-title's own condition (no V13, P or S) is what keeps the rename then.
    */

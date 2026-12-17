@@ -22,7 +22,7 @@ const PLACEHOLDER = 'Chat k'
 
 type Source = 'pending' | 'settled' | 'server' | 'local' | 'placeholder'
 
-/** The table of the resolver, as the spec states it. */
+/** The decision table of the resolver, written out independently of it. */
 function tableTitle(input: {
   serverTitle: string | null
   serverTitleSeq: number | null

@@ -5,7 +5,7 @@ import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFee
 
 /**
  * The index sample the lists read titles from follows the access list like
- * the local titles (C19-10): an agent that leaves takes its sample with it,
+ * the local titles: an agent that leaves takes its sample with it,
  * and no read issued before it left is applied after, even when the read of
  * its comeback fails.
  */

@@ -6,7 +6,7 @@
  * through the real `settleIdle`; store scenarios build the snapshot with the
  * same `settleIdleSnapshot`. Pages come from the contract's producer. Every
  * Host read here carries its reconcile's epoch, so a read of another
- * incarnation (S-18-a5 b) is the one that exercises the epoch check.
+ * incarnation (an idle read of an earlier incarnation of the chat) is the one that exercises the epoch check.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'

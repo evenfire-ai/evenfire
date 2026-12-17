@@ -74,7 +74,7 @@ async function openServerOnlyChat(host: string, serverTitle: string | undefined)
   // Witness: the hydration ran — the chat was created in the index with the
   // catalog's title and activity, and its turn-1 history is the visible
   // transcript.
-  // D-169: with no catalog title the entry is born with the first user turn.
+  // With no catalog title the entry is born with the first user turn.
   expect(clerum.chat.create).toHaveBeenCalledWith(host, CHAT_ID, {
     title: serverTitle ?? FIRST_MESSAGE,
     updatedAt: CATALOG_NOW,
@@ -99,8 +99,8 @@ describe('hydration title of a server-only chat (#1091 A20)', () => {
     expect(latestTitle(controller)).toBe('Server title')
   })
 
-  // The title is on disk (D-169); the list reads it after the re-read the
-  // hydration asks for when it creates the entry (C19-6).
+  // The title is on disk; the list reads it after the re-read the
+  // hydration asks for when it creates the entry.
   it.each(HOSTS)('%s: names an untitled chat after its first message', async host => {
     const controller = await openServerOnlyChat(host, undefined)
 

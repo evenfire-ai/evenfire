@@ -18,11 +18,10 @@ import { rateLimited } from './fakeCatalogServer'
 import { tableTitle } from './titleTable'
 
 /**
- * World of the title model test (A6 of mini-spec 19), shared by the property
- * run and the counterexample replays.
+ * World of the title model test, shared by the property run and the
+ * counterexample replays.
  *
- * A6 of mini-spec 19: the session titles of the chat list against a trivial
- * reference model.
+ * The session titles of the chat list against a trivial reference model.
  *
  * Real parts: the feeds engine, the merge, the resolver, the renames module
  * (`sessionRenames`, the one the controller uses), a `ChatStore` on a temp dir
@@ -35,7 +34,7 @@ import { tableTitle } from './titleTable'
  * local write; per chat, the pending and settled rename by the outcome of each
  * rename, and the index title of the last applied read. At rest it checks
  * T-1…T-5, M-1 and K-1, plus N-1: a refused rename's title is never shown once
- * nothing is pending (the claim behind D-19-3).
+ * nothing is pending.
  */
 
 const AGENT = 'a'
@@ -55,14 +54,14 @@ const placeholder = (chatId: string) => `Chat ${chatId}`
  * masks only those.
  */
 /**
- * CE2 (#1136) and CE4 (#1998) are out of scope (D-157), CE5 too (D-160). R15 is
- * G1 r1-5 (a superseded 200 whose successor dies locally: a C19-5 decision of
- * the spec). CE6 (a row of `all` with no page next to an agent feed that has
- * one) is out of scope too (D-167).
+ * CE2 (#1136), CE4 (#1998) and CE5 are accepted known gaps. R15 is a
+ * superseded 200 whose successor dies locally: accepted, the next head shows
+ * the server's title again. CE6 (a row of `all` with no page next to an agent
+ * feed that has one) is an accepted known gap too.
  */
 export type KnownClass = 'CE2' | 'CE4' | 'CE5' | 'CE6' | 'CE9' | 'R15' | 'F2'
 export const knownClasses = new Set<KnownClass>([
-  // Accepted out of scope by the spec (A4, F-2): always masked.
+  // An accepted known gap (F-2): always masked.
   'F2',
   ...((process.env.TITLES_MODEL_KNOWN ?? 'CE2,CE4,CE5,CE6,CE9,R15')
     .split(',')
@@ -263,7 +262,7 @@ function serverRetitles(w: World, key: Key, title: string) {
 
 /** Classes that exempt a key from T-5 until both feeds publish a later head. */
 const T5_CLASSES: ReadonlySet<string> = new Set(['CE5', 'CE6', 'CE9', 'R15', 'F2'])
-/** Classes that exempt one refused title of a key from N-1 (out of scope, D-157). */
+/** Classes that exempt one refused title of a key from N-1 (accepted known gaps). */
 const N1_CLASSES: ReadonlySet<KnownClass> = new Set<KnownClass>(['CE2', 'CE4'])
 
 function exemptFromT5(w: World, key: Key, label: string) {
@@ -280,8 +279,8 @@ function taint(w: World, key: Key, known: KnownClass) {
 }
 
 /**
- * N-1 looks past only the very title a class accepted out of scope produced
- * (G1 r3-2): another refused title of the same key is still a violation.
+ * N-1 looks past only the very title a class accepted out of scope produced:
+ * another refused title of the same key is still a violation.
  */
 function exemptFromN1(w: World, key: Key, known: KnownClass, title: string) {
   const byTitle = w.model.n1Exempt.get(key) ?? new Map<string, KnownClass>()
@@ -326,7 +325,7 @@ const TARGETS: CatalogFeedKey[] = ['agent:a', 'all']
 /**
  * The engine keeps one local title per chat for every feed: a write reaches a
  * feed that lists the chat only later as well. Only the user's rename and its
- * rollback write it (D-169), while the agent is in the access list, whether
+ * rollback write it, while the agent is in the access list, whether
  * or not its host is held.
  */
 function writeLocal(w: World, key: Key, title: string | null) {
@@ -338,24 +337,24 @@ function applyTitle(w: World, key: Key, title: string) {
   w.h.feeds.applyTitle(AGENT, key, title)
 }
 
-/** E-PV: a navigation's title is not a source (D-169); only the row joins. */
+/** E-PV: a navigation's title is not a source; only the row joins. */
 function upsertProvisional(w: World, key: Key, title: string) {
   const feed: CatalogFeedKey = 'agent:a'
   const listed = present(w, 'all', key) ? w.model.observation.get(cell('all', key)) : undefined
   if (!present(w, feed, key) && !w.held) {
-    // A new provisional row takes `all`'s page observation of the chat (col-1).
+    // A new provisional row takes `all`'s page observation of the chat.
     if (listed) w.model.observation.set(cell(feed, key), { ...listed })
     else w.model.observation.delete(cell(feed, key))
     w.model.seqs.delete(cell(feed, key))
   } else if (present(w, feed, key) && !w.held && listed) {
-    // So does an existing row whose own observation is older or absent (G1 r4 col-2).
+    // So does an existing row whose own observation is older or absent.
     const own = w.model.observation.get(cell(feed, key))
     if (!own || own.seq < listed.seq) w.model.observation.set(cell(feed, key), { ...listed })
   }
   w.h.feeds.upsertProvisionalEntry(AGENT, key, title)
 }
 
-/** A hydration's title is on disk (the index), never a local title (D-169). */
+/** A hydration's title is on disk (the index), never a local title. */
 function upsertHydrated(w: World, key: Key, meta: CatalogLocalEntry) {
   if (!present(w, 'agent:a', key)) w.model.observation.delete(cell('agent:a', key))
   w.h.feeds.upsertHydratedEntry(AGENT, meta, meta.title)
@@ -369,7 +368,7 @@ function stamp(w: World, key: Key) {
   const source = TARGETS.find(feed => present(w, feed, key))
   const sourceObservation = source ? w.model.observation.get(cell(source, key)) : undefined
   // CE6: no feed holds the chat, so every feed gets a row with no page behind it.
-  // CE6 with the agent out of the list; CE9 (iteration 9) with it listed.
+  // CE6 with the agent out of the list; CE9 with it listed.
   if (!source) taint(w, key, w.listed ? 'CE9' : 'CE6')
   for (const feed of TARGETS) {
     if (!present(w, feed, key)) {
@@ -431,7 +430,7 @@ function onPublish(w: World, publication: CatalogPublication) {
 
 /**
  * An index read lands: the mask takes it only if its agent is listed and no
- * read issued after it was applied (the spec's rule; the disk itself is
+ * read issued after it was applied (the engine's rule; the disk itself is
  * checked in `converge`).
  */
 function recordIndex(w: World, index: CatalogLocalIndex, issue: number, scope: number) {
@@ -459,7 +458,7 @@ async function applyLocalTitleOnly(w: World, key: Key, title: string) {
   await w.h.track(w.h.store.renameChat(AGENT, key, title))
   w.lastDiskWriter.set(key, 'rename')
   // The controller asks the current scope to read the index again after any
-  // title write (G1 r4-1); its local title only reaches the scope it began in.
+  // title write, even when the scope changed meanwhile; its local title only reaches the scope it began in.
   w.h.feeds.refreshLocalIndex(AGENT)
   if (w.scope !== scopeAtWrite) return
   applyTitle(w, key, title)
@@ -468,7 +467,7 @@ async function applyLocalTitleOnly(w: World, key: Key, title: string) {
 /**
  * The first-send auto-title (controller): judged on the index as the lists
  * last read it (New Chat, no messages), written to disk, then the index is
- * read again (C19-6). The disk check in `converge` is its oracle.
+ * read again. The disk check in `converge` is its oracle.
  */
 async function autoTitle(w: World, key: Key, title: string) {
   // No send reaches a chat deleted here.
@@ -483,7 +482,7 @@ async function autoTitle(w: World, key: Key, title: string) {
   if (userTitled) return
   count(w, 'ev:auto-title')
   await sched(w, `disk auto-title ${key}=${title}`)
-  // The oracle (G1 r4-3): an auto-title never replaces on disk a title this
+  // The oracle: an auto-title never replaces on disk a title this
   // device's rename (or its rollback) wrote; a rollback back to New Chat
   // leaves no such title.
   const onDisk = (await w.h.track(w.h.store.getIndex(AGENT))).chats.find(c => c.id === key)
@@ -637,7 +636,7 @@ async function rename(w: World, chat: Key, title: string, outcome: RenameOutcome
     // to the rename it replaced while that one is unsettled, then rethrows.
     await sched(w, `disk rename ${chat}=${title} fails`)
     count(w, 'ev:local write failed')
-    // R15 (G1 r1-5): the rename this one replaced was taken by the host, but its
+    // R15: the rename this one replaced was taken by the host, but its
     // 200 came while superseded: nothing pending, nothing settled, host on its title.
     if (replaced?.settled && w.supersededConfirmed.has(chat)) taint(w, chat, 'R15')
     w.renames.restore(key, entry, replaced)
@@ -663,7 +662,7 @@ async function hydrate(w: World, chat: Key, firstTurn: boolean, autoTitle: strin
   const activity = w.h.feeds.serverActivityAt(AGENT, chat) ?? T0
   await sched(w, `hydrate ${chat} loads messages`)
   // A fresh hydration with no catalog title starts the entry with the first
-  // user turn: the auto-title is on disk from the entry's birth (D-169).
+  // user turn: the auto-title is on disk from the entry's birth.
   const entryTitle = catalogTitle || (firstTurn ? autoTitle : '')
   const meta: ChatMetadata = await w.h.track(
     w.h.store.createChat(AGENT, chat, {
@@ -823,8 +822,8 @@ export function checkAtRest(w: World) {
     // T-5: one key, one title, on this device (and in the union, which prefers `all`).
     const all = shown.get('all')!.get(key)
     const own = shown.get('agent:a')!.get(key)
-    // T-5 at full rest of k: out only what the spec accepts, until both feeds
-    // publish a later head (D-33/F-3, F-2, F-11, CE5, R15), the outbox lag
+    // T-5 at full rest of k: out only the accepted known gaps, until both feeds
+    // publish a later head (F-3, F-2, F-11, CE5, R15), the outbox lag
     // (F-1), and a feed of k that owes a head or sits in the 429 window (F-12).
     const accepted = exemptT5(w, key) || outboxLagging(w, key)
     if (all && own && !accepted && !headOwed(w, key)) {
@@ -850,7 +849,7 @@ export async function converge(w: World) {
   advance(w, 61_000)
   await drain(w)
   checkAtRest(w)
-  // I against the disk (G1 r3-3): after a re-read that works, a row whose title
+  // I against the disk: after a re-read that works, a row whose title
   // comes from the index (no pending, settled, server or local title) shows
   // what the disk holds, whatever order the reads landed in.
   w.failNextIndexRead = false
@@ -868,7 +867,7 @@ export async function converge(w: World) {
       }
     }
   }
-  // T-4 on disk (G1 r2-1): the placeholder is never stored as a chat's title,
+  // T-4 on disk: the placeholder is never stored as a chat's title,
   // unless the server itself titled the chat with that text.
   const disk = await w.h.track(w.h.store.getIndex(AGENT))
   for (const key of KEYS) {
@@ -1372,7 +1371,7 @@ export async function createWorld(s: fc.Scheduler, init: Init): Promise<World> {
       return read
         .then(index => w.s.schedule(Promise.resolve(index), `engine index ${agent} answers`))
         .then(index => {
-          // An index read that fails is lost; the next event that asks reads again (C19-6).
+          // An index read that fails is lost; the next event that asks reads again.
           if (agent === AGENT && w.failNextIndexRead) {
             w.failNextIndexRead = false
             count(w, 'ev:index read failed')

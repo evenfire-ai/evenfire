@@ -3,7 +3,7 @@ import type { CatalogLocalIndex } from '../catalogFeeds.types'
 import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
 /**
- * G1-19-r3, engine level. Index reads answer through a parking lot so the
+ * Adversarial replays at the engine level. Index reads answer through a parking lot so the
  * test decides the order in which they land (main does not order a read
  * behind another read: each `chat:getIndex` is its own async handler).
  */
@@ -44,9 +44,9 @@ async function harness(park: () => boolean) {
   await h.start(['all', 'agent:a'])
 }
 
-describe('G1-19-r3 engine', () => {
+describe('index re-reads answered out of order', () => {
   /**
-   * r3-4 · L-1/T-1 · C19-6 × Hr: dos relecturas de un mismo agente que llegan al
+   * r3-4 · L-1/T-1 · one re-read per event that asks × Hr: dos relecturas de un mismo agente que llegan al
    * revés. Primer envío de un chat nuevo: `appendNewEntry` pide la relectura A
    * (muestrea `New Chat`); el autotítulo escribe el disco y pide B (muestrea
    * `Auto`). B llega antes que A: la máscara se queda con `New Chat` en reposo y
@@ -59,7 +59,7 @@ describe('G1-19-r3 engine', () => {
     const meta = await h.track(h.store.createChat('a', 'k', {}))
     h.feeds.appendNewEntry('a', meta)
     await h.io()
-    // The auto-title of the first send: disk, then C19-6.
+    // The auto-title of the first send: disk, then the re-read it asks for.
     await h.track(h.store.renameChat('a', 'k', 'Auto'))
     h.feeds.refreshLocalIndex('a')
     await h.io()

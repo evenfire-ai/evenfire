@@ -6,8 +6,8 @@ import { renderController } from './__fixtures__/controllerHarness'
 import { ipcHttpError } from './__fixtures__/ipcErrors'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
-// G0-26 (F-13): the rollback's local write fails after a refused rename. The same
-// test ran on the base (ed5c3efd5) with the same outcome.
+// The rollback's local write fails after a refused rename: the refused title
+// stays shown and on disk. Known behavior, pinned as it is.
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const A = 'agent-a'
@@ -23,7 +23,7 @@ afterEach(() => {
   uninstallMockClerum()
 })
 
-it('G0-26: the rollback write fails after a refused rename', async () => {
+it('the rollback write fails after a refused rename', async () => {
   // The entry has a title on disk; the server has none (Sv null).
   await clerum.chat.create(A, 'k', { title: 'Saved', updatedAt: new Date(T).toISOString() })
   clerum.catalogServer.setRows([dbRow(A, 'k', T, { title: null })])
@@ -36,7 +36,7 @@ it('G0-26: the rollback write fails after a refused rename', async () => {
     .mockImplementationOnce(() => Promise.reject(new Error('disk write failed'))) // the rollback's
   const view = renderController({ selectedAgent: A, agentNames: [A] })
   const title = () => view.result.current.chatList.find(chat => chat.id === 'k')?.title
-  // The row is listed (the base shows the placeholder here: M1, which spec 19 fixes).
+  // The row is listed.
   await waitFor(() => expect(title()).toBeDefined())
   const before = title()
 
@@ -49,9 +49,11 @@ it('G0-26: the rollback write fails after a refused rename', async () => {
 
   const disk = (await clerum.readIndex(A)).chats.find(chat => chat.id === 'k')?.title
   const writes = clerum.chat.rename.mock.calls.map(call => call[2])
-  process.stdout.write(`G0-26 ${JSON.stringify({ before, shown: title(), disk, writes })}\n`)
+  process.stdout.write(
+    `rollback-write-failure ${JSON.stringify({ before, shown: title(), disk, writes })}\n`
+  )
   // Witness: both local writes were attempted (the rename's, then the rollback's).
   expect(writes).toEqual(['Refused', 'Saved'])
-  // F-13: the refused title stays shown and on disk.
+  // The refused title stays shown and on disk.
   expect({ shown: title(), disk }).toEqual({ shown: 'Refused', disk: 'Refused' })
 })

@@ -5,7 +5,7 @@ import { type ApprovalDecisionTarget, decideApproval } from '../approvalDecision
 import { createSessionFsmStore, seedCatalogSnapshots } from '../sessionFsm'
 
 /**
- * S-169f (A3-187): the request a catalog page named for a connect is decided
+ * S-169f: the request a catalog page named for a connect is decided
  * only by that connect's completion. The store is the real one, seeded by a
  * page the contract encodes and parses; only the approval RPC is faked.
  */

@@ -5,8 +5,8 @@ import type { CatalogFeedKey } from '../catalogFeeds.types'
 import { type FeedsHarness, SCOPE, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
 /**
- * The engine keeps one local title per chat for every feed (mini-spec 19,
- * D-157): when it is written and when it goes.
+ * The engine keeps one local title per chat for every feed: when it is
+ * written and when it goes.
  */
 
 const T0 = Date.parse('2026-12-01T12:00:00Z')

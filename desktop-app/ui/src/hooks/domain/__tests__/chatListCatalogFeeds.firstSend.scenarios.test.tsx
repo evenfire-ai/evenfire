@@ -248,7 +248,7 @@ describe('a chat the server took a turn of (S-F1)', () => {
 /** The identity the controller harness signs in with, as main's store is bound to it. */
 const HOOK_SCOPE = { environmentKey: 'env-test', userId: 'unknown-user', teamId: 'team-1' }
 
-describe('a chat answered at once, without a task, that the catalog listed (A3-214)', () => {
+describe('a chat answered at once, without a task, that the catalog listed', () => {
   it('S-16-2i: hidden on another device after a restart, it leaves the lists', async () => {
     clerum.bindAuthority(HOOK_SCOPE)
     const first = await mounted()
