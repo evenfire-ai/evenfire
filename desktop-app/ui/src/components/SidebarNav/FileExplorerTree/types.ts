@@ -17,6 +17,7 @@ export interface FileExplorerTreeProps {
   onOpenFolder: (gfsUri: string) => void
   /** Single-click / Enter on a previewable file → open (or focus) its preview tab. */
   onOpenPreview: (preview: GfsPreviewResource) => void
+  onEdit?: (resource: GfsBrowserChild) => void
   /** Transient success/error feedback for the download fallback. */
   pushToast: (message: string, tone: Tone) => void
   /**

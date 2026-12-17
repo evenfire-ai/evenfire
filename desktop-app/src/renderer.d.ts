@@ -1,5 +1,17 @@
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
 import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from './gfs/editorAuthority.js'
+import type {
+  EditorPreviewResolveResult,
+  EditorReadResult,
+  EditorResolveResult,
+  EditorSaveResult,
+} from './gfs/editorOutcome.js'
+import type {
   PluginAuditEntryView,
   PluginConsentRequest,
   PluginGrantView,
@@ -146,6 +158,13 @@ declare global {
         switch: (teamId: string) => Promise<SessionState>
       }
       gfs: {
+        editorSave: (input: EditorSaveInput) => Promise<EditorSaveResult>
+        editorResolve: (input: EditorCandidateInput) => Promise<EditorResolveResult>
+        editorRead: (input: EditorReadInput) => Promise<EditorReadResult>
+        resolveWithEditorEvidence: (
+          uri: string,
+          workspace: EditorWorkspaceFence
+        ) => Promise<EditorPreviewResolveResult>
         getUserNavigationGeneration?: () => number | null
         advanceUserNavigationGeneration?: () => number | null
         copyDeepLink?: (uri: string) => Promise<{ url: string }>
@@ -793,6 +812,8 @@ declare global {
         minimize: () => Promise<void>
         toggleMaximize: () => Promise<void>
         close: () => Promise<void>
+        showEditorClosePrompt: (promptId: string) => Promise<{ kind: 'resolve' | 'cancelled' }>
+        cancelEditorClosePrompt: (promptId: string) => Promise<boolean>
         onVisibilityChange: (
           callback: (state: { visible: boolean; focused: boolean }) => void
         ) => () => void

@@ -123,9 +123,10 @@ function ReadViewsSkeleton() {
  * `onSettled`, with the callback of the render where Save was pressed. While
  * the tab is mounted, shows that agent and still shows the section that ran
  * the save, a saved answer seeds the tools group of the display state it shows
- * now, and the tab shows the success toast; the section shows every other
- * outcome. Otherwise the save writes nothing to the tab and reports through
- * the root toast, naming the agent. That includes
+ * now, and the tab shows the success toast; the section shows the answer's
+ * approval warnings, and every other outcome. Otherwise the save writes
+ * nothing to the tab and reports through the root toast, naming the agent,
+ * with those warnings' sentences. That includes
  * a save whose section the tab dropped meanwhile (a kept page whose next
  * agent's first load failed): a section shown again is a new one, which knows
  * nothing of the save. Every save that ends fires the Host-changed notice,
@@ -303,7 +304,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           }
           showToast(TOOLS_SAVED_TOAST, { tone: 'success' })
         }
-        // The section that ran the save shows every other outcome itself.
+        // The section that ran the save shows every other outcome itself, and
+        // a saved answer's approval warnings.
       } catch (error) {
         // Showing the outcome threw, a bug (a root-toast listener that
         // throws, say). It is reported with

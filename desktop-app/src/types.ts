@@ -6,6 +6,7 @@ import type {
 } from '@clerum/session-catalog-contract'
 // Type-only cycle, erased at compile time: browserSignInModel.ts imports its types from here.
 import type { DesktopLoginRefusalReason } from './browserSignInModel.js'
+import type { EditorServiceBinding } from './gfs/editorAuthority.js'
 import type { ImageInputDecision } from './imageInputDecision'
 
 export type Role = 'admin' | 'inviter' | 'member'
@@ -743,6 +744,9 @@ export type SessionState = {
   me: SessionMe | null
   /** Main-process authentication epoch captured with this identity snapshot. */
   sessionGeneration?: number
+  /** The authenticated lifetime and service fence for editor work. */
+  sandboxUiSessionEpoch?: number
+  editorService?: EditorServiceBinding | null
 }
 
 /** Why a browser sign-in ended as `failed`, when main knows. */

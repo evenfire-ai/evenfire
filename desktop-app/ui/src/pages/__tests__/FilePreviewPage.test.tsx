@@ -1212,6 +1212,59 @@ describe('FilePreviewPage', () => {
     titlebarLeadingRoot.remove()
   })
 
+  it('ignores a refresh rejection that settles after the same-authority access key changes', async () => {
+    const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
+    const deniedMessage = await resolveDeniedMessage(uri)
+    let rejectRefresh: ((error: Error) => void) | null = null
+    let resolveCount = 0
+    const controllerState = controller('active')
+    const pushToast = vi.fn()
+    hookMock.useGfsBrowserController.mockReturnValue(controllerState)
+    stubGfs({
+      downloadPreview: async () => ({ bytes: new Uint8Array([1, 2, 3]).buffer }),
+      resolve: async () => {
+        resolveCount += 1
+        if (resolveCount === 1) return await resolvePreviewResource(uri)
+        return await new Promise<unknown>((_resolve, reject) => {
+          rejectRefresh = reject
+        })
+      },
+    })
+    const titlebarLeadingRoot = document.createElement('div')
+    document.body.appendChild(titlebarLeadingRoot)
+    const page = (accessState: 'active' | 'revoked') => {
+      controllerState.accessState = accessState
+      hookMock.useGfsBrowserController.mockReturnValue(controllerState)
+      return (
+        <FilePreviewPage
+          gfsUri={uri}
+          fileName="secret.png"
+          fileKind="image"
+          mimeType="image/png"
+          byteLength={3}
+          pushToast={pushToast}
+          titlebarLeadingTarget={titlebarLeadingRoot}
+        />
+      )
+    }
+    const view = render(page('active'))
+
+    expect(await screen.findByAltText('Preview of secret.png')).toBeTruthy()
+    fireEvent.click(within(titlebarLeadingRoot).getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(resolveCount).toBe(2))
+
+    view.rerender(page('revoked'))
+    await screen.findByRole('heading', { name: 'File unavailable', level: 3 })
+    await act(async () => rejectRefresh!(new Error(deniedMessage)))
+
+    view.rerender(page('active'))
+    expect(await screen.findByAltText('Preview of secret.png')).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'File unavailable', level: 3 })).toBeNull()
+    expect(pushToast).not.toHaveBeenCalled()
+    view.unmount()
+    titlebarLeadingRoot.remove()
+  })
+
   it('omits Refresh while the preview is unavailable', () => {
     hookMock.useGfsBrowserController.mockReturnValue(controller())
     const titlebarLeadingRoot = document.createElement('div')

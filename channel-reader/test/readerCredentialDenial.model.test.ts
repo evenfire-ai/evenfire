@@ -62,12 +62,14 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-type Outcome = 'swap' | 'skip' | 'error' | 'none-readable' | 'connect-failed'
+type Outcome = 'swap' | 'equal-plan' | 'skip' | 'error' | 'none-readable' | 'connect-failed'
 
 type ReaderPrivate = {
   channels: CommunicationChannelCRD[]
   needsRestart: boolean
   adapterSwapComplete: boolean
+  appliedAdapterPlan: unknown
+  adapterRebuild: Promise<void> | null
   adapters: Map<string, FakeAdapter>
   adapterKeysByCommunicationChannel: Map<string, string>
   adapterKeysByRuntimeChannel: Map<string, string>
@@ -89,12 +91,20 @@ type PassStart = {
   connects: number
   disconnects: number
   busyJobs: number
+  /** Every adapter could send when the pass began; no client is lost during a pass. */
+  usable: boolean
 }
+
+/** What the adapters were connected with, by CC name; null after a swap that failed. */
+type AppliedConnections = string | null
 
 type ExpectedPass = {
   outcome: Outcome
   running: CommunicationChannelCRD[]
   swapComplete: boolean
+  connections: AppliedConnections
+  /** Telegram token of each CC of the set whose Secret was granted, by CC name. */
+  tokens: Map<string, string>
   denied: CommunicationChannelCRD[]
   answers: Map<string, SecretAnswer | undefined>
   failedSecret?: string
@@ -115,6 +125,10 @@ type Witness = {
   deniedRetries: number
   busyWithSwap: number
   busyWithSkipOrThrow: number
+  equalPlans: number
+  droppedChats: number
+  lostClientSwaps: number
+  newTokenSwaps: number
 }
 
 function newWitness(): Witness {
@@ -133,6 +147,10 @@ function newWitness(): Witness {
     deniedRetries: 0,
     busyWithSwap: 0,
     busyWithSkipOrThrow: 0,
+    equalPlans: 0,
+    droppedChats: 0,
+    lostClientSwaps: 0,
+    newTokenSwaps: 0,
   }
 }
 
@@ -144,6 +162,8 @@ const retryable = (channel: CommunicationChannelCRD) => !namesForeignSecret(chan
 const byName = (a: CommunicationChannelCRD, b: CommunicationChannelCRD) =>
   a.name.localeCompare(b.name, 'en')
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+const chatsOf = (channel: CommunicationChannelCRD) =>
+  (channel.spec.telegram ?? []).map(group => group.channelId)
 
 /** The channel set as the reader compares it: keys and whole objects, sorted by key. */
 function fingerprint(channels: CommunicationChannelCRD[]): string {
@@ -171,16 +191,22 @@ function leftOrChanged(
  * denied CCs are excluded. When every credentialed CC is denied, `start` fails and
  * `restart` keeps the running set unless a running CC left the view or
  * changed its spec. A `restart` whose effective set equals the running set
- * after a completed swap keeps the adapters; otherwise the set is swapped and
- * one Telegram adapter is connected per granted CC, by name, until a connect
- * fails.
+ * after a completed swap keeps the adapters. So does one whose effective set
+ * needs the connections the adapters have, while every adapter can send; it
+ * applies the new set to them. Otherwise the set is swapped and one Telegram
+ * adapter is connected per granted CC, by name, until a connect fails.
  */
 function expectedPass(
   kind: PassStart['kind'],
   view: CommunicationChannelCRD[],
-  reads: Array<{ secret: string; answer: SecretAnswer | undefined }>,
+  reads: Array<{ secret: string; answer: SecretAnswer | undefined; token: string }>,
   connects: Array<{ token: string; ok: boolean }>,
-  previous: { running: CommunicationChannelCRD[]; swapComplete: boolean }
+  previous: {
+    running: CommunicationChannelCRD[]
+    swapComplete: boolean
+    connections: AppliedConnections
+  },
+  usable: boolean
 ): ExpectedPass {
   const credentialed = view.filter(channel => Boolean(secretOf(channel)))
   const reading = credentialed.filter(channel => !namesForeignSecret(channel))
@@ -190,7 +216,7 @@ function expectedPass(
     expect(read.secret).toBe(secretOf(reading[index]!))
     answers.set(reading[index]!.name, read.answer)
   })
-  const kept = { running: previous.running, swapComplete: previous.swapComplete }
+  const kept = { ...previous, tokens: new Map<string, string>() }
 
   const failedRead = reads.findIndex(read => read.answer === 500 || read.answer === 401)
   if (failedRead >= 0) {
@@ -224,10 +250,32 @@ function expectedPass(
     return { outcome: 'skip', ...kept, denied, answers }
   }
 
-  const tokens = effective
-    .filter(channel => answers.get(channel.name) === 'granted')
-    .sort(byName)
-    .map(channel => tokenOf(secretOf(channel)!))
+  const tokenBySecret = new Map(reads.map(read => [read.secret, read.token]))
+  const tokensByName = new Map(
+    effective
+      .filter(channel => answers.get(channel.name) === 'granted')
+      .sort(byName)
+      .map(channel => [channel.name, tokenBySecret.get(secretOf(channel)!)!] as const)
+  )
+  const tokens = [...tokensByName.values()]
+  const connections = JSON.stringify([...tokensByName])
+  if (
+    kind === 'restart' &&
+    previous.swapComplete &&
+    previous.connections === connections &&
+    usable
+  ) {
+    expect(connects).toHaveLength(0)
+    return {
+      outcome: 'equal-plan',
+      running: effective,
+      swapComplete: true,
+      connections,
+      tokens: tokensByName,
+      denied,
+      answers,
+    }
+  }
   expect(connects.map(connect => connect.token)).toEqual(tokens.slice(0, connects.length))
   const failedConnect = connects.findIndex(connect => !connect.ok)
   // `start` never clears the swap flag; `restart` clears it before the teardown.
@@ -237,6 +285,8 @@ function expectedPass(
       outcome: 'connect-failed',
       running: effective,
       swapComplete: kind === 'start' ? previous.swapComplete : false,
+      connections: null,
+      tokens: tokensByName,
       denied,
       answers,
     }
@@ -246,9 +296,27 @@ function expectedPass(
     outcome: 'swap',
     running: effective,
     swapComplete: kind === 'start' ? previous.swapComplete : true,
+    connections,
+    tokens: tokensByName,
     denied,
     answers,
   }
+}
+
+/** The route maps of a set: each CC with a token, and each of its chats, to the CC's own adapter. */
+function expectedRoutes(
+  running: CommunicationChannelCRD[],
+  tokens: ReadonlyMap<string, string>
+): string {
+  const bound = running.filter(channel => tokens.has(channel.name))
+  return JSON.stringify([
+    ...bound.map(channel => [`telegram:${key(channel)}`, `telegram:${key(channel)}`]).sort(),
+    ...bound
+      .flatMap(channel =>
+        chatsOf(channel).map(chat => [`telegram:${chat}`, `telegram:${key(channel)}`])
+      )
+      .sort(),
+  ])
 }
 
 class World {
@@ -257,7 +325,13 @@ class World {
   pending: Promise<void> | undefined
   ended = false
   open: PassStart | undefined
-  ref = { running: [] as CommunicationChannelCRD[], swapComplete: true }
+  ref = {
+    running: [] as CommunicationChannelCRD[],
+    swapComplete: true,
+    connections: null as AppliedConnections,
+  }
+  /** The route maps after the last pass that applied a set; undefined after one that failed. */
+  routesAtRest: string | undefined
   last: { outcome: Outcome; denied: string[]; fires: number; retryDenied: boolean } | undefined
   /** When the loop may run the next pass, `firesAtEnd` being the CC events the last pass ended with. */
   retry = { needed: false, delayMs: 0, notBefore: 0, firesAtEnd: 0 }
@@ -317,6 +391,14 @@ class World {
         state.events.push('drain:end')
       }
     }
+    let rebuild: Promise<void> | null = null
+    Object.defineProperty(internal, 'adapterRebuild', {
+      get: () => rebuild,
+      set: (value: Promise<void> | null) => {
+        rebuild = value
+        if (value) state.events.push('rebuild')
+      },
+    })
     const realSchedule = internal.scheduleDeniedRetry.bind(reader)
     internal.scheduleDeniedRetry = () => {
       realSchedule()
@@ -412,6 +494,7 @@ class World {
       connects: connectCalls(),
       disconnects: disconnectCalls(),
       busyJobs: this.busyJobs,
+      usable: [...internal.adapters.values()].every(adapter => adapter.canDeliver()),
     }
   }
 
@@ -433,7 +516,7 @@ class World {
     expect(view, 'the pass read a view').toBeDefined()
     const reads = state.readLog.slice(pass.readIndex)
     const connects = state.connectLog.slice(pass.connectIndex)
-    const expected = expectedPass(pass.kind, view!, reads, connects, this.ref)
+    const expected = expectedPass(pass.kind, view!, reads, connects, this.ref, pass.usable)
     this.witness.secretReads += reads.length
     if (expected.denied.length > 0) this.witness.denials += 1
     if (expected.denied.some(namesForeignSecret)) this.witness.foreignDenials += 1
@@ -448,7 +531,7 @@ class World {
     if (expected.outcome === 'connect-failed') this.witness.connectFailures += 1
 
     // The pass resolves or rejects as the model says, with the model's error.
-    if (expected.outcome === 'swap' || expected.outcome === 'skip') {
+    if (['swap', 'equal-plan', 'skip'].includes(expected.outcome)) {
       expect(result).toEqual({ ok: true })
     } else {
       expect(result.ok).toBe(false)
@@ -482,7 +565,15 @@ class World {
     if (pass.kind === 'restart') {
       if (pass.busyJobs > 0 && tearsDown) this.witness.busyWithSwap += 1
       if (pass.busyJobs > 0 && !tearsDown) this.witness.busyWithSkipOrThrow += 1
-      if (expected.outcome === 'swap') this.witness.swaps += 1
+      if (expected.outcome === 'swap') {
+        this.witness.swaps += 1
+        const names = (connections: AppliedConnections) =>
+          connections && (JSON.parse(connections) as string[][]).map(([name]) => name).join()
+        const sameNames = names(this.ref.connections) === names(expected.connections)
+        if (this.ref.connections === expected.connections) this.witness.lostClientSwaps += 1
+        else if (sameNames) this.witness.newTokenSwaps += 1
+      }
+      if (expected.outcome === 'equal-plan') this.witness.equalPlans += 1
     }
 
     // A drain happens only in a pass that tears down, before the teardown, and
@@ -494,6 +585,7 @@ class World {
       const shutdown = segment.indexOf('shutdown')
       expect(drainStart).toBeLessThan(drainEnd)
       expect(drainEnd).toBeLessThan(shutdown)
+      expect(segment.filter(event => event === 'rebuild')).toHaveLength(1)
       segment.forEach((event, index) => {
         if (event.startsWith('disconnect:')) expect(index).toBeGreaterThan(shutdown)
       })
@@ -501,12 +593,20 @@ class World {
       expect(
         segment.filter(
           event =>
-            event.startsWith('drain:') || event === 'shutdown' || event.startsWith('disconnect:')
+            event.startsWith('drain:') ||
+            event === 'rebuild' ||
+            event === 'shutdown' ||
+            event.startsWith('disconnect:')
         )
       ).toEqual([])
     }
 
-    this.ref = { running: expected.running, swapComplete: expected.swapComplete }
+    this.ref = {
+      running: expected.running,
+      swapComplete: expected.swapComplete,
+      connections: expected.connections,
+    }
+    expect(internal.appliedAdapterPlan === null).toBe(this.ref.connections === null)
     expect(JSON.stringify(internal.channels)).toBe(JSON.stringify(this.ref.running))
     expect(internal.adapterSwapComplete).toBe(this.ref.swapComplete)
 
@@ -553,21 +653,38 @@ class World {
       ]) {
         expect(setNames.has(adapterKey.replace('telegram:channels/', ''))).toBe(true)
       }
+      const setChats = new Set(internal.channels.flatMap(chatsOf))
       for (const runtimeKey of internal.adapterKeysByRuntimeChannel.keys()) {
-        expect(setNames.has(runtimeKey.replace('telegram:chat-', ''))).toBe(true)
+        expect(setChats.has(runtimeKey.replace('telegram:', ''))).toBe(true)
       }
-      if (expected.outcome === 'swap') {
-        const granted = internal.channels
-          .filter(channel => expected.answers.get(channel.name) === 'granted')
-          .sort(byName)
+      if (expected.outcome !== 'connect-failed') {
         expect([...internal.adapters.keys()].sort()).toEqual(
-          granted.map(channel => `telegram:${key(channel)}`).sort()
+          [...expected.tokens.keys()].map(name => `telegram:channels/${name}`).sort()
         )
-        for (const channel of granted) {
-          expect(
-            internal.adapters.get(`telegram:${key(channel)}`)?.credentials?.telegramBotToken
-          ).toBe(tokenOf(secretOf(channel)!))
+        for (const [name, token] of expected.tokens) {
+          const adapter = internal.adapters.get(`telegram:channels/${name}`)
+          expect(adapter?.credentials?.telegramBotToken).toBe(token)
         }
+        this.routesAtRest = expectedRoutes(internal.channels, expected.tokens)
+        expect(this.routes()).toBe(this.routesAtRest)
+      } else {
+        this.routesAtRest = undefined
+      }
+      if (expected.outcome === 'equal-plan') {
+        // The same adapters serve the new set: no connect, no disconnect.
+        const before = new Map(pass.adapters)
+        expect(internal.adapters.size).toBe(before.size)
+        for (const [adapterKey, adapter] of internal.adapters) {
+          expect(adapter).toBe(before.get(adapterKey))
+          this.witness.droppedChats += adapter.dropChats.mock.calls.length
+          adapter.dropChats.mockClear()
+        }
+        expect(connectCalls()).toBe(pass.connects)
+        expect(disconnectCalls()).toBe(pass.disconnects)
+      }
+      // No adapter holds a chat that no CC of the set lists.
+      for (const adapter of internal.adapters.values()) {
+        expect([...adapter.chats].filter(chat => !setChats.has(chat))).toEqual([])
       }
     }
 
@@ -594,7 +711,8 @@ class World {
     if (this.ended || this.pending || this.open || !this.last) return
     if (state.fires !== this.last.fires) return
     const internal = this.priv()
-    if (this.last.outcome === 'swap' || this.last.outcome === 'skip') {
+    if (['swap', 'equal-plan', 'skip'].includes(this.last.outcome)) {
+      expect(this.routes()).toBe(this.routesAtRest)
       const denied = new Set(this.last.denied)
       expect(JSON.stringify(internal.channels)).toBe(
         JSON.stringify(state.view.filter(channel => !denied.has(channel.name)))
@@ -681,7 +799,9 @@ class World {
     const name = `cc${this.nextId}`
     const secret = credentialed ? ownSecret(name) : undefined
     if (secret) state.secrets.set(secret, answer)
-    return telegramChannel(name, secret)
+    const channel = telegramChannel(name, secret)
+    // Every other CC starts with two chats, so a removed chat is a common event.
+    return this.nextId % 2 === 0 ? channel : this.addChat(channel)
   }
 
   pickChannel(pick: number): CommunicationChannelCRD | undefined {
@@ -709,6 +829,33 @@ class World {
       userIds: [`2${this.nextEdit}`],
     }))
     return next
+  }
+
+  addChat(target: CommunicationChannelCRD): CommunicationChannelCRD {
+    this.nextEdit += 1
+    const next = clone(target)
+    const first = next.spec.telegram![0]!
+    next.spec.telegram!.push({ ...first, channelId: `${first.channelId}-x${this.nextEdit}` })
+    return next
+  }
+
+  /** Removes the last chat of a CC that has more than one; a CC keeps at least one. */
+  removeChat(index: number): void {
+    const targets = state.view.filter(channel => channel.spec.telegram!.length > 1)
+    if (targets.length === 0) return
+    const target = targets[index % targets.length]!
+    const next = clone(target)
+    next.spec.telegram!.pop()
+    this.replace(target, next)
+  }
+
+  /** The client of one connected adapter fails, outside a pass, and a CC changes after it. */
+  loseClient(index: number): void {
+    const adapters = [...this.priv().adapters.values()]
+    const target = this.pickChannel(index)
+    if (this.open || adapters.length === 0 || !target) return
+    adapters[index % adapters.length]!.loseClient()
+    this.replace(target, this.edit(target))
   }
 
   /** Points a CC at a foreign Secret, or back at its own when it already names a foreign one. */
@@ -811,6 +958,40 @@ function commandArbitrary(drainModel: boolean): fc.Arbitrary<Command> {
       ),
     },
     {
+      weight: 2,
+      arbitrary: pick.map(index =>
+        command(`AddChat(${index})`, world => {
+          const target = world.pickChannel(index)
+          if (target) world.replace(target, world.addChat(target))
+        })
+      ),
+    },
+    {
+      weight: 3,
+      arbitrary: pick.map(index =>
+        command(`RemoveChat(${index})`, world => world.removeChat(index))
+      ),
+    },
+    {
+      weight: 2,
+      arbitrary: pick.map(index =>
+        command(`NewToken(${index})`, world => {
+          // The operator saves new credentials together with a change of the CC.
+          const target = world.pickChannel(index)
+          const secret = target && secretOf(target)
+          if (!secret) return
+          state.credentialVersions.set(secret, (state.credentialVersions.get(secret) ?? 0) + 1)
+          world.replace(target, world.edit(target))
+        })
+      ),
+    },
+    {
+      weight: 3,
+      arbitrary: pick.map(index =>
+        command(`LoseClient(${index})`, world => world.loseClient(index))
+      ),
+    },
+    {
       weight: 1,
       arbitrary: fc.tuple(pick, answer).map(([index, value]) =>
         command(`RenameSecretRef(${index}, ${value})`, world => {
@@ -898,7 +1079,7 @@ async function runModel(drainModel: boolean, numRuns: number): Promise<Witness> 
 
 describe('reader credential denial model', () => {
   it('the reader set converges at rest', async () => {
-    const witness = await runModel(false, 300)
+    const witness = await runModel(false, 800)
     expect(witness.commands).toBeGreaterThan(0)
     expect(witness.secretReads).toBeGreaterThan(0)
     expect(witness.swaps).toBeGreaterThan(0)
@@ -911,6 +1092,10 @@ describe('reader credential denial model', () => {
     expect(witness.connectFailures).toBeGreaterThan(0)
     expect(witness.delayedCycles).toBeGreaterThan(0)
     expect(witness.deniedRetries).toBeGreaterThan(0)
+    expect(witness.equalPlans).toBeGreaterThan(0)
+    expect(witness.droppedChats).toBeGreaterThan(0)
+    expect(witness.lostClientSwaps).toBeGreaterThan(0)
+    expect(witness.newTokenSwaps).toBeGreaterThan(0)
   }, 120_000)
 
   it('the drain guards only a teardown', async () => {

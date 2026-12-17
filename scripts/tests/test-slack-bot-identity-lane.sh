@@ -35,10 +35,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47 S49
-# S50 S53 S54); the other checks always run. An unknown name is refused, so a
-# mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 '
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43
+# S44 S45 S46 S47 S49 S50 S53 S54 S55); the other checks always run. An unknown name
+# is refused, so a mistyped selection cannot pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -371,7 +371,7 @@ done
 # ---------------------------------------------------------------------------
 # Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
 # settle wait's bound (S41), the log wait and the verdict (S43, S44), a failed
-# setup step (S45), channel-reader's redirect to the fake provider (S46 a
+# setup step (S45, S55), channel-reader's redirect to the fake provider (S46 a
 # leftover key, S47 the setup and cleanup order, S49 an adapter that does not
 # connect, S50 a key that cannot be removed), the email link and the lane
 # channels' access (S53) and the control-postgres preconditions, the fixture
@@ -490,6 +490,14 @@ secs_at_least() { [ "$CASE_SECS" -ge "$1" ]; }
 # count_is <n> <file> <exact line>
 count_is() { [ "$(grep -Fxc -- "$3" "$2" || true)" -eq "$1" ]; }
 count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
+# starts_equal_dones <command line>: every call of it that logged `start` also
+# logged `done`, and at least one did.
+starts_equal_dones() {
+  local starts dones
+  starts="$(grep -Fxc -- "start $1" "$CALLS" || true)"
+  dones="$(grep -Fxc -- "done $1" "$CALLS" || true)"
+  [ "$starts" -gt 0 ] && [ "$starts" -eq "$dones" ]
+}
 # prefix_count_is <n> <file> <prefix>: lines that start with the prefix.
 prefix_count() { P="$2" awk 'index($0, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$1"; }
 prefix_count_is() { [ "$(prefix_count "$2" "$3")" -eq "$1" ]; }
@@ -623,7 +631,8 @@ unset_done_before_root_read() {
 
 # stub_direct <name> <state json> <stdin file> <kubectl args...>
 # Runs the stateful stub once, without the lane, so the stub's own answers can
-# be checked against kubectl's, in mode DIRECT_MODE (default A). Sets CASE,
+# be checked against kubectl's, in mode DIRECT_MODE (default A), with the action
+# lines in DIRECT_ACTIONS (default none). Sets CASE,
 # CASE_RC, CASE_LABEL and CALLS; the stub's stderr is "$CASE/err.txt".
 stub_direct() {
   local name="$1" state="$2" input="$3"
@@ -631,7 +640,7 @@ stub_direct() {
   CASE="$WORK/cases/stub-$name"
   mkdir "$CASE" "$CASE/stub"
   printf '%s\n' "$state" >"$CASE/stub/state.json"
-  : >"$CASE/stub/actions"
+  printf '%s' "${DIRECT_ACTIONS:-}" >"$CASE/stub/actions"
   CASE_RC=0
   env -i HOME="$HOME" PATH="$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" SLACK_LANE_STUB_TABLE="$PROBE_TABLE" \
     SLACK_LANE_STUB_MODE="${DIRECT_MODE:-A}" SLACK_LANE_STUB_IMAGE="$fake_image" "$WORK/sbin/kubectl" --context "$CONTEXT" "$@" \
@@ -695,6 +704,33 @@ check 'NotFound names the CRD resource' has "$CASE/err.txt" \
   'Error from server (NotFound): communicationchannels.clerum.io "lane-slack-a" not found'
 check 'witness: the call ran to its end' count_is 1 "$CALLS" 'done -n channels get communicationchannel lane-slack-a'
 stub_direct_end
+
+# S39i: a malformed `stall=` line (its seconds are not <digits>[.<digits>]) is an
+# unknown action, as every `stall=` line was at f70c3e3dfb: the call that reaches
+# its occurrence logs `start`, does not stall, and ends with exit 98 and the
+# stub's error. A well-formed line on the same read stalls, then answers.
+if want_case S39i; then
+  for stall in abc 30s; do
+    DIRECT_ACTIONS="stall=$stall 1 $REV_READ_SUB" stub_direct "S39i-stall-$stall" "$EMPTY_STATE" /dev/null \
+      -n channels get deployment channel-reader-chatllm \
+      -o 'jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
+    check "S39i stall=$stall: exit 98" exit_is 98
+    check "S39i stall=$stall: unknown action error" has "$CASE/err.txt" \
+      "kubectl stub: unknown action 'stall=$stall' on line 1"
+    check "S39i stall=$stall: no stall" test ! -e "$CASE/stub/marker-1"
+    check "S39i stall=$stall: no answer" count_is 0 "$CALLS" "done $L_REV_READ"
+    check "S39i stall=$stall witness: the read reached the action pass" count_is 1 "$CALLS" "start $L_REV_READ"
+    stub_direct_end
+  done
+  DIRECT_ACTIONS="stall=0.2 1 $REV_READ_SUB" stub_direct S39i-stall-0.2 "$EMPTY_STATE" /dev/null \
+    -n channels get deployment channel-reader-chatllm \
+    -o 'jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
+  check 'S39i stall=0.2: exit 0' exit_is 0
+  check 'S39i stall=0.2: the stall ran' test -s "$CASE/stub/marker-1"
+  check 'S39i stall=0.2: the read answered' has "$CASE/out.txt" rev-before
+  check 'S39i stall=0.2 witness: the read ran to its end' count_is 1 "$CALLS" "done $L_REV_READ"
+  stub_direct_end
+fi
 
 for shell in $shells; do
   # S20: mode A, no signal. cleanup undoes every change, in order, once each.
@@ -857,6 +893,9 @@ for shell in $shells; do
   # S39: mode B, setup settled on the lane's revision; cleanup waits until HCC
   # puts back the revision read before the run (rev-before).
   # Revision read occurrences: 1 precondition, 2 settle loop, 3 and later cleanup.
+  # A `stall=` action counts entries instead: entry 4 is the second cleanup
+  # read, and a read the 5 s cap ends during its stall logs nothing and takes no
+  # occurrence of the other actions (S39f, S39g).
   if want_case S39a; then
     stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
       "revision=rev-before 5 $REV_READ_SUB"
@@ -924,6 +963,70 @@ for shell in $shells; do
     check 'S39e RESTORED' restored yes
     check 'S39e witness: the setup read recorded the revision' setup_revision_reads 2
     check 'S39e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S39f: the second cleanup revision read stalls before it runs and the 5 s cap
+  # ends it (the T2 run of PR #1962 at f70c3e3dfb). The wait reads again
+  # instead of failing; HCC never puts the revision back here, so it ends at its
+  # bound.
+  if want_case S39f; then
+    stub_case "$shell" S39f B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      'revision=rev-before 3 rollout status deployment/channel-reader-chatllm' \
+      "stall=3600 4 $REV_READ_SUB"
+    check 'S39f exit 2' exit_is 2
+    check 'S39f witness: the cap ended a revision read' \
+      count_at_least 1 "$CLEANUP_LOG" 'cleanup: kubectl get deployment exceeded 5s'
+    check 'S39f witness: the stalled read entered the stub' test -s "$CASE/stub/marker-3"
+    check 'S39f witness: the ended read never logged start' starts_equal_dones "$L_REV_READ"
+    check 'S39f did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39f a revision read after the capped one' count_at_least 4 "$CALLS" "done $L_REV_READ"
+    check 'S39f FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39f RESTORED at the end' restored yes
+    check 'S39f witness: the final rollout is done' count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check 'S39f witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39f witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S39g: the same stall, and the read after it finds the pre-run revision back
+  # (entry 5 is occurrence 4, entry 6 occurrence 5).
+  if want_case S39g; then
+    stub_case "$shell" S39g B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB" "stall=3600 4 $REV_READ_SUB"
+    check 'S39g exit 2' exit_is 2
+    check 'S39g die message' has "$CASE/out.txt" 'the replay did not complete'
+    check 'S39g no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39g no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39g witness: the cap ended a revision read' \
+      count_at_least 1 "$CLEANUP_LOG" 'cleanup: kubectl get deployment exceeded 5s'
+    check 'S39g witness: the stalled read entered the stub' test -s "$CASE/stub/marker-3"
+    check 'S39g witness: three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
+    check 'S39g RESTORED' restored yes
+    check 'S39g witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39g witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S39h: every revision read after the first cleanup one hangs and is ended at
+  # the cap. The wait still stops at its bound, before the read of occurrence 10
+  # (which fails, so a wait without the bound ends the lane, as in S41).
+  if want_case S39h; then
+    stub_case "$shell" S39h B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "hang 4 $REV_READ_SUB" "hang 5 $REV_READ_SUB" "hang 6 $REV_READ_SUB" \
+      "hang 7 $REV_READ_SUB" "hang 8 $REV_READ_SUB" "hang 9 $REV_READ_SUB" \
+      "fail=97 10 $REV_READ_SUB"
+    check 'S39h exit 2' exit_is 2
+    check 'S39h FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39h did-not-return line keeps the last read revision' \
+      has "$CLEANUP_LOG" "$STILL_CARRIES (now rev-lane, before the run rev-before)"
+    check 'S39h the cap ended the hung reads' \
+      count_at_least 2 "$CLEANUP_LOG" 'cleanup: kubectl get deployment exceeded 5s'
+    check 'S39h the wait stopped at its bound' count_is 0 "$CALLS" "fail $L_REV_READ"
+    check 'S39h witness: the wait kept reading' count_at_least 5 "$CALLS" "start $L_REV_READ"
+    check 'S39h witness: the final rollout is done' count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check "S39h the state keeps the lane's revision" state_is revision '"rev-lane"'
+    check 'S39h witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     case_end
   fi
 
@@ -1317,6 +1420,26 @@ for shell in $shells; do
     check 'S54 user id: witness: the id read ran once' count_is 1 "$CALLS" "done $L_DB_USER_ID"
     check 'S54 user id: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S54 user id: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # S55: the fake provider never becomes Ready. The lane stops there, before the
+  # preload and the channels, and cleanup undoes what setup had done.
+  if want_case S55; then
+    stub_case "$shell" S55 B "$EMPTY_STATE" \
+      'fail=1 1 rollout status deployment/fake-slack-provider'
+    check 'S55 exit 2' exit_is 2
+    check 'S55 die message' has "$CASE/out.txt" 'FAIL: fake-slack-provider did not become Ready'
+    check 'S55 witness: the failed wait ran' count_is 1 "$CALLS" \
+      'fail -n channels rollout status deployment/fake-slack-provider --timeout=120s'
+    check 'S55 witness: setup set the env' setup_set_done
+    check 'S55 the preload was never added' prefix_count_is 0 "$CALLS" \
+      "start $L_READER_PATCH_PREFIX"
+    check 'S55 no channel was created' state_is createdKinds '["secret"]'
+    check 'S55 RESTORED' restored no
+    check 'S55 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S55 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S55 the stub modelled every call' no_unknown_calls
     case_end
   fi
 done

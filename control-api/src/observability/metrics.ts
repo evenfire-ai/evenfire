@@ -871,12 +871,15 @@ export const sessionCatalogPendingConnectDroppedTotal = getOrCreateCounter({
 // unauthenticated, so a scrape reuses the last read for SOURCE_TTL_MS instead
 // of querying on every request, and concurrent scrapes share one read. NaN
 // means "never read" (no source yet, or every read failed), which a 0 would
-// hide as "no Host needs a rebuild".
+// hide as "no Host needs a rebuild". A failed read also waits out the window
+// before the next attempt, so a database outage costs one query and one warn
+// per window instead of one per scrape.
 const SESSION_CATALOG_NEEDS_REBUILD_TTL_MS = 30_000
 
 let needsRebuildSource: (() => Promise<number>) | null = null
 let needsRebuildTtlMs = SESSION_CATALOG_NEEDS_REBUILD_TTL_MS
 let needsRebuildLast: { value: number; readAt: number } | null = null
+let needsRebuildFailedAt: number | null = null
 let needsRebuildInFlight: Promise<number> | null = null
 
 export function setSessionCatalogNeedsRebuildSource(
@@ -886,6 +889,7 @@ export function setSessionCatalogNeedsRebuildSource(
   needsRebuildSource = source
   needsRebuildTtlMs = options.ttlMs ?? SESSION_CATALOG_NEEDS_REBUILD_TTL_MS
   needsRebuildLast = null
+  needsRebuildFailedAt = null
   needsRebuildInFlight = null
 }
 
@@ -896,12 +900,17 @@ async function readSessionCatalogNeedsRebuild(): Promise<number> {
   if (needsRebuildLast && now - needsRebuildLast.readAt < needsRebuildTtlMs) {
     return needsRebuildLast.value
   }
+  if (needsRebuildFailedAt !== null && now - needsRebuildFailedAt < needsRebuildTtlMs) {
+    return needsRebuildLast?.value ?? Number.NaN
+  }
   needsRebuildInFlight ??= source()
     .then(value => {
       needsRebuildLast = { value, readAt: Date.now() }
+      needsRebuildFailedAt = null
       return value
     })
     .catch(err => {
+      needsRebuildFailedAt = Date.now()
       // A failed read must not fail the whole scrape: the series keeps its
       // last value (NaN if there is none) and the failure is logged.
       rootLogger.warn({ module: 'metrics', err }, 'session catalog needs_rebuild gauge read failed')

@@ -983,6 +983,29 @@ describe('validateHostSpec', () => {
       )
     })
 
+    it.each([29, 901, 30.5, '300'])('rejects spec.subAgents.helperTimeoutSeconds = %p', async v => {
+      const res = await validateHostSpec(
+        { subAgents: { enabled: true, helperTimeoutSeconds: v } },
+        deps()
+      )
+      expect(res?.errors[0].field).toBe('spec.subAgents.helperTimeoutSeconds')
+    })
+
+    it('accepts a valid spec.subAgents block', async () => {
+      expect(
+        await validateHostSpec(
+          { subAgents: { enabled: true, helperTimeoutSeconds: 120, helperApprovalCards: true } },
+          deps()
+        )
+      ).toBeNull()
+    })
+
+    it('rejects an unknown spec.subAgents key', async () => {
+      const res = await validateHostSpec({ subAgents: { enabled: true, helpers: 3 } }, deps())
+      expect(res?.errors[0].field).toBe('spec.subAgents')
+      expect(res?.errors[0].message).toContain('helpers')
+    })
+
     it('rejects a non-boolean allowModeChange', async () => {
       const res = await validateHostSpec(
         { approval: { channels: { teams: { allowModeChange: 'false' } } } },

@@ -209,15 +209,17 @@ export async function resolveExternalChannelSender(
       })
       switch (link.kind) {
         case 'linked':
-          log.info(
-            {
-              communicationChannelRef: channel.ref,
-              userId: matchedUserId,
-              providerScopeId: key.providerScopeId,
-              providerAccountId: key.providerAccountId,
-            },
-            'slack email link created'
-          )
+          if (link.created) {
+            log.info(
+              {
+                communicationChannelRef: channel.ref,
+                userId: matchedUserId,
+                providerScopeId: key.providerScopeId,
+                providerAccountId: key.providerAccountId,
+              },
+              'slack email link created'
+            )
+          }
           return { ok: true, userId: matchedUserId }
         case 'held':
           return finishResolve(input, deps, link.userId, null)
@@ -324,6 +326,11 @@ type SenderLookup =
  * row whose lookup compared the email with the users is not remembered once a
  * user was added, or changed email, after that lookup: the sender may match
  * now. A `provider_only` row compared no email, so no user change concerns it.
+ *
+ * `users.email_set_at` is the start time of its transaction. A user change that
+ * was open while the lookup read `users` therefore has an earlier time than the
+ * lookup that missed it, and the row stays remembered until its day ends. The
+ * sender is not linked meanwhile; a code links them at once.
  */
 async function readRememberedSender(
   ref: string,
@@ -339,7 +346,7 @@ async function readRememberedSender(
         AND sender.outcome IS NOT NULL
         AND sender.looked_up_at > now() - ${REMEMBERED_LOOKUP_INTERVAL}
         AND (sender.outcome = 'provider_only'
-             OR NOT EXISTS (SELECT 1 FROM users WHERE users.email_set_at > sender.looked_up_at))
+             OR COALESCE((SELECT max(email_set_at) FROM users) <= sender.looked_up_at, true))
       RETURNING sender.outcome, sender.matched_user_id AS "matchedUserId"`,
     [ref, key.providerScopeId, key.providerAccountId]
   )
@@ -395,7 +402,9 @@ export async function deleteUnmatchedSendersOfKey(
  * no user or several match, and the database time of that read as text with its
  * microseconds. Both come from one statement, so the time is never later than
  * the view of `users` the match was read from, and a user whose email was set
- * after it (`users.email_set_at`) is one the match may have missed.
+ * after it (`users.email_set_at`) is one the match may have missed. The match
+ * also misses a change still uncommitted at that time, whose `email_set_at` can
+ * be earlier (see `readRememberedSender`).
  */
 export async function matchActiveUserByEmail(
   db: DbClient,
@@ -553,7 +562,10 @@ export async function readSlackChannelBotToken(
   return Buffer.from(encoded, 'base64').toString('utf8').trim() || null
 }
 
-type EmailLinkResult = { kind: 'linked' } | { kind: 'held'; userId: string } | { kind: 'refused' }
+type EmailLinkResult =
+  | { kind: 'linked'; created: boolean }
+  | { kind: 'held'; userId: string }
+  | { kind: 'refused' }
 
 /**
  * Thrown inside the match transaction to roll it back when the key has an
@@ -572,7 +584,9 @@ class EmailLinkKeyUnlinked extends Error {
  * compared as `matchActiveUserByEmail` compares it), the key has no active
  * identity and is not blocked, then the key's unmatched rows are deleted, the
  * identity is written with `origin = 'email'` and, in the same transaction, the
- * projected account row of the receiving channel. `held` names the user of an
+ * projected account row of the receiving channel. `linked` carries `created`:
+ * false when another request of the same user, by email or by code, wrote the
+ * identity first. `held` names the user of an
  * active identity the transaction found, or the other user whose identity won
  * the insert (no row is written for it here); `refused` means no identity and no
  * account row were created: the user is no longer active or no longer has that
@@ -640,7 +654,7 @@ async function linkIdentityAndAccountByEmail(params: {
         // that row committed before this read: roll back the identity too.
         throw new Error('slack_email_link_account_row_missing')
       }
-      return { kind: 'linked' }
+      return { kind: 'linked', created: inserted }
     })
   } catch (err) {
     if (!(err instanceof EmailLinkKeyUnlinked)) throw err
