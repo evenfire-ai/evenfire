@@ -6,7 +6,8 @@ import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 /**
- * Title writes (a rename, its rollback) and the identity they belong to.
+ * C19-9: the lists resolve titles with the pending and settled renames, so
+ * every change of the renames refreshes their projection (19-83, 19-88).
  */
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -30,6 +31,37 @@ afterEach(() => {
 
 const titleOf = (view: ReturnType<typeof renderController>, chatId: string) =>
   view.result.current.chatList.find(chat => chat.id === chatId)?.title
+
+describe('the list follows the renames (C19-9)', () => {
+  // 19-83: the rename's local write fails; `restore` takes the pending rename
+  // out of the queue, and the list stops showing it at rest.
+  it('stops showing a pending rename once its local write fails and it is restored', async () => {
+    clerum.catalogServer.setRows([dbRow(A, 'k', T, { title: 'Server title' })])
+    let failWrite!: () => void
+    clerum.chat.rename.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          failWrite = () => reject(new Error('disk write failed'))
+        })
+    )
+    const view = renderController({ selectedAgent: A, agentNames: [A] })
+    await waitFor(() => expect(titleOf(view, 'k')).toBe('Server title'))
+
+    let renaming!: Promise<void>
+    act(() => {
+      renaming = view.result.current.handleRenameChatForAgent(A, 'k', 'Pending title')
+    })
+    // Witness: the list shows the pending rename while its write is out.
+    await waitFor(() => expect(titleOf(view, 'k')).toBe('Pending title'))
+
+    await act(async () => {
+      failWrite()
+      await renaming.catch(() => undefined)
+    })
+
+    await waitFor(() => expect(titleOf(view, 'k')).toBe('Server title'))
+  })
+})
 
 describe('a title write cut by a scope change (G1 r4-1)', () => {
   /**

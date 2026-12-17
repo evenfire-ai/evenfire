@@ -339,7 +339,10 @@ export function useChatListController({
   // sequence of the confirmation: a page requested before it may still carry
   // the title the rename replaced (#1091 A21).
   const renamesRef = useRef<SessionRenames | null>(null)
-  if (renamesRef.current === null) renamesRef.current = createSessionRenames()
+  if (renamesRef.current === null) {
+    // The projection resolves titles with the renames: refresh it on every change (C19-9).
+    renamesRef.current = createSessionRenames(() => setFeedsVersion(version => version + 1))
+  }
   const renames = renamesRef.current
   // The title each chat's last catalog page reported, with that page's
   // sequence: the rollback target of a rename that fails.

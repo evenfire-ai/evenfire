@@ -41,7 +41,11 @@ export interface SessionRenames {
   reportedTitleIsCurrent: (key: string, issueSeq: number) => boolean
 }
 
-export function createSessionRenames(): SessionRenames {
+/**
+ * `onChange` is called after every mutation: the lists resolve titles with the
+ * pending and settled renames, so their projection must be refreshed (C19-9).
+ */
+export function createSessionRenames(onChange: () => void = () => undefined): SessionRenames {
   const pendingByKey = new Map<string, PendingRenameEntry>()
   const settledByKey = new Map<string, SettledRename>()
 
@@ -49,6 +53,7 @@ export function createSessionRenames(): SessionRenames {
     entry.settled = true
     if (pendingByKey.get(key) !== entry) return false
     pendingByKey.delete(key)
+    onChange()
     return true
   }
 
@@ -58,12 +63,14 @@ export function createSessionRenames(): SessionRenames {
     register: (key, entry) => {
       const previous = pendingByKey.get(key)
       pendingByKey.set(key, entry)
+      onChange()
       return previous
     },
     restore: (key, entry, previous) => {
       if (pendingByKey.get(key) === entry && previous && !previous.settled) {
         pendingByKey.set(key, previous)
         entry.settled = true
+        onChange()
         return
       }
       leave(key, entry)
@@ -71,6 +78,7 @@ export function createSessionRenames(): SessionRenames {
     confirm: (key, entry) => {
       if (!leave(key, entry)) return false
       settledByKey.set(key, { seq: nextCatalogSequence(), title: entry.title })
+      onChange()
       return true
     },
     reject: leave,
@@ -78,6 +86,7 @@ export function createSessionRenames(): SessionRenames {
     clear: () => {
       pendingByKey.clear()
       settledByKey.clear()
+      onChange()
     },
     pending: key => {
       const entry = pendingByKey.get(key)
