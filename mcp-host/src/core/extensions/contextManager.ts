@@ -12,6 +12,7 @@
  * InLoopContextManager is a simpler version with a single threshold.
  */
 import { Counter, Histogram } from 'prom-client'
+import { TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import type { Workspace } from '../../workspace/service'
 import {
@@ -739,6 +740,21 @@ export class PressureContextManager implements ContextManager {
         'Summarize: condensed turns'
       )
     } catch (err) {
+      if (err instanceof TaskBrakeTripError) {
+        // The task is over its per-task cap: the summary call was never sent.
+        // The loop's next model call is refused the same way and ends the loop.
+        logger.info(
+          {
+            component: 'ContextManager',
+            taskId: this.taskId,
+            unit: err.trip.unit,
+            spent: err.trip.spent,
+            limit: err.trip.limit,
+          },
+          'Summarize: task budget reached, falling back to MoveToWorkspace'
+        )
+        return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
+      }
       logger.error(
         { component: 'ContextManager', err },
         'Summarize: LLM call failed, falling back to MoveToWorkspace'
