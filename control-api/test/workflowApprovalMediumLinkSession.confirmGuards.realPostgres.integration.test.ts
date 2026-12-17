@@ -146,10 +146,10 @@ function confirmBody(
   }
 }
 
-function senderKey(medium: Medium, sender: string, ref?: string): string {
+function senderKey(callerKey: string, medium: Medium, sender: string, ref?: string): string {
   const channelRef = ref ?? (medium === 'slack' ? SLACK_REF : TEAMS_REF)
   const providerUserId = medium === 'slack' ? sender : `29:${sender}`
-  return `link-session-confirm:${medium}:${channelRef}:${providerUserId}`
+  return `link-session-confirm:${callerKey}:${medium}:${channelRef}:${providerUserId}`
 }
 
 describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
@@ -166,9 +166,11 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     authAnswer: { ok: true, user_id: 'U0BOT1', team_id: AUTH_WORKSPACE } as Record<string, unknown>,
   }
   const channels = new Map<string, ChannelSpec>()
+  let communicationChannelReads = 0
 
   const gateway = {
     async getResource(plural: string, name: string, namespace: string) {
+      if (plural === 'communicationchannels') communicationChannelReads += 1
       const spec = channels.get(`${namespace}/${name}`)
       if (plural !== 'communicationchannels' || !spec) throw notFound()
       return structuredClone({ metadata: { name, namespace }, spec })
@@ -399,6 +401,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       access: { users: [USER_A] },
     })
     channels.clear()
+    communicationChannelReads = 0
     channels.set(SLACK_REF, slackChannel(WORKSPACE))
     channels.set(OTHER_SLACK_REF, slackChannel(WORKSPACE))
     channels.set(UNSET_SLACK_REF, slackChannel(null))
@@ -440,7 +443,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect(firstWindow).toEqual(Array(ATTEMPTS).fill(404))
       const readsBefore = sessionReads()
       expect(readsBefore).toBeGreaterThanOrEqual(ATTEMPTS)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBe(ATTEMPTS)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBe(ATTEMPTS)
 
       const sixth = await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))
       expect(sixth.status).toBe(429)
@@ -472,7 +475,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
           answers.push((await confirm(confirmBody(medium, sender, wrong))).status)
         }
         expect(answers).toEqual([...Array(ATTEMPTS).fill(404), 429])
-        expect(await counterOf(senderKey(medium, sender))).toBe(ATTEMPTS + 1)
+        expect(await counterOf(senderKey(HOST, medium, sender))).toBe(ATTEMPTS + 1)
       }
 
       // Another channel of the same sender is counted apart.
@@ -481,13 +484,41 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
           confirmBody(medium, 'U0S1', wrong, { communicationChannelRef: OTHER_SLACK_REF })
         )
         expect(other.status).toBe(404)
-        expect(await counterOf(senderKey(medium, 'U0S1', OTHER_SLACK_REF))).toBe(1)
+        expect(await counterOf(senderKey(HOST, medium, 'U0S1', OTHER_SLACK_REF))).toBe(1)
       }
 
       // The code owner's confirm in the same window reaches the session.
       const owner = await confirm(confirmBody(medium, 'U0OWNER', session.nonce))
       expect(owner.status).toBe(200)
       expect((await sessionRow(session.id)).consumed).toBe(true)
+    })
+
+    it('a limited sender does not spend the Host limit', async () => {
+      pinToWindowStart()
+      const session = await createSession(medium)
+      const wrong = otherCode(session.nonce)
+
+      const admitted: number[] = []
+      for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
+        admitted.push((await confirm(confirmBody(medium, 'U0SENDER1', wrong))).status)
+      }
+      expect(admitted).toEqual(Array(ATTEMPTS).fill(404))
+
+      const hostCounterBefore = await counterOf(`code-confirm-host:${HOST}`)
+      const channelReadsBefore = communicationChannelReads
+      const sessionReadsBefore = sessionReads()
+      // Witness: every admitted attempt counted the Host and read the channel.
+      expect(hostCounterBefore).toBeGreaterThan(0)
+      expect(channelReadsBefore).toBeGreaterThan(0)
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const refused = await confirm(confirmBody(medium, 'U0SENDER1', wrong))
+        expect(refused.status).toBe(429)
+        expect(refused.body).toMatchObject({ ok: false, error: 'link_session_rate_limited' })
+      }
+      expect(await counterOf(`code-confirm-host:${HOST}`)).toBe(hostCounterBefore)
+      expect(communicationChannelReads).toBe(channelReadsBefore)
+      expect(sessionReads()).toBe(sessionReadsBefore)
     })
 
     it('answers 503 when the limiter cannot count, without reading the session', async () => {
@@ -509,7 +540,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect((await sessionRow(session.id)).consumed).toBe(false)
     })
 
-    it('refuses a Host that does not own the channel before counting, and the owner then confirms the same code', async () => {
+    it('a Host that does not own the channel counts in its own sender bucket', async () => {
       pinToWindowStart()
       const session = await createSession(medium)
 
@@ -517,12 +548,13 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect(foreign.status).toBe(403)
       expect(foreign.body).toEqual({ ok: false, error: 'channel_host_not_allowed' })
       expect(sessionReads()).toBe(0)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBeNull()
+      expect(await counterOf(senderKey(OTHER_HOST, medium, 'U0SENDER1'))).toBe(1)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBeNull()
 
       const owner = await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))
       expect(owner.status).toBe(200)
       expect(sessionReads()).toBeGreaterThan(0)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBe(1)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBe(1)
     })
 
     it('answers 404 for a channel that does not exist', async () => {
@@ -559,20 +591,20 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       // Witness: the confirm route's Host limiter ran and refused.
       expect(confirms[3]!.body).toMatchObject({ code: 'rate_limited' })
       expect(sessionReads()).toBe(0)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBeNull()
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBeNull()
 
       // The resolve route of the same Host still has its whole limit.
       expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
     })
 
-    it('refuses a code confirm through a Host whose confirm limit is reached, before the sender is counted, and keeps the code valid', async () => {
-      pinToWindowStart()
+    it('a request the Host limit refuses has counted its sender, and the code stays valid', async () => {
+      const windowStart = pinToWindowStart()
       const limitedApp = limitedRouteApp()
       const session = await createSession(medium)
       const before = await sessionRow(session.id)
 
-      // Confirms with a code that is not six digits fill the Host's confirm
-      // limit; each is answered (the limiter runs) before the refusal.
+      // Confirms with a malformed code fill the Host's confirm limit; each is
+      // answered 400 before the Host limiter refuses further confirms.
       const fill: number[] = []
       for (let call = 0; call < 3; call += 1) {
         fill.push(
@@ -588,14 +620,22 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       )
       expect(refused.status).toBe(429)
       expect(refused.body).toMatchObject({ code: 'rate_limited' })
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBeNull()
+      // The Host limiter runs after the sender limiter, so the refused request counted its sender.
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBe(1)
       expect(sessionReads()).toBe(0)
       const after = await sessionRow(session.id)
       expect(after.consumed).toBe(false)
       expect(after.expires_at.getTime()).toBe(before.expires_at.getTime())
 
-      // The code stays valid through a Host whose limiter has room.
-      expect((await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))).status).toBe(200)
+      // The code stays valid through the same limited app in the next window.
+      vi.setSystemTime(windowStart + 60_000 + 2_000)
+      const owner = await confirmThrough(
+        limitedApp,
+        [HOST],
+        confirmBody(medium, 'U0SENDER1', session.nonce)
+      )
+      expect(owner.status).toBe(200)
+      expect((await sessionRow(session.id)).consumed).toBe(true)
     })
 
     it('confirms a code through a Host whose resolve limit is reached', async () => {
@@ -787,7 +827,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     )
     const statuses = answers.map(answer => answer.status).sort()
     expect(statuses).toEqual([...Array(ATTEMPTS).fill(404), ...Array(ATTEMPTS).fill(429)])
-    expect(await counterOf(senderKey('slack', 'U0SENDER1'))).toBe(2 * ATTEMPTS)
+    expect(await counterOf(senderKey(HOST, 'slack', 'U0SENDER1'))).toBe(2 * ATTEMPTS)
   })
 
   describe('sessions', () => {

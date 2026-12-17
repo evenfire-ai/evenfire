@@ -173,13 +173,14 @@ export function parseLinkSessionConfirmRequest(params: {
 }
 
 /**
- * The limiter key of one sender's confirm attempts in one channel. The sender
- * id is last because Teams ids contain `:`.
+ * The limiter key of one sender's confirm attempts in one channel through one
+ * caller. The sender id is last because Teams ids contain `:`.
  */
 export function linkSessionConfirmSenderKey(
+  callerKey: string,
   identity: LinkSessionConfirmRequest['identity']
 ): string {
-  return `link-session-confirm:${identity.medium}:${identity.communicationChannelRef}:${identity.providerUserId}`
+  return `link-session-confirm:${callerKey}:${identity.medium}:${identity.communicationChannelRef}:${identity.providerUserId}`
 }
 
 export async function confirmMediumLinkSessionFromReader(params: {

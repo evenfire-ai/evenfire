@@ -184,6 +184,19 @@ describe('external workflow approval medium routes', () => {
     })
   })
 
+  it('answers 503 challenge_code_unavailable when no code can be issued', async () => {
+    telegramTargetMock.createTelegramProviderEventChallenge.mockRejectedValueOnce(
+      new Error('challenge_code_unavailable')
+    )
+
+    await request(makeApp())
+      .post('/external/workflow-approval-mediums/challenges')
+      .send({ medium: 'telegram', targetId: 'telegram:target' })
+      .expect(503, { error: 'challenge_code_unavailable' })
+
+    expect(telegramTargetMock.createTelegramProviderEventChallenge).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects Telegram link sessions because Telegram verification must be target-scoped', async () => {
     await request(makeApp())
       .post('/external/workflow-approval-mediums/link-sessions')
