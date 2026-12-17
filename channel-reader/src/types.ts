@@ -435,6 +435,16 @@ export interface SendMessageOptions {
     value: string
     style?: 'positive' | 'destructive'
   }>
+  /**
+   * Teams only. The content goes out as an Adaptive Card whose body is one
+   * `RichTextBlock`/`TextRun`, which Teams shows as literal text: Markdown and
+   * HTML do not render, so no link label can hide its destination. Set only
+   * for Plugin Workload SDK notices, whose text a plugin author controls.
+   * Other actionless Teams sends (model answers, cron results) omit it and
+   * keep `Activity.text` Markdown; cards with `teamsActions` are already
+   * TextRun cards and need no flag.
+   */
+  teamsPlainText?: true
 }
 
 /** What `ChannelAdapter.setRunStatus` shows: the start, the text of a step, or nothing. */

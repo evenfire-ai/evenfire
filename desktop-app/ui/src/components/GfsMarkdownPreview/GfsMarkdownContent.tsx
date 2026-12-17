@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -54,11 +55,21 @@ const GFS_MARKDOWN_COMPONENTS: Components = {
 
 const GFS_MARKDOWN_REMARK_PLUGINS = [remarkGfm]
 
-/** Shared Markdown output for File View and authorized editor Preview. */
-export function GfsMarkdownContent({ source }: { source: string }) {
+/** Shared Markdown output; surface-specific components override defaults locally. */
+export function GfsMarkdownContent({
+  source,
+  components,
+}: {
+  source: string
+  components?: Components
+}) {
+  const rendererComponents = useMemo(
+    () => (components ? { ...GFS_MARKDOWN_COMPONENTS, ...components } : GFS_MARKDOWN_COMPONENTS),
+    [components]
+  )
   return (
     <ReactMarkdown
-      components={GFS_MARKDOWN_COMPONENTS}
+      components={rendererComponents}
       remarkPlugins={GFS_MARKDOWN_REMARK_PLUGINS}
       urlTransform={transformMarkdownUrl}
     >

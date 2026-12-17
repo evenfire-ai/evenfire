@@ -8,6 +8,36 @@ import { logCaughtError } from '../safeLog'
 import { Attachment, ChannelAdapter, FetchMessagesOptions, Message } from '../types'
 import { isAllowedSender } from './base'
 
+type SmtpSendError = Error & { code?: string; responseCode?: number; command?: string }
+
+const SMTP_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,39}$/
+const SMTP_COMMAND = /^[A-Z][A-Z0-9 -]{0,23}$/
+
+/**
+ * A new error for a failed SMTP send that keeps only the SMTP code, the reply
+ * code and the command. Nodemailer appends the server's response to the
+ * message, and that response can hold the recipient address; a refused
+ * `RCPT TO` also attaches `recipient`, `rejected` and `rejectedErrors`. None of
+ * them is copied, and there is no `cause`.
+ */
+function smtpSendError(err: unknown): SmtpSendError {
+  const record = err && typeof err === 'object' ? (err as Record<string, unknown>) : {}
+  const safe: SmtpSendError = new Error('SMTP send failed')
+  safe.name = 'EmailSendError'
+  const { code, responseCode, command } = record
+  if (typeof code === 'string' && SMTP_ERROR_CODE.test(code)) safe.code = code
+  if (
+    typeof responseCode === 'number' &&
+    Number.isInteger(responseCode) &&
+    responseCode >= 100 &&
+    responseCode <= 599
+  ) {
+    safe.responseCode = responseCode
+  }
+  if (typeof command === 'string' && SMTP_COMMAND.test(command)) safe.command = command
+  return safe
+}
+
 export class EmailAdapter implements ChannelAdapter {
   readonly channelType = 'email' as const
 
@@ -235,8 +265,12 @@ export class EmailAdapter implements ChannelAdapter {
       console.log(JSON.stringify({ level: 'info', msg: 'email_reply_sent' }))
       return undefined // Email cannot provide a message ID for editing
     } catch (err) {
-      logCaughtError('error', 'email_send_failed', err)
-      throw err
+      const safe = smtpSendError(err)
+      const fields: Record<string, string | number> = {}
+      if (safe.responseCode !== undefined) fields.responseCode = safe.responseCode
+      if (safe.command !== undefined) fields.command = safe.command
+      logCaughtError('error', 'email_send_failed', safe, fields)
+      throw safe
     }
   }
 

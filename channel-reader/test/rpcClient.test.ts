@@ -692,6 +692,39 @@ describe('RPCClient - getCronResults() failures', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1)
     expect(mockFetch.mock.calls[0]![0]).toBe(CRON_RESULTS_URL)
   })
+
+  // PB-N1: a 2xx body without a `results` array rejects, so the poll logs
+  // cron_poll_failed instead of reading an empty list.
+  it.each([
+    { label: '{}', body: {} },
+    { label: '{ results: null }', body: { results: null } },
+    { label: '{ results: {} }', body: { results: {} } },
+    { label: 'null', body: null },
+  ])('rejects when a 200 body is $label (PB-N1)', async ({ body }) => {
+    mockFetch.mockReturnValueOnce(
+      Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) })
+    )
+
+    const client = new RPCClient('http://mcp-host:8080')
+    await expect(client.getCronResults()).rejects.toThrow(
+      'cron results read failed: malformed response body'
+    )
+    // Witness: the read was made.
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(mockFetch.mock.calls[0]![0]).toBe(CRON_RESULTS_URL)
+  })
+
+  it('resolves to an empty list when a 200 body has an empty results array (PB-N1)', async () => {
+    mockFetch.mockReturnValueOnce(
+      Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ results: [] }) })
+    )
+
+    const client = new RPCClient('http://mcp-host:8080')
+    await expect(client.getCronResults()).resolves.toEqual([])
+    // Witness: the read was made.
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(mockFetch.mock.calls[0]![0]).toBe(CRON_RESULTS_URL)
+  })
 })
 
 describe('RPCClient - healthCheck()', () => {
