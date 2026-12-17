@@ -346,7 +346,7 @@ function checkedIn(legend: string): string[] {
   return within(group(legend))
     .getAllByRole('radio')
     .filter(node => (node as HTMLInputElement).checked)
-    .map(node => node.closest('label')?.textContent ?? '')
+    .map(node => (node as HTMLInputElement).labels?.[0]?.textContent ?? '')
 }
 
 function saveButton(): HTMLButtonElement {
@@ -830,6 +830,18 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
   })
 
   describe('the edit view (§6.2 "Edit view")', () => {
+    it('labels each radio with the shared Field, its line describing it (#2007 review AL-4)', async () => {
+      await showTab({ modeCeiling: 'auto' })
+      openEdit()
+
+      for (const name of ['Manual', 'Auto', 'Allow all', FIXED_CHANNELS_ONLY_LABEL, 'Everyone']) {
+        const input = radio(name)
+        expect(input.closest('label'), name).toBeNull()
+        expect(input.labels?.[0]?.parentElement, name).toHaveClass('cu-field')
+      }
+      expect(radio('Auto')).toHaveAccessibleDescription(HIGHEST_MODE_LINES.auto)
+    })
+
     it("the edit view's strings are spec §6.2's", () => {
       expect(HIGHEST_MODE_LINES).toEqual({
         manual: 'Gated tool calls ask, with exceptions.',
@@ -4663,7 +4675,7 @@ describe('Approvals tab column widths (#2007 review AL-5)', () => {
       const rule =
         CONTROL_UI_CSS.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))?.[1] ?? ''
       const columns = rule.match(/grid-template-columns:\s*([^;]+);/)?.[1] ?? ''
-      const token = columns.match(/^var\((--cu-[a-z-]+)\)/)?.[1]
+      const token = columns.match(/var\((--cu-[a-z-]+)\)/)?.[1]
       expect(token, selector).toBeDefined()
       expect(columns, selector).not.toMatch(/\d(?:\.\d+)?rem/)
       expect(CONTROL_UI_CSS, `${token} is declared`).toMatch(

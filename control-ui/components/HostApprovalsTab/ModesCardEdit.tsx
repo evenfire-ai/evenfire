@@ -9,7 +9,7 @@ import {
   TableViewport,
 } from '@clerum/frontend-components'
 import { UNSAVED_CHANGES_TEXT } from '@components/HostApprovalSection/constants'
-import { Button, CheckboxField, TextAreaInput } from '@components/ui'
+import { Button, CheckboxField, Field, TextAreaInput } from '@components/ui'
 import { type MessagingChannel, cardSettingsOf } from '@lib/approvalEffective'
 import { NeverAskList, ResultRow, manualDescriptionOf } from './ReadViews'
 import {
@@ -43,7 +43,11 @@ import {
 } from './constants'
 import type { ModesCard, ModesCardEditProps } from './types'
 
-/** One radio with its label, the line under it, and what follows (a mode's Details). */
+/**
+ * One radio, labelled by the shared Field: the label, the line beside it, and
+ * what follows (a mode's Details). The input sits outside the Field so that
+ * the Field's label names it through htmlFor.
+ */
 function Choice({
   name,
   value,
@@ -63,24 +67,25 @@ function Choice({
   onChoose: () => void
   children?: ReactNode
 }) {
+  const inputId = useId()
   const lineId = useId()
   return (
     <div className="cu-host-approvals-tab__card-option">
-      <label className="cu-host-approvals-tab__card-choice">
-        <input
-          aria-describedby={lineId}
-          checked={checked}
-          disabled={disabled}
-          name={name}
-          type="radio"
-          value={value}
-          onChange={onChoose}
-        />
-        <span>{label}</span>
-      </label>
-      <span className="cu-host-approvals-tab__card-option-line" id={lineId}>
-        {line}
-      </span>
+      <input
+        aria-describedby={lineId}
+        checked={checked}
+        disabled={disabled}
+        id={inputId}
+        name={name}
+        type="radio"
+        value={value}
+        onChange={onChoose}
+      />
+      <Field htmlFor={inputId} label={label}>
+        <span className="cu-host-approvals-tab__card-option-line" id={lineId}>
+          {line}
+        </span>
+      </Field>
       {children}
     </div>
   )

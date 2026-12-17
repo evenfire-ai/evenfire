@@ -453,6 +453,15 @@ describe('HostApprovalSection — edit view', () => {
     expect(mark('custom_lookup'), 'a Required custom row').toBeNull()
   })
 
+  it("labels each tool's select with the shared Field (#2007 review AL-4)", () => {
+    renderSection(createSectionFake({ tools: { http_request: false } }))
+    clickEdit()
+
+    for (const tool of NATIVE_TOOLS) {
+      expect(rowSelect(tool.name).labels?.[0]?.parentElement, tool.name).toHaveClass('cu-field')
+    }
+  })
+
   it('shows Unsaved changes only while the draft differs from the base', () => {
     renderSection(createSectionFake({ tools: { json_transform: true } }))
     clickEdit()

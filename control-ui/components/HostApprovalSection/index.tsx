@@ -572,38 +572,46 @@ function EditRow({ tool, state, ceiling, disabled, onChange }: EditRowProps) {
     ? 'Default (varies)'
     : `Default (${tool.codeDefault === 'required' ? ROW_STATE_LABELS.required : ROW_STATE_LABELS.skip})`
   return (
-    <RecordListRow data-tool-row={tool.name} data-tool-state={state}>
-      <div className="cu-host-approval-row__copy">
-        <span className="cu-host-approval-row__heading">
-          <label className="cu-host-approval-row__name" htmlFor={id}>
-            {tool.name}
-          </label>
-          {tool.desktopOnly ? <DesktopOnlyChip /> : null}
+    <RecordListRow
+      className="cu-host-approval-row"
+      data-tool-row={tool.name}
+      data-tool-state={state}
+    >
+      <Field
+        description={
+          <>
+            {tool.desktopOnly ? <DesktopOnlyChip /> : null}
+            <span className="cu-host-approval-row__description">{tool.description}</span>
+            {tool.conditional ? (
+              <span className="cu-host-approval-row__description">
+                {tool.conditional.conditions}
+              </span>
+            ) : null}
+          </>
+        }
+        htmlFor={id}
+        label={tool.name}
+      >
+        <span className="cu-host-approval-row__state">
+          <SelectInput
+            className="cu-host-approval-row__select"
+            compact
+            disabled={disabled}
+            id={id}
+            value={state}
+            onChange={event => onChange(tool.name, event.target.value as RowState)}
+          >
+            <option value="default">{defaultLabel}</option>
+            <option value="required">{ROW_STATE_LABELS.required}</option>
+            <option value="skip">{ROW_STATE_LABELS.skip}</option>
+          </SelectInput>
+          <OverrideMark
+            ceiling={ceiling}
+            name={tool.name}
+            override={state === 'default' ? undefined : state === 'required'}
+          />
         </span>
-        <span className="cu-host-approval-row__description">{tool.description}</span>
-        {tool.conditional ? (
-          <span className="cu-host-approval-row__description">{tool.conditional.conditions}</span>
-        ) : null}
-      </div>
-      <span className="cu-host-approval-row__state">
-        <SelectInput
-          className="cu-host-approval-row__select"
-          compact
-          disabled={disabled}
-          id={id}
-          value={state}
-          onChange={event => onChange(tool.name, event.target.value as RowState)}
-        >
-          <option value="default">{defaultLabel}</option>
-          <option value="required">{ROW_STATE_LABELS.required}</option>
-          <option value="skip">{ROW_STATE_LABELS.skip}</option>
-        </SelectInput>
-        <OverrideMark
-          ceiling={ceiling}
-          name={tool.name}
-          override={state === 'default' ? undefined : state === 'required'}
-        />
-      </span>
+      </Field>
     </RecordListRow>
   )
 }

@@ -5645,18 +5645,29 @@ td.cu-registry-description {
 /* One radio: its label, the line beside it, and a mode's Details under the line. */
 .cu-host-approvals-tab__card-option {
   display: grid;
-  grid-template-columns: var(--cu-host-row-label-column) minmax(0, 1fr);
-  gap: var(--cu-space-05) var(--cu-space-3);
+  grid-template-columns: auto var(--cu-host-row-label-column) minmax(0, 1fr);
+  gap: var(--cu-space-05) var(--cu-space-2);
   align-items: start;
 }
 
-.cu-host-approvals-tab__card-choice {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--cu-space-2);
+/* The Field's label and line join the option's grid beside the radio. */
+.cu-host-approvals-tab__card-option > .cu-field {
+  display: contents;
+}
+
+.cu-host-approvals-tab__card-option > .cu-field > label {
+  grid-column: 2;
+  color: inherit;
+  font-size: inherit;
   font-weight: var(--cu-font-weight-medium);
+  letter-spacing: normal;
   line-height: var(--cu-line-height-normal);
+  text-transform: none;
   cursor: pointer;
+}
+
+.cu-host-approvals-tab__card-option > .cu-field > .cu-host-approvals-tab__card-option-line {
+  grid-column: 3;
 }
 
 .cu-host-approvals-tab__card-option-line {
@@ -5667,7 +5678,7 @@ td.cu-registry-description {
 
 .cu-host-approvals-tab__card-details {
   display: grid;
-  grid-column: 2;
+  grid-column: 3;
   gap: var(--cu-space-2);
 }
 
@@ -6050,11 +6061,41 @@ td.cu-registry-description {
   gap: var(--cu-space-2);
 }
 
-.cu-host-approval-row__copy {
+/* A per-tool edit row: the shared Field laid out as the tool's name and its
+   description beside the select. */
+.cu-host-approval-row > .cu-field {
   display: grid;
   flex: 1;
-  gap: var(--cu-space-05);
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--cu-space-05) var(--cu-space-3);
+  align-items: center;
   min-width: 0;
+  margin-bottom: 0;
+}
+
+.cu-host-approval-row > .cu-field > label {
+  grid-column: 1;
+  color: inherit;
+  font-size: inherit;
+  font-weight: var(--cu-font-weight-medium);
+  letter-spacing: normal;
+  text-transform: none;
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approval-row > .cu-field > .cu-host-approval-row__state {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.cu-host-approval-row > .cu-field > .cu-field__hint {
+  display: grid;
+  grid-column: 1;
+  gap: var(--cu-space-05);
+}
+
+.cu-host-approval-row .cu-field__hint > .cu-chip {
+  justify-self: start;
 }
 
 .cu-host-approval-row__heading {
