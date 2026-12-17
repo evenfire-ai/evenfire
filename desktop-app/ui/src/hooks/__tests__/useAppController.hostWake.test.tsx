@@ -97,8 +97,9 @@ beforeAll(async () => {
   notStateless = await ipcWakeAnswer('not-stateless')
 })
 
-// The A3-124 chain crosses several reconciles and store writes; under a loaded
-// full-suite run the default 1s waitFor budget expired mid-chain.
+// The chain that gives a settled opening its availability wake back crosses
+// several reconciles and store writes; under a loaded full-suite run the
+// default 1s waitFor budget expired mid-chain.
 const WAKE_SETTLE = { timeout: 5_000 }
 
 let unmount: (() => void) | null = null
@@ -112,7 +113,7 @@ afterEach(() => {
 })
 
 describe('C5 · wake triggers', () => {
-  it('opening a chat asks its host once; re-selecting the open chat does not (A3-112)', async () => {
+  it('opening a chat asks its host once; re-selecting the open chat does not', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     clerum.rpc.wakeHost.mockClear()
@@ -129,7 +130,7 @@ describe('C5 · wake triggers', () => {
     expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(1)
   })
 
-  it('an explicit agent pick wakes its host; the implicit Chats default does not (K1, A3-37)', async () => {
+  it('an explicit agent pick wakes its host; the implicit Chats default does not (K1)', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     clerum.rpc.wakeHost.mockClear()
@@ -298,14 +299,14 @@ describe('C5 · composer.focus in the drawer (S-K1 [comp], controller half)', ()
 
 describe('C5 · verifyHostAccess', () => {
   it.each<[string, () => Promise<WakeHostResult>, boolean]>([
-    ['202 releases the hold (A3-20)', async () => wakeRequested, false],
+    ['202 releases the hold', async () => wakeRequested, false],
     [
-      'unavailable keeps it (A3-19b)',
+      'unavailable keeps it',
       async () => ({ status: 'unavailable', ageMs: 0, reason: 'http-error' }),
       true,
     ],
     [
-      'a 403 keeps it (A3-19)',
+      'a 403 keeps it',
       async () => {
         throw await ipcHostAccessDenied('rpc:wakeHost')
       },
@@ -332,7 +333,7 @@ describe('C5 · verifyHostAccess', () => {
     })
   })
 
-  it('the implicit default re-picking a held host probes without waking (A3-50)', async () => {
+  it('the implicit default re-picking a held host probes without waking', async () => {
     const { clerum, app } = await boot({ agentNames: [AGENT] })
     unmount = app.unmount
     await holdHost(app, clerum)
@@ -355,7 +356,7 @@ describe('C5 · verifyHostAccess', () => {
 })
 
 describe('C4 · wake-aware opening', () => {
-  it('S-15a/A3-15: a sleeping host shows waking with the chat offline, and the scheduled retry brings the transcript', async () => {
+  it('S-15a: a sleeping host shows waking with the chat offline, and the scheduled retry brings the transcript', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     let hostUp = false
@@ -421,7 +422,7 @@ describe('C4 · wake-aware opening', () => {
     expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(reads)
   })
 
-  it('A3-16: the retry of a chat the user left does not run', async () => {
+  it('the retry of a chat the user left does not run', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => wakeRequested)
@@ -444,7 +445,7 @@ describe('C4 · wake-aware opening', () => {
     expect(readsOfC1()).toBe(before)
   })
 
-  it('A3-138: Retry gives a spent opening its availability wake back', async () => {
+  it('Retry gives a spent opening its availability wake back', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     // An always-on answer leaves the host idle, so every availability error
@@ -466,7 +467,7 @@ describe('C4 · wake-aware opening', () => {
     expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true)
   })
 
-  it('S-132/A3-137: a click on the open chat after Retry keeps its loaded pages, like a click without Retry', async () => {
+  it('S-132: a click on the open chat after Retry keeps its loaded pages, like a click without Retry', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     // Three local pages, written through the real store; none carries a
@@ -566,7 +567,7 @@ describe('C4 · wake-aware opening', () => {
     expect(afterRetry.localReads).toBe(control.localReads)
   })
 
-  it('A3-124: a settled reconcile of the opening gives back its availability wake', async () => {
+  it('a settled reconcile of the opening gives back its availability wake', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     let hostUp = false
@@ -600,7 +601,7 @@ describe('C4 · wake-aware opening', () => {
     await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2), WAKE_SETTLE)
   })
 
-  it('A3-123: a click on the open chat joined to an unsettled background run chains its own wake-aware reconcile', async () => {
+  it('a click on the open chat joined to an unsettled background run chains its own wake-aware reconcile', async () => {
     const handle = installAppControllerClerum({ agentNames: [AGENT, OTHER] })
     const { clerum } = handle
     let onResume: (() => void) | null = null
@@ -642,7 +643,7 @@ describe('C4 · wake-aware opening', () => {
     )
   })
 
-  it('S-90/A3-90: a scheduled retry runs at its time also when another proof of life left the host idle', async () => {
+  it('S-90: a scheduled retry runs at its time also when another proof of life left the host idle', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     let hostUp = false
@@ -722,7 +723,7 @@ describe('C4 · wake-aware opening', () => {
     ).toBe(true)
   })
 
-  it('S-122/A3-122: Retry during a retry of the same opening joins it: one read, and the transcript', async () => {
+  it('S-122: Retry during a retry of the same opening joins it: one read, and the transcript', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     const wakeRequested = await ipcWakeAnswer('wake-requested')
@@ -761,7 +762,7 @@ describe('C4 · wake-aware opening', () => {
     expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBeforeRetry)
   })
 
-  it('S-137 variant/A3-151: a click joined to a background run that settles gives its own opening the wake back', async () => {
+  it('S-137 variant: a click joined to a background run that settles gives its own opening the wake back', async () => {
     const handle = installAppControllerClerum({ agentNames: [AGENT, OTHER] })
     const { clerum } = handle
     let onResume: (() => void) | null = null
@@ -924,7 +925,7 @@ describe('C4 · wake-aware opening', () => {
     await waitFor(() => expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle'))
   })
 
-  it('E19/A3-70: an activity open is a proof of life; its error event is not', async () => {
+  it('E19: an activity open is a proof of life; its error event is not', async () => {
     const { clerum, app } = await armedWithReadsFailing()
     // A running task keeps the host's activity stream open.
     clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-1' })
@@ -950,7 +951,7 @@ describe('C4 · wake-aware opening', () => {
 })
 
 describe('C6 · wake-free probes', () => {
-  it('A3-48: a rename 403 with the probe answering 500 toasts without holding the host', async () => {
+  it('a rename 403 with the probe answering 500 toasts without holding the host', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     clerum.rpc.renameSession.mockRejectedValueOnce(await ipcGenericForbidden('rpc:renameSession'))
@@ -985,7 +986,7 @@ describe('C6 · wake-free probes', () => {
     expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
   })
 
-  it('A3-21: a send 403 with the probe answering 500 is returned without holding the host', async () => {
+  it('a send 403 with the probe answering 500 is returned without holding the host', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     await openChat(app, 'c1')

@@ -259,16 +259,16 @@ function clickChatsWithMark(bridge: ShellBridge) {
   return { clickIndex: clickChats(), ipcMark }
 }
 
-/** S7(a): the commit of the click's batch focuses chat with no agent retained. */
+/** The commit of the click's batch focuses chat with no agent retained. */
 function expectFirstCommitClearsAgent(clickIndex: number) {
   const first = recorder.timeline[clickIndex]
   expectState('commit of the Chats batch', [first?.navItem, first?.selectedAgent], ['chat', null])
 }
 
 /**
- * Order (b): E1 and the ChatPage autoselect (E7, picks A) each check A once.
- * E1 resumes X explicitly (a fresh wake); the autoselect is implicit and only
- * probes the host's status, without waking it.
+ * When "Chats" checks first: "Chats" and the ChatPage autoselect (which picks A)
+ * each check A once. "Chats" resumes X explicitly (a fresh wake); the autoselect
+ * is implicit and only probes the host's status, without waking it.
  */
 function expectTwoAccessChecksOfA(heldA: HeldRead[]) {
   expectState(
@@ -347,7 +347,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
 
       mark('verify-ok')
       ctx.holdA.value = false
-      // E1 issued its check first, so it resolves first.
+      // "Chats" issued its check first, so it resolves first.
       ctx.heldA.splice(0).forEach(read => read.pass())
       await settle()
 

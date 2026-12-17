@@ -107,7 +107,7 @@ afterEach(() => {
 })
 
 describe('reconcileChat — wake-aware branches (C4)', () => {
-  it('A3-15: a waking host + host_waking is not retried in-run and yields waking with WENT_OFFLINE', async () => {
+  it('a waking host + host_waking is not retried in-run and yields waking with WENT_OFFLINE', async () => {
     const t = setup({
       load: async () => {
         throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
@@ -129,7 +129,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-18b/A3-78/L6: a non-wake-aware run retries host_waking and settles without WENT_OFFLINE', async () => {
+  it('L6: a non-wake-aware run retries host_waking and settles without WENT_OFFLINE', async () => {
     let calls = 0
     const t = setup({
       load: async () => {
@@ -146,7 +146,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-15b/A3-91: an idle host asks one fresh availability wake; a 202 re-reads as waking', async () => {
+  it('an idle host asks one fresh availability wake; a 202 re-reads as waking', async () => {
     const t = setup({
       load: async () => {
         throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
@@ -166,7 +166,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-109: the availability wake is spent once per opening; the next run of it goes offline', async () => {
+  it('the availability wake is spent once per opening; the next run of it goes offline', async () => {
     const t = setup({
       load: async () => {
         throw await ipcHttpError('rpc:loadSessionMessages', 504, 'Gateway Timeout', {
@@ -204,7 +204,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-69: an unavailable availability wake is failed at once, with WENT_OFFLINE', async () => {
+  it('an unavailable availability wake is failed at once, with WENT_OFFLINE', async () => {
     const t = setup({
       load: async () => {
         throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
@@ -222,7 +222,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-92(a): not-stateless leaves the host idle and the chat offline', async () => {
+  it('not-stateless leaves the host idle and the chat offline', async () => {
     const t = setup({
       load: async () => {
         throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
@@ -240,7 +240,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-92(b)/A3-150: a wake discarded by a proof of life during its flight buys one more read, which settles', async () => {
+  it('a wake discarded by a proof of life during its flight buys one more read, which settles', async () => {
     let releaseWake!: () => void
     let calls = 0
     const t = setup({
@@ -277,7 +277,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     ['revoked', 'revokeAccess', () => ipcHostAccessRevoked('rpc:getTaskResult')],
     ['authority_unverified', 'holdAccess', () => ipcGenericForbidden('rpc:getTaskResult')],
   ] as const)(
-    'A3-92(b): an authorization rejection while settling the read after a discarded wake ends %s',
+    'an authorization rejection while settling the read after a discarded wake ends %s',
     async (expected, accessDep, rejection) => {
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const denial = await rejection()
@@ -319,7 +319,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     }
   )
 
-  it('A3-92(c): a host_access_revoked answer of the wake revokes the host', async () => {
+  it('a host_access_revoked answer of the wake revokes the host', async () => {
     const revoked = await ipcHostAccessRevoked('rpc:wakeHost')
     const t = setup({
       load: async () => {
@@ -339,7 +339,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-47: a 404 while waking probes; a 200 proves the host alive and the chat goes offline', async () => {
+  it('a 404 while waking probes; a 200 proves the host alive and the chat goes offline', async () => {
     const t = setup({
       load: async () => {
         throw await ipcHttpError('rpc:loadSessionMessages', 404, 'Not Found', {
@@ -361,7 +361,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-47: a 404 while waking with a failed probe stays waking', async () => {
+  it('a 404 while waking with a failed probe stays waking', async () => {
     const t = setup({
       load: async () => {
         throw await ipcHttpError('rpc:loadSessionMessages', 404, 'Not Found', {
@@ -418,7 +418,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-128: a 500 of a wake-aware read is error with WENT_OFFLINE; a background one keeps the base', async () => {
+  it('a 500 of a wake-aware read is error with WENT_OFFLINE; a background one keeps the base', async () => {
     const serverError = await ipcHttpError(
       'rpc:loadSessionMessages',
       500,
@@ -513,7 +513,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-71: a scope change during the availability wake drops the run without WENT_OFFLINE', async () => {
+  it('a scope change during the availability wake drops the run without WENT_OFFLINE', async () => {
     let releaseWake!: () => void
     const t = setup({
       load: async () => {
@@ -541,7 +541,7 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
 })
 
 describe('reconcileChat — per-caller projection of one run (C4)', () => {
-  it('A3-18c: a background caller joined to a wake-aware run sees offline, not waking', async () => {
+  it('a background caller joined to a wake-aware run sees offline, not waking', async () => {
     let fail!: () => void
     const t = setup({
       load: () =>
@@ -602,7 +602,7 @@ describe('reconcileChat — per-caller projection of one run (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-123: a wake-aware caller joined to a background run is told it did not settle and is another opening', async () => {
+  it('a wake-aware caller joined to a background run is told it did not settle and is another opening', async () => {
     let calls = 0
     const t = setup({
       load: async () => {
@@ -629,7 +629,7 @@ describe('reconcileChat — per-caller projection of one run (C4)', () => {
     t.store.dispose()
   })
 
-  it('A3-142: settled is true when the run handed a host answer to settleIdle, also with a noop outcome', async () => {
+  it('settled is true when the run handed a host answer to settleIdle, also with a noop outcome', async () => {
     const t = setup({ load: async () => idle() })
     const result = await t.reconcile.detailed(KEY, {
       reason: 'switch_to_chat',

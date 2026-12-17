@@ -417,7 +417,7 @@ describe('All sessions tab', () => {
     mark('chats')
     fireEvent.click(screen.getByTestId('nav-chat'))
     await settle()
-    expectState('E1 to X', [latest().navItem, latest().activeChatId], ['chat', X])
+    expectState('Chats to X', [latest().navItem, latest().activeChatId], ['chat', X])
     const tabsBefore = latest().tabs
 
     const clickIndex = clickShowAll()
@@ -507,7 +507,7 @@ describe('All sessions tab', () => {
     )
   })
 
-  it('A3-26: the list revealed from the strip with the drawer open over Files, then a row, then Files → no drawer and no blank', async () => {
+  it('the list revealed from the strip with the drawer open over Files, then a row, then Files → no drawer and no blank', async () => {
     installShellBridge()
     addOlderChatsOfA()
     await bootApp()
@@ -534,7 +534,7 @@ describe('All sessions tab', () => {
     clickStripTab(filesTabId)
     await settle()
     expectState(
-      'A3-26 back on Files',
+      'list revealed from the strip, back on Files',
       {
         navItem: latest().navItem,
         drawer: drawerVisible(),
@@ -721,7 +721,7 @@ describe('All sessions labels and agent filter', () => {
     )
   })
 
-  it('1874-R2-L1: a table row keeps its accessible name and is described by its Agent and Updated cells', async () => {
+  it('a table row keeps its accessible name and is described by its Agent and Updated cells', async () => {
     await bootWithCollidingNames()
     clickShowAll()
     await settle()
@@ -738,7 +738,7 @@ describe('All sessions labels and agent filter', () => {
     }
 
     expectState(
-      '1874-R2-L1 row accessibility',
+      'table row accessibility',
       {
         plan: announced(A, 'a-plan', 'Open Plan (Helper (agent-a) · a-plan)'),
         x: announced(A, X, 'Open Chat X'),
@@ -1046,7 +1046,7 @@ describe('"View all" from New chat', () => {
     )
   })
 
-  it('S-11 (E3): "View all" from New chat in the drawer over Files opens the list of A without drawer or blank', async () => {
+  it('S-11: "View all" from New chat in the drawer over Files opens the list of A without drawer or blank', async () => {
     await bootWithSixChatsOfA()
     await openChatFromSidebar(A, X)
     await openFilesWithDrawer()
@@ -1062,7 +1062,7 @@ describe('"View all" from New chat', () => {
     const clickIndex = clickViewAll()
     await settle()
     expectState(
-      'S-11 E3 on the list',
+      'S-11 View all on the list',
       {
         navItem: latest().navItem,
         tab: activeTab()?.sessions,
@@ -1083,7 +1083,7 @@ describe('"View all" from New chat', () => {
     clickStripTab(filesTabId)
     await settle()
     expectState(
-      'S-11 E3 back on Files',
+      'S-11 View all back on Files',
       {
         navItem: latest().navItem,
         drawer: drawerVisible(),
