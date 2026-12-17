@@ -11,14 +11,14 @@ import {
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
 import {
-  config,
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
   SLACK_LAST_RETRY_NUM,
+  config,
 } from './config.js'
 import {
-  type SlackBotIdentityRequest,
   type SlackTargetMessageResult,
+  type SlackThreadState,
   type TeamsTargetMessageResult,
   resolveTeamsTarget,
   sendSlackTargetMessage,
@@ -40,6 +40,7 @@ import {
   normalizeSlackEventEnrollment,
   normalizeSlackEventMessage,
   normalizeTeamsFileConsent,
+  slackEventIsVerifyCommand,
   slackEventReadsBotUserId,
   teamsSourceMessageId,
 } from './decisionHandler.js'
@@ -49,7 +50,8 @@ import {
   submitMcpHostDecision,
   submitMcpHostEnrollment,
 } from './mcpHostClient.js'
-import { mentionsOwnBot, startsWithOwnMention, withoutOwnMentions } from './slackMention.js'
+import { slackEditCheck, slackEventFields, slackEventIsInThread } from './slackEventFields.js'
+import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMention.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
@@ -113,15 +115,24 @@ type ProviderAuthResult =
       ok: true
       slackTarget: SlackTargetContext
       /**
-       * The target bot's Slack user id: a string when the request asked control-api
-       * for it (a payload with message identity), null otherwise. The Slack handler
-       * branches on it.
+       * For a payload with message identity, the target bot's Slack user id and its
+       * state in the message's thread, both read by control-api; null for every other
+       * payload. The Slack handler branches on it.
        */
-      slackBotUserId: string | null
+      slackMessage: { botUserId: string; threadState: SlackThreadState } | null
       teamsTarget?: undefined
     }
   | { ok: true; slackTarget?: undefined; teamsTarget?: TeamsTargetContext }
   | { ok: false; status: number; error: string }
+
+/**
+ * What the Slack verify request asks control-api for: for a payload with message
+ * identity, the bot's user id and, with `opensThread`, its thread state; nothing for
+ * every other payload.
+ */
+type SlackVerifyRequest =
+  | { botIdentity: 'required'; opensThread: boolean }
+  | { botIdentity: 'not_required' }
 
 /** A Slack body parsed once, before the signature check; a parse error is kept for later. */
 type SlackPayloadParse = { ok: true; payload: unknown } | { ok: false; error: unknown }
@@ -296,7 +307,8 @@ function teamsActionValue(payload: unknown): string {
 
 /**
  * A run-id download click (`workflow_result_run:<uuid>`). Teams sends it as a
- * `messageBack` activity without a mention, so it passes a mention-only channel's filter.
+ * `messageBack` activity without a mention, so it passes the filter that otherwise
+ * needs a mention outside a personal chat (`teamsCanUseMessage`).
  */
 function teamsIsWorkflowResultAction(payload: unknown): boolean {
   return /^workflow_result_run:[0-9a-f-]{36}$/i.test(teamsActionValue(payload))
@@ -314,10 +326,14 @@ function teamsIsWorkflowApprovalAction(payload: unknown): boolean {
   )
 }
 
-function teamsCanUseMessage(target: TeamsTargetContext, payload: unknown): boolean {
+/**
+ * A Teams activity the reader acts on: an `invoke` (a card button), a message in a
+ * personal chat, or a message that mentions the bot. The stored `replyOnlyWhenMentioned`
+ * is not read.
+ */
+function teamsCanUseMessage(payload: unknown): boolean {
   const type = asString(asRecord(payload).type)
   if (type === 'invoke') return true
-  if (!target.replyOnlyWhenMentioned) return true
   return teamsConversationType(payload) === 'personal' || teamsMessageHasMention(payload)
 }
 
@@ -329,42 +345,30 @@ function isSlackBlockActions(payload: unknown): boolean {
   return asString(asRecord(payload).type) === 'block_actions'
 }
 
-function slackEventType(payload: unknown): string {
-  return asString(asRecord(asRecord(payload).event).type)
-}
-
-function slackEventText(payload: unknown): string {
-  return asString(asRecord(asRecord(payload).event).text)
-}
-
-/**
- * True when the event text starts with the target's own mention (`<@ID>` or
- * `<@ID|label>`), then whitespace or the end.
- */
-function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
-  return startsWithOwnMention(slackEventText(payload), botUserId)
-}
-
 const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
   /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
- * The text a command is read from: the event text with every mention of the
- * target's own bot (`<@ID>` or `<@ID|label>`) removed, whitespace runs collapsed
- * and the ends trimmed. A mention of another id stays, so it never turns into a
- * command here.
+ * The text a command is read from: the message text with every mention of
+ * `botUserId` (`<@ID>` or `<@ID|label>`) removed, whitespace runs collapsed and the
+ * ends trimmed. A mention of another id stays, so it never turns into a command here.
+ * With a null `botUserId` (a text that mentions no id, see `slackOpensThread`) no
+ * mention is removed.
  */
-function slackCommandText(payload: unknown, botUserId: string): string {
-  return withoutOwnMentions(slackEventText(payload), botUserId).replace(/\s+/g, ' ').trim()
+function slackCommandText(payload: unknown, botUserId: string | null): string {
+  const text = slackEventFields(payload).text
+  return (botUserId === null ? text : withoutOwnMentions(text, botUserId))
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 /**
- * True when the event text contains the target's own mention (`<@ID>` or
+ * True when the message text contains the target's own mention (`<@ID>` or
  * `<@ID|label>`), in any position.
  */
 function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boolean {
-  return mentionsOwnBot(slackEventText(payload), botUserId)
+  return mentionsOwnBot(slackEventFields(payload).text, botUserId)
 }
 
 /**
@@ -372,7 +376,10 @@ function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boole
  * the six fixed commands, and `/approve <workflow>` or `/deny <workflow>` (with
  * `\` in place of `/`) where the workflow name is neither `always` nor a UUID.
  */
-export function slackEventIsInlineApprovalCommand(payload: unknown, botUserId: string): boolean {
+export function slackEventIsInlineApprovalCommand(
+  payload: unknown,
+  botUserId: string | null
+): boolean {
   const text = slackCommandText(payload, botUserId).toLowerCase()
   if (
     text === '/approve' ||
@@ -388,60 +395,59 @@ export function slackEventIsInlineApprovalCommand(payload: unknown, botUserId: s
   return !!target && target !== 'always' && !UUID_RE.test(target)
 }
 
+/**
+ * The Slack gate, for a message, an edit and a `verify` command alike. A `message` or
+ * `app_mention` event is acted on when it is a text approval command, when it is in a
+ * one-to-one DM, when its text mentions the target's bot in any position, or, only for
+ * a message in a thread (a `thread_ts` other than its own `ts`), when the bot follows
+ * that thread alone (`threadState` `sole`, read by control-api). A top-level message
+ * is never acted on for its thread state: its own text decides.
+ *
+ * A text approval command is always handed off, whatever the conversation:
+ * channel-reader acts on a mentioned one, and on a bare one in a 1:1 DM; it answers a
+ * bare one elsewhere with a notice, so no command is dropped without a reply.
+ */
 function slackCanUseEvent(
-  target: SlackTargetContext,
   botUserId: string,
+  threadState: SlackThreadState,
   payload: unknown,
   channelId?: string | null
 ): boolean {
   if (!channelId) return false
-  const eventType = slackEventType(payload)
-  // A text approval command is always handed off, whatever the flag and the
-  // conversation: channel-reader acts on a mentioned one, and on a bare one in a
-  // 1:1 DM; it answers a bare one elsewhere with a notice, so no command is
-  // dropped without a reply.
-  if (
-    (eventType === 'message' || eventType === 'app_mention') &&
-    slackEventIsInlineApprovalCommand(payload, botUserId)
-  ) {
-    return true
-  }
-  if (!target.replyOnlyWhenMentioned) return eventType === 'message'
-  if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
-  // Outside a DM a mention-only target acts on its own mention only: an `app_mention`
-  // whose text mentions another app is not addressed to this one.
-  if (eventType === 'app_mention') return slackEventMentionsTargetBot(payload, botUserId)
-  return eventType === 'message' && slackEventStartsWithMention(payload, botUserId)
+  const fields = slackEventFields(payload)
+  if (fields.type !== 'message' && fields.type !== 'app_mention') return false
+  if (slackEventIsInlineApprovalCommand(payload, botUserId)) return true
+  if (channelId.startsWith('D')) return true
+  if (slackEventMentionsTargetBot(payload, botUserId)) return true
+  return slackEventIsInThread(fields) && threadState === 'sole'
 }
 
-function slackMessageShouldStripAcceptedMention(
-  target: SlackTargetContext,
-  botUserId: string,
-  payload: unknown,
-  channelId?: string | null
-): boolean {
-  return (
-    target.replyOnlyWhenMentioned &&
-    !!channelId &&
-    !channelId.startsWith('D') &&
-    slackEventType(payload) === 'message' &&
-    !slackEventIsInlineApprovalCommand(payload, botUserId) &&
-    slackEventStartsWithMention(payload, botUserId)
-  )
-}
+/**
+ * The most user ids `slackOpensThread` reads from a text: two ids already decide it, so
+ * the scan of a text sent before authentication stops there.
+ */
+const SLACK_OPENS_THREAD_OTHER_ID_LIMIT = 2
 
-function slackCanUseEnrollmentEvent(
-  target: SlackTargetContext,
-  botUserId: string,
-  payload: unknown,
-  channelId?: string | null
-): boolean {
-  if (slackCanUseEvent(target, botUserId, payload, channelId)) return true
-  const eventType = slackEventType(payload)
-  return (
-    eventType === 'app_mention' ||
-    (eventType === 'message' && slackEventStartsWithMention(payload, botUserId))
+/**
+ * `opensThread` of the verify request: true when the text mentions two or more user ids,
+ * whether or not the rest reads as a command; otherwise false for a text approval command
+ * and a `verify` command, and true for every other message, a message that is only a
+ * mention included. It is decided from the payload before control-api has read the
+ * target bot's id. With one id mentioned, the command grammar is read as if that id were
+ * the bot's; control-api, which knows the bot's id, reads a `false` as `true` when the
+ * text mentions another id.
+ */
+function slackOpensThread(payload: unknown): boolean {
+  const { otherIds } = scanSlackMentions(
+    slackEventFields(payload).text,
+    null,
+    SLACK_OPENS_THREAD_OTHER_ID_LIMIT
   )
+  if (otherIds.length >= 2) return true
+  const candidate = otherIds[0] ?? null
+  if (slackEventIsInlineApprovalCommand(payload, candidate)) return false
+  if (slackEventIsVerifyCommand(payload)) return false
+  return true
 }
 
 /**
@@ -684,7 +690,7 @@ async function providerAuthorized(
   targetId: string | null,
   req: http.IncomingMessage,
   rawBody: Buffer,
-  slackBotIdentity: SlackBotIdentityRequest,
+  slackVerify: SlackVerifyRequest,
   slackDeadline: number
 ): Promise<ProviderAuthResult> {
   if (medium === 'telegram') {
@@ -706,10 +712,29 @@ async function providerAuthorized(
     // Verification may use the pre-ack budget minus the share kept for the handoff.
     const waitMs = slackDeadline - Date.now() - SLACK_HANDOFF_RESERVE_MS
     const request = { targetId, timestamp, signature, rawBody, waitMs }
-    const result =
-      slackBotIdentity === 'required'
-        ? await verifySlackTargetSignature(cfg, { ...request, botIdentity: 'required' })
-        : await verifySlackTargetSignature(cfg, { ...request, botIdentity: 'not_required' })
+    if (slackVerify.botIdentity === 'required') {
+      const result = await verifySlackTargetSignature(cfg, {
+        ...request,
+        botIdentity: 'required',
+        opensThread: slackVerify.opensThread,
+      })
+      if (!result.ok) {
+        return {
+          ok: false,
+          status: result.status ?? 401,
+          error: result.error || 'invalid_provider_signature',
+        }
+      }
+      return {
+        ok: true,
+        slackTarget: slackTargetContext(targetId, result),
+        slackMessage: { botUserId: result.botUserId, threadState: result.threadState },
+      }
+    }
+    const result = await verifySlackTargetSignature(cfg, {
+      ...request,
+      botIdentity: 'not_required',
+    })
     if (!result.ok) {
       return {
         ok: false,
@@ -717,18 +742,7 @@ async function providerAuthorized(
         error: result.error || 'invalid_provider_signature',
       }
     }
-    return {
-      ok: true,
-      slackTarget: {
-        targetId,
-        hostRef: result.hostRef,
-        communicationChannelRef: result.communicationChannelRef,
-        providerWorkspaceId: result.providerWorkspaceId,
-        replyInThreads: result.replyInThreads === true,
-        replyOnlyWhenMentioned: result.replyOnlyWhenMentioned === true,
-      },
-      slackBotUserId: result.botUserId,
-    }
+    return { ok: true, slackTarget: slackTargetContext(targetId, result), slackMessage: null }
   }
   if (medium === 'teams') {
     if (!targetId) {
@@ -768,7 +782,6 @@ async function providerAuthorized(
         hostRef: target.hostRef,
         communicationChannelRef: target.communicationChannelRef,
         providerWorkspaceId: target.providerWorkspaceId,
-        replyOnlyWhenMentioned: target.replyOnlyWhenMentioned === true,
         appId: target.appId,
         appName: target.appName,
       },
@@ -777,23 +790,41 @@ async function providerAuthorized(
   return { ok: false, status: 401, error: 'invalid_provider_signature' }
 }
 
-function slackEventMessageTs(payload: unknown): string | null {
-  const body = asRecord(payload)
-  const event = asRecord(body.event)
-  const message = asRecord(body.message)
-  const container = asRecord(body.container)
-  return asString(event.ts) || asString(message.ts) || asString(container.message_ts) || null
+function slackTargetContext(
+  targetId: string,
+  result: {
+    hostRef: string
+    communicationChannelRef: string
+    providerWorkspaceId: string
+    replyInThreads?: boolean
+  }
+): SlackTargetContext {
+  return {
+    targetId,
+    hostRef: result.hostRef,
+    communicationChannelRef: result.communicationChannelRef,
+    providerWorkspaceId: result.providerWorkspaceId,
+    replyInThreads: result.replyInThreads === true,
+  }
 }
 
-function slackEventThreadTs(payload: unknown): string | null {
+/** The clicked message's ts of a `block_actions` payload. */
+function slackActionMessageTs(payload: unknown): string | null {
   const body = asRecord(payload)
-  const event = asRecord(body.event)
   const message = asRecord(body.message)
   const container = asRecord(body.container)
+  return asString(message.ts) || asString(container.message_ts) || null
+}
+
+/**
+ * The clicked message's thread of a `block_actions` payload. Slack can name it only on
+ * the container, so the container is read when the message does not carry it.
+ */
+function slackActionThreadTs(payload: unknown): string | null {
+  const body = asRecord(payload)
   return (
-    asString(event.thread_ts) ||
-    asString(message.thread_ts) ||
-    asString(container.thread_ts) ||
+    asString(asRecord(body.message).thread_ts) ||
+    asString(asRecord(body.container).thread_ts) ||
     null
   )
 }
@@ -804,13 +835,13 @@ function slackDecisionFeedbackContext(
   command: ReturnType<typeof normalizeProviderDecision>,
   replyInThreads: boolean
 ): SlackDecisionFeedbackContext | null {
-  const messageTs = slackEventMessageTs(payload)
+  const messageTs = slackActionMessageTs(payload)
   if (!targetId || !command?.providerChannelId || !messageTs) return null
   return {
     targetId,
     channelId: command.providerChannelId,
     messageTs,
-    threadTs: slackEventThreadTs(payload),
+    threadTs: slackActionThreadTs(payload),
     replyInThreads,
   }
 }
@@ -877,17 +908,20 @@ export function createServer(cfg = config): http.Server {
       const rawBody = await readBody(req)
       stage = 'provider_auth'
       // The reader alone decides whether control-api reads the Slack bot's identity:
-      // only a payload with message identity is matched against the bot's mentions.
+      // only a payload with message identity is matched against the bot's mentions, and
+      // only it carries `opensThread`, for which control-api answers the thread state.
       const slackParse = medium === 'slack' ? parseSlackPayloadBeforeAuth(req, rawBody) : null
-      const needsBotIdentity =
+      const slackVerify: SlackVerifyRequest =
         slackParse !== null && slackParse.ok && slackEventReadsBotUserId(slackParse.payload)
+          ? { botIdentity: 'required', opensThread: slackOpensThread(slackParse.payload) }
+          : { botIdentity: 'not_required' }
       const auth = await providerAuthorized(
         cfg,
         medium,
         targetId,
         req,
         rawBody,
-        needsBotIdentity ? 'required' : 'not_required',
+        slackVerify,
         slackDeadline
       )
       if (!auth.ok) {
@@ -973,7 +1007,12 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, fileConsent.providerEventId)) {
+          if (
+            !markProviderEventSeen(
+              auth.teamsTarget.communicationChannelRef,
+              fileConsent.providerEventId
+            )
+          ) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -1075,6 +1114,8 @@ export function createServer(cfg = config): http.Server {
         }
         const handoffSlackEnrollment = async (
           enrollment: ReaderEnrollmentCommand,
+          messageTs: string | null,
+          threadTs: string | null,
           retryNum: number | null
         ): Promise<void> => {
           stage = 'slack_handoff'
@@ -1085,8 +1126,8 @@ export function createServer(cfg = config): http.Server {
                 cfg,
                 slackTarget,
                 enrollment,
-                slackEventMessageTs(payload),
-                slackEventThreadTs(payload),
+                messageTs,
+                threadTs,
                 waitMs
               )
             )
@@ -1170,45 +1211,36 @@ export function createServer(cfg = config): http.Server {
 
         // Branch 1: a message (a payload with message identity). control-api read the
         // bot's user id for it, and only this branch reads mentions.
-        if (auth.slackBotUserId !== null) {
-          const botUserId = auth.slackBotUserId
+        if (auth.slackMessage !== null) {
+          const { botUserId, threadState } = auth.slackMessage
           const enrollment = normalizeSlackEventEnrollment(payload, { botUserId })
           if (enrollment) {
-            if (
-              !slackCanUseEnrollmentEvent(
-                slackTarget,
-                botUserId,
-                payload,
-                enrollment.providerChannelId
-              )
-            ) {
+            // A `verify` command passes the same gate as a message.
+            if (!slackCanUseEvent(botUserId, threadState, payload, enrollment.providerChannelId)) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
             if (slackRateLimited(slackRetryNum)) return
-            await handoffSlackEnrollment(enrollment, slackRetryNum)
+            const fields = slackEventFields(payload)
+            await handoffSlackEnrollment(
+              enrollment,
+              fields.ts || null,
+              fields.threadTs || null,
+              slackRetryNum
+            )
             return
           }
           const message = normalizeSlackEventMessage(payload, { botUserId })
           if (message) {
-            if (!slackCanUseEvent(slackTarget, botUserId, payload, message.providerChannelId)) {
+            if (!slackCanUseEvent(botUserId, threadState, payload, message.providerChannelId)) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
+            // A text approval command is handed off as its command text; every other
+            // message with the content `normalizeSlackEventMessage` built.
             const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
               ? { ...message, content: slackCommandText(payload, botUserId) }
-              : slackMessageShouldStripAcceptedMention(
-                    slackTarget,
-                    botUserId,
-                    payload,
-                    message.providerChannelId
-                  )
-                ? normalizeSlackEventMessage(payload, { botUserId, stripLeadingMention: true })
-                : message
-            if (!handoffMessage) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+              : message
             if (slackRateLimited(slackRetryNum)) return
             await handoffSlackMessage(
               handoffMessage,
@@ -1222,10 +1254,18 @@ export function createServer(cfg = config): http.Server {
         }
         // Branch 2: every other Slack event subscription arrives as an `event_callback`,
         // and none of them carries a decision: Slack sends button clicks as
-        // `block_actions`. An event that is not a usable message (a bot's own post, an
-        // edit, `app_home_opened`) is acknowledged. Answering 400 makes Slack retry it up
-        // to three times.
+        // `block_actions`. An event that is not a usable message (a bot's own post or
+        // edit, an update without `edited` or with an unchanged text, a deletion,
+        // `app_home_opened`) is acknowledged. Answering 400 makes Slack retry it up to
+        // three times.
         if (isSlackEventCallback(payload)) {
+          // An edit without a readable new or previous text is not a shape Slack
+          // documents: it is logged, without any of its fields, and acknowledged.
+          if (slackEditCheck(payload) === 'malformed') {
+            log.warn('slack edit without a readable text ignored', {
+              targetId: slackTarget.targetId,
+            })
+          }
           writeJson(res, 200, { ok: true, ignored: true })
           return
         }
@@ -1235,7 +1275,12 @@ export function createServer(cfg = config): http.Server {
         if (actionEnrollment) {
           if (slackRateLimited(null)) return
           // A `block_actions` delivery: Slack never retries it, so it is never capped.
-          await handoffSlackEnrollment(actionEnrollment, null)
+          await handoffSlackEnrollment(
+            actionEnrollment,
+            slackActionMessageTs(payload),
+            slackActionThreadTs(payload),
+            null
+          )
           return
         }
         const actionMessage = normalizeSlackActionMessage(payload)
@@ -1248,13 +1293,16 @@ export function createServer(cfg = config): http.Server {
         const enrollment = normalizeProviderEnrollment(medium, payload)
         if (enrollment) {
           if (medium === 'teams' && auth.teamsTarget) {
-            if (!teamsCanUseMessage(auth.teamsTarget, payload)) {
+            if (!teamsCanUseMessage(payload)) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
             if (
               enrollment.providerEventId &&
-              !markProviderEventSeen(auth.teamsTarget.communicationChannelRef, enrollment.providerEventId)
+              !markProviderEventSeen(
+                auth.teamsTarget.communicationChannelRef,
+                enrollment.providerEventId
+              )
             ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
@@ -1296,14 +1344,19 @@ export function createServer(cfg = config): http.Server {
             : normalizeProviderMessage(medium, payload)
           if (message) {
             if (
-              !teamsCanUseMessage(auth.teamsTarget, payload) &&
+              !teamsCanUseMessage(payload) &&
               !teamsIsWorkflowResultAction(payload) &&
               !teamsIsToolApprovalAction(payload)
             ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, message.providerEventId)) {
+            if (
+              !markProviderEventSeen(
+                auth.teamsTarget.communicationChannelRef,
+                message.providerEventId
+              )
+            ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }

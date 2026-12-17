@@ -526,6 +526,42 @@ outside Telegram, Slack and Teams, where it refuses the call instead. It
 also makes `git_read` card. See
 [Host CRD](../crds/host.md#approval-mode-ceiling).
 
+### Helpers
+
+When `spec.subAgents.enabled` is `true` on the Host, the agent can start up to
+four helpers in one call with `clerum__spawn_agent`, in a chat on a channel or
+the Desktop. At most eight helpers run on a Host at once. Each helper runs a
+short task with its own context and returns one answer. By default, the spawn
+call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
+rule that names `clerum__spawn_agent` can still card it.
+
+A helper follows the chat's approval mode, with one difference. When a helper
+makes a call that would show a card, the call does not run and no card is shown
+to the person. The call is handed back to the agent in the result, as an entry
+in `needs_approval`. The agent says which helper asked for it and why, and may
+make the call itself. The person then sees the normal card. In `allow_all`, a
+helper's calls run as the chat's own do. A helper cannot start helpers or
+workflows, change schedules, or use the browser or desktop. It has no
+`memory_write` tool, and its `file_write` refuses `MEMORY.md`, `daily/` and
+`memories/`. Its `shell_exec` is not limited the same way: where the chat's
+mode lets the command run (`allow_all`, or `auto` when the classifier approves
+it), the command can change files in the person's workspace, memory files
+included, as the chat's own `shell_exec` can.
+
+A person's EvenDrive (GFS) file downloads run one at a time by default
+(`MCP_HOST_GFS_CALLER_DOWNLOAD_CONCURRENCY`, see
+[GFS large-file Host downloads](../operations/gfs-large-file-host-downloads.md)).
+Helpers that read files at the same moment can get a `download_busy` error; a
+retry succeeds once the other download ends.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
+| `spec.subAgents.helperTimeoutSeconds` | `300` | Running time of one helper, 30 to 900 seconds |
+| `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
+
+The switch is read live: turning it off stops new spawns without a restart.
+
 ## Option C — the Control UI
 
 Open the agent in Control UI and choose the **Approvals** tab, between

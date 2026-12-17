@@ -99,6 +99,7 @@ const HOST_REF = 'test-host'
 const NAMESPACE = 'channels'
 
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
+const IGNORED: WebhookAnswer = { status: 200, body: { ok: true, ignored: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const RATE_LIMITED: WebhookAnswer = { status: 429, body: { error: 'rate_limited' } }
 const CR_OK: SlackHandoffResponse = { ok: true }
@@ -118,6 +119,10 @@ const MCP_HOST_BUSY: MessageResponse = {
 const CREATED: MessageResponse = { success: true, taskId: 'task-fixture-1', status: 'pending' }
 const COMPLETED: MessageResponse = { success: true, status: 'completed', response: 'done' }
 
+/**
+ * Bot A's target. `replyOnlyWhenMentioned` is the stored option control-api still
+ * sends; the reader does not read it, so every channel message here mentions bot A.
+ */
 function slackTarget(
   targetId: string,
   name: string,
@@ -465,7 +470,7 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
       })
       const event = slackHumanEvent({
         eventType: 'message',
-        text: 'summarise the thread',
+        text: `${mention(BOT_A_USER_ID)} summarise the thread`,
         ts: nextTs(),
       })
       const providerEventId = messageEventId(event)
@@ -495,6 +500,238 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
         ts: '1810100999.000100',
         text: COMPLETED.response,
       })
+    } finally {
+      await joint.close()
+    }
+  })
+
+  // R22.1 to R22.16: in a channel or a group DM, Slack sends a `message` and an
+  // `app_mention` copy of one post that mentions the bot, and both hand off the same
+  // content. A 1:1 DM gets only the `message` copy, whose content keeps the mention.
+  it('both copies hand off the same content', { timeout: 30_000 }, async () => {
+    const target = slackTarget('slack:joint-copies', 'slack-joint-copies', true)
+    const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
+    const bot = mention(BOT_A_USER_ID)
+    const groupDm = 'G0GROUPDM01'
+    const oneToOneDm = 'D0DIRECT001'
+    const contentOf = (providerEventId: string): unknown[] =>
+      joint.received
+        .filter(item => item.request.providerEventId === providerEventId)
+        .map(item => (item.request as { content?: unknown }).content)
+    try {
+      const bothCopies: ReadonlyArray<
+        readonly [row: string, text: string, content: string, channel?: string, threadTs?: string]
+      > = [
+        ['R22.1', `${bot} hi`, 'hi'],
+        ['R22.2', `${bot}, please check`, ', please check'],
+        ['R22.3', `${bot}status`, 'status'],
+        ['R22.4', `<@${BOT_A_USER_ID}|bot-a> hi`, 'hi'],
+        ['R22.5', `hi ${bot}`, `hi ${bot}`],
+        ['R22.6', `${mention('U0PERSON001')} ${bot} hi`, `${mention('U0PERSON001')} ${bot} hi`],
+        ['R22.8', `${bot} /approve`, '/approve'],
+        ['R22.11', `${bot}, please check`, ', please check', undefined, '1810100000.000100'],
+        ['R22.14', `  ${bot} hi`, 'hi'],
+        ['R22.2, group DM', `${bot}, please check`, ', please check', groupDm],
+        ['R22.3, group DM', `${bot}status`, 'status', groupDm],
+      ]
+      const oneCopy: ReadonlyArray<readonly [row: string, text: string, content: string]> = [
+        ['R22.9', `${bot} hi`, `${bot} hi`],
+        ['R22.10', bot, bot],
+        ['R22.16', `${bot} approval-mode manual`, `${bot} approval-mode manual`],
+      ]
+
+      const expected: Array<[string, string, unknown[]]> = []
+      for (const [row, text, content, channel, threadTs] of bothCopies) {
+        const ts = nextTs()
+        const copy = (eventType: 'message' | 'app_mention') =>
+          slackHumanEvent({ eventType, text, ts, channel, threadTs })
+        const message = copy('message')
+        const appMention = copy('app_mention')
+        expect(messageEventId(appMention)).toBe(messageEventId(message))
+        expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
+        expect(await joint.deliver(target.targetId, appMention)).toEqual(ACCEPTED)
+        expect(appMention.event_id).not.toBe(message.event_id)
+        expected.push([row, messageEventId(message), [content, content]])
+      }
+      for (const [row, text, content] of oneCopy) {
+        const message = slackHumanEvent({
+          eventType: 'message',
+          text,
+          ts: nextTs(),
+          channel: oneToOneDm,
+        })
+        expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
+        expected.push([row, messageEventId(message), [content]])
+      }
+
+      // R22.12, R22.13, R22.15: an edit, a forward and a file, each as its `message` and
+      // its `app_mention` copy in a channel.
+      const share = {
+        is_share: true,
+        author_name: 'fixture-author',
+        author_id: 'U0PERSON001',
+        text: 'the forwarded text',
+      }
+      const file = { id: 'F0FIXTURE01', name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }
+      const builtCopies: ReadonlyArray<
+        readonly [
+          row: string,
+          message: Record<string, unknown>,
+          appMention: Record<string, unknown>,
+          content: string,
+        ]
+      > = (() => {
+        const edit = (() => {
+          const ts = nextTs()
+          const editedTs = nextTs()
+          const message = slackHumanEvent({ eventType: 'message', text: `${bot}status`, ts })
+          const original = message.event as Record<string, unknown>
+          message.event = {
+            type: 'message',
+            subtype: 'message_changed',
+            hidden: true,
+            channel: original.channel,
+            ts: editedTs,
+            event_ts: editedTs,
+            message: { ...original, edited: { user: original.user, ts: editedTs } },
+            previous_message: { ...original, text: `${bot} before the edit` },
+          }
+          const appMention = slackHumanEvent({ eventType: 'app_mention', text: `${bot}status`, ts })
+          ;(appMention.event as Record<string, unknown>).edited = {
+            user: original.user,
+            ts: editedTs,
+          }
+          return [message, appMention] as const
+        })()
+        const withEventFields = (extra: Record<string, unknown>, text: string) => {
+          const ts = nextTs()
+          return (['message', 'app_mention'] as const).map(eventType => {
+            const event = slackHumanEvent({ eventType, text, ts })
+            Object.assign(event.event as Record<string, unknown>, extra)
+            return event
+          })
+        }
+        const [shareMessage, shareAppMention] = withEventFields(
+          { attachments: [share] },
+          `${bot}, please check`
+        )
+        const [fileMessage, fileAppMention] = withEventFields(
+          { subtype: 'file_share', files: [file] },
+          bot
+        )
+        return [
+          ['R22.12', edit[0], edit[1], 'status'],
+          [
+            'R22.13',
+            shareMessage!,
+            shareAppMention!,
+            ', please check\n\nForwarded message from fixture-author (U0PERSON001):\nthe forwarded text',
+          ],
+          ['R22.15', fileMessage!, fileAppMention!, ''],
+        ]
+      })()
+      for (const [row, message, appMention, content] of builtCopies) {
+        expect(await joint.deliver(target.targetId, message)).toEqual(ACCEPTED)
+        expect(await joint.deliver(target.targetId, appMention)).toEqual(ACCEPTED)
+        const ids = joint.received.slice(-2).map(item => item.request.providerEventId)
+        expect(ids[0]).toBe(ids[1])
+        expected.push([row, ids[0]!, [content, content]])
+      }
+      await joint.channelReader.flushConversationQueues()
+
+      // Liveness witness: two hand-offs per channel row and one per 1:1 DM row reached
+      // channel-reader.
+      expect(joint.received).toHaveLength(
+        (bothCopies.length + builtCopies.length) * 2 + oneCopy.length
+      )
+      expect(expected.map(([row, id]) => [row, contentOf(id)])).toEqual(
+        expected.map(([row, , contents]) => [row, contents])
+      )
+    } finally {
+      await joint.close()
+    }
+  })
+
+  // R22.7: a post that is only the mention, in a channel: both copies are refused, and the
+  // same fake hands off R22.1, so the refusal is the reader's.
+  it('a post that is only the mention is refused in both copies', { timeout: 20_000 }, async () => {
+    const target = slackTarget('slack:joint-only-mention', 'slack-joint-only-mention', true)
+    const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
+    try {
+      const only = slackHumanEvent({
+        eventType: 'message',
+        text: mention(BOT_A_USER_ID),
+        ts: nextTs(),
+      })
+      const onlyCopy = twinEnvelope(only, 'app_mention')
+      expect(await joint.deliver(target.targetId, only)).toEqual(IGNORED)
+      expect(await joint.deliver(target.targetId, onlyCopy)).toEqual(IGNORED)
+      const hi = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} hi`,
+        ts: nextTs(),
+      })
+      expect(await joint.deliver(target.targetId, hi)).toEqual(ACCEPTED)
+      await joint.channelReader.flushConversationQueues()
+      expect(joint.received.map(item => item.request.providerEventId)).toEqual([messageEventId(hi)])
+    } finally {
+      await joint.close()
+    }
+  })
+
+  // S15, reader half (R40, R41, LV-5): a post that is only the mention opens the thread
+  // (`opensThread: true`) and is not handed off; once control-api answers that the bot
+  // follows the thread alone, an unmentioned reply in it is handed off.
+  it('a bare mention opens the thread and is not handed off', { timeout: 20_000 }, async () => {
+    const target = slackTarget('slack:joint-bare-mention', 'slack-joint-bare-mention', true)
+    const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
+    try {
+      const root = slackHumanEvent({
+        eventType: 'app_mention',
+        text: mention(BOT_A_USER_ID),
+        ts: nextTs(),
+      })
+      const rootCopy = twinEnvelope(root, 'message')
+      expect(await joint.deliver(target.targetId, root)).toEqual(IGNORED)
+      expect(await joint.deliver(target.targetId, rootCopy)).toEqual(IGNORED)
+      expect(joint.received).toHaveLength(0)
+      // Witness: both copies reached control-api's verify route with `opensThread: true`.
+      expect(
+        joint.controlApi.slackVerifyRequests
+          .filter(request => request.targetId === target.targetId)
+          .map(request => [request.botIdentity, request.opensThread])
+      ).toEqual([
+        ['required', true],
+        ['required', true],
+      ])
+
+      // Witness: the same channel-reader fake receives a mentioned post.
+      const hi = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} hi`,
+        ts: nextTs(),
+      })
+      expect(await joint.deliver(target.targetId, hi)).toEqual(ACCEPTED)
+
+      joint.controlApi.setSlackThreadState(target.targetId, 'sole')
+      const rootTs = (root.event as { ts: string }).ts
+      const reply = slackHumanEvent({
+        eventType: 'message',
+        text: 'and the reply',
+        ts: nextTs(),
+        threadTs: rootTs,
+      })
+      expect(await joint.deliver(target.targetId, reply)).toEqual(ACCEPTED)
+      await joint.channelReader.flushConversationQueues()
+      expect(
+        joint.received.map(item => [
+          item.request.providerEventId,
+          (item.request as { content?: unknown }).content,
+        ])
+      ).toEqual([
+        [messageEventId(hi), 'hi'],
+        [messageEventId(reply), 'and the reply'],
+      ])
     } finally {
       await joint.close()
     }
@@ -565,7 +802,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
       const target = slackTarget('slack:joint-last-retry', 'slack-joint-last-retry', false)
       const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
       try {
-        const accepted = slackHumanEvent({ eventType: 'message', text: 'first post', ts: nextTs() })
+        const accepted = slackHumanEvent({
+          eventType: 'message',
+          text: `${mention(BOT_A_USER_ID)} first post`,
+          ts: nextTs(),
+        })
         expect(await joint.deliver(target.targetId, accepted)).toEqual(ACCEPTED)
         await joint.channelReader.flushConversationQueues()
         expect(providerEventLines(messageEventId(accepted))).toHaveLength(1)
@@ -576,7 +817,7 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
         // that channel-reader never accepted.
         const control = slackHumanEvent({
           eventType: 'message',
-          text: 'control post',
+          text: `${mention(BOT_A_USER_ID)} control post`,
           ts: nextTs(),
         })
         expect(
@@ -702,7 +943,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     const joint = await startJoint({ targets: [target], rateLimitMaxRequests: 120 })
     try {
       await joint.adapter.disconnect()
-      const event = slackHumanEvent({ eventType: 'message', text: 'post while down', ts: nextTs() })
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} post while down`,
+        ts: nextTs(),
+      })
       const providerEventId = messageEventId(event)
 
       expect(await joint.deliver(target.targetId, event, '1')).toEqual(RETRY_ANSWER)
@@ -777,7 +1022,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     const wide = spellings('slack-joint-replay')
     const wideJoint = await startJoint({ targets: wide, rateLimitMaxRequests: 120 })
     try {
-      const event = slackHumanEvent({ eventType: 'message', text: 'replayed post', ts: nextTs() })
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} replayed post`,
+        ts: nextTs(),
+      })
       const providerEventId = messageEventId(event)
       expect(await replay(wideJoint, wide, event)).toEqual(Array(11).fill(ACCEPTED))
       // Liveness witness: the 11 copies were verified and reached channel-reader.
@@ -799,7 +1048,11 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
     const narrow = spellings('slack-joint-replay-bucket')
     const narrowJoint = await startJoint({ targets: narrow, rateLimitMaxRequests: 4 })
     try {
-      const event = slackHumanEvent({ eventType: 'message', text: 'replayed post', ts: nextTs() })
+      const event = slackHumanEvent({
+        eventType: 'message',
+        text: `${mention(BOT_A_USER_ID)} replayed post`,
+        ts: nextTs(),
+      })
       const providerEventId = messageEventId(event)
       expect(await replay(narrowJoint, narrow, event)).toEqual([
         ...Array(4).fill(ACCEPTED),

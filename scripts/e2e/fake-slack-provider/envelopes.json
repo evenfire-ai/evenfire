@@ -1,5 +1,5 @@
 {
-  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does.",
+  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or a thread, or is only a mention, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position or is a text approval command, and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does.",
   "fixtureEpochSeconds": 1700000000,
   "workspace": {
     "teamId": "T00000001",
@@ -243,7 +243,7 @@
     {
       "name": "a human mention leads, then a mention of bot A",
       "expectProviderEvents": 1,
-      "expectAcceptDuplicates": 0,
+      "expectAcceptDuplicates": 1,
       "deliveries": [
         {
           "app": "B",
@@ -314,7 +314,7 @@
         {
           "app": "A",
           "source": "capture",
-          "expect": "ignored",
+          "expect": "handoff",
           "payload": {
             "token": "fake-verification-token",
             "team_id": "T00000001",
@@ -445,12 +445,12 @@
     {
       "name": "a message that mentions both bots",
       "expectProviderEvents": 2,
-      "expectAcceptDuplicates": 1,
+      "expectAcceptDuplicates": 2,
       "deliveries": [
         {
           "app": "B",
           "source": "capture",
-          "expect": "ignored",
+          "expect": "handoff",
           "payload": {
             "token": "fake-verification-token",
             "team_id": "T00000001",

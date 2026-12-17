@@ -78,7 +78,8 @@ binary and login works without them. An `Azure CLI: not installed` line in
    80 characters is accepted, matching what the CRD and the API allow. Avoid
    quotes and shell metacharacters, since the name is interpolated into the
    command you are about to copy.
-5. Decide whether the bot answers only when mentioned.
+5. There is no reply-behavior choice: in a channel the bot answers only a
+   message that mentions it, and in a personal chat it answers every message.
 
 The panel now shows the `teams app create` command with your endpoint filled in.
 Copy it and run it. The same command is available later on the channel's edit
@@ -251,7 +252,6 @@ spec:
     appName: 'teams-support'
     appId: '00000000-0000-0000-0000-000000000000' # CLIENT_ID
     tenantId: '00000000-0000-0000-0000-000000000000' # TENANT_ID
-    replyOnlyWhenMentioned: true
   teams:
     - channelId: '19:…@thread.tacv2' # Bot Framework conversation id
       tenantId: '00000000-0000-0000-0000-000000000000'
@@ -275,7 +275,7 @@ will not act on it.
    first.
 5. Send the verification command:
    - Direct message: `verify 123456`
-   - Channel with mention-only on: `@YourBot verify 123456`
+   - Channel: `@YourBot verify 123456`
 
 The bot replies `Teams identity confirmed.` and the account shows as connected.
 The code expires, so if it lapses, start the connection again rather than
@@ -288,7 +288,7 @@ day.
 
 ## Talk to the agent
 
-Message the bot, mentioning it if mention-only is on. In a channel the reply
+Message the bot. In a channel, mention it in each message. In a channel the reply
 arrives in a thread. Tool progress appears as the agent works, and a failed tool
 renders as a short sentence rather than a raw error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
