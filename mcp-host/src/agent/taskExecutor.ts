@@ -92,6 +92,7 @@ import {
   validateToolLinkages,
 } from '../core/orchestration/toolUseLoop'
 import {
+  SPAWN_AGENT_TOOL_NAME,
   appendToolResults,
   collectToolAttachments,
   mergeCollectedAttachments,
@@ -112,6 +113,7 @@ import {
   DESKTOP_ENVIRONMENT_HINT,
   DefaultPromptBuilder,
   GFS_WORKSPACE_FILE_GUIDANCE_TEXT,
+  HELPERS_TEXT,
   MCP_SERVER_SELECTION_TEXT,
   MEMORY_GUIDANCE_TEXT,
   WORKFLOW_RECIPES_TEXT,
@@ -3009,6 +3011,8 @@ export class TaskExecutor {
       tools.some(t => t.name === 'clerum__tool_search'),
       // #1003 — the discovery guidance text depends on the native presentation.
       appConfig.nativeToolPresentation,
+      // Spawn comes and goes with the Host helper switch between turns.
+      tools.some(t => t.name === SPAWN_AGENT_TOOL_NAME),
     ])
     // R2 — the system prompt embeds the model name, so a cache entry built for a
     // different (e.g. just-swapped) model is a miss: rebuild, but keep the frozen
@@ -3048,6 +3052,9 @@ export class TaskExecutor {
     const hasMcpTools = tools.some(t => t.name.includes('__'))
     // The registered bridge is the same source of truth as the legacy prompt.
     const hasToolDiscovery = tools.some(t => t.name === 'clerum__tool_search')
+    // Read from this turn's tool list, never from the Host switch: spawn is
+    // registered only on a parent channel turn with the switch on.
+    const hasSpawnTool = tools.some(t => t.name === SPAWN_AGENT_TOOL_NAME)
     const capabilities = hasCapabilities ? CAPABILITY_CONTRACT_TEXT : ''
     const platformHints: string[] = []
     if (hasDesktopTools) {
@@ -3068,6 +3075,7 @@ export class TaskExecutor {
         ? toolDiscoveryText(appConfig.nativeToolPresentation)
         : '',
       memoryGuidance: hasMemoryTools ? MEMORY_GUIDANCE_TEXT : '',
+      helpersGuidance: hasSpawnTool ? HELPERS_TEXT : '',
     })
     if (this.identityAbortReason !== null) {
       return parts
