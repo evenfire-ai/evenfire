@@ -347,6 +347,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       providerChannelIds: chatIds,
       hostRef: CALLER,
       limit: 20,
+      adapter: null,
     })
   }
 
@@ -566,6 +567,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         providerWorkspaceId: WORKSPACE,
         hostRef: CALLER,
         limit: 20,
+        adapter: slackChannelMediumAdapter,
       })
     }
 
@@ -957,6 +959,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         providerWorkspaceId: WORKSPACE,
         hostRef: HOST,
         ownsCommunicationChannel: owns,
+        adapter: slackChannelMediumAdapter,
       }
 
       expect(await acknowledgeNotificationDelivery(values)).toBe(false)

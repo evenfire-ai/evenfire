@@ -206,19 +206,20 @@ async function updateTerminalNotificationDelivery(
       providerUserId: terminalParams[5],
       providerDirectoryUserId: terminalParams[5],
     })?.providerAccountId ?? null
-  // A plugin delivery of a medium with an adapter is bound to the
+  // A plugin delivery claimed under the medium of an adapter is bound to the
   // CommunicationChannel its claim recorded: the caller must own that channel.
-  // No row (an unknown id or an approval event) and a NULL column give no
-  // claimed ref and no owner call; the UPDATE then refuses such a plugin
-  // delivery. Telegram passes NULL.
+  // A row of another claimed medium, an unknown id, an approval event, and a
+  // NULL column give no claimed ref and no owner call; the UPDATE then refuses
+  // such a plugin delivery. Telegram passes NULL.
   let claimedCommunicationChannelRef: string | null = null
   if (adapter !== null) {
     const claimed = await db.query(
       `SELECT claimed_communication_channel_ref AS ref
          FROM notification_deliveries
         WHERE id = $1
-          AND event_type = 'plugin_workload_sdk.notification'`,
-      [terminalParams[0]]
+          AND event_type = 'plugin_workload_sdk.notification'
+          AND claimed_medium = $2`,
+      [terminalParams[0], adapter.medium]
     )
     const row = claimed.rows[0] as { ref?: string | null } | undefined
     claimedCommunicationChannelRef = row?.ref ?? null

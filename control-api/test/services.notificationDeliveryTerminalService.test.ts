@@ -221,7 +221,7 @@ describe('notificationDeliveryTerminalService', () => {
       expect(String(mockedPoolQuery.mock.calls[0]![0])).toContain(
         'SELECT claimed_communication_channel_ref AS ref'
       )
-      expect(mockedPoolQuery.mock.calls[0]![1]).toEqual(['sdk-1'])
+      expect(mockedPoolQuery.mock.calls[0]![1]).toEqual(['sdk-1', 'slack'])
       expect(ownsCommunicationChannel).toHaveBeenCalledTimes(1)
       expect(ownsCommunicationChannel).toHaveBeenCalledWith('channels/team-a')
       expect(String(mockedPoolQuery.mock.calls[1]![0])).toContain('UPDATE notification_deliveries')

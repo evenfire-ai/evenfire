@@ -2037,6 +2037,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
             communicationChannelRef: ref('A'),
             providerWorkspaceId: WORKSPACE,
             hostRef,
+            adapter: slackChannelMediumAdapter,
           }
           const clientA = await pool.connect()
           let first: Awaited<ReturnType<typeof claimNotificationDeliveries>>
