@@ -1,19 +1,21 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type {
   KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
   PointerEvent as ReactPointerEvent,
   RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { Button, IconButton } from '@components/Common'
 import { IconClose } from '@components/SidebarNav/icons'
-import type { GfsMermaidViewerSelection } from './types'
 
 const MIN_DIAGRAM_ZOOM = 0.01
 const MAX_DIAGRAM_ZOOM = 4
 
 type MermaidViewerProps = {
-  selection: GfsMermaidViewerSelection
+  pane: HTMLElement
+  src: string | undefined
+  fallback: ReactNode
   onClose: () => void
   viewerRef: RefObject<HTMLElement | null>
   closeButtonRef: RefObject<HTMLButtonElement | null>
@@ -28,7 +30,9 @@ function isNativeControl(target: EventTarget | null): boolean {
 }
 
 export function MermaidViewer({
-  selection,
+  pane,
+  src,
+  fallback,
   onClose,
   viewerRef,
   closeButtonRef,
@@ -36,7 +40,11 @@ export function MermaidViewer({
   const viewerTitleId = useId()
   const [zoom, setZoom] = useState(1)
   const [fitScale, setFitScale] = useState(1)
-  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
+  const [naturalSize, setNaturalSize] = useState<{
+    src: string
+    width: number
+    height: number
+  } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [zoomTooltipVisible, setZoomTooltipVisible] = useState(false)
   const viewportRef = useRef<HTMLDivElement | null>(null)
@@ -76,6 +84,16 @@ export function MermaidViewer({
     }
   }, [updateFitScale])
 
+  useLayoutEffect(() => {
+    const drag = dragRef.current
+    const viewport = viewportRef.current
+    if (!drag) return
+    dragRef.current = null
+    setDragging(false)
+    if (viewport?.hasPointerCapture(drag.pointerId)) viewport.releasePointerCapture(drag.pointerId)
+  }, [src])
+
+  const imageSize = naturalSize?.src === src ? naturalSize : null
   const closeViewer = useCallback(() => onClose(), [onClose])
   const fitDiagram = () => {
     zoomModeRef.current = 'fit'
@@ -123,7 +141,7 @@ export function MermaidViewer({
   }
 
   const handlePanStart = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || zoom <= fitScale) return
+    if (!src || event.button !== 0 || zoom <= fitScale) return
     const viewport = viewportRef.current
     if (!viewport) return
     try {
@@ -273,24 +291,31 @@ export function MermaidViewer({
           role="region"
           tabIndex={0}
         >
-          <img
-            alt={`Mermaid diagram at ${Math.round(zoom * 100)}% zoom`}
-            draggable={false}
-            height={naturalSize ? Math.max(1, Math.round(naturalSize.height * zoom)) : undefined}
-            onLoad={event => {
-              setNaturalSize({
-                width: event.currentTarget.naturalWidth,
-                height: event.currentTarget.naturalHeight,
-              })
-              updateFitScale()
-            }}
-            ref={viewerImageRef}
-            src={selection.src}
-            width={naturalSize ? Math.max(1, Math.round(naturalSize.width * zoom)) : undefined}
-          />
+          {src ? (
+            <img
+              alt={`Mermaid diagram at ${Math.round(zoom * 100)}% zoom`}
+              draggable={false}
+              height={imageSize ? Math.max(1, Math.round(imageSize.height * zoom)) : undefined}
+              key={src}
+              onLoad={event => {
+                if (event.currentTarget !== viewerImageRef.current) return
+                setNaturalSize({
+                  src,
+                  width: event.currentTarget.naturalWidth,
+                  height: event.currentTarget.naturalHeight,
+                })
+                updateFitScale()
+              }}
+              ref={viewerImageRef}
+              src={src}
+              width={imageSize ? Math.max(1, Math.round(imageSize.width * zoom)) : undefined}
+            />
+          ) : (
+            fallback
+          )}
         </div>
       </section>
     </div>,
-    selection.pane
+    pane
   )
 }

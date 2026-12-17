@@ -1,5 +1,10 @@
 import type { Mermaid } from 'mermaid'
-import { GFS_MERMAID_CONFIG, GFS_MERMAID_RENDER_ID_PREFIX } from '@constants/gfsMermaid'
+import {
+  GFS_MERMAID_APPEARANCE_CONFIG,
+  GFS_MERMAID_CONFIG,
+  GFS_MERMAID_RENDER_ID_PREFIX,
+} from '@constants/gfsMermaid'
+import type { ThemeMode } from '@/uiTypes'
 import type { GfsMermaidStage } from './gfsMermaid.types'
 
 type MermaidModule = { default: Mermaid }
@@ -20,6 +25,7 @@ const importMermaidModule = (): Promise<MermaidModule> => import('mermaid')
 // Module-level state shared by every diagram (spec 140 A1 S1/S3).
 let importMermaid: () => Promise<MermaidModule> = importMermaidModule
 let mermaidLoader: Promise<Mermaid> | null = null
+let renderTail: Promise<void> = Promise.resolve()
 let renderSeq = 0
 
 /**
@@ -31,21 +37,15 @@ export function usesUnsupportedMermaidSettings(source: string): boolean {
 }
 
 /**
- * Loads and configures Mermaid once for the whole renderer (single flight).
- * Every caller shares the same promise; `initialize` runs exactly once, before
- * the promise resolves. A rejected load (chunk load or init failure) clears the
- * cache and rethrows, so a later diagram retries the import.
+ * Shares one lazy Mermaid import across the renderer. A failed import clears
+ * the cache so a later request can retry.
  */
 export function loadMermaid(): Promise<Mermaid> {
   if (mermaidLoader) return mermaidLoader
   const loader: Promise<Mermaid> = importMermaid()
-    .then(({ default: mermaid }) => {
-      mermaid.initialize(GFS_MERMAID_CONFIG)
-      return mermaid
-    })
+    .then(({ default: mermaid }) => mermaid)
     .catch((error: unknown) => {
-      // Import or initialize failed: forget this load so the next diagram
-      // retries, and rethrow so every waiting diagram shows its fallback.
+      // Let later requests retry the import and notify every current waiter.
       if (mermaidLoader === loader) mermaidLoader = null
       throw error
     })
@@ -97,12 +97,12 @@ function sizeSvgFromViewBox(svg: string): string {
  *
  * Rejects with a `GfsMermaidStageError` when Mermaid cannot load, the source
  * cannot be rendered, or the output cannot be sized. Resolves `null` without
- * rendering when `isCurrent` reports, once Mermaid has loaded, that the caller
- * no longer wants the result (its source changed or it unmounted meanwhile).
+ * rendering when the caller retires its attempt before admission.
  */
 export async function renderMermaidToDataUri(
   source: string,
-  isCurrent: () => boolean = () => true
+  isCurrent: () => boolean = () => true,
+  appearance: ThemeMode = 'light'
 ): Promise<string | null> {
   let mermaid: Mermaid
   try {
@@ -110,30 +110,43 @@ export async function renderMermaidToDataUri(
   } catch (error) {
     throw new GfsMermaidStageError('load', error)
   }
-  if (!isCurrent()) return null
-  let svg: string
+  // Mermaid queues native renders, while initialize updates its shared settings
+  // immediately. Hold this turn until the configured native render settles.
+  const operation = renderTail.then(async () => {
+    if (!isCurrent()) return null
+    try {
+      mermaid.initialize({ ...GFS_MERMAID_CONFIG, ...GFS_MERMAID_APPEARANCE_CONFIG[appearance] })
+    } catch (error) {
+      throw new GfsMermaidStageError('load', error)
+    }
+    try {
+      return await mermaid.render(`${GFS_MERMAID_RENDER_ID_PREFIX}${++renderSeq}`, source)
+    } catch (error) {
+      throw new GfsMermaidStageError('render', error)
+    }
+  })
+  // The individual caller observes its rejection; the next turn still runs.
+  renderTail = operation.then(
+    () => undefined,
+    () => undefined
+  )
+  const result = await operation
+  if (!result) return null
   try {
-    // Defensive: Mermaid already serializes renders through its own queue and
-    // replaces an element with a reused id; a fresh id per call keeps two
-    // diagrams from ever sharing one (owner-approved hardening, spec 140 r2).
-    ;({ svg } = await mermaid.render(`${GFS_MERMAID_RENDER_ID_PREFIX}${++renderSeq}`, source))
-  } catch (error) {
-    throw new GfsMermaidStageError('render', error)
-  }
-  try {
-    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sizeSvgFromViewBox(svg))}`
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sizeSvgFromViewBox(result.svg))}`
   } catch (error) {
     throw new GfsMermaidStageError('size', error)
   }
 }
 
 /**
- * TEST-ONLY. Clears the shared loader and the render-id counter, and optionally
+ * TEST-ONLY. Resets the shared loader, queue and render ID sequence, and optionally
  * replaces the `import('mermaid')` seam so a test can control when (and whether)
  * the module load settles. Production never calls this.
  */
 export function resetGfsMermaidForTests(importer?: () => Promise<MermaidModule>): void {
   mermaidLoader = null
+  renderTail = Promise.resolve()
   renderSeq = 0
   importMermaid = importer ?? importMermaidModule
 }
