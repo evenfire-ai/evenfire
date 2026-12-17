@@ -2,8 +2,8 @@ import type { RefObject } from 'react'
 import type { HostResource } from '@lib/api'
 import type { EffectiveApproval } from '@lib/approvalEffective'
 import type { LooseningItem } from '@lib/approvalLoosening'
+import type { CodeDefault, NativeToolMeta } from '@lib/approvalNativeTools'
 import type { ToolsSaveInput, ToolsSaveOutcome } from '@lib/hostApprovalSave'
-import type { CodeDefault, NativeToolMeta } from './constants'
 
 export type RowState = 'default' | 'required' | 'skip'
 

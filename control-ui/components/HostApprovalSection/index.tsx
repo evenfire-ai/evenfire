@@ -5,6 +5,7 @@ import { IconAlertTriangle, IconX } from '@components/icons'
 import { Button, Field, SelectInput, TextInput } from '@components/ui'
 import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import { looseningItems } from '@lib/approvalLoosening'
+import { NATIVE_TOOLS } from '@lib/approvalNativeTools'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   TOOLS_CHANGED_MESSAGE,
@@ -21,7 +22,6 @@ import {
   CLUSTER_DEFAULT_TEXT,
   CUSTOM_TOOL_HINT,
   EXPLICIT_REQUIRED_NOTES,
-  NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
   RECONFIRM_NOT_SENT_MESSAGE,
   SAVE_REFUSED_TEXT,

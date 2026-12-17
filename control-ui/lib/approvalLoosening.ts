@@ -36,7 +36,6 @@
  * removes the last such Required lists the follower on its own path
  * (`leader_required_removed`), even though the save does not edit it.
  */
-import { NATIVE_TOOLS, type NativeToolMeta } from '@/components/HostApprovalSection/constants'
 import {
   type ApprovalMode,
   type EffectiveApproval,
@@ -47,6 +46,7 @@ import {
   modeRank,
   reachableMode,
 } from './approvalEffective'
+import { NATIVE_TOOLS, type NativeToolMeta } from './approvalNativeTools'
 import { isPlainObject } from './unknownValue'
 
 export const LOOSENING_RULES = [

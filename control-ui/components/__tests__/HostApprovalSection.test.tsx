@@ -23,6 +23,7 @@ import {
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { type HostResource, formatApiError } from '../../lib/api'
+import { NATIVE_TOOLS } from '../../lib/approvalNativeTools'
 import { CRON_MANAGE_CONDITIONS } from '../../lib/approvalToolCatalog'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
@@ -67,7 +68,6 @@ import {
   FIRST_SAVE_DIALOG_TITLE,
   FIRST_SAVE_POLICY_LABEL,
   LOOSENING_DIALOG_TITLE,
-  NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
 } from '../HostApprovalSection/constants'
 import { useApprovalToolsSection } from '../HostApprovalSection/hooks'

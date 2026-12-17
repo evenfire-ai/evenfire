@@ -67,7 +67,6 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { NATIVE_TOOLS } from '../../components/HostApprovalSection/constants'
 import { TOOL_PARITY_EXCLUSIONS } from '../../test/fixtures/toolParityExclusions'
 import { effectiveApproval } from '../approvalEffective'
 import {
@@ -79,6 +78,7 @@ import {
   looseningItemsConfirmed,
   sameLooseningItems,
 } from '../approvalLoosening'
+import { NATIVE_TOOLS } from '../approvalNativeTools'
 
 type Ceiling = 'manual' | 'auto' | 'allow_all'
 type Override = 'true' | 'false' | 'absent'
