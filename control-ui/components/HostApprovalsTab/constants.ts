@@ -95,7 +95,7 @@ export const FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION =
 
 /** Auto's full description, in the card's read view. */
 export const AUTO_DESCRIPTION =
-  'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address. git_read runs with no card when it returns only names and metadata.'
+  'Read-only shell commands run after a model check. HTTP requests run with no card and can reach any public address unless your platform team set an allowlist. Git reads that return only names and metadata run with no card.'
 
 /**
  * Allow all's full description, in the card's read view. Telegram, Slack and
@@ -103,7 +103,7 @@ export const AUTO_DESCRIPTION =
  * of cron_manage and guardrail 'ask' rules.
  */
 export const ALLOW_ALL_DESCRIPTION =
-  "Gated calls run with no card, including tools set to Required. In Desktop and email, cron_manage asks whenever Manual would and guardrail 'ask' rules still ask. Telegram, Slack and Teams have no approval step, so there a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused. For single-user agents."
+  "Gated calls run with no card, including tools set to Required. In Desktop and email, guardrail 'ask' rules and the schedule tool still ask as in Manual. Telegram, Slack and Teams have no approval step, so they refuse a guardrail 'ask' rule and a new or re-enabled schedule on a stateless agent. For single-user agents."
 
 /**
  * Manual's description. `skip` is the Skip list; the tools that never ask
@@ -281,7 +281,7 @@ export const LISTED_PEOPLE_HINTS: Readonly<Record<MessagingChannel, string>> = {
 
 /** Under the channel table: what each channel's switch does. */
 export const CHANNEL_SWITCH_NOTE =
-  'Telegram, Slack, Teams: on runs chats at the highest mode, for the people the policy allows; off keeps them at Manual. Email: on lets a sender raise their own chat by sending "approval-mode auto" or "approval-mode allow-all", up to the highest mode.'
+  'On: Telegram, Slack and Teams chats run at the highest mode, and email senders can raise their own chat up to it, for the people the policy allows. Off: Manual.'
 
 export const HOW_TO_FIND_IDS_LABEL = 'How to find these IDs'
 
@@ -347,7 +347,7 @@ export const EMAIL_EVERYONE_RAISE_NOTE =
 
 /** Every first save's dialog: the cluster default it replaces cannot be read. */
 export const CLUSTER_DEFAULT_REPLACED_NOTE =
-  'This replaces the cluster default for this agent. The cluster rules may have been stricter than the values shown. Per-tool overrides the cluster default set no longer apply, so a tool it set to Required may now run without a card.'
+  'This replaces the cluster default for this agent, which may have been stricter: a tool it set to Required may now run without a card.'
 
 /** The success toast of a card save in the tab that ran it (spec section 6.9 step 10). */
 export const MODES_SAVED_TOAST = 'Modes and channels saved.'
@@ -357,7 +357,7 @@ export const MODES_SAVED_TOAST = 'Modes and channels saved.'
  * the latest values as `stored`, so Cancel shows them with no reload.
  */
 export const CARD_CONFLICT_MESSAGE =
-  'These settings were changed elsewhere since you opened them. Nothing was saved. Press Cancel to see the latest; your draft stays here until you do.'
+  'These settings changed elsewhere since you opened them. Nothing was saved. Press Cancel to see the latest.'
 
 /** Spec section 6.9 step 10: a saved change lowers a channel's outcome to Manual. */
 export const LOWERED_TO_MANUAL_SENTENCE = 'Approvals that chats already gave apply again at Manual.'
@@ -431,8 +431,7 @@ export const SKIP_TOOLS_TEXT = 'tools set to Skip'
  * conditions, do not read well inline.
  */
 export const NEVER_ASK_LISTED_BELOW_TEXT = 'tools that never ask (listed below)'
-export const CHATS_ALREADY_GAVE_TEXT =
-  "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec, http_request and git_read, in chats that were already in Manual (a shell approval also covers git_read); cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule)."
+export const CHATS_ALREADY_GAVE_TEXT = 'approvals chats already gave; and scheduled tasks.'
 export const NO_EFFECT_WHEN_OFF_TEXT =
   'This has no effect if your platform team turned approvals off for the cluster.'
 
@@ -443,7 +442,7 @@ export const NO_EFFECT_WHEN_OFF_TEXT =
  * card" follows it.
  */
 export const CREATED_BLOCK_TEXT =
-  'This agent now has its own approval settings, which replace the cluster default: per-tool overrides the cluster default set no longer apply, so a tool it set to Required may now run without a card, and "Who can run above Manual from a channel" is now "Everyone". Review both before you raise the highest mode again.'
+  'This agent now has its own approval settings in place of the cluster default: a tool the default set to Required may now run without a card, and "Who can run above Manual from a channel" is "Everyone". Review both before you raise the highest mode again.'
 
 /**
  * Spec §6.3 B1: what the switch's older-CRD failure adds after B0's older-CRD
@@ -506,7 +505,7 @@ export const OFF_SWITCH_FALLBACK_INTRO = 'To set Manual by hand, run:'
  * modeCeiling the command can store the empty block control-api refuses.
  */
 export const MERGE_PATCH_CAVEAT =
-  'This command needs a Host CRD that declares modeCeiling. On an older CRD it can leave empty approval settings, which replace the cluster default. Apply the current CRDs first.'
+  'This command needs the current Host CRDs. On older ones it can leave empty approval settings that replace the cluster default.'
 
 /**
  * Spec §6.3 B1 ("Empty settings remain"): what comes before the command that

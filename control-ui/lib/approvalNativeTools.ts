@@ -304,7 +304,7 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     codeDefault: 'required',
     description: 'Outbound HTTP requests (GET/POST/PUT/DELETE).',
     riskHint:
-      'Skipping approval relies on CLERUM_HTTP_ALLOWLIST being set in the mcp-host ConfigMap. Confirm that gate before applying.',
+      'Skip is safe only if your platform team set an HTTP allowlist. Check with them before saving.',
   },
   {
     name: 'json_transform',

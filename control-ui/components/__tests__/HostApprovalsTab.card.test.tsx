@@ -525,7 +525,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       "Up to each channel's cap. Desktop and email stay at Manual."
     )
     expect(AUTO_DESCRIPTION).toBe(
-      'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address. git_read runs with no card when it returns only names and metadata.'
+      'Read-only shell commands run after a model check. HTTP requests run with no card and can reach any public address unless your platform team set an allowlist. Git reads that return only names and metadata run with no card.'
     )
     expect(listedPeopleNote(['123456789', '987654321'], false)).toBe('Listed: 123456789, 987654321')
     expect(listedPeopleNote(['ana@example.com'], true)).toBe(
@@ -888,7 +888,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           'One address per line, exactly as the From header has it. Capital letters count. Anyone who can send mail as this address counts.',
       })
       expect(CHANNEL_SWITCH_NOTE).toBe(
-        'Telegram, Slack, Teams: on runs chats at the highest mode, for the people the policy allows; off keeps them at Manual. Email: on lets a sender raise their own chat by sending "approval-mode auto" or "approval-mode allow-all", up to the highest mode.'
+        'On: Telegram, Slack and Teams chats run at the highest mode, and email senders can raise their own chat up to it, for the people the policy allows. Off: Manual.'
       )
       expect(HOW_TO_FIND_IDS_LABEL).toBe('How to find these IDs')
       expect(HOW_TO_FIND_IDS_URL).toBe(
@@ -1521,11 +1521,11 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         'Anyone who can send mail as an address this agent accepts can raise their own chat.'
       )
       expect(CLUSTER_DEFAULT_REPLACED_NOTE).toBe(
-        'This replaces the cluster default for this agent. The cluster rules may have been stricter than the values shown. Per-tool overrides the cluster default set no longer apply, so a tool it set to Required may now run without a card.'
+        'This replaces the cluster default for this agent, which may have been stricter: a tool it set to Required may now run without a card.'
       )
       expect(MODES_SAVED_TOAST).toBe('Modes and channels saved.')
       expect(CARD_CONFLICT_MESSAGE).toBe(
-        'These settings were changed elsewhere since you opened them. Nothing was saved. Press Cancel to see the latest; your draft stays here until you do.'
+        'These settings changed elsewhere since you opened them. Nothing was saved. Press Cancel to see the latest.'
       )
       expect(LOWERED_TO_MANUAL_SENTENCE).toBe(
         'Approvals that chats already gave apply again at Manual.'
@@ -2689,7 +2689,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           [
             { kind: 'switch_ran' },
             [],
-            'Modes and channels for agent foo: "Set to Manual now" was pressed while this save ran, so nothing was saved.',
+            'Modes and channels for agent foo: "Set to Manual now" ran during this save, so nothing was saved.',
             'error',
           ],
           [
@@ -2738,7 +2738,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           ).options,
         })
         expect(SWITCH_RAN_TOAST).toBe(
-          '"Set to Manual now" was pressed while this save ran, so nothing was saved.'
+          '"Set to Manual now" ran during this save, so nothing was saved.'
         )
       })
     })

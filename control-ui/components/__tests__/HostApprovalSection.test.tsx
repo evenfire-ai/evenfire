@@ -384,7 +384,7 @@ describe('HostApprovalSection — read view', () => {
     const mark = (name: string) =>
       within(rowNode(name)).queryByRole('img', { name: /./ })?.getAttribute('aria-label') ?? null
 
-    expect(mark('http_request')).toMatch(/CLERUM_HTTP_ALLOWLIST/)
+    expect(mark('http_request')).toMatch(/HTTP allowlist/)
     // No riskHint: the loosening function still marks it.
     expect(mark('browser_open')).toBe('Set to Skip: calls can run without an approval card.')
     expect(mark('custom_lookup')).toMatch(/its default is not known here/)
@@ -425,9 +425,7 @@ describe('HostApprovalSection — edit view', () => {
     expect(mark('http_request'), 'at Default').toBeNull()
 
     setRow('http_request', 'skip')
-    expect(mark('http_request'), 'set to Skip').toEqual(
-      expect.stringMatching(/CLERUM_HTTP_ALLOWLIST/)
-    )
+    expect(mark('http_request'), 'set to Skip').toEqual(expect.stringMatching(/HTTP allowlist/))
     setRow('http_request', 'default')
     expect(mark('http_request'), 'back to Default').toBeNull()
 

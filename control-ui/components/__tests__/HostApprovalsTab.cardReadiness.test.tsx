@@ -34,7 +34,7 @@ import { type FakeControlApi, createFakeControlApi } from '../../test/fixtures/f
 
 // Spec §6.3 (B1 part), verbatim.
 const CREATED_BLOCK_TEXT =
-  'This agent now has its own approval settings, which replace the cluster default'
+  'This agent now has its own approval settings in place of the cluster default'
 // Spec §6.9, verbatim: what follows the older-CRD message.
 const UNTIL_THEN =
   'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'

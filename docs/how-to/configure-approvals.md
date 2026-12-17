@@ -741,19 +741,19 @@ When the button saves Manual, or finds it, while the card on the same page is
 open in **Edit** and not saving, the card's highest mode becomes Manual, and
 the card says "Highest mode was set to Manual just now." (or "Highest mode is
 Manual."). The rest of your draft stays. A card save that raises something
-and has not sent its write yet stops: '"Set to Manual now" was pressed while
-this save ran, so nothing was saved. Your draft is kept. Check the result
-above, then save again.' One whose write is already on its way is waited
+and has not sent its write yet stops: '"Set to Manual now" ran during this
+save, so nothing was saved. Check the result above, then save again.' The
+draft is kept. One whose write is already on its way is waited
 for, as above.
 
 On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
 Allow all, so the button writes there too: it creates the approval block
 `{ modeCeiling: manual }`. mcp-host then uses that block instead of the
 cluster default as a whole, so the page adds that the agent now has its own
-approval settings, which replace the cluster default: per-tool overrides the
-cluster default set no longer apply, and "Who can run above Manual from a
-channel" is now "Everyone". Review both before you raise the highest mode
-again. To keep the cluster default's `defaultPolicy`, `channels` and `tools`
+approval settings in place of the cluster default: a tool the default set to
+Required may now run without a card, and "Who can run above Manual from a
+channel" is "Everyone". Review both before you raise the highest mode again.
+To keep the cluster default's `defaultPolicy`, `channels` and `tools`
 for this agent, set them on the Host (see [Dev mode](#dev-mode-no-cluster)).
 
 If the button fails and its last read found no `spec.approval`, the page

@@ -706,26 +706,24 @@ export type SwitchMark = { runningAtSave: boolean; startedAtSave: number }
  * confirmation dialog the card shows again (spec §6.9 step 6).
  */
 export const RAISE_GUARD_LINE =
-  'Something else on this agent changed while you were editing, for example "Set to Manual now". Nothing is saved yet. Check the lines below before you save.'
+  'This agent changed while you were editing. Nothing is saved yet. Check the lines below before you save.'
 /**
  * Step 6, for `{ kind: 'generation_moved' }` when the dialog cannot show (the
  * tab unmounted or shows another agent): the root toast (spec §6.9 step 6).
  */
-export const RAISE_GUARD_TOAST =
-  'Something else on this agent changed while you were editing, for example "Set to Manual now". Nothing was saved.'
+export const RAISE_GUARD_TOAST = 'This agent changed while you were editing. Nothing was saved.'
 /**
  * Step 7, for `{ kind: 'switch_ran' }` (spec §6.3 B1, "Card save running"). It
  * claims no outcome of the run, which may still be going or may have failed.
  */
 export const SWITCH_RAN_MESSAGE =
-  '"Set to Manual now" was pressed while this save ran, so nothing was saved. Your draft is kept. Check the result above, then save again.'
+  '"Set to Manual now" ran during this save, so nothing was saved. Check the result above, then save again.'
 /**
  * Step 7, for `{ kind: 'switch_ran' }` when the tab unmounted or shows
  * another agent: the root toast's stop text after "Modes and channels for
  * agent <host>: " (spec §6.3 B1, §11), with no draft and no result on screen.
  */
-export const SWITCH_RAN_TOAST =
-  '"Set to Manual now" was pressed while this save ran, so nothing was saved.'
+export const SWITCH_RAN_TOAST = '"Set to Manual now" ran during this save, so nothing was saved.'
 
 export type SettingsSaveInput = {
   /** The agent (Host) name. */
