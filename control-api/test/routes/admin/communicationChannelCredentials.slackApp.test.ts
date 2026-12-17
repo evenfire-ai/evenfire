@@ -280,7 +280,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     const cluster = fakeSlackChannelCluster()
     const mergeSecret = attachMergeSecret(cluster)
     addStoredSlackChannel(cluster, 'a', BOT_A)
-    cluster.addChannel('b', slackSpec({ flag: true, secret: 'foreign-secret' }))
+    cluster.addChannel('b', slackSpec({ flag: true, secret: 'fake-foreign-secret' }))
     const sharedToken = fixtureBotToken('b-foreign')
     fake.identity(sharedToken, T1, BOT_A)
 
