@@ -29,7 +29,7 @@ send to link your account.
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
-   | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
+   | `users:read`                                                       | naming DM conversations at link time, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`) |
 
@@ -193,6 +193,13 @@ bot acts only on a message addressed to it:
   follows it too, the thread is shared for good, and in a shared thread each
   bot answers only the replies that mention it.
 
+  Only a mention written after the bot follows the thread counts. A bot of
+  another installation that was named in the thread before this bot was
+  mentioned there does not make the thread shared: this bot answers replies
+  there without a mention until someone names another bot again. Another of our
+  bots that has a channel here follows the thread itself, and then the thread
+  is shared.
+
 A top-level message that does not mention the bot is never acted on. The
 channel's `replyOnlyWhenMentioned` option no longer decides any of this for
 Slack; a stored value is kept and not read.
@@ -218,21 +225,28 @@ Slack app share one bot user, so a mention of it would address both. The app of
 a channel is the bot `user_id` that Slack's `auth.test` returns for the
 channel's bot token, not `slackSettings.workspaceId`.
 
-control-api checks this when a channel is created with credentials and when its
-settings are saved, before anything is written:
+control-api checks this before anything is written (`checkSlackAppPerChannel`)
+when a channel is created with credentials, when a credentials PUT carries
+`slack-bot-token` for a channel that is already a Slack channel, and when a
+spec PUT turns a channel into a Slack channel, on the token already stored. A
+spec PUT of a channel that is already a Slack channel is not checked: it
+cannot change the token. A bot token sent for a channel that is not a Slack
+channel yet is stored unchecked.
 
 - `409 slack_app_shared`: another External channel uses the same Slack app.
-  `conflictingChannels` names it, as `namespace/name`. Update the bot token of
-  one of the two channels through its credentials, then save the channel's
-  settings again.
+  `conflictingChannels` names it, as `namespace/name`. Enter the bot token of
+  another Slack app in this channel's credentials and save again.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
-  `providerError` carries Slack's error.
+  `providerError` is Slack's error, or `invalid_token_format` when the token
+  holds a character an HTTP header cannot carry.
 - `503 slack_app_check_unavailable`: Slack did not answer the check. This
   request saved nothing; try again.
 
-The credential routes are not checked, so a sharing made there, or one older
-than the check, is reported in the control-api log instead. Each time
-control-api starts, it runs `auth.test` once per Slack channel and logs:
+A sharing made outside these paths (kubectl, GitOps, two saves at the same
+moment, a create without credentials over an existing Secret), or one older
+than the check, is reported in the control-api log at each start instead. Such
+a sharing does not block later saves of those channels. Each time control-api
+starts, it runs `auth.test` once per Slack channel and logs:
 
 - one error per pair of channels that use the same Slack app, with
   `event: slack_shared_app`, `channels` (both, as `namespace/name`) and
@@ -645,8 +659,13 @@ app is `sole`, which control-api reads from its thread participation table. The
 app follows a thread alone once a person mentions it there, or when people
 reply under a post the app wrote, until a person names another bot there or
 another of our apps follows it too; from then on the thread is shared and each
-reply needs a mention. A top-level message that does not mention the app is
-never accepted. In a channel or group DM, typed approval commands still need
+reply needs a mention. Only a mention written after the bot follows the thread
+counts. A bot of another installation that was named in the thread before this
+bot was mentioned there does not make the thread shared: this bot answers
+replies there without a mention until someone names another bot again. Another
+of our bots that has a channel here follows the thread itself, and then the
+thread is shared. A top-level message that does not mention the app is never
+accepted. In a channel or group DM, typed approval commands still need
 the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
 DM a typed approval command needs no mention; use the backslash form
 (`\approve`).
@@ -900,6 +919,39 @@ build of the release that adds Slack threads.
 A reader from v0.13.0 or earlier answers Slack before `channel-reader` answers
 it. When `channel-reader` refuses a hand-off, that reader logs the refusal and
 Slack does not send the event again.
+
+### Upgrading from before Slack threads
+
+An edit of a Slack message, in DMs too, is a new event and runs the agent
+again for it: its id is `<ts>:edited:<edited.ts>`, the same for the `message`
+and `app_mention` copies of one edit, and an edit whose text did not change, or
+without `edited`, is dropped. A Slack channel stored with
+`replyOnlyWhenMentioned: false` ("All messages") now answers only a mention, a
+DM, or a reply in a thread it follows alone.
+
+Before rolling the reader back to a version from before the release that adds
+Slack threads, set `replyOnlyWhenMentioned: true` on every Slack and Teams
+channel whose stored value is not `true`. That reader answers every message of
+a channel whose stored value is not `true`; channels created since the release
+store no value, and Control UI no longer shows the option. List the values:
+
+```bash
+kubectl -n <namespace> get communicationchannels -o custom-columns=NAME:.metadata.name,SLACK:.spec.slackSettings.replyOnlyWhenMentioned,TEAMS:.spec.teamsSettings.replyOnlyWhenMentioned
+```
+
+Set it on each Slack channel whose `SLACK` value is not `true`, and on each
+Teams channel whose `TEAMS` value is not `true`:
+
+```bash
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"slackSettings":{"replyOnlyWhenMentioned":true}}}'
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"teamsSettings":{"replyOnlyWhenMentioned":true}}}'
+```
+
+Apply each patch only to a channel that already has that provider:
+`slackSettings.replyOnlyWhenMentioned` alone makes a channel a Slack channel
+for control-api (`workflowApprovalMediumSlackVerificationService.ts:149-151`),
+and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
+(`workflowApprovalMediumTeamsVerificationService.ts`).
 
 ## Troubleshooting
 

@@ -78,8 +78,10 @@ binary and login works without them. An `Azure CLI: not installed` line in
    80 characters is accepted, matching what the CRD and the API allow. Avoid
    quotes and shell metacharacters, since the name is interpolated into the
    command you are about to copy.
-5. There is no reply-behavior choice: in a channel the bot answers only a
-   message that mentions it, and in a personal chat it answers every message.
+5. There is no reply-behavior choice: in a channel or a group chat the bot
+   answers only a message that carries a mention; in a personal chat it answers
+   every message. With resource-specific consent a message that mentions someone
+   else also reaches the bot.
 
 The panel now shows the `teams app create` command with your endpoint filled in.
 Copy it and run it. The same command is available later on the channel's edit
@@ -288,9 +290,12 @@ day.
 
 ## Talk to the agent
 
-Message the bot. In a channel, mention it in each message. In a channel the reply
-arrives in a thread. Tool progress appears as the agent works, and a failed tool
-renders as a short sentence rather than a raw error, for example
+Message the bot. In a channel or a group chat the bot answers only a message
+that carries a mention; in a personal chat it answers every message. With
+resource-specific consent a message that mentions someone else also reaches the
+bot. In a channel the reply arrives in a thread. Tool progress appears as the
+agent works, and a failed tool renders as a short sentence rather than a raw
+error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
 The full error goes to the logs, not to chat.
 
@@ -316,6 +321,36 @@ Choosing an option records the decision and the agent continues.
 Approving with an "always" option is sticky for that tool. A later run will not
 prompt again until the decision is cleared, which looks like a broken approval
 flow when it is not.
+
+## Upgrading and rolling back
+
+A Teams channel stored with `replyOnlyWhenMentioned: false` ("All messages")
+now answers only a message that carries a mention in a channel or group chat,
+and every message in a personal chat.
+
+Before rolling the reader back to a version from before the release that adds
+Slack threads, set `replyOnlyWhenMentioned: true` on every Slack and Teams
+channel whose stored value is not `true`. That reader answers every message of
+a channel whose stored value is not `true`; channels created since the release
+store no value, and Control UI no longer shows the option. List the values:
+
+```bash
+kubectl -n <namespace> get communicationchannels -o custom-columns=NAME:.metadata.name,SLACK:.spec.slackSettings.replyOnlyWhenMentioned,TEAMS:.spec.teamsSettings.replyOnlyWhenMentioned
+```
+
+Set it on each Slack channel whose `SLACK` value is not `true`, and on each
+Teams channel whose `TEAMS` value is not `true`:
+
+```bash
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"slackSettings":{"replyOnlyWhenMentioned":true}}}'
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"teamsSettings":{"replyOnlyWhenMentioned":true}}}'
+```
+
+Apply each patch only to a channel that already has that provider:
+`slackSettings.replyOnlyWhenMentioned` alone makes a channel a Slack channel
+for control-api (`workflowApprovalMediumSlackVerificationService.ts:149-151`),
+and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
+(`workflowApprovalMediumTeamsVerificationService.ts`).
 
 ## Troubleshooting
 

@@ -904,7 +904,9 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
 
 /**
  * A `verify <code>` command in a Slack `message` or `app_mention` event with no
- * subtype or a file share (`SLACK_ENROLLMENT_ADMISSION`), never an edit. Null for every other
+ * subtype or a file share (`SLACK_ENROLLMENT_ADMISSION`). A `message_changed` edit is
+ * never read; an event that carries `edited` (the `app_mention` copy of an edit) is read
+ * like any other, with the edit event id `<ts>:edited:<edited.ts>`. Null for every other
  * payload, a thread reply also sent to the channel (`thread_broadcast`) included.
  */
 export function normalizeSlackEventEnrollment(
