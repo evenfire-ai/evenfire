@@ -5973,13 +5973,17 @@ td.cu-registry-description {
     gap: var(--cu-space-1);
   }
 
-  /* A radio's line and Details go under its label. */
+  /* A radio's label, line and Details stack in one column beside it. */
   .cu-host-approvals-tab__card-option {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .cu-host-approvals-tab__card-option > .cu-field > .cu-host-approvals-tab__card-option-line {
+    grid-column: 2;
   }
 
   .cu-host-approvals-tab__card-details {
-    grid-column: 1;
+    grid-column: 2;
   }
 }
 
@@ -6136,6 +6140,19 @@ td.cu-registry-description {
    the select out of the row. */
 .cu-host-approval-row .cu-host-approval-row__select {
   width: auto;
+}
+
+/* After the row rules above, which it overrides at the same specificity. */
+@media (max-width: 640px) {
+  /* A tool's name, select and description stack, as a Field reads. */
+  .cu-host-approval-row > .cu-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cu-host-approval-row > .cu-field > .cu-host-approval-row__state {
+    grid-column: 1;
+    grid-row: auto;
+  }
 }
 
 /* A warning in the first-save dialog's description, in body text rather than the description's muted tone. */

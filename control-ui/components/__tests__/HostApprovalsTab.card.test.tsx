@@ -4684,3 +4684,55 @@ describe('Approvals tab column widths (#2007 review AL-5)', () => {
     }
   })
 })
+
+describe('Approvals tab narrow layout (#2007 review AL-4)', () => {
+  it('keeps each radio beside its label, line and Details at 640px and below', () => {
+    // Each 640px block's body: rules one level deep, up to the block's own brace.
+    const media = Array.from(
+      CONTROL_UI_CSS.matchAll(
+        /@media\s*\(max-width:\s*640px\)\s*\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}/g
+      ),
+      match => match[1]
+    ).find(block => block.includes('.cu-host-approvals-tab__card-option'))
+    expect(media, 'a 640px block styles the radio rows').toBeDefined()
+    const ruleIn = (selector: string) =>
+      media?.match(
+        new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:,[^{]*)?\\{([^}]*)\\}`)
+      )?.[1] ?? ''
+
+    expect(ruleIn('.cu-host-approvals-tab__card-option')).toMatch(
+      /grid-template-columns:\s*auto minmax\(0, 1fr\);/
+    )
+    expect(
+      ruleIn(
+        '.cu-host-approvals-tab__card-option > .cu-field > .cu-host-approvals-tab__card-option-line'
+      )
+    ).toMatch(/grid-column:\s*2;/)
+    expect(ruleIn('.cu-host-approvals-tab__card-details')).toMatch(/grid-column:\s*2;/)
+  })
+
+  it("stacks a per-tool row's name, select and description at 640px and below", () => {
+    const media = Array.from(
+      CONTROL_UI_CSS.matchAll(
+        /@media\s*\(max-width:\s*640px\)\s*\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}/g
+      ),
+      match => match[1]
+    ).find(block => block.includes('.cu-host-approval-row > .cu-field'))
+    expect(media, 'a 640px block styles the per-tool rows').toBeDefined()
+    // The block overrides the row rules at the same specificity, so it must come after them.
+    expect(CONTROL_UI_CSS.indexOf(media as string)).toBeGreaterThan(
+      CONTROL_UI_CSS.search(/(?:^|\n)\.cu-host-approval-row > \.cu-field\s*\{/)
+    )
+    const ruleIn = (selector: string) =>
+      media?.match(
+        new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`)
+      )?.[1] ?? ''
+
+    expect(ruleIn('.cu-host-approval-row > .cu-field')).toMatch(
+      /grid-template-columns:\s*minmax\(0, 1fr\);/
+    )
+    expect(ruleIn('.cu-host-approval-row > .cu-field > .cu-host-approval-row__state')).toMatch(
+      /grid-column:\s*1;[\s\S]*grid-row:\s*auto;/
+    )
+  })
+})
