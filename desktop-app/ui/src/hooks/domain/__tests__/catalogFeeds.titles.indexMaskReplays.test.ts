@@ -107,11 +107,14 @@ const titleIn = (w: World, feed: 'all' | 'agent:a', chatId: string) =>
 
 describe('index mask replays (model world)', () => {
   /**
-   * r3-1 · N-1 · V13 vaciado por E-AN × V3 (máscara) no vaciada × F-5.
-   * Rename y rollback con el agente EN la lista (V13 = rollback, sin taint CE8).
-   * Una lectura del índice cae entre la escritura del rename y la del rollback:
-   * la máscara guarda I = rechazado; V13 la tapa. El agente sale (V13 se borra,
-   * la máscara no) y vuelve; su relectura falla. Con Sv nulo, D = I = rechazado.
+   * r3-1: the chat's local title is cleared when its agent leaves the access
+   * list, but the index sample was not. A rename and its rollback run with the
+   * agent in the list (the local title holds the rollback; no CE8 taint). An
+   * index read lands between the rename's disk write and the rollback's, so the
+   * index mask samples the refused title; the local title hides it. The agent
+   * leaves (the local title goes, the sample stays) and comes back, and its
+   * re-read fails. With no server title, the row falls back to the stale
+   * sample and shows the refused title.
    */
   it('r3-1: V13 cleared on E-AN uncovers a stale index sample with the refused title (N-1)', async () => {
     const w = await replay(
@@ -176,9 +179,10 @@ describe('index mask replays (model world)', () => {
   })
 
   /**
-   * r3-1b · N-1 sin ningún fallo de lectura: la muestra vieja (I = rechazado) de
-   * una fachada llega DESPUÉS de la relectura del agente que vuelve. Nada ordena
-   * las lecturas del índice entre sí: gana la última en llegar, no la última emitida.
+   * r3-1b: the refused title comes back with no failed read. A facade's stale
+   * index sample (holding the refused title) answers AFTER the re-read of the
+   * agent that came back. Nothing orders index reads among themselves, so
+   * without an issue order the last to answer wins, not the last issued.
    */
   it('r3-1b: a facade sample answered after the comeback re-read restores the refused title (N-1, no failed read)', async () => {
     hold.re = null
@@ -251,10 +255,11 @@ describe('index mask replays (model world)', () => {
   })
 
   /**
-   * r3-3 · oráculo: las máscaras de N-1 no caducan. Un rename rechazado con el
-   * agente fuera de la lista marca k2 como CE8; el agente vuelve, su relectura
-   * funciona y k2 vuelve a `New Chat` (CE8 curado). Más tarde, r3-1 (otra causa)
-   * viola N-1 y `checkAtRest` no lo ve: la marca vive toda la corrida.
+   * r3-3, about the oracle: the N-1 exemptions must not outlive their cause. A
+   * rename refused while the agent is out of the list taints k2 as CE8; the
+   * agent comes back, its re-read works and k2 is back to `New Chat` (CE8
+   * healed). Later r3-1, a different cause, breaks N-1; a taint that lives for
+   * the whole run would hide it from `checkAtRest`.
    */
   it('r3-3: a CE8 taint that already healed masks a later N-1 violation for good', async () => {
     const w = await replay(

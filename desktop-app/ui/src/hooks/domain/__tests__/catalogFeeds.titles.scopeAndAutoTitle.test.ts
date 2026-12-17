@@ -281,11 +281,12 @@ describe('scope changes, facade samples and the first-send auto-title (model wor
   })
 
   /**
-   * r4-3 · autotítulo sin IPC × rename previo del chat vacío. V13 (rename) no
-   * relee el índice, así que la máscara sigue en `New Chat` con 0 mensajes; el
-   * primer envío decide "sin título" e IGNORA V13/P/S: pisa en disco el título
-   * que el usuario puso. La base decidía con el título mostrado (P o V13) y no
-   * titulaba.
+   * r4-3: the auto-title, judged without IPC, against a rename made on the
+   * empty chat before its first send. The rename's local title write does not
+   * re-read the index, so the mask still says `New Chat` with 0 messages; a
+   * first send that judges "untitled" from the mask alone, ignoring the local,
+   * pending and settled titles, overwrites on disk the title the user gave.
+   * Judging on the shown title (pending or local) does not auto-title.
    */
   it('r4-3: the first-send auto-title overwrites on disk a rename made before the first send', async () => {
     world = await createWorld(replayScheduler(), { ...UNTITLED, k1Index: 'New Chat' })

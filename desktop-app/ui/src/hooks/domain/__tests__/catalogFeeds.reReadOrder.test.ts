@@ -46,11 +46,12 @@ async function harness(park: () => boolean) {
 
 describe('index re-reads answered out of order', () => {
   /**
-   * r3-4 · L-1/T-1 · one re-read per event that asks × Hr: dos relecturas de un mismo agente que llegan al
-   * revés. Primer envío de un chat nuevo: `appendNewEntry` pide la relectura A
-   * (muestrea `New Chat`); el autotítulo escribe el disco y pide B (muestrea
-   * `Auto`). B llega antes que A: la máscara se queda con `New Chat` en reposo y
-   * el autotítulo no llega nunca a la lista hasta otra lectura.
+   * r3-4: two index re-reads of the same agent that answer in reverse order.
+   * First send of a new chat: `appendNewEntry` asks for re-read A (it samples
+   * `New Chat`); the auto-title writes the disk and asks for re-read B (it
+   * samples `Auto`). If B answers before A and the last answer wins, the index
+   * mask rests on `New Chat` and the auto-title never reaches the list until
+   * another read.
    */
   it('r3-4: the first-send re-read answered after the auto-title re-read hides the auto-title at rest', async () => {
     let parking = false
