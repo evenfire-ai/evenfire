@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import jwt from 'jsonwebtoken'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
@@ -2689,10 +2690,92 @@ describe('User Approval Request Routes', () => {
         .set('Authorization', `Bearer ${auth}`)
         .send(slackBody)
       expect(communicationChannelReads()).toEqual([['communicationchannels', 'cc-a', 'channels']])
+      expect(confirmSenderKeys).toEqual([
+        `link-session-confirm:${SANDBOX_CALLER}:slack:channels/cc-a:U123`,
+      ])
       expect(
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).toHaveBeenCalledTimes(1)
     })
+
+    it.each([
+      {
+        expectedStatus: 403,
+        expectedBody: {
+          error: 'communicationchannels "cc-a" is forbidden',
+          correlationId: expect.any(String),
+        },
+        makeError: () =>
+          new ApiException(
+            403,
+            'Forbidden',
+            {
+              kind: 'Status',
+              apiVersion: 'v1',
+              status: 'Failure',
+              message: 'communicationchannels "cc-a" is forbidden',
+              reason: 'Forbidden',
+              code: 403,
+            },
+            { 'content-type': 'application/json' }
+          ),
+      },
+      {
+        expectedStatus: 500,
+        expectedBody: expect.objectContaining({ error: 'Internal Server Error' }),
+        makeError: () =>
+          new ApiException(
+            500,
+            'Internal Server Error',
+            {
+              kind: 'Status',
+              apiVersion: 'v1',
+              status: 'Failure',
+              message: 'etcdserver: request timed out',
+              reason: 'InternalError',
+              code: 500,
+            },
+            { 'content-type': 'application/json' }
+          ),
+      },
+      {
+        expectedStatus: 500,
+        expectedBody: expect.objectContaining({ error: 'Internal Server Error' }),
+        makeError: () => new Error('Namespace not allowed: channels'),
+      },
+    ])(
+      'answers the error of a failed owner read by its class after counting the sender',
+      async ({ expectedStatus, expectedBody, makeError }) => {
+        const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        const senderKey = `link-session-confirm:${SANDBOX_CALLER}:slack:channels/cc-a:U123`
+        const hostKey = `code-confirm-host:${SANDBOX_CALLER}`
+        const getResource = vi.spyOn(gateway, 'getResource')
+        gateway.failGetResource('communicationchannels', makeError())
+
+        const res = await request(app)
+          .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+          .set('Authorization', `Bearer ${auth}`)
+          .send(slackBody)
+
+        expect(res.status).toBe(expectedStatus)
+        expect(res.body).toEqual(expectedBody)
+        expect(confirmSenderKeys).toEqual([senderKey])
+        const checkedKeys = vi
+          .mocked(rateLimiterService.checkAndIncrement)
+          .mock.calls.map(call => call[0])
+        expect(checkedKeys.filter(key => key === hostKey)).toHaveLength(1)
+        const senderPosition = checkedKeys.indexOf(senderKey)
+        const hostPosition = checkedKeys.indexOf(hostKey)
+        expect(senderPosition).toBeGreaterThanOrEqual(0)
+        expect(hostPosition).toBeGreaterThan(senderPosition)
+        expect(
+          getResource.mock.calls.filter(([plural]) => plural === 'communicationchannels')
+        ).toEqual([['communicationchannels', 'cc-a', 'channels']])
+        expect(
+          workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+        ).not.toHaveBeenCalled()
+      }
+    )
 
     it('passes the reader channel ref to channel-scoped link-session confirmation', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
@@ -2721,7 +2804,9 @@ describe('User Approval Request Routes', () => {
         })
       )
       // The sender's attempts are counted per channel.
-      expect(confirmSenderKeys).toEqual(['link-session-confirm:slack:channels/cc-a:U123'])
+      expect(confirmSenderKeys).toEqual([
+        `link-session-confirm:${SANDBOX_CALLER}:slack:channels/cc-a:U123`,
+      ])
     })
 
     it('links a Teams conversation without a thread reply choice', async () => {

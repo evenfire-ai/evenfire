@@ -9,6 +9,7 @@ import {
 } from '../../middleware/rateLimitMiddleware.js'
 import {
   createCommunicationChannelOwnerCache,
+  isCommunicationChannelRefWellFormed,
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
@@ -449,7 +450,7 @@ function canAccessApprovalBinding(
 /** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
-/** Code confirm attempts one sender may make in one channel per limiter window. */
+/** Link-session code confirm attempts one sender may make in one channel through one caller per limiter window. */
 const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 /** Telegram code confirm attempts one sender may make through one Host per limiter window. */
 const TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW = 5
@@ -489,8 +490,8 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceCodeConfirmHost = (req: Request, res: Response, callerKey: string) =>
     enforceCodeConfirmHostRateLimit(req, res, `code-confirm-host:${callerKey}`)
-  // Code confirm attempts, counted per sender in a channel in PostgreSQL only:
-  // a request that cannot be counted is refused.
+  // Link-session code confirm attempts, counted per sender in a channel through
+  // one caller in PostgreSQL only: a request that cannot be counted is refused.
   const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
     bucketType: 'mcp_host_workflow_approval_link_session_confirm',
     maxPerMinute: LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW,
@@ -1175,7 +1176,7 @@ export function createUserApprovalRequestsRoutes(
           const caller = requireMcpHostControlWorkflowCaller(req, res)
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
-          if (!(await enforceCodeConfirmHost(req, res, getMcpHostCallerKey(caller.claims)))) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
 
           const body = requestBodyRecord(req.body)
           const medium = String(body.medium || '')
@@ -1189,9 +1190,46 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: nullableString(body.providerChannelId),
             communicationChannelRef: nullableString(body.communicationChannelRef),
           }
-          const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
+          let parseOutcome:
+            | { threw: false; parsed: ReturnType<typeof parseLinkSessionConfirmRequest> }
+            | { threw: true; error: unknown }
+          try {
+            parseOutcome = {
+              threw: false,
+              parsed: parseLinkSessionConfirmRequest({ nonce, identity: identityInput }),
+            }
+          } catch (err) {
+            parseOutcome = { threw: true, error: err }
+          }
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (
+            !parseOutcome.threw &&
+            parseOutcome.parsed.ok &&
+            isCommunicationChannelRefWellFormed(
+              parseOutcome.parsed.request.identity.communicationChannelRef
+            )
+          ) {
+            if (
+              !(await enforceLinkSessionConfirmAttempts(
+                req,
+                res,
+                linkSessionConfirmSenderKey(callerKey, parseOutcome.parsed.request.identity)
+              ))
+            ) {
+              return
+            }
+          }
+
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (parseOutcome.threw) throw parseOutcome.error
+          const parsed = parseOutcome.parsed
           if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
+          if (!isCommunicationChannelRefWellFormed(communicationChannelRef)) {
+            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
+          }
 
           // A code is confirmed only through the Host that owns its channel.
           const owner = await readCommunicationChannelOwner({ gateway, communicationChannelRef })
@@ -1206,15 +1244,6 @@ export function createUserApprovalRequestsRoutes(
           }
           // The reader accepted the ref as exactly `namespace/name`.
           const [refNamespace, refName] = communicationChannelRef.split('/') as [string, string]
-          if (
-            !(await enforceLinkSessionConfirmAttempts(
-              req,
-              res,
-              linkSessionConfirmSenderKey(parsed.request.identity)
-            ))
-          ) {
-            return
-          }
 
           let validatedSlackTarget: Awaited<
             ReturnType<typeof resolveSlackCommunicationChannelTarget>
