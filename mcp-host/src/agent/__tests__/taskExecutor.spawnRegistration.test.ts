@@ -14,6 +14,10 @@ import { ConversationManager } from '../../core/conversation/conversation'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import type { LoopConfig } from '../../core/orchestration/loopConfig'
+import {
+  parseNativeToolDiscoveryBytes,
+  selectDeferredNatives,
+} from '../../core/orchestration/toolPresentationPolicy'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { type ChatMessage, type Conversation, FinishReason, type ToolCall } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
@@ -220,6 +224,21 @@ describe('clerum__spawn_agent registration', () => {
     const { parent, internals } = await setup()
     expect(parent.toolRegistry.get(SPAWN)).not.toBeNull()
     expect((await internals.buildToolRegistry()).nativeNames.has(SPAWN)).toBe(true)
+  })
+
+  it('the definition native auto measures stays under the default discovery budget, so spawn is never hidden behind tool search', async () => {
+    const { internals } = await setup()
+    // The budget a Host gets when CLERUM_NATIVE_TOOL_DISCOVERY_BYTES is unset.
+    const budget = parseNativeToolDiscoveryBytes(undefined)
+    // The list the executor hands selectDeferredNatives.
+    const definitions = (await internals.buildToolRegistry()).nativeRegistry.listDefinitions()
+    const spawn = definitions.find(definition => definition.name === SPAWN)
+    expect(spawn).toBeDefined()
+    expect(Buffer.byteLength(JSON.stringify(spawn), 'utf8')).toBeLessThan(budget)
+    expect(selectDeferredNatives(definitions, budget).has(SPAWN)).toBe(false)
+    // The same check hides a spawn definition that grows past the budget.
+    const grown = { ...spawn!, description: `${spawn!.description} ${'x'.repeat(budget)}` }
+    expect(selectDeferredNatives([grown], budget).has(SPAWN)).toBe(true)
   })
 
   it('every native tool the parent registry holds with the flag on is in the producer fixture, except the named exception', async () => {
