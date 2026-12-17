@@ -144,6 +144,28 @@ type HostRuntimeSignal = {
 const statelessAgentRow = (appPage: import('@playwright/test').Page) =>
   appPage.locator(`.agents-table-row-clickable[data-agent-ref=${JSON.stringify(HOST_REF)}]`)
 
+// The chat the bash phase's turns wrote on HOST_REF, and a token only the
+// input of its last turn carries. The bash gate passes both, so Scenario 0 can
+// require that exact session in the list and open it.
+function seededSession(): { chatId: string; marker: string } {
+  const chatId = process.env.E2E_STATELESS_SEEDED_CHAT_ID
+  const marker = process.env.E2E_STATELESS_SEEDED_MARKER
+  if (!chatId || !marker) {
+    throw new Error(
+      '[stateless-wake] E2E_STATELESS_SEEDED_CHAT_ID / E2E_STATELESS_SEEDED_MARKER are not set — ' +
+        'scripts/e2e/e2e-stateless-suspend-wake.sh passes the thread its turns wrote and the token ' +
+        'of its last input.'
+    )
+  }
+  return { chatId, marker }
+}
+
+const seededSessionRow = (appPage: Page, chatId: string) =>
+  appPage.locator(
+    `[data-testid="latest-session-row"][data-agent-ref=${JSON.stringify(HOST_REF)}]` +
+      `[data-chat-id=${JSON.stringify(chatId)}]`
+  )
+
 async function openStatelessAgent(appPage: import('@playwright/test').Page): Promise<void> {
   await openAgentsPage(appPage)
   const agentLink = statelessAgentRow(appPage)
@@ -242,16 +264,16 @@ async function activeSessionAgent(appPage: Page): Promise<string | null> {
 
 /**
  * Every agent whose chat the boot auto-select opened, once the selection held
- * still for three samples. The list must be on screen first: the bash phase's
- * turns leave sessions in the catalog, so an empty list means the scenario would
- * watch a host sleep with nothing shown that could wake it.
+ * still for three samples. The session the bash phase's turns wrote must be on
+ * screen first: without it the scenario would watch a host sleep with nothing
+ * shown that could wake it, and any other agent's row would stand in for it.
  */
-async function settledBootSelection(appPage: Page): Promise<Set<string>> {
+async function settledBootSelection(appPage: Page, seededChatId: string): Promise<Set<string>> {
   const opened = new Set<string>()
   await expect(
-    appPage.getByTestId('latest-session-row').first(),
-    '[stateless-wake] The session list must show the catalog sessions the bash phase created ' +
-      'before Scenario 0 can claim that showing it leaves the host asleep.'
+    seededSessionRow(appPage, seededChatId),
+    `[stateless-wake] The session list must show the session the bash phase wrote on "${HOST_REF}" ` +
+      `(${seededChatId}) before Scenario 0 can claim that showing it leaves the host asleep.`
   ).toBeVisible({ timeout: 30_000 })
   let previous = await activeSessionAgent(appPage)
   if (previous) opened.add(previous)
@@ -320,7 +342,8 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
   // asserted, instead of passing without a measurement. Playwright still exits
   // 0 on a skip; the bash gate reads its JSON report and prints the scenario as
   // SKIPPED (not measured), never as PASSED.
-  const bootOpened = await settledBootSelection(appPage)
+  const seeded = seededSession()
+  const bootOpened = await settledBootSelection(appPage, seeded.chatId)
   const statelessChatOpenedReason =
     `[stateless-wake] The session list auto-selected a chat of "${HOST_REF}", which wakes it by ` +
     'design: Scenario 0 cannot observe that host asleep in this run.'
@@ -390,8 +413,14 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
     test.skip(true, statelessChatOpenedReason)
   }
 
-  await test.step('selecting a chat of the stateless agent wakes its host', async () => {
-    await openStatelessAgent(appPage)
+  await test.step('opening the seeded session from the list wakes its host', async () => {
+    const row = seededSessionRow(appPage, seeded.chatId)
+    await expect(row).toBeVisible({ timeout: 20_000 })
+    await row.getByRole('button', { name: /^Open / }).click()
+    await expect(
+      appPage.locator(`.nav-latest-session.active[data-chat-id=${JSON.stringify(seeded.chatId)}]`),
+      'the seeded session must become the open chat'
+    ).toBeVisible({ timeout: 30_000 })
     await expect
       .poll(async () => (await readHostRuntimeSignal(appPage, HOST_REF, agentNames)).ready, {
         timeout: CATALOG_WAKE_TIMEOUT,
@@ -413,6 +442,17 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
         }
       )
       .toBe(true)
+    // The woken host serves the session's own transcript: its last input is
+    // there once, in the open chat.
+    const lastInput = appPage
+      .getByTestId('message-list')
+      .getByTestId('user-message')
+      .filter({ hasText: seeded.marker })
+    await expect(
+      lastInput,
+      `the transcript of the seeded session must show its last input (${seeded.marker})`
+    ).toHaveCount(1, { timeout: WAKE_VISIBLE_TIMEOUT })
+    await expect(lastInput).toBeVisible()
   })
 
   await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
