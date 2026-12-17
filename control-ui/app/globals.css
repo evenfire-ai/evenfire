@@ -6132,6 +6132,12 @@ td.cu-registry-description {
   flex: none;
 }
 
+/* Outranks `.cu-body select` (width: 100%), which would push the mark beside
+   the select out of the row. */
+.cu-host-approval-row .cu-host-approval-row__select {
+  width: auto;
+}
+
 /* A warning in the first-save dialog's description, in body text rather than the description's muted tone. */
 .cu-host-approval-dialog__note {
   margin: var(--cu-space-2) 0 0;

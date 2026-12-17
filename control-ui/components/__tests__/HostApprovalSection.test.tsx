@@ -460,6 +460,19 @@ describe('HostApprovalSection — edit view', () => {
     }
   })
 
+  it('sizes the row select to its content, so the mark beside it stays inside the row (#2007 review AL-3)', () => {
+    const css = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8')
+    const rule =
+      css.match(
+        /(?:^|\n)\.cu-host-approval-row \.cu-host-approval-row__select\s*\{([^}]*)\}/
+      )?.[1] ?? ''
+
+    // `.cu-body select` sets width: 100%; in the row's auto column that pushes
+    // the override mark past the record list's clipped edge. Two classes
+    // outrank its class and element.
+    expect(rule).toMatch(/(?:^|[;{\s])width:\s*auto;/)
+  })
+
   it('shows Unsaved changes only while the draft differs from the base', () => {
     renderSection(createSectionFake({ tools: { json_transform: true } }))
     clickEdit()
