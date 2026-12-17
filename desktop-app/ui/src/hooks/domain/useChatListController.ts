@@ -1622,19 +1622,13 @@ export function useChatListController({
     const tableFeed = tableKey === null ? null : feeds.catalogFeed(tableKey)
     const tableRows =
       tableKey === null || tableFeed === null ? [] : latestOf(tableKey, tableFeed.rows)
-    const tableAgent =
-      tableKey === null || tableKey === 'all' ? null : tableKey.slice('agent:'.length)
     const sessionsTableFeed: SessionsTableFeed | null =
       tableKey === null || tableFeed === null
         ? null
         : {
             key: tableKey,
             rows: tableRows,
-            // An agent that left the access list has nothing to load: its
-            // feed asks no head, and the table shows it empty, not loading.
-            loading:
-              tableFeed.loading &&
-              (tableAgent === null || agentNamesRef.current.includes(tableAgent)),
+            loading: tableFeed.loading,
             canPaginate: tableFeed.canPaginate,
             loadingMore: tableFeed.loadingMore,
             failureRow: tableFeed.failureRow,
