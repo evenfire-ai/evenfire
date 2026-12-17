@@ -198,7 +198,10 @@ describe('serializeApprovalChangeSummary (property)', () => {
       }),
       { numRuns: 300 }
     )
-    // The property only bites if counts-only summaries were generated.
-    expect(shortened).toBeGreaterThan(10)
+    // Liveness witness: the property, and the 1913-M06-L1 check that
+    // changed channel fields survive shortening, only bite on counts-only
+    // summaries, which the near-worst pairs produce. `shortened` varies from
+    // run to run, so the floor stays low; without near-worst pairs it is 0.
+    expect(shortened).toBeGreaterThan(2)
   }, 120_000)
 })

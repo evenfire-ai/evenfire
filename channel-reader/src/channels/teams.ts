@@ -213,7 +213,8 @@ function adaptiveCard(
   options?: SendMessageOptions
 ): Record<string, unknown> | null {
   const actions = options?.teamsActions ?? []
-  if (actions.length === 0) return null
+  const plainText = options?.teamsPlainText === true
+  if (actions.length === 0 && !plainText) return null
   return {
     contentType: 'application/vnd.microsoft.card.adaptive',
     content: {
@@ -226,21 +227,25 @@ function adaptiveCard(
           inlines: [{ type: 'TextRun', text: content }],
         },
       ],
-      actions: actions.map(action => ({
-        type: 'Action.Submit',
-        title: action.title,
-        data: {
-          action: action.value,
-          msteams: {
-            type: 'messageBack',
-            displayText: action.title,
-            text: action.value,
-            value: { action: action.value },
-          },
-        },
-        ...(action.style === 'destructive' ? { style: 'destructive' } : {}),
-        ...(action.style === 'positive' ? { style: 'positive' } : {}),
-      })),
+      ...(actions.length > 0
+        ? {
+            actions: actions.map(action => ({
+              type: 'Action.Submit',
+              title: action.title,
+              data: {
+                action: action.value,
+                msteams: {
+                  type: 'messageBack',
+                  displayText: action.title,
+                  text: action.value,
+                  value: { action: action.value },
+                },
+              },
+              ...(action.style === 'destructive' ? { style: 'destructive' } : {}),
+              ...(action.style === 'positive' ? { style: 'positive' } : {}),
+            })),
+          }
+        : {}),
     },
   }
 }
