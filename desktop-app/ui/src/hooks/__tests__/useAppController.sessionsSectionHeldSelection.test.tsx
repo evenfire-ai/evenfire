@@ -41,7 +41,7 @@ describe('entering All sessions retires a held selection', () => {
     ['chat selection', 'chat'],
     ['agent workspace', 'workspace'],
   ] as const)(
-    'S-18-n1: a held %s resolved after "View all" leaves focus on All sessions',
+    'a held %s resolved after "View all" leaves focus on All sessions',
     async (_label, variant) => {
       const { clerum } = installAppControllerClerum({ agentNames: [HELD_AGENT, 'agent-y'] })
       const verify = deferred<SessionsListResult>()
