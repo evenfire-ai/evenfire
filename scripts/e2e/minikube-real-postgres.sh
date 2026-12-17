@@ -660,15 +660,23 @@ main() {
     >"$T1_TMP_DIR/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   PORT_FORWARD_RECORD="$T1_TMP_DIR/control-postgres-forward.pid"
-  # Give the direct child one bounded scheduling turn to exec kubectl before
-  # recording exact argv/process-start identity. If that identity cannot be
-  # proven, signal only the still-owned shell child and fail the lane.
+  # Give the direct child a 0.2 s head start before ownership recording. The
+  # record call (pf_owner_record_process) waits through
+  # pf_owner_await_kubectl_exec, which polls up to PF_OWNER_EXEC_ATTEMPTS
+  # times (default 100) every PF_OWNER_EXEC_DELAY seconds (default 0.05) for
+  # the PID to exec kubectl, then proves its exact argv/process-start
+  # identity. If that identity cannot be proven, signal only the still-owned
+  # shell child and fail the lane.
   pf_owner_pause 0.2
   if ! pf_owner_record_process "$PORT_FORWARD_RECORD" "$PORT_FORWARD_PID" \
     "$T2_PROFILE" "$T2_CONTEXT" "$PROJECT_DIR" "$PG_NAMESPACE" \
     "$PG_SERVICE" "$LOCAL_PORT" 5432; then
     pf_owner_abort_child "$PORT_FORWARD_PID" "$T2_CONTEXT" "$PG_NAMESPACE" \
       "$PG_SERVICE" "$LOCAL_PORT" 5432 || true
+    # kubectl may have started and exited (for example the port was taken):
+    # its own error is in the log.
+    sanitize_file "$T1_TMP_DIR/port-forward.log"
+    cat "$T1_TMP_DIR/port-forward.log" >&2 || true
     T1_NEXT_COMMAND='repair the profile-owned port-forward and re-run T1'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'control-postgres port-forward ownership could not be proven'
   fi

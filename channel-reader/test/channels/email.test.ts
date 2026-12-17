@@ -417,14 +417,25 @@ describe('EmailAdapter — sendMessage()', () => {
     })
   })
 
-  it('preserves Nodemailer authentication errors for the caller', async () => {
+  it('rejects with a sanitized error that keeps the SMTP code', async () => {
     const adapter = new EmailAdapter()
     await adapter.connect({ emailUsername: TEST_USERNAME, emailPassword: TEST_PASSWORD })
     const messageId = await receiveAllowedMessage(adapter)
     const authError = Object.assign(new Error('Missing credentials'), { code: 'ENOAUTH' })
     transporterState.sendMailFn.mockRejectedValueOnce(authError)
 
-    await expect(adapter.sendMessage('INBOX', 'Reply', messageId)).rejects.toBe(authError)
+    const rejection = await adapter.sendMessage('INBOX', 'Reply', messageId).catch(err => err)
+
+    // Witness: the send reached the transporter.
+    expect(transporterState.sendMailFn).toHaveBeenCalledTimes(1)
+    expect(rejection).toBeInstanceOf(Error)
+    expect(rejection).toMatchObject({
+      name: 'EmailSendError',
+      code: 'ENOAUTH',
+      message: 'SMTP send failed',
+    })
+    expect((rejection as Error).cause).toBeUndefined()
+    expect(rejection).not.toBe(authError)
   })
 })
 

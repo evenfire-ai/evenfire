@@ -1236,7 +1236,8 @@ export class RPCClient {
 
   /**
    * Get pending cron task results for delivery. Rejects when the request
-   * fails, mcp-host answers non-2xx, or the body is not JSON.
+   * fails, mcp-host answers non-2xx, the body is not JSON, or the body has no
+   * `results` array.
    */
   async getCronResults(): Promise<
     Array<{
@@ -1255,19 +1256,11 @@ export class RPCClient {
       headers: this.runtimeHeaders(),
     })
     if (!response.ok) throw new Error(`cron results read failed: HTTP ${response.status}`)
-    const data = (await response.json()) as {
-      results: Array<{
-        id: string
-        origin: CronResultOrigin
-        response: string
-        attachments?: Attachment[]
-        cronJobId: string
-        cronJobName: string
-        timestamp: string
-        status?: 'completed'
-      }>
+    const data = (await response.json()) as { results?: unknown } | null
+    if (!Array.isArray(data?.results)) {
+      throw new Error('cron results read failed: malformed response body')
     }
-    return data.results || []
+    return data.results
   }
 
   /**
