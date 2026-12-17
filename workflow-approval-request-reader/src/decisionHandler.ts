@@ -13,6 +13,8 @@ export type ReaderDecisionCommand = {
   mcpHostRef?: string | null
   medium: ApprovalMedium
   providerUserId: string
+  /** Teams: `from.aadObjectId` of the verified activity, as received. */
+  providerDirectoryUserId?: string
   providerWorkspaceId?: string | null
   providerChannelId?: string | null
   providerChannelType?: string | null
@@ -31,6 +33,8 @@ export type ReaderEnrollmentCommand = {
   communicationChannelRef?: string | null
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  /** Teams: `from.aadObjectId` of the verified activity, as received. */
+  providerDirectoryUserId?: string
   providerWorkspaceId?: string | null
   providerChannelId?: string | null
   providerConversationId?: string | null
@@ -86,6 +90,8 @@ export type ReaderMessageCommand = {
   communicationChannelRef?: string | null
   medium: 'slack' | 'teams'
   providerUserId: string
+  /** Teams: `from.aadObjectId` of the verified activity, as received. */
+  providerDirectoryUserId?: string
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId?: string | null
@@ -108,6 +114,8 @@ export type ReaderTeamsFileConsentCommand = {
   workflowRunId: string
   artifactName: string
   providerUserId: string
+  /** `from.aadObjectId` of the verified activity, as received. */
+  providerDirectoryUserId?: string
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
@@ -416,9 +424,27 @@ export function teamsSourceMessageId(payload: unknown): string {
     : teamsActivityId(payload)
 }
 
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * `from.aadObjectId` of a verified Teams activity: absent (or empty) stays absent,
+ * and a value that is not a GUID refuses the identity. A card's content is never read.
+ */
+function teamsDirectoryUserId(
+  payload: unknown
+): { ok: true; value: string | null } | { ok: false } {
+  const raw = asRecord(asRecord(payload).from).aadObjectId
+  if (raw === undefined || raw === null) return { ok: true, value: null }
+  if (typeof raw !== 'string') return { ok: false }
+  const value = raw.trim()
+  if (!value) return { ok: true, value: null }
+  return GUID_RE.test(value) ? { ok: true, value } : { ok: false }
+}
+
 function teamsMessageIdentity(payload: unknown): {
   tenantId: string
   userId: string
+  directoryUserId: string | null
   channelId: string
   conversationId: string
   threadRootId: string
@@ -436,6 +462,8 @@ function teamsMessageIdentity(payload: unknown): {
   if (type !== 'message' && type !== 'invoke') return null
   const tenantId = teamsTenantId(payload)
   const userId = teamsUserId(payload)
+  const directoryUserId = teamsDirectoryUserId(payload)
+  if (!directoryUserId.ok) return null
   const channelId = teamsProviderChannelId(payload)
   const conversationId = teamsConversationId(payload)
   const threadRootId = teamsThreadRootId(payload)
@@ -464,6 +492,7 @@ function teamsMessageIdentity(payload: unknown): {
   return {
     tenantId,
     userId,
+    directoryUserId: directoryUserId.value,
     channelId,
     conversationId,
     threadRootId,
@@ -843,6 +872,7 @@ export function normalizeTeamsDecision(payload: unknown): ReaderDecisionCommand 
     approvalRequestId: command.approvalRequestId,
     ...(command.mcpHostRef ? { mcpHostRef: command.mcpHostRef } : {}),
     providerUserId: identity.userId,
+    ...(identity.directoryUserId ? { providerDirectoryUserId: identity.directoryUserId } : {}),
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerChannelType: identity.conversationType ?? null,
@@ -937,6 +967,7 @@ export function normalizeTeamsEnrollment(payload: unknown): ReaderEnrollmentComm
     medium: 'teams',
     nonce: match[1],
     providerUserId: identity.userId,
+    ...(identity.directoryUserId ? { providerDirectoryUserId: identity.directoryUserId } : {}),
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerConversationId: identity.conversationId,
@@ -1011,6 +1042,7 @@ function teamsDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
     content: 'Download the completed workflow result',
     workflowRunId: runMatch[1].toLowerCase(),
     providerUserId: identity.userId,
+    ...(identity.directoryUserId ? { providerDirectoryUserId: identity.directoryUserId } : {}),
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerConversationId: identity.conversationId,
@@ -1043,6 +1075,7 @@ export function normalizeTeamsMessage(payload: unknown): ReaderMessageCommand | 
     medium: 'teams',
     content,
     providerUserId: identity.userId,
+    ...(identity.directoryUserId ? { providerDirectoryUserId: identity.directoryUserId } : {}),
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerConversationId: identity.conversationId,
@@ -1072,7 +1105,7 @@ export function normalizeTeamsFileConsent(payload: unknown): ReaderTeamsFileCons
   const workflowRunId = asString(context.workflowRunId)
   const artifactName = asString(context.artifactName)
   if (
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(workflowRunId) ||
+    !GUID_RE.test(workflowRunId) ||
     !artifactName ||
     artifactName.length > 255 ||
     artifactName.includes('/') ||
@@ -1092,6 +1125,7 @@ export function normalizeTeamsFileConsent(payload: unknown): ReaderTeamsFileCons
     workflowRunId,
     artifactName,
     providerUserId: identity.userId,
+    ...(identity.directoryUserId ? { providerDirectoryUserId: identity.directoryUserId } : {}),
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
     providerConversationId: identity.conversationId,

@@ -291,7 +291,11 @@ describe('a channel change that needs no other connection', () => {
         world.reader as unknown as {
           notificationPollTargets: Array<{
             adapter: FakeAdapter
-            claim: { medium: string; providerChannelIds: string[] }
+            claim: {
+              medium: string
+              providerChannelIds: string[]
+              communicationChannelRef?: string
+            }
           }>
         }
       ).notificationPollTargets.map(({ adapter, claim }) => ({ adapter, ...claim }))
@@ -299,7 +303,11 @@ describe('a channel change that needs no other connection', () => {
     const teams = world.before.get('teams:channels/ms')!
     expect(claims()).toMatchObject([
       { medium: 'telegram', providerChannelIds: ['chat-tg'] },
-      { medium: 'teams', providerChannelIds: ['19:ms@thread.v2'] },
+      {
+        medium: 'teams',
+        providerChannelIds: [],
+        communicationChannelRef: 'channels/ms',
+      },
     ])
 
     fireWatch([withSpec(TG, { telegram: [telegramChat('chat-tg'), telegramChat('chat-new')] }), MS])
@@ -307,10 +315,8 @@ describe('a channel change that needs no other connection', () => {
 
     expectKept(world)
     const after = claims()
-    expect(after.map(claim => claim.providerChannelIds)).toEqual([
-      ['chat-tg', 'chat-new'],
-      ['19:ms@thread.v2'],
-    ])
+    expect(after.map(claim => claim.providerChannelIds)).toEqual([['chat-tg', 'chat-new'], []])
+    expect(after[1]).toMatchObject({ communicationChannelRef: 'channels/ms' })
     expect(after[0]!.adapter).toBe(telegram)
     expect(after[1]!.adapter).toBe(teams)
     await world.loop.end()

@@ -172,6 +172,52 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
     })
   })
 
+  it('R124: the previous image approval-medium account writes run on the 0167 schema', async () => {
+    const userId = randomUUID()
+    await databasePool.query(
+      `INSERT INTO users(id, email, name) VALUES ($1, $2, 'previous image account writer')`,
+      [userId, `previous-account-${userId}@example.test`]
+    )
+    const providerUserId = `sender-${randomUUID()}`
+    const workspace = `fixture-tenant-${randomUUID()}`
+    const channel = `19:fixture-${randomUUID()}@thread.tacv2`
+    const ref = `channels/fixture-r124-${randomUUID()}`
+    const inserted = await databasePool.query<{
+      id: string
+      provider_directory_user_id: string | null
+    }>(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       VALUES ($1, 'teams', $2, $3, $4, $5, now())
+       RETURNING id, provider_directory_user_id`,
+      [userId, providerUserId, workspace, channel, ref]
+    )
+    expect(inserted.rowCount).toBe(1)
+    expect(inserted.rows[0]?.provider_directory_user_id).toBeNull()
+
+    const selected = await databasePool.query<{ user_id: string }>(
+      `SELECT user_id
+         FROM workflow_approval_medium_accounts
+        WHERE medium = 'teams'
+          AND provider_user_id = $1
+          AND provider_workspace_id = $2
+          AND provider_channel_id = $3
+          AND disabled_at IS NULL`,
+      [providerUserId, workspace, channel]
+    )
+    expect(selected.rows).toEqual([{ user_id: userId }])
+
+    const disabled = await databasePool.query<{ disabled: boolean }>(
+      `UPDATE workflow_approval_medium_accounts
+          SET disabled_at = now(), updated_at = now()
+        WHERE id = $1
+        RETURNING disabled_at IS NOT NULL AS disabled`,
+      [inserted.rows[0]!.id]
+    )
+    expect(disabled.rows).toEqual([{ disabled: true }])
+  })
+
   describe('plugin SDK deliveries across the 0164 deploy', () => {
     // The previous image's writes to a plugin delivery, copied from the merged
     // head before the claimed medium (30c5e30d93). Its ack is the terminal

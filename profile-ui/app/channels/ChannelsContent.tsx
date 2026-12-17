@@ -128,6 +128,7 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
 
   async function removeApprovalMediumAccount(accountId: string, isDisconnected: boolean) {
     const account = accounts.find(item => item.id === accountId)
+    const isTeamsAccount = account?.medium === 'teams'
     const providerLabel =
       account?.medium === 'slack'
         ? 'Slack'
@@ -137,10 +138,14 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     const shouldRemove = await confirm({
       title: isDisconnected
         ? `Remove ${providerLabel} record?`
-        : `Delete ${providerLabel} connection?`,
+        : isTeamsAccount
+          ? 'Delete Teams account?'
+          : `Delete ${providerLabel} connection?`,
       message: isDisconnected
         ? `Permanently remove this disconnected ${providerLabel} verification record?`
-        : `Delete this ${providerLabel} identity connection and stop using it with Evenfire?`,
+        : isTeamsAccount
+          ? 'Delete this Teams account linked to your profile? Approval requests will no longer reach you through it.'
+          : `Delete this ${providerLabel} identity connection and stop using it with Evenfire?`,
       confirmLabel: isDisconnected ? 'Remove record' : 'Delete connection',
       tone: 'danger',
     })
@@ -205,7 +210,9 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
           <div>
             <h1 className="page-title">Social channels</h1>
             <div className="small-plus muted">
-              Connect Telegram, Slack, or Teams to receive approval notifications.
+              {currentChannel?.key === 'teams'
+                ? 'Teams accounts linked to your profile decide where approval requests reach you.'
+                : 'Connect Telegram, Slack, or Teams to receive approval notifications.'}
             </div>
           </div>
           <div className="toolbar">

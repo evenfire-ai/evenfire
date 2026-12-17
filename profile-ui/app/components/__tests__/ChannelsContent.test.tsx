@@ -4,6 +4,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type {
   ApprovalChannelTarget,
+  WorkflowApprovalMediumAccount,
   WorkflowApprovalMediumIdentity,
 } from '@/app/types/approvalChannels'
 import producerOutput from '@/test/fixtures/telegram-channel-accounts.json'
@@ -213,6 +214,70 @@ describe('Social channels section header', () => {
 
     const connect = screen.getByRole('button', { name: 'Connect Telegram' })
     expect(connect).toBeDisabled()
+  })
+})
+
+describe('Teams list text', () => {
+  const teamsTarget: ApprovalChannelTarget = {
+    id: 'teams-1',
+    medium: 'teams',
+    agentName: 'Ops agent',
+    channelName: 'Ops Teams',
+    channelNamespace: 'ops',
+    botLabel: 'Ops Teams bot',
+    botUsername: null,
+    botDeepLink: null,
+    status: 'ready',
+  }
+  const teamsAccount: WorkflowApprovalMediumAccount = {
+    id: 'teams-account-1',
+    userId: 'user-fixture-1',
+    medium: 'teams',
+    providerUserId: 'sender-fixture-1',
+    providerWorkspaceId: 'tenant-fixture-1',
+    providerChannelId: 'conversation-fixture-1',
+    displayName: 'Ops Teams',
+    targets: [teamsTarget],
+  }
+
+  it('describes the Teams list as the linked accounts that decide where approval requests reach the person', async () => {
+    profileAccess.targets = [teamsTarget]
+
+    render(<ChannelsContent activeChannel="teams" />)
+
+    expect(await screen.findByTestId('channel-panel')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Teams accounts linked to your profile decide where approval requests reach you.'
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('Connect Telegram, Slack, or Teams to receive approval notifications.')
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Connect Teams' })).toBeEnabled()
+  })
+
+  it('explains in the Teams delete confirmation what the account is and where requests reached', async () => {
+    profileAccess.targets = [teamsTarget]
+    mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+      accounts: [teamsAccount],
+      identities: [],
+    })
+    mocks.confirm.mockResolvedValue(false)
+
+    render(<ChannelsContent activeChannel="teams" />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Ops Teams' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete connection' }))
+
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+    expect(mocks.confirm).toHaveBeenCalledWith({
+      title: 'Delete Teams account?',
+      message:
+        'Delete this Teams account linked to your profile? Approval requests will no longer reach you through it.',
+      confirmLabel: 'Delete connection',
+      tone: 'danger',
+    })
   })
 })
 
