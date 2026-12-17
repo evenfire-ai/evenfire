@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import { type DbClient, initDb } from '../src/db.js'
+import { externalChannelMediumAdapterFor } from '../src/services/externalChannelMediumAdapters.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
@@ -284,9 +285,17 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
         medium: op.medium,
         providerUserId: `U0MODEL${senders}`,
         providerWorkspaceId: WORKSPACE,
+        ...(op.medium === 'teams'
+          ? {
+              providerDirectoryUserId: `00000000-0000-4000-8000-${senders
+                .toString(16)
+                .padStart(12, '0')}`,
+            }
+          : {}),
         providerChannelId: `D0MODEL${senders}`,
         communicationChannelRef: 'channels/link-code-model',
       },
+      adapter: externalChannelMediumAdapterFor(op.medium),
     })
     if (confirmed.ok) {
       const slot = USERS.find(user => userIds[user] === confirmed.account.userId)
