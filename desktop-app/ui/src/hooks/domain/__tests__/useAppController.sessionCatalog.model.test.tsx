@@ -4531,7 +4531,9 @@ describe('session lists — reference model (F4d2)', () => {
   it('keeps a deleted chat out of the session FSM and of OAuth resumes (L3-del)', async () => {
     witnessed.clear()
     await runModel({
-      seed: SEED + 3,
+      // Most seeds of this mix never buffer a completion, so the L8 buffer
+      // witness below would fail; this one reaches all three K7/L8 witnesses.
+      seed: SEED + 4,
       numRuns: Math.max(20, Math.round(RUNS / 2)),
       path: process.env.LIST_MODEL_RESEED_PATH,
       commands: [
