@@ -58,13 +58,19 @@ describe('the All sessions table filtered by an agent that leaves the access lis
     await settle()
     expect(view.result.current.sessionsTableFeed?.loading).toBe(false)
     expect(view.result.current.sessionsTableFeed?.rows).toEqual([])
-    // Nothing is asked for an agent that is out.
     clerum.catalogServer.holdCalls(false)
     for (const call of clerum.catalogServer.pending()) {
       if (call.query.agent !== A) call.release()
     }
     await settle()
+    // A refresh of the table while the agent is out asks nothing either.
+    act(() => {
+      view.result.current.sessionsTableFeed?.refresh()
+    })
+    await settle()
     expect(view.result.current.sessionsTableFeed?.loading).toBe(false)
+    // Only the head sent before the agent left.
+    expect(headsOf(A).length).toBe(1)
     const headsWhileOut = headsOf(A).length
 
     view.rerender({ selectedAgent: null, agentNames: [A, B] })
