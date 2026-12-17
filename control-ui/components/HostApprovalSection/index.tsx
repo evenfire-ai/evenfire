@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { MODES_CARD_TITLE, MODE_LABELS } from '@components/HostApprovalsTab/constants'
 import { IconAlertTriangle, IconX } from '@components/icons'
 import { Button, Field, SelectInput, TextInput } from '@components/ui'
 import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
@@ -391,9 +392,8 @@ export function HostApprovalSection({
       </div>
       <p className="cu-muted cu-host-approval-section__description">
         Skip or require approval for individual tools when an agent calls them. Default keeps each
-        tool&apos;s own setting. Required adds no approval step to Telegram, Slack or Teams sessions
-        at allow_all, the mode they run at unless the Host&apos;s mode ceiling or the channel&apos;s
-        cap is lower.
+        tool&apos;s own setting. At {MODE_LABELS.allow_all}, tools set to Required run with no card
+        too. {MODES_CARD_TITLE} sets which chats can run at {MODE_LABELS.allow_all}.
       </p>
 
       {message ? (

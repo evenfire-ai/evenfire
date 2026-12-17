@@ -72,6 +72,7 @@ import {
 } from '../HostApprovalSection/constants'
 import { useApprovalToolsSection } from '../HostApprovalSection/hooks'
 import type { HostApprovalSectionProps } from '../HostApprovalSection/types'
+import { MODES_CARD_TITLE, MODE_LABELS } from '../HostApprovalsTab/constants'
 
 const controlUiCss = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8')
 
@@ -315,6 +316,17 @@ describe('HostApprovalSection — read view', () => {
     expect(within(section()).getByText(NO_OVERRIDES_TEXT)).toBeInTheDocument()
     expect(shownRows()).toEqual({})
     expect(within(section()).queryByText(CLUSTER_DEFAULT_TEXT)).toBeNull()
+  })
+
+  it('describes Required at Allow all in the words the tab uses (#2007 review AL-7)', () => {
+    renderSection(createSectionFake({ tools: { http_request: false } }))
+
+    const description =
+      section().querySelector('.cu-host-approval-section__description')?.textContent ?? ''
+    expect(description).toContain(
+      `At ${MODE_LABELS.allow_all}, tools set to Required run with no card too. ${MODES_CARD_TITLE} sets which chats can run at ${MODE_LABELS.allow_all}.`
+    )
+    expect(description).not.toMatch(/allow_all|mode ceiling/)
   })
 
   it('shows the cluster default on an inheriting Host', () => {
