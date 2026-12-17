@@ -14,9 +14,15 @@ import { ConversationManager } from '../../core/conversation/conversation'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import type { LoopConfig } from '../../core/orchestration/loopConfig'
+import {
+  parseNativeToolDiscoveryBytes,
+  selectDeferredNatives,
+} from '../../core/orchestration/toolPresentationPolicy'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
+import { HELPERS_TEXT } from '../../core/reasoning/promptBuilder'
 import { type ChatMessage, type Conversation, FinishReason, type ToolCall } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
+import { PromptCache } from '../../llm/promptCache'
 import type { SingleTurnProvider } from '../../llm/types'
 import type { McpManager } from '../../mcp'
 import type { Task } from '../../queue/types'
@@ -26,6 +32,7 @@ import { type SubAgentsConfig } from '../../subAgents/config'
 import { createHelperConversation } from '../../subAgents/helperConversation'
 import { HelperModelGate } from '../../subAgents/modelGate'
 import { isHelperToolAllowed } from '../../subAgents/toolPolicy'
+import { ScopedWorkspaceProvider } from '../../workspace/scopedWorkspace'
 import {
   TaskExecutor,
   type TaskExecutorDeps,
@@ -133,6 +140,8 @@ interface Options {
   respond?: Respond
   mcp?: McpManager
   channelType?: IncomingMessage['channelType']
+  /** Wires a prompt cache and a workspace, so the cache path builds the prompt. */
+  promptCache?: boolean
 }
 
 async function setup(options: Options = {}) {
@@ -145,7 +154,10 @@ async function setup(options: Options = {}) {
     conversationManager: new ConversationManager(),
     llmProvider: llm,
     mcpManager: options.mcp ?? null,
-    workspaceService: undefined,
+    workspaceService: options.promptCache
+      ? new ScopedWorkspaceProvider(path.join(tmp, 'host')).forSource(task.sourceMessage)
+      : undefined,
+    ...(options.promptCache ? { promptCache: new PromptCache() } : {}),
     modelName: 'claude-test',
     approvalConfig: approval,
     approvalConfigProvider: () => ({ effective: approval, hostSpec: approval, hostLoaded: true }),
@@ -220,6 +232,21 @@ describe('clerum__spawn_agent registration', () => {
     const { parent, internals } = await setup()
     expect(parent.toolRegistry.get(SPAWN)).not.toBeNull()
     expect((await internals.buildToolRegistry()).nativeNames.has(SPAWN)).toBe(true)
+  })
+
+  it('the definition native auto measures stays under the default discovery budget, so spawn is never hidden behind tool search', async () => {
+    const { internals } = await setup()
+    // The budget a Host gets when CLERUM_NATIVE_TOOL_DISCOVERY_BYTES is unset.
+    const budget = parseNativeToolDiscoveryBytes(undefined)
+    // The list the executor hands selectDeferredNatives.
+    const definitions = (await internals.buildToolRegistry()).nativeRegistry.listDefinitions()
+    const spawn = definitions.find(definition => definition.name === SPAWN)
+    expect(spawn).toBeDefined()
+    expect(Buffer.byteLength(JSON.stringify(spawn), 'utf8')).toBeLessThan(budget)
+    expect(selectDeferredNatives(definitions, budget).has(SPAWN)).toBe(false)
+    // The same check hides a spawn definition that grows past the budget.
+    const grown = { ...spawn!, description: `${spawn!.description} ${'x'.repeat(budget)}` }
+    expect(selectDeferredNatives([grown], budget).has(SPAWN)).toBe(true)
   })
 
   it('every native tool the parent registry holds with the flag on is in the producer fixture, except the named exception', async () => {
@@ -338,4 +365,35 @@ describe('clerum__spawn_agent registration', () => {
     await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
     expect(order).toEqual(['helper-model', 'other-tool'])
   })
+})
+
+describe('helpers section of the system prompt', () => {
+  /** The system message of the first model request a setup's loop sent. */
+  async function firstSystemPrompt(options: Options): Promise<string> {
+    const { parent, llm } = await setup(options)
+    await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
+    const first = llm.completeSingleTurnWithTools.mock.calls[0]?.[0]
+    expect(first?.[0]?.role).toBe('system')
+    return String(first![0]!.content)
+  }
+
+  it.each([
+    ['cron', false],
+    ['cron', true],
+    ['internal', false],
+    ['internal', true],
+  ] as const)(
+    'absent on a %s turn with the Host switch on (prompt cache %s)',
+    async (source, promptCache) => {
+      appConfig.promptCacheEnabled = promptCache
+      // Positive control: a channel turn built the same way carries it.
+      const channel = await firstSystemPrompt({ promptCache })
+      expect(channel.split(HELPERS_TEXT)).toHaveLength(2)
+      expect(channel).toContain(promptCache ? '## Runtime' : 'Current date and time:')
+
+      const turn = await firstSystemPrompt({ source, promptCache })
+      expect(turn).toContain(promptCache ? '## Runtime' : 'Current date and time:')
+      expect(turn).not.toContain(HELPERS_TEXT)
+    }
+  )
 })
