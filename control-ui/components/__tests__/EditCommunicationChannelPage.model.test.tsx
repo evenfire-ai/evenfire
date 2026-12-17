@@ -540,41 +540,6 @@ async function settle(model: Model, real: Real) {
   const message = saveMessage()
   const specAccepted = entries.some(entry => entry.kind === 'spec' && entry.result === 'ok')
   if (message.includes('Channel settings were saved')) expect(specAccepted).toBe(true)
-  const expected = expectedMessage(entries, { serverSpec: real.server.spec, submitted })
-  if (expected === null) {
-    expect(message).toBe('')
-    expect(navigation.push).toHaveBeenCalled()
-    count('row success')
-  } else if (expected.exact !== undefined) {
-    expect(message).toBe(expected.exact)
-    count('row message')
-  } else {
-    expected.check!(message)
-    count('row message')
-  }
-  navigation.push.mockClear()
-
-  // LV-4: a save in which every request was accepted stores what was submitted.
-  if (entries.length && entries.every(entry => entry.result === 'ok')) {
-    if (submitted.specDirty)
-      expect(real.server.spec.telegramSettings.botHandle).toBe(submitted.handle)
-    for (const [key, operation] of Object.entries(submitted.pending)) {
-      expect(real.server.keys.has(key)).toBe(operation!.kind === 'replace')
-    }
-    count('all accepted')
-  }
-
-  // Every field the server accepted is no longer dirty; the others still are.
-  if (specAccepted) model.savedHandle = submitted.handle
-  for (const entry of entries.filter(entry => entry.kind !== 'read' && entry.kind !== 'spec')) {
-    if (entry.result === 'ok') delete model.pending[entry.request.split(' ')[2] as FieldKey]
-  }
-  if (expected === null) model.pending = {}
-  if (refreshed(entries)) {
-    // The final refresh replaces the draft with the stored channel.
-    model.savedHandle = model.storedHandle
-    model.draftHandle = model.storedHandle
-  }
 
   // The four properties of mini-spec A.4, at rest for every submit, against the
   // submit's own answers. A read answer that carries a one-app code is a read
@@ -616,6 +581,42 @@ async function settle(model: Model, real: Real) {
     // Save; (1) above is the same check's witness that the refusal text is shown.
     expect(message).not.toContain('Retry Save')
     count('only refused replacement')
+  }
+
+  const expected = expectedMessage(entries, { serverSpec: real.server.spec, submitted })
+  if (expected === null) {
+    expect(message).toBe('')
+    expect(navigation.push).toHaveBeenCalled()
+    count('row success')
+  } else if (expected.exact !== undefined) {
+    expect(message).toBe(expected.exact)
+    count('row message')
+  } else {
+    expected.check!(message)
+    count('row message')
+  }
+  navigation.push.mockClear()
+
+  // LV-4: a save in which every request was accepted stores what was submitted.
+  if (entries.length && entries.every(entry => entry.result === 'ok')) {
+    if (submitted.specDirty)
+      expect(real.server.spec.telegramSettings.botHandle).toBe(submitted.handle)
+    for (const [key, operation] of Object.entries(submitted.pending)) {
+      expect(real.server.keys.has(key)).toBe(operation!.kind === 'replace')
+    }
+    count('all accepted')
+  }
+
+  // Every field the server accepted is no longer dirty; the others still are.
+  if (specAccepted) model.savedHandle = submitted.handle
+  for (const entry of entries.filter(entry => entry.kind !== 'read' && entry.kind !== 'spec')) {
+    if (entry.result === 'ok') delete model.pending[entry.request.split(' ')[2] as FieldKey]
+  }
+  if (expected === null) model.pending = {}
+  if (refreshed(entries)) {
+    // The final refresh replaces the draft with the stored channel.
+    model.savedHandle = model.storedHandle
+    model.draftHandle = model.storedHandle
   }
 
   for (const key of FIELD_KEYS) {
