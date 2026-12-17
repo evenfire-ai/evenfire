@@ -267,8 +267,9 @@ export type SlackUserIsBotCache = {
  * The key is the sha256 of the token and the user id, so the token is not
  * held. Only answers are kept (`is_bot`, and "not a bot" for `user_not_found`
  * and `user_not_visible`); a failed read and a thrown network error are never
- * kept, and the error reaches the caller. At most `maxEntries` are kept; the
- * oldest is dropped first.
+ * kept, and the error reaches the caller. Requests for one key that overlap
+ * share one call and its outcome, a failure included. At most `maxEntries` are
+ * kept; the oldest is dropped first.
  */
 export function createSlackUserIsBotCache(options: {
   ttlMs: number
@@ -278,21 +279,32 @@ export function createSlackUserIsBotCache(options: {
   // Insertion order is expiry order: every entry gets the same ttl and a key
   // is deleted before it is set again.
   const entries = new Map<string, { isBot: boolean; expiresAt: number }>()
+  const inFlight = new Map<string, Promise<SlackUserIsBotResult>>()
   return {
     async resolve(botToken, userId) {
       const key = `${createHash('sha256').update(botToken).digest('hex')}:${userId}`
       const hit = entries.get(key)
       if (hit && hit.expiresAt > Date.now()) return { ok: true, isBot: hit.isBot }
-      const result = await options.userIsBot(botToken, userId)
-      if (!result.ok) return result
-      const now = Date.now()
-      entries.delete(key)
-      for (const [oldKey, old] of entries) {
-        if (old.expiresAt > now && entries.size < options.maxEntries) break
-        entries.delete(oldKey)
+      const pending = inFlight.get(key)
+      if (pending) return pending
+      const call = (async (): Promise<SlackUserIsBotResult> => {
+        const result = await options.userIsBot(botToken, userId)
+        if (!result.ok) return result
+        const now = Date.now()
+        entries.delete(key)
+        for (const [oldKey, old] of entries) {
+          if (old.expiresAt > now && entries.size < options.maxEntries) break
+          entries.delete(oldKey)
+        }
+        entries.set(key, { isBot: result.isBot, expiresAt: now + options.ttlMs })
+        return result
+      })()
+      inFlight.set(key, call)
+      const clear = () => {
+        if (inFlight.get(key) === call) inFlight.delete(key)
       }
-      entries.set(key, { isBot: result.isBot, expiresAt: now + options.ttlMs })
-      return result
+      void call.then(clear, clear)
+      return call
     },
   }
 }
