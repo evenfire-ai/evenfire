@@ -462,7 +462,7 @@ function canAccessApprovalBinding(
   )
 }
 
-/** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
+/** How long the Slack and Teams delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
 /** Code confirm attempts one sender may make in one channel per limiter window. */
@@ -513,7 +513,7 @@ export function createUserApprovalRequestsRoutes(
       res.status(429).json({ ok: false, error: 'link_session_rate_limited', retryAfterSeconds })
     },
   })
-  // channel-reader claims each polled Slack channel every cycle, so the claim,
+  // channel-reader claims each polled Slack and Teams channel every cycle, so the claim,
   // ack and fail routes keep the owner of each CommunicationChannel for a short
   // time instead of reading it from the apiserver on every request. The resolve
   // path does not use it and reads the owner live.
@@ -1068,14 +1068,18 @@ export function createUserApprovalRequestsRoutes(
           const callerKey = getMcpHostCallerKey(caller.claims)
           if (!(await enforceMediumResolve(req, res, callerKey))) return
 
-          // A Slack plugin delivery is addressed to a user, not to a Host: only the
-          // CommunicationChannel records its owner Host, so the caller must own the
-          // polled channel, as read within the last 30 seconds, before any
-          // delivery of it is claimed. Ack and fail check the owner of the
-          // channel the delivery was claimed through against the same cache.
+          // A medium with an adapter (Slack, Teams) claims per
+          // CommunicationChannel, and only the channel records its owner Host:
+          // the caller must own the polled channel, as read within the last 30
+          // seconds, before any delivery of it is claimed. Ack and fail check
+          // the owner of the channel the delivery was claimed through against
+          // the same cache.
+          const adapter = externalChannelMediumAdapterFor(
+            normalizeNotificationDeliveryMedium(req.query.medium)
+          )
           const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
           if (
-            normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
+            adapter !== null &&
             communicationChannelRef !== null &&
             !(await communicationChannelOwners.ownerIs(communicationChannelRef, callerKey))
           ) {
@@ -1090,6 +1094,7 @@ export function createUserApprovalRequestsRoutes(
             communicationChannelRef,
             hostRef: callerKey,
             limit: req.query.limit,
+            adapter,
           })
           res.status(200).json({ deliveries })
         } catch (err) {
@@ -1127,6 +1132,9 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
             hostRef: callerKey,
+            adapter: externalChannelMediumAdapterFor(
+              normalizeNotificationDeliveryMedium(body.medium)
+            ),
             ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
@@ -1165,6 +1173,9 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
             hostRef: callerKey,
+            adapter: externalChannelMediumAdapterFor(
+              normalizeNotificationDeliveryMedium(body.medium)
+            ),
             ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()

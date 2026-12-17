@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import {
   acknowledgeNotificationDelivery,
   failNotificationDelivery,
@@ -478,12 +479,12 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       providerWorkspaceId: null,
       communicationChannelRef: null,
     })
-    const teamsAccount = (tenant: string, conversation: string): Account => ({
+    const teamsAccount = (tenant: string, conversation: string, channelName: string): Account => ({
       medium: 'teams',
       providerUserId: `aad-${tenant}`,
       providerChannelId: conversation,
       providerWorkspaceId: tenant,
-      communicationChannelRef: null,
+      communicationChannelRef: `channels/${channelName}`,
     })
 
     const tokenFor = (hostRef: string) =>
@@ -573,9 +574,10 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       account: Account
     ): Promise<string[]> {
       const query: Record<string, string> = { medium: account.medium, limit: '10' }
-      if (account.medium === 'slack') {
+      if (account.medium === 'slack' || account.medium === 'teams') {
+        // Slack and Teams poll per CommunicationChannel.
         query.communicationChannelRef = account.communicationChannelRef!
-        query.providerWorkspaceId = WORKSPACE
+        query.providerWorkspaceId = account.providerWorkspaceId!
       } else {
         query.providerChannelId = account.providerChannelId
         if (account.providerWorkspaceId) query.providerWorkspaceId = account.providerWorkspaceId
@@ -631,10 +633,10 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
     }
 
     it('Telegram and Teams deliveries record their medium and are acked and failed through it', async () => {
-      const app = routeApp(await gatewayOwning({}))
+      const app = routeApp(await gatewayOwning({ 'plugin-teams-10': PLUGIN_HOST }))
       const accounts = [
         telegramAccount('7300010'),
-        teamsAccount('tenant-plugin-10', '19:plugin-10@thread.tacv2'),
+        teamsAccount('tenant-plugin-10', '19:plugin-10@thread.tacv2', 'plugin-teams-10'),
       ]
       for (const account of accounts) {
         const userId = await pluginUser(null)
@@ -650,7 +652,7 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
               status: 'retrying',
               attempts: 1,
               claimedMedium: account.medium,
-              claimedRef: null,
+              claimedRef: account.medium === 'teams' ? account.communicationChannelRef : null,
             },
           })
         }
@@ -836,6 +838,7 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       const owns = vi.fn(async (_ref: string) => true)
       const terminalValues = {
         medium: 'slack',
+        adapter: slackChannelMediumAdapter,
         providerUserId: onA.providerUserId,
         providerChannelId: onA.providerChannelId,
         providerWorkspaceId: WORKSPACE,
@@ -1008,6 +1011,7 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       const asA = (id: string, owns: (ref: string) => Promise<boolean>) => ({
         id,
         medium: 'slack',
+        adapter: slackChannelMediumAdapter,
         providerUserId: onA.providerUserId,
         providerChannelId: onA.providerChannelId,
         providerWorkspaceId: WORKSPACE,

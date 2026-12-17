@@ -1,4 +1,5 @@
 import { type DbClient, pool } from '../db.js'
+import type { ExternalChannelMediumAdapter } from './externalChannelMediumAdapters.js'
 import { markSdkNotificationDelivered } from './pluginWorkloadSdkInvocationAuditor.js'
 
 const SDK_NOTIFICATION_EVENT_TYPE = 'plugin_workload_sdk.notification'
@@ -15,6 +16,24 @@ const SUPPORTED_DELIVERY_MEDIA = new Set(['telegram', 'slack', 'teams'])
 function normalizeMedium(value: unknown): NotificationDeliveryMedium | null {
   const medium = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return SUPPORTED_DELIVERY_MEDIA.has(medium) ? (medium as NotificationDeliveryMedium) : null
+}
+
+/**
+ * The medium-and-adapter check of the delivery claim, acknowledge and fail:
+ * Slack and Teams need their own adapter, every other medium `null`. A `null`
+ * adapter with Slack or Teams, an adapter of another medium, or a missing
+ * argument would run another medium's statements, so it throws before any
+ * statement.
+ */
+export function assertNotificationDeliveryMediumAdapter(
+  medium: NotificationDeliveryMedium,
+  adapter: ExternalChannelMediumAdapter | null
+): void {
+  const matches =
+    medium === 'slack' || medium === 'teams' ? adapter?.medium === medium : adapter === null
+  if (!matches) {
+    throw new Error('external_channel_medium_adapter_mismatch')
+  }
 }
 
 function normalizeHostRef(value: unknown): string {
@@ -34,9 +53,14 @@ type TerminalNotificationDeliveryParams = {
   providerWorkspaceId?: unknown
   hostRef?: unknown
   /**
+   * The medium adapter of the request's medium (`externalChannelMediumAdapterFor`
+   * of the same normalized medium); `null` for Telegram.
+   */
+  adapter: ExternalChannelMediumAdapter | null
+  /**
    * Whether the caller Host owns a CommunicationChannel, by its `ns/name` ref.
-   * A Slack ack or fail of a plugin delivery asks it for the channel the
-   * delivery was claimed through; a read error propagates.
+   * Asked, for a medium with an adapter, for the channel a delivery was claimed
+   * through; a read error propagates.
    */
   ownsCommunicationChannel: (communicationChannelRef: string) => Promise<boolean>
 }
@@ -53,10 +77,10 @@ export async function acknowledgeNotificationDelivery(
   // and applies to every channel delivery (approvals + SDK) for uniform medium
   // attribution — the column is nullable TEXT with no CHECK, so this is additive.
   // A plugin SDK delivery is acked (and failed) only through the medium its
-  // claim recorded in claimed_medium and, through Slack, only by the owner of
-  // the channel recorded in claimed_communication_channel_ref, through an
-  // active, code-confirmed row of that channel (see
-  // updateTerminalNotificationDelivery).
+  // claim recorded in claimed_medium and, through a medium with an adapter,
+  // only by the owner of the channel recorded in
+  // claimed_communication_channel_ref, through an active, code-confirmed row
+  // of that channel (see updateTerminalNotificationDelivery).
   const result = await updateTerminalNotificationDelivery(
     params,
     "status = 'sent', delivered_medium = $2",
@@ -171,12 +195,24 @@ async function updateTerminalNotificationDelivery(
   db: DbClient
 ): Promise<{ updated: boolean; eventType: string | null; notificationId: string | null }> {
   const terminalParams = normalizeTerminalParams(params)
-  // A Slack plugin delivery is bound to the CommunicationChannel its claim
-  // recorded: the caller must own that channel. No row (an unknown id or an
-  // approval event) and a NULL column give no claimed ref and no owner call;
-  // the UPDATE then refuses a Slack plugin delivery. Other media pass NULL.
+  const adapter = params.adapter
+  assertNotificationDeliveryMediumAdapter(terminalParams[1], adapter)
+  // The identity predicate compares the identity key's account: the claim's
+  // recipient id, in the adapter's canonical form. NULL without an adapter or
+  // without a key, which matches no identity.
+  const identityAccountId =
+    adapter?.identityKey({
+      providerWorkspaceId: terminalParams[4],
+      providerUserId: terminalParams[5],
+      providerDirectoryUserId: terminalParams[5],
+    })?.providerAccountId ?? null
+  // A plugin delivery of a medium with an adapter is bound to the
+  // CommunicationChannel its claim recorded: the caller must own that channel.
+  // No row (an unknown id or an approval event) and a NULL column give no
+  // claimed ref and no owner call; the UPDATE then refuses such a plugin
+  // delivery. Telegram passes NULL.
   let claimedCommunicationChannelRef: string | null = null
-  if (terminalParams[1] === 'slack') {
+  if (adapter !== null) {
     const claimed = await db.query(
       `SELECT claimed_communication_channel_ref AS ref
          FROM notification_deliveries
@@ -246,12 +282,12 @@ async function updateTerminalNotificationDelivery(
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
-                         -- A Slack binding with a ref is acknowledged
-                         -- through identities (clause below).
-                         AND (
-                               $2 <> 'slack'
-                               OR NULLIF(notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
-                             )
+                         -- A binding with a ref is acknowledged through
+                         -- identities (clause below); a binding without one
+                         -- only when the adapter claims ref-less bindings by
+                         -- row ($9; Slack).
+                         AND $9::boolean
+                         AND NULLIF(notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
                        )
                      )
             )
@@ -301,10 +337,8 @@ async function updateTerminalNotificationDelivery(
                          AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
-                         AND (
-                               $2 <> 'slack'
-                               OR NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
-                             )
+                         AND $9::boolean
+                         AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
                        )
                      )
             )
@@ -350,27 +384,26 @@ async function updateTerminalNotificationDelivery(
                          $2 <> 'telegram'
                          AND notification_deliveries.payload->>'providerChannelId' = wama.provider_channel_id
                          AND wama.provider_channel_id = $3
-                         AND (
-                               $2 <> 'slack'
-                               OR NOT EXISTS (
-                                 SELECT 1
-                                   FROM workflow_approval_requests war
-                                  WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
-                                    AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
-                               )
+                         AND $9::boolean
+                         AND NOT EXISTS (
+                               SELECT 1
+                                 FROM workflow_approval_requests war
+                                WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
+                                  AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
                              )
                        )
                      )
             )
           )
           OR (
-            -- A Slack conversational delivery whose binding carries its
-            -- CommunicationChannel ref was claimed through an identity.
-            -- Acknowledge and fail match any active identity of the audience
-            -- whose provider account is the caller's value, in the binding
-            -- conversation and workspace, for the Host whose trigger intent
-            -- created the approval.
-            $2 = 'slack'
+            -- A conversational delivery of a medium with an adapter ($8)
+            -- whose binding carries its CommunicationChannel ref was claimed
+            -- through an identity. Acknowledge and fail match any active
+            -- identity of the audience whose provider account is the caller's
+            -- value in the adapter's canonical form ($10), in the binding
+            -- conversation and workspace or tenant, for the Host whose trigger
+            -- intent created the approval.
+            $2 = $8::text
             AND event_type IN ('approval.requested', 'approval.updated', 'workflow.run.completed')
             AND EXISTS (
               SELECT 1
@@ -389,12 +422,12 @@ async function updateTerminalNotificationDelivery(
                             AND tm.status = 'active'
                        )
                      )
-                 AND i.medium = 'slack'
+                 AND i.medium = $8::text
                  AND i.disabled_at IS NULL
-                 AND i.provider_account_id = $6
+                 AND i.provider_account_id = $10::text
                  AND i.provider_scope_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}'
                WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
-                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = $8::text
                  AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
                  AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                  AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
@@ -406,12 +439,13 @@ async function updateTerminalNotificationDelivery(
             -- claimed, or claimed by an image that did not record it) never
             -- equals, so such a delivery answers 404 and is claimed again.
             AND notification_deliveries.claimed_medium = $2
-            -- Slack: only the channel the delivery was claimed through ($7,
-            -- whose owner was checked above; NULL never matches), and only a
-            -- code-confirmed row of that channel. The live column is checked
-            -- again here because a re-claim through another channel can land
-            -- between the owner read above and this UPDATE.
-            AND ($2 <> 'slack' OR notification_deliveries.claimed_communication_channel_ref = $7::text)
+            -- A medium with an adapter ($8): only the channel the delivery was
+            -- claimed through ($7, whose owner was checked above; NULL never
+            -- matches), and only a code-confirmed row of that channel. The
+            -- live column is checked again here because a re-claim through
+            -- another channel can land between the owner read above and this
+            -- UPDATE.
+            AND ($8::text IS NULL OR notification_deliveries.claimed_communication_channel_ref = $7::text)
             AND EXISTS (
               SELECT 1
                 FROM workflow_approval_medium_accounts wama
@@ -421,12 +455,18 @@ async function updateTerminalNotificationDelivery(
                  AND wama.provider_channel_id = $3
                  AND ($5::text IS NULL OR wama.provider_workspace_id = $5)
                  AND wama.disabled_at IS NULL
-                 AND ($2 <> 'slack' OR (wama.communication_channel_ref = $7::text AND NOT wama.projected))
+                 AND ($8::text IS NULL OR (wama.communication_channel_ref = $7::text AND NOT wama.projected))
             )
           )
         )
       RETURNING id, event_type AS "eventType", payload->>'notificationId' AS "notificationId"`,
-    [...terminalParams, claimedCommunicationChannelRef]
+    [
+      ...terminalParams,
+      claimedCommunicationChannelRef,
+      adapter?.medium ?? null,
+      adapter?.claimsReflessBindingsByRow ?? false,
+      identityAccountId,
+    ]
   )
   const row = result.rows[0] as { eventType?: string; notificationId?: string } | undefined
   return {
