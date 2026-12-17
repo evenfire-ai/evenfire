@@ -90,7 +90,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('idle')
     })
 
-    it('A3-67: a proof of life also leaves failed for idle', async () => {
+    it('a proof of life also leaves failed for idle', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'availability' })
       await advance(1_000)
@@ -114,7 +114,7 @@ describe('hostWakeStore', () => {
   })
 
   describe('write table', () => {
-    it('intent + active or rate-limited on an idle host arms nothing (A3-46 variant 429)', async () => {
+    it('intent + active or rate-limited on an idle host arms nothing', async () => {
       h = makeStore()
       h.wakeHost.mockResolvedValueOnce(answer('active'))
       await h.store.requestWake(HOST, { reason: 'intent' })
@@ -124,14 +124,14 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('idle')
     })
 
-    it('availability + active arms the wake: active is not proof of life (A3-66)', async () => {
+    it('availability + active arms the wake: active is not proof of life', async () => {
       h = makeStore()
       h.wakeHost.mockResolvedValueOnce(answer('active'))
       await h.store.requestWake(HOST, { reason: 'availability' })
       expect(h.store.hostWakePhase(HOST)).toBe('waking')
     })
 
-    it('A3-94: intent + active on a failed host re-arms the wake', async () => {
+    it('intent + active on a failed host re-arms the wake', async () => {
       h = makeStore()
       h.wakeHost.mockResolvedValueOnce(unavailable())
       await h.store.requestWake(HOST, { reason: 'availability' })
@@ -211,7 +211,7 @@ describe('hostWakeStore', () => {
   })
 
   describe('discarding stale answers', () => {
-    it('A3-46b: a cached 202 emitted before a proof of life does not reopen the banner', async () => {
+    it('a cached 202 emitted before a proof of life does not reopen the banner', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })
       await advance(10_000)
@@ -226,7 +226,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('idle')
     })
 
-    it('A3-79: a 202 emitted before a proof of life and resolved after it is dropped', async () => {
+    it('a 202 emitted before a proof of life and resolved after it is dropped', async () => {
       const pending = deferred<WakeHostResult>()
       h = makeStore()
       h.wakeHost.mockReturnValueOnce(pending.promise)
@@ -239,7 +239,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('idle')
     })
 
-    it('A3-96: an answer emitted at or before the recorded wake does not move the deadline', async () => {
+    it('an answer emitted at or before the recorded wake does not move the deadline', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })
       await advance(20_000)
@@ -253,7 +253,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('failed')
     })
 
-    it('A3-96: a renewed answer emitted after the recorded wake moves the deadline', async () => {
+    it('a renewed answer emitted after the recorded wake moves the deadline', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })
       await advance(50_000)
@@ -266,7 +266,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('failed')
     })
 
-    it('A3-13: an answer that resolves after a scope change writes nothing', async () => {
+    it('an answer that resolves after a scope change writes nothing', async () => {
       const pending = deferred<WakeHostResult>()
       h = makeStore()
       h.wakeHost.mockReturnValueOnce(pending.promise)
@@ -288,7 +288,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('waking')
     })
 
-    it('A3-97: a wall clock that steps back does not discard a new wake', async () => {
+    it('a wall clock that steps back does not discard a new wake', async () => {
       h = makeStore()
       h.store.noteHostAlive(HOST, h.store.scopeGeneration())
       vi.setSystemTime(new Date('2026-12-02T08:50:00Z'))
@@ -299,7 +299,7 @@ describe('hostWakeStore', () => {
   })
 
   describe('timers', () => {
-    it('A3-17: at the deadline the probe runs; without a 200 the host is failed', async () => {
+    it('at the deadline the probe runs; without a 200 the host is failed', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })
       await advance(WAKE_DEADLINE_MS - 1)
@@ -310,7 +310,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('failed')
     })
 
-    it('A3-46: a probe 200 at the deadline is proof of life; never failed', async () => {
+    it('a probe 200 at the deadline is proof of life; never failed', async () => {
       h = makeStore()
       h.getHostStatus.mockResolvedValueOnce({ state: 'running' })
       const alive = vi.fn()
@@ -344,7 +344,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('failed')
     })
 
-    it('A3-68: a failing probe after a proof of life leaves the host idle', async () => {
+    it('a failing probe after a proof of life leaves the host idle', async () => {
       const probe = deferred<unknown>()
       h = makeStore()
       h.getHostStatus.mockReturnValueOnce(probe.promise)
@@ -356,7 +356,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('idle')
     })
 
-    it('A3-68: a failing probe of an older attempt does not expire the newer wake', async () => {
+    it('a failing probe of an older attempt does not expire the newer wake', async () => {
       const probe = deferred<unknown>()
       h = makeStore()
       h.getHostStatus.mockReturnValueOnce(probe.promise)
@@ -368,7 +368,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('waking')
     })
 
-    it('A3-68: a failing probe after a scope change writes nothing', async () => {
+    it('a failing probe after a scope change writes nothing', async () => {
       const probe = deferred<unknown>()
       h = makeStore()
       h.getHostStatus.mockReturnValueOnce(probe.promise)
@@ -381,7 +381,7 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('waking')
     })
 
-    it('A3-46c: one fresh re-emission at 45s while waking, which moves nothing', async () => {
+    it('one fresh re-emission at 45s while waking, which moves nothing', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })
       await advance(WAKE_REEMIT_AFTER_MS)
@@ -413,7 +413,7 @@ describe('hostWakeStore', () => {
       expect(h.getHostStatus).not.toHaveBeenCalled()
     })
 
-    it('A3-95: a held host gets neither the re-emission nor the probe, and fails', async () => {
+    it('a held host gets neither the re-emission nor the probe, and fails', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })
       h.blocked.add(HOST)

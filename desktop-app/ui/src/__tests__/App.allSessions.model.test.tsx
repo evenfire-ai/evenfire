@@ -33,38 +33,38 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
 
 /**
  * Model-based oracle for the sidebar "Chats", "Show all", "View all" and All
- * sessions flows (spec 38 · PR-0, A6). The REAL `App` runs over the harness
+ * sessions flows. The REAL `App` runs over the harness
  * bridge; `fc.scheduler()` owns every session/transcript read (index, catalog,
  * last-active write, both transcript loads), so the awaits of the selection
  * flow resolve in an order fast-check chooses. A trivial reference model —
  * tabs, the active tab, the selected agent and the drawer intent — applies the
  * declared navigation rule of each gesture, and the app is compared with it AT
- * REST, plus the per-gesture invariants (S1, L1–L3, K1) when the gesture ran to
- * rest before the next one.
+ * REST, plus the per-gesture checks (no new blank tab, the requested chat is
+ * shown, bounded reads) when the gesture ran to rest before the next one.
  *
- * Holes it walks (A3): each gesture ends at rest, after 0–2 scheduled reads, or
- * "raw" (no read released and no animation frame flushed), so the next gesture
- * lands inside H1 (the effect's index read), H2 (the last-active write of a
- * switch), H3 (the catalog continuation: its frame and its `listSessions` read)
- * and the transcript loads. The clock moves past the 5 s catalog cache before
+ * Interleavings it walks: each gesture ends at rest, after 0–2 scheduled reads,
+ * or "raw" (no read released and no animation frame flushed), so the next
+ * gesture lands inside the effect's index read, the last-active write of a
+ * switch, the catalog continuation (its frame and its `listSessions` read) or
+ * the transcript loads. The clock moves past the 5 s catalog cache before
  * every gesture, so `listSessions` reaches the scheduler instead of the cache.
- * H4 is React's own commit, not controlled; H5–H8 (access holds, delete and
- * rename IPC) are not generated.
+ * React's own commit is not controlled; access holds and the delete and rename
+ * IPC are not generated.
  *
- * Scope boundaries the model enforces through preconditions, because A4 puts
- * them out of this PR (they must not fail the oracle):
- * - no host access holds (H5, A3-14/A3-28/A3-35, "H5 × entering sessions");
+ * Scope boundaries the model enforces through preconditions, because they are
+ * known behaviours outside this change (they must not fail the oracle):
+ * - no host access holds, including while entering the sessions list;
  * - "Agent details" only full screen with the drawer intent closed (with the
- *   intent alive it reaches H-d inside the drawer);
+ *   intent alive it reaches the ChatPage autoselect inside the drawer);
  * - New chat only with an agent selected (with none, the drawer New chat mounts
- *   the ChatPage autoselect inside the drawer: H-d);
+ *   the ChatPage autoselect inside the drawer);
  * - catalog refreshes (team switches) only off the chat route: on it the team
  *   switch resets the focused chat through the selection effect's implicit
  *   autoselect, which reproduces the same on the base (`ae5c6c77e`);
  * - chat picks while the drawer is visible are not generated: the drawer
  *   selection machine has its own oracle (useAppController.drawerSelection.model);
- * - re-entering Files with the intent still open after "Chats" (A4: E1 does not
- *   close the intent, preexisting): depending on which read resolves first, the
+ * - re-entering Files with the intent still open after "Chats" ("Chats" does
+ *   not close the intent, preexisting): depending on which read resolves first, the
  *   drawer shows a new chat (a blank tab) or the chat that was open. The model
  *   accepts either and adopts the one the app chose.
  *
@@ -351,7 +351,7 @@ function expectEq(label: string, actual: unknown, expected: unknown) {
   expect(actual, formatTimeline(recorder, label)).toEqual(expected)
 }
 
-/** A4 at rest, against the model: tabs, active tab, selection, drawer, lists, labels. */
+/** The state at rest, against the model: tabs, active tab, selection, drawer, lists, labels. */
 function assertAtRest(m: Model, label: string) {
   const vm = recorder.vm!
   const active = activeOf(m)
@@ -451,7 +451,7 @@ function assertAtRest(m: Model, label: string) {
   )
 }
 
-// ─── Commands (A2) ───────────────────────────────────────────────────────────
+// ─── Commands (user gestures) ────────────────────────────────────────────────
 
 type Cmd = AsyncCommand<Model, Real>
 
@@ -479,7 +479,7 @@ function command(
   }
 }
 
-/** E1/E2/E3: S1 — no new blank chat tab — and K1 when both ends were at rest. */
+/** "Chats", "Show all", "View all": no new blank chat tab, and bounded reads when both ends were at rest. */
 function entryChecks(
   real: Real,
   label: string,
@@ -576,7 +576,8 @@ const clickViewAll = (mode: Settle) =>
     // Both agents own more chats than New chat previews, so both offer "View all".
     m => activeOf(m)?.kind === 'blank' && m.selectedAgent !== null,
     async (m, real) => {
-      // "View all" appears once the New chat preview has loaded (A3-7 is H0 × E3).
+      // "View all" appears once the New chat preview has loaded, so this gesture
+      // cannot land before that read.
       await drain(real)
       real.atRest = true
       const agent = m.selectedAgent!
@@ -777,7 +778,7 @@ const agentDetails = (mode: Settle) =>
   )
 
 /**
- * E12/E21 through the real path: a team switch serving this catalog. Off the chat
+ * A catalog refresh through the real path: a team switch serving this catalog. Off the chat
  * route only: on it the switch resets the focused chat (preexisting, see above).
  */
 const refreshCatalog = (catalog: CatalogKind) =>
@@ -827,13 +828,14 @@ const commandArbs = [
 ]
 
 /**
- * The gestures that open, carry or close the drawer intent (E1, E2, E3, E6, E9,
- * E13 and Files). A live intent needs Files + open drawer before an entry and a
+ * The gestures that open, carry or close the drawer intent ("Chats", "Show all",
+ * "View all", a table row, a strip tab, Files, the drawer and New chat). A live intent needs Files + open drawer before an entry and a
  * return to Files; over every gesture that chain is rare (a mutant keeping the
  * intent alive in the entry wrapper survived 200 runs), so this alphabet gets its
  * own property. Chains of five or more gestures (reveal of the list with the
  * intent alive, "View all" with the intent alive) stay rare here too: their
- * scenario tests (A3-26, S-11, S-13) are what pins them.
+ * scenario tests (the list revealed from the strip over Files, S-11, S-13) are
+ * what pins them.
  */
 const drawerIntentArbs = [
   settleArb.map(clickChats),
@@ -897,7 +899,7 @@ async function setup(scheduler: Scheduler) {
   return { model, real }
 }
 
-describe('All sessions — reference model (A6)', () => {
+describe('All sessions — reference model', () => {
   afterEach(async () => {
     cleanup()
     await tearDownShellEnvironment()
