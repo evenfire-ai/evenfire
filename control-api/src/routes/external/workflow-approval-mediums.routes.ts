@@ -165,6 +165,11 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           if (err instanceof Error && err.message === 'invalid_target_id') {
             return res.status(400).json({ error: 'invalid_target_id' })
           }
+          // Every code drawn was held by another unfinished challenge. The same request sent
+          // again draws new codes, so this is a temporary condition, not a client error.
+          if (err instanceof Error && err.message === 'challenge_code_unavailable') {
+            return res.status(503).json({ error: 'challenge_code_unavailable' })
+          }
           next(err)
         }
       })()
