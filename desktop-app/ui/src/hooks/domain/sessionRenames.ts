@@ -43,7 +43,7 @@ export interface SessionRenames {
 
 /**
  * `onChange` is called after every mutation: the lists resolve titles with the
- * pending and settled renames, so their projection must be refreshed (C19-9).
+ * pending and settled renames, so their projection must be refreshed.
  */
 export function createSessionRenames(onChange: () => void = () => undefined): SessionRenames {
   const pendingByKey = new Map<string, PendingRenameEntry>()

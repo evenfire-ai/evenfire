@@ -54,8 +54,8 @@ function shortChatId(chatId: string): string {
 }
 
 /**
- * Placeholder for a server-only session that has no title yet (spec 15 §2.2
- * case B), the same in every list so a chat reads the same wherever it shows.
+ * Placeholder for a server-only session that has no title yet, the same in
+ * every list so a chat reads the same wherever it shows.
  */
 export function agentChatPlaceholder(chatId: string): string {
   return `Chat ${shortChatId(chatId)}`
