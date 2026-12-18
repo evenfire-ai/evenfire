@@ -1,6 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CustomObjectsApi } from '@kubernetes/client-node'
 import request from 'supertest'
 import { config } from '../../../src/config.js'
+import { ResourceService } from '../../../src/services/resourceService.js'
+import { slackSharedWorkspaceLogger } from '../../../src/services/slackSharedWorkspaceCheck.js'
+import type { ClerumResourceType } from '../../../src/types.js'
 import { type FakeSlackAuthTest, startFakeSlackAuthTest } from '../../helpers/fakeSlackAuthTest.js'
 import {
   fakeSlackChannelCluster,
@@ -62,6 +66,38 @@ function attachMergeSecret(cluster: FakeCluster) {
   const gatewayRecord = cluster.gateway as unknown as Record<string, unknown>
   gatewayRecord.mergeSecret = mergeSecret
   return mergeSecret
+}
+
+/** The message of the stub's list failure: it must never reach a log line. */
+const LIST_FAILURE_MARKER = 'fixture-list-failure-marker'
+
+/**
+ * Serves the gateway's `listResource` through a real ResourceService, built as
+ * `k8s.ts` builds it, over a stub CustomObjectsApi. The stub rejects the list of
+ * `failingNamespace` with an error that carries no HTTP status, and answers any
+ * other namespace with the fake cluster's channels there. Returns the
+ * namespaces the stub was asked to list, in order.
+ */
+function listThroughResourceService(cluster: FakeCluster, failingNamespace: string): string[] {
+  const fakeList = cluster.gateway.listResource.getMockImplementation()
+  if (!fakeList) throw new Error('the fake cluster listResource has no implementation')
+  const listed: string[] = []
+  const customApi = {
+    listNamespacedCustomObject: vi.fn(async (request: { namespace: string; plural: string }) => {
+      listed.push(request.namespace)
+      if (request.namespace === failingNamespace) throw new Error(LIST_FAILURE_MARKER)
+      return { items: await fakeList(request.plural, request.namespace) }
+    }),
+  }
+  const resources = new ResourceService(
+    customApi as unknown as CustomObjectsApi,
+    config.namespace,
+    { communicationchannels: config.communicationChannelsNamespace }
+  )
+  cluster.gateway.listResource.mockImplementation((plural: string, namespace?: string) =>
+    resources.listResource(plural as ClerumResourceType, namespace)
+  )
+  return listed
 }
 
 /** A stored Slack channel whose own Secret holds a token of bot user `bot`. */
@@ -337,9 +373,11 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
       .send({ 'slack-bot-token': yToken })
 
     expect(res.status).toBe(200)
-    // Witness: only Y's token was asked, after one channel list.
+    // Witness: only Y's token was asked, after one channel list of the
+    // channels namespace.
     expect(fake.requests.map(entry => entry.token)).toEqual([yToken])
     expect(cluster.gateway.listResource).toHaveBeenCalledOnce()
+    expect(cluster.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
     expect(mergeSecret).toHaveBeenCalledOnce()
   })
 
@@ -497,24 +535,117 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     )
   })
 
-  it('a Kubernetes failure inside the check stores nothing', async () => {
+  it('a peer list that cannot be read gives no verdict and stores nothing', async () => {
+    const unavailable = {
+      code: 'slack_app_check_unavailable',
+      error:
+        'Slack did not answer while this save checked that no other External channel uses the ' +
+        'same Slack app. This request saved nothing. Try again.',
+    }
+    const cases = [
+      {
+        label: 'create',
+        name: 'saved',
+        send: (cluster: FakeCluster, token: string) =>
+          request(cluster.app())
+            .post('/admin/communicationchannels')
+            .send({
+              metadata: { name: 'saved' },
+              spec: slackSpec({ flag: true }),
+              credentials: { 'slack-bot-token': token, 'slack-signing-secret': signingSecret() },
+            }),
+      },
+      {
+        label: 'credentials PUT',
+        name: 'b',
+        send: (cluster: FakeCluster, token: string) => {
+          addStoredSlackChannel(cluster, 'b', BOT_A)
+          return request(cluster.app())
+            .put('/admin/communication-channels/b/credentials')
+            .send({ 'slack-bot-token': token })
+        },
+      },
+    ]
+
+    for (const { label, name, send } of cases) {
+      fake.reset()
+      const warn = vi.spyOn(slackSharedWorkspaceLogger, 'warn')
+      const cluster = fakeSlackChannelCluster()
+      const mergeSecret = attachMergeSecret(cluster)
+      const listed = listThroughResourceService(cluster, config.communicationChannelsNamespace)
+      const token = fixtureBotToken(`list-failure-${name}`)
+      fake.identity(token, T1, BOT_B)
+
+      const res = await send(cluster, token)
+
+      expect(res.status, label).toBe(503)
+      expect(res.body, label).toEqual(unavailable)
+      expect(cluster.gateway.createSecret, label).not.toHaveBeenCalled()
+      expect(mergeSecret, label).not.toHaveBeenCalled()
+      expect(cluster.gateway.createResource, label).not.toHaveBeenCalled()
+      expect(cluster.gateway.updateResource, label).not.toHaveBeenCalled()
+      // Witnesses: the request's token was asked, the stub received exactly one
+      // list request, for the channels namespace, and the failure was logged
+      // by name only.
+      expect(
+        fake.requests.map(entry => entry.token),
+        label
+      ).toEqual([token])
+      expect(listed, label).toEqual([config.communicationChannelsNamespace])
+      const listFailures = warn.mock.calls
+        .map(call => call[0] as Record<string, unknown>)
+        .filter(line => line.event === 'slack_app_check_channel_list_failed')
+      expect(listFailures, label).toEqual([
+        {
+          event: 'slack_app_check_channel_list_failed',
+          channel: `channels/${name}`,
+          savedChannel: `channels/${name}`,
+          errorName: 'Error',
+        },
+      ])
+      expect(JSON.stringify(warn.mock.calls), label).not.toContain(LIST_FAILURE_MARKER)
+      warn.mockRestore()
+    }
+  })
+
+  it('a default namespace that cannot be listed does not refuse a token save', async () => {
+    const created = fakeSlackChannelCluster()
+    const createdList = listThroughResourceService(created, config.namespace)
+    const createToken = fixtureBotToken('default-ns-create')
+    fake.identity(createToken, T1, BOT_B)
+
+    const create = await request(created.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': createToken, 'slack-signing-secret': signingSecret() },
+      })
+
+    expect(create.status).toBe(201)
+    expect(created.gateway.createSecret).toHaveBeenCalledOnce()
+    expect(created.gateway.createResource).toHaveBeenCalledOnce()
+    // Witness: one list request, for the channels namespace, none for the default.
+    expect(createdList).toEqual([config.communicationChannelsNamespace])
+    expect(createdList).not.toContain(config.namespace)
+
     const cluster = fakeSlackChannelCluster()
     const mergeSecret = attachMergeSecret(cluster)
     addStoredSlackChannel(cluster, 'b', BOT_A)
-    const newToken = fixtureBotToken('b-unique')
-    fake.identity(newToken, T1, BOT_B)
-    const listFailure = new Error('fixture list failed')
-    cluster.gateway.listResource.mockRejectedValueOnce(listFailure)
+    const listed = listThroughResourceService(cluster, config.namespace)
+    const putToken = fixtureBotToken('default-ns-put')
+    fake.identity(putToken, T1, BOT_C)
 
-    const res = await request(cluster.app())
+    const put = await request(cluster.app())
       .put('/admin/communication-channels/b/credentials')
-      .send({ 'slack-bot-token': newToken })
+      .send({ 'slack-bot-token': putToken })
 
-    expect(res.status).toBeGreaterThanOrEqual(500)
-    expect(mergeSecret).not.toHaveBeenCalled()
-    // Witness: the check listed the channels and the list threw.
-    expect(cluster.gateway.listResource).toHaveBeenCalledOnce()
-    const listed = cluster.gateway.listResource.mock.results[0]?.value as Promise<unknown>
-    await expect(listed).rejects.toThrow('fixture list failed')
+    expect(put.status).toBe(200)
+    expect(mergeSecret).toHaveBeenCalledOnce()
+    expect(mergeSecret).toHaveBeenCalledWith(
+      expect.objectContaining({ stringData: { 'slack-bot-token': putToken } })
+    )
+    expect(listed).toEqual([config.communicationChannelsNamespace])
+    expect(listed).not.toContain(config.namespace)
   })
 })

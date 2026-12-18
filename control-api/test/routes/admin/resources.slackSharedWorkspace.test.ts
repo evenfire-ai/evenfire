@@ -227,9 +227,10 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app ' +
         "in this channel's credentials and save again."
     )
-    // Liveness witness: both tokens were asked, and the peer list was read.
+    // Liveness witness: both tokens were asked, and the peer list was read
+    // from the namespace of the channel being saved.
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([peerToken, savedToken].sort())
-    expect(cluster.gateway.listResource).toHaveBeenCalledWith('communicationchannels', '*')
+    expect(cluster.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
     // Nothing was written: the check runs before createSecret.
     expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
     expect(cluster.gateway.createResource).not.toHaveBeenCalled()
@@ -975,5 +976,45 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     // Liveness witness: the write was attempted once; the stored spec is unchanged.
     expect(cluster.gateway.updateResource).toHaveBeenCalledOnce()
     expect(cluster.channel('own')!.spec).toEqual(before)
+  })
+
+  it('a Slack channel stored outside the channels namespace is not a peer at request time', async () => {
+    const cluster = fakeSlackChannelCluster()
+    // A Slack channel in the default namespace holds the app of the request's token.
+    const outsideToken = fixtureBotToken('outside')
+    cluster.addSlackSecret('cc-outside-credentials', outsideToken, config.namespace)
+    cluster.addChannel(
+      'outside',
+      slackSpec({ flag: true, secret: 'cc-outside-credentials' }),
+      config.namespace
+    )
+    fake.identity(outsideToken, T1, BOT_A)
+    const savedToken = fixtureBotToken('saved-inside')
+    fake.identity(savedToken, T1, BOT_A)
+
+    const res = await request(cluster.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': savedToken, 'slack-signing-secret': signingSecret() },
+      })
+
+    expect(res.status).toBe(201)
+    expect(cluster.gateway.createResource).toHaveBeenCalledOnce()
+    // Witnesses: the request's token was asked and the peers were listed from
+    // the channels namespace; the outside channel's token was not asked.
+    expect(fake.requests.map(entry => entry.token)).toEqual([savedToken])
+    expect(cluster.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
+
+    // The start report lists every namespace and reports the pair.
+    const error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
+    await runSlackSharedWorkspaceStartupCheck(cluster.gateway as unknown as K8sGateway)
+    expect(error).toHaveBeenCalledOnce()
+    const logged = error.mock.calls[0]![0] as { event: string; channels: string[] }
+    expect(logged.event).toBe('slack_shared_app')
+    expect([...logged.channels].sort()).toEqual(
+      ['channels/saved', `${config.namespace}/outside`].sort()
+    )
   })
 })

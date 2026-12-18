@@ -372,9 +372,22 @@ export async function checkSlackAppPerChannel(
     return { kind: 'slackUnavailable' }
   }
 
-  const others = slackChannelsOf(await gateway.listResource('communicationchannels', '*')).filter(
-    channel => channel.ref !== savedRef
-  )
+  let channels: unknown[]
+  try {
+    channels = await gateway.listResource('communicationchannels', saved.namespace)
+  } catch (err) {
+    log.warn(
+      {
+        event: 'slack_app_check_channel_list_failed',
+        channel: savedRef,
+        savedChannel: savedRef,
+        errorName: err instanceof Error ? err.name : typeof err,
+      },
+      'Channel save check could not list the other channels'
+    )
+    return { kind: 'slackUnavailable' }
+  }
+  const others = slackChannelsOf(channels).filter(channel => channel.ref !== savedRef)
   const answers = await Promise.all(
     others.map(async channel => {
       const token = await readSlackBotToken(
