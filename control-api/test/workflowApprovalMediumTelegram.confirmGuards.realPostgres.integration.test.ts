@@ -8,6 +8,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { K8sGateway } from '../src/k8s.js'
+import type { Logger } from '../src/observability/logger.js'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -32,7 +33,22 @@ import './realPostgres.requirement.ts'
 
 const testState = vi.hoisted(() => ({
   databasePool: null as unknown,
+  telegramLogger: null as Logger | null,
 }))
+
+// The confirm service's own child logger, kept so a test can read what it logs.
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const createChild = actual.rootLogger.child.bind(actual.rootLogger)
+  actual.rootLogger.child = ((bindings: Record<string, unknown>) => {
+    const child = createChild(bindings)
+    if (bindings.module === 'workflow-approval-medium-telegram') {
+      testState.telegramLogger = child as unknown as Logger
+    }
+    return child
+  }) as typeof actual.rootLogger.child
+  return actual
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -289,6 +305,12 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     return confirmThrough(app, caller, body)
   }
 
+  function spyOnTelegramWarn(): ReturnType<typeof vi.spyOn> {
+    const logger = testState.telegramLogger
+    if (!logger) throw new Error('the Telegram confirm service created no logger')
+    return vi.spyOn(logger, 'warn').mockImplementation(() => {})
+  }
+
   async function seedChannel(name: string, hostRef: string): Promise<void> {
     await gateway.createResource(
       'communicationchannels',
@@ -313,6 +335,16 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     const row = rows.find(candidate => candidate.metadata.name === name)
     if (!row) throw new Error(`no channel ${name}`)
     return structuredClone(row.spec)
+  }
+
+  async function moveChannelHost(name: string, hostRef: string): Promise<void> {
+    const spec = await channelSpec(name)
+    await gateway.updateResource(
+      'communicationchannels',
+      name,
+      { metadata: {}, spec: { ...spec, hostRef } },
+      NS
+    )
   }
 
   async function telegramEntries(name: string): Promise<Array<Record<string, unknown>>> {
@@ -485,9 +517,10 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       const rowBefore = await challengeState(challenge.id)
 
       const live = await confirm(caller, confirmBody(challenge.code, target('tg-a', HOST_A)))
-      // Witness: the lookup ran and the matched row's channel was read once.
+      // Witness: the lookup ran; the caller did not issue the code and reads no channel.
       expect(challengeReads()).toBe(1)
-      expect(channelReads('tg-a')).toBe(1)
+      expect(challengeLookups()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
       expect(challengeLocks()).toBe(0)
       resetIo()
 
@@ -529,7 +562,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       await expectHostAConfirms(challenge.code)
     })
 
-    it("answers 404 challenge_not_found and reads only the row's channel", async () => {
+    it('answers 404 challenge_not_found and reads no channel when the caller did not issue the code', async () => {
       const challenge = await createChallenge('tg-a')
 
       const res = await confirm(
@@ -542,10 +575,11 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
 
       expect(res.status).toBe(404)
       expect(res.body).toEqual({ error: 'challenge_not_found' })
-      // Witness: the lookup ran and only the row's channel was read.
+      // Witness: the lookup ran; the caller did not issue the code and reads no channel.
       expect(challengeReads()).toBe(1)
+      expect(challengeLookups()).toBe(1)
       expect(channelReads('tg-b')).toBe(0)
-      expect(channelReads('tg-a')).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
       expect(challengeLocks()).toBe(0)
       expect(mutateResource).not.toHaveBeenCalled()
 
@@ -588,27 +622,47 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       state: 'live' | 'consumed' | 'expired'
       caller: Caller
       mode: 'owned' | 'no-owner' | 'deleted'
+      expectedReads: 0 | 1
       expectedStatus: 200 | 404 | 409
       expectedError?: string
     }
     const ownershipRows: OwnershipRow[] = [
-      { state: 'live', caller: 'hostB', mode: 'owned', expectedStatus: 404 },
-      { state: 'consumed', caller: 'hostB', mode: 'owned', expectedStatus: 404 },
-      { state: 'expired', caller: 'hostB', mode: 'owned', expectedStatus: 404 },
-      { state: 'live', caller: 'hostA', mode: 'no-owner', expectedStatus: 404 },
-      { state: 'consumed', caller: 'hostA', mode: 'no-owner', expectedStatus: 404 },
-      { state: 'expired', caller: 'hostA', mode: 'no-owner', expectedStatus: 404 },
-      { state: 'live', caller: 'hostA', mode: 'deleted', expectedStatus: 404 },
-      { state: 'consumed', caller: 'hostA', mode: 'deleted', expectedStatus: 404 },
-      { state: 'expired', caller: 'hostA', mode: 'deleted', expectedStatus: 404 },
+      { state: 'live', caller: 'hostB', mode: 'owned', expectedReads: 0, expectedStatus: 404 },
+      { state: 'consumed', caller: 'hostB', mode: 'owned', expectedReads: 0, expectedStatus: 404 },
+      { state: 'expired', caller: 'hostB', mode: 'owned', expectedReads: 0, expectedStatus: 404 },
+      { state: 'live', caller: 'hostA', mode: 'no-owner', expectedReads: 1, expectedStatus: 404 },
+      {
+        state: 'consumed',
+        caller: 'hostA',
+        mode: 'no-owner',
+        expectedReads: 1,
+        expectedStatus: 404,
+      },
+      {
+        state: 'expired',
+        caller: 'hostA',
+        mode: 'no-owner',
+        expectedReads: 1,
+        expectedStatus: 404,
+      },
+      { state: 'live', caller: 'hostA', mode: 'deleted', expectedReads: 1, expectedStatus: 404 },
+      {
+        state: 'consumed',
+        caller: 'hostA',
+        mode: 'deleted',
+        expectedReads: 1,
+        expectedStatus: 404,
+      },
+      { state: 'expired', caller: 'hostA', mode: 'deleted', expectedReads: 1, expectedStatus: 404 },
       {
         state: 'expired',
         caller: 'hostA',
         mode: 'owned',
+        expectedReads: 1,
         expectedStatus: 409,
         expectedError: 'challenge_expired',
       },
-      { state: 'live', caller: 'hostBA', mode: 'owned', expectedStatus: 200 },
+      { state: 'live', caller: 'hostBA', mode: 'owned', expectedReads: 1, expectedStatus: 200 },
     ]
     it.each(ownershipRows)(
       'a row on a named channel answers as no row unless the caller owns the channel',
@@ -643,9 +697,15 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
           confirmBody(challenge.code, target('tg-a', HOST_A))
         )
 
-        // Witness: the row's channel was read once.
-        expect(getResource).toHaveBeenCalledTimes(1)
-        expect(getResource).toHaveBeenCalledWith('communicationchannels', 'tg-a', NS)
+        // Witness: the caller that issued the code reads the row's channel once;
+        // otherwise the lookup ran and no channel was read.
+        if (row.expectedReads === 1) {
+          expect(getResource).toHaveBeenCalledTimes(1)
+          expect(getResource).toHaveBeenCalledWith('communicationchannels', 'tg-a', NS)
+        } else {
+          expect(getResource).not.toHaveBeenCalled()
+          expect(challengeLookups()).toBe(1)
+        }
         expect(answer.status).toBe(row.expectedStatus)
         if (row.expectedStatus === 200) {
           expect(answer.body).toMatchObject({
@@ -848,13 +908,13 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     it('a channel the caller does not own answers not found even when it is not ready', async () => {
       const challenge = await createChallenge('tg-a')
       const rowBefore = await challengeState(challenge.id)
-      hideChannelFieldOnce('credentialsSecretRef')
 
       const throughB = await confirm('hostB', confirmBody(challenge.code, target('tg-a', HOST_A)))
       expect(throughB.status).toBe(404)
       expect(throughB.body).toEqual({ error: 'challenge_not_found' })
-      // Witness: one read of the row's channel.
-      expect(channelReads('tg-a')).toBe(1)
+      // Witness: the lookup ran; the caller did not issue the code and reads no channel.
+      expect(challengeLookups()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
       expect(mutateResource).not.toHaveBeenCalled()
 
       resetIo()
@@ -884,6 +944,147 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       expect(await challengeState(challenge.id)).toEqual(rowBefore)
 
       await expectHostAConfirms(challenge.code)
+    })
+
+    type NotIssuerRow = {
+      caller: 'hostB' | 'recipe'
+      state: 'live' | 'consumed' | 'expired'
+    }
+    const notIssuerRows: NotIssuerRow[] = [
+      { caller: 'hostB', state: 'live' },
+      { caller: 'hostB', state: 'consumed' },
+      { caller: 'hostB', state: 'expired' },
+      { caller: 'recipe', state: 'live' },
+      { caller: 'recipe', state: 'consumed' },
+      { caller: 'recipe', state: 'expired' },
+    ]
+    it.each(notIssuerRows)(
+      'a confirm by a Host that did not issue the code finds no code',
+      async row => {
+        const warn = spyOnTelegramWarn()
+        const challenge = await createChallenge('tg-a')
+        if (row.state === 'consumed') {
+          const updated = await pool.query(
+            `UPDATE workflow_approval_medium_challenges
+                SET consumed_at = NOW()
+              WHERE id = $1`,
+            [challenge.id]
+          )
+          expect(updated.rowCount).toBe(1)
+        } else if (row.state === 'expired') {
+          const updated = await pool.query(
+            `UPDATE workflow_approval_medium_challenges
+                SET expires_at = NOW() - interval '1 second'
+              WHERE id = $1`,
+            [challenge.id]
+          )
+          expect(updated.rowCount).toBe(1)
+        }
+        const rowBefore = await challengeState(challenge.id)
+        const accountsBefore = await accountRows()
+        resetIo()
+
+        const answer = await confirm(
+          row.caller,
+          confirmBody(challenge.code, target('tg-a', HOST_A))
+        )
+        expect(answer.status).toBe(404)
+        expect(answer.body).toEqual({ error: 'challenge_not_found' })
+        // Witness: the lookup ran; a caller that did not issue the code reads no channel.
+        expect(challengeLookups()).toBe(1)
+        expect(channelReads('tg-a')).toBe(0)
+        expect(warn).not.toHaveBeenCalled()
+        expect(mutateResource).not.toHaveBeenCalled()
+        expect(await challengeState(challenge.id)).toEqual(rowBefore)
+        expect(await accountRows()).toBe(accountsBefore)
+
+        const miss = await confirm(
+          row.caller,
+          confirmBody(otherCode(challenge.code), target('tg-a', HOST_A))
+        )
+        expect(miss.status).toBe(answer.status)
+        expect(miss.body).toEqual(answer.body)
+
+        if (row.state === 'live') {
+          await expectHostAConfirms(challenge.code)
+        }
+      }
+    )
+
+    it('a confirm by a Host that did not issue the code answers the same when the channel cannot be read', async () => {
+      const warn = spyOnTelegramWarn()
+      const challenge = await createChallenge('tg-a')
+      const failingRead = new Error('apiserver unavailable')
+      getResource.mockImplementation(async (plural, name, namespace) => {
+        if (plural === 'communicationchannels' && name === 'tg-a') throw failingRead
+        return realGetResource(plural, name, namespace)
+      })
+
+      resetIo()
+      const throughB = await confirm('hostB', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(throughB.status).toBe(404)
+      expect(throughB.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the lookup ran; the caller that did not issue the code reads no channel.
+      expect(challengeLookups()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
+      expect(warn).not.toHaveBeenCalled()
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      resetIo()
+      const throughA = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(throughA.status).toBe(500)
+      // Witness: the lookup ran and the issuing Host attempted the channel read once.
+      expect(challengeLookups()).toBe(1)
+      expect(channelReads('tg-a')).toBe(1)
+
+      getResource.mockImplementation(async (plural, name, namespace) => {
+        ioEvents.push(`get ${plural} ${namespace}/${name}`)
+        return realGetResource(plural, name, namespace)
+      })
+      resetIo()
+      await expectHostAConfirms(challenge.code)
+    })
+
+    it('a code issued before its channel moved to another Host is not found through the new Host, and confirms after the channel moves back', async () => {
+      const warn = spyOnTelegramWarn()
+      const challenge = await createChallenge('tg-a')
+      await moveChannelHost('tg-a', HOST_B)
+
+      resetIo()
+      const throughB = await confirm('hostB', confirmBody(challenge.code, target('tg-a', HOST_B)))
+      expect(throughB.status).toBe(404)
+      expect(throughB.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the lookup ran; the new Host reads no channel.
+      expect(challengeLookups()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
+      expect(warn).not.toHaveBeenCalled()
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      resetIo()
+      const throughA = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(throughA.status).toBe(404)
+      expect(throughA.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the lookup ran and the issuing Host read the moved channel once.
+      expect(challengeLookups()).toBe(1)
+      expect(channelReads('tg-a')).toBe(1)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith(
+        {
+          event: 'telegram_code_confirm_target_host_ref_mismatch',
+          reason: 'host_ref_mismatch',
+          communicationChannelRef: `${NS}/tg-a`,
+          callerHostRefs: [HOST_A],
+        },
+        'Telegram code confirm: the matched row channel is not owned by the caller'
+      )
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      await moveChannelHost('tg-a', HOST_A)
+      resetIo()
+      const restored = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(restored.status).toBe(200)
+      expect(restored.body).toMatchObject({ ok: true })
+      expect(challengeLookups()).toBe(1)
     })
   })
 
