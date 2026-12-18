@@ -41,6 +41,7 @@ import {
   handleProviderWorkflowApprovalDecisionRoute,
   handleProviderWorkflowApprovalResolveRoute,
   handleProviderWorkflowResultRequestRoute,
+  handleQuestionRoute,
   handleSessionMessagesRoute,
   handleSessionSearchRoute,
   handleSessionsListRoute,
@@ -354,6 +355,7 @@ export class RPCServer {
   private messageHandler: MessageHandler | null = null
   private statusHandler: StatusHandler | null = null
   private approvalHandler: ApprovalHandler | null = null
+  private questionHandler: import('./server/routes').QuestionHandler | null = null
   private providerWorkflowApprovalDecisionHandler: ProviderWorkflowApprovalDecisionHandler | null =
     null
   private providerWorkflowApprovalResolveHandler: ProviderWorkflowApprovalResolveHandler | null =
@@ -553,6 +555,18 @@ export class RPCServer {
       ),
       async (req, res) => {
         await handleApprovalRoute(req, res, true, this.routeDeps())
+      }
+    )
+
+    this.app.post(
+      '/v1/runtime/questions/answer',
+      runtimeEdgeGuard(
+        ['rpc-proxy', 'channel-reader'],
+        ['task.manage'],
+        HOST_EDGE_RPC_PROXY_ROUTE_SCOPES['POST /v1/runtime/questions/answer']
+      ),
+      async (req, res) => {
+        await handleQuestionRoute(req, res, this.routeDeps())
       }
     )
 
@@ -1015,6 +1029,10 @@ export class RPCServer {
     this.approvalHandler = handler
   }
 
+  onQuestion(handler: import('./server/routes').QuestionHandler): void {
+    this.questionHandler = handler
+  }
+
   onProviderWorkflowApprovalDecision(handler: ProviderWorkflowApprovalDecisionHandler): void {
     this.providerWorkflowApprovalDecisionHandler = handler
   }
@@ -1155,6 +1173,7 @@ export class RPCServer {
       messageHandler: this.messageHandler,
       statusHandler: this.statusHandler,
       approvalHandler: this.approvalHandler,
+      questionHandler: this.questionHandler,
       providerWorkflowApprovalDecisionHandler: this.providerWorkflowApprovalDecisionHandler,
       providerWorkflowApprovalResolveHandler: this.providerWorkflowApprovalResolveHandler,
       providerWorkflowResultRequestHandler: this.providerWorkflowResultRequestHandler,

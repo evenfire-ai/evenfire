@@ -20,6 +20,7 @@ COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
 COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/reply-text-guard/package.json packages/reply-text-guard/index.cjs packages/reply-text-guard/index.d.ts ./packages/reply-text-guard/
 COPY packages/session-catalog-contract ./packages/session-catalog-contract
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
@@ -57,6 +58,7 @@ COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
 COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/reply-text-guard/package.json packages/reply-text-guard/index.cjs packages/reply-text-guard/index.d.ts ./packages/reply-text-guard/
 COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host

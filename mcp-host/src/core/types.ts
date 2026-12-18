@@ -827,7 +827,7 @@ export interface PendingApproval {
    * user must (re)connect before the tool can run. Persisted durably so a cold
    * restart rehydrates the right kind of suspension — never a generic approval.
    */
-  reason?: 'approval_required' | 'connect_required'
+  reason?: SuspensionReason
   /** U5 — the oauth mcp-server to connect. Set iff reason==='connect_required'. */
   mcpServerName?: string
   /**
@@ -843,6 +843,8 @@ export interface PendingApproval {
    */
   shellCard?: ShellCardDescriptor
 }
+
+export type SuspensionReason = 'approval_required' | 'connect_required' | 'question_required'
 
 // ─── Loop Types ─────────────────────────────────────────────
 

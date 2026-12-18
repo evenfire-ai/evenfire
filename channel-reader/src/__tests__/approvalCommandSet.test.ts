@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import {
   adapterTestChannel,
   channelAdapterKey,
@@ -100,6 +101,9 @@ async function instrumentedReader() {
     internals.workflowApprovalCoordinator,
     'handleDecisionCommand'
   )
+  // Each hand-off waits for its queued message to be processed, so the
+  // assertions read the outcome, not a race with the conversation queue.
+  awaitQueuedHandoffs(reader)
   return { reader, rpc, sent, handleApprovalCommand, handleDecisionCommand }
 }
 

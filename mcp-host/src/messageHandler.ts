@@ -62,11 +62,12 @@ export interface PendingTaskEntry {
     // U5 — connect_required discriminator carried from the tool:approval_needed
     // event so a REST poll rebuilds the connect suspension. Absent reason ⇒
     // generic approval (back-compat).
-    reason?: 'approval_required' | 'connect_required'
+    reason?: 'approval_required' | 'connect_required' | 'question_required'
     mcpServerName?: string
     /** false when the card must not offer "Always approve". */
     alwaysApproveAllowed?: false
     shellCard?: ShellCardDescriptor
+    question?: { question: string; options?: string[] }
   }
 }
 
@@ -85,6 +86,7 @@ export function projectTaskResultApproval(
       : {}),
     ...(approval.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
     ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
+    ...(approval.question ? { question: approval.question } : {}),
   }
 }
 
@@ -107,12 +109,18 @@ function isShellCard(value: unknown): value is ShellCardDescriptor {
  * `shellCard` is copied only when both flags are booleans.
  */
 function connectApprovalFields(data: Record<string, unknown>): {
-  reason?: 'approval_required' | 'connect_required'
+  reason?: 'approval_required' | 'connect_required' | 'question_required'
   mcpServerName?: string
   alwaysApproveAllowed?: false
   shellCard?: ShellCardDescriptor
+  question?: { question: string; options?: string[] }
 } {
-  const reason = data.reason as 'approval_required' | 'connect_required' | undefined
+  const reason = data.reason as
+    | 'approval_required'
+    | 'connect_required'
+    | 'question_required'
+    | undefined
+  const question = readQuestion(data.question)
   const isConnect = reason === 'connect_required'
   const shellCard = isShellCard(data.shellCard)
     ? {
@@ -130,7 +138,20 @@ function connectApprovalFields(data: Record<string, unknown>): {
       : {}),
     ...(data.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
     ...(shellCard ? { shellCard } : {}),
+    ...(question ? { question } : {}),
   }
+}
+
+function readQuestion(value: unknown): { question: string; options?: string[] } | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.question !== 'string' || !record.question.trim()) return undefined
+  const options = Array.isArray(record.options)
+    ? record.options.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0
+      )
+    : undefined
+  return { question: record.question, ...(options && options.length > 0 ? { options } : {}) }
 }
 
 export interface MessageHandlerDeps {
@@ -196,6 +217,7 @@ export class IncomingMessageHandler {
       responseCallback,
       'normal'
     )
+    if (isBackground) this.task.background = true
 
     // Reporter creation lives in TaskExecutor.buildLoopConfig — single
     // construction site so SSE redaction wiring can't drift between callers.
@@ -330,6 +352,7 @@ export class IncomingMessageHandler {
       }
       this.deps.agent.on('tool:approval_granted', onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', onApprovalConsumed)
+      this.deps.agent.on('tool:question_settled', onApprovalConsumed)
 
       // Clean up listeners when task completes, fails, or is cancelled
       const cleanup = (event: { task?: { id: string; error?: TaskError } }) => {
@@ -337,6 +360,7 @@ export class IncomingMessageHandler {
         this.deps.agent?.removeListener('tool:approval_needed', onApproval)
         this.deps.agent?.removeListener('tool:approval_granted', onApprovalConsumed)
         this.deps.agent?.removeListener('tool:approval_denied', onApprovalConsumed)
+        this.deps.agent?.removeListener('tool:question_settled', onApprovalConsumed)
         this.deps.messageQueue.off('task:completed', cleanup)
         this.deps.messageQueue.off('task:failed', onFinalFailure)
         this.deps.messageQueue.off('task:cancelled', onCancelled)
@@ -610,6 +634,7 @@ export class IncomingMessageHandler {
     if (this.deps.agent) {
       this.deps.agent.on('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', this.onApprovalConsumed)
+      this.deps.agent.on('tool:question_settled', this.onApprovalConsumed)
     }
 
     // Completion listener
@@ -689,6 +714,7 @@ export class IncomingMessageHandler {
     if (this.onApprovalConsumed) {
       this.deps.agent?.removeListener('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent?.removeListener('tool:approval_denied', this.onApprovalConsumed)
+      this.deps.agent?.removeListener('tool:question_settled', this.onApprovalConsumed)
       this.onApprovalConsumed = null
     }
     if (this.onComplete) {

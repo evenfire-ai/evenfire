@@ -3492,6 +3492,10 @@ async function startRPCServer(): Promise<void> {
     }
   })
   rpcServer.onApproval(handleApprovalDecision)
+  rpcServer.onQuestion(async (userId, requestId, answer, channelType, channelId) => {
+    if (!agent) return { success: false, error: 'Agent not initialized' }
+    return agent.handleQuestion(userId, requestId, answer, channelType, channelId)
+  })
   wireWorkflowApprovalRuntimeRoutes(rpcServer, {
     providerMessageAuthorization: handleProviderMessageAuthorization,
     providerWorkflowApprovalDecision: handleProviderWorkflowApprovalDecision,

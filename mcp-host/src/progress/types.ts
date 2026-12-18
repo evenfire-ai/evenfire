@@ -109,7 +109,9 @@ export interface SuspendedEvent {
   displayName: string
   // U5 — 'connect_required' is a reactive OAuth-consent suspension; the default
   // HITL gate stays 'approval_required'.
-  reason: 'approval_required' | 'connect_required'
+  reason: 'approval_required' | 'connect_required' | 'question_required'
+  /** Set when reason is question_required. The question sentence is not a grant. */
+  question?: { question: string; options?: string[] }
   /** Set iff reason==='connect_required' — the oauth mcp-server to connect. */
   mcpServerName?: string
   /** false when the card must not offer "Always approve" (forced gate or

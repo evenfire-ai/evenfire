@@ -154,6 +154,13 @@ export function InFlightAssistantPlaceholder({
                 }
               : undefined
           }
+          onAnswerQuestion={
+            si?.reason === 'question_required'
+              ? answer => {
+                  void window.clerum.rpc.answerQuestion(agentRef, taskId, si.requestId, answer)
+                }
+              : undefined
+          }
           onCancel={onCancelTask ? () => onCancelTask(taskId) : undefined}
           onConnect={
             // U5: connect_required suspension → open the provider OAuth flow,

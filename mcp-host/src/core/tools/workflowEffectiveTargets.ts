@@ -11,6 +11,7 @@ type EffectiveTargetResolution =
       kind: 'unique'
       approvalTarget: { targetUserId?: string; targetTeamId?: string }
       label: string
+      recipe: Record<string, unknown>
     }
   | {
       kind: 'none'
@@ -37,6 +38,15 @@ function targetLabels(value: unknown): Array<{ kind: string; label: string }> {
     const label = typeof item.label === 'string' ? item.label.trim() : ''
     return kind && label ? [{ kind, label }] : []
   })
+}
+
+/** The unique resolve body is `{ status, target }`. The contract rides beside `target`. */
+function recipeFromUniqueResolve(record: Record<string, unknown>): Record<string, unknown> {
+  const inputContract = record.inputContract
+  if (inputContract && typeof inputContract === 'object' && !Array.isArray(inputContract)) {
+    return { inputContract }
+  }
+  return {}
 }
 
 function labelsText(targets: Array<{ label: string }>): string {
@@ -87,8 +97,9 @@ export async function resolveEffectiveWorkflowTarget(
     const label = typeof target.label === 'string' ? target.label.trim() : ''
     const userId = typeof target.userId === 'string' ? target.userId.trim() : ''
     const teamId = typeof target.teamId === 'string' ? target.teamId.trim() : ''
-    if (userId) return { kind: 'unique', approvalTarget: { targetUserId: userId }, label }
-    if (teamId) return { kind: 'unique', approvalTarget: { targetTeamId: teamId }, label }
+    const recipe = recipeFromUniqueResolve(record)
+    if (userId) return { kind: 'unique', approvalTarget: { targetUserId: userId }, label, recipe }
+    if (teamId) return { kind: 'unique', approvalTarget: { targetTeamId: teamId }, label, recipe }
   }
 
   if (record.status === 'ambiguous') {

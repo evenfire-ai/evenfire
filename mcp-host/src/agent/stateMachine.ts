@@ -43,6 +43,7 @@ import { BasicSafety } from '../core/safety/safety'
 import type { SessionSearchService } from '../core/sessionSearch'
 import type { SpilloverStorage } from '../core/spillover'
 import { createTokenCounter } from '../core/tokenizer'
+import { suspensionExpiresAt } from '../core/tools/askUserPolicy'
 import type { WorkflowCallerContext } from '../core/tools/workflowShared'
 import type {
   Attachment,
@@ -112,7 +113,7 @@ export interface PendingApprovalInfo {
   // so the polling projections match the SSE `suspended` event. Absent reason ⇒
   // generic HITL approval (back-compat). mcpServerName set iff
   // reason==='connect_required' (oauth connect flow).
-  reason?: 'approval_required' | 'connect_required'
+  reason?: 'approval_required' | 'connect_required' | 'question_required'
   mcpServerName?: string
   /** false when the card must not offer "Always approve". Omitted when allowed. */
   alwaysApproveAllowed?: false
@@ -1165,8 +1166,7 @@ export class AgentStateMachine extends EventEmitter {
     approval: PendingApproval
   ): void {
     const now = Date.now()
-    const expiresAt =
-      this.config.approvalTimeout > 0 ? now + this.config.approvalTimeout : undefined
+    const expiresAt = suspensionExpiresAt(now, approval.reason, this.config.approvalTimeout)
     const timerId = this.makeApprovalTimeout(requestId, expiresAt, now)
 
     this.approvalMap.set(requestId, {
@@ -1236,6 +1236,27 @@ export class AgentStateMachine extends EventEmitter {
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') return
+
+    if (executor.pendingApproval?.reason === 'question_required') {
+      logger.warn({ requestId }, 'Question timed out')
+      this.approvalMap.delete(requestId)
+      this.emitEvent('tool:question_settled', { taskId: entry.taskId, requestId })
+      executor
+        .resumeAfterQuestion({ status: 'timed_out' })
+        .catch(err => {
+          logger.error({ err }, 'Resume after question timeout failed')
+        })
+        .finally(() => {
+          if (
+            executor.executorState !== 'waiting_approval' &&
+            this.activeExecutors.get(entry.taskId) === executor
+          ) {
+            this.activeExecutors.delete(entry.taskId)
+            this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
+          }
+        })
+      return
+    }
 
     logger.warn({ requestId }, 'Approval timed out; denying')
 
@@ -1502,6 +1523,13 @@ export class AgentStateMachine extends EventEmitter {
     if (bindingError) {
       return { success: false, error: bindingError }
     }
+    if (executor.pendingApproval?.reason === 'question_required') {
+      return {
+        success: false,
+        error: 'A question is not a tool approval',
+        code: 'approval_not_pending',
+      }
+    }
 
     // Clear timeout
     if (entry.timerId) clearTimeout(entry.timerId)
@@ -1576,6 +1604,65 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * Resume a question_required pause with the person's answer. This is not a grant.
+   */
+  async handleQuestion(
+    userId: string,
+    requestId: string,
+    answer:
+      | { status: 'answered'; selection: string }
+      | { status: 'answered'; text: string }
+      | { status: 'skipped' }
+      | { status: 'timed_out' },
+    channelType?: string,
+    channelId?: string
+  ): Promise<{ success: boolean; error?: string; code?: 'approval_not_pending' }> {
+    const entry = this.approvalMap.get(requestId)
+    if (!entry) {
+      return { success: false, error: 'No pending question', code: 'approval_not_pending' }
+    }
+    const executor = this.activeExecutors.get(entry.taskId)
+    if (!executor || executor.executorState !== 'waiting_approval') {
+      this.approvalMap.delete(requestId)
+      return { success: false, error: 'Task is no longer waiting', code: 'approval_not_pending' }
+    }
+    if (executor.pendingApproval?.reason !== 'question_required') {
+      return { success: false, error: 'Not a question', code: 'approval_not_pending' }
+    }
+    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+      this.handleApprovalTimeout(requestId)
+      return { success: false, error: 'Question has expired', code: 'approval_not_pending' }
+    }
+    const bindingError = this.validateApprovalDecisionBinding(
+      entry.binding,
+      userId,
+      channelType,
+      channelId
+    )
+    if (bindingError) return { success: false, error: bindingError }
+    if (entry.timerId) clearTimeout(entry.timerId)
+    this.approvalMap.delete(requestId)
+    // Not a grant and not a denial. The result cache must still drop the
+    // waiting_approval row or the channel poll posts the card again.
+    this.emitEvent('tool:question_settled', { taskId: entry.taskId, requestId })
+    executor
+      .resumeAfterQuestion(answer)
+      .catch(err => {
+        logger.error({ err }, 'Resume after question failed')
+      })
+      .finally(() => {
+        if (
+          executor.executorState !== 'waiting_approval' &&
+          this.activeExecutors.get(entry.taskId) === executor
+        ) {
+          this.activeExecutors.delete(entry.taskId)
+          this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
+        }
+      })
+    return { success: true }
+  }
+
+  /**
    * Phase 6: Handle a denial decision.
    * Looks up by requestId -> approvalMap -> activeExecutors.
    */
@@ -1623,6 +1710,13 @@ export class AgentStateMachine extends EventEmitter {
     )
     if (bindingError) {
       return { success: false, error: bindingError }
+    }
+    if (executor.pendingApproval?.reason === 'question_required') {
+      return {
+        success: false,
+        error: 'A question is not a tool approval',
+        code: 'approval_not_pending',
+      }
     }
 
     // Clear timeout
@@ -1993,7 +2087,7 @@ export class AgentStateMachine extends EventEmitter {
       onComplete: t => {
         this.enqueueTaskTrace(t, 'run_end', `task:${t.id}:end`, { status: 'succeeded' })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t, executor.sessionKey)
+        // The session stays locked until the executor finally settles GFS.
         this.queue.completeTask(t)
         this.emitEvent('task:completed', { task: t })
       },
@@ -2003,8 +2097,10 @@ export class AgentStateMachine extends EventEmitter {
           error_class: error.code,
         })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t, executor.sessionKey)
         this.handleTaskFailure(t, error, attachments)
+      },
+      onExecutorSettled: () => {
+        this.releaseSessionForTask(task, executor.sessionKey)
       },
     })
     return executor

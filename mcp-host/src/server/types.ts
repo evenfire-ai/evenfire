@@ -252,12 +252,13 @@ export interface MessageResponse {
     // event so a REST poll rebuilds the connect suspension. Absent reason ⇒
     // generic approval (back-compat). mcpServerName set iff
     // reason==='connect_required'.
-    reason?: 'approval_required' | 'connect_required'
+    reason?: 'approval_required' | 'connect_required' | 'question_required'
     mcpServerName?: string
     /** false when the card must not offer "Always approve". */
     alwaysApproveAllowed?: false
     /** Shell card buttons. Omitted when this suspension is not a shell card. */
     shellCard?: ShellCardDescriptor
+    question?: { question: string; options?: string[] }
   }
 }
 
@@ -687,7 +688,7 @@ export interface SessionStateWire {
     // U5 — connect_required discriminator, projected on the REST rejoin snapshot
     // so a reconnecting desktop rebuilds a "Connect <server>" suspension. Absent
     // reason ⇒ generic approval (back-compat). Set by `sessionRouteHandlers`.
-    reason?: 'approval_required' | 'connect_required'
+    reason?: 'approval_required' | 'connect_required' | 'question_required'
     mcpServerName?: string
     inputPreview?: ApprovalInputPreview
   }

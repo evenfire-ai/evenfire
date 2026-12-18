@@ -174,8 +174,9 @@ export function parseModelSelections(raw: string | null): Record<string, string>
  */
 export function normalizeConnectReason(
   raw: string | null | undefined
-): 'connect_required' | undefined {
-  return raw === 'connect_required' ? 'connect_required' : undefined
+): 'connect_required' | 'question_required' | undefined {
+  if (raw === 'connect_required' || raw === 'question_required') return raw
+  return undefined
 }
 
 export function normalizeAuthorizationScope(

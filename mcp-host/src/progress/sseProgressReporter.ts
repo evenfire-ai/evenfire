@@ -166,7 +166,7 @@ export class SseProgressReporter implements ProgressReporter {
     displayName: string,
     requestId: string,
     options?: {
-      reason?: 'approval_required' | 'connect_required'
+      reason?: 'approval_required' | 'connect_required' | 'question_required'
       mcpServerName?: string
       alwaysApproveAllowed?: false
       shellCard?: ShellCardDescriptor
@@ -179,6 +179,18 @@ export class SseProgressReporter implements ProgressReporter {
     const data: SuspendedEvent = { taskId: this.taskId, requestId, displayName, reason }
     if (reason === 'connect_required') {
       if (options?.mcpServerName) data.mcpServerName = options.mcpServerName
+    }
+    if (reason === 'question_required' && options?.parameters) {
+      const question = options.parameters.question
+      const optionsList = options.parameters.options
+      if (typeof question === 'string') {
+        data.question = {
+          question,
+          ...(Array.isArray(optionsList)
+            ? { options: optionsList.filter(item => typeof item === 'string') }
+            : {}),
+        }
+      }
     }
     if (options?.alwaysApproveAllowed === false) data.alwaysApproveAllowed = false
     if (options?.shellCard) data.shellCard = options.shellCard

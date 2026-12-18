@@ -103,15 +103,34 @@ export function mayStoreGrant(approval: Pick<PendingApproval, 'authorization_sco
  * has no descriptor and is answered as once.
  */
 export function pendingApprovalWireFields(
-  approval: Pick<PendingApproval, 'reason' | 'mcpServerName' | 'authorization_scope' | 'shellCard'>
+  approval: Pick<
+    PendingApproval,
+    'reason' | 'mcpServerName' | 'authorization_scope' | 'shellCard'
+  > & { parameters?: PendingApproval['parameters'] }
 ): {
-  reason?: 'approval_required' | 'connect_required'
+  reason?: 'approval_required' | 'connect_required' | 'question_required'
   mcpServerName?: string
   alwaysApproveAllowed?: false
   shellCard?: ShellCardDescriptor
+  question?: { question: string; options?: string[] }
 } {
+  const parameters = approval.parameters
+  const question =
+    approval.reason === 'question_required' && parameters && typeof parameters.question === 'string'
+      ? {
+          question: parameters.question,
+          ...(Array.isArray(parameters.options)
+            ? {
+                options: parameters.options.filter(
+                  (item): item is string => typeof item === 'string'
+                ),
+              }
+            : {}),
+        }
+      : undefined
   return {
     ...(approval.reason ? { reason: approval.reason } : {}),
+    ...(question ? { question } : {}),
     ...(approval.reason === 'connect_required' && approval.mcpServerName
       ? { mcpServerName: approval.mcpServerName }
       : {}),

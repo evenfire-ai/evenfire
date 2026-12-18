@@ -233,6 +233,7 @@ export interface SuspendedInfo {
   /** `false` when the host refuses to allowlist this call (hides "Always
    *  approve"). Absent means allowed. */
   alwaysApproveAllowed?: false
+  question?: { question: string; options?: string[] }
   inputPreview?: ApprovalInputPreview
   /** Auto shell card. Absent means today's Approve / Always approve / Deny buttons. */
   shellCard?: ShellCardDescriptor

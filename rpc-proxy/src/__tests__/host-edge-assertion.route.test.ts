@@ -231,6 +231,14 @@ const HOST_ROUTE_ROWS: Array<Omit<RouteRow, 'scope'>> = [
     hostPath: '/v1/runtime/approvals/deny',
   },
   {
+    label: 'question',
+    method: 'post',
+    path: '/rpc/hosts/chatllm/questions/answer',
+    body: { toolCallId: 'tc-1', selection: 'Q2' },
+    hostRoute: 'POST /v1/runtime/questions/answer',
+    hostPath: '/v1/runtime/questions/answer',
+  },
+  {
     label: 'sessions',
     method: 'get',
     path: '/rpc/hosts/chatllm/sessions',
@@ -1572,8 +1580,8 @@ const FIRST_RESOLVE_OUTCOME_CASES = FIRST_RESOLVE_OUTCOME_ROWS.flatMap(row =>
 
 describe('V1 first resolve outcome', () => {
   it('covers every V1 first-resolve route and every failure stub', () => {
-    expect(FIRST_RESOLVE_ROWS).toHaveLength(21)
-    expect(FIRST_RESOLVE_OUTCOME_CASES).toHaveLength(22 * FAILURE_STUBS.length)
+    expect(FIRST_RESOLVE_ROWS).toHaveLength(22)
+    expect(FIRST_RESOLVE_OUTCOME_CASES).toHaveLength(23 * FAILURE_STUBS.length)
   })
 
   it.each(FIRST_RESOLVE_OUTCOME_CASES)(

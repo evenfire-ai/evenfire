@@ -3,6 +3,7 @@ import { logger } from '../../logger'
 import { projectGfsApproval } from '../../visualInput/suspension'
 import { copyPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
 import { LlmError, LlmErrorCode } from '../errors'
+import { countAnsweredAskUser, workflowTurnBlocksAskUser } from '../tools/askUserPolicy'
 import type {
   Attachment,
   ChatMessage,
@@ -46,6 +47,7 @@ import {
 import {
   buildWorkflowTriggerImmediateFallbackResponse,
   buildWorkflowTriggerNonRunFallbackWhenResponseOmitsClarification,
+  missingWorkflowInputSentence,
 } from './toolUseLoopWorkflowTriggerFallbacks'
 import {
   logToolCallsTruncated,
@@ -377,6 +379,19 @@ export async function runToolUseLoop(
                 config.visualInput?.budget.observeExternalImage(part.data)
             }
           }
+          const workflowToolAlreadyRan = messages.some(
+            message =>
+              message.role === 'tool' &&
+              (message.name === 'workflow_trigger' ||
+                message.name === 'workflow_list' ||
+                message.name === 'workflow_result')
+          )
+          config.askUser = config.askUserEnabled
+            ? {
+                blocked: workflowTurnBlocksAskUser(userRequestText) || workflowToolAlreadyRan,
+                completed: countAnsweredAskUser(messages),
+              }
+            : undefined
           const { toolResults, pendingApproval, cancelled, stopTurn } = await executeToolCalls(
             result.calls,
             config,
@@ -426,6 +441,18 @@ export async function runToolUseLoop(
           )
           if (workflowFallbackResults.length > 0) {
             lastCompletedToolResultsForFallback = workflowFallbackResults
+          }
+
+          const missingWorkflowField = missingWorkflowInputSentence(toolResults)
+          if (missingWorkflowField) {
+            return responseResult(
+              config,
+              iteration,
+              missingWorkflowField,
+              totalUsage,
+              collectedAttachments,
+              `[NewCore:Loop] EXIT → workflow_trigger missing field, iterations=${iteration + 1}`
+            )
           }
 
           const workflowTriggerImmediateFallback =

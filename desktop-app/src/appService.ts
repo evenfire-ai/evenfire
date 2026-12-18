@@ -6632,6 +6632,48 @@ export class AppService {
     }
   }
 
+  async answerQuestion(
+    hostRef: string,
+    taskId: string,
+    toolCallId: string,
+    answer: { selection?: string; text?: string; status?: 'skipped' },
+    hostRefs?: string[]
+  ): Promise<ApprovalDecisionResult> {
+    const targetHostRef = String(hostRef || '').trim()
+    const targetTaskId = String(taskId || '').trim()
+    const targetToolCallId = String(toolCallId || '').trim()
+    if (!targetHostRef || !targetTaskId || !targetToolCallId) {
+      throw new Error('hostRef, taskId, and toolCallId are required')
+    }
+    if (answer.status !== 'skipped' && !answer.selection && !answer.text) {
+      throw new Error('selection, text, or skipped is required')
+    }
+    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
+    const rpc = await this.issueRpcTokenForHostRefs(HOST_APPROVAL_SCOPES, effectiveHostRefs)
+    try {
+      return await this.rpcClient.answerQuestion(
+        rpc.token,
+        targetHostRef,
+        targetTaskId,
+        targetToolCallId,
+        answer
+      )
+    } catch (error) {
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        const retried = await this.issueRpcTokenForHostRefs(HOST_APPROVAL_SCOPES, effectiveHostRefs)
+        return this.rpcClient.answerQuestion(
+          retried.token,
+          targetHostRef,
+          targetTaskId,
+          targetToolCallId,
+          answer
+        )
+      }
+      throw error
+    }
+  }
+
   async cancelTask(hostRef: string, taskId: string): Promise<void> {
     const targetHostRef = String(hostRef || '').trim()
     const targetTaskId = String(taskId || '').trim()
