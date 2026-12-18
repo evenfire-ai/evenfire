@@ -27,9 +27,8 @@ const TEAMS_IDENTITY = {
     'SENTINEL-666-extra': 'a target key /resolve does not read',
   },
 }
-// The providerTarget keys /resolve reads.
+// The providerTarget keys the persisted identity keeps (allowlistProviderIdentity).
 const RESOLVE_TARGET_KEYS = [
-  'communicationChannelAlias',
   'communicationChannelName',
   'communicationChannelNamespace',
   'hostRef',
@@ -119,6 +118,8 @@ describe('sourceMessageForResume (#666 R4-M2)', () => {
   it('keeps the identity a restart re-resolves with and drops the raw payload', () => {
     const message = {
       ...sourceMessage([]),
+      // The identity is kept only for the external channel it names.
+      channelType: 'teams',
       threadId: 'thread-1',
       imageModel: { provider: 'openai', model: 'gpt-image' },
       metadata: { teamId: 'team-1', slackBotToken: 'SENTINEL-666-raw-metadata' },
@@ -133,7 +134,7 @@ describe('sourceMessageForResume (#666 R4-M2)', () => {
     expect(resumed).toMatchObject({
       content: 'Read the attached notes',
       sender: 'user-1',
-      channelType: 'rpc',
+      channelType: 'teams',
       channelId: 'chatllm',
       threadId: 'thread-1',
       hostRef: 'chatllm',
@@ -143,7 +144,11 @@ describe('sourceMessageForResume (#666 R4-M2)', () => {
     })
     expect(resumed?.fileReferenceResolutions).toHaveLength(1)
     const { providerEventId: _dropped, ...kept } = TEAMS_IDENTITY
-    const { 'SENTINEL-666-extra': _extra, ...resolveTarget } = TEAMS_IDENTITY.providerTarget
+    const {
+      'SENTINEL-666-extra': _extra,
+      communicationChannelAlias: _alias,
+      ...resolveTarget
+    } = TEAMS_IDENTITY.providerTarget
     expect(resumed?.providerIdentity).toEqual({ ...kept, providerTarget: resolveTarget })
     expect(resumed?.providerIdentity).not.toHaveProperty('providerEventId')
     expect(Object.keys(resumed?.providerIdentity?.providerTarget ?? {}).sort()).toEqual(
@@ -169,6 +174,7 @@ describe('sourceMessageForResume (#666 R4-M2)', () => {
   it('omits the providerTarget keys the channel did not send', () => {
     const resumed = sourceMessageForResume({
       ...sourceMessage([]),
+      channelType: 'slack',
       providerIdentity: {
         medium: 'slack',
         providerUserId: 'U123',
