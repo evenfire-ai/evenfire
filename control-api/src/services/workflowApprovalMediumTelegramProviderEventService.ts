@@ -22,7 +22,6 @@ import {
   findMatchingTelegramProviderEventChallenge,
   resolveTelegramProviderEventTarget,
   telegramApprovalTargetIdOrNull,
-  verifyTelegramProviderEventChallengeCodeHash,
 } from './workflowApprovalMediumTelegramVerificationService.js'
 
 export {
@@ -104,15 +103,6 @@ async function validateChallengeCodeForUpdate(
   if (row.isExpired) return { ok: false, error: 'challenge_expired' }
   if (row.attempts >= config.approvalMediumChallengeMaxAttempts) {
     return { ok: false, error: 'too_many_attempts' }
-  }
-  if (!verifyTelegramProviderEventChallengeCodeHash({ row, code })) {
-    await db.query(
-      `UPDATE workflow_approval_medium_challenges
-          SET attempts = attempts + 1
-        WHERE id = $1`,
-      [row.id]
-    )
-    return { ok: false, error: 'invalid_code' }
   }
   return { ok: true }
 }
