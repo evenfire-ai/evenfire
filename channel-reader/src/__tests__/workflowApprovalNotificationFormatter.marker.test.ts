@@ -111,48 +111,58 @@ describe('formatNotificationDelivery Slack notice marker (S26, X15)', () => {
     delivery: NotificationDelivery
     kind: string
     blockTypes: string[]
+    // Only a plugin notification's text, written by a plugin author, is sent
+    // with `verbatim: true` (J-M1); the other kinds keep the merge-base text object.
+    verbatim: boolean
   }>([
     {
       name: 'approval request with approve and deny buttons',
       delivery: approvalDelivery(),
       kind: 'approval_requested',
       blockTypes: ['section', 'actions'],
+      verbatim: false,
     },
     {
       name: 'approval request whose actions are not decisions',
       delivery: approvalDelivery({}, { actions: [{ id: 'open:report', label: 'Open' }] }),
       kind: 'approval_requested',
       blockTypes: ['section'],
+      verbatim: false,
     },
     {
       name: 'completion in a DM with a download',
       delivery: completedDelivery(),
       kind: 'workflow_run_completed',
       blockTypes: ['section', 'actions'],
+      verbatim: false,
     },
     {
       name: 'completion in a DM without downloadable items',
       delivery: completedDelivery({}, { hasDownloadableItems: false }),
       kind: 'workflow_run_completed',
       blockTypes: ['section'],
+      verbatim: false,
     },
     {
       name: 'failed completion in a DM',
       delivery: completedDelivery({}, { phase: 'Failed' }),
       kind: 'workflow_run_completed',
       blockTypes: ['section'],
+      verbatim: false,
     },
     {
       name: 'completion whose run id is not a UUID',
       delivery: completedDelivery({}, { workflowRunId: 'not-a-uuid' }),
       kind: 'workflow_run_completed',
       blockTypes: ['section'],
+      verbatim: false,
     },
     {
       name: 'completion in a shared channel that mentions the user',
       delivery: completedDelivery({ providerChannelId: 'C123' }, { providerChannelId: 'C123' }),
       kind: 'workflow_run_completed',
       blockTypes: ['section', 'actions'],
+      verbatim: false,
     },
     {
       name: 'completion in a shared channel whose user id is not a Slack member id',
@@ -162,14 +172,16 @@ describe('formatNotificationDelivery Slack notice marker (S26, X15)', () => {
       ),
       kind: 'workflow_run_completed',
       blockTypes: ['section', 'actions'],
+      verbatim: false,
     },
     {
       name: 'plugin notification',
       delivery: pluginDelivery(),
       kind: 'plugin_notification',
       blockTypes: ['section'],
+      verbatim: true,
     },
-  ])('marks the first section of a Slack $name', ({ delivery, kind, blockTypes }) => {
+  ])('marks the first section of a Slack $name', ({ delivery, kind, blockTypes, verbatim }) => {
     const formatted = formatNotificationDelivery(delivery, {
       communicationChannelRef: 'channels/slack',
     })
@@ -178,7 +190,7 @@ describe('formatNotificationDelivery Slack notice marker (S26, X15)', () => {
     expect(blocks?.[0]).toEqual({
       type: 'section',
       block_id: `evenfire_notice:${kind}`,
-      text: { type: 'mrkdwn', text: formatted.content },
+      text: { type: 'mrkdwn', text: formatted.content, ...(verbatim ? { verbatim: true } : {}) },
     })
     // Exactly one marker per post.
     expect(blocks?.filter(block => block.block_id?.startsWith('evenfire_notice:'))).toHaveLength(1)
