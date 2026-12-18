@@ -815,9 +815,9 @@ describe('helper sub-agents stage 2', () => {
         'guardrail_ask',
       ],
     ])(
-      '[31] %s: a sibling identical call queued behind the card when the person denies goes into denied at the queue front, with no card',
+      '[31] SQLite, %s: a sibling identical call queued behind the card when the person denies goes into denied at the queue front, with no card, and the denial is stored',
       async (_name, options, cause) => {
-        const h = queuedIdentical(options)
+        const h = queuedIdentical({ ...options, store: 'sqlite' })
         const requests = captureRequests(h)
         const started = await h.startTurn()
         const card = await h.waitForCard()
@@ -834,6 +834,10 @@ describe('helper sub-agents stage 2', () => {
         // The queued call was settled at the front, before anything else ran.
         expect(h.agent.getPendingApprovals()).toEqual([])
         expect(broker.waitingCount(started.taskId)).toBe(0)
+        const conversation = (await h.liveConversation())!
+        expect(JSON.parse(storedSession(h, conversation.id).denied_tools ?? '[]')).toEqual([
+          { tool: 'jira__create', userId: HARNESS_SENDER },
+        ])
         await started.settled
         expect(suspendedOf(h, queued!.request_id)).toEqual([])
         expect(new Set(suspendedOf(h).map(e => e.data?.requestId))).toEqual(
@@ -916,10 +920,11 @@ describe('helper sub-agents stage 2', () => {
       expect(h.toolSpy('jira__create').count).toBe(0)
     }, 30_000)
 
-    it('[31] shell, auto: with rm -rf build escalated, every other command approved and the grants holding ls, after a deny of rm -rf build the same command from a sibling runs nothing and raises no card, a different command from the sibling shows an exact card with no classifier call, and the parent shell grants are empty', async () => {
+    it('[31] SQLite, shell, auto: with rm -rf build escalated, every other command approved and the grants holding ls, after a deny of rm -rf build the same command from a sibling runs nothing and raises no card, a different command from the sibling shows an exact card with no classifier call, the parent shell grants are empty, and the denial is stored', async () => {
       const DENIED = 'rm -rf build'
       let denied = false
       cardHarness({
+        store: 'sqlite',
         classifyCommand: { [DENIED]: 'ESCALATE' },
         classify: () => 'APPROVE',
         script: {
@@ -967,8 +972,11 @@ describe('helper sub-agents stage 2', () => {
       expect(await h.decide('deny', { ...h.channelOf(), requestId: card.requestId })).toEqual({
         success: true,
       })
-      // The deny emptied the parent's shell grants.
+      // The deny emptied the parent's shell grants, and the denial is stored.
       expect(conversation.auto_shell_grants).toEqual({ wholeTool: false, commands: new Set() })
+      expect(JSON.parse(storedSession(h, conversation.id).denied_tools ?? '[]')).toEqual([
+        { tool: 'shell_exec', userId: HARNESS_SENDER },
+      ])
       denied = true
 
       // The same command from the sibling is refused with no card; ls, no
@@ -1216,9 +1224,10 @@ describe('helper sub-agents stage 2', () => {
       // The queued card was never shown.
       expect(suspendedOf(h, r.queued)).toEqual([])
       expect(suspendedOf(h, r.open)).not.toEqual([])
-      expect(suspendedOf(h).slice(r.atRemoval)).toEqual([])
       expect(h.progressEvents.slice(r.atRemoval).some(e => e.type === 'suspended')).toBe(false)
-      // No decision was traced or announced.
+      // No decision was traced or announced: the open card has its requested
+      // trace and nothing after it.
+      expect(governedApprovals(h, r.open).map(e => e.payload?.status)).toEqual(['requested'])
       expect(governedApprovals(h).filter(e => e.payload?.status !== 'requested')).toEqual([])
       expect(r.denials).toEqual([])
       const queuedResult = h.spawnResult().results.find(x => x.label === r.queuedHelper)
@@ -2046,6 +2055,7 @@ describe('helper sub-agents stage 2', () => {
 
     it('[35] image budget at 2: helper A reads an image before its card, helper B reads after the decision and succeeds, a third read gets the budget error, and the parent own read after the spawn under a fresh budget of 1 succeeds', async () => {
       await enableGfs()
+      let parentBudgetClosedAfterSpawn: boolean | undefined
       const imageBytes = images[ridOne]!.byteLength
       expect(images[ridTwo]!.byteLength).toBe(imageBytes)
       const setBudget = (images: number) => {
@@ -2073,6 +2083,9 @@ describe('helper sub-agents stage 2', () => {
               ])
             },
             () => {
+              // After the spawn the parent's own budget is still open.
+              parentBudgetClosedAfterSpawn = executorOf(h, h.currentTaskId!)!['executionBudget']
+                .visualInputs.isClosed
               // The parent's own read, under a fresh budget of 1.
               setBudget(1)
               return read('parent-read', ridOne)
@@ -2110,6 +2123,9 @@ describe('helper sub-agents stage 2', () => {
         success: true,
       })
       await started.settled
+      // The pause while every helper waited stopped the clock only: the
+      // parent's budget was still open when the spawn returned.
+      expect(parentBudgetClosedAfterSpawn).toBe(false)
 
       // B's read after the decision succeeded; the third read did not.
       const ibCalls = h.modelCalls.filter(c => c.key === 'HK-ib')
