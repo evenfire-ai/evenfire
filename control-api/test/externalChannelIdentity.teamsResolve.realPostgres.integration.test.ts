@@ -1134,13 +1134,28 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         'token refused',
         { token: { kind: 'json', status: 400, body: { error: 'invalid_client' } } },
       ],
-      ['429', { member: { kind: 'json', status: 429, body: { error: 'TooManyRequests' } } }],
+      [
+        '429',
+        {
+          member: {
+            kind: 'json',
+            status: 429,
+            body: { error: { code: 'TooManyRequests', message: 'fixture message' } },
+          },
+        },
+      ],
       ['5xx', { member: { kind: 'json', status: 503, body: {} } }],
       ['body not JSON', { member: { kind: 'text', status: 200, body: '<html>proxy</html>' } }],
       ['network error', { member: { kind: 'networkError', error: new Error('socket hang up') } }],
       [
         'bot not in conversation',
-        { member: { kind: 'json', status: 403, body: { error: 'BotNotInConversationRoster' } } },
+        {
+          member: {
+            kind: 'json',
+            status: 403,
+            body: { error: { code: 'BotNotInConversationRoster', message: 'fixture message' } },
+          },
+        },
       ],
     ] as const)(
       'R45: %s answers 502 email_lookup_failed and stores nothing',
