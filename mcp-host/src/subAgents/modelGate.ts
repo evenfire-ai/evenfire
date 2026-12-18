@@ -7,9 +7,15 @@ import { Semaphore } from './semaphore'
  * fixed order cannot deadlock because model slots never wait on image slots.
  */
 export class HelperModelGate {
-  private readonly oauthBroker = new Semaphore(HELPER_MODEL_CONCURRENCY.oauthBroker)
-  private readonly other = new Semaphore(HELPER_MODEL_CONCURRENCY.other)
+  private readonly oauthBroker: Semaphore
+  private readonly other: Semaphore
   private readonly oauthBrokerImage = new Semaphore(HELPER_IMAGE_CONCURRENCY_OAUTH_BROKER)
+
+  /** `slots` defaults to the Host limits; tests pass fewer to make helpers queue. */
+  constructor(slots: { oauthBroker: number; other: number } = HELPER_MODEL_CONCURRENCY) {
+    this.oauthBroker = new Semaphore(slots.oauthBroker)
+    this.other = new Semaphore(slots.other)
+  }
 
   async run<T>(
     fn: () => Promise<T>,

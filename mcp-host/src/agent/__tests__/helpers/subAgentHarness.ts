@@ -52,6 +52,7 @@ import { resolveCanonicalSessionKey } from '../../../session/types'
 import type { HelperCapacity } from '../../../subAgents/capacity'
 import type { SubAgentsConfig } from '../../../subAgents/config'
 import { applySubAgentsFromHost } from '../../../subAgents/hostConfig'
+import { HelperModelGate } from '../../../subAgents/modelGate'
 import { SpawnAgentTool } from '../../../subAgents/spawnAgentTool'
 import { resolveVisualDeliveryLimits } from '../../../visualInput/deliveryLimits'
 import { ScopedWorkspace, ScopedWorkspaceProvider } from '../../../workspace/scopedWorkspace'
@@ -131,6 +132,8 @@ export interface SubAgentHarnessOptions {
   classify?: (messages: ChatMessage[], signal?: AbortSignal) => string | Promise<string>
   /** Routes classifier calls to a dedicated `claude` classifier provider. */
   dedicatedClassifier?: boolean
+  /** Helper model slots on the Host. Default the Host limits; fewer make helpers queue. */
+  helperModelSlots?: { oauthBroker: number; other: number }
   guardrails?: GuardrailsConfig
   /** The parent's iteration budget (`maxToolCallsPerTask`). Default 40. */
   maxIterations?: number
@@ -256,6 +259,10 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
     taskDelay: 0,
   }
   const agent = new AgentStateMachine(queue, lifecycle, agentConfig)
+  if (opts.helperModelSlots) {
+    ;(agent as unknown as { helperModelGate: HelperModelGate }).helperModelGate =
+      new HelperModelGate(opts.helperModelSlots)
+  }
 
   // ── Scripted model ─────────────────────────────────────────────────────
   const helperKeys = Object.keys(opts.script.helpers)
