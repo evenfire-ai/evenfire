@@ -41,10 +41,17 @@ export class FsSpilloverResolver implements SpilloverResolver {
   }
 
   /**
-   * Run `fn` with `ctx` attached so any `ApprovalExpiredError` thrown by a
-   * downstream `resolve()` carries the correct payload. Synchronous push/pop
-   * — async re-entrance with different contexts isn't supported because the
-   * resume path is sequential per executor.
+   * Run `fn` with `ctx` attached so an `ApprovalExpiredError` thrown by a
+   * downstream `resolve()` carries `ctx` in its payload. The contexts form
+   * one stack for every caller of this resolver, and calls can overlap: the
+   * helpers of a spawn resolve their approved calls concurrently through
+   * their executor's resolver. When two calls overlap, the first to finish
+   * pops the other's context, and an error reads whichever context is on
+   * top, so an `ApprovalExpiredError` can carry another call's `task_id`,
+   * `request_id` and `tool_name`. Only those labels can be wrong: which ref
+   * resolves, and whether it throws, never depends on the context.
+   * `runHelper` does not read the payload, and the parent's resume reads
+   * only `user_message`.
    */
   async withContext<T>(ctx: ResolveContext, fn: () => Promise<T>): Promise<T> {
     this.contextStack.push(ctx)
