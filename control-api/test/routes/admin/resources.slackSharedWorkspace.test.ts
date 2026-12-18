@@ -115,6 +115,40 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(JSON.stringify(res.body)).not.toContain(savedToken)
   })
 
+  it('create with the same bot as another channel that has no credentialsSecretRef: 409 naming it, read from its cc-<name>-credentials Secret (R1-L13)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    // A channel applied through GitOps without a ref: its token lives in the
+    // default Secret, the one the sender resolve and the startup check read.
+    const gitopsToken = fixtureBotToken('gitops')
+    cluster.addSlackSecret('cc-gitops-credentials', gitopsToken)
+    cluster.addChannel('gitops', slackSpec({ flag: true }))
+    expect(cluster.channel('gitops')!.spec.credentialsSecretRef).toBeUndefined()
+    fake.identity(gitopsToken, T1, BOT_A)
+    const savedToken = fixtureBotToken('saved')
+    fake.identity(savedToken, T1, BOT_A)
+
+    const res = await request(cluster.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': savedToken, 'slack-signing-secret': signingSecret() },
+      })
+
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({
+      code: 'slack_app_shared',
+      conflictingChannels: ['channels/gitops'],
+    })
+    // Witness: the ref-less channel's default Secret was read and its token asked.
+    expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-gitops-credentials', 'channels')
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([gitopsToken, savedToken].sort())
+    expect(warnEvents()).toEqual([])
+    expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
+    expect(cluster.gateway.createResource).not.toHaveBeenCalled()
+    expectNoTokenLogged([gitopsToken, savedToken])
+  })
+
   it('create with a bot of its own: 201, the Secret and the channel are written', async () => {
     const cluster = fakeSlackChannelCluster()
     const peerToken = addStoredSlackChannel(cluster, 'peer', BOT_A)

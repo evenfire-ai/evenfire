@@ -1,5 +1,5 @@
 {
-  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or a thread, or is only a mention, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position or is a text approval command, and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does.",
+  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or is only a mention, and the one thread reply (M2) mentions bot A, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position or is a text approval command, and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does. The scenarios named M1-M4 run in their own channels and carry the context-read expectations (expectContext, expectSlackCalls, expectReadFailure) that evaluate.cjs checks against the fake pod log and the lane witness lines; see context. expectForwards is the number of forwards channel-reader sends mcp-host for a scenario whose context read must succeed (one per app whose bot is mentioned).",
   "fixtureEpochSeconds": 1700000000,
   "workspace": {
     "teamId": "T00000001",
@@ -66,6 +66,13 @@
       "name": "a mention of bot A reaches both apps, B first",
       "expectProviderEvents": 1,
       "expectAcceptDuplicates": 1,
+      "expectForwards": 1,
+      "expectContext": {
+        "scope": "channel",
+        "authors": [],
+        "omittedOutside": 0,
+        "omittedEarlier": 0
+      },
       "deliveries": [
         {
           "app": "B",
@@ -244,6 +251,13 @@
       "name": "a human mention leads, then a mention of bot A",
       "expectProviderEvents": 1,
       "expectAcceptDuplicates": 1,
+      "expectForwards": 1,
+      "expectContext": {
+        "scope": "channel",
+        "authors": [],
+        "omittedOutside": 0,
+        "omittedEarlier": 0
+      },
       "deliveries": [
         {
           "app": "B",
@@ -446,6 +460,13 @@
       "name": "a message that mentions both bots",
       "expectProviderEvents": 2,
       "expectAcceptDuplicates": 2,
+      "expectForwards": 2,
+      "expectContext": {
+        "scope": "channel",
+        "authors": [],
+        "omittedOutside": 0,
+        "omittedEarlier": 0
+      },
       "deliveries": [
         {
           "app": "B",
@@ -1333,6 +1354,1219 @@
           }
         }
       ]
+    },
+    {
+      "name": "M1 a channel mention reads mixed senders",
+      "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 1,
+      "expectForwards": 1,
+      "expectContext": {
+        "scope": "channel",
+        "authors": [
+          [
+            "member",
+            "U00000001"
+          ],
+          [
+            "workspace_member",
+            "U1FULL"
+          ],
+          [
+            "external_bot",
+            "U1EXTBOT"
+          ],
+          [
+            "this_bot",
+            "U0000000A"
+          ],
+          [
+            "evenfire_bot",
+            "U0000000B"
+          ]
+        ],
+        "omittedOutside": 6,
+        "omittedEarlier": 0
+      },
+      "expectSlackCalls": {
+        "history": 1,
+        "replies": 0,
+        "usersInfo": [
+          "U1CONN",
+          "U1DEL",
+          "U1FULL",
+          "U1GONE",
+          "U1GUEST",
+          "U1ULTRA"
+        ]
+      },
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000140.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c1",
+              "text": "<@U0000000A> m1 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m1 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0001",
+              "event_ts": "1700000140.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000020",
+            "event_time": 1700000140,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMENUWDAwMDEifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000140.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c1",
+              "text": "<@U0000000A> m1 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m1 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0001",
+              "event_ts": "1700000140.000100"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000021",
+            "event_time": 1700000140,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzBDVFgwMDAxIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000140.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c1",
+              "text": "<@U0000000A> m1 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m1 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0001",
+              "event_ts": "1700000140.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000022",
+            "event_time": 1700000140,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMENUWDAwMDEifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "M2 a thread mention reads the thread",
+      "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 1,
+      "expectForwards": 1,
+      "expectContext": {
+        "scope": "thread",
+        "authors": [
+          [
+            "workspace_member",
+            "U2FULL",
+            true
+          ],
+          [
+            "member",
+            "U00000001"
+          ]
+        ],
+        "omittedOutside": 1,
+        "omittedEarlier": 0
+      },
+      "expectSlackCalls": {
+        "history": 0,
+        "replies": 1,
+        "usersInfo": [
+          "U2FULL",
+          "U2GUEST"
+        ]
+      },
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000153.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c2",
+              "text": "<@U0000000A> m2 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m2 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0002",
+              "event_ts": "1700000153.000100",
+              "thread_ts": "1700000150.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000023",
+            "event_time": 1700000153,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMENUWDAwMDIifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000153.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c2",
+              "text": "<@U0000000A> m2 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m2 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0002",
+              "event_ts": "1700000153.000100",
+              "thread_ts": "1700000150.000100"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000024",
+            "event_time": 1700000153,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzBDVFgwMDAyIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000153.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c2",
+              "text": "<@U0000000A> m2 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m2 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0002",
+              "event_ts": "1700000153.000100",
+              "thread_ts": "1700000150.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000025",
+            "event_time": 1700000153,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMENUWDAwMDIifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "M3 a channel of 55 unknown senders looks up the newest 50",
+      "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 1,
+      "expectForwards": 1,
+      "note": "Red until the C-UI1 cap change lands: before it, channel-reader looks up all 55 senders and forwards 55 workspace_member authors with omittedOutside 0. With it, at most 50 senders are looked up, newest first, and the 5 oldest are counted in omittedOutside.",
+      "expectContext": {
+        "scope": "channel",
+        "authors": [
+          [
+            "workspace_member",
+            "UCAP06"
+          ],
+          [
+            "workspace_member",
+            "UCAP07"
+          ],
+          [
+            "workspace_member",
+            "UCAP08"
+          ],
+          [
+            "workspace_member",
+            "UCAP09"
+          ],
+          [
+            "workspace_member",
+            "UCAP10"
+          ],
+          [
+            "workspace_member",
+            "UCAP11"
+          ],
+          [
+            "workspace_member",
+            "UCAP12"
+          ],
+          [
+            "workspace_member",
+            "UCAP13"
+          ],
+          [
+            "workspace_member",
+            "UCAP14"
+          ],
+          [
+            "workspace_member",
+            "UCAP15"
+          ],
+          [
+            "workspace_member",
+            "UCAP16"
+          ],
+          [
+            "workspace_member",
+            "UCAP17"
+          ],
+          [
+            "workspace_member",
+            "UCAP18"
+          ],
+          [
+            "workspace_member",
+            "UCAP19"
+          ],
+          [
+            "workspace_member",
+            "UCAP20"
+          ],
+          [
+            "workspace_member",
+            "UCAP21"
+          ],
+          [
+            "workspace_member",
+            "UCAP22"
+          ],
+          [
+            "workspace_member",
+            "UCAP23"
+          ],
+          [
+            "workspace_member",
+            "UCAP24"
+          ],
+          [
+            "workspace_member",
+            "UCAP25"
+          ],
+          [
+            "workspace_member",
+            "UCAP26"
+          ],
+          [
+            "workspace_member",
+            "UCAP27"
+          ],
+          [
+            "workspace_member",
+            "UCAP28"
+          ],
+          [
+            "workspace_member",
+            "UCAP29"
+          ],
+          [
+            "workspace_member",
+            "UCAP30"
+          ],
+          [
+            "workspace_member",
+            "UCAP31"
+          ],
+          [
+            "workspace_member",
+            "UCAP32"
+          ],
+          [
+            "workspace_member",
+            "UCAP33"
+          ],
+          [
+            "workspace_member",
+            "UCAP34"
+          ],
+          [
+            "workspace_member",
+            "UCAP35"
+          ],
+          [
+            "workspace_member",
+            "UCAP36"
+          ],
+          [
+            "workspace_member",
+            "UCAP37"
+          ],
+          [
+            "workspace_member",
+            "UCAP38"
+          ],
+          [
+            "workspace_member",
+            "UCAP39"
+          ],
+          [
+            "workspace_member",
+            "UCAP40"
+          ],
+          [
+            "workspace_member",
+            "UCAP41"
+          ],
+          [
+            "workspace_member",
+            "UCAP42"
+          ],
+          [
+            "workspace_member",
+            "UCAP43"
+          ],
+          [
+            "workspace_member",
+            "UCAP44"
+          ],
+          [
+            "workspace_member",
+            "UCAP45"
+          ],
+          [
+            "workspace_member",
+            "UCAP46"
+          ],
+          [
+            "workspace_member",
+            "UCAP47"
+          ],
+          [
+            "workspace_member",
+            "UCAP48"
+          ],
+          [
+            "workspace_member",
+            "UCAP49"
+          ],
+          [
+            "workspace_member",
+            "UCAP50"
+          ],
+          [
+            "workspace_member",
+            "UCAP51"
+          ],
+          [
+            "workspace_member",
+            "UCAP52"
+          ],
+          [
+            "workspace_member",
+            "UCAP53"
+          ],
+          [
+            "workspace_member",
+            "UCAP54"
+          ],
+          [
+            "workspace_member",
+            "UCAP55"
+          ]
+        ],
+        "omittedOutside": 5,
+        "omittedEarlier": 0
+      },
+      "expectSlackCalls": {
+        "history": 1,
+        "replies": 0,
+        "usersInfo": [
+          "UCAP06",
+          "UCAP07",
+          "UCAP08",
+          "UCAP09",
+          "UCAP10",
+          "UCAP11",
+          "UCAP12",
+          "UCAP13",
+          "UCAP14",
+          "UCAP15",
+          "UCAP16",
+          "UCAP17",
+          "UCAP18",
+          "UCAP19",
+          "UCAP20",
+          "UCAP21",
+          "UCAP22",
+          "UCAP23",
+          "UCAP24",
+          "UCAP25",
+          "UCAP26",
+          "UCAP27",
+          "UCAP28",
+          "UCAP29",
+          "UCAP30",
+          "UCAP31",
+          "UCAP32",
+          "UCAP33",
+          "UCAP34",
+          "UCAP35",
+          "UCAP36",
+          "UCAP37",
+          "UCAP38",
+          "UCAP39",
+          "UCAP40",
+          "UCAP41",
+          "UCAP42",
+          "UCAP43",
+          "UCAP44",
+          "UCAP45",
+          "UCAP46",
+          "UCAP47",
+          "UCAP48",
+          "UCAP49",
+          "UCAP50",
+          "UCAP51",
+          "UCAP52",
+          "UCAP53",
+          "UCAP54",
+          "UCAP55"
+        ]
+      },
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000260.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c3",
+              "text": "<@U0000000A> m3 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m3 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0003",
+              "event_ts": "1700000260.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000026",
+            "event_time": 1700000260,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMENUWDAwMDMifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000260.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c3",
+              "text": "<@U0000000A> m3 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m3 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0003",
+              "event_ts": "1700000260.000100"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000027",
+            "event_time": 1700000260,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzBDVFgwMDAzIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000260.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c3",
+              "text": "<@U0000000A> m3 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m3 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0003",
+              "event_ts": "1700000260.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000028",
+            "event_time": 1700000260,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMENUWDAwMDMifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "M4 a history read refused with missing_scope fails closed",
+      "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 1,
+      "expectForwards": 0,
+      "expectReadFailure": "missing_scope",
+      "expectSlackCalls": {
+        "history": 1,
+        "replies": 0,
+        "usersInfo": []
+      },
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000270.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c4",
+              "text": "<@U0000000A> m4 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx04",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m4 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0004",
+              "event_ts": "1700000270.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000029",
+            "event_time": 1700000270,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMENUWDAwMDQifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000270.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c4",
+              "text": "<@U0000000A> m4 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx04",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m4 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0004",
+              "event_ts": "1700000270.000100"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000030",
+            "event_time": 1700000270,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzBDVFgwMDA0In0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000270.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c4",
+              "text": "<@U0000000A> m4 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx04",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " m4 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0004",
+              "event_ts": "1700000270.000100",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000031",
+            "event_time": 1700000270,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMENUWDAwMDQifQ"
+          }
+        }
+      ]
     }
-  ]
+  ],
+  "context": {
+    "description": "What the fake answers to conversations.history, conversations.replies and users.info for the context read channel-reader makes before it forwards a mention (PR11). channels: per channel id, history (newest first, the trigger included, as Slack returns it), threads (per root ts, oldest first, root and trigger included), generatedHistory (count posts, one per generated user, the first user oldest, one second apart from firstTs, served after history) or error (the Slack error every read of the channel gets). Timestamps are shifted with the run epoch like the envelopes. users: the users.info answer per id: full_member (team_id the workspace), guest (is_restricted), single_channel_guest (is_restricted and is_ultra_restricted), slack_connect (team_id connectTeamId), deleted, bot (is_bot), not_found (user_not_found). generatedUsers: prefix plus a two-digit index, 1..count, one kind each. readableExternalBots is the allowlist the lane sets on app A's channel. C00000001, the channel of the seven identity scenarios, has an empty history: those mentions forward with an empty context.",
+    "connectTeamId": "T00000002",
+    "users": {
+      "U1FULL": "full_member",
+      "U1GUEST": "guest",
+      "U1ULTRA": "single_channel_guest",
+      "U1CONN": "slack_connect",
+      "U1DEL": "deleted",
+      "U1GONE": "not_found",
+      "U1EXTBOT": "bot",
+      "U2FULL": "full_member",
+      "U2GUEST": "guest"
+    },
+    "generatedUsers": [
+      {
+        "prefix": "UCAP",
+        "count": 55,
+        "kind": "full_member"
+      }
+    ],
+    "readableExternalBots": [
+      "U1EXTBOT"
+    ],
+    "channels": {
+      "C00000001": {
+        "history": []
+      },
+      "C0CTX0001": {
+        "history": [
+          {
+            "type": "message",
+            "user": "U00000001",
+            "text": "<@U0000000A> m1 context read",
+            "ts": "1700000140.000100"
+          },
+          {
+            "type": "message",
+            "user": "U0000000B",
+            "text": "m1 post by bot B",
+            "ts": "1700000139.000100",
+            "bot_id": "B0000000B"
+          },
+          {
+            "type": "message",
+            "user": "U0000000A",
+            "text": "m1 post by bot A",
+            "ts": "1700000138.000100",
+            "bot_id": "B0000000A"
+          },
+          {
+            "type": "message",
+            "user": "U1EXTBOT",
+            "text": "m1 allowlisted bot id without bot_id",
+            "ts": "1700000137.000100"
+          },
+          {
+            "type": "message",
+            "user": "U1EXTBOT",
+            "text": "m1 allowlisted external bot post",
+            "ts": "1700000136.000100",
+            "bot_id": "B1EXTBOT"
+          },
+          {
+            "type": "message",
+            "user": "U1GONE",
+            "text": "m1 sender Slack no longer finds",
+            "ts": "1700000135.000100"
+          },
+          {
+            "type": "message",
+            "user": "U1DEL",
+            "text": "m1 deleted account",
+            "ts": "1700000134.000100"
+          },
+          {
+            "type": "message",
+            "user": "U1CONN",
+            "text": "m1 Slack Connect member",
+            "ts": "1700000133.000100"
+          },
+          {
+            "type": "message",
+            "user": "U1ULTRA",
+            "text": "m1 single-channel guest",
+            "ts": "1700000132.000100"
+          },
+          {
+            "type": "message",
+            "user": "U1GUEST",
+            "text": "m1 guest",
+            "ts": "1700000131.000100"
+          },
+          {
+            "type": "message",
+            "user": "U1FULL",
+            "text": "m1 full member",
+            "ts": "1700000130.000100"
+          },
+          {
+            "type": "message",
+            "user": "U00000001",
+            "text": "m1 earlier post by the linked person",
+            "ts": "1700000129.000100"
+          }
+        ]
+      },
+      "C0CTX0002": {
+        "threads": {
+          "1700000150.000100": [
+            {
+              "type": "message",
+              "user": "U2FULL",
+              "text": "m2 thread root",
+              "ts": "1700000150.000100",
+              "thread_ts": "1700000150.000100"
+            },
+            {
+              "type": "message",
+              "user": "U00000001",
+              "text": "m2 reply by the linked person",
+              "ts": "1700000151.000100",
+              "thread_ts": "1700000150.000100"
+            },
+            {
+              "type": "message",
+              "user": "U2GUEST",
+              "text": "m2 reply by a guest",
+              "ts": "1700000152.000100",
+              "thread_ts": "1700000150.000100"
+            },
+            {
+              "type": "message",
+              "user": "U00000001",
+              "text": "<@U0000000A> m2 context read",
+              "ts": "1700000153.000100",
+              "thread_ts": "1700000150.000100"
+            }
+          ]
+        }
+      },
+      "C0CTX0003": {
+        "history": [
+          {
+            "type": "message",
+            "user": "U00000001",
+            "text": "<@U0000000A> m3 context read",
+            "ts": "1700000260.000100"
+          }
+        ],
+        "generatedHistory": {
+          "prefix": "UCAP",
+          "count": 55,
+          "firstTs": "1700000200.000100"
+        }
+      },
+      "C0CTX0004": {
+        "error": "missing_scope"
+      }
+    }
+  }
 }

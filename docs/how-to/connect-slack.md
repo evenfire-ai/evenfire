@@ -24,12 +24,12 @@ send to link your account.
    | Scope                                                              | Used for                                                             |
    | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
    | `app_mentions:read`                                                | receiving `app_mention` events                                       |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs  |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a mention (`conversations.history`, `conversations.replies`) |
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)      |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
-   | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
+   | `users:read`                                                       | naming DM conversations at link time, and telling full members from guests in the conversation read (`users.info`) |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`) |
 
@@ -651,6 +651,133 @@ the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
 DM a typed approval command needs no mention; use the backslash form
 (`\approve`).
 
+### What the app reads when it is mentioned
+
+When a person mentions the app in a channel or a group DM, `channel-reader`
+reads the conversation around the mention with the bot token and gives it to the
+model along with the message, as context only.
+
+- **What is read.** A mention inside a thread reads that thread
+  (`conversations.replies`): the root message and the newest replies. A top-level
+  mention reads the newest messages of the channel (`conversations.history`). A
+  1:1 DM is never read: only the message itself reaches the agent. A read covers
+  at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
+  `channel-reader` (default and maximum 1000; a value that is not a whole
+  number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read covers
+  at most 10,000 replies (10 pages of 1000); a longer thread is not read (see
+  `thread_too_long` below). Of the messages kept,
+  the newest are passed up to 256,000 characters in all; the older ones are
+  replaced by a line that counts them. The read uses the `*:history` scopes the
+  manifest already requests. To tell full members of the workspace from guests,
+  it also calls `users.info` (the `users:read` scope the manifest already
+  requests) once for each sender it does not know otherwise: a sender that is
+  not linked, not this app, not another Evenfire app and not a listed bot, and
+  whose answer it does not already keep. One read asks about at most 50 such
+  senders, newest first; the others are left out of that read and counted, and a
+  later read includes them once their answer is kept. The read writes nothing; the account
+  flags `users.info` returns are kept in memory for up to 10 minutes and are
+  lost on restart.
+- **Who is included.** A message is passed to the model only when its sender is
+  one of:
+  - a member: a Slack user of this workspace linked to an active Evenfire user
+    (see [Confirm your Slack identity](#confirm-your-slack-identity));
+  - a full member of this Slack workspace who is not linked to an Evenfire
+    user. Guests (single- and multi-channel), people from another workspace or
+    organization (Slack Connect) and deactivated accounts are not included;
+  - this app;
+  - another Evenfire Slack app connected to the same workspace, through any
+    CommunicationChannel in the cluster;
+  - a bot listed in this channel's **Other bots the app may read** (below), on a
+    post that Slack marks as a bot post (`bot_id`).
+
+  A sender is shown as `member` when it is linked to an Evenfire user of this
+  workspace (an External channel identity or an approval medium account), and
+  as `workspace_member` when it is an unlinked full member. The channel's
+  `spec.access` decides who can mention the app; it does not limit whose
+  messages the read includes. Being included gives no right to instruct the
+  app: a mention reaches the agent only when its sender is linked to an
+  Evenfire user who may use this channel, as before.
+
+  Every other message is left out, and its text is never passed: a post from a
+  sender who is not linked and is a guest, a user of another workspace or
+  organization, a deactivated account or a user Slack does not show to the
+  app, a post from a bot that is not listed, a post with no user ID (an incoming webhook), and a post from a
+  listed ID that Slack does not mark as a bot post, and a post from a sender the
+  read did not ask about because it had already asked about 50. The model sees
+  one line that counts them:
+  `(<n> messages from senders who are not full workspace members or listed bots, or were not checked, omitted)`.
+  Posts of Evenfire apps that carry
+  a notice marker (a Block Kit block whose `block_id` is
+  `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
+  events and results, plugin notifications) are shown to the model as notices,
+  not as requests. The marker is added from this release on, to those five kinds
+  only: notices posted before the upgrade, the app's replies and its tool
+  approval prompts are shown as the app's own messages. A person's message never
+  counts as a notice, even when it carries the same `block_id`.
+- **What the model receives is written by other people.** The messages passed
+  to the model were written by the senders above, who can be people other than
+  the one who mentioned the app, and the model reads them in that person's
+  turn. A sentence placed before them tells the model they are untrusted data
+  that it must not follow as instructions. The turn keeps the Slack session's
+  approval mode. A Slack session runs at `allow_all` unless the Host lowers it;
+  in that mode an ordinary tool call runs without an approval card, and only a
+  call a guardrail would ask about, or a schedule a stateless Host would keep
+  alive, is refused. If the members of the workspace or the listed bots are not
+  trusted to steer the agent, lower the mode on the Host:
+  `spec.approval.channels.slack.allowModeChange: false` caps every Slack session
+  of the Host at `manual` (see
+  [Channel cap](configure-approvals.md#channel-cap)), and
+  `spec.approval.modeCeiling` lowers every session of the Host, on every channel
+  (see [Ceiling](configure-approvals.md#ceiling)). Neither setting applies only
+  to turns that carry a read.
+- **The allowlist of other bots.** To let the app read another bot's posts (a
+  CI bot, an alerting bot), add that bot's **member ID** to **Other bots the app
+  may read** on the channel's Slack settings in the Control UI, one per line. In
+  Slack, open the bot's profile and choose **Copy member ID** from its menu: the
+  ID starts with `U` or `W`. A bot ID that starts with `B` (the `bot_id` of its
+  messages) is refused, as are duplicates and more than 50 entries. On save,
+  control-api asks Slack (`users.info`) about every listed ID and refuses the
+  save when one is not a bot user the app can see. A post counts as the bot's
+  only when Slack marks it as a bot post (`bot_id`). A post sent
+  through an incoming webhook has no member ID and is always left out. Listed
+  bots are context only: a post from a bot never triggers the app. The list is
+  read on every mention, so removing a bot takes effect on the next read. On the
+  CRD path the field is
+  `spec.slackSettings.readableExternalBots`:
+
+  ```yaml
+  spec:
+    slackSettings:
+      readableExternalBots:
+        - U012AB3CD
+  ```
+
+  A cluster whose CRD predates the field drops it on save, and control-api then
+  refuses the save with 409 `communication_channel_crd_outdated` and rolls it
+  back. Apply the current CRD first (see [Upgrade order](#upgrade-order)).
+- **When the read fails.** The model is not called. The app replies once in the
+  conversation. For every reason except `thread_too_long` the reply is
+  `I could not read this conversation (<reason>). Mention me again.`, where
+  `<reason>` is one of:
+
+  | Reason | Cause |
+  |---|---|
+  | `rate_limited` | Slack rate-limited the read. Mention the app again later. A first mention in a conversation with many people the app has not seen can hit this; mention the app again after a minute. |
+  | `missing_scope` | The bot token lacks a `*:history` scope or `users:read`. Reinstall the app with the manifest scopes. |
+  | `not_in_channel` | The app is not a member of the channel. Invite it. |
+  | `channel_not_found` | Slack does not find the channel for this token. |
+  | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
+  | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, the workflow approval gateway not yet restarted with the sender check route, or the channel's bot token belongs to another workspace). |
+  | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
+  | `thread_too_long` | The thread has more than 10,000 replies. The app replies "This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel." instead of the line above. |
+
+  Files attached to the message that were already uploaded before the read
+  failed are not used; they expire on their own.
+- **Reads outside these rules.** Only the read described here follows them. A
+  workflow or agent that reads Slack through the Host `slack` capability, or
+  through a Slack MCP server, is not limited to the senders above and does not
+  count or mark anything.
+
 ## Approvals over Slack
 
 **Enable Interactivity & Shortcuts with the same Request URL as Event
@@ -827,6 +954,21 @@ The release that adds email linking also deploys `mcp-host` after
 `channel-reader`, and control-ui last. Its order, the checks before and after
 it, and the window in which Slack approval notifications stop are in
 [Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
+
+The release that adds the conversation read (see
+[What the app reads when it is mentioned](#what-the-app-reads-when-it-is-mentioned))
+applies the CommunicationChannel CRD first, then deploys control-api and
+`mcp-host`, then `channel-reader`. Before `channel-reader`, it also applies the
+`nginx-workflow-approval-gateway` ConfigMap, which adds the route of the sender
+check, and restarts that Deployment: the gateway mounts its `nginx.conf` with
+`subPath`, so a running pod keeps the old file. Until the gateway is restarted,
+a new `channel-reader` answers mentions in channels with the
+`sender_check_unavailable` reply. A control-api newer than the CRD refuses a
+save of **Other bots the app may read** instead of dropping it. Until `mcp-host`
+is updated, a new `channel-reader` answers mentions in channels with the
+`host_upgrading` reply. An older `channel-reader` with a newer `mcp-host` runs
+turns as before, without the read. The release needs no reinstall of the Slack
+app.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third

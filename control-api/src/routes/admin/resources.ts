@@ -38,6 +38,10 @@ import {
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
+  type SlackReadableExternalBotsVerdict,
+  checkSlackReadableExternalBots,
+} from '../../services/slackReadableExternalBotsCheck.js'
+import {
   type SlackAppPerChannelVerdict,
   checkSlackAppPerChannel,
 } from '../../services/slackSharedWorkspaceCheck.js'
@@ -78,7 +82,13 @@ const log = adminResourcesLogger
 
 const PROVIDER_SETTINGS_FIELDS: Readonly<Record<string, readonly string[]>> = {
   telegramSettings: ['botHandle', 'replyOnlyWhenMentioned'],
-  slackSettings: ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'],
+  slackSettings: [
+    'workspaceId',
+    'botHandle',
+    'replyOnlyWhenMentioned',
+    'replyInThreads',
+    'readableExternalBots',
+  ],
   teamsSettings: ['appName', 'appId', 'tenantId', 'replyOnlyWhenMentioned'],
 }
 
@@ -195,6 +205,47 @@ function sendSlackAppCheckRefusal(
     error:
       'Slack did not answer while this save checked that no other External channel uses the ' +
       'same Slack app. This request saved nothing. Try again.',
+  })
+  return true
+}
+
+/**
+ * Answers a save that the `readableExternalBots` check refuses, before
+ * anything is written. Returns false when the check lets the save go on.
+ */
+function sendSlackReadableBotsRefusal(
+  res: Response,
+  verdict: SlackReadableExternalBotsVerdict
+): boolean {
+  if (verdict.kind === 'notChecked' || verdict.kind === 'allBots') return false
+  if (verdict.kind === 'notBots') {
+    res.status(400).json({
+      code: 'slack_readable_external_bot_not_a_bot',
+      error:
+        `These IDs in "Other bots the app may read" are not bot users this channel's Slack app can see: ${verdict.ids.join(', ')}. ` +
+        "List the member ID of a bot (open the bot's profile in Slack and choose Copy member ID). " +
+        'This request saved nothing.',
+      ids: verdict.ids,
+    })
+    return true
+  }
+  if (verdict.kind === 'slackRefused') {
+    res.status(400).json({
+      code: 'slack_readable_external_bots_check_refused',
+      error:
+        `Slack refused the check of "Other bots the app may read" with this channel's bot token: ${verdict.providerError}. ` +
+        'For missing_scope, add the users:read scope to the Slack app and reinstall it. ' +
+        'This request saved nothing.',
+      providerError: verdict.providerError,
+    })
+    return true
+  }
+  res.status(503).json({
+    code: 'slack_readable_external_bots_check_unavailable',
+    error:
+      `Slack did not answer while this save checked "Other bots the app may read" (${verdict.providerError}). ` +
+      'This request saved nothing. Try again.',
+    providerError: verdict.providerError,
   })
   return true
 }
@@ -887,6 +938,13 @@ export function createAdminResourcesRouter(
           { source: 'request', value: credentialValidation.values['slack-bot-token'] ?? null }
         )
         if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        // Every listed external bot is a bot user, with the request's token.
+        const readableBotsVerdict = await checkSlackReadableExternalBots(
+          gateway,
+          { namespace: ns, name: ccName, spec: body.spec ?? {} },
+          { source: 'request', value: credentialValidation.values['slack-bot-token'] ?? null }
+        )
+        if (sendSlackReadableBotsRefusal(res, readableBotsVerdict)) return
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
         const createdCredential = await gateway.createSecret({
@@ -1037,6 +1095,18 @@ export function createAdminResourcesRouter(
         // Missing envSecret refs are allowed at creation time so Connector
         // Secrets can be completed from the Secrets UI after the McpServer CRD
         // exists. HCC/Kubernetes still fail closed until the Secret is added.
+      }
+
+      // A channel created with only `spec.credentialsSecretRef` (the envelope
+      // path returned above): every listed external bot is a bot user, with
+      // the token of the Secret the spec names, before the write.
+      if (plural === 'communicationchannels' && body.spec) {
+        const readableBotsVerdict = await checkSlackReadableExternalBots(
+          gateway,
+          { namespace: ns, name: body.metadata.name, spec: body.spec },
+          { source: 'storedSecret' }
+        )
+        if (sendSlackReadableBotsRefusal(res, readableBotsVerdict)) return
       }
 
       const created = await gateway.createResource(plural, body, ns)
@@ -1391,6 +1461,14 @@ export function createAdminResourcesRouter(
           { source: 'storedSecret' }
         )
         if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        // Every listed external bot of the resulting spec is a bot user, with
+        // the token of the Secret its (preserved) ref names.
+        const readableBotsVerdict = await checkSlackReadableExternalBots(
+          gateway,
+          { namespace: ns, name: req.params.name, spec: updateBody.spec },
+          { source: 'storedSecret' }
+        )
+        if (sendSlackReadableBotsRefusal(res, readableBotsVerdict)) return
       }
       try {
         // Only the ratchet path (hosts/contexts) has a pre-read to hand off; the

@@ -456,8 +456,15 @@ describe('Slack target proxy routes', () => {
     const init = fetchMock.mock.calls[0]?.[1] as RequestInit
     const headers = init.headers as Headers
     expect(headers.get('Authorization')).toBe('Bearer xoxb-test-token')
+    // X15: the replaced message keeps the notice marker block.
     expect(JSON.parse(String(init.body))).toEqual({
-      blocks: [],
+      blocks: [
+        {
+          type: 'section',
+          block_id: 'evenfire_notice:approval_decision',
+          text: { type: 'mrkdwn', text: 'agent reply' },
+        },
+      ],
       channel: 'C123',
       text: 'agent reply',
       ts: '1710000000.000002',

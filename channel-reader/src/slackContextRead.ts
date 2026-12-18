@@ -1,0 +1,667 @@
+/**
+ * Slack context read (PR11 X1): what one mention reads from its own thread or
+ * channel before the message is handed to mcp-host, and the body it sends.
+ *
+ * This module does no I/O of its own. The Slack pages and the `users.info`
+ * account flags come from the adapter (`SlackAdapter.readThread` /
+ * `readHistory` / `readUserAccounts`) and the sender classification from
+ * mcp-host (`RPCClient.contextSenders`), all passed in by the caller.
+ *
+ * Only the text of an included sender (a linked member, a full member of the
+ * receiving workspace who is not linked, this bot, another Evenfire bot, an
+ * allowlisted external bot on a post that carries `bot_id`) enters the body.
+ * Every other message is counted in `omittedOutside` and its text dropped
+ * here, so it never reaches the Host. An unlinked full member is included only
+ * when `users.info` was asked about it on this read or its answer is cached:
+ * one read asks about at most the 50 newest uncached unclassified senders
+ * (C-UI1), so on a cold read of a busy conversation an older full member is
+ * counted in `omittedOutside` until a later read, with the newer answers
+ * cached, asks about it.
+ */
+import { slackErrorCode } from './channels/slackDelivery'
+import type { ProviderTargetIdentity } from './types'
+
+export const SLACK_CONTEXT_KIND = 'slack.context.v1' as const
+
+/** Included text a body may carry, in UTF-16 code units (`String.length`). */
+export const SLACK_CONTEXT_MAX_TEXT_CHARS = 256_000
+
+/** Highest N (`CLERUM_SLACK_CONTEXT_MAX_MESSAGES`); config refuses a larger value at startup. */
+export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
+
+/**
+ * Most distinct senders one classification call may carry: N at its highest
+ * plus the thread root, which a thread read keeps outside N. control-api
+ * (`SLACK_CONTEXT_SENDER_IDS_MAX`) accepts the same number.
+ */
+export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
+
+/** Page size of a channel read (`conversations.history`): N = 1000 takes two calls. */
+export const SLACK_CONTEXT_HISTORY_PAGE_LIMIT = 999
+
+/** Page size of a thread read (`conversations.replies`). */
+export const SLACK_CONTEXT_REPLIES_PAGE_LIMIT = 1000
+
+/**
+ * Most `conversations.replies` pages one thread read requests. A thread that
+ * still has a cursor after the last of them fails the read as
+ * `thread_too_long`: replies come oldest first, so a partial read would hold
+ * the oldest replies, not the ones near the mention.
+ */
+export const SLACK_CONTEXT_THREAD_MAX_PAGES = 10
+
+export const SLACK_CONTEXT_READ_FAILURE_REASONS = [
+  'rate_limited',
+  'missing_scope',
+  'not_in_channel',
+  'channel_not_found',
+  'slack_unavailable',
+  'sender_check_unavailable',
+  'host_upgrading',
+  'thread_too_long',
+] as const
+export type SlackContextReadFailureReason = (typeof SLACK_CONTEXT_READ_FAILURE_REASONS)[number]
+
+export const SLACK_NOTICE_KINDS = [
+  'approval_requested',
+  'workflow_event',
+  'approval_decision',
+  'workflow_run_completed',
+  'plugin_notification',
+] as const
+export type SlackNoticeKind = (typeof SLACK_NOTICE_KINDS)[number]
+
+/** The `block_id` prefix Evenfire notices carry (D1). */
+export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
+
+/**
+ * `member` is a sender linked to an active Evenfire user; `workspace_member` a
+ * full member of the receiving Slack workspace who is not linked;
+ * `external_bot` an allowlisted bot user id on a post that carries a `bot_id`.
+ */
+export type SlackContextAuthor =
+  | 'member'
+  | 'workspace_member'
+  | 'this_bot'
+  | 'evenfire_bot'
+  | 'evenfire_notice'
+  | 'external_bot'
+
+export interface SlackChannelContextMessageV1 {
+  ts: string
+  author: SlackContextAuthor
+  authorId: string
+  text: string
+  noticeKind?: SlackNoticeKind
+  root?: true
+}
+
+/**
+ * The `channelContext` field of the message body. `messages` holds the thread
+ * root first when it is kept (`root: true`), then the kept messages oldest
+ * first.
+ */
+export interface SlackChannelContextV1 {
+  kind: typeof SLACK_CONTEXT_KIND
+  scope: 'thread' | 'channel'
+  messages: SlackChannelContextMessageV1[]
+  /** Messages from excluded senders in the window; their text was dropped. */
+  omittedOutside: number
+  /** Included messages left out by the character stop, and thread replies older than the window. */
+  omittedEarlier: number
+}
+
+/**
+ * One message of a `conversations.history` or `conversations.replies` page.
+ * The adapter has checked that `ts` is a string; every other field is as
+ * Slack sent it.
+ */
+export interface SlackContextRawMessage {
+  ts: string
+  [field: string]: unknown
+}
+
+export type SlackContextReadKind = 'none' | 'thread' | 'channel'
+
+/**
+ * What a mention hand-off reads: nothing in a 1:1 DM (a `D…` channel, decided
+ * first, whatever the thread ts); its thread when the inbound thread ts is set
+ * and is not the message's own ts; otherwise the channel.
+ */
+export function slackContextReadKind(input: {
+  channelId: string
+  inboundThreadTs: string | null | undefined
+  messageTs: string
+}): SlackContextReadKind {
+  if (input.channelId.startsWith('D')) return 'none'
+  if (input.inboundThreadTs && input.inboundThreadTs !== input.messageTs) return 'thread'
+  return 'channel'
+}
+
+/** A failed read with its reason from the closed list. */
+export class SlackContextReadError extends Error {
+  constructor(
+    readonly reason: SlackContextReadFailureReason,
+    message: string = reason,
+    readonly detail: string | null = null
+  ) {
+    super(message)
+    this.name = 'SlackContextReadError'
+  }
+}
+
+/**
+ * The reason a Slack read failed. Slack's own error codes for a missing scope,
+ * a bot not in the channel and an unknown channel keep their names; a
+ * rate-limited call (rejected at once by the read client) is `rate_limited`;
+ * every other error and a timeout is `slack_unavailable`.
+ */
+export function slackContextReadFailureReason(err: unknown): SlackContextReadFailureReason {
+  if (err instanceof SlackContextReadError) return err.reason
+  const code = slackErrorCode(err)
+  switch (code) {
+    case 'missing_scope':
+    case 'not_in_channel':
+    case 'channel_not_found':
+      return code
+    case 'slack_webapi_rate_limited_error':
+    case 'ratelimited':
+    case 'rate_limited':
+      return 'rate_limited'
+    default:
+      return 'slack_unavailable'
+  }
+}
+
+/**
+ * The M-11 reply: fixed English (D3), sent once per failed read. A thread
+ * over the page cap gets its own text: mentioning again would fail the same way.
+ */
+export function slackContextFailureReplyText(reason: SlackContextReadFailureReason): string {
+  if (reason === 'thread_too_long') {
+    const replies = (
+      SLACK_CONTEXT_REPLIES_PAGE_LIMIT * SLACK_CONTEXT_THREAD_MAX_PAGES
+    ).toLocaleString('en-US')
+    return `This thread has more than ${replies} replies, more than I can read. Mention me in a new thread or in the channel.`
+  }
+  return `I could not read this conversation (${reason}). Mention me again.`
+}
+
+/** The messages a read holds once paging ended, before classification. */
+export interface SlackContextWindow {
+  /** The thread root (thread reads only), whatever its sender. */
+  root: SlackContextRawMessage | null
+  /** The newest N messages of the read conversation, oldest first, the triggering message removed. */
+  messages: SlackContextRawMessage[]
+  /** Thread replies older than the window: never classified. */
+  omittedEarlier: number
+}
+
+/**
+ * The rolling window of a thread read. `conversations.replies` is paged to its
+ * end (at most `SLACK_CONTEXT_THREAD_MAX_PAGES` pages), oldest first; the
+ * window keeps the root (the message whose `ts` is the inbound thread ts)
+ * once, outside the count, and the newest `maxMessages` other replies. The
+ * triggering message is skipped, and a message whose `ts` the read already
+ * returned is dropped on whichever page it comes back (R72), also after it
+ * rolled off the window. The set of seen ts is bounded by the page cap: at
+ * most `SLACK_CONTEXT_REPLIES_PAGE_LIMIT * SLACK_CONTEXT_THREAD_MAX_PAGES`
+ * entries plus the root.
+ */
+export class SlackThreadWindow {
+  private root: SlackContextRawMessage | null = null
+  private readonly replies: SlackContextRawMessage[] = []
+  private readonly held = new Set<string>()
+  private rolledOff = 0
+
+  constructor(
+    private readonly rootTs: string,
+    private readonly triggerTs: string,
+    private readonly maxMessages: number
+  ) {}
+
+  addPage(messages: readonly SlackContextRawMessage[]): void {
+    for (const message of messages) {
+      if (message.ts === this.triggerTs || this.held.has(message.ts)) continue
+      this.held.add(message.ts)
+      if (message.ts === this.rootTs) {
+        this.root = message
+        continue
+      }
+      this.replies.push(message)
+      if (this.replies.length > this.maxMessages) {
+        this.replies.shift()
+        this.rolledOff += 1
+      }
+    }
+  }
+
+  result(): SlackContextWindow {
+    return { root: this.root, messages: [...this.replies], omittedEarlier: this.rolledOff }
+  }
+}
+
+/**
+ * The window of a channel read from `conversations.history` pages (newest
+ * first): the triggering message removed by its ts, a ts that an earlier
+ * (newer) entry already carried removed, then the newest `maxMessages`. What
+ * the last page returned beyond them, and a repeated ts, are dropped
+ * uncounted.
+ */
+export function slackChannelWindow(
+  messagesNewestFirst: readonly SlackContextRawMessage[],
+  triggerTs: string,
+  maxMessages: number
+): SlackContextWindow {
+  const seen = new Set<string>()
+  const kept = messagesNewestFirst
+    .filter(message => {
+      if (message.ts === triggerTs || seen.has(message.ts)) return false
+      seen.add(message.ts)
+      return true
+    })
+    .slice(0, maxMessages)
+    .reverse()
+  return { root: null, messages: kept, omittedEarlier: 0 }
+}
+
+/** The sender user id of a message, or null when it has none (a webhook post with `bot_id` only). */
+function senderOf(message: SlackContextRawMessage): string | null {
+  return typeof message.user === 'string' && message.user.length > 0 ? message.user : null
+}
+
+/** A message whose `text` is absent or not a string is read with empty text (R71). */
+function textOf(message: SlackContextRawMessage): string {
+  return typeof message.text === 'string' ? message.text : ''
+}
+
+/** The distinct sender ids of the window and its root: the candidates of the classification call. */
+export function slackContextCandidates(window: SlackContextWindow): string[] {
+  const ids = new Set<string>()
+  for (const message of window.root ? [window.root, ...window.messages] : window.messages) {
+    const sender = senderOf(message)
+    if (sender) ids.add(sender)
+  }
+  return [...ids]
+}
+
+export interface SlackContextSendersRequest {
+  providerTarget: ProviderTargetIdentity
+  providerWorkspaceId: string
+  senderIds: string[]
+}
+
+/** The classification answer, each id one of the ids sent. */
+export interface SlackContextSendersAnswer {
+  members: string[]
+  thisBot: string | null
+  evenfireBots: string[]
+  readableExternalBots: string[]
+}
+
+function stringList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null
+  return value.every(item => typeof item === 'string') ? (value as string[]) : null
+}
+
+/**
+ * Check the classification answer: every field present with its type, and
+ * every id one of the ids sent. Anything else refuses the read as
+ * `sender_check_unavailable` (R20).
+ */
+export function parseSlackContextSendersAnswer(
+  body: unknown,
+  senderIds: readonly string[]
+): SlackContextSendersAnswer {
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : null
+  const members = stringList(record?.members)
+  const evenfireBots = stringList(record?.evenfireBots)
+  const readableExternalBots = stringList(record?.readableExternalBots)
+  const thisBot = record?.thisBot
+  if (
+    !record ||
+    !members ||
+    !evenfireBots ||
+    !readableExternalBots ||
+    !(thisBot === null || typeof thisBot === 'string')
+  ) {
+    throw new SlackContextReadError(
+      'sender_check_unavailable',
+      'classification answer has an invalid shape',
+      'answer_shape_invalid'
+    )
+  }
+  const sent = new Set(senderIds)
+  const returned = [...members, ...evenfireBots, ...readableExternalBots]
+  if (thisBot !== null) returned.push(thisBot)
+  if (!returned.every(id => sent.has(id))) {
+    throw new SlackContextReadError(
+      'sender_check_unavailable',
+      'classification answer holds an id that was not sent',
+      'answer_id_not_sent'
+    )
+  }
+  return { members, thisBot, evenfireBots, readableExternalBots }
+}
+
+/** What `users.info` says about one sender: only the fields the read uses. */
+export interface SlackContextUserAccount {
+  /** `user.team_id`, or null when Slack sent none. */
+  teamId: string | null
+  isBot: boolean
+  /** `is_restricted` or `is_ultra_restricted`. */
+  isGuest: boolean
+  isDeleted: boolean
+}
+
+/**
+ * A full member of `workspaceId`: that team, not a guest, not a bot, not
+ * deleted. `null` (Slack does not show the user) is not one. The same rule
+ * control-api applies when it links a Slack account by email.
+ */
+export function isFullWorkspaceMember(
+  account: SlackContextUserAccount | null,
+  workspaceId: string
+): boolean {
+  return (
+    account !== null &&
+    account.teamId === workspaceId &&
+    !account.isGuest &&
+    !account.isBot &&
+    !account.isDeleted
+  )
+}
+
+/**
+ * The distinct senders of the window and its root that the classification
+ * answer left unclassified: in none of `members`, `thisBot`, `evenfireBots`,
+ * `readableExternalBots`. These, and only these, are looked up with
+ * `users.info`. Order: newest first, by the newest message each sender has in
+ * the window; a sender whose only message is the thread root comes last. The
+ * lookup asks at most SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders
+ * in this order (C-UI1), so the senders it leaves out are the oldest, whose
+ * messages the character stop drops first.
+ */
+export function slackContextUnresolvedSenders(
+  window: SlackContextWindow,
+  answer: SlackContextSendersAnswer
+): string[] {
+  const classified = new Set([
+    ...answer.members,
+    ...answer.evenfireBots,
+    ...answer.readableExternalBots,
+    ...(answer.thisBot === null ? [] : [answer.thisBot]),
+  ])
+  const newestFirst = new Set<string>()
+  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
+    const sender = senderOf(window.messages[index]!)
+    if (sender) newestFirst.add(sender)
+  }
+  const rootSender = window.root ? senderOf(window.root) : null
+  if (rootSender) newestFirst.add(rootSender)
+  return [...newestFirst].filter(id => !classified.has(id))
+}
+
+type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>
+
+function classifier(
+  answer: SlackContextSendersAnswer | null,
+  workspaceMembers: ReadonlySet<string>
+): (message: SlackContextRawMessage, sender: string | null) => IncludedAuthor | null {
+  if (!answer) return () => null
+  const members = new Set(answer.members)
+  const evenfireBots = new Set(answer.evenfireBots)
+  const external = new Set(answer.readableExternalBots)
+  return (message, sender) => {
+    if (!sender) return null
+    if (members.has(sender)) return 'member'
+    if (answer.thisBot === sender) return 'this_bot'
+    if (evenfireBots.has(sender)) return 'evenfire_bot'
+    // An allowlisted id is read as a bot only on a bot post: a message
+    // without `bot_id` from that id is counted, not kept (X-L1 a).
+    if (external.has(sender)) return isBotPost(message) ? 'external_bot' : null
+    if (workspaceMembers.has(sender)) return 'workspace_member'
+    return null
+  }
+}
+
+/** True when Slack marks the message as a bot post: a non-empty string `bot_id`. */
+function isBotPost(message: SlackContextRawMessage): boolean {
+  return typeof message.bot_id === 'string' && message.bot_id.length > 0
+}
+
+/** The notice kind of a message's `evenfire_notice:<kind>` block, or null. */
+function noticeKindOf(message: SlackContextRawMessage): SlackNoticeKind | null {
+  if (!Array.isArray(message.blocks)) return null
+  for (const block of message.blocks) {
+    const blockId =
+      block && typeof block === 'object' ? (block as { block_id?: unknown }).block_id : undefined
+    if (typeof blockId !== 'string' || !blockId.startsWith(SLACK_NOTICE_BLOCK_ID_PREFIX)) continue
+    const kind = blockId.slice(SLACK_NOTICE_BLOCK_ID_PREFIX.length)
+    if ((SLACK_NOTICE_KINDS as readonly string[]).includes(kind)) return kind as SlackNoticeKind
+  }
+  return null
+}
+
+function bodyMessage(
+  message: SlackContextRawMessage,
+  author: IncludedAuthor,
+  sender: string,
+  root: boolean
+): SlackChannelContextMessageV1 {
+  // The marker is read only on an Evenfire bot's post, so a member or an
+  // external bot cannot relabel its own text (S-f).
+  const noticeKind =
+    author === 'this_bot' || author === 'evenfire_bot' ? noticeKindOf(message) : null
+  return {
+    ts: message.ts,
+    author: noticeKind ? 'evenfire_notice' : author,
+    authorId: sender,
+    text: textOf(message),
+    ...(noticeKind ? { noticeKind } : {}),
+    ...(root ? { root: true as const } : {}),
+  }
+}
+
+/**
+ * The body of a read: classification applied, notices relabelled, then the
+ * character stop. The root, when included, is kept first and its text
+ * counted; then, newest first, an included message is kept while the kept
+ * text stays within SLACK_CONTEXT_MAX_TEXT_CHARS. The first included message
+ * that does not fit and every older included message go to `omittedEarlier`.
+ * With `answer` null (no candidate) every message is excluded.
+ * `workspaceMembers` holds the unclassified senders `users.info` showed to be
+ * full members of the receiving workspace (`workspace_member`).
+ */
+export function buildSlackChannelContext(
+  scope: 'thread' | 'channel',
+  window: SlackContextWindow,
+  answer: SlackContextSendersAnswer | null,
+  workspaceMembers: ReadonlySet<string>
+): SlackChannelContextV1 {
+  const classify = classifier(answer, workspaceMembers)
+  let omittedOutside = 0
+  let omittedEarlier = window.omittedEarlier
+  let keptChars = 0
+  let rootEntry: SlackChannelContextMessageV1 | null = null
+
+  if (window.root) {
+    const sender = senderOf(window.root)
+    const author = classify(window.root, sender)
+    if (author && sender) {
+      rootEntry = bodyMessage(window.root, author, sender, true)
+      keptChars += rootEntry.text.length
+    } else {
+      omittedOutside += 1
+    }
+  }
+
+  const keptNewestFirst: SlackChannelContextMessageV1[] = []
+  let stopped = false
+  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
+    const message = window.messages[index]
+    const sender = senderOf(message)
+    const author = classify(message, sender)
+    if (!author || !sender) {
+      omittedOutside += 1
+      continue
+    }
+    const textLength = textOf(message).length
+    if (stopped || keptChars + textLength > SLACK_CONTEXT_MAX_TEXT_CHARS) {
+      stopped = true
+      omittedEarlier += 1
+      continue
+    }
+    keptChars += textLength
+    keptNewestFirst.push(bodyMessage(message, author, sender, false))
+  }
+
+  return {
+    kind: SLACK_CONTEXT_KIND,
+    scope,
+    messages: [...(rootEntry ? [rootEntry] : []), ...keptNewestFirst.reverse()],
+    omittedOutside,
+    omittedEarlier,
+  }
+}
+
+export type SlackContextSendersResult =
+  | { ok: true; answer: unknown }
+  | { ok: false; reason: 'host_upgrading' | 'sender_check_unavailable'; error: unknown }
+
+export interface SlackContextReadInput {
+  kind: 'thread' | 'channel'
+  channelId: string
+  /** The hand-off's thread ts as Slack sent it (`Message.slackInboundThreadTs`). */
+  inboundThreadTs: string | null
+  /** The hand-off message ts (`Message.slackMessageTs`); for an edit, the original ts. */
+  messageTs: string
+  /** N (`config.slackContextMaxMessages`). */
+  maxMessages: number
+  providerTarget: ProviderTargetIdentity
+  providerWorkspaceId: string
+}
+
+export interface SlackContextReadSources {
+  /**
+   * Pages `conversations.replies` to its end, at most
+   * `SLACK_CONTEXT_THREAD_MAX_PAGES` pages, handing every page to `onPage`.
+   */
+  readThread?: (
+    channelId: string,
+    threadTs: string,
+    onPage: (messages: readonly SlackContextRawMessage[]) => void
+  ) => Promise<void>
+  /** Pages `conversations.history` until it holds `maxMessages + 1` messages or no cursor is left. */
+  readHistory?: (channelId: string, maxMessages: number) => Promise<SlackContextRawMessage[]>
+  /** The sender classification call through mcp-host. */
+  contextSenders?: (request: SlackContextSendersRequest) => Promise<SlackContextSendersResult>
+  /**
+   * `users.info` for the senders the classification left unclassified, given
+   * newest first: a key per id answered, `null` when Slack does not show the
+   * user. An id with no key (past the adapter's per-read cap, C-UI1) is
+   * excluded. Rejects when a lookup fails.
+   */
+  userAccounts?: (
+    userIds: readonly string[]
+  ) => Promise<ReadonlyMap<string, SlackContextUserAccount | null>>
+}
+
+export type SlackContextReadResult =
+  | { ok: true; channelContext: SlackChannelContextV1 }
+  | {
+      ok: false
+      reason: SlackContextReadFailureReason
+      error: unknown
+      /** A log detail that names the failure inside its reason, or null. */
+      detail: string | null
+    }
+
+async function readWindow(
+  input: SlackContextReadInput,
+  sources: SlackContextReadSources
+): Promise<SlackContextWindow> {
+  if (input.kind === 'thread') {
+    if (!sources.readThread || !input.inboundThreadTs) {
+      throw new SlackContextReadError('slack_unavailable', 'the adapter cannot read a thread')
+    }
+    const window = new SlackThreadWindow(input.inboundThreadTs, input.messageTs, input.maxMessages)
+    await sources.readThread(input.channelId, input.inboundThreadTs, page => window.addPage(page))
+    return window.result()
+  }
+  if (!sources.readHistory) {
+    throw new SlackContextReadError('slack_unavailable', 'the adapter cannot read a channel')
+  }
+  const messages = await sources.readHistory(input.channelId, input.maxMessages)
+  return slackChannelWindow(messages, input.messageTs, input.maxMessages)
+}
+
+/**
+ * One read for one mention hand-off: the Slack pages, the window, at most one
+ * classification call (none when the read has no candidate) and one user
+ * lookup for the senders it left unclassified (none when it left none), the
+ * classification, the character stop and the body. It stores nothing. A
+ * failure of any step fails the whole read: no partial body.
+ */
+export async function readSlackContext(
+  input: SlackContextReadInput,
+  sources: SlackContextReadSources
+): Promise<SlackContextReadResult> {
+  try {
+    const window = await readWindow(input, sources)
+    const senderIds = slackContextCandidates(window)
+    let answer: SlackContextSendersAnswer | null = null
+    let workspaceMembers = new Set<string>()
+    if (senderIds.length > SLACK_CONTEXT_MAX_SENDER_IDS) {
+      throw new SlackContextReadError(
+        'sender_check_unavailable',
+        'too many distinct senders for one classification call',
+        'distinct_senders_over_bound'
+      )
+    }
+    if (senderIds.length > 0) {
+      if (!sources.contextSenders) {
+        throw new SlackContextReadError(
+          'sender_check_unavailable',
+          'no classification client is configured'
+        )
+      }
+      const classified = await sources.contextSenders({
+        providerTarget: input.providerTarget,
+        providerWorkspaceId: input.providerWorkspaceId,
+        senderIds,
+      })
+      if (!classified.ok) {
+        return { ok: false, reason: classified.reason, error: classified.error, detail: null }
+      }
+      answer = parseSlackContextSendersAnswer(classified.answer, senderIds)
+      const unresolved = slackContextUnresolvedSenders(window, answer)
+      if (unresolved.length > 0) {
+        if (!sources.userAccounts) {
+          throw new SlackContextReadError('slack_unavailable', 'the adapter cannot look up users')
+        }
+        // A rejection propagates to the catch below, which names its reason.
+        const accounts = await sources.userAccounts(unresolved)
+        // A key missing from the answer reads as null: the sender is excluded.
+        // That is also a sender past the lookup's per-read cap (C-UI1): it is
+        // counted in omittedOutside on this read.
+        workspaceMembers = new Set(
+          unresolved.filter(id =>
+            isFullWorkspaceMember(accounts.get(id) ?? null, input.providerWorkspaceId)
+          )
+        )
+      }
+    }
+    return {
+      ok: true,
+      channelContext: buildSlackChannelContext(input.kind, window, answer, workspaceMembers),
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: slackContextReadFailureReason(err),
+      error: err,
+      detail: err instanceof SlackContextReadError ? err.detail : null,
+    }
+  }
+}
