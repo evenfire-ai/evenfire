@@ -1,4 +1,3 @@
-import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { slackAuthTest } from './slackAuthTest.js'
@@ -192,7 +191,10 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
     channels = await gateway.listResource('communicationchannels', '*')
   } catch (err) {
     log.error(
-      { event: 'slack_shared_workspace_startup_list_failed', err: safeErrorLogMessage(err) },
+      {
+        event: 'slack_shared_workspace_startup_list_failed',
+        errorName: err instanceof Error ? err.name : typeof err,
+      },
       'Slack shared-workspace check skipped: listing CommunicationChannels failed'
     )
     return
