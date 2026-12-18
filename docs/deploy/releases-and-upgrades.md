@@ -1265,12 +1265,10 @@ that person's next Teams message in that conversation and channel is linked.
 
 Every Teams hop carries the object id only from this release:
 workflow-approval-request-reader reads it from the activity, and channel-reader
-and mcp-host forward it to control-api. workflow-approval-request-reader sends
-the directory user id, and mcp-host forwards it. Each one runs with the other's
-previous image, but Teams decisions and links keep failing until both run this
-release, so they can roll in either order. From the control-api rollout until
-workflow-approval-request-reader, channel-reader and mcp-host all run this
-release:
+and mcp-host forward it to control-api. workflow-approval-request-reader is not
+part of the rollout order above; the window below lasts until it also runs this
+release. From the control-api rollout until workflow-approval-request-reader,
+channel-reader and mcp-host all run this release:
 
 - no Teams user can link: a message is not matched by email, so the person gets
   the reply that points to **Connect Teams**, and a **Connect Teams** code is
