@@ -611,7 +611,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       { state: 'live', caller: 'hostBA', mode: 'owned', expectedStatus: 200 },
     ]
     it.each(ownershipRows)(
-      'a row on a named channel the caller does not own answers as no row',
+      'a row on a named channel answers as no row unless the caller owns the channel',
       async row => {
         const challenge = await createChallenge('tg-a')
         if (row.state === 'consumed') {
