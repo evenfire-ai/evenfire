@@ -9,6 +9,7 @@ import { type VerifiedMediumAccount } from './workflowApprovalMediumIdentityServ
 export { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
 
 export const TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID = '__telegram_provider_event_pending__'
+export const CHALLENGE_CODE_UNAVAILABLE = 'challenge_code_unavailable'
 const TELEGRAM_PROVIDER_EVENT_CODE_ATTEMPTS = 5
 
 export type CommunicationChannelResource = {
@@ -327,8 +328,8 @@ export async function createTelegramProviderEventChallenge(params: {
     )
     const result = await pool.query(
       `INSERT INTO workflow_approval_medium_challenges
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash, expires_at)
-       VALUES ($1, 'telegram', $2, NULL, $3, $4, NOW() + interval '1 second' * $5)
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash, issuing_host_ref, expires_at)
+       VALUES ($1, 'telegram', $2, NULL, $3, $4, $6, NOW() + interval '1 second' * $5)
        ON CONFLICT (medium, code_hash)
          WHERE provider_user_id = '__telegram_provider_event_pending__' AND consumed_at IS NULL
        DO NOTHING
@@ -339,17 +340,19 @@ export async function createTelegramProviderEventChallenge(params: {
         params.targetId,
         codeHash,
         config.telegramProviderEventChallengeTtlSec,
+        target.agentName,
       ]
     )
     const row = result.rows[0] as { id: string; expiresAt: string } | undefined
     if (row) return { challengeId: row.id, expiresAt: row.expiresAt, code, target }
   }
-  throw new Error('challenge_code_unavailable')
+  throw new Error(CHALLENGE_CODE_UNAVAILABLE)
 }
 
 export async function findMatchingTelegramProviderEventChallenge(
   code: string,
-  targetIds: readonly string[]
+  targetIds: readonly string[],
+  callerHostRefs: readonly string[]
 ): Promise<TelegramProviderEventChallengeRow | { error: string }> {
   const result = await pool.query(
     `SELECT c.id, c.user_id AS "userId", u.email AS "userEmail",
@@ -361,10 +364,16 @@ export async function findMatchingTelegramProviderEventChallenge(
         AND c.provider_user_id = $1
         AND c.code_hash = $2
         AND c.provider_channel_id = ANY($3::text[])
+        AND c.issuing_host_ref = ANY($4::text[])
         AND c.created_at > NOW() - interval '1 day'
       ORDER BY (c.consumed_at IS NULL) DESC, c.created_at DESC, c.id DESC
       LIMIT 1`,
-    [TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID, telegramProviderEventCodeHash(code), [...targetIds]]
+    [
+      TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
+      telegramProviderEventCodeHash(code),
+      [...targetIds],
+      [...callerHostRefs],
+    ]
   )
   const row = result.rows[0] as TelegramProviderEventChallengeRow | undefined
   if (!row) return { error: 'challenge_not_found' }

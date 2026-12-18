@@ -455,7 +455,7 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
-| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0169_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Teams links, approval buttons and notifications stop until control-api, channel-reader, workflow-approval-request-reader and mcp-host have all rolled. |
+| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Teams links, approval buttons and notifications stop until control-api, channel-reader, workflow-approval-request-reader and mcp-host have all rolled. |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
 
 #### Snippet runner Node permissions
@@ -1031,8 +1031,9 @@ except guests, bots and deactivated accounts, adds migrations
 `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
 `0165_external_channel_remembered_senders`,
 `0166_workflow_approval_link_code_unique`,
-`0168_workflow_approval_link_code_limits` and
-`0169_workflow_approval_medium_directory_user_id`, and gives each communication
+`0167_communication_channel_thread_participation`,
+`0169_workflow_approval_link_code_limits` and
+`0170_workflow_approval_medium_directory_user_id`, and gives each communication
 channel in a conversation its own agent session. Follow this order.
 
 Before you upgrade:
@@ -1085,8 +1086,9 @@ Roll the images in this order:
    `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
    `0165_external_channel_remembered_senders`,
    `0166_workflow_approval_link_code_unique`,
-   `0168_workflow_approval_link_code_limits` and
-   `0169_workflow_approval_medium_directory_user_id` (see
+   `0167_communication_channel_thread_participation`,
+   `0169_workflow_approval_link_code_limits` and
+   `0170_workflow_approval_medium_directory_user_id` (see
    [Teams directory ids](#teams-directory-ids)) before the new image rolls out.
    control-api runs one replica with the `Recreate` strategy, so the old and the
    new pod never serve at the same time. The old image can still serve the
@@ -1112,20 +1114,23 @@ Roll the images in this order:
    still be sent to the confirmed conversation. They fix both by linking again
    with a code.
 
-   Migration `0168_workflow_approval_link_code_limits` lets one unfinished
-   Telegram verification in Profile hold a six-digit code at a time. It ends
-   every unfinished Telegram verification; no row is deleted, and those users
-   start verification again in Profile. Building its index blocks writes to
-   that table, not reads, until the migration commits. While the old control-api
-   image serves the migrated schema, from the end of the migration Job until
-   the rollout and after a rollback, it can still start and finish Telegram
-   verifications with the codes it issues. A user whose code the other image
-   refuses starts again in Profile. After the upgrade, a Telegram code is
-   confirmed only through a Host
-   that owns the channel of the verification the code names: control-api decides
-   ownership from one read of that channel, made after it finds that
-   verification. A confirmed code then records the Telegram target on the same
-   channel, and that update reads the channel again.
+   Migration `0169_workflow_approval_link_code_limits` records the Host that
+   issued each Telegram verification and lets one unfinished Telegram
+   verification in Profile hold a six-digit code at a time. It ends every
+   unfinished Telegram verification; no row is deleted, and those users start
+   verification again in Profile. Its first statement adds a column, so reads
+   and writes of that table wait from that statement until the migration
+   commits. While the old control-api image serves the migrated schema, from
+   the end of the migration Job until the rollout and after a rollback, it can
+   still start and finish Telegram verifications with the codes it issues. A
+   user whose code the other image refuses starts again in Profile. After the
+   upgrade, a Telegram code is confirmed only through a Host that owned the
+   channel of the verification when the code was issued: control-api finds
+   only the verifications issued by the caller's Hosts, then checks with one
+   read of that channel that the caller still owns it. A code issued before
+   its channel moved to another Host is not found through the new Host; the
+   user starts again in Profile. A confirmed code then records the Telegram
+   target on the same channel, and that update reads the channel again.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
@@ -1246,7 +1251,7 @@ After the deploy:
 ### Teams directory ids
 
 This release links Teams senders by their Microsoft Entra object id. Migration
-`0169_workflow_approval_medium_directory_user_id` adds the nullable column
+`0170_workflow_approval_medium_directory_user_id` adds the nullable column
 `provider_directory_user_id` to `workflow_approval_medium_accounts`, and it
 disables every active Teams row that has no directory id. No row has one before
 the migration, so every active Teams row is disabled. Preferences that point to

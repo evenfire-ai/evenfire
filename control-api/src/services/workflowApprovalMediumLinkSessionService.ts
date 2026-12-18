@@ -19,6 +19,7 @@ const LINK_SESSION_PROVIDER_USER_ID = '__reader_link__'
 const LINK_SESSION_HASH_PREFIX = 'reader-link-sha256'
 const LINK_SESSION_TTL_SECONDS = 2 * 60
 const LINK_SESSION_CODE_ATTEMPTS = 5
+export const LINK_SESSION_CODE_UNAVAILABLE = 'link_session_code_unavailable'
 /** How long after its expiry a Slack or Teams link session row is kept. */
 const LINK_SESSION_RETENTION_HOURS = 24
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -109,7 +110,7 @@ export async function createMediumLinkSession(params: {
     const row = result.rows[0] as { id: string; expiresAt: string } | undefined
     if (row) return { id: row.id, nonce, expiresAt: row.expiresAt, deepLinkUrl: null }
   }
-  throw new Error('link_session_code_unavailable')
+  throw new Error(LINK_SESSION_CODE_UNAVAILABLE)
 }
 
 /** A reader confirm request that passed `parseLinkSessionConfirmRequest`. */

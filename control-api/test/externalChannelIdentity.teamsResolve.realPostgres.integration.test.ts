@@ -798,7 +798,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
 
   describe('rows the previous image wrote without a directory id (B-02)', () => {
     // A legacy row is what the previous image's Teams code confirm writes after
-    // migration 0169 (during the rollout or after a rollback):
+    // migration 0170 (during the rollout or after a rollback):
     // `INSERT INTO workflow_approval_medium_accounts (user_id, medium,
     // provider_user_id, provider_workspace_id, provider_channel_id,
     // communication_channel_ref, verified_at, projected) VALUES (..., NOW(), false)`

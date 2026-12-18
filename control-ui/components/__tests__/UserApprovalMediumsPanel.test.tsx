@@ -69,6 +69,13 @@ function identitiesTable(): HTMLElement {
   return table
 }
 
+/** The approval DM table: the one whose header names the verified identity column. */
+function approvalDmsTable(): HTMLElement {
+  const table = screen.getByRole('columnheader', { name: 'Verified identity' }).closest('table')
+  if (!table) throw new Error('no approval DM table')
+  return table
+}
+
 function actionsLabel(identity: { medium: string; providerWorkspaceId: string }): string {
   return `Actions for ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`
 }
@@ -345,9 +352,17 @@ describe('UserApprovalMediumsPanel list answer', () => {
       banner.compareDocumentPosition(identitiesTable()) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy()
     const table = within(identitiesTable())
-    expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
+    expect(
+      table.getByRole('alert', { name: 'Could not load identities without a conversation.' })
+    ).toHaveTextContent('Could not load identities without a conversation.')
+    expect(table.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
     expect(table.queryByRole('button', { name: /identity in workspace/ })).not.toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
+    const approvalDms = within(approvalDmsTable())
+    expect(
+      approvalDms.getByRole('alert', { name: 'Could not load verified approval DMs.' })
+    ).toHaveTextContent('Could not load verified approval DMs.')
+    expect(approvalDms.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
   })
 })
 
@@ -414,4 +429,39 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       expect(mocks.showToast).not.toHaveBeenCalledWith(successMessage, { tone: 'success' })
     }
   )
+
+  it('keeps the loaded rows visible with the out-of-date banner when the reload fails', async () => {
+    const { container } = renderPanel()
+
+    expect(
+      await screen.findByText('workspace TFIXTURE01 / user UFIXTURE01 / DM DFIXTURE01')
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: accountActions }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    expect(mocks.apiSend).toHaveBeenCalledTimes(1)
+    const banner = await waitFor(() => {
+      const element = container.querySelector('.cu-banner--error')
+      expect(element).toHaveTextContent(
+        'The approval DM was revoked. The list below is out of date:'
+      )
+      return element
+    })
+    expect(banner).toHaveTextContent('list read failed')
+    expect(
+      screen.getByText('workspace TFIXTURE01 / user UFIXTURE01 / DM DFIXTURE01')
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText('Could not load verified approval DMs.')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Could not load identities without a conversation.')
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+    expect(screen.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
+    expect(mocks.showToast).not.toHaveBeenCalledWith('Approval DM revoked.', { tone: 'success' })
+  })
 })

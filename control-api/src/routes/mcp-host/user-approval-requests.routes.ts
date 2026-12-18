@@ -1280,9 +1280,6 @@ export function createUserApprovalRequestsRoutes(
               .json({ ok: false, error: parsed.error })
           }
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
-          if (!isCommunicationChannelRefWellFormed(communicationChannelRef)) {
-            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
-          }
 
           // A code is confirmed only through the Host that owns its channel.
           const owner = await readCommunicationChannelOwner({ gateway, communicationChannelRef })

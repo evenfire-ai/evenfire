@@ -26,6 +26,15 @@ import {
 // - workflowApprovalMediumTelegramAccountService.js
 //   (upsertVerifiedTelegramAccount), which records each account write.
 //
+// The in-memory challenge store carries the Host that issued each code
+// (issuingHostRef), stamped from the channel's hostRef when the code is
+// created; no challenge is created for a deleted channel or one without a
+// hostRef. The model runs the current image only: rows written by a previous
+// image are not modelled. The fake lookup filters rows by issuingHostRef only
+// when the statement text contains the owner predicate
+// `c.issuing_host_ref = ANY($4::text[])`; a statement without it applies no
+// owner filter.
+//
 // Commands: Confirm(caller, targets[(name, body hostRef)], code),
 // MoveChannel(name, host), CreateChallenge(name, code), DeleteChannel(name),
 // ConsumeRow(name, code), RetireRow(name, code) and Settle(n). Every gateway
@@ -38,18 +47,21 @@ import {
 //   channel inside the same confirm;
 // - each written channel's last read hostRef is one of the body hostRefs named
 //   for that channel;
-// - Safety-2: each confirm that did not select a row on a named channel the
-//   caller does not own gives the same answer and writes (the trace without
-//   its `get` lines) when the same commands run in the same order against a
-//   store where the challenges of every channel whose hostRef (at the
-//   confirm's first read of it) is not in its token hostRefs are hidden from
-//   it; a confirm that selected a row on a named channel the caller does not
-//   own answers challenge_not_found;
+// - S2: every channel write and every account write was made by a confirm
+//   whose token hostRefs contain the stored owner (issuingHostRef) of the row
+//   the confirm locked;
+// - S1: each confirm gives the same answer and the same whole trace, `get`
+//   lines included, when the same commands run in the same scheduler order
+//   against a store where, from the lookup of that one confirm only, the rows
+//   whose issuingHostRef is not in its token hostRefs are hidden; every other
+//   statement, every other confirm, issuance, accounts and channel state stay
+//   shared and unfiltered;
 // - Liveness-2: a confirm that answered other than 200 changed no challenge it
 //   did not lock;
 // - Cost-1: per confirm there is no `get` before the lookup, at most one `get`
-//   before the first `mutate`, and a lookup whenever at least one named pair
-//   is a Kubernetes name.
+//   before the first `mutate`, a lookup whenever at least one named pair is a
+//   Kubernetes name, and no `get` when the lookup selected no row; gateway
+//   writes read the channel store without a counted `get`.
 
 const model = vi.hoisted(() => ({
   HOST_A: 'host-tg-a',
@@ -147,16 +159,15 @@ type ConfirmRecord = {
   callerHosts: string[]
   names: string[]
   bodyHosts: Map<string, string[]>
-  startHosts: Map<string, string>
   ops: number
   trace: string[]
-  firstReadIssued: Set<string>
-  firstReads: Map<string, string | null>
   lastRead: Map<string, string | null>
   readsBeforeLookup: number
   lookups: number
   lookupSelected: { name: string } | null
+  lookupHadRowNotSelectedByOwner: boolean
   locked: Set<string>
+  lockedIssuingHostRef: string | null
   written: Set<string>
   writes: ChannelWrite[]
   accountWrites: ChannelWrite[]
@@ -168,9 +179,10 @@ type Challenge = {
   name: string
   codeHash: string
   consumed: boolean
+  issuingHostRef: string | null
 }
 
-type Hide = { confirmId: string; channels: Set<string> }
+type Hide = { confirmId: string; callerHostRefs: string[] }
 
 type World = {
   scheduler: Sched
@@ -250,14 +262,13 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
   world.channels.set('tg-a', channelSpec(HOST_A))
   world.channels.set('tg-a2', channelSpec(HOST_A))
   world.channels.set('tg-b', channelSpec(HOST_B))
-  addChallenge(world, 'tg-a', CODES[0])
-  addChallenge(world, 'tg-b', CODES[1])
+  addChallenge(world, 'tg-a', CODES[0], HOST_A)
+  addChallenge(world, 'tg-b', CODES[1], HOST_B)
 
-  const visible = (record: ConfirmRecord) =>
-    world.challenges.filter(
-      row =>
-        !(world.hide && world.hide.confirmId === record.id && world.hide.channels.has(row.name))
-    )
+  const hiddenFromLookup = (record: ConfirmRecord, row: Challenge) =>
+    world.hide !== null &&
+    world.hide.confirmId === record.id &&
+    (row.issuingHostRef === null || !world.hide.callerHostRefs.includes(row.issuingHostRef))
   const asRow = (row: Challenge) => ({
     id: row.id,
     userId: USER,
@@ -273,13 +284,10 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
       const record = confirmInContext()
       record.trace.push(`get ${plural} ${namespace}/${name}`)
       if (record.lookups === 0) record.readsBeforeLookup += 1
-      const first = !record.firstReadIssued.has(name)
-      record.firstReadIssued.add(name)
       const label = `${record.id}#${record.ops++} get ${name}`
       return scheduler.schedule(Promise.resolve(), label).then(() => {
         const spec = plural === 'communicationchannels' ? world.channels.get(name) : undefined
         const hostRef = spec ? String(spec.hostRef) : null
-        if (first) record.firstReads.set(name, hostRef)
         record.lastRead.set(name, hostRef)
         if (!spec) throw notFound()
         return { metadata: { name, namespace }, spec: structuredClone(spec) }
@@ -318,13 +326,29 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
     if (kind === 'lookup') record.lookups += 1
     const label = `${record.id}#${record.ops++} sql ${kind}`
     return scheduler.schedule(Promise.resolve(), label).then(() => {
-      const rows = visible(record)
       switch (kind) {
         case 'lookup': {
           const codeHash = String(params[1])
           const ids = params[2] as string[]
-          const matches = rows
-            .filter(row => row.codeHash === codeHash && ids.includes(targetIdOf(row.name)))
+          const ownerFilter = text.includes('c.issuing_host_ref = ANY($4::text[])')
+            ? (params[3] as string[])
+            : null
+          const matching = world.challenges.filter(
+            row => row.codeHash === codeHash && ids.includes(targetIdOf(row.name))
+          )
+          record.lookupHadRowNotSelectedByOwner = matching.some(
+            row => row.issuingHostRef === null || !record.callerHosts.includes(row.issuingHostRef)
+          )
+          const matches = matching
+            .filter(row => {
+              if (
+                ownerFilter !== null &&
+                (row.issuingHostRef === null || !ownerFilter.includes(row.issuingHostRef))
+              ) {
+                return false
+              }
+              return !hiddenFromLookup(record, row)
+            })
             .reverse()
           const selected = [
             ...matches.filter(row => !row.consumed),
@@ -335,13 +359,15 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
         }
         case 'challenge_lock': {
           const id = String(params[0])
+          const row = world.challenges.find(candidate => candidate.id === id)
           record.locked.add(id)
-          return result(rows.filter(row => row.id === id).map(asRow))
+          if (row) record.lockedIssuingHostRef = row.issuingHostRef
+          return result(row ? [asRow(row)] : [])
         }
         case 'consume': {
           const id = String(params[0])
           record.written.add(id)
-          for (const row of rows) if (row.id === id) row.consumed = true
+          for (const row of world.challenges) if (row.id === id) row.consumed = true
           return result([])
         }
         case 'account_conflict':
@@ -370,13 +396,19 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
   return world
 }
 
-function addChallenge(world: World, name: string, code: string): void {
+function addChallenge(
+  world: World,
+  name: string,
+  code: string,
+  issuingHostRef: string | null
+): void {
   world.challengeSeq += 1
   world.challenges.push({
     id: `challenge-${world.challengeSeq}`,
     name,
     codeHash: telegramProviderEventCodeHash(code),
     consumed: false,
+    issuingHostRef,
   })
 }
 
@@ -395,18 +427,15 @@ class ConfirmCommand implements fc.AsyncCommand<object, World> {
       callerHosts: [...CALLERS[this.caller]],
       names: [...new Set(this.targets.map(([name]) => name))],
       bodyHosts: new Map(),
-      startHosts: new Map(
-        [...world.channels].map(([name, spec]) => [name, String(spec.hostRef)] as const)
-      ),
       ops: 0,
       trace: [],
-      firstReadIssued: new Set(),
-      firstReads: new Map(),
       lastRead: new Map(),
       readsBeforeLookup: 0,
       lookups: 0,
       lookupSelected: null,
+      lookupHadRowNotSelectedByOwner: false,
       locked: new Set(),
+      lockedIssuingHostRef: null,
       written: new Set(),
       writes: [],
       accountWrites: [],
@@ -473,7 +502,11 @@ class CreateChallengeCommand implements fc.AsyncCommand<object, World> {
   check = () => true
   async run(_model: object, world: World): Promise<void> {
     world.executed.push(this)
-    addChallenge(world, this.name, this.code)
+    const spec = world.channels.get(this.name)
+    if (!spec) return
+    const hostRef = typeof spec.hostRef === 'string' ? spec.hostRef.trim() : ''
+    if (!hostRef) return
+    addChallenge(world, this.name, this.code, hostRef)
   }
   toString = () => `createChallenge(${this.name}, ${this.code})`
 }
@@ -579,29 +612,9 @@ class ReplayScheduler implements Sched {
   }
 }
 
-function callerOwnsChannel(record: ConfirmRecord, name: string): boolean {
-  const hostRef = record.firstReads.has(name)
-    ? record.firstReads.get(name)
-    : record.startHosts.get(name)
-  return !!hostRef && record.callerHosts.includes(hostRef)
-}
-
-function hiddenChannelsFor(record: ConfirmRecord): Set<string> {
-  const hidden = new Set<string>()
-  for (const name of CHANNELS) {
-    if (!callerOwnsChannel(record, name)) hidden.add(name)
-  }
-  return hidden
-}
-
-function selectedRowOnOwnedChannel(record: ConfirmRecord): boolean {
-  if (!record.lookupSelected) return true
-  return callerOwnsChannel(record, record.lookupSelected.name)
-}
-
 function observed(record: ConfirmRecord | undefined): { trace: string[]; response?: string } {
   return {
-    trace: (record?.trace ?? []).filter(line => !line.startsWith('get ')),
+    trace: [...(record?.trace ?? [])],
     response: record?.response,
   }
 }
@@ -613,7 +626,7 @@ async function replayFor(
 ): Promise<{ trace: string[]; response?: string } | string> {
   const world = newWorld(new ReplayScheduler(order), {
     confirmId: record.id,
-    channels: hiddenChannelsFor(record),
+    callerHostRefs: [...record.callerHosts],
   })
   try {
     for (const command of executed) await command.run({}, world)
@@ -649,9 +662,9 @@ const retireArb = fc
   .map(([name, code]) => new RetireRowCommand(name, code))
 
 describe('Telegram code confirm model', () => {
-  it('writes a channel or an account only through a token whose hostRefs contain the channel hostRef, and answers the same with the challenges it cannot reach hidden', async () => {
-    // Witnesses that the runs reached the writes.
-    const seen = { answered200: 0, mutateCalls: 0 }
+  it('writes a channel or an account only through a token whose hostRefs contain the channel hostRef, finds only codes its Hosts issued, and gives the same answer and trace with codes issued by other Hosts hidden from its lookup', async () => {
+    // Witnesses that the runs reached the writes and the owner filter.
+    const seen = { answered200: 0, mutateCalls: 0, confirmsWithRowNotSelectedByOwner: 0 }
     await fc.assert(
       fc.asyncProperty(
         fc.scheduler(),
@@ -701,6 +714,20 @@ describe('Telegram code confirm model', () => {
                 channel: write.name,
                 bodyHostsIncludeLastRead: true,
               })
+              // S2.
+              expect({
+                confirm: record.id,
+                channel: write.name,
+                lockedIssuingHostRef: record.lockedIssuingHostRef,
+                lockedOwnerInTokenHostRefs:
+                  record.lockedIssuingHostRef !== null &&
+                  record.callerHosts.includes(record.lockedIssuingHostRef),
+              }).toEqual({
+                confirm: record.id,
+                channel: write.name,
+                lockedIssuingHostRef: record.lockedIssuingHostRef,
+                lockedOwnerInTokenHostRefs: true,
+              })
             }
             // Liveness-2.
             if (record.response !== '200') {
@@ -723,18 +750,17 @@ describe('Telegram code confirm model', () => {
               name => telegramApprovalTargetIdOrNull(NS, name) !== null
             )
             expect(record.lookups).toBe(hasNamedKubernetesPair ? 1 : 0)
+            if (record.lookupSelected === null) {
+              expect({
+                confirm: record.id,
+                getLines: record.trace.filter(line => line.startsWith('get ')),
+              }).toEqual({ confirm: record.id, getLines: [] })
+            }
           }
 
-          // Safety-2.
+          // S1.
           const order = scheduler.report().map(task => String(task.label))
           for (const record of world.confirms.values()) {
-            if (!selectedRowOnOwnedChannel(record)) {
-              expect({ confirm: record.id, response: record.response }).toEqual({
-                confirm: record.id,
-                response: 'challenge_not_found',
-              })
-              continue
-            }
             const replayed = await replayFor(world.executed, order, record)
             expect({ confirm: record.id, observed: replayed }).toEqual({
               confirm: record.id,
@@ -744,11 +770,15 @@ describe('Telegram code confirm model', () => {
 
           seen.answered200 += [...world.confirms.values()].filter(r => r.response === '200').length
           seen.mutateCalls += world.mutateCalls
+          seen.confirmsWithRowNotSelectedByOwner += [...world.confirms.values()].filter(
+            r => r.lookupHadRowNotSelectedByOwner
+          ).length
         }
       ),
       { numRuns: 200 }
     )
     expect(seen.answered200).toBeGreaterThan(0)
     expect(seen.mutateCalls).toBeGreaterThan(0)
+    expect(seen.confirmsWithRowNotSelectedByOwner).toBeGreaterThan(0)
   })
 })

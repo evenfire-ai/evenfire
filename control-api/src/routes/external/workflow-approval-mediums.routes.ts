@@ -15,7 +15,10 @@ import {
   confirmMediumChallenge,
   createMediumChallenge,
 } from '../../services/workflowApprovalMediumIdentityService.js'
-import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
+import {
+  LINK_SESSION_CODE_UNAVAILABLE,
+  createMediumLinkSession,
+} from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
   preferVerifiedMediumAccount,
@@ -37,6 +40,7 @@ import {
   isTelegramProviderEventChallengeForUser,
 } from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
+  CHALLENGE_CODE_UNAVAILABLE,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
 } from '../../services/workflowApprovalMediumTelegramVerificationService.js'
@@ -167,8 +171,8 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           }
           // Every code drawn was held by another unfinished challenge. The same request sent
           // again draws new codes, so this is a temporary condition, not a client error.
-          if (err instanceof Error && err.message === 'challenge_code_unavailable') {
-            return res.status(503).json({ error: 'challenge_code_unavailable' })
+          if (err instanceof Error && err.message === CHALLENGE_CODE_UNAVAILABLE) {
+            return res.status(503).json({ error: CHALLENGE_CODE_UNAVAILABLE })
           }
           next(err)
         }
@@ -257,8 +261,8 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           }
           // Every code drawn was held by another unconsumed session. The same request sent again
           // draws new codes, so this is a temporary condition, not a client error.
-          if (err instanceof Error && err.message === 'link_session_code_unavailable') {
-            return res.status(503).json({ error: err.message })
+          if (err instanceof Error && err.message === LINK_SESSION_CODE_UNAVAILABLE) {
+            return res.status(503).json({ error: LINK_SESSION_CODE_UNAVAILABLE })
           }
           next(err)
         }

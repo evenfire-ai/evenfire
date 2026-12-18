@@ -45,15 +45,15 @@ function quoteIdent(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
-const migration0169 = () => {
+const migration0170 = () => {
   const migration = CONTROL_API_MIGRATIONS.find(
     candidate => candidate.version === WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION
   )
-  if (!migration) throw new Error('0169 is not registered')
+  if (!migration) throw new Error('0170 is not registered')
   return migration
 }
 
-describeRealPostgres('0169 Teams directory user id migration on real PostgreSQL', () => {
+describeRealPostgres('0170 Teams directory user id migration on real PostgreSQL', () => {
   let adminPool: Pool
   const pools: Pool[] = []
   const databases: string[] = []
@@ -72,12 +72,12 @@ describeRealPostgres('0169 Teams directory user id migration on real PostgreSQL'
     await initDb({ connect: () => pool.connect() })
   }
 
-  // A database as it stands before 0169 ran: initDb runs every migration with
-  // 0169's body replaced by nothing, then its receipt is removed so the next
+  // A database as it stands before 0170 ran: initDb runs every migration with
+  // 0170's body replaced by nothing, then its receipt is removed so the next
   // initDb applies the real body.
-  async function databaseWithout0169(prefix: string): Promise<Pool> {
+  async function databaseWithout0170(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
-    const migration = migration0169()
+    const migration = migration0170()
     const realApply = migration.apply
     migration.apply = async () => {}
     try {
@@ -229,7 +229,7 @@ describeRealPostgres('0169 Teams directory user id migration on real PostgreSQL'
   })
 
   it('adds provider_directory_user_id and moves Slack and Teams into the per-channel active account index', async () => {
-    const pool = await createDatabase('mig0169_fresh')
+    const pool = await createDatabase('mig0170_fresh')
     await runInitDb(pool)
 
     const receipt = await pool.query<{ count: string }>(
@@ -310,7 +310,7 @@ describeRealPostgres('0169 Teams directory user id migration on real PostgreSQL'
   }, 120_000)
 
   it('disables active Teams rows without a directory user id, clears their preferences, logs counts, and a second run changes nothing', async () => {
-    const pool = await databaseWithout0169('mig0169_upgrade')
+    const pool = await databaseWithout0170('mig0170_upgrade')
 
     const columnBefore = await pool.query<{ count: string }>(
       `SELECT COUNT(*)::text AS count
@@ -512,7 +512,7 @@ describeRealPostgres('0169 Teams directory user id migration on real PostgreSQL'
   }, 120_000)
 
   it('keeps two active Teams rows for two channel refs in one conversation', async () => {
-    const pool = await createDatabase('mig0169_two_refs')
+    const pool = await createDatabase('mig0170_two_refs')
     await runInitDb(pool)
     const userId = await insertUser(pool)
     const objectId = randomUUID()

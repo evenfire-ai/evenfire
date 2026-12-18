@@ -72,11 +72,11 @@ const migration0165 = () => {
   return migration
 }
 
-const migration0169 = () => {
+const migration0170 = () => {
   const migration = CONTROL_API_MIGRATIONS.find(
     candidate => candidate.version === WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION
   )
-  if (!migration) throw new Error('0169 is not registered')
+  if (!migration) throw new Error('0170 is not registered')
   return migration
 }
 
@@ -121,16 +121,16 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
     return pool
   }
 
-  // The schema 0162 leaves, plus the link-code indexes of 0166 and 0168, which
+  // The schema 0162 leaves, plus the link-code indexes of 0166 and 0169, which
   // need none of the skipped versions. 0165 alters a table 0163 creates, so it
-  // is skipped too. 0169 runs after 0163 and rebuilds the indexes 0163 creates,
+  // is skipped too. 0170 runs after 0163 and rebuilds the indexes 0163 creates,
   // so it is skipped too.
   async function databaseAt0162(prefix: string): Promise<Pool> {
     const pool = await databaseWithout(prefix, [
       migration0163(),
       migration0164(),
       migration0165(),
-      migration0169(),
+      migration0170(),
     ])
     const state = await schemaState(pool)
     expect(state).toEqual({
@@ -825,7 +825,7 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
         continue
       expect(row.disabled_at).toEqual(before.get(id)!.disabled_at)
     }
-    // 0169 runs after 0163 on this upgraded database and disables the active
+    // 0170 runs after 0163 on this upgraded database and disables the active
     // Teams rows that hold no directory object id; an already disabled row
     // keeps its state.
     expect(after.get(teamsNullRef)!.disabled_at).not.toBeNull()
@@ -907,7 +907,7 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
       code: '23505',
       constraint: 'idx_wama_active_provider_channel_identity',
     })
-    // 0169 moves Teams to the per-channel key: another ref in the same
+    // 0170 moves Teams to the per-channel key: another ref in the same
     // conversation is accepted, and a row repeating the first ref conflicts.
     await insertAccount(pool, {
       userId: user,

@@ -154,7 +154,7 @@ describe('createMcpOauthResumeBuffer', () => {
     resumeConnect(store, 'agent-x', 'chat-1', 'task-1', 'req-1') // real transition
 
     // The SECOND sibling on the SAME server surfaces in a LATER dispatch/drain —
-    // exactly how seedSessionSnapshots emits (one session per notify). A helper
+    // exactly how seedCatalogSnapshots emits (one session per notify). A helper
     // that removed the entry on the first match would have dropped it here and
     // this sibling would NEVER resume (this is the R3-M1 review Should-fix).
     suspendConnect(store, 'agent-x', 'chat-2', 'task-2', 'req-2', 'monday')

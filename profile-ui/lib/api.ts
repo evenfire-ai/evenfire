@@ -264,6 +264,19 @@ export async function apiSend(
         'Invitations are unavailable — member registration is misconfigured. Check the server logs for details.'
       )
     }
+    // A 503 with either code means no verification code could be created for
+    // this request, so the same action can be sent again.
+    if (
+      res.status === 503 &&
+      (publicError.code === 'challenge_code_unavailable' ||
+        publicError.code === 'link_session_code_unavailable')
+    ) {
+      throw new ProfileApiError(
+        res.status,
+        publicError.code,
+        'A verification code could not be created right now. Try again in a moment.'
+      )
+    }
     throw new ProfileApiError(
       res.status,
       publicError.code ?? null,

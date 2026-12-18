@@ -623,6 +623,39 @@ describe('TelegramVerificationPanel accounts refresh after the connection dialog
     vi.clearAllMocks()
   })
 
+  const refreshAccount: WorkflowApprovalMediumAccount = {
+    id: 'account-refresh-1',
+    userId: 'user-1',
+    medium: 'telegram',
+    providerUserId: 'provider-user',
+    providerWorkspaceId: null,
+    providerChannelId: 'chat-1',
+    providerChannelType: 'supergroup',
+    providerChannelTitle: 'Ops chat',
+    displayName: 'Operations approvals',
+    targets: [target],
+  }
+
+  function panelWithAccounts(
+    accountsForPanel: WorkflowApprovalMediumAccount[],
+    onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>,
+    count: number
+  ) {
+    return (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={accountsForPanel}
+          disabled={false}
+          medium="telegram"
+          onAccountsRefresh={onAccountsRefresh}
+          onRemoveAccount={() => undefined}
+          targets={[target]}
+          connectRequestCount={count}
+        />
+      </ToastProvider>
+    )
+  }
+
   function panel(onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>, count: number) {
     return (
       <ToastProvider>
@@ -672,6 +705,59 @@ describe('TelegramVerificationPanel accounts refresh after the connection dialog
 
     expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
     expect(container.querySelector('.message--error')).toBeNull()
+  })
+
+  it('clears the close-time refresh error when a new accounts array arrives', async () => {
+    const onAccountsRefresh = vi.fn().mockRejectedValue(new Error('accounts refresh failed'))
+    const updatedAccount = { ...refreshAccount, displayName: 'Updated operations approvals' }
+    const { container, rerender } = render(
+      panelWithAccounts([refreshAccount], onAccountsRefresh, 0)
+    )
+
+    rerender(panelWithAccounts([refreshAccount], onAccountsRefresh, 1))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Telegram channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    await waitFor(() =>
+      expect(container.querySelector('.message--error')).toHaveTextContent(
+        'accounts refresh failed'
+      )
+    )
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+
+    rerender(panelWithAccounts([updatedAccount], onAccountsRefresh, 1))
+
+    expect(screen.getByRole('cell', { name: 'Updated operations approvals' })).toBeInTheDocument()
+    await waitFor(() => expect(container.querySelector('.message--error')).toBeNull())
+  })
+
+  it('keeps a start-connection error after a new accounts array arrives', async () => {
+    mocks.createChallenge.mockRejectedValue(new Error('verification start failed'))
+    const onAccountsRefresh = vi.fn().mockResolvedValue([])
+    const updatedAccount = { ...refreshAccount, displayName: 'Updated operations approvals' }
+    const { container, rerender } = render(panelWithAccounts([], onAccountsRefresh, 0))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Ops chat' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Connect' }))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Telegram channel' })
+    await waitFor(() =>
+      expect(within(dialog).getByText('verification start failed')).toBeInTheDocument()
+    )
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(onAccountsRefresh).toHaveBeenCalledTimes(1))
+    expect(container.querySelector('.message--error')).toHaveTextContent(
+      'verification start failed'
+    )
+
+    rerender(panelWithAccounts([updatedAccount], onAccountsRefresh, 0))
+
+    expect(screen.getByRole('cell', { name: 'Updated operations approvals' })).toBeInTheDocument()
+    expect(container.querySelector('.message--error')).toHaveTextContent(
+      'verification start failed'
+    )
   })
 })
 

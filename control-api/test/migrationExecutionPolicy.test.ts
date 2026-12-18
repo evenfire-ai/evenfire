@@ -244,8 +244,9 @@ describe('D34 migration execution policy', () => {
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
       '0167_communication_channel_thread_participation',
-      '0168_workflow_approval_link_code_limits',
-      '0169_workflow_approval_medium_directory_user_id',
+      '0168_session_catalog',
+      '0169_workflow_approval_link_code_limits',
+      '0170_workflow_approval_medium_directory_user_id',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -591,7 +592,7 @@ describe('D34 PR1 migration runner', () => {
 
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
-    // 0153-0154, 0157 to 0169_workflow_approval_medium_directory_user_id); a
+    // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id); a
     // version with it commits its schema, each validation and its receipt
     // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
     const transactions = 29 + 6 + 3 + 3 + 4
@@ -902,10 +903,12 @@ describe('D34 PR1 migration runner', () => {
       // 0165's ALTER TABLE needs an exclusive lock on users, which every sign-in
       // reads and updates.
       ['0165_external_channel_remembered_senders', 2],
-      // 0169's ALTER TABLE and preference clear need exclusive locks on
+      // 0168's foreign keys to users need the same lock as the OIDC ones.
+      ['0168_session_catalog', 2],
+      // 0170's ALTER TABLE and preference clear need exclusive locks on
       // workflow_approval_medium_accounts and user_notification_preferences,
       // which the channel claim poll reads.
-      ['0169_workflow_approval_medium_directory_user_id', 2],
+      ['0170_workflow_approval_medium_directory_user_id', 2],
     ])
   })
 
@@ -1209,8 +1212,9 @@ describe('PR1 earlier-head guard', () => {
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
       '0167_communication_channel_thread_participation',
-      '0168_workflow_approval_link_code_limits',
-      '0169_workflow_approval_medium_directory_user_id',
+      '0168_session_catalog',
+      '0169_workflow_approval_link_code_limits',
+      '0170_workflow_approval_medium_directory_user_id',
     ])
   })
 })
