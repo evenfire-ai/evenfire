@@ -72,7 +72,7 @@ export function sendSlackAppCheckRefusal(
   namespace: string,
   verdict: SlackAppPerChannelVerdict
 ): boolean {
-  if (verdict.kind === 'notChecked' || verdict.kind === 'unique') return false
+  if (verdict.kind === 'unique') return false
   if (verdict.kind === 'shared') {
     const names = verdict.conflictingChannels
       .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
@@ -190,12 +190,15 @@ export function registerCommunicationChannelCredentialsRoutes(
           return
         }
       }
-      const slackAppVerdict = await checkSlackAppPerChannel(
-        gateway,
-        { namespace: ns, name, spec: storedSpec ?? {} },
-        { source: 'request', value: data['slack-bot-token'] ?? null }
-      )
-      if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      const botToken = data['slack-bot-token']
+      if (botToken !== undefined) {
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name },
+          botToken
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      }
       if (existingSecretName) {
         await gateway.mergeSecret({
           name: existingSecretName,

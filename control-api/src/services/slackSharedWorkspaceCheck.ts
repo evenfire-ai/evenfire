@@ -315,11 +315,6 @@ async function appOfToken(botToken: string): Promise<TokenApp> {
 }
 
 export type SlackAppPerChannelVerdict =
-  /**
-   * The saved channel is not a Slack channel, it has no bot token, or this is
-   * a spec PUT of a channel that was already a Slack channel.
-   */
-  | { kind: 'notChecked' }
   | { kind: 'unique' }
   /** Other Slack channels (`<namespace>/<name>`) whose token is the same app. */
   | { kind: 'shared'; conflictingChannels: string[] }
@@ -327,17 +322,6 @@ export type SlackAppPerChannelVerdict =
   | { kind: 'ownTokenRejected'; providerError: string }
   /** Slack gave no verdict on the saved channel's token or another channel's. */
   | { kind: 'slackUnavailable' }
-
-/**
- * Where the save check finds the saved channel's bot token: the request's
- * credentials on a create or a credentials PUT, or the Secret the resulting
- * spec names on a spec PUT (read only for a Slack channel). `previousSpec` on a
- * spec PUT is the stored spec the PUT replaces: when it was a Slack channel
- * too, the PUT cannot change the stored token and the check is skipped.
- */
-export type SavedSlackBotToken =
-  | { source: 'request'; value: string | null }
-  | { source: 'storedSecret'; previousSpec: Record<string, unknown> }
 
 /**
  * One Slack app per External channel, checked before a create with
@@ -357,18 +341,9 @@ export type SavedSlackBotToken =
  */
 export async function checkSlackAppPerChannel(
   gateway: K8sGateway,
-  saved: { namespace: string; name: string; spec: Record<string, unknown> },
-  savedToken: SavedSlackBotToken
+  saved: { namespace: string; name: string },
+  botToken: string
 ): Promise<SlackAppPerChannelVerdict> {
-  if (!isSlackChannel(saved.spec)) return { kind: 'notChecked' }
-  if (savedToken.source === 'storedSecret' && isSlackChannel(savedToken.previousSpec)) {
-    return { kind: 'notChecked' }
-  }
-  const botToken =
-    savedToken.source === 'request'
-      ? savedToken.value
-      : await readSlackBotToken(gateway, credentialsSecretRefName(saved.spec), saved.namespace)
-  if (!botToken) return { kind: 'notChecked' }
   const savedRef = `${saved.namespace}/${saved.name}`
 
   const own = await appOfToken(botToken)
