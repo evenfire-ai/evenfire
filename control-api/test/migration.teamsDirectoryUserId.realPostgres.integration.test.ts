@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { Pool, type PoolClient } from 'pg'
+import { Pool } from 'pg'
 import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
 import {
   WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
@@ -537,88 +537,5 @@ describeRealPostgres('0169 Teams directory user id migration on real PostgreSQL'
     )
     expect(active.rows).toEqual([{ count: '2' }])
     expect(await sqlStateOf(insertAccount(pool, { ...shared, ref: firstRef }))).toBe('23505')
-  }, 120_000)
-
-  it('R55: a projected Teams row is skipped by the previous image row with NULL object id, and a repair lets a new code link succeed', async () => {
-    const pool = await createDatabase('mig0169_r55')
-    await runInitDb(pool)
-    const userId = await insertUser(pool)
-    const objectId = randomUUID()
-    const shared = {
-      userId,
-      medium: 'teams' as const,
-      providerUserId: `sender-${randomUUID()}`,
-      workspace: `fixture-tenant-${randomUUID()}`,
-      channel: `19:fixture-${randomUUID()}@thread.tacv2`,
-      ref: `channels/fixture-r55-${randomUUID()}`,
-    }
-    const previousImageRow = await insertAccount(pool, shared)
-    const client: PoolClient = await pool.connect()
-    try {
-      await client.query('BEGIN')
-      const projected = await client.query(
-        `INSERT INTO workflow_approval_medium_accounts
-           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
-            communication_channel_ref, provider_directory_user_id, verified_at, projected)
-         VALUES ($1, 'teams', $2, $3, $4, $5, $6, now(), true)
-         ON CONFLICT DO NOTHING`,
-        [userId, shared.providerUserId, shared.workspace, shared.channel, shared.ref, objectId]
-      )
-      expect(projected.rowCount).toBe(0)
-      const reselect = await client.query(
-        `SELECT id
-           FROM workflow_approval_medium_accounts
-          WHERE medium = 'teams'
-            AND provider_directory_user_id = $1
-            AND provider_workspace_id = $2
-            AND provider_channel_id = $3
-            AND communication_channel_ref = $4
-            AND disabled_at IS NULL`,
-        [objectId, shared.workspace, shared.channel, shared.ref]
-      )
-      expect(reselect.rowCount).toBe(0)
-      await client.query('ROLLBACK')
-    } finally {
-      client.release()
-    }
-
-    expect((await accountRows(pool)).map(row => row.id)).toEqual([previousImageRow])
-    expect((await accountRows(pool))[0]).toMatchObject({
-      provider_directory_user_id: null,
-      disabled_at: null,
-    })
-
-    const repaired = await pool.query(
-      `UPDATE workflow_approval_medium_accounts
-          SET provider_directory_user_id = $2, projected = true, updated_at = now()
-        WHERE id = $1
-          AND medium = 'teams'
-          AND provider_directory_user_id IS NULL
-        RETURNING id`,
-      [previousImageRow, objectId]
-    )
-    expect(repaired.rowCount).toBe(1)
-
-    const retry = await pool.query(
-      `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
-          communication_channel_ref, provider_directory_user_id, verified_at, projected)
-       VALUES ($1, 'teams', $2, $3, $4, $5, $6, now(), true)
-       ON CONFLICT DO NOTHING`,
-      [userId, shared.providerUserId, shared.workspace, shared.channel, shared.ref, objectId]
-    )
-    expect(retry.rowCount).toBe(0)
-    const found = await pool.query<{ id: string }>(
-      `SELECT id
-         FROM workflow_approval_medium_accounts
-        WHERE medium = 'teams'
-          AND provider_directory_user_id = $1
-          AND provider_workspace_id = $2
-          AND provider_channel_id = $3
-          AND communication_channel_ref = $4
-          AND disabled_at IS NULL`,
-      [objectId, shared.workspace, shared.channel, shared.ref]
-    )
-    expect(found.rows).toEqual([{ id: previousImageRow }])
   }, 120_000)
 })

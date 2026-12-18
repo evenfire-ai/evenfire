@@ -857,6 +857,45 @@ async function insertProjectedAccountRow(
           providerDirectoryUserId: params.key.providerAccountId,
         })
       : null
+  if (adapter.accountRowKey.column === 'provider_directory_user_id') {
+    // Migration 0169 disables every active Teams row without a directory id,
+    // because the directory-id readers cannot match it. The previous image
+    // keeps writing such rows after the migration (during the rollout and
+    // after a rollback), and 0169 never runs again. Such a row holds the
+    // unique key of the insert below while staying invisible to those readers,
+    // so it is disabled here the same way, with its preferences cleared. Only
+    // the one row of this insert's key is touched, and never a row that has a
+    // directory id.
+    const disabled = await db.query(
+      `UPDATE workflow_approval_medium_accounts
+          SET disabled_at = now(), updated_at = now()
+        WHERE medium = $1 AND provider_user_id = $2
+          AND COALESCE(provider_workspace_id, '') = COALESCE($3, '')
+          AND COALESCE(provider_channel_id, '') = COALESCE($4, '')
+          AND COALESCE(communication_channel_ref, '') = COALESCE($5, '')
+          AND disabled_at IS NULL
+          AND provider_directory_user_id IS NULL
+        RETURNING id`,
+      [
+        adapter.medium,
+        params.providerUserId,
+        params.key.providerScopeId,
+        params.providerChannelId,
+        params.communicationChannelRef,
+      ]
+    )
+    const ids = (disabled.rows as Array<{ id: string }>).map(row => row.id)
+    await clearPreferredAccounts(db, ids)
+    if (ids.length > 0) {
+      log.warn(
+        {
+          communicationChannelRef: params.communicationChannelRef,
+          disabledTeamsAccounts: ids.length,
+        },
+        'Teams account rows without a directory user id disabled'
+      )
+    }
+  }
   await db.query(
     `INSERT INTO workflow_approval_medium_accounts
        (user_id, medium, provider_user_id, provider_directory_user_id, provider_workspace_id,
