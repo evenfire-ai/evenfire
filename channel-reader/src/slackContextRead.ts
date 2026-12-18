@@ -29,6 +29,17 @@ export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
  */
 export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
 
+/** Page size of a thread read (`conversations.replies`). */
+export const SLACK_CONTEXT_REPLIES_PAGE_LIMIT = 1000
+
+/**
+ * Most `conversations.replies` pages one thread read requests. A thread that
+ * still has a cursor after the last of them fails the read as
+ * `thread_too_long`: replies come oldest first, so a partial read would hold
+ * the oldest replies, not the ones near the mention.
+ */
+export const SLACK_CONTEXT_THREAD_MAX_PAGES = 10
+
 export const SLACK_CONTEXT_READ_FAILURE_REASONS = [
   'rate_limited',
   'missing_scope',
@@ -37,6 +48,7 @@ export const SLACK_CONTEXT_READ_FAILURE_REASONS = [
   'slack_unavailable',
   'sender_check_unavailable',
   'host_upgrading',
+  'thread_too_long',
 ] as const
 export type SlackContextReadFailureReason = (typeof SLACK_CONTEXT_READ_FAILURE_REASONS)[number]
 
@@ -145,8 +157,17 @@ export function slackContextReadFailureReason(err: unknown): SlackContextReadFai
   }
 }
 
-/** The M-11 reply: fixed English (D3), sent once per failed read. */
+/**
+ * The M-11 reply: fixed English (D3), sent once per failed read. A thread
+ * over the page cap gets its own text: mentioning again would fail the same way.
+ */
 export function slackContextFailureReplyText(reason: SlackContextReadFailureReason): string {
+  if (reason === 'thread_too_long') {
+    const replies = (
+      SLACK_CONTEXT_REPLIES_PAGE_LIMIT * SLACK_CONTEXT_THREAD_MAX_PAGES
+    ).toLocaleString('en-US')
+    return `This thread has more than ${replies} replies, more than I can read. Mention me in a new thread or in the channel.`
+  }
   return `I could not read this conversation (${reason}). Mention me again.`
 }
 
@@ -162,7 +183,7 @@ export interface SlackContextWindow {
 
 /**
  * The rolling window of a thread read. `conversations.replies` is paged to its
- * end, oldest first; the window keeps the root (the message whose `ts` is the
+ * end (at most `SLACK_CONTEXT_THREAD_MAX_PAGES` pages), oldest first; the window keeps the root (the message whose `ts` is the
  * inbound thread ts) once, outside the count, and the newest `maxMessages`
  * other replies. The triggering message is skipped, and a message whose `ts`
  * the window already holds is dropped on whichever page it comes back (R72).
@@ -426,7 +447,10 @@ export interface SlackContextReadInput {
 }
 
 export interface SlackContextReadSources {
-  /** Pages `conversations.replies` to its end, handing every page to `onPage`. */
+  /**
+   * Pages `conversations.replies` to its end, at most
+   * `SLACK_CONTEXT_THREAD_MAX_PAGES` pages, handing every page to `onPage`.
+   */
   readThread?: (
     channelId: string,
     threadTs: string,

@@ -629,6 +629,82 @@ describe('slackContextRead', () => {
     )
   })
 
+  /**
+   * A replies stub that serves `pages` pages of 1000 replies, each but the
+   * last with a cursor (`pages` Infinity: always a cursor). It throws on call
+   * 12, so a read with no page cap ends instead of looping.
+   */
+  function serveLongThread(replies: ReturnType<typeof vi.fn>, pages: number): void {
+    let calls = 0
+    replies.mockImplementation(async () => {
+      calls += 1
+      if (calls === 12) throw new Error('replies stub: call 12 means the page cap did not hold')
+      const first = (calls - 1) * 1000 + 1
+      const messages = Array.from({ length: 1000 }, (_, index) =>
+        msg(first + index, MEMBER_IDS[(first + index) % 3])
+      )
+      return {
+        ok: true,
+        messages:
+          calls === 1
+            ? [{ ts: ROOT_TS, user: MEMBER_IDS[0], text: 'root' }, ...messages]
+            : messages,
+        ...(calls < pages ? { response_metadata: { next_cursor: `page-${calls + 1}` } } : {}),
+      }
+    })
+  }
+
+  it('a thread longer than 10 pages of 1000 fails as thread_too_long after 10 calls (Z-M5)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveLongThread(readClient.conversations.replies, Infinity)
+    const { contextSenders } = classifier()
+
+    const result = await readSlackContext(input({ messageTs: ts(20_000) }), {
+      readThread: adapter.readThread.bind(adapter),
+      contextSenders,
+    })
+
+    expect(result).toMatchObject({ ok: false, reason: 'thread_too_long' })
+    // Witness and cost bound: exactly 10 pages were requested, each of 1000.
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(10)
+    for (const [args] of readClient.conversations.replies.mock.calls) {
+      expect(args).toMatchObject({ channel: CHANNEL_ID, ts: ROOT_TS, limit: 1000 })
+    }
+    expect(contextSenders).not.toHaveBeenCalled()
+  })
+
+  it('a thread of exactly 10 pages is read: 10 calls and the newest N replies (Z-M5)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveLongThread(readClient.conversations.replies, 10)
+    const { contextSenders } = classifier()
+
+    const body = await readOk(input({ messageTs: ts(20_000) }), {
+      readThread: adapter.readThread.bind(adapter),
+      contextSenders,
+    })
+
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(10)
+    for (const [args] of readClient.conversations.replies.mock.calls) {
+      expect(args).toMatchObject({ limit: 1000 })
+    }
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    const replies = body.messages.filter(message => !message.root)
+    expect(body.messages[0]).toMatchObject({ ts: ROOT_TS, root: true })
+    expect(replies).toHaveLength(1000)
+    expect(replies[0]!.ts).toBe(ts(9_001))
+    expect(replies.at(-1)!.ts).toBe(ts(10_000))
+    expect(body.omittedEarlier).toBe(9_000)
+  })
+
+  it('thread_too_long has its own reply text; the other reasons keep theirs (Z-M5)', () => {
+    expect(slackContextFailureReplyText('thread_too_long')).toBe(
+      'This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel.'
+    )
+    expect(slackContextFailureReplyText('rate_limited')).toBe(
+      'I could not read this conversation (rate_limited). Mention me again.'
+    )
+  })
+
   it('a page that fails after an earlier page succeeded fails the whole read (R16)', async () => {
     const { adapter, readClient } = await connectedAdapter()
     readClient.conversations.replies
