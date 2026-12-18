@@ -233,6 +233,11 @@ incremental_classify_path() {
       incremental_add_target control-api control-plane control-api
       incremental_add_target control-ui control-plane control-ui
       ;;
+    packages/session-catalog-contract/*)
+      # Only the control-api Dockerfile COPYs this package (catalog ingest and
+      # wire validation), so a package-only change rebuilds exactly that image.
+      incremental_add_target control-api control-plane control-api
+      ;;
     profile-ui/*) incremental_add_target profile-ui profiles profile-ui ;;
     webhook-proxy/*) incremental_add_target webhook-proxy webhook-ingress webhook-proxy ;;
     codex-llm-proxy/*) incremental_add_target codex-llm-proxy control-plane codex-llm-proxy ;;

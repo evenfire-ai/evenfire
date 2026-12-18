@@ -75,6 +75,11 @@ const GFS_UPLOAD_PART_PATH =
 // envelopes (35 MiB), after the cheap limiter and JWT.
 // The global 150mb parser must not buffer an unauthenticated body.
 const LLM_AUTHORIZE_PATH = /^\/api\/v1\/mcp-host\/llm\/provider-attempts\/authorize\/?$/i
+// Session catalog ingest batches and rebuild phases parse their own JSON with
+// a 256 KiB cap before the JWT; the global 150mb parser must not buffer the
+// unauthenticated body first.
+const SESSION_CATALOG_EVENTS_PATH = /^\/api\/v1\/mcp-host\/session-catalog\/events\/?$/i
+const SESSION_CATALOG_REBUILD_PATH = /^\/api\/v1\/mcp-host\/session-catalog\/rebuild\/?$/i
 
 // nginx selects the authorize location on the percent-decoded, dot-resolved,
 // slash-collapsed URI. Apply the same canonicalization here, so an alias that
@@ -135,7 +140,11 @@ export function createApp(gateway: K8sGateway) {
         res.status(400).json({ error: 'invalid_request' })
         return
       }
-      if (LLM_AUTHORIZE_PATH.test(canonicalPath)) {
+      if (
+        LLM_AUTHORIZE_PATH.test(canonicalPath) ||
+        SESSION_CATALOG_EVENTS_PATH.test(canonicalPath) ||
+        SESSION_CATALOG_REBUILD_PATH.test(canonicalPath)
+      ) {
         next()
         return
       }
