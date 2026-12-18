@@ -593,7 +593,6 @@ class ReconcileCmd implements fc.AsyncCommand<Model, Real> {
         medium: 'telegram',
         workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity(this.idx)) ?? null,
         providerUserId: SENDERS[this.idx].sender,
-        providerDirectoryUserId: null,
         channelScope: null,
         liveLinkedUserId,
       })

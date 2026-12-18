@@ -683,7 +683,6 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         medium: 'slack',
         workspaceOrTargetKey: 'T_WS_1',
         providerUserId: 'U_82',
-        providerDirectoryUserId: null,
         channelScope: null,
         liveLinkedUserId: 'linked-user-b',
       })
@@ -841,7 +840,6 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         medium: 'slack',
         workspaceOrTargetKey: 'T_WS_1',
         providerUserId: 'U_88B',
-        providerDirectoryUserId: null,
         channelScope: null,
         liveLinkedUserId: 'linked-user-b',
       })
@@ -1323,7 +1321,6 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         medium: 'slack',
         workspaceOrTargetKey: 'T_WS_1',
         providerUserId: 'U_BR11_ABORT',
-        providerDirectoryUserId: null,
         channelScope: null,
         liveLinkedUserId: 'linked-user-d',
       })

@@ -208,10 +208,8 @@ import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
   type ChannelIdentityScopedRecord,
-  allowlistProviderIdentity,
   classifyAuthorizationFailureDetailed,
   communicationChannelRefForIdentity,
-  directoryUserKeyForIdentity,
   isExternalChannelType,
   logResolveFailure,
   workspaceOrTargetKeyForIdentity,
@@ -631,7 +629,6 @@ export class TaskExecutor {
         identity?.medium ?? (isExternalChannelType(msg?.channelType) ? msg?.channelType : null),
       workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity) ?? null,
       providerUserId: identity?.providerUserId ?? msg?.sender ?? null,
-      providerDirectoryUserId: directoryUserKeyForIdentity(allowlistProviderIdentity(identity)),
       providerChannelId: identity?.providerChannelId ?? msg?.channelId ?? null,
       communicationChannelRef: communicationChannelRefForIdentity(identity),
       linkedUserId:

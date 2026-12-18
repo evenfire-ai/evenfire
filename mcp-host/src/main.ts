@@ -216,7 +216,6 @@ import { VISUAL_INPUT_LIMITS } from './visualInput/policy'
 import {
   classifyAuthorizationFailureDetailed,
   communicationChannelRefForIdentity,
-  directoryUserKeyForIdentity,
   isExternalChannelType,
   logResolveFailure,
   workspaceOrTargetKeyForIdentity,
@@ -2448,7 +2447,6 @@ async function handleIncomingMessage(
           medium: identity.medium,
           workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
           providerUserId: identity.providerUserId,
-          providerDirectoryUserId: directoryUserKeyForIdentity(identity),
           channelScope: null,
           liveLinkedUserId: null,
         })
@@ -2469,7 +2467,6 @@ async function handleIncomingMessage(
         medium: identity.medium,
         workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
         providerUserId: identity.providerUserId,
-        providerDirectoryUserId: directoryUserKeyForIdentity(identity),
         channelScope: null,
         liveLinkedUserId,
       })
@@ -2481,7 +2478,6 @@ async function handleIncomingMessage(
           medium: identity.medium,
           workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
           providerUserId: identity.providerUserId,
-          providerDirectoryUserId: directoryUserKeyForIdentity(identity),
           channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
           liveLinkedUserId: null,
           communicationChannelRef:
@@ -2713,7 +2709,6 @@ async function handleTaskResult(
             medium: identity.medium,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerUserId: identity.providerUserId,
-            providerDirectoryUserId: directoryUserKeyForIdentity(identity),
             channelScope: null,
             liveLinkedUserId: null,
           })
@@ -2735,7 +2730,6 @@ async function handleTaskResult(
             medium: identity.medium,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerUserId: identity.providerUserId,
-            providerDirectoryUserId: directoryUserKeyForIdentity(identity),
             channelScope: null,
             liveLinkedUserId,
           })
@@ -2759,7 +2753,6 @@ async function handleTaskResult(
             medium: identity.medium,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerUserId: identity.providerUserId,
-            providerDirectoryUserId: directoryUserKeyForIdentity(identity),
             channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
             liveLinkedUserId: null,
             communicationChannelRef:
@@ -2945,7 +2938,6 @@ export async function handleProviderMessageAuthorization(
         medium: identity.medium,
         workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
         providerUserId: identity.providerUserId,
-        providerDirectoryUserId: directoryUserKeyForIdentity(identity),
         channelScope: null,
         liveLinkedUserId,
       })
@@ -2967,7 +2959,6 @@ export async function handleProviderMessageAuthorization(
         medium: identity.medium,
         workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
         providerUserId: identity.providerUserId,
-        providerDirectoryUserId: directoryUserKeyForIdentity(identity),
         channelScope: null,
         liveLinkedUserId: null,
       })
@@ -2976,7 +2967,6 @@ export async function handleProviderMessageAuthorization(
         medium: identity.medium,
         workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
         providerUserId: identity.providerUserId,
-        providerDirectoryUserId: directoryUserKeyForIdentity(identity),
         channelScope: identity.providerChannelId,
         liveLinkedUserId: null,
         communicationChannelRef: communicationChannelRefForIdentity(identity),
