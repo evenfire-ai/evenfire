@@ -19,11 +19,19 @@ const mocks = vi.hoisted(() => ({
   onDesktopEnvironmentSetup: vi.fn(),
   onDesktopSetupToken: vi.fn(),
   onExternalLogout: vi.fn(),
+  onSessionCleared: vi.fn(),
+  onSessionEnded: vi.fn(),
   saveRuntimeConfig: vi.fn(),
   selectRuntimeConfig: vi.fn(),
   selectRuntimeConfigForHandoff: vi.fn(),
   setStatus: vi.fn(),
   loadSession: vi.fn(),
+  getLoginMethods: vi.fn(),
+  getBrowserSignInState: vi.fn(),
+  onBrowserSignInChanged: vi.fn(),
+  startBrowserSignIn: vi.fn(),
+  cancelBrowserSignIn: vi.fn(),
+  acknowledgeBrowserSignInResult: vi.fn(),
 }))
 
 vi.mock('@lib/queryClient', () => ({
@@ -72,6 +80,7 @@ function Probe() {
   const auth = useAuthController({
     setStatus: mocks.setStatus,
     onSessionNeedsLoad: mocks.loadSession,
+    onSessionEnded: mocks.onSessionEnded,
     logoutForEnvironmentMismatch: mocks.logoutForEnvironmentMismatch,
   })
   setBootingForTest = auth.setBooting
@@ -205,6 +214,13 @@ beforeEach(async () => {
     return () => undefined
   })
   mocks.onExternalLogout.mockReturnValue(() => undefined)
+  mocks.onSessionCleared.mockReturnValue(() => undefined)
+  mocks.getLoginMethods.mockResolvedValue({
+    model: { kind: 'methods', provider: null, password: true },
+    generation: 0,
+  })
+  mocks.getBrowserSignInState.mockResolvedValue({ attemptId: null, phase: 'idle' })
+  mocks.onBrowserSignInChanged.mockReturnValue(() => undefined)
   mocks.onDesktopEnvironmentSetup.mockImplementation(
     (listener: (payload: DesktopEnvironmentSetupPayload) => void | Promise<void>) => {
       desktopEnvironmentSetupListener = listener
@@ -224,6 +240,13 @@ beforeEach(async () => {
       onDesktopSetupToken: mocks.onDesktopSetupToken,
       completeDesktopSetup: mocks.completeDesktopSetup,
       onExternalLogout: mocks.onExternalLogout,
+      onSessionCleared: mocks.onSessionCleared,
+      getLoginMethods: mocks.getLoginMethods,
+      getBrowserSignInState: mocks.getBrowserSignInState,
+      onBrowserSignInChanged: mocks.onBrowserSignInChanged,
+      startBrowserSignIn: mocks.startBrowserSignIn,
+      cancelBrowserSignIn: mocks.cancelBrowserSignIn,
+      acknowledgeBrowserSignInResult: mocks.acknowledgeBrowserSignInResult,
     },
   }
 })

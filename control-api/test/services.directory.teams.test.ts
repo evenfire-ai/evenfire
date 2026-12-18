@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   addMemberToTeam,
   adminDeleteTeam,
-  adminDeleteUser,
   createTeam,
   createTeamForUser,
   getTeamById,
@@ -12,18 +11,26 @@ import {
   updateMemberRole,
 } from '../src/services/directory/index.js'
 
-const dbMocks = vi.hoisted(() => ({
-  poolQuery: vi.fn(),
-  txQuery: vi.fn(),
-  appendPermissionEvents: vi.fn(),
-}))
+const dbMocks = vi.hoisted(() => {
+  const txQuery = vi.fn()
+  return {
+    poolQuery: vi.fn(),
+    txQuery,
+    txQueryWithClock: vi.fn(async (sql: string, values?: unknown[]) =>
+      sql.includes('clock_timestamp()')
+        ? { rows: [{ db_now: new Date('2026-09-01T12:00:00.000Z') }], rowCount: 1 }
+        : txQuery(sql, values)
+    ),
+    appendPermissionEvents: vi.fn(),
+  }
+})
 
 vi.mock('../src/db.js', () => ({
   pool: {
     query: dbMocks.poolQuery,
   },
   withTransaction: async (work: (db: { query: typeof dbMocks.txQuery }) => Promise<unknown>) =>
-    work({ query: dbMocks.txQuery }),
+    work({ query: dbMocks.txQueryWithClock }),
 }))
 
 vi.mock('../src/services/tracing/controlApiPermissionEvents.js', () => ({
@@ -34,6 +41,7 @@ describe('services/directory team management unit tests', () => {
   beforeEach(() => {
     dbMocks.poolQuery.mockReset()
     dbMocks.txQuery.mockReset()
+    dbMocks.txQueryWithClock.mockClear()
     dbMocks.appendPermissionEvents.mockReset()
     dbMocks.appendPermissionEvents.mockResolvedValue('operation-1')
   })
@@ -129,7 +137,7 @@ describe('services/directory team management unit tests', () => {
       ['team-1', 'user-1', 'member']
     )
     expect(dbMocks.appendPermissionEvents).toHaveBeenCalledWith(
-      expect.objectContaining({ query: dbMocks.txQuery }),
+      expect.objectContaining({ query: dbMocks.txQueryWithClock }),
       expect.objectContaining({
         operatorSub: 'admin-1',
         changes: [
@@ -154,7 +162,7 @@ describe('services/directory team management unit tests', () => {
     await updateMemberRole('team-1', 'user-1', 'admin', 'operator-1')
 
     expect(dbMocks.appendPermissionEvents).toHaveBeenCalledWith(
-      expect.objectContaining({ query: dbMocks.txQuery }),
+      expect.objectContaining({ query: dbMocks.txQueryWithClock }),
       expect.objectContaining({
         operatorSub: 'operator-1',
         changes: [
@@ -183,7 +191,7 @@ describe('services/directory team management unit tests', () => {
       expect.objectContaining({ status: 'deleted' })
     )
     expect(dbMocks.appendPermissionEvents).toHaveBeenCalledWith(
-      expect.objectContaining({ query: dbMocks.txQuery }),
+      expect.objectContaining({ query: dbMocks.txQueryWithClock }),
       expect.objectContaining({
         operatorSub: 'operator-1',
         changes: [
@@ -250,65 +258,6 @@ describe('services/directory team management unit tests', () => {
     expect(dbMocks.txQuery).toHaveBeenCalledTimes(2)
     expect(dbMocks.txQuery).not.toHaveBeenCalledWith(expect.stringContaining('DELETE FROM teams'), [
       't1',
-    ])
-  })
-
-  it('adminDeleteUser returns not_found when user missing', async () => {
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    await expect(adminDeleteUser('u1')).resolves.toEqual({ error: 'not_found' })
-  })
-
-  it('adminDeleteUser does not inspect team memberships before deleting the user row', async () => {
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ x: 1 }], rowCount: 1 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ id: 'u1' }], rowCount: 1 })
-    await expect(adminDeleteUser('u1')).resolves.toEqual({ ok: true, id: 'u1' })
-
-    const sqls = dbMocks.txQuery.mock.calls.map(([sql]) => String(sql))
-    expect(sqls.some(sql => sql.includes('FROM team_members'))).toBe(false)
-  })
-
-  it('adminDeleteUser disables approval mediums before deleting the user row', async () => {
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ x: 1 }], rowCount: 1 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ id: 'u1' }], rowCount: 1 })
-    await expect(adminDeleteUser('u1')).resolves.toEqual({ ok: true, id: 'u1' })
-    expect(dbMocks.txQuery).toHaveBeenNthCalledWith(
-      2,
-      expect.stringContaining('FROM gfs_desktop_operator_links'),
-      ['u1']
-    )
-    expect(dbMocks.txQuery).toHaveBeenNthCalledWith(
-      3,
-      expect.stringContaining('UPDATE workflow_approval_medium_accounts'),
-      ['u1']
-    )
-    expect(dbMocks.txQuery).toHaveBeenNthCalledWith(
-      4,
-      expect.stringContaining('UPDATE workflow_approval_medium_challenges'),
-      ['u1']
-    )
-    expect(dbMocks.txQuery).toHaveBeenNthCalledWith(
-      5,
-      expect.stringContaining('DELETE FROM users'),
-      ['u1']
-    )
-  })
-
-  it('refuses the legacy hard-delete when operator-link history is retained', async () => {
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ x: 1 }], rowCount: 1 })
-    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }], rowCount: 1 })
-
-    await expect(adminDeleteUser('u1')).resolves.toEqual({
-      error: 'gfs_operator_link_history_retained',
-    })
-    expect(dbMocks.txQuery).toHaveBeenCalledTimes(2)
-    expect(dbMocks.txQuery).not.toHaveBeenCalledWith(expect.stringContaining('DELETE FROM users'), [
-      'u1',
     ])
   })
 })

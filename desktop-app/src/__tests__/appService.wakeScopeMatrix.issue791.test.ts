@@ -168,21 +168,16 @@ describe('issue #791 — finite operations request host:wake:write in addition t
 // A suspended stateless Host must stay suspended under polling and streaming, or
 // observability would defeat scale-to-zero.
 //
-// SCOPE OF THIS ASSERTION — read carefully before strengthening it. The harness
-// stubs issueRpcTokenForHostRefs and inspects mock.calls[n][0], so these tests
-// prove that no stream/observability surface REQUESTS the wake scope. They do
-// NOT — and cannot — prove anything about the token actually DELIVERED:
-// RpcTokenManager reuses a cached token whose scopes are a superset of the
-// request (pinned in test/rpcTokenManager.test.ts), so a stream may legitimately
-// run on a token that already carries host:wake:write.
-//
-// That is safe because possessing the scope is not what wakes a Host: rpc-proxy
-// triggers a wake only from its explicit per-route allowlist plus the positive
-// isWakeCapable gate (wakeAndHold.ts). The no-wake-on-streams invariant is
-// therefore enforced SERVER-SIDE and survives a maximally-scoped token; these
-// client-side tests pin the request shape, which is the half the client owns.
+// SCOPE OF THIS ASSERTION. The harness stubs issueRpcTokenForHostRefs and
+// inspects mock.calls[n][0], so these tests prove that no stream or
+// observability surface REQUESTS the wake scope. The token actually DELIVERED
+// is pinned elsewhere: RpcTokenManager serves a narrower request from a cached
+// superset only when that superset carries no host:wake:write the request did
+// not ask for (test/rpcTokenManager.test.ts, and with the real AuthClient in
+// src/__tests__/rpcTokenManager.test.ts). That half matters: holding the scope
+// lets rpc-proxy wake a suspended Host on any wake-eligible route.
 // (The status-stream reconnect lifecycle is additionally guarded by
-// appService.prewarm.test.ts.)
+// appService.hostStatusStream.test.ts.)
 
 describe('issue #791 — streams and observability reads never request host:wake:write', () => {
   it('getHostStatus stays host:status:read only', async () => {
@@ -201,6 +196,15 @@ describe('issue #791 — streams and observability reads never request host:wake
       expect(call[0]).not.toContain(WAKE)
     }
     expect(firstScope(issueRpcTokenForHostRefs)).toEqual(['host:activity:read'])
+  })
+
+  it('getHostModels without a chat stays host:session:read only', async () => {
+    const { service, issueRpcTokenForHostRefs } = scopeHarness()
+    await service.getHostModels('chatllm', '', ['chatllm'])
+    for (const call of issueRpcTokenForHostRefs.mock.calls) {
+      expect(call[0]).not.toContain(WAKE)
+    }
+    expect(firstScope(issueRpcTokenForHostRefs)).toEqual(['host:session:read'])
   })
 
   it('startHostStatusStream connect stays host:status:read only', async () => {
@@ -234,5 +238,54 @@ describe('issue #791 — streams and observability reads never request host:wake
     }
     expect(firstScope(issueRpcTokenForHostRefs)).toEqual(['host:activity:read'])
     service.stopTaskProgressStream('s-progress')
+  })
+})
+
+// Approval-mode writes use approve's scope and wake (the route copies approve's
+// wake-and-hold), and the first message carries a non-manual held mode, which
+// needs approval-write on the same token. `manual` stays on the message
+// family's three scopes.
+describe('approval mode token scopes', () => {
+  it('setApprovalMode requests host:approval:write plus host:wake:write', async () => {
+    const { service, issueRpcTokenForHostRefs } = scopeHarness()
+    service.rpcClient.setApprovalMode = vi.fn().mockResolvedValue({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      channelCap: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+    await service.setApprovalMode('chatllm', 'chatllm', 'chat-1', 'auto')
+    expect(firstScope(issueRpcTokenForHostRefs)).toEqual(['host:approval:write', WAKE])
+  })
+
+  it('a first send with a held auto adds host:approval:write to the message scopes', async () => {
+    const { service, issueRpcTokenForHostRefs } = scopeHarness()
+    service.rpcClient.invokeHostMessage = vi.fn().mockResolvedValue({ success: true })
+    await service.invokeHostMessage('chatllm', { content: 'hi', approvalMode: 'auto' })
+    expect(firstScope(issueRpcTokenForHostRefs)).toEqual([
+      'host:message:invoke',
+      'host:task:read',
+      WAKE,
+      'host:approval:write',
+    ])
+    const forwarded = service.rpcClient.invokeHostMessage.mock.calls[0][2] as {
+      approvalMode?: string
+    }
+    expect(forwarded.approvalMode).toBe('auto')
+  })
+
+  it('a send with manual uses the usual three message scopes', async () => {
+    const { service, issueRpcTokenForHostRefs } = scopeHarness()
+    service.rpcClient.invokeHostMessage = vi.fn().mockResolvedValue({ success: true })
+    await service.invokeHostMessage('chatllm', { content: 'hi', approvalMode: 'manual' })
+    expect(firstScope(issueRpcTokenForHostRefs)).toEqual([
+      'host:message:invoke',
+      'host:task:read',
+      WAKE,
+    ])
+    const forwarded = service.rpcClient.invokeHostMessage.mock.calls[0][2] as {
+      approvalMode?: string
+    }
+    expect(forwarded.approvalMode).toBeUndefined()
   })
 })

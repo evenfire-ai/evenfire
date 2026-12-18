@@ -50,6 +50,8 @@ export interface HostSpec {
   model?: ModelConfig
   /** Phase 6: Tool approval configuration. */
   approval?: ApprovalConfig
+  /** Helper sub-agents switch (raw; read through readSubAgentsConfig). */
+  subAgents?: unknown
   /** Phase 7–8: Workspace memory. */
   memory?: MemoryConfig
   /** Phase 7–8: Identity & personalization. */
@@ -193,12 +195,6 @@ export interface McpServerStatus {
 export interface McpServerInfo {
   name: string
   description?: string
-  /**
-   * Present only for development/legacy in-process configuration. The HCC v2
-   * Host inventory deliberately omits Context identity: HCC derives it from
-   * the authenticated Host JWT and never returns it to the caller.
-   */
-  contextRef?: string
   transport: McpServerTransport
   /** Legacy development shape. HCC v2 returns only authRequired. */
   auth?: McpServerAuth

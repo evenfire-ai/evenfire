@@ -14,6 +14,12 @@ import * as pendingApprovalConnect from './013-pending-approval-connect'
 import * as pendingApprovalTaskBudget from './014-pending-approval-task-budget'
 import * as sessionModelSelectionRevision from './015-session-model-selection-revision'
 import * as pendingApprovalAuthorizationScope from './016-pending-approval-authorization-scope'
+import * as sessionParentIndex from './017-session-parent-index'
+import * as sessionDeniedTools from './018-session-denied-tools'
+import * as sessionsApprovalMode from './019-sessions-approval-mode'
+import * as conversationAttachments from './020-conversation-attachments'
+import * as clearCancelledEndStamps from './021-clear-cancelled-end-stamps'
+import * as sessionCatalogOutbox from './022-session-catalog-outbox'
 
 /**
  * Ordered list of migrations. New migrations append; never reorder or rename.
@@ -41,4 +47,10 @@ export const migrations: Array<{
   pendingApprovalTaskBudget,
   sessionModelSelectionRevision,
   pendingApprovalAuthorizationScope,
+  sessionParentIndex,
+  sessionDeniedTools,
+  sessionsApprovalMode,
+  conversationAttachments,
+  clearCancelledEndStamps,
+  sessionCatalogOutbox,
 ]

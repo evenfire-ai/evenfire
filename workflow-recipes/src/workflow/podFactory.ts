@@ -80,6 +80,10 @@ export const MCP_HOST_ENV_PASSTHROUGH: readonly string[] = Object.freeze([
   'CLERUM_MCP_TOOL_TIMEOUT_MS',
   'CLERUM_MCP_TOOL_MAX_TOTAL_TIMEOUT_MS',
   'MCP_HOST_WORKFLOW_MAX_OUTPUT_TOKENS',
+  'CLERUM_WORKFLOW_TOOL_SPILLOVER_ENABLED',
+  'CLERUM_WORKFLOW_TOOL_SPILLOVER_THRESHOLD',
+  'CLERUM_WORKFLOW_TOOL_SPILLOVER_BUDGET_BYTES',
+  'CLERUM_WORKFLOW_STEP_ENGINE',
 ])
 
 /**
@@ -183,6 +187,34 @@ export function buildPropagatedEnv(
     }
   }
   return out
+}
+
+export const MCP_HOST_PROFILE_UI_ENV = Object.freeze({
+  baseUrl: 'MCP_HOST_PROFILE_UI_BASE_URL',
+  allowLoopback: 'MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI',
+})
+
+/** Coordinator env that carries the profile-ui origin used for EvenDrive web links. */
+export const COORDINATOR_PROFILE_UI_ENV = Object.freeze({
+  baseUrl: 'EVENFIRE_WORKFLOW_PROFILE_UI_BASE_URL',
+  allowLoopback: 'EVENFIRE_WORKFLOW_ALLOW_LOOPBACK_PROFILE_UI',
+})
+
+/**
+ * Without a base the pod spec carries no trace of it, so the eager SDK
+ * runtime contract hash matches a WRC that predates the variable.
+ * The flag only travels with a base: on its own it has nothing to unlock.
+ */
+export function buildProfileUiEnv(
+  config: Pick<WorkflowConfig, 'profileUiBaseUrl' | 'allowLoopbackProfileUi'>,
+  names: { baseUrl: string; allowLoopback: string }
+): k8s.V1EnvVar[] {
+  if (!config.profileUiBaseUrl) return []
+  const env: k8s.V1EnvVar[] = [{ name: names.baseUrl, value: config.profileUiBaseUrl }]
+  if (config.allowLoopbackProfileUi === true) {
+    env.push({ name: names.allowLoopback, value: 'true' })
+  }
+  return env
 }
 
 function defaultWorkflowOutputSubPath(recipeName: string): string {
@@ -533,6 +565,8 @@ export function buildCoordinatorPod(
                 ]
               : []),
             ...(needsGfsPublish ? [{ name: 'GFS_ACCESS_FILE', value: GFS_TOKEN_FILE_PATH }] : []),
+            // Only a run that publishes to EvenDrive has outputs there to link to.
+            ...(needsGfsPublish ? buildProfileUiEnv(config, COORDINATOR_PROFILE_UI_ENV) : []),
             { name: 'WORKFLOW_CONFIG_PATH', value: '/etc/workflow/config.json' },
             { name: 'SOUL_MD_PATH', value: '/etc/soul/SOUL.md' },
             { name: 'CLERUM_WORKFLOW_OUTPUT_DIR', value: '/output' },
@@ -759,6 +793,7 @@ export function buildMcpHostPod(
               name: 'MCP_HOST_GATEWAY_URL',
               value: 'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092',
             },
+            ...buildProfileUiEnv(config, MCP_HOST_PROFILE_UI_ENV),
             // Recipe pods do not mount the Host mcp-host-config ConfigMap.
             // WRC keyless-configures oauth-broker against this process, so the
             // Codex factory kill-switch and proxy URL must be on the pod.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -243,6 +243,22 @@ test('the case CLI exits 0 on a clean report and 1 when a critical case is missi
     })
     assert.equal(missing.status, 1)
     assert.match(missing.stderr, /expected exactly 1 matching case, found 0/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the CLI runs its checks when called through a symlink', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pinned-suites-'))
+  try {
+    const skipped = join(dir, 'skipped.json')
+    writeFileSync(skipped, JSON.stringify({ testResults: [file(PINNED, ['skipped'])] }))
+    const link = join(dir, 'linked-assert-pinned-vitest-suites.mjs')
+    symlinkSync(SCRIPT, link)
+
+    const bad = spawnSync(process.execPath, [link, skipped, PINNED], { encoding: 'utf8' })
+    assert.equal(bad.status, 1, bad.stdout)
+    assert.match(bad.stderr, /pinned suite check: serve\.agentRateLimit\.test\.ts: no test passed/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

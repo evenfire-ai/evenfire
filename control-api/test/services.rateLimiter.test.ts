@@ -5,6 +5,8 @@ import { rateLimitBackendErrorsTotal } from '../src/observability/metrics.js'
 import {
   acquireRateLimitConcurrencyLease,
   checkAndIncrement,
+  checkAndIncrementStrict,
+  checkAndIncrementStrictWithQuery,
   cleanupExpiredBuckets,
   currentWindowStartMs,
   startRateLimiterCleanup,
@@ -70,7 +72,10 @@ const mockRateLimitPoolQuery = vi.fn(async (sql: unknown, params?: unknown[]) =>
 // pool only lends the long-lived advisory-lock client. A limiter statement on
 // the core pool is a wiring regression, so the core query rejects loudly.
 const mockCorePoolQuery = vi.fn(async (sql: unknown) => {
-  if (String(sql).includes('DELETE FROM password_identifier_state'))
+  if (
+    String(sql).includes('SET LOCAL synchronous_commit = on') ||
+    String(sql).includes('DELETE FROM password_identifier_state')
+  )
     return { rows: [], rowCount: 0 }
   throw new Error(`core pool must not serve the rate limiter: ${String(sql).slice(0, 40)}`)
 })
@@ -84,7 +89,15 @@ vi.mock('../src/db.js', () => ({
     query: (...args: unknown[]) =>
       mockRateLimitPoolQuery(args[0], args[1] as unknown[] | undefined),
   },
-  withTransaction: vi.fn(),
+  withTransaction: vi.fn(
+    (work: (db: { query: (sql: unknown) => Promise<unknown> }) => Promise<unknown>) =>
+      work({
+        query: sql =>
+          String(sql).includes('set_config')
+            ? Promise.resolve({ rows: [{ set_config: 'v2' }] })
+            : mockCorePoolQuery(sql),
+      })
+  ),
 }))
 
 describe('rateLimiterService', () => {
@@ -105,7 +118,7 @@ describe('rateLimiterService', () => {
     expect(
       mockRateLimitPoolQuery.mock.calls.map(([sql]) => String(sql).trim().split(/\s+/)[0])
     ).toEqual(['INSERT', 'DELETE'])
-    expect(mockCorePoolQuery).toHaveBeenCalledExactlyOnceWith(
+    expect(mockCorePoolQuery).toHaveBeenCalledWith(
       expect.stringContaining('DELETE FROM password_identifier_state')
     )
   })
@@ -172,6 +185,13 @@ describe('rateLimiterService', () => {
       currentWindowStartMs(1_700_000_000_000),
       10,
     ])
+  })
+
+  it('rejects an invalid cost before entering the generic fail-open boundary', async () => {
+    await expect(checkAndIncrement('test:bucket:invalid-cost', 5, Date.now(), 0)).rejects.toThrow(
+      'rate limit cost must be positive'
+    )
+    expect(mockRateLimitPoolQuery).not.toHaveBeenCalled()
   })
 
   it('holds replica-safe advisory slots until release and then admits the next request', async () => {
@@ -283,6 +303,48 @@ describe('rateLimiterService', () => {
     expect(r.allowed).toBe(true)
     expect(r.count).toBe(0)
     expect(r.backendAvailable).toBe(false)
+  })
+
+  it('strict admission rejects DB errors and missing rows without changing generic fail-open', async () => {
+    mockRateLimitPoolQuery.mockRejectedValueOnce(new Error('connection refused'))
+    await expect(checkAndIncrementStrict('strict:failed', 5)).rejects.toThrow('connection refused')
+
+    mockRateLimitPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+    await expect(checkAndIncrementStrict('strict:missing', 5)).rejects.toThrow(
+      'rate limit store returned no admission state'
+    )
+
+    await expect(
+      checkAndIncrementStrictWithQuery(async () => ({ rows: [] }), 'strict:missing-query', 5)
+    ).rejects.toThrow('rate limit store returned no admission state')
+  })
+
+  it('strict backend failures are measured and logged without bucket or error-message leakage', async () => {
+    const bucketKey = 'host-rpc-admission:private-subject-sentinel'
+    const privateMessage = 'private-db-message-sentinel'
+    const warn = vi.spyOn(rootLogger, 'warn').mockImplementation(() => undefined)
+    const before = await errorCount()
+    const failure = Object.assign(new Error(privateMessage), { code: '08006' })
+    mockRateLimitPoolQuery.mockRejectedValueOnce(failure)
+
+    try {
+      await expect(checkAndIncrementStrict(bucketKey, 5)).rejects.toBe(failure)
+
+      expect((await errorCount()) - before).toBe(1)
+      expect(warn).toHaveBeenCalledTimes(1)
+      const fields = warn.mock.calls[0]?.[0]
+      expect(fields).toMatchObject({
+        event: 'rate_limit_db_error',
+        errorName: 'Error',
+        errorCode: '08006',
+        suppressed: 0,
+      })
+      expect(fields).not.toHaveProperty('err')
+      expect(JSON.stringify(fields)).not.toContain(bucketKey)
+      expect(JSON.stringify(fields)).not.toContain(privateMessage)
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('cleanupExpiredBuckets removes rows older than 5 minutes', async () => {

@@ -10,11 +10,13 @@ import {
   type WorkflowRunActorType,
   WorkflowRunIdempotencyConflictError,
   type WorkflowRunRow,
+  type WorkflowTriggerAuthorityValidator,
   computeWorkflowRunPayloadHash,
   createApprovedRun,
   createRun,
 } from '../workflowRunService.js'
 import type { TriggerAllowedActor, TriggerBody, WorkflowRouteCaller } from './types.js'
+import type { WorkflowAuthorityBinding } from './workflowAuthorityBindingService.js'
 import {
   getMcpHostWorkflowPrincipalId,
   getTriggerActorForCaller,
@@ -81,13 +83,57 @@ function approvalConsumeResponse(err: ApprovalConsumeError): Record<string, unkn
   }
 }
 
-function getWorkflowTeamIdForCaller(caller: WorkflowRouteCaller): string | null {
-  if (caller.kind === 'user-session') return caller.claims.teamId
+function selectedWorkflowTeamId(
+  caller: WorkflowRouteCaller,
+  userSessionGrant: WorkflowTriggerGrantResult | null
+): string | null {
+  if (
+    caller.kind === 'user-session' &&
+    userSessionGrant?.granted &&
+    userSessionGrant.source === 'team'
+  ) {
+    return userSessionGrant.teamId
+  }
   return null
 }
 
-function getWorkflowUsageTeamIdForCaller(caller: WorkflowRouteCaller): string | null {
-  if (caller.kind === 'user-session') return caller.claims.teamId
+function selectedWorkflowGrantFromV2Authority(
+  caller: Extract<WorkflowRouteCaller, { kind: 'user-session' }>,
+  authority: WorkflowAuthorityBinding | null | undefined,
+  recipeNamespace: string,
+  recipeName: string
+): WorkflowTriggerGrantResult {
+  if (caller.session.contract !== 'v2' || !authority) return { granted: false }
+
+  const binding = authority.binding
+  const target = binding.target as Record<string, unknown>
+  if (
+    binding.operationId !== 'workflow.trigger' ||
+    binding.resource.type !== 'workflow_recipe' ||
+    binding.resource.logicalId !== `${recipeNamespace}/${recipeName}` ||
+    target.recipeNamespace !== recipeNamespace ||
+    target.recipeName !== recipeName ||
+    binding.userId !== caller.claims.userId ||
+    binding.sid !== caller.session.sid ||
+    binding.sessionVersion !== caller.session.sessionVersion
+  ) {
+    return { granted: false }
+  }
+
+  if (binding.pathKind === 'direct' && binding.effectiveTeamId === null) {
+    return { granted: true, source: 'user', userId: binding.userId }
+  }
+  if (binding.pathKind === 'team' && isUuid(binding.effectiveTeamId ?? '')) {
+    return { granted: true, source: 'team', teamId: binding.effectiveTeamId! }
+  }
+  return { granted: false }
+}
+
+function getWorkflowUsageTeamIdForCaller(
+  caller: WorkflowRouteCaller,
+  userSessionGrant: WorkflowTriggerGrantResult | null
+): string | null {
+  if (caller.kind === 'user-session') return selectedWorkflowTeamId(caller, userSessionGrant)
   if (caller.kind === 'admin-ui') return CONTROL_PLANE_ADMIN_USAGE_TEAM_ID
   return null
 }
@@ -95,6 +141,9 @@ function getWorkflowUsageTeamIdForCaller(caller: WorkflowRouteCaller): string | 
 function getExternalWorkflowTriggerCallerKey(
   caller: Extract<WorkflowRouteCaller, { kind: 'user-session' }>
 ): string {
+  if (caller.claims.sessionContract === 'v2') {
+    return `external-rest-api:user:${caller.claims.userId}:direct`
+  }
   return `external-rest-api:user:${caller.claims.userId}:team:${caller.claims.teamId}`
 }
 
@@ -210,6 +259,8 @@ export async function triggerWorkflow(params: {
   body: TriggerBody
   idempotencyKey: string
   correlationId?: string
+  authority?: WorkflowAuthorityBinding | null
+  validateCurrentInTransaction?: WorkflowTriggerAuthorityValidator
 }): Promise<WorkflowTriggerResult> {
   const { gateway, caller, recipeNamespace: ns, recipeName: name, body } = params
   const idempotencyKey = params.idempotencyKey.trim()
@@ -260,13 +311,16 @@ export async function triggerWorkflow(params: {
   if (caller.kind === 'admin-ui') {
     recipeAuthorized = true
   } else if (caller.kind === 'user-session') {
-    userSessionGrant = await resolveWorkflowTriggerGrant({
-      userId: caller.claims.userId,
-      recipeNamespace: ns,
-      recipeName: name,
-      mode: 'direct-user-session',
-      currentTeamId: caller.claims.teamId,
-    })
+    userSessionGrant =
+      caller.session.contract === 'v2'
+        ? selectedWorkflowGrantFromV2Authority(caller, params.authority, ns, name)
+        : await resolveWorkflowTriggerGrant({
+            userId: caller.claims.userId,
+            recipeNamespace: ns,
+            recipeName: name,
+            mode: 'direct-user-session',
+            currentTeamId: caller.claims.teamId,
+          })
     recipeAuthorized = userSessionGrant.granted
   } else {
     recipeAuthorized = await ensureRecipeAuthorized(caller, ns, name)
@@ -280,8 +334,8 @@ export async function triggerWorkflow(params: {
   }
 
   const principalId = getWorkflowPrincipalId(caller)
-  const teamId = getWorkflowTeamIdForCaller(caller)
-  const usageTeamId = getWorkflowUsageTeamIdForCaller(caller)
+  const teamId = selectedWorkflowTeamId(caller, userSessionGrant)
+  const usageTeamId = getWorkflowUsageTeamIdForCaller(caller, userSessionGrant)
   const dbActorType: WorkflowRunActorType =
     caller.kind === 'mcp-host-control'
       ? 'autonomous'
@@ -355,6 +409,8 @@ export async function triggerWorkflow(params: {
         maxDurationSeconds: maxRunDurationSeconds,
         ttlSecondsAfterFinished,
       },
+      authority: params.authority,
+      validateCurrentInTransaction: params.validateCurrentInTransaction,
     })
 
     if (approval.kind === 'mismatch') {
@@ -398,6 +454,7 @@ export async function triggerWorkflow(params: {
       inputs: body.inputs ?? {},
       intermediateParameters: body.intermediateParameters ?? null,
       outputOverrides: body.outputOverrides ?? null,
+      authorityBindingHash: params.authority?.bindingHash ?? null,
     })
 
     try {
@@ -453,6 +510,8 @@ export async function triggerWorkflow(params: {
       output_overrides: body.outputOverrides ?? null,
       max_duration_seconds: maxRunDurationSeconds,
       ttl_seconds_after_finished: ttlSecondsAfterFinished,
+      authority: params.authority,
+      validateCurrentInTransaction: params.validateCurrentInTransaction,
     })
     return { kind: 'run', ...result }
   } catch (err) {

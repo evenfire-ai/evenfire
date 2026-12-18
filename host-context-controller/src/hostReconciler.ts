@@ -23,10 +23,10 @@ import type {
   InfrastructureTelemetryReporter,
 } from './infrastructureTelemetryReporter'
 import {
-  HOST_K8S_REQUEST_TIMEOUT_CODE,
-  HostK8sRequestTimeoutError,
-  makeHostK8sApiClient,
-} from './k8s/hostK8sApiClient'
+  K8S_REQUEST_TIMEOUT_CODE,
+  K8sRequestTimeoutError,
+  makeK8sApiClientWithDeadline,
+} from './k8s/k8sRequestDeadline'
 import {
   SFS_LABEL,
   SFS_NAMESPACE_LABEL,
@@ -44,6 +44,7 @@ import {
 import { hccLogger } from './logger'
 import { issueMcpHostRuntimeTokens } from './mcpHostRuntimeTokenIssuerClient'
 import {
+  channelReaderCredentialsUnavailable,
   createsTotal,
   hostCleanupDeferredTotal,
   hostDeleteCleanupTotal,
@@ -60,8 +61,9 @@ import {
   buildMcpHostRuntimeTokenSecret,
   mcpHostRuntimeTokenSecretName,
 } from './secretFactory'
+import type { SessionCatalogRebuildObserver } from './sessionCatalogRebuildRegistrar'
 import {
-  buildWorkspaceLayoutInitContainer,
+  buildWorkspaceLayoutMergeContainer,
   decodeJwtExpMs,
   effectiveRotateBeforeMs,
   resolveStatelessImagePullPolicy,
@@ -99,6 +101,130 @@ export type { EffectiveHostLifecycle } from './statelessLifecycle.types'
 const HOST_GROUP = 'clerum.io'
 const HOST_VERSION = 'v1alpha1'
 const HOST_PLURAL = 'hosts'
+export const RPC_PROXY_EDGE_PROTOCOL_LABEL = 'clerum.io/rpc-proxy-edge-protocol'
+export const RPC_PROXY_EDGE_PROTOCOL_V1 = 'signed-assertion-v1'
+
+const RPC_PROXY_DEPLOYMENT_NAME = 'rpc-proxy'
+const RPC_PROXY_POD_SELECTOR = 'app=rpc-proxy'
+const RPC_PROXY_COHORT_BLOCKER_POD_NAME_LIMIT = 10
+/** Role and RoleBinding that grant HCC the two cohort reads in the RPC Proxy namespace. */
+export const RPC_PROXY_RUNTIME_RBAC_NAME = 'host-context-controller-rpc-proxy-runtime'
+/** ServiceAccount the RPC Proxy runtime RoleBinding binds, as `namespace/name`. */
+export const RPC_PROXY_RUNTIME_RBAC_SUBJECT = 'control-plane/host-context-controller'
+/** Repository manifest that declares the RPC Proxy runtime Role and RoleBinding. */
+export const RPC_PROXY_RUNTIME_RBAC_MANIFEST = 'deploy/base/rpc-proxy/rbac.yaml'
+
+/**
+ * Every reason the RPC Proxy cohort can still serve without the edge assertion;
+ * an empty list means it cannot. The cohort is ready when the Deployment's
+ * current generation is observed, its template carries the protocol label, and
+ * every pod that is not terminal (Succeeded or Failed) carries it too.
+ * Terminating pods count, because they can serve during their grace period.
+ * Replica counts and readiness are deliberately not read: a surge rollout of a
+ * labelled release, an eviction or a failed pod must not block Host Deployment
+ * writes. The observed generation is compared only when the generation is a
+ * number. Unlabelled pod names are sorted and capped at ten.
+ */
+export function rpcProxyProtocolCohortBlockers(
+  deployment: k8s.V1Deployment,
+  pods: k8s.V1Pod[]
+): string[] {
+  const blockers: string[] = []
+  const generation = deployment.metadata?.generation
+  if (typeof generation !== 'number') {
+    blockers.push(`Deployment "${RPC_PROXY_DEPLOYMENT_NAME}" has no numeric metadata.generation`)
+  } else {
+    const observedGeneration = deployment.status?.observedGeneration
+    if ((observedGeneration ?? 0) < generation) {
+      blockers.push(
+        `Deployment "${RPC_PROXY_DEPLOYMENT_NAME}" status.observedGeneration ` +
+          `${observedGeneration ?? 'absent'} is below metadata.generation ${generation}`
+      )
+    }
+  }
+  const templateProtocol =
+    deployment.spec?.template?.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]
+  if (templateProtocol !== RPC_PROXY_EDGE_PROTOCOL_V1) {
+    blockers.push(
+      `Deployment "${RPC_PROXY_DEPLOYMENT_NAME}" pod template label ` +
+        `${RPC_PROXY_EDGE_PROTOCOL_LABEL} is ` +
+        `${templateProtocol === undefined ? 'absent' : `"${templateProtocol}"`}, ` +
+        `expected "${RPC_PROXY_EDGE_PROTOCOL_V1}"`
+    )
+  }
+  const unlabelled = pods
+    .filter(pod => pod.status?.phase !== 'Succeeded' && pod.status?.phase !== 'Failed')
+    .filter(
+      pod => pod.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL] !== RPC_PROXY_EDGE_PROTOCOL_V1
+    )
+    .map(pod => pod.metadata?.name ?? '<unnamed>')
+    .sort()
+  if (unlabelled.length > 0) {
+    const shown = unlabelled.slice(0, RPC_PROXY_COHORT_BLOCKER_POD_NAME_LIMIT).join(', ')
+    const more = unlabelled.length - RPC_PROXY_COHORT_BLOCKER_POD_NAME_LIMIT
+    blockers.push(
+      `${unlabelled.length} non-terminal pod(s) without ` +
+        `${RPC_PROXY_EDGE_PROTOCOL_LABEL}=${RPC_PROXY_EDGE_PROTOCOL_V1}: ${shown}` +
+        (more > 0 ? ` and ${more} more` : '')
+    )
+  }
+  return blockers
+}
+
+export type RpcProxyEdgeCohortBarrierReason =
+  | 'deployment-read-failed'
+  | 'pod-list-failed'
+  | 'cohort-not-ready'
+
+/**
+ * Thrown when the strict MCP Host rollout barrier blocks a Host Deployment
+ * write. It deliberately has no `code`: callers that branch on a Kubernetes
+ * status (`getErrorCode`) must not mistake it for the failed read in `cause`.
+ */
+export class RpcProxyEdgeCohortBarrierError extends Error {
+  readonly reason: RpcProxyEdgeCohortBarrierReason
+  readonly statusCode?: number
+
+  constructor(
+    reason: RpcProxyEdgeCohortBarrierReason,
+    message: string,
+    readFailure?: { statusCode: number | undefined; cause: unknown }
+  ) {
+    super(message, readFailure && { cause: readFailure.cause })
+    this.name = 'RpcProxyEdgeCohortBarrierError'
+    this.reason = reason
+    if (readFailure?.statusCode !== undefined) this.statusCode = readFailure.statusCode
+  }
+}
+
+function rpcProxyEdgeCohortReadError(
+  reason: 'deployment-read-failed' | 'pod-list-failed',
+  namespace: string,
+  error: unknown
+): RpcProxyEdgeCohortBarrierError {
+  const code = getErrorCode(error)
+  const statusCode = typeof code === 'number' ? code : undefined
+  const read =
+    reason === 'deployment-read-failed'
+      ? `reading Deployment "${RPC_PROXY_DEPLOYMENT_NAME}"`
+      : `listing pods "${RPC_PROXY_POD_SELECTOR}"`
+  let message =
+    `RPC Proxy edge protocol cohort cannot be read: ${read} in namespace "${namespace}" ` +
+    `failed with ${statusCode === undefined ? 'no HTTP status' : `HTTP ${statusCode}`}; ` +
+    'strict MCP Host rollout is blocked'
+  if (statusCode === 403) {
+    message +=
+      `. HCC needs get on deployments/${RPC_PROXY_DEPLOYMENT_NAME} and list on pods in ` +
+      `namespace "${namespace}", granted by Role and RoleBinding "${RPC_PROXY_RUNTIME_RBAC_NAME}" ` +
+      `to ServiceAccount ${RPC_PROXY_RUNTIME_RBAC_SUBJECT}, declared in ` +
+      RPC_PROXY_RUNTIME_RBAC_MANIFEST
+  } else if (statusCode === 404 && reason === 'deployment-read-failed') {
+    message +=
+      `. No Deployment "${RPC_PROXY_DEPLOYMENT_NAME}" exists in namespace "${namespace}"; ` +
+      'check CONTEXT_MAPPER_RPC_PROXY_NAMESPACE'
+  }
+  return new RpcProxyEdgeCohortBarrierError(reason, message, { statusCode, cause: error })
+}
 
 /**
  * Lane label for a Host reconcile, used only for low-cardinality telemetry:
@@ -247,6 +373,85 @@ async function runBoundedHostWorkers(
 
 /** A managed resource considered for orphan cleanup, keyed by owning Host. */
 type CleanupCandidate = { owner: string | undefined; kind: string; name: string }
+
+/** One pass's view of a Host's CommunicationChannels, taken from the cache. */
+type ChannelReaderSnapshot = {
+  ccCount: number
+  /**
+   * The Secrets the channel reader is granted: the own credentials Secret of
+   * each channel whose ref names it. Distinct, sorted.
+   */
+  secretNames: string[]
+  /** `secretName` is the name the channel's ref carries, granted or not. */
+  channels: Array<{ name: string; namespace: string; secretName?: string }>
+}
+
+/**
+ * Name of a CommunicationChannel's own credentials Secret. control-api's
+ * `ccCredentialsSecretName` creates the Secret under this name; both sides are
+ * pinned to `tests/contracts/communication-channel-credentials-secret-names.json`.
+ */
+export function communicationChannelCredentialsSecretName(ccName: string): string {
+  return `cc-${ccName}-credentials`
+}
+
+/**
+ * The Secret a channel's ref lets its Host's channel reader get: the ref's name
+ * when it is exactly the channel's own credentials Secret, undefined otherwise.
+ * Granting any other name would let whoever writes a channel spec hand the
+ * reader any Secret of the channels namespace.
+ */
+function grantedCredentialsSecretName(channel: {
+  name: string
+  secretName?: string
+}): string | undefined {
+  return channel.secretName === communicationChannelCredentialsSecretName(channel.name)
+    ? channel.secretName
+    : undefined
+}
+
+/** What the per-channel SecretResolved condition is derived from in one turn. */
+type ChannelSecretConditionInput = {
+  snapshot: ChannelReaderSnapshot
+  /**
+   * Secret names whose read answered 404 in this turn. Undefined when the turn
+   * has no such verdict: in a reconcile, the reader RBAC, the revision or the
+   * Deployment step threw. A revision patch passes the computed set even when
+   * its Deployment patch throws, and writes no condition when its RBAC step or
+   * a Secret read throws. While undefined, channels that name their own
+   * credentials Secret get no verdict (logged): a stored condition about the
+   * same Host and Secret stays, one about another Host or reference becomes
+   * `Unknown`, and the unavailable-credentials gauge is left unchanged.
+   */
+  notFoundSecretNames: ReadonlySet<string> | undefined
+}
+
+type ChannelSecretCondition = {
+  status: 'True' | 'False' | 'Unknown'
+  reason:
+    | 'NoSecretRef'
+    | 'ReaderAccessNotGranted'
+    | 'SecretNotFound'
+    | 'SecretFound'
+    | 'ReaderNotReconciled'
+  message: string
+}
+
+type CommunicationChannelStatusRead = {
+  metadata?: { resourceVersion?: string }
+  spec?: { hostRef?: string; credentialsSecretRef?: { name?: string } }
+  status?: {
+    conditions?: Array<{
+      type: string
+      status: string
+      reason?: string
+      message?: string
+      lastTransitionTime?: string
+    }>
+  }
+}
+
+const CHANNEL_SECRET_CONDITION_MAX_ATTEMPTS = 3
 
 /**
  * The workflow-control scopes a first-party Host's mcp-host control token needs
@@ -426,9 +631,47 @@ const LEGACY_EMPTY_RUNTIME_TOKEN_REVISION = createHash('sha256')
 const WORKFLOW_TOKEN_MOUNT_PATH = '/var/run/clerum/workflow-tokens'
 const MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE_PATH = `${WORKFLOW_TOKEN_MOUNT_PATH}/${MCP_HOST_RUNTIME_TOKEN_SECRET_CONTROL_KEY}`
 const MCP_HOST_RUNTIME_AUTH_STATE_PATH = '/var/run/clerum/workflow-auth'
-// ─── Stateless lifecycle (Stage 2) ─────────────────────────────────────────
-/** Durable session-state dir, mounted from the workspace PVC's state/ subPath. */
-const STATE_MOUNT_PATH = '/var/lib/clerum/state'
+/**
+ * Restricted-PSA-compliant container securityContext shared by the mcp-host
+ * container and the workspace-layout-merge initContainer. MCC shared-tenant
+ * namespaces (mcp-host-<slug>) enforce the `restricted` PodSecurity standard;
+ * without these fields the ReplicaSet gets FailedCreate and never schedules a
+ * pod. UID/GID 1001 = the image's baked-in `nodejs` user; it must match the
+ * pod-level securityContext and the existing workspace PVC ownership so
+ * re-rolls don't EACCES. readOnlyRootFilesystem is intentionally NOT set —
+ * mcp-host writes outside its mounted /tmp + workspace volumes and restricted
+ * PSA does not require it.
+ */
+function hostContainerSecurityContext(): k8s.V1SecurityContext {
+  return {
+    allowPrivilegeEscalation: false,
+    runAsNonRoot: true,
+    runAsUser: 1001,
+    runAsGroup: 1001,
+    capabilities: { drop: ['ALL'] },
+    seccompProfile: { type: 'RuntimeDefault' },
+  }
+}
+
+/**
+ * Without a base the Host template stays byte-identical, so removing the
+ * ConfigMap key does not leave a stray variable behind. The flag only travels
+ * with a base: on its own it has nothing to unlock.
+ */
+export function mcpHostProfileUiEnv(source: {
+  mcpHostProfileUiBaseUrl: string | undefined
+  mcpHostAllowLoopbackProfileUi: boolean
+}): k8s.V1EnvVar[] {
+  if (!source.mcpHostProfileUiBaseUrl) return []
+  const env: k8s.V1EnvVar[] = [
+    { name: 'MCP_HOST_PROFILE_UI_BASE_URL', value: source.mcpHostProfileUiBaseUrl },
+  ]
+  if (source.mcpHostAllowLoopbackProfileUi) {
+    env.push({ name: 'MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI', value: 'true' })
+  }
+  return env
+}
+
 const log = hccLogger.child({ module: 'host-reconciler' })
 
 function throwCleanupFailures(failures: unknown[], message: string): void {
@@ -449,6 +692,12 @@ export class HostFleetReconcileError extends AggregateError {
 }
 
 type HostReconcilerDeps = {
+  /**
+   * Registers and follows session catalog rebuilds requested on the Host
+   * annotation, off the reconcile chain. Optional: k8sClient wires it only when
+   * CONTROL_API_BASE_URL is set; without it no rebuild is registered.
+   */
+  sessionCatalogRebuildObserver?: SessionCatalogRebuildObserver
   appsApi?: k8s.AppsV1Api
   coreApi?: k8s.CoreV1Api
   networkingApi?: k8s.NetworkingV1Api
@@ -474,18 +723,21 @@ type HostReconcilerDeps = {
    */
   hostFrontsOAuthServer?: HostFrontsOAuthServerFn
   /**
-   * Count CommunicationChannels referencing this Host. Used by
-   * `buildChannelReaderDeployment` to compute `spec.replicas`
-   * (0 when no CCs, 1 when 1+). Wired by `McpServerWatcher` from
-   * its `communicationChannels` cache. Default returns 0 — Hosts
-   * without a wired counter scale to replicas=0.
+   * Count CommunicationChannels referencing this Host. Read by
+   * `hasChannelIngress` and by the stateless lifecycle checks; reader replicas
+   * come from the pass's reader snapshot (`takeReaderSnapshot`), not from this
+   * count. Wired by `McpServerWatcher` from its `communicationChannels` cache.
+   * Default returns 0.
    */
   countCommunicationChannels?: (hostName: string) => number
   /**
    * Find every CommunicationChannel whose `spec.hostRef` equals the given
-   * host name. Used by `patchChannelReaderRevisionAnnotation` to discover
-   * which Secret(s) a host depends on. Wired by `McpServerWatcher` from
-   * its `communicationChannels` cache.
+   * host name. Read only by `takeReaderSnapshot`: in a reconcile that snapshot
+   * drives the reader's RBAC, credentials revision, replica count and
+   * per-channel `SecretResolved` conditions; in
+   * `patchChannelReaderRevisionAnnotation` it drives the RBAC, the revision and
+   * the conditions. Wired by `McpServerWatcher` from its
+   * `communicationChannels` cache.
    */
   findCommunicationChannelsByHostRef?: (host: string) => CommunicationChannelCRD[]
   /**
@@ -496,11 +748,13 @@ type HostReconcilerDeps = {
    */
   findCommunicationChannelsByCredentialsSecretName?: (name: string) => CommunicationChannelCRD[]
   /**
-   * B2: Returns true once the McpServerWatcher has completed its CC
-   * initial-list startup block. HostReconciler uses this to avoid
-   * scaling an existing channel-reader Deployment to 0 when the cache
-   * is still empty (e.g. during startup or after a CC-load failure).
-   * Default returns false — safe: preserves existing replicas until wired.
+   * Returns true once the McpServerWatcher has completed its CC
+   * initial-list startup block. While it is false HostReconciler creates or
+   * updates no channel-reader RBAC or Deployment, patches no revision and
+   * writes no SecretResolved condition (runtime teardown still deletes them),
+   * because an empty cache (startup, or after a CC-load failure) would revoke
+   * every Secret grant and scale the reader to 0. Default returns false until
+   * wired.
    */
   isCommunicationChannelCacheSynced?: () => boolean
   infrastructureTelemetryReporter?: InfrastructureTelemetryReporter
@@ -582,9 +836,12 @@ export class HostReconciler {
   ) => CommunicationChannelCRD[]
   private readonly infrastructureTelemetryReporter?: InfrastructureTelemetryReporter
   private readonly administrativeOutcomeReporter?: AdministrativeOutcomeReporter
+  private readonly sessionCatalogRebuildObserver?: SessionCatalogRebuildObserver
   private readonly gfsTokenLifecycleEvidence = new Map<string, GfsTokenLifecycleOutcome>()
-  // B2: whether the CC cache initial-list has completed. Defaults to false
-  // (safe: preserves existing Deployment replicas until wired by McpServerWatcher).
+  // Whether the CC cache initial-list has completed. Defaults to false: until
+  // McpServerWatcher wires it, HostReconciler creates or updates no reader RBAC
+  // or Deployment, patches no revision and writes no SecretResolved condition
+  // (runtime teardown still deletes them).
   private ccCacheSyncedFn: () => boolean = () => false
   /**
    * Resolve the current cached Host object by name. Wired by McpServerWatcher
@@ -636,15 +893,17 @@ export class HostReconciler {
 
   constructor(kc: k8s.KubeConfig, deps?: HostReconcilerDeps) {
     this.appsApi =
-      deps?.appsApi ?? makeHostK8sApiClient(kc, k8s.AppsV1Api, config.hostK8sRequestTimeoutMs)
+      deps?.appsApi ??
+      makeK8sApiClientWithDeadline(kc, k8s.AppsV1Api, config.hostK8sRequestTimeoutMs)
     this.coreApi =
-      deps?.coreApi ?? makeHostK8sApiClient(kc, k8s.CoreV1Api, config.hostK8sRequestTimeoutMs)
+      deps?.coreApi ??
+      makeK8sApiClientWithDeadline(kc, k8s.CoreV1Api, config.hostK8sRequestTimeoutMs)
     this.networkingApi =
       deps?.networkingApi ??
-      makeHostK8sApiClient(kc, k8s.NetworkingV1Api, config.hostK8sRequestTimeoutMs)
+      makeK8sApiClientWithDeadline(kc, k8s.NetworkingV1Api, config.hostK8sRequestTimeoutMs)
     this.rbacApi =
       deps?.rbacApi ??
-      makeHostK8sApiClient(kc, k8s.RbacAuthorizationV1Api, config.hostK8sRequestTimeoutMs)
+      makeK8sApiClientWithDeadline(kc, k8s.RbacAuthorizationV1Api, config.hostK8sRequestTimeoutMs)
     this.kubeConfig = kc
     this.customApiInstance = deps?.customApi
     this.now = deps?.now ?? (() => new Date())
@@ -657,6 +916,7 @@ export class HostReconciler {
       deps?.findCommunicationChannelsByCredentialsSecretName ?? (() => [])
     this.infrastructureTelemetryReporter = deps?.infrastructureTelemetryReporter
     this.administrativeOutcomeReporter = deps?.administrativeOutcomeReporter
+    this.sessionCatalogRebuildObserver = deps?.sessionCatalogRebuildObserver
     if (deps?.isCommunicationChannelCacheSynced) {
       this.ccCacheSyncedFn = deps.isCommunicationChannelCacheSynced
     }
@@ -691,10 +951,40 @@ export class HostReconciler {
     })
   }
 
+  private async assertRpcProxyEdgeCohortReady(): Promise<void> {
+    const namespace = config.rpcProxyNamespace
+    let deployment: k8s.V1Deployment
+    try {
+      deployment = await this.appsApi.readNamespacedDeployment({
+        name: RPC_PROXY_DEPLOYMENT_NAME,
+        namespace,
+      })
+    } catch (error) {
+      throw rpcProxyEdgeCohortReadError('deployment-read-failed', namespace, error)
+    }
+    let pods: k8s.V1PodList
+    try {
+      pods = await this.coreApi.listNamespacedPod({
+        namespace,
+        labelSelector: RPC_PROXY_POD_SELECTOR,
+      })
+    } catch (error) {
+      throw rpcProxyEdgeCohortReadError('pod-list-failed', namespace, error)
+    }
+    const blockers = rpcProxyProtocolCohortBlockers(deployment, pods.items ?? [])
+    if (blockers.length > 0) {
+      throw new RpcProxyEdgeCohortBarrierError(
+        'cohort-not-ready',
+        `RPC Proxy edge protocol cohort is not fully on ${RPC_PROXY_EDGE_PROTOCOL_V1}; ` +
+          `strict MCP Host rollout is blocked: ${blockers.join('; ')}`
+      )
+    }
+  }
+
   /** CustomObjects API client for Host /status writes (lazily constructed). */
   private get customApi(): k8s.CustomObjectsApi {
     if (!this.customApiInstance) {
-      this.customApiInstance = makeHostK8sApiClient(
+      this.customApiInstance = makeK8sApiClientWithDeadline(
         this.kubeConfig,
         k8s.CustomObjectsApi,
         config.hostK8sRequestTimeoutMs
@@ -782,7 +1072,7 @@ export class HostReconciler {
   }
 
   /**
-   * B2: Late-bound setter so McpServerWatcher can wire up the CC cache-sync
+   * Late-bound setter so McpServerWatcher can wire up the CC cache-sync
    * flag after this reconciler is constructed. Pattern mirrors
    * setCountCommunicationChannels.
    */
@@ -916,9 +1206,8 @@ export class HostReconciler {
   }
 
   /**
-   * Late-bound setter for the host-ref lookup used by
-   * `patchChannelReaderRevisionAnnotation` to discover Secret(s) referenced
-   * by a host's CCs. Wired by `McpServerWatcher` from its
+   * Late-bound setter for the host-ref lookup that `takeReaderSnapshot` reads.
+   * Wired by `McpServerWatcher` from its
    * `communicationChannels` cache. Pattern mirrors setCountCommunicationChannels.
    */
   setFindCommunicationChannelsByHostRef(fn: (host: string) => CommunicationChannelCRD[]): void {
@@ -1973,8 +2262,8 @@ export class HostReconciler {
       this.codexSnapshot = parseAllowedModelsSnapshot(cm)
     } catch (err) {
       const timeout =
-        err instanceof HostK8sRequestTimeoutError ||
-        (err as { code?: string }).code === HOST_K8S_REQUEST_TIMEOUT_CODE
+        err instanceof K8sRequestTimeoutError ||
+        (err as { code?: string }).code === K8S_REQUEST_TIMEOUT_CODE
       if (timeout) {
         this.lastCodexConfigMap = undefined
         this.codexSnapshot = snapshotFromConfigMapError('timeout')
@@ -2759,6 +3048,7 @@ export class HostReconciler {
 
   private clearStatus(name: string): void {
     this.statusMap.delete(name)
+    this.sessionCatalogRebuildObserver?.forget(name)
     this.reconcileGenerations.delete(name)
     this.statusGenerations.delete(name)
     this.lifecycle.clearHost(name)
@@ -3051,7 +3341,11 @@ export class HostReconciler {
         },
       },
       spec: {
-        storageClassName: config.hostWorkspaceStorageClassName,
+        // Unset: omit the field so the cluster's default StorageClass applies.
+        // An explicit "" is kept; in Kubernetes it disables dynamic provisioning.
+        ...(config.hostWorkspaceStorageClassName !== undefined
+          ? { storageClassName: config.hostWorkspaceStorageClassName }
+          : {}),
         accessModes: ['ReadWriteOnce'],
         resources: {
           requests: {
@@ -3070,14 +3364,14 @@ export class HostReconciler {
    *   - env       = CLERUM_HOST_REF=<host>
    *   - annotation clerum.io/credentials-revision=<sha256> when provided
    *
-   * `secretRevision` is sha256(canonicalJSON(secret.data)); empty string
-   * means "no Secret yet — boot with optional envFrom; SecretInformer will
-   * patch the annotation later, triggering a roll".
+   * `secretRevision` is the sha256 of the Host's credentials Secrets; empty
+   * string means no channel of the Host names its own Secret, and the
+   * annotation is left out.
    */
   private buildChannelReaderDeployment(
     host: HostCRD,
     secretRevision: string,
-    existingReplicas?: number
+    ccCount: number
   ): k8s.V1Deployment {
     const name = `channel-reader-${host.name}`
     const annotations: Record<string, string> = {}
@@ -3120,22 +3414,11 @@ export class HostReconciler {
       [HOST_LABEL]: host.name,
       [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
     }
-    // Replica count is driven by CommunicationChannel count for this Host (#281):
-    // 0 CCs → no pod runs (saves ~128Mi RAM on idle Hosts); 1+ CCs → one pod
-    // polls. McpServerWatcher injects the counter via setCountCommunicationChannels;
-    // the default returns 0, so any Host whose counter hasn't been wired up
-    // scales to 0 (safe — Telegram polling halts but no resource leak).
-    //
-    // B2 — guard against spurious scale-to-0 during startup:
-    // If the CC cache has NOT finished its initial list (ccCacheSyncedFn returns
-    // false) AND we know the existing Deployment already has replicas=N, preserve
-    // those replicas rather than forcing them to 0. This prevents a restart of
-    // HCC from momentarily killing a live channel-reader before the CC cache is
-    // populated. Once the cache is synced the normal ccCount logic takes over.
-    const ccCount = this.countCommunicationChannels(host.name)
-    const cacheIsSynced = this.ccCacheSyncedFn()
-    const desiredReplicas =
-      !cacheIsSynced && existingReplicas !== undefined ? existingReplicas : ccCount > 0 ? 1 : 0
+    // Replica count is driven by the Host's CommunicationChannel count in the
+    // pass's snapshot (#281): 0 CCs → no pod runs (saves ~128Mi RAM on idle
+    // Hosts); 1+ CCs → one pod polls. Callers build a snapshot only from an
+    // authoritative cache, so an unsynced cache never scales a live reader to 0.
+    const desiredReplicas = ccCount > 0 ? 1 : 0
     return {
       apiVersion: 'apps/v1',
       kind: 'Deployment',
@@ -3149,7 +3432,7 @@ export class HostReconciler {
             ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
           },
           spec: {
-            serviceAccountName: 'clerum-channel-reader',
+            serviceAccountName: name,
             containers: [
               {
                 name: 'channel-reader',
@@ -3292,28 +3575,253 @@ export class HostReconciler {
   }
 
   /**
+   * Take the channel-reader inventory of one Host from the CommunicationChannel
+   * cache. The sync flag and the Host's channels are read with no await between
+   * them, so one pass never mixes two cache states. Returns undefined while the
+   * cache is not authoritative: an empty list from an unsynced cache would
+   * revoke every Secret grant and scale the reader to zero.
+   */
+  private takeReaderSnapshot(hostName: string): ChannelReaderSnapshot | undefined {
+    if (!this.ccCacheSyncedFn()) return undefined
+    const channels = this.findCommunicationChannelsByHostRef(hostName).map(cc => ({
+      name: cc.name,
+      namespace: cc.namespace,
+      ...(cc.spec.credentialsSecretRef?.name
+        ? { secretName: cc.spec.credentialsSecretRef.name }
+        : {}),
+    }))
+    const secretNames = [
+      ...new Set(
+        channels
+          .map(grantedCredentialsSecretName)
+          .filter((name): name is string => name !== undefined)
+      ),
+    ].sort()
+    return { ccCount: channels.length, secretNames, channels }
+  }
+
+  private channelReaderRbacLabels(hostName: string): Record<string, string> {
+    return {
+      [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+      [HOST_LABEL]: hostName,
+      'clerum.io/component': 'channel-reader',
+    }
+  }
+
+  /**
+   * Ensure the per-Host channel-reader ServiceAccount, Role and RoleBinding in
+   * the channels namespace for one snapshot. The Role lets the reader list and
+   * watch CommunicationChannels and get exactly the snapshot's granted Secrets:
+   * the own credentials Secrets its Host's channels name.
+   *
+   * Stricter than the Host-namespace RBAC helpers: these objects live in the
+   * shared channels namespace, so an object that HCC does not own for this
+   * Host, or a binding to another Role, is refused rather than kept. Binding
+   * this Host's Secret names to a foreign ServiceAccount would hand them to
+   * another workload.
+   */
+  private async ensureChannelReaderRbac(
+    hostName: string,
+    secretNames: readonly string[],
+    revalidate: () => void
+  ): Promise<void> {
+    const name = `channel-reader-${hostName}`
+    const ns = config.channelsNamespace
+    const labels = this.channelReaderRbacLabels(hostName)
+    const requireOwned = (
+      kind: string,
+      resource: { metadata?: { labels?: Record<string, string> } }
+    ) => {
+      if (!HostReconciler.isHccOwnedHostResource(resource, hostName)) {
+        throw new Error(
+          `channel-reader ${kind} "${ns}/${name}" is not HCC-owned for Host "${hostName}"`
+        )
+      }
+    }
+    const mutationAllowed = () => {
+      revalidate()
+      return true
+    }
+
+    let serviceAccount: k8s.V1ServiceAccount | undefined
+    try {
+      serviceAccount = await observeExistenceRead('ServiceAccount', () =>
+        this.coreApi.readNamespacedServiceAccount({ name, namespace: ns })
+      )
+    } catch (error) {
+      if (getErrorCode(error) !== 404) throw error
+    }
+    if (serviceAccount === undefined) {
+      revalidate()
+      await observeCreate('ServiceAccount', () =>
+        this.coreApi.createNamespacedServiceAccount({
+          namespace: ns,
+          body: {
+            apiVersion: 'v1',
+            kind: 'ServiceAccount',
+            metadata: { name, namespace: ns, labels },
+          },
+        })
+      )
+    } else {
+      requireOwned('ServiceAccount', serviceAccount)
+    }
+
+    const desiredRules: k8s.V1PolicyRule[] = [
+      {
+        apiGroups: ['clerum.io'],
+        resources: ['communicationchannels'],
+        verbs: ['list', 'watch'],
+      },
+    ]
+    if (secretNames.length > 0) {
+      desiredRules.push({
+        apiGroups: [''],
+        resources: ['secrets'],
+        verbs: ['get'],
+        resourceNames: [...secretNames],
+      })
+    }
+    const desiredRole: k8s.V1Role = {
+      apiVersion: 'rbac.authorization.k8s.io/v1',
+      kind: 'Role',
+      metadata: { name, namespace: ns, labels },
+      rules: desiredRules,
+    }
+    const readRole = () =>
+      observeExistenceRead('Role', () => this.rbacApi.readNamespacedRole({ name, namespace: ns }))
+    let role: k8s.V1Role | undefined
+    try {
+      role = await readRole()
+    } catch (error) {
+      if (getErrorCode(error) !== 404) throw error
+    }
+    if (role === undefined) {
+      revalidate()
+      await observeCreate('Role', () =>
+        this.rbacApi.createNamespacedRole({ namespace: ns, body: desiredRole })
+      )
+    } else {
+      requireOwned('Role', role)
+      let firstRole: k8s.V1Role | undefined = role
+      await replaceWithConflictRetry({
+        description: `channel-reader Role "${name}"`,
+        logPrefix: '[HostReconciler]',
+        body: desiredRole,
+        read: () => {
+          if (firstRole !== undefined) {
+            const observed = firstRole
+            firstRole = undefined
+            return Promise.resolve(observed)
+          }
+          return readRole()
+        },
+        validateExisting: existing => requireOwned('Role', existing),
+        missingIsError: true,
+        mutationAllowed,
+        isUpToDate: roleMatchesDesired,
+        replace: next => this.rbacApi.replaceNamespacedRole({ name, namespace: ns, body: next }),
+      })
+    }
+
+    const desiredRoleRef: k8s.V1RoleRef = {
+      apiGroup: 'rbac.authorization.k8s.io',
+      kind: 'Role',
+      name,
+    }
+    const desiredSubjects: k8s.RbacV1Subject[] = [{ kind: 'ServiceAccount', name, namespace: ns }]
+    const desiredBinding: k8s.V1RoleBinding = {
+      apiVersion: 'rbac.authorization.k8s.io/v1',
+      kind: 'RoleBinding',
+      metadata: { name, namespace: ns, labels },
+      roleRef: desiredRoleRef,
+      subjects: desiredSubjects,
+    }
+    const readBinding = () =>
+      observeExistenceRead('RoleBinding', () =>
+        this.rbacApi.readNamespacedRoleBinding({ name, namespace: ns })
+      )
+    let binding: k8s.V1RoleBinding | undefined
+    try {
+      binding = await readBinding()
+    } catch (error) {
+      if (getErrorCode(error) !== 404) throw error
+    }
+    if (binding === undefined) {
+      revalidate()
+      await observeCreate('RoleBinding', () =>
+        this.rbacApi.createNamespacedRoleBinding({ namespace: ns, body: desiredBinding })
+      )
+      return
+    }
+    requireOwned('RoleBinding', binding)
+    const roleRef = binding.roleRef
+    if (
+      roleRef?.apiGroup !== desiredRoleRef.apiGroup ||
+      roleRef?.kind !== desiredRoleRef.kind ||
+      roleRef?.name !== desiredRoleRef.name
+    ) {
+      // roleRef is immutable in Kubernetes; a binding to another Role is not ours to repair.
+      throw new Error(`channel-reader RoleBinding "${ns}/${name}" roleRef differs`)
+    }
+    let firstBinding: k8s.V1RoleBinding | undefined = binding
+    await replaceWithConflictRetry({
+      description: `channel-reader RoleBinding "${name}"`,
+      logPrefix: '[HostReconciler]',
+      body: desiredBinding,
+      read: () => {
+        if (firstBinding !== undefined) {
+          const observed = firstBinding
+          firstBinding = undefined
+          return Promise.resolve(observed)
+        }
+        return readBinding()
+      },
+      validateExisting: existing => requireOwned('RoleBinding', existing),
+      missingIsError: true,
+      mutationAllowed,
+      isUpToDate: (_next, existing) =>
+        isDeepStrictEqual(
+          (existing.subjects ?? []).map(subject => ({
+            kind: subject.kind,
+            name: subject.name,
+            namespace: subject.namespace,
+          })),
+          desiredSubjects
+        ),
+      replace: next =>
+        this.rbacApi.replaceNamespacedRoleBinding({ name, namespace: ns, body: next }),
+    })
+  }
+
+  /**
    * Idempotent reconcile of the per-Host channel-reader Deployment. Mirrors
    * the PVC create-or-replace pattern at hostReconciler.ts:497-519.
    *
-   * - Reads existing per-host credentials Secret to seed the
+   * - Reads the credentials Secrets the reader is granted to seed the
    *   clerum.io/credentials-revision pod template annotation, so the initial
    *   pod boots with the right hash and doesn't get rolled twice when
    *   SecretInformer fires later.
    * - Reads before creation and compares a server-normalized Deployment; it
-   *   replaces only meaningful drift. Conflict retries rebuild against the
-   *   latest live replica count. A Deployment owned by a different host is
+   *   replaces only meaningful drift. Replicas come from the snapshot's
+   *   channel count on every attempt. A Deployment owned by a different host is
    *   never overwritten: the initial read skips, and a retry-time ownership
    *   change throws so write_skips_total does not count the refusal as a
    *   healthy no-op.
+   * - Returns the credentials Secret names whose read answered 404 while the
+   *   revision was computed.
    */
   private async reconcileChannelReaderDeployment(
     host: HostCRD,
+    readerSnapshot: ChannelReaderSnapshot,
     revalidate?: () => void
-  ): Promise<void> {
+  ): Promise<ReadonlySet<string>> {
     const name = `channel-reader-${host.name}`
     const ns = config.channelsNamespace
-    const revision = await this.computeChannelReaderRevisionForHost(host.name)
-    const desired = this.buildChannelReaderDeployment(host, revision)
+    const { revision, notFoundSecretNames } = await this.computeChannelReaderRevisionForHost(
+      readerSnapshot.secretNames
+    )
+    const desired = this.buildChannelReaderDeployment(host, revision, readerSnapshot.ccCount)
     const mutationAllowed = () => {
       revalidate?.()
       return true
@@ -3344,7 +3852,7 @@ export class HostReconciler {
         await replaceWithConflictRetry({
           description: `channel-reader Deployment "${name}"`,
           logPrefix: '[HostReconciler]',
-          body: this.buildChannelReaderDeployment(host, revision, existing.spec?.replicas),
+          body: this.buildChannelReaderDeployment(host, revision, readerSnapshot.ccCount),
           mutationAllowed,
           read: () => {
             if (snapshot !== undefined) {
@@ -3356,16 +3864,16 @@ export class HostReconciler {
           },
           replace: body => this.appsApi.replaceNamespacedDeployment({ name, namespace: ns, body }),
           mergeExisting: (_body, fresh) => {
-            const desiredWithLiveReplicas = this.buildChannelReaderDeployment(
+            const rebuilt = this.buildChannelReaderDeployment(
               host,
               revision,
-              fresh.spec?.replicas
+              readerSnapshot.ccCount
             )
-            desiredWithLiveReplicas.metadata = {
-              ...desiredWithLiveReplicas.metadata,
+            rebuilt.metadata = {
+              ...rebuilt.metadata,
               resourceVersion: fresh.metadata?.resourceVersion,
             }
-            return preserveChannelReaderDeploymentAnnotations(desiredWithLiveReplicas, fresh)
+            return preserveChannelReaderDeploymentAnnotations(rebuilt, fresh)
           },
           validateExisting: fresh => {
             const freshOwnerHost = fresh.metadata?.labels?.[HOST_LABEL]
@@ -3379,19 +3887,24 @@ export class HostReconciler {
         })
       },
     })
+    return notFoundSecretNames
   }
 
   /**
    * Patch the `clerum.io/credentials-revision` annotation on the per-Host
    * channel-reader Deployment so K8s rolls the pod. Revision = sha256 of
-   * the host's credentials Secret content (empty when no per-CC Secret
-   * resolves yet). Idempotent on unchanged input — patches the same value
-   * are no-ops at the K8s layer.
+   * the content of the credentials Secrets the reader is granted. When it is
+   * granted none the annotation is removed, as a Host reconcile does.
+   * Idempotent on unchanged input — patches the same value are no-ops at the
+   * K8s layer.
    *
    * Strategic-merge-patch preserves any other annotations on the pod
-   * template. 404 on the Deployment is benign (no per-Host pod for that
-   * host yet — McpServerWatcher's fullReconcile will create one when the
-   * Host CRD is present).
+   * template.
+   *
+   * A Host without a channel-reader Deployment has no pod to roll: the turn
+   * ends there, before it writes reader RBAC, conditions or the gauge. The
+   * next Host reconcile that reaches its channel-reader step creates the
+   * Deployment and writes them.
    */
   async patchChannelReaderRevisionAnnotation(hostName: string): Promise<void> {
     const capturedAuthority = this.captureHostMutationAuthority()
@@ -3414,32 +3927,73 @@ export class HostReconciler {
           : () => this.requireHostMutationAuthority(action, capturedAuthority)
 
         revalidate()
-        const revision = await this.computeChannelReaderRevisionForHost(hostName)
-        // The revision calculation can await multiple Secret reads. Revalidate
-        // Host LIST/WATCH authority plus UID and generation immediately before
-        // entering the Kubernetes mutation, while still holding this Host lane.
-        revalidate()
-        const patchBody = {
-          spec: {
-            template: {
-              metadata: {
-                annotations: { 'clerum.io/credentials-revision': revision },
+        const snapshot = this.takeReaderSnapshot(hostName)
+        if (snapshot === undefined) {
+          log.warn(
+            'CommunicationChannel inventory not authoritative; skipping channel-reader revision patch',
+            { deployment: depName }
+          )
+          return
+        }
+        try {
+          await this.appsApi.readNamespacedDeployment({
+            name: depName,
+            namespace: config.channelsNamespace,
+          })
+        } catch (err) {
+          if (getErrorCode(err) !== 404) throw err
+          log.info('No channel-reader Deployment; skipping revision patch', {
+            deployment: depName,
+          })
+          return
+        }
+        try {
+          await this.ensureChannelReaderRbac(hostName, snapshot.secretNames, revalidate)
+        } catch (err) {
+          // Logged here whatever its code: a 404-coded failure (a create in a
+          // missing namespace) would otherwise end silently at the outer catch.
+          log.error('Failed to ensure channel-reader RBAC; skipping revision patch', {
+            deployment: depName,
+            err,
+          })
+          return
+        }
+        const { revision, notFoundSecretNames } = await this.computeChannelReaderRevisionForHost(
+          snapshot.secretNames
+        )
+        try {
+          // The revision calculation can await multiple Secret reads. Revalidate
+          // Host LIST/WATCH authority plus UID and generation immediately before
+          // entering the Kubernetes mutation, while still holding this Host lane.
+          revalidate()
+          const patchBody = {
+            spec: {
+              template: {
+                metadata: {
+                  // null deletes the key in a strategic merge patch.
+                  annotations: { 'clerum.io/credentials-revision': revision || null },
+                },
               },
             },
-          },
-        }
-        await this.appsApi.patchNamespacedDeployment(
-          { name: depName, namespace: config.channelsNamespace, body: patchBody },
-          {
-            middleware: [
-              k8s.setHeaderMiddleware('Content-Type', 'application/strategic-merge-patch+json'),
-            ],
           }
-        )
-        log.info('Patched channel-reader credentials-revision', {
-          deployment: depName,
-          revision: revision || '(empty)',
-        })
+          await this.appsApi.patchNamespacedDeployment(
+            { name: depName, namespace: config.channelsNamespace, body: patchBody },
+            {
+              middleware: [
+                k8s.setHeaderMiddleware('Content-Type', 'application/strategic-merge-patch+json'),
+              ],
+            }
+          )
+          log.info('Patched channel-reader credentials-revision', {
+            deployment: depName,
+            revision: revision || '(empty)',
+          })
+        } finally {
+          await this.writeChannelSecretConditions(hostName, revalidate, {
+            snapshot,
+            notFoundSecretNames,
+          })
+        }
       })
     } catch (err) {
       if (getErrorCode(err) === 404) return
@@ -3451,23 +4005,18 @@ export class HostReconciler {
   }
 
   /**
-   * Compute the revision for a host by hashing the data of the Secret(s)
-   * referenced by all CCs that resolve to this host. Used by
-   * patchChannelReaderRevisionAnnotation. Returns '' when no Secret is
-   * resolvable yet.
-   *
-   * Wiring: a `findCommunicationChannelsByHostRef` dependency is injected
-   * via setFindCommunicationChannelsByHostRef from McpServerWatcher.
+   * Compute the revision for a host by hashing the data of the credentials
+   * Secrets its snapshot grants. Returns '' when the snapshot grants none, and
+   * the names whose read answered 404 (they are left out of the hash). Any
+   * other read failure rejects.
    */
-  private async computeChannelReaderRevisionForHost(hostName: string): Promise<string> {
-    const ccs = this.findCommunicationChannelsByHostRef(hostName)
-    const secretNames = new Set<string>()
-    for (const cc of ccs) {
-      if (cc.spec.credentialsSecretRef?.name) secretNames.add(cc.spec.credentialsSecretRef.name)
-    }
-    if (secretNames.size === 0) return ''
+  private async computeChannelReaderRevisionForHost(
+    secretNames: readonly string[]
+  ): Promise<{ revision: string; notFoundSecretNames: ReadonlySet<string> }> {
+    const notFoundSecretNames = new Set<string>()
+    if (secretNames.length === 0) return { revision: '', notFoundSecretNames }
 
-    const sortedNames = [...secretNames].sort()
+    const sortedNames = [...new Set(secretNames)].sort()
     const combined: Record<string, Record<string, string>> = {}
     for (const name of sortedNames) {
       try {
@@ -3477,12 +4026,218 @@ export class HostReconciler {
         })
         combined[name] = (secret.data ?? {}) as Record<string, string>
       } catch (err) {
-        if (getErrorCode(err) === 404) continue
+        if (getErrorCode(err) === 404) {
+          notFoundSecretNames.add(name)
+          continue
+        }
         throw err
       }
     }
     const canonical = canonicalStringify(combined)
-    return createHash('sha256').update(canonical).digest('hex')
+    return {
+      revision: createHash('sha256').update(canonical).digest('hex'),
+      notFoundSecretNames,
+    }
+  }
+
+  /**
+   * Record on each of the Host's CommunicationChannels whether its channel
+   * reader can use the credentials Secret (`SecretResolved` condition), and
+   * publish the count of channels that cannot.
+   *
+   * Runs last in a reconcile's reader block and in a revision patch turn that
+   * reached its Deployment patch. It derives every verdict from the turn's own
+   * inputs, never from the cache or the Host status. A turn that did not
+   * resolve the credentials Secrets, for example because its reader RBAC step
+   * failed, does not know what the stored Role grants: it gives no verdict for
+   * a channel that names its own Secret and leaves the count unchanged. Such a
+   * channel keeps a stored condition that is about this Host and this Secret,
+   * and a channel without one gets none. Any other stored condition describes
+   * a Host or a reference the channel no longer has, so it becomes `Unknown`.
+   *
+   * Nothing raised here leaves this method: a failed write is logged and the
+   * next channel is written, and a failed admission check ends the method, so
+   * the caller's result is the same as without it.
+   */
+  private async writeChannelSecretConditions(
+    hostName: string,
+    revalidate: () => void,
+    input: ChannelSecretConditionInput
+  ): Promise<void> {
+    const { snapshot, notFoundSecretNames } = input
+    const namespace = config.channelsNamespace
+    const verdictsComplete = notFoundSecretNames !== undefined
+    const verdicts: Array<{
+      channel: ChannelReaderSnapshot['channels'][number]
+      condition: ChannelSecretCondition
+      /** Set when the turn has no verdict: the stored conditions that stay. */
+      keeps?: ChannelSecretCondition[]
+    }> = []
+    for (const channel of snapshot.channels) {
+      const secretName = channel.secretName
+      if (secretName === undefined) {
+        verdicts.push({
+          channel,
+          condition: {
+            status: 'True',
+            reason: 'NoSecretRef',
+            message: `No credentials Secret is referenced; the channel reader of Host "${hostName}" needs none.`,
+          },
+        })
+      } else if (grantedCredentialsSecretName(channel) === undefined) {
+        verdicts.push({
+          channel,
+          condition: {
+            status: 'False',
+            reason: 'ReaderAccessNotGranted',
+            message: `Secret "${namespace}/${secretName}" is not this channel's credentials Secret ("${namespace}/${communicationChannelCredentialsSecretName(channel.name)}"). HCC grants the channel reader of Host "${hostName}" access to a channel's own credentials Secret only, so this reference grants none.`,
+          },
+        })
+      } else {
+        const notFound: ChannelSecretCondition = {
+          status: 'False',
+          reason: 'SecretNotFound',
+          message: `Secret "${namespace}/${secretName}" was not found for Host "${hostName}".`,
+        }
+        const found: ChannelSecretCondition = {
+          status: 'True',
+          reason: 'SecretFound',
+          message: `Secret "${namespace}/${secretName}" is available to the channel reader of Host "${hostName}".`,
+        }
+        if (notFoundSecretNames === undefined) {
+          const unknown: ChannelSecretCondition = {
+            status: 'Unknown',
+            reason: 'ReaderNotReconciled',
+            message: `HCC could not set up the channel reader of Host "${hostName}", so it is not known whether the reader can use Secret "${namespace}/${secretName}".`,
+          }
+          verdicts.push({ channel, condition: unknown, keeps: [found, notFound] })
+        } else {
+          verdicts.push({
+            channel,
+            condition: notFoundSecretNames.has(secretName) ? notFound : found,
+          })
+        }
+      }
+    }
+    if (
+      !verdictsComplete &&
+      snapshot.channels.some(channel => grantedCredentialsSecretName(channel) !== undefined)
+    ) {
+      log.warn(
+        'channel-reader credentials Secrets were not resolved in this turn; no SecretResolved verdict for channels with a Secret',
+        { host: hostName }
+      )
+    }
+
+    const admitted = (): boolean => {
+      try {
+        revalidate()
+        return true
+      } catch (err) {
+        log.info('Host no longer admitted; skipping CommunicationChannel SecretResolved writes', {
+          host: hostName,
+          err,
+        })
+        return false
+      }
+    }
+    if (!admitted()) return
+    if (verdictsComplete) {
+      channelReaderCredentialsUnavailable.set(
+        { host: hostName },
+        verdicts.filter(verdict => verdict.condition.status === 'False').length
+      )
+    }
+    for (const { channel, condition, keeps } of verdicts) {
+      for (let attempt = 1; attempt <= CHANNEL_SECRET_CONDITION_MAX_ATTEMPTS; attempt += 1) {
+        if (!admitted()) return
+        let live: CommunicationChannelStatusRead
+        try {
+          live = (await this.customApi.getNamespacedCustomObjectStatus({
+            group: 'clerum.io',
+            version: 'v1alpha1',
+            namespace: channel.namespace,
+            plural: 'communicationchannels',
+            name: channel.name,
+          })) as CommunicationChannelStatusRead
+        } catch (err) {
+          if (getErrorCode(err) !== 404) {
+            log.warn('Failed to read CommunicationChannel status', { name: channel.name, err })
+          }
+          break
+        }
+        // A newer spec than this turn's snapshot gets its verdict from the
+        // turn its own watch event causes.
+        if (
+          live.spec?.hostRef !== hostName ||
+          live.spec?.credentialsSecretRef?.name !== channel.secretName
+        ) {
+          break
+        }
+        const hasStatusObject = typeof live.status === 'object' && live.status !== null
+        const existing = live.status?.conditions ?? []
+        const prior = existing.find(stored => stored.type === 'SecretResolved')
+        if (keeps !== undefined && prior === undefined) break
+        if (
+          [condition, ...(keeps ?? [])].some(
+            same =>
+              prior?.status === same.status &&
+              prior.reason === same.reason &&
+              prior.message === same.message
+          )
+        ) {
+          break
+        }
+        const merged = {
+          type: 'SecretResolved',
+          status: condition.status,
+          reason: condition.reason,
+          message: condition.message,
+          lastTransitionTime:
+            prior !== undefined && prior.status === condition.status && prior.lastTransitionTime
+              ? prior.lastTransitionTime
+              : new Date().toISOString(),
+        }
+        const nextConditions = [
+          ...existing.filter(stored => stored.type !== 'SecretResolved'),
+          merged,
+        ]
+        if (!admitted()) return
+        try {
+          await this.customApi.patchNamespacedCustomObjectStatus({
+            group: 'clerum.io',
+            version: 'v1alpha1',
+            namespace: channel.namespace,
+            plural: 'communicationchannels',
+            name: channel.name,
+            body: [
+              {
+                op: 'test',
+                path: '/metadata/resourceVersion',
+                value: live.metadata?.resourceVersion,
+              },
+              hasStatusObject
+                ? { op: 'add', path: '/status/conditions', value: nextConditions }
+                : { op: 'add', path: '/status', value: { conditions: nextConditions } },
+            ],
+          })
+          break
+        } catch (err) {
+          const code = getErrorCode(err)
+          if (code === 404) break
+          if ((code === 409 || code === 422) && attempt < CHANNEL_SECRET_CONDITION_MAX_ATTEMPTS) {
+            continue
+          }
+          log.warn('Failed to write CommunicationChannel SecretResolved condition', {
+            name: channel.name,
+            reason: condition.reason,
+            code,
+            err,
+          })
+          break
+        }
+      }
+    }
   }
 
   /**
@@ -3497,10 +4252,10 @@ export class HostReconciler {
    * configured channelsNamespace are interesting (this avoids spurious
    * cache lookups when the informer fires for unrelated Secrets).
    *
-   * A single Secret can map to multiple hosts (operators can share a
-   * Secret across CCs of different Hosts via raw YAML); each affected host
-   * is patched once even if it owns multiple CCs that reference the same
-   * Secret.
+   * A single Secret can map to multiple hosts (raw YAML can name one
+   * Secret on CCs of different Hosts, although only the channel that owns it
+   * by name gets a grant); each affected host is patched once even if it owns
+   * multiple CCs that reference the same Secret.
    *
    * When no CC references the Secret, this is a no-op — the Secret is
    * either orphaned or owned by a different subsystem.
@@ -3520,8 +4275,8 @@ export class HostReconciler {
     // Addendum 2: each affected Host patches only its own `channel-reader-<host>`
     // Deployment annotation — a disjoint, order-independent, idempotent write set
     // per Host (§10.4 inventory). Fan out through the bounded worker pool
-    // (reusing HCC_HOST_FULL_RECONCILE_CONCURRENCY) so a shared credentials-Secret
-    // change touching many Hosts is not head-of-line blocked, while never issuing
+    // (reusing HCC_HOST_FULL_RECONCILE_CONCURRENCY) so a change of a Secret that
+    // channels of many Hosts name is not head-of-line blocked, while never issuing
     // an unbounded burst at the K8s API. patchChannelReaderRevisionAnnotation
     // still swallows its own per-Host errors, so this method continues not to
     // throw (runBoundedHostWorkers never rethrows).
@@ -3544,6 +4299,7 @@ export class HostReconciler {
       [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
       [HOST_LABEL]: host.name,
       [CONTEXT_LABEL]: host.spec.contextRef,
+      [RPC_PROXY_EDGE_PROTOCOL_LABEL]: config.hostRpcProxyEdgeProtocol,
     }
 
     const isDesktop = !!(host.spec.desktop?.browser || host.spec.desktop?.x11)
@@ -3553,8 +4309,8 @@ export class HostReconciler {
     const isStateless = effectiveLifecycle.stateless
     const image = isDesktop ? config.desktopImage : config.hostImage
     const resources = isDesktop ? config.desktopResources : config.hostResources
-    // Stage 6 (W5): stateless pods may override the pull policy (guarded —
-    // see resolveStatelessImagePullPolicy). Non-stateless pods keep the
+    // Stage 6 (W5): stateless pods may override the pull policy (a mutable
+    // image is reported, not refused — see resolveStatelessImagePullPolicy). Non-stateless pods keep the
     // global policy so their manifest stays byte-identical.
     const imagePullPolicy = isStateless
       ? this.statelessImagePullPolicyForHost(host, image)
@@ -3576,7 +4332,6 @@ export class HostReconciler {
       '/tmp',
       WORKFLOW_TOKEN_MOUNT_PATH,
       MCP_HOST_RUNTIME_AUTH_STATE_PATH,
-      ...(isStateless ? [STATE_MOUNT_PATH] : []),
     ]
     const contextMounts = mounts.filter(m => {
       const reason = HostReconciler.contextMountPathRejectionReason(m.mountPath, reservedMountPaths)
@@ -3640,6 +4395,7 @@ export class HostReconciler {
         value: MCP_HOST_RUNTIME_AUTH_STATE_PATH,
       },
       { name: 'MCP_HOST_GATEWAY_URL', value: config.mcpHostGatewayUrl },
+      ...mcpHostProfileUiEnv(config),
     ]
     // mcp-host refuses to construct the grok-subscription provider unless this
     // switch is on. Emit it only when this Host's Grok projection mints
@@ -3649,11 +4405,16 @@ export class HostReconciler {
     if (grokExecutionEnabled) {
       env.push({ name: 'MCP_HOST_GROK_SUBSCRIPTION_ENABLED', value: 'true' })
     }
+    // One storage layout for every lifecycle (issue #825): the conversation
+    // database lives at the workspace PVC root, so a lifecycle flip changes
+    // compute only and never where the history is read from.
+    env.push(
+      { name: 'CLERUM_SESSION_STORE', value: 'sqlite' },
+      { name: 'CLERUM_SESSION_DB_DIR', value: workspacePath }
+    )
     if (isStateless) {
       env.push(
         { name: 'CLERUM_STATELESS_LIFECYCLE', value: 'true' },
-        { name: 'CLERUM_SESSION_STORE', value: 'sqlite' },
-        { name: 'CLERUM_SESSION_DB_DIR', value: STATE_MOUNT_PATH },
         // Stage 3: the heartbeat emitter requires its own pod UID so HCC
         // can discard heartbeats from stale pods after a wake.
         {
@@ -3765,13 +4526,10 @@ export class HostReconciler {
         // (event + resync): the state lives in the CRD status, so neither a
         // routine reconcile nor an HCC restart resurrects it.
         replicas: isStateless && effectiveLifecycle.state === 'suspended' ? 0 : 1,
-        strategy: {
-          type: 'RollingUpdate',
-          rollingUpdate: {
-            maxSurge: 0,
-            maxUnavailable: 1,
-          },
-        },
+        // Recreate: the old Pod is gone before the new one starts, so two
+        // Pods never share the RWO workspace PVC (a RollingUpdate with
+        // maxSurge 0 still starts the new Pod while the old one terminates).
+        strategy: { type: 'Recreate' },
         selector: {
           matchLabels: { app: host.name },
         },
@@ -3795,12 +4553,19 @@ export class HostReconciler {
             imagePullSecrets: config.hostImagePullSecretName
               ? [{ name: config.hostImagePullSecretName }]
               : undefined,
-            // Stage 1.2: stateless Hosts migrate the workspace PVC to the
-            // dual-subPath layout before mcp-host starts. Non-stateless pods
-            // keep the pre-stateless shape untouched.
-            ...(isStateless
-              ? { initContainers: [buildWorkspaceLayoutInitContainer(image, imagePullPolicy)] }
-              : {}),
+            // While CONTEXT_MAPPER_WORKSPACE_LAYOUT_MERGE is on, every Host
+            // merges a PVC split by the earlier stateless layout back to the
+            // root layout before mcp-host starts; on any other tree the init
+            // exits 0 without touching it.
+            initContainers: config.workspaceLayoutMerge
+              ? [
+                  buildWorkspaceLayoutMergeContainer(
+                    image,
+                    imagePullPolicy,
+                    hostContainerSecurityContext()
+                  ),
+                ]
+              : undefined,
             containers: [
               {
                 name: 'mcp-host',
@@ -3810,14 +4575,7 @@ export class HostReconciler {
                 envFrom: [{ configMapRef: { name: config.hostConfigMapName } }],
                 env,
                 volumeMounts: [
-                  ...(isStateless
-                    ? [
-                        // Same PVC mounted twice: workspace/ at the workspace
-                        // path, state/ at the durable session-state dir.
-                        { name: 'workspace', mountPath: workspacePath, subPath: 'workspace' },
-                        { name: 'workspace', mountPath: STATE_MOUNT_PATH, subPath: 'state' },
-                      ]
-                    : [{ name: 'workspace', mountPath: workspacePath }]),
+                  { name: 'workspace', mountPath: workspacePath },
                   {
                     name: 'mcp-host-runtime-tokens',
                     mountPath: WORKFLOW_TOKEN_MOUNT_PATH,
@@ -3859,24 +4617,7 @@ export class HostReconciler {
                     cpu: resources.limits.cpu,
                   },
                 },
-                // Restricted-PSA-compliant container securityContext. MCC
-                // shared-tenant namespaces (mcp-host-<slug>) enforce the
-                // `restricted` PodSecurity standard; without these fields the
-                // ReplicaSet gets FailedCreate and never schedules a pod.
-                // readOnlyRootFilesystem is intentionally NOT set — mcp-host
-                // writes outside its mounted /tmp + workspace volumes and
-                // restricted PSA does not require it.
-                securityContext: {
-                  allowPrivilegeEscalation: false,
-                  runAsNonRoot: true,
-                  // UID/GID 1001 = the image's baked-in `nodejs` user. Must
-                  // match the pod-level securityContext above and the existing
-                  // workspace PVC ownership so re-rolls don't EACCES.
-                  runAsUser: 1001,
-                  runAsGroup: 1001,
-                  capabilities: { drop: ['ALL'] },
-                  seccompProfile: { type: 'RuntimeDefault' },
-                },
+                securityContext: hostContainerSecurityContext(),
               },
             ],
             securityContext,
@@ -4123,6 +4864,21 @@ export class HostReconciler {
           revalidate?.()
           if (existing.spec?.volumeName) return
           pvc.metadata!.resourceVersion = existing.metadata?.resourceVersion
+          // Keep what other controllers wrote on the Pending claim: the scheduler's
+          // volume.kubernetes.io/selected-node, the provisioner annotations and the
+          // kubernetes.io/pvc-protection finalizer. buildPvc has none of them.
+          pvc.metadata!.annotations = existing.metadata?.annotations
+          pvc.metadata!.finalizers = existing.metadata?.finalizers
+          // With no class configured the claim defers to the cluster: the
+          // DefaultStorageClass admission plugin sets the class on create, or the
+          // PV controller sets it later. The apiserver allows only nil -> class on
+          // update, so the replace keeps the class the cluster chose.
+          if (
+            config.hostWorkspaceStorageClassName === undefined &&
+            existing.spec?.storageClassName !== undefined
+          ) {
+            pvc.spec!.storageClassName = existing.spec.storageClassName
+          }
           await this.coreApi.replaceNamespacedPersistentVolumeClaim({
             namespace: host.namespace,
             name,
@@ -4206,6 +4962,7 @@ export class HostReconciler {
     revalidate?: () => void
   ): Promise<boolean> {
     let observedDeployment: k8s.V1Deployment | undefined
+    let deploymentBeingReplaced: k8s.V1Deployment | undefined
     let holdingTemplate = false
     let applied = true
     const buildDesiredDeployment = async (): Promise<k8s.V1Deployment | null> => {
@@ -4307,6 +5064,11 @@ export class HostReconciler {
           applied = false
           return
         }
+        // Every Host Deployment HCC writes carries the edge protocol label, so a
+        // create always waits for the RPC Proxy cohort that forwards its edge
+        // assertion.
+        await this.assertRpcProxyEdgeCohortReady()
+        revalidate?.()
         return observeCreate('Deployment', () =>
           this.appsApi.createNamespacedDeployment({ namespace: host.namespace, body: deployment })
         )
@@ -4321,17 +5083,33 @@ export class HostReconciler {
             if (!desired) throw new Error('Deployment disappeared during preservation')
             return desired
           },
-          mergeExisting: (desired, existing) =>
-            holdingTemplate ? desired : preserveHostDeploymentAnnotations(desired, existing),
+          mergeExisting: (desired, existing) => {
+            deploymentBeingReplaced = existing
+            return holdingTemplate ? desired : preserveHostDeploymentAnnotations(desired, existing)
+          },
           isUpToDate: deploymentMatchesDesired,
           mutationAllowed,
           read,
-          replace: body =>
-            this.appsApi.replaceNamespacedDeployment({
+          replace: async body => {
+            // A replace that moves the pod template onto the protocol label waits
+            // for the RPC Proxy cohort. A Host already labelled, or a held
+            // replica-only replace that keeps its old template, needs no barrier.
+            if (
+              body.spec?.template?.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL] ===
+                RPC_PROXY_EDGE_PROTOCOL_V1 &&
+              deploymentBeingReplaced?.spec?.template?.metadata?.labels?.[
+                RPC_PROXY_EDGE_PROTOCOL_LABEL
+              ] !== RPC_PROXY_EDGE_PROTOCOL_V1
+            ) {
+              await this.assertRpcProxyEdgeCohortReady()
+              revalidate?.()
+            }
+            return this.appsApi.replaceNamespacedDeployment({
               namespace: host.namespace,
               name: host.name,
               body,
-            }),
+            })
+          },
         }),
     })
     return applied && this.resourceApplySucceeded(result)
@@ -4654,10 +5432,11 @@ export class HostReconciler {
       },
     }
 
-    // Re-throw on failure: per-Host NPs are one half of the
-    // channel-reader security boundary. Route-level JWT auth is the other
-    // half, so an NP apply error still MUST surface in HostRuntimeStatus
-    // rather than be silently swallowed.
+    // Re-throw on failure: the per-Host NetworkPolicy is the network boundary
+    // of the channel-reader to mcp-host hop. No token protects that hop: the
+    // mcp-host runtimeEdgeGuard (mcp-host/src/server/edgeRuntimeAuth.ts) checks
+    // only the caller and Host headers. An apply error therefore still
+    // surfaces in HostRuntimeStatus rather than being silently swallowed.
     return applyNetworkPolicy(
       this.networkingApi,
       policyName,
@@ -4772,10 +5551,11 @@ export class HostReconciler {
       },
     }
 
-    // Re-throw on failure: per-Host NPs are one half of the
-    // channel-reader↔mcp-host security boundary. Route-level JWT auth is
-    // the other half, so an apply error MUST surface in HostRuntimeStatus
-    // rather than be silently swallowed.
+    // Re-throw on failure: the per-Host NetworkPolicy is the network boundary
+    // of the channel-reader to mcp-host hop. No token protects that hop: the
+    // mcp-host runtimeEdgeGuard (mcp-host/src/server/edgeRuntimeAuth.ts) checks
+    // only the caller and Host headers. An apply error therefore still
+    // surfaces in HostRuntimeStatus rather than being silently swallowed.
     return applyNetworkPolicy(
       this.networkingApi,
       policyName,
@@ -5178,6 +5958,9 @@ export class HostReconciler {
     options: { deleteWorkspacePvc?: boolean } = {}
   ): Promise<void> {
     const failures: unknown[] = []
+    const readerName = `channel-reader-${name}`
+    const channelsNs = config.channelsNamespace
+    channelReaderCredentialsUnavailable.remove({ host: name })
     for (const cleanup of [
       () => this.deleteResources(name, namespace, options),
       () => this.deleteHostRbac(name, namespace),
@@ -5185,6 +5968,36 @@ export class HostReconciler {
       () => this.deleteLegacyChannelReaderRuntimeAuth(name),
       () => this.deleteChannelReaderService(name),
       () => this.deleteChannelReaderDeployment(name),
+      () =>
+        this.deleteIfHccOwned(
+          'RoleBinding',
+          readerName,
+          channelsNs,
+          name,
+          () => this.rbacApi.readNamespacedRoleBinding({ name: readerName, namespace: channelsNs }),
+          () =>
+            this.rbacApi.deleteNamespacedRoleBinding({ name: readerName, namespace: channelsNs })
+        ),
+      () =>
+        this.deleteIfHccOwned(
+          'Role',
+          readerName,
+          channelsNs,
+          name,
+          () => this.rbacApi.readNamespacedRole({ name: readerName, namespace: channelsNs }),
+          () => this.rbacApi.deleteNamespacedRole({ name: readerName, namespace: channelsNs })
+        ),
+      () =>
+        this.deleteIfHccOwned(
+          'ServiceAccount',
+          readerName,
+          channelsNs,
+          name,
+          () =>
+            this.coreApi.readNamespacedServiceAccount({ name: readerName, namespace: channelsNs }),
+          () =>
+            this.coreApi.deleteNamespacedServiceAccount({ name: readerName, namespace: channelsNs })
+        ),
       () => this.deleteHostNetworkPolicies(name, namespace),
     ]) {
       try {
@@ -5282,7 +6095,13 @@ export class HostReconciler {
     // funnels through this same method, so a watch event dropped on disconnect
     // is recovered here.
     const forceFreshForWake = (await this.lifecycle.handleWakeFastPath(host)) === true
+    // Revalidated first: a Host replaced during the wake (same name, new uid)
+    // must not have the old object's request annotation registered for it.
     revalidateHostMutationBoundary()
+    // Session catalog rebuild registration runs off this chain (no await): a
+    // control-api slowed by a fleet-wide rebuild must not hold back the next
+    // wake of this Host.
+    this.sessionCatalogRebuildObserver?.observe(host)
     await this.refreshCodexSnapshot()
     revalidateHostMutationBoundary()
 
@@ -5583,6 +6402,13 @@ export class HostReconciler {
           throw new Error(`apply did not converge (${result})`)
         }
       } catch (err) {
+        // #1495: a superseded Host is withdrawn here, as the sibling steps do, with
+        // no error line and no failure entry per policy. A supersession that
+        // persists was already withdrawn by the revalidation after the last policy;
+        // one that reverses itself now withdraws too instead of ending degraded.
+        // The watch event that moved the dependency, or the fleet pass of the cache
+        // recovery after an authority loss, reconciles the Host again.
+        if (isBenignSupersessionError(err)) throw err
         log.error('Failed to ensure Host NetworkPolicy', { host: host.name, policy: name, err })
         npFailures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`)
       }
@@ -5873,22 +6699,81 @@ export class HostReconciler {
       this.pollReadiness(host.name, host.namespace)
     }
 
-    // Materialize the per-Host channel-reader Deployment. The egress NP that
-    // pins this pod to mcp-host has already been applied above. A failure does
-    // not remove the converged mcp-host pod, but it rejects this reconcile so
-    // the caller can retry and is surfaced in HostRuntimeStatus.
+    // Materialize the per-Host channel-reader Service, RBAC and Deployment. The
+    // egress NP that pins this pod to mcp-host has already been applied above.
+    // A failure does not remove the converged mcp-host pod, but it rejects this
+    // reconcile so the caller can retry and is surfaced in HostRuntimeStatus.
     //
+    // One snapshot of the Host's CommunicationChannels drives the RBAC, the
+    // revision, the replica count and the per-channel conditions of this pass.
+    // While the cache is not authoritative this block creates or updates no
+    // reader RBAC or Deployment and writes no SecretResolved condition (the
+    // Service below and the egress NetworkPolicy above are reconciled): an empty
+    // inventory would revoke every Secret grant and scale the reader to 0.
+    const readerSnapshot = this.takeReaderSnapshot(host.name)
+    const channelReaderFailures: unknown[] = []
+    try {
+      revalidateHostMutationBoundary()
+      await this.reconcileChannelReaderService(host, revalidateHostMutationBoundary)
+    } catch (err) {
+      channelReaderFailures.push(err)
+    }
+    if (readerSnapshot === undefined) {
+      const waitingMessage = 'channel-reader: waiting for CommunicationChannel inventory'
+      revalidateHostMutationBoundary()
+      const prev = this.getStatus(host.name)
+      this.setStatus(host.name, {
+        ...prev,
+        channelReader: { expected: false, ready: false, message: waitingMessage },
+      })
+      // Waiting for the inventory is not an error, but a Service failure in
+      // the same pass still is.
+      if (channelReaderFailures.length > 0) {
+        const serviceError = channelReaderFailures
+          .map(error => (error instanceof Error ? error.message : String(error)))
+          .join('; ')
+        this.setStatus(host.name, {
+          ...this.getStatus(host.name),
+          message: `channel-reader: ${serviceError}`,
+        })
+        this.enqueueControllerError(
+          host,
+          'channel_reader_reconcile_failed',
+          new Error(serviceError)
+        )
+        throwCleanupFailures(
+          channelReaderFailures,
+          `Failed to converge channel-reader resources for Host "${host.name}"`
+        )
+      }
+      return
+    }
+    // RBAC goes before the Deployment so a new Secret is granted before the
+    // pod that reads it rolls. When it fails the Deployment is not touched.
+    let rbacFailed = false
+    try {
+      revalidateHostMutationBoundary()
+      await this.ensureChannelReaderRbac(
+        host.name,
+        readerSnapshot.secretNames,
+        revalidateHostMutationBoundary
+      )
+    } catch (err) {
+      rbacFailed = true
+      channelReaderFailures.push(err)
+    }
     // computeChannelReaderRevisionForHost re-throws on Secret read errors
     // other than 404 (RBAC drift, 503, etc.), so this catch handles a real
     // expected error path — not just defense in depth.
-    const channelReaderFailures: unknown[] = []
-    for (const reconcileResource of [
-      () => this.reconcileChannelReaderService(host, revalidateHostMutationBoundary),
-      () => this.reconcileChannelReaderDeployment(host, revalidateHostMutationBoundary),
-    ]) {
+    let notFoundSecretNames: ReadonlySet<string> | undefined
+    if (!rbacFailed) {
       try {
         revalidateHostMutationBoundary()
-        await reconcileResource()
+        notFoundSecretNames = await this.reconcileChannelReaderDeployment(
+          host,
+          readerSnapshot,
+          revalidateHostMutationBoundary
+        )
       } catch (err) {
         channelReaderFailures.push(err)
       }
@@ -5906,8 +6791,10 @@ export class HostReconciler {
 
     // Surface channel-reader Deployment readiness in HostRuntimeStatus.
     // Best-effort — checkChannelReaderStatus never throws.
-    const ccCount = this.countCommunicationChannels(host.name)
-    const channelReaderStatus = await this.checkChannelReaderStatus(host.name, ccCount)
+    const channelReaderStatus = await this.checkChannelReaderStatus(
+      host.name,
+      readerSnapshot.ccCount
+    )
     revalidateHostMutationBoundary()
     if (channelReaderFailures.length > 0) {
       // Overlay the reconcile error onto the status message so both signals
@@ -5922,6 +6809,10 @@ export class HostReconciler {
     }
     const prev = this.getStatus(host.name)
     this.setStatus(host.name, { ...prev, channelReader: channelReaderStatus })
+    await this.writeChannelSecretConditions(host.name, revalidateHostMutationBoundary, {
+      snapshot: readerSnapshot,
+      notFoundSecretNames,
+    })
     throwCleanupFailures(
       channelReaderFailures,
       `Failed to converge channel-reader resources for Host "${host.name}"`
@@ -6216,6 +7107,46 @@ export class HostReconciler {
       log.warn('channel-reader Secret candidate list failed', { err: error })
       listFailures.push(error)
     }
+    const channelReaderSelector = [
+      `${MANAGED_BY_LABEL}=${MANAGED_BY_VALUE}`,
+      'clerum.io/component=channel-reader',
+    ].join(',')
+    const gatherChannelReaderKind = async (
+      kind: string,
+      list: () => Promise<{
+        items?: Array<{ metadata?: { name?: string; labels?: Record<string, string> } }>
+      }>
+    ): Promise<void> => {
+      try {
+        const res = await list()
+        for (const item of res.items ?? []) {
+          const labels = item.metadata?.labels
+          if (!managed(labels) || labels?.['clerum.io/component'] !== 'channel-reader') continue
+          pushOwner(kind, item.metadata?.name, labels[HOST_LABEL])
+        }
+      } catch (error) {
+        log.warn('channel-reader RBAC candidate list failed', { kind, err: error })
+        listFailures.push(error)
+      }
+    }
+    await gatherChannelReaderKind('ChannelReaderServiceAccount', () =>
+      this.coreApi.listNamespacedServiceAccount({
+        namespace: channelsNs,
+        labelSelector: channelReaderSelector,
+      })
+    )
+    await gatherChannelReaderKind('ChannelReaderRole', () =>
+      this.rbacApi.listNamespacedRole({
+        namespace: channelsNs,
+        labelSelector: channelReaderSelector,
+      })
+    )
+    await gatherChannelReaderKind('ChannelReaderRoleBinding', () =>
+      this.rbacApi.listNamespacedRoleBinding({
+        namespace: channelsNs,
+        labelSelector: channelReaderSelector,
+      })
+    )
 
     // #827 (Addendum 4 item 4): partial-leftover discovery. A bundle whose
     // Deployment — and even its NetworkPolicies — are already gone must still be
@@ -6438,8 +7369,8 @@ function preserveHostDeploymentAnnotations(
 /**
  * Preserve operational annotations without retaining the channel-reader
  * revision when HCC intentionally omits it from the desired pod template.
- * That annotation is controller-owned and must be cleared when no backing
- * CommunicationChannel Secret is resolvable.
+ * That annotation is controller-owned and must be cleared when no channel of
+ * the Host names its own Secret.
  */
 function preserveChannelReaderDeploymentAnnotations(
   desired: k8s.V1Deployment,

@@ -1,3 +1,7 @@
+import {
+  ApprovalRequiresVersionError,
+  approvalBlocksEqual,
+} from '../src/services/hostApprovalRules.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 import {
   type SecretConstraintOptions,
@@ -143,6 +147,7 @@ export class MockGateway {
   private secretWriteFault: MockGatewaySecretWriteFault | null = null
   private resourceCreateFault: MockGatewayResourceCreateFault | null = null
   private resourceUpdateFault: MockGatewayResourceUpdateFault | null = null
+  private readonly getResourceFailures = new Map<ResourceType, unknown[]>()
 
   // Stub for the LLM allowlist ConfigMap materializer. Defaults to a no-op so
   // CRUD success paths are undisturbed; a test can inject a throwing impl to
@@ -236,8 +241,18 @@ export class MockGateway {
     this.resourceCreateFault = fault
   }
 
-  llmAllowedModelsConfigMap(): { materialize: () => Promise<void> } {
-    return { materialize: () => this.llmAllowedModelsMaterialize() }
+  llmAllowedModelsConfigMap(): {
+    materialize: () => Promise<void>
+    materializeIfChanged: () => Promise<'written' | 'unchanged'>
+  } {
+    return {
+      materialize: () => this.llmAllowedModelsMaterialize(),
+      // Same injected outcome: a failure reaches both entry points alike.
+      materializeIfChanged: async () => {
+        await this.llmAllowedModelsMaterialize()
+        return 'written'
+      },
+    }
   }
 
   private key(name: string, namespace?: string): string {
@@ -250,7 +265,34 @@ export class MockGateway {
     return rows.filter(row => row.metadata.namespace === namespace)
   }
 
+  /**
+   * Test helper: the next `getResource` on `plural` rejects with `err` (e.g. a
+   * K8s-shaped `{ statusCode: 503 }`). Each call queues one failure; later reads
+   * go back to the store.
+   */
+  failGetResource(plural: ResourceType, err: unknown): void {
+    const queue = this.getResourceFailures.get(plural) ?? []
+    queue.push(err)
+    this.getResourceFailures.set(plural, queue)
+  }
+
+  /**
+   * Test helper: put a stored resource in the "being deleted" state the
+   * apiserver reports while finalizers run (`metadata.deletionTimestamp` set,
+   * object still readable). `createResource` drops that field, so this is the
+   * only way to model it.
+   */
+  markDeleting(plural: ResourceType, name: string, namespace?: string): void {
+    const row = this.store[plural].get(this.key(name, namespace))
+    if (!row) throw new Error(`markDeleting: ${plural}/${name} not found`)
+    ;(row.metadata as Record<string, unknown>).deletionTimestamp = new Date().toISOString()
+  }
+
   async getResource(plural: ResourceType, name: string, namespace?: string): Promise<unknown> {
+    const queuedFailure = this.getResourceFailures.get(plural)
+    if (queuedFailure && queuedFailure.length > 0) {
+      throw queuedFailure.shift()
+    }
     const row = this.store[plural].get(this.key(name, namespace))
     if (!row) {
       throw new K8sNotFoundError(`${plural}/${name} not found`)
@@ -261,8 +303,17 @@ export class MockGateway {
   async createResource(
     plural: ResourceType,
     body: ResourceBody,
-    namespace?: string
+    namespace?: string,
+    options?: { beforeKubernetesWrite?: () => Promise<void> }
   ): Promise<unknown> {
+    // Same point as ResourceService: after the caller has entered the write,
+    // before the object is stored. A rejection leaves the store unchanged.
+    // Await only when a check was passed. An unconditional await yields before
+    // the store write, and callers that do not await createResource then read
+    // an empty store.
+    if (options?.beforeKubernetesWrite) {
+      await options.beforeKubernetesWrite()
+    }
     // Server-decided namespace only — body.metadata cannot carry one (see ResourceBody type).
     const ns = namespace || this.ns
     const key = this.key(body.metadata.name, ns)
@@ -318,12 +369,24 @@ export class MockGateway {
       }
       spec: Record<string, unknown>
     },
-    namespace?: string
+    namespace?: string,
+    options?: { beforeKubernetesWrite?: () => Promise<void> }
   ): Promise<unknown> {
     const ns = namespace || this.ns
     const existing = this.store[plural].get(this.key(name, ns))
     if (!existing) {
       throw new K8sNotFoundError(`${plural}/${name} not found`)
+    }
+    // Same version rule as ResourceService.updateResource: a Host write whose
+    // spec.approval differs from the stored block must carry the stored
+    // resourceVersion. Checked before the store is replaced, so a refusal
+    // leaves the Host unchanged.
+    if (
+      plural === 'hosts' &&
+      !approvalBlocksEqual(body.spec.approval, existing.spec.approval) &&
+      !body.metadata?.resourceVersion
+    ) {
+      throw new ApprovalRequiresVersionError(name)
     }
     if (body.metadata?.uid !== undefined) {
       this.assertResourcePrecondition(name, existing, body.metadata)
@@ -333,6 +396,13 @@ export class MockGateway {
         existing.metadata.resourceVersion,
         body.metadata?.resourceVersion
       )
+    }
+    // Same point as ResourceService: after the version rule, before the object
+    // is stored. A rejection leaves the store unchanged. Await only when a
+    // check was passed, so a caller that does not await updateResource still
+    // sees the stored object.
+    if (options?.beforeKubernetesWrite) {
+      await options.beforeKubernetesWrite()
     }
     // Mirror resourceService.updateResource: body.metadata.{labels,annotations}
     // REPLACES the corresponding map when provided (each map is a leaf), else

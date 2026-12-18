@@ -426,6 +426,13 @@ describe('network/gateway intent (manifest-level)', () => {
     expect(funnelConf).toContain('client_max_body_size 25165824;')
   })
 
+  it('keeps the external-rest-api body limit before authentication at 1 MiB', () => {
+    // The deployment reads this value, so it overrides the default in
+    // external-rest-api/src/config.ts.
+    const configmaps = read(`${BASE}/profiles/configmaps.yaml`)
+    expect(configmaps).toMatch(/^  EXTERNAL_REST_API_JSON_BODY_LIMIT: 1mb$/m)
+  })
+
   it('keeps the GFS v2 part cap chain below the gateway request cap', () => {
     // Upload v2 is indexed binary streaming: product policy is writer-advertised
     // session metadata, while protocol and per-request safety remain compiled.
@@ -547,6 +554,25 @@ describe('network/gateway intent (manifest-level)', () => {
     )
   })
 
+  it('routes the session catalog ingest and rebuild through the mcp-host gateway', () => {
+    const configmaps = read(`${BASE}/control-plane/configmaps.yaml`)
+    const gatewayConf = docContaining(yamlDocs(configmaps), 'name: nginx-workflow-approval-gateway')
+    const events = locationBlock(gatewayConf, 'location = /api/v1/mcp-host/session-catalog/events')
+    const rebuild = locationBlock(
+      gatewayConf,
+      'location = /api/v1/mcp-host/session-catalog/rebuild'
+    )
+
+    expect(events).toContain('limit_except POST {')
+    expect(rebuild).toContain('limit_except GET POST {')
+    for (const route of [events, rebuild]) {
+      expect(route).toContain('proxy_pass http://control_api_upstream;')
+      expect(route).toContain('proxy_set_header Authorization $http_authorization;')
+      // The default 1m covers the 256 KiB ingest cap and the rebuild pages.
+      expect(route).not.toContain('client_max_body_size')
+    }
+  })
+
   it('routes promptBridge JIT credential tickets through the mcp-host gateway', () => {
     const configmaps = read(`${BASE}/control-plane/configmaps.yaml`)
     const gatewayConf = docContaining(yamlDocs(configmaps), 'name: nginx-workflow-approval-gateway')
@@ -665,6 +691,8 @@ describe('network/gateway intent (manifest-level)', () => {
     )
 
     expect(controlApiIngress).not.toContain('kubernetes.io/metadata.name: mcp-host')
+    // The filesystem controllers have no call to control-api either.
+    expect(controlApiIngress).not.toContain('kubernetes.io/metadata.name: gfs')
     expect(controlApiIngress).not.toContain('app: channel-reader')
     expect(sharedHostGatewayPeer).toContain('namespaceSelector:')
     expect(sharedHostGatewayPeer).toContain('podSelector:')
@@ -1097,5 +1125,98 @@ describe('network/gateway intent (manifest-level)', () => {
       .filter(route => !routeIsAllowlisted(route, locations))
       .map(route => `${route.method} ${route.path}  (${route.file.replace('../', 'control-api/')})`)
     expect(missing).toEqual([])
+  })
+
+  it('routes derived wake and readiness producers through their exact authenticated gateways', () => {
+    const configmaps = read(`${BASE}/control-plane/configmaps.yaml`)
+    const rpcWakeProducer = read('../../rpc-proxy/src/services/controlApiRestService.ts')
+    const rpcReadinessProducer = read('../../rpc-proxy/src/services/pr2ReadinessReporter.ts')
+    const hostReadinessProducer = read('../../mcp-host/src/runtime/pr2ReadinessReporter.ts')
+    const wakeHandler = read('../../control-api/src/routes/internal/actionAuthorityHostWake.ts')
+    const readinessHandler = read('../../control-api/src/routes/internal/pr2ReadinessEvidence.ts')
+    const hostGatewayConfig = read(`${BASE}/control-plane/host-context-controller.yaml`)
+    const rpcGateway = docContaining(yamlDocs(configmaps), 'name: control-api-rpc-gateway')
+    const workflowGateway = docContaining(
+      yamlDocs(configmaps),
+      'name: nginx-workflow-approval-gateway'
+    )
+    const wake = locationBlock(
+      rpcGateway,
+      'location ~ ^/api/v1/internal/action-authority/hosts/[^/]+/wake$'
+    )
+    const rpcReadiness = locationBlock(
+      rpcGateway,
+      'location = /api/v1/internal/pr2-readiness/runtime-evidence'
+    )
+    const hostReadiness = locationBlock(
+      workflowGateway,
+      'location = /api/v1/internal/pr2-readiness/runtime-evidence'
+    )
+
+    expect(wake).toMatch(/limit_except POST/)
+    expect(wake).toContain('proxy_set_header Authorization $http_authorization;')
+    expect(wake).toContain('proxy_set_header X-Service-Token $http_x_service_token;')
+    expect(rpcReadiness).toMatch(/limit_except POST/)
+    expect(rpcReadiness).toContain('proxy_set_header Authorization $http_authorization;')
+    expect(rpcReadiness).toContain('proxy_set_header X-Service-Token $http_x_service_token;')
+    expect(hostReadiness).toMatch(/limit_except POST/)
+    expect(hostReadiness).toContain('proxy_set_header Authorization $http_authorization;')
+    expect(hostReadiness).not.toContain('X-Service-Token')
+
+    expect(rpcWakeProducer).toContain(
+      '/internal/action-authority/hosts/${encodeURIComponent(hostRef)}/wake'
+    )
+    expect(rpcWakeProducer).toContain('authorization: `Bearer ${config.controlApiServiceToken}`')
+    expect(rpcWakeProducer).toContain("'x-service-token': config.controlApiServiceName")
+    expect(rpcReadinessProducer).toContain('/internal/pr2-readiness/runtime-evidence')
+    expect(rpcReadinessProducer).toContain("'x-service-token': 'rpc-proxy'")
+    expect(hostReadinessProducer).toContain('/api/v1/internal/pr2-readiness/runtime-evidence')
+    expect(hostReadinessProducer).toContain('authorization: `Bearer ${auth.accessToken}`')
+    expect(hostReadinessProducer).not.toContain('x-service-token')
+    expect(hostGatewayConfig).toContain(
+      'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092'
+    )
+
+    expect(wakeHandler).toContain("'/internal/action-authority/hosts/:hostRef/wake'")
+    expect(wakeHandler).toContain('requireActionCheckpointCaller')
+    expect(readinessHandler).toContain("'/internal/pr2-readiness/runtime-evidence'")
+    expect(readinessHandler).toContain('requirePr2RuntimeReadinessWriter')
+
+    const rpcLocations = gatewayAllowlistLocations(rpcGateway)
+    const workflowLocations = gatewayAllowlistLocations(workflowGateway)
+    expect(
+      routeIsAllowlisted(
+        { method: 'POST', path: '/api/v1/internal/action-authority/hosts/:hostRef/wake', file: '' },
+        rpcLocations
+      )
+    ).toBe(true)
+    expect(
+      routeIsAllowlisted(
+        {
+          method: 'POST',
+          path: '/api/v1/internal/action-authority/hosts/:hostRef/wake/debug',
+          file: '',
+        },
+        rpcLocations
+      )
+    ).toBe(false)
+    expect(
+      routeIsAllowlisted(
+        { method: 'POST', path: '/api/v1/internal/pr2-readiness/runtime-evidence', file: '' },
+        rpcLocations
+      )
+    ).toBe(true)
+    expect(
+      routeIsAllowlisted(
+        { method: 'GET', path: '/api/v1/internal/pr2-readiness/runtime-evidence', file: '' },
+        rpcLocations
+      )
+    ).toBe(false)
+    expect(
+      routeIsAllowlisted(
+        { method: 'POST', path: '/api/v1/internal/pr2-readiness/runtime-evidence', file: '' },
+        workflowLocations
+      )
+    ).toBe(true)
   })
 })
