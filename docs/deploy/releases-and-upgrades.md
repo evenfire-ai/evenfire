@@ -1311,8 +1311,9 @@ until you rebuild the catalog once. Do these steps in order:
    rotation that makes every stored title unreadable. Store `$KEY` where you
    keep your other cluster secrets, then `unset KEY`; do not read it back with
    `kubectl get secret`. The key is not
-   needed for disaster recovery: if it is lost, set a new key, change
-   `SESSION_CATALOG_TITLE_KEY_VERSION` and rebuild (step 4).
+   needed for disaster recovery: if it is lost, set a new key and change
+   `SESSION_CATALOG_TITLE_KEY_VERSION`, then restart control-api and rebuild
+   as described after these steps.
 
    Without the key control-api still starts, but it logs
    `session_catalog_titles_unavailable` and stores every session without a
@@ -1366,8 +1367,20 @@ until you rebuild the catalog once. Do these steps in order:
 5. **Ship the Desktop App** that shows All sessions only after the rebuild
    completed.
 
-Run the rebuild again for a Host after you rotate the title key or change
+Run the rebuild again for every Host after you rotate the title key or change
 `SESSION_CATALOG_TITLE_KEY_VERSION` (stored titles are unreadable under the
-new key until the Host writes them again), or after a Host restore. After a
-rotation because the key leaked, the rebuild is also what replaces the titles
+new key until the Host writes them again), and for a Host after a Host
+restore. After a key or version change, restart control-api first and wait
+until its rollout has finished: control-api reads both values only when it
+starts, and a rebuild served by the old process completes with every title
+written under the old key.
+
+```bash
+kubectl --context "$KCTX" -n control-plane rollout restart deployment/control-api
+kubectl --context "$KCTX" -n control-plane rollout status deployment/control-api
+```
+
+control-api runs one replica with the `Recreate` strategy, so once
+`rollout status` returns no old process is serving. After a rotation because
+the key leaked, the rebuild is also what replaces the titles
 encrypted under the old key in the database.
