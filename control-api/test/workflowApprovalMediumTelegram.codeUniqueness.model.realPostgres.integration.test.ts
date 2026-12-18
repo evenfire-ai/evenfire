@@ -1282,6 +1282,8 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
 
   afterAll(async () => {
     try {
+      config.approvalRlRequestPerMin = previousRequestLimit
+      config.approvalRlTelegramCodeConfirmSenderPerMin = previousSenderLimit
       testState.beforeQuery = null
       testState.onGatewayRead = null
       testState.runningByLabel = new Map()
@@ -1290,8 +1292,6 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
         await adminPool.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
       }
     } finally {
-      config.approvalRlRequestPerMin = previousRequestLimit
-      config.approvalRlTelegramCodeConfirmSenderPerMin = previousSenderLimit
       await adminPool?.end()
     }
   }, 60_000)
