@@ -9,7 +9,8 @@ import type { AccessCatalog, AgentWithMcpServers } from '../../../../../../src/t
  * binding the producer performs as a side effect (it needs the Electron `app`).
  */
 export async function accessCatalogFromWire(
-  agents: Array<Pick<AgentWithMcpServers, 'name' | 'contextRef'>>
+  agents: Array<Pick<AgentWithMcpServers, 'name' | 'contextRef' | 'displayName'>>,
+  me: { id: string; teamId: string | null } = { id: 'user-1', teamId: null }
 ): Promise<AccessCatalog> {
   const { AppService } = await import('../../../../../../src/appService')
   const service = new AppService() as unknown as {
@@ -20,17 +21,17 @@ export async function accessCatalogFromWire(
     getAccessCatalog: () => Promise<AccessCatalog>
   }
   service.sessionToken = 'session-token'
-  service.me = { id: 'user-1', teamId: null }
+  service.me = me
   service.bindCurrentChatStore = async () => undefined
   service.authClient = {
-    getMyContexts: async () => ({ userId: 'user-1', contextIds: [] }),
+    getMyContexts: async () => ({ userId: me.id, contextIds: [] }),
     getMyAgents: async () => ({
-      userId: 'user-1',
+      userId: me.id,
       agentNames: agents.map(agent => agent.name),
       agents: agents.map(agent => ({ ...agent, mcpServers: [] })),
     }),
-    getTeamContexts: async () => ({ teamId: '', contextIds: [] }),
-    getTeamAgents: async () => ({ teamId: '', agentNames: [], agents: [] }),
+    getTeamContexts: async () => ({ teamId: me.teamId ?? '', contextIds: [] }),
+    getTeamAgents: async () => ({ teamId: me.teamId ?? '', agentNames: [], agents: [] }),
   }
   return service.getAccessCatalog()
 }
