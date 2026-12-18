@@ -544,6 +544,74 @@ describe('All sessions tab', () => {
     )
   })
 
+  it('the drawer over Files reopens on the new chat of the agent opened last from the list, and "Chats" focuses it', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    const bootBlank = activeTab()
+    expectState('boot blank', bootBlank?.chat, { agentRef: A, chatId: null })
+
+    clickShowAll()
+    await settle()
+    mark(`row-${Z}`)
+    fireEvent.click(within(tableRow(B, Z)!).getByRole('button'))
+    await settle()
+    expectState('row of B', [latest().selectedAgent, latest().activeChatId], [B, Z])
+
+    mark('new-chat')
+    fireEvent.click(screen.getByTestId('nav-new-chat'))
+    await settle()
+    const blankOfB = activeTab()
+    expectState('New chat of B', blankOfB?.chat, { agentRef: B, chatId: null })
+
+    clickShowAll()
+    await settle()
+    const drawerIndex = recorder.timeline.length
+    const tabsBefore = latest().tabs
+    await openFilesWithDrawer()
+
+    const chatOf = (id: string | undefined) =>
+      recorder.vm!.workspaceTabs.tabs.find(tab => tab.id === id)?.chat
+    expectState(
+      'drawer reopened',
+      {
+        navItem: latest().navItem,
+        drawer: drawerVisible(),
+        selectedAgent: latest().selectedAgent,
+        activeChatId: latest().activeChatId,
+        bootBlank: chatOf(bootBlank?.id),
+        blankOfB: chatOf(blankOfB?.id),
+        blankTabsCreated: blankTabsCreatedSince(recorder, drawerIndex, tabsBefore),
+      },
+      {
+        navItem: 'files',
+        drawer: true,
+        selectedAgent: B,
+        activeChatId: null,
+        bootBlank: { agentRef: A, chatId: null },
+        blankOfB: { agentRef: B, chatId: null },
+        blankTabsCreated: [],
+      }
+    )
+
+    mark('chats')
+    fireEvent.click(screen.getByTestId('nav-chat'))
+    await settle()
+    expectState(
+      '"Chats" after the drawer',
+      {
+        navItem: latest().navItem,
+        activeTabId: activeTab()?.id,
+        bootBlank: chatOf(bootBlank?.id),
+      },
+      {
+        navItem: 'chat',
+        activeTabId: blankOfB?.id,
+        bootBlank: { agentRef: A, chatId: null },
+      }
+    )
+  })
+
   it('S-13 (New chat part): New chat from the list opens full screen, never a drawer over the list', async () => {
     installShellBridge()
     addOlderChatsOfA()
