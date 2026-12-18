@@ -29,7 +29,8 @@
         "packages/display-field/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/llm-providers/**",
-        "packages/grok-provider-attempt-contract/**"
+        "packages/grok-provider-attempt-contract/**",
+        "packages/session-catalog-contract/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -64,6 +65,7 @@
       "rooted": true,
       "source_paths": [
         "host-context-controller/**",
+        "packages/session-catalog-contract/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
         "packages/network-policy-core/**",
@@ -80,6 +82,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
@@ -98,6 +101,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
@@ -116,6 +120,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
@@ -134,6 +139,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",

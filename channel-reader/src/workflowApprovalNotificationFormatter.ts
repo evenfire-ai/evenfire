@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { escapeSlackText } from './channels/slackText'
 import type {
   ApprovalRequestedNotificationDelivery,
   NotificationDelivery,
@@ -327,16 +328,23 @@ function formatWorkflowRunCompletedNotification(
 
 /**
  * Plugin Workload SDK notification (plan §4.3): the payload's title/body
- * were validated and authorized by control-api; channel-reader renders them
- * verbatim with no reinterpretation. No reply commands — these are
- * informational intents from recipe workloads.
+ * were validated and authorized by control-api. No reply commands — these are
+ * informational intents from recipe workloads. On Slack the text is escaped
+ * with `escapeSlackText`, so markup a plugin author writes (`<!channel>`,
+ * `<@U…>`, `<url|label>`) is shown as text instead of notifying or linking.
+ * On Teams it is sent as a plain-text Adaptive Card, so Markdown and HTML
+ * show as written. Telegram is sent unchanged.
  */
 function formatPluginWorkloadSdkNotification(
   delivery: PluginWorkloadSdkNotificationDelivery
 ): FormattedNotificationDelivery {
   const title = delivery.payload.title?.trim() || 'Workflow notification'
   const body = delivery.payload.body?.trim() ?? ''
-  return { content: body ? `${title}\n${body}` : title }
+  const content = body ? `${title}\n${body}` : title
+  if (delivery.medium === 'teams') {
+    return { content, sendOptions: { teamsPlainText: true } }
+  }
+  return { content: delivery.medium === 'slack' ? escapeSlackText(content) : content }
 }
 
 export function formatNotificationDelivery(

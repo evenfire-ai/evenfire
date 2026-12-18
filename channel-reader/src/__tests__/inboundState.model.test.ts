@@ -26,7 +26,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../channels/slackText'
+import { runErrorText } from '../channels/slackText'
 import { config } from '../config'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -36,7 +36,17 @@ import { type TerminalEventData, createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
 import { TaskResultHttpError } from '../rpcClient'
 import { TASK_NO_LONGER_AVAILABLE_TEXT } from '../sendErrorText'
-import type { ChannelAdapter, Message, ProviderAttachmentDescriptorV1 } from '../types'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type {
+  ChannelAdapter,
+  CommunicationChannelCRD,
+  Message,
+  ProviderAttachmentDescriptorV1,
+} from '../types'
 
 const streams = vi.hoisted(() => ({
   onSuspendedByTask: new Map<string, (data: SuspendedEventData) => Promise<void> | void>(),
@@ -89,6 +99,36 @@ const TELEGRAM_CHATS = [
   { chatId: 'tg-A', userId: '111' },
   { chatId: 'tg-B', userId: '222' },
 ] as const
+
+/** The Slack CommunicationChannel PROVIDER_TARGET names. */
+const SLACK_CC = adapterTestChannel('slack', PROVIDER_TARGET.communicationChannelName, {
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  hostRef: PROVIDER_TARGET.hostRef,
+})
+/** The Telegram CommunicationChannel whose private chats pollCycle polls. */
+const TELEGRAM_CC: CommunicationChannelCRD = {
+  name: 'telegram-cc',
+  namespace: 'channels',
+  spec: {
+    hostRef: 'test-host',
+    telegram: TELEGRAM_CHATS.map(chat => ({
+      channelId: chat.chatId,
+      chatType: 'private' as const,
+      userIds: [chat.userId],
+    })),
+  },
+}
+
+/**
+ * Binds every channel the reader serves to its injected adapter, as the
+ * production adapter pass does.
+ */
+async function bindChannels(
+  reader: ChannelReader,
+  channels: CommunicationChannelCRD[]
+): Promise<void> {
+  await reader.initializeAdapters(channelCredentials(channels))
+}
 /** Keeps every run under the 10 min approval and dedupe TTLs swept by pollCycle. */
 const MAX_MODEL_CLOCK_MS = 8 * 60 * 1000
 const ACTIVE_POLL_INTERVAL_MS = 2_000
@@ -263,6 +303,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-status-ts'),
     editMessage: vi.fn(async (_channelId: string, _messageId: string, content: string) => {
@@ -277,6 +318,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     channelType: 'telegram',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async (channelId: string) => {
       const inbox = world.telegramInbox.get(channelId) ?? []
       world.telegramInbox.set(channelId, [])
@@ -406,23 +448,13 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     rpcClient: rpc,
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>([
-      ['slack', slackAdapter],
+      [channelAdapterKey('slack', SLACK_CC), slackAdapter],
+      // pollCycle reads TELEGRAM_CC's bound adapter; the polled messages carry
+      // no provider target, so handleMessages reads the medium key.
+      [channelAdapterKey('telegram', TELEGRAM_CC), telegramAdapter],
       ['telegram', telegramAdapter],
     ]),
-    channels: [
-      {
-        name: 'telegram-cc',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'test-host',
-          telegram: TELEGRAM_CHATS.map(chat => ({
-            channelId: chat.chatId,
-            chatType: 'private' as const,
-            userIds: [chat.userId],
-          })),
-        },
-      },
-    ],
+    channels: [TELEGRAM_CC, SLACK_CC],
   } as ChannelReaderOptions)
   streams.onCreated = taskId => {
     world.closuresPerTask.set(taskId, (world.closuresPerTask.get(taskId) ?? 0) + 1)
@@ -968,7 +1000,7 @@ describe('channel-reader inbound state model (X302, X305)', () => {
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -982,6 +1014,7 @@ describe('channel-reader inbound state model (X302, X305)', () => {
         async (s, params, cmds) => {
           streams.onSuspendedByTask.clear()
           const world = buildWorld(s, params)
+          await bindChannels(world.reader, [TELEGRAM_CC, SLACK_CC])
           currentWorld = world
           const model: Model = {
             params,
@@ -1056,10 +1089,11 @@ const D22_ACKS: ReadonlySet<string> = new Set([
   'Approved. Processing...',
   'Denied. The tool will not be executed.',
 ])
+// Retryable, unlike the revoked answer, so the two end in different texts.
 const D22_FAILED_ERROR = {
   code: 'task_failed',
   message: 'Failed',
-  retryable: false,
+  retryable: true,
   provider: 'mcp-host',
 }
 
@@ -1210,6 +1244,7 @@ function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-status-ts'),
     editMessage: vi.fn((_channelId: string, _messageId: string, content: string) => {
@@ -1275,8 +1310,10 @@ function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
   w.reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map<string, ChannelAdapter>([['slack', slackAdapter]]),
-    channels: [],
+    adapters: new Map<string, ChannelAdapter>([
+      [channelAdapterKey('slack', SLACK_CC), slackAdapter],
+    ]),
+    channels: [SLACK_CC],
   } as unknown as ChannelReaderOptions)
   return w
 }
@@ -1496,26 +1533,20 @@ async function drainD22ToRest(w: D22World): Promise<void> {
 }
 
 type D22Edit =
-  | { kind: 'final'; cause: 'answer' | 'error' | 'cancelled' | 'gone'; read?: number }
+  | { kind: 'final'; cause: 'answer' | 'cancelled' | 'gone'; read?: number }
+  | { kind: 'final'; cause: 'error'; error: 'revoked' | 'failed' }
   | { kind: 'prompt'; read?: number; event?: number }
   | { kind: 'ack' }
   | { kind: 'other' }
 type D22LoggedEdit = { text: string; seq: number } & D22Edit
 
-const D22_REVOKED_TEXT_RE = new RegExp(
-  `^${channelRunErrorText('Revoked READ_NUMBER')
-    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    .replace('READ_NUMBER', '(\\d+)')}$`
-)
-
 function classifyD22Edit(text: string): D22Edit {
   let match = /^answer (\d+)$/.exec(text)
   if (match) return { kind: 'final', cause: 'answer', read: Number(match[1]) }
-  // A Slack run error is rendered by channelRunErrorText, never as `Error: …`.
-  match = D22_REVOKED_TEXT_RE.exec(text)
-  if (match) return { kind: 'final', cause: 'error', read: Number(match[1]) }
-  if (text === channelRunErrorText(D22_FAILED_ERROR.message)) {
-    return { kind: 'final', cause: 'error' }
+  // A run error shows one of two fixed texts, by `retryable`, and no cause.
+  if (text === runErrorText(false)) return { kind: 'final', cause: 'error', error: 'revoked' }
+  if (text === runErrorText(D22_FAILED_ERROR.retryable)) {
+    return { kind: 'final', cause: 'error', error: 'failed' }
   }
   if (text === 'Request cancelled.') return { kind: 'final', cause: 'cancelled' }
   if (text === TASK_NO_LONGER_AVAILABLE_TEXT) return { kind: 'final', cause: 'gone' }
@@ -1559,8 +1590,8 @@ function checkD22AtRest(w: D22World): Set<D22Exclusion> {
       caused = read?.answer === 'completed' && resolvedBefore(read, edit.seq)
     } else if (edit.cause === 'error') {
       caused =
-        edit.read !== undefined
-          ? w.reads[edit.read]?.answer === 'revoked' && resolvedBefore(w.reads[edit.read], edit.seq)
+        edit.error === 'revoked'
+          ? someRead('revoked')
           : terminalBefore('failed') || someRead('failed')
     } else if (edit.cause === 'cancelled') {
       caused = terminalBefore('cancelled') || someRead('cancelled')
@@ -1695,7 +1726,7 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717)', () =>
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -1710,6 +1741,7 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717)', () =>
         async (s, answers, cmds) => {
           run += 1
           const world = buildD22World(s, answers)
+          await bindChannels(world.reader, [SLACK_CC])
           currentWorld = world
           try {
             await startD22Task(world, run)
@@ -1846,6 +1878,7 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-reply-ts'),
     editMessage: vi.fn(async () => undefined),
@@ -1855,6 +1888,7 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     channelType: 'telegram',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async (channelId: string) => {
       const inbox = w.telegramInbox.get(channelId) ?? []
       w.telegramInbox.set(channelId, [])
@@ -1904,23 +1938,13 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     rpcClient: rpc,
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>([
-      ['slack', w.slackAdapter],
+      [channelAdapterKey('slack', SLACK_CC), w.slackAdapter],
+      // pollCycle reads TELEGRAM_CC's bound adapter; the polled messages carry
+      // no provider target, so handleMessages reads the medium key.
+      [channelAdapterKey('telegram', TELEGRAM_CC), w.telegramAdapter],
       ['telegram', w.telegramAdapter],
     ]),
-    channels: [
-      {
-        name: 'telegram-cc',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'test-host',
-          telegram: TELEGRAM_CHATS.map(chat => ({
-            channelId: chat.chatId,
-            chatType: 'private' as const,
-            userIds: [chat.userId],
-          })),
-        },
-      },
-    ],
+    channels: [TELEGRAM_CC, SLACK_CC],
   } as ChannelReaderOptions)
   return w
 }
@@ -2183,7 +2207,7 @@ describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
       if (
         currentWorld &&
         typeof args[0] === 'string' &&
-        args[0].includes('Unhandled error in conversation FIFO worker')
+        args[0].includes('"msg":"conversation_worker_failed"')
       ) {
         currentWorld.fifoWorkerErrors += 1
       }
@@ -2199,6 +2223,7 @@ describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
             config.perConversationQueueMaxDepth = bounds.depth
             config.conversationQueueMaxTotal = bounds.total
             const world = buildQsWorld(s)
+            await bindChannels(world.reader, [TELEGRAM_CC, SLACK_CC])
             currentWorld = world
             const model: QsModel = {
               depth: bounds.depth,

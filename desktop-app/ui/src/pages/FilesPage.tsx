@@ -1,5 +1,6 @@
 import {
   type DragEvent as ReactDragEvent,
+  createRef,
   useCallback,
   useEffect,
   useMemo,
@@ -23,6 +24,7 @@ import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsReadFailureCard } from '@components/GfsReadFailureCard'
 import { GfsResourceMenu } from '@components/GfsResourceMenu'
+import type { GfsResourceMenuHandle } from '@components/GfsResourceMenu/types'
 import { GfsResourceTitlebarActions } from '@components/GfsResourceTitlebarActions'
 import {
   IconAttachFile,
@@ -115,6 +117,7 @@ import {
   runGfsUpload,
 } from '@/gfs/resourceActionRunners'
 import type { GfsActionRunnerDeps } from '@/gfs/resourceActionRunners.types'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from '../../../src/gfs/editorPolicy'
 import type { FilesPageProps, GfsDriveResource } from './FilesPage.types'
 
 function hasBit(affordances: { held?: string[] } | null | undefined, bit: string): boolean {
@@ -236,6 +239,7 @@ export function FilesPage({
   onResolvedLocationChange,
   onLocationChange,
   onOpenPreview,
+  onEdit,
   onOpenPendingGfsPreview,
   routeDialogRequestId = 0,
   onRouteDialogRequestHandled,
@@ -2418,6 +2422,17 @@ export function FilesPage({
             share: () => openManage(resource),
             delete: () => openDeleteTarget(resource),
             preview: () => void openFilePreview(resource),
+            edit:
+              onEdit &&
+              resource.kind === 'file' &&
+              availability.canWrite &&
+              isEditorSupportedName(resource.name) &&
+              typeof resource.bytes === 'number' &&
+              Number.isSafeInteger(resource.bytes) &&
+              resource.bytes >= 0 &&
+              resource.bytes <= MAX_EDITOR_BYTES
+                ? () => onEdit(resource)
+                : undefined,
             download: () => void handleDownload(resource.gfsUri, resource.name),
             'download-zip': () => void handleFolderZipDownload(resource),
           },
@@ -2851,6 +2866,7 @@ export function FilesPage({
                       : undefined
                   const canDragResource =
                     resource.readable !== false && movingResourceId === null && !ctrl.mutating
+                  const menuHandle = createRef<GfsResourceMenuHandle>()
                   return (
                     <div
                       className="da-grid__row da-grid__row--clickable da-grid__row--compact"
@@ -2873,6 +2889,25 @@ export function FilesPage({
                           ? `${resource.name || resource.drive} (no read access)`
                           : `Open ${resource.name || resource.drive}`
                       }
+                      onContextMenu={event => {
+                        const target = event.target
+                        const row = event.currentTarget
+                        if (!(target instanceof Element) || !row.contains(target)) return
+                        if (target.closest('.da-gfs-resource-menu')) return
+                        const interactive = target.closest(
+                          'button, a, input, select, textarea, form, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="link"], [role="textbox"], [role="checkbox"], [role="switch"], [role="slider"]'
+                        )
+                        if (
+                          interactive &&
+                          interactive !== row &&
+                          !interactive.hasAttribute('data-resource-name')
+                        )
+                          return
+                        if (!menuHandle.current) return
+                        menuHandle.current.open()
+                        event.preventDefault()
+                        event.stopPropagation()
+                      }}
                       onClick={event => {
                         if (isEventFromNestedInteractive(event)) return
                         openResource(resource)
@@ -2932,6 +2967,7 @@ export function FilesPage({
                             />
                           ) : (
                             <Button
+                              data-resource-name
                               align="start"
                               block
                               onClick={() => openResource(resource)}
@@ -2992,6 +3028,7 @@ export function FilesPage({
                         ) : null}
                         {resource.kind === 'directory' ? (
                           <GfsResourceMenu
+                            ref={menuHandle}
                             actions={rowActions}
                             resourceName={resource.name}
                             onOpenChange={open => {
@@ -3003,6 +3040,7 @@ export function FilesPage({
                           />
                         ) : (
                           <GfsResourceMenu
+                            ref={menuHandle}
                             actions={rowActions}
                             resourceName={resource.name}
                             onOpenChange={open => {

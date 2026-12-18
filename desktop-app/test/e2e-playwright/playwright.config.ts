@@ -172,6 +172,7 @@ export default defineConfig({
         '**/session-tool-approval-scope.test.ts',
         '**/session-team-ux.test.ts',
         '**/chromium-focus-boundary.spec.ts',
+        '**/composer-blank-handoff-trusted-input.spec.ts',
       ],
     },
     {

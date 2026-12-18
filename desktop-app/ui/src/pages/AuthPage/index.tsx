@@ -27,6 +27,7 @@ export function AuthPage() {
     busy,
     email,
     password,
+    runtimeConfigState,
     runtimeConfigSetupName,
     runtimeConfigSetupExternalRestApiBaseUrl,
     authTransitioning,
@@ -58,6 +59,13 @@ export function AuthPage() {
   const redeeming = browserSignIn.phase === 'redeeming'
   const hasPasswordLoginCredentials = Boolean(email.trim()) && Boolean(password)
   const [runtimeSetupVisible, setRuntimeSetupVisible] = useState(false)
+  const environmentKey = runtimeConfigState?.envKey
+  const [passwordView, setPasswordView] = useState<{
+    environmentKey: string | undefined
+    selected?: boolean
+  }>({ environmentKey })
+  // Start each environment at its own available methods.
+  if (passwordView.environmentKey !== environmentKey) setPasswordView({ environmentKey })
   const hasRuntimeSetupValues =
     Boolean(runtimeConfigSetupName.trim()) &&
     Boolean(runtimeConfigSetupExternalRestApiBaseUrl.trim())
@@ -105,15 +113,12 @@ export function AuthPage() {
     setRuntimeSetupVisible(false)
   }
 
-  /** The password form. Below a provider it is the secondary action, under its own heading. */
-  const renderPasswordForm = (belowProvider: boolean) => (
+  const renderPasswordForm = (canGoBack: boolean) => (
     <form className="auth-form-stack" onSubmit={handlePasswordSubmit}>
-      {belowProvider ? (
-        <p className="auth-flow-card__copy">{BROWSER_SIGN_IN_COPY.passwordHeading}</p>
-      ) : null}
       <Field label="Email" htmlFor="email-input" wrapperClassName="auth-form-row">
         <TextInput
           id="email-input"
+          autoFocus={canGoBack}
           type="email"
           placeholder="you@evenfire.com"
           value={email}
@@ -131,12 +136,7 @@ export function AuthPage() {
           onChange={event => setPassword(event.target.value)}
         />
       </Field>
-      <Button
-        block
-        variant={belowProvider ? 'soft' : 'solid'}
-        disabled={!hasPasswordLoginCredentials || busy || redeeming}
-        type="submit"
-      >
+      <Button block disabled={!hasPasswordLoginCredentials || busy || redeeming} type="submit">
         {passwordSigningIn ? (
           <span className="auth-button-loading">
             <span className="auth-button-spinner" aria-hidden="true" />
@@ -154,6 +154,16 @@ export function AuthPage() {
       >
         Forgot password
       </button>
+      {canGoBack ? (
+        <Button
+          block
+          variant="ghost"
+          disabled={busy}
+          onClick={() => setPasswordView({ environmentKey, selected: false })}
+        >
+          Back
+        </Button>
+      ) : null}
       {backendSwitchHint ? (
         <StatusBanner tone="warn">
           <span className="auth-backend-hint">
@@ -213,22 +223,32 @@ export function AuthPage() {
           </div>
         )
       case 'methods': {
-        const { provider } = loginScreen
+        const { provider, password: passwordAllowed } = loginScreen
+        const showPasswordForm = passwordAllowed && (!provider || passwordView.selected === true)
         return (
           <>
             {provider ? (
               <BrowserSignInPanel
                 label={provider.label}
+                showStart={!showPasswordForm}
                 view={browserSignIn}
                 startDisabled={booting || busy || authTransitioning}
                 onStart={() => void handleStartBrowserSignIn()}
                 onCancel={handleCancelBrowserSignIn}
               />
             ) : null}
-            {provider && loginScreen.password ? (
-              <div className="auth-card__divider" role="presentation" />
+            {showPasswordForm ? renderPasswordForm(provider !== null) : null}
+            {provider && passwordAllowed && !showPasswordForm ? (
+              <Button
+                block
+                variant="soft"
+                color="neutral"
+                autoFocus={passwordView.selected === false}
+                onClick={() => setPasswordView({ environmentKey, selected: true })}
+              >
+                {BROWSER_SIGN_IN_COPY.passwordOption}
+              </Button>
             ) : null}
-            {loginScreen.password ? renderPasswordForm(provider !== null) : null}
           </>
         )
       }

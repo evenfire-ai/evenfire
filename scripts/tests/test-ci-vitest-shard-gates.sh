@@ -185,6 +185,26 @@ SERVICES.each do |svc, count|
   end
 end
 
+# Playwright runs apt under sudo. The same runner setup must also precede
+# Desktop's earlier native dependency install.
+group("Chromium package sources") do |errors|
+  targets = { "desktop-app-shards" => jobs["desktop-app-shards"], "test" => jobs["test"] }
+  targets["stall-shards"] = YAML.load_file(ARGV[1]).fetch("jobs")["stall-shards"] if ARGV[1]
+  targets.each do |id, job|
+    steps = steps_of(job || {})
+    condition = id == "test" ? "matrix.service == 'external-rest-api'" : nil
+    setup = steps.index do |s|
+      s["run"] == "bash scripts/ci/use-ubuntu-apt-sources.sh" && s["if"] == condition && !soft?(s)
+    end
+    installs = id == "test" ? ["Install Profile UI recovery Chromium"] :
+      ["Install Desktop native build prerequisite", "Install Playwright Chromium"]
+    installs.each do |name|
+      install = steps.index { |s| s["name"] == name }
+      errors << "#{id} must select Ubuntu sources before #{name}" unless setup && install && setup < install
+    end
+  end
+end
+
 # The mcp-host shards download fonts-noto-cjk (61 MB) from the apt mirror. A mirror connection
 # that trickles must fail the font step inside its own budget instead of using up the shard's
 # job timeout: every download attempt runs under a deadline, only the deadline is retried, the
@@ -193,10 +213,16 @@ end
 FONT_STEP = "Install the mcp-host image fonts".freeze
 FONT_RUN = <<~'RUN'.freeze
   set -euo pipefail
-  sudo apt-get update
+  ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+  if [ ! -s "$ubuntu_sources" ]; then
+    echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
+    exit 1
+  fi
+  apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+  sudo apt-get update "${apt_sources[@]}" --error-on=any --no-list-cleanup
   for attempt in 1 2 3; do
     status=0
-    sudo timeout -k 10 150 apt-get install -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
+    sudo timeout -k 10 150 apt-get install "${apt_sources[@]}" -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
     if [ "$status" -eq 0 ]; then
       break
     fi
@@ -209,7 +235,7 @@ FONT_RUN = <<~'RUN'.freeze
     fi
     echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
   done
-  sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+  sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 RUN
 FONT_KILL, FONT_DEADLINE = FONT_RUN[/timeout -k (\d+) (\d+) apt-get/, 0].scan(/\d+/).map(&:to_i)
 FONT_ATTEMPTS = FONT_RUN[/for attempt in ([\d ]+);/, 1].split.length
@@ -535,7 +561,10 @@ SHELL_GATE_ID = "shell-syntax-gate".freeze
 SHELL_GATE_NAME = "Shell script syntax (bash -n)".freeze
 SHELL_PART_COUNT = 3
 SHELL_PART_NAME = /\AShell script syntax \(part (\d+)\/(\d+)\)\z/
-SHELL_ALONE = { "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh" }.freeze
+SHELL_ALONE = {
+  "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh",
+  "Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR" => "TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh"
+}.freeze
 
 group("shell syntax gate") do |errors|
   parts = jobs.select { |_, j| j["name"].to_s.match?(SHELL_PART_NAME) }.keys
@@ -596,9 +625,12 @@ end
 exit($failed ? 1 : 0)
 RUBY
 
-run_check() { RUBYOPT=--disable=gems ruby -ryaml "$WORK/check.rb" "$1"; }
+run_check() { RUBYOPT=--disable=gems ruby -ryaml "$WORK/check.rb" "$@"; }
 
-if ! run_check "$WORKFLOW"; then
+# A caller supplying a single workflow still checks only that file.
+scheduler="$REPO_ROOT/.github/workflows/desktop-scheduler-stall.yml"
+if [ "$#" -gt 0 ]; then scheduler=; fi
+if ! run_check "$WORKFLOW" ${scheduler:+"$scheduler"}; then
   echo "FAIL - $WORKFLOW breaks the sharded test gate rules above" >&2
   exit 1
 fi
@@ -669,6 +701,14 @@ mutation 'Test step in another directory' 'Test working-directory is' control-ap
 mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards $'      - name: List test files\n        if: matrix.shard == 1\n' $'      - name: List test files\n'
 mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
 
+mutation 'Desktop without Ubuntu sources' 'desktop-app-shards must select Ubuntu sources' desktop-app-shards 'bash scripts/ci/use-ubuntu-apt-sources.sh' 'true'
+mutation 'Profile UI without Ubuntu sources' 'test must select Ubuntu sources' test 'bash scripts/ci/use-ubuntu-apt-sources.sh' 'true'
+
+# A font install must never depend on other APT sources on the runner.
+mutation 'font step includes unrelated apt sources' 'the font step run is' mcp-host-shards ' -o Dir::Etc::sourceparts=-' ''
+# shellcheck disable=SC2016 # the workflow text holds a literal Bash array expansion.
+mutation 'font install drops the selected sources' 'the font step run is' mcp-host-shards 'sudo apt-get install "${apt_sources[@]}"' 'sudo apt-get install'
+
 # mcp-host font install: a slow apt mirror must fail the step inside its own budget.
 mutation 'font step without a timeout' 'the font step timeout-minutes is nil' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n'
 mutation 'font step timeout as long as the job' 'the font step timeout-minutes is 20, want an integer from 1 to half' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 20\n'
@@ -708,6 +748,7 @@ mutation 'continue-on-error on a shell part' 'shell-syntax-part-2 has continue-o
 mutation 'an if on a shell part' 'shell-syntax-part-3 has an if:' shell-syntax-part-3 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    if: github.event_name == \'push\'\n'
 mutation 'a shell step skipped' 'has an if: false' shell-syntax-part-1 $'      - name: Run bash -n on all .sh files\n' $'      - name: Run bash -n on all .sh files\n        if: false\n'
 mutation 'another step beside the Minikube contract' 'shell-syntax-part-3 steps are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n      - name: Test the image manifest\n        run: bash scripts/tests/test-images-manifest.sh\n'
+mutation 'the trailing-slash TMPDIR contract step dropped' "shell-syntax-part-3 'Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR' runs []" shell-syntax-part-3 $'      - name: Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR\n        # macOS gives TMPDIR a trailing slash, so "${TMPDIR:-/tmp}/x" holds an\n        # interior "//"; run the contract suite in that shape too (#1942).\n        run: TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh\n' ''
 mutation 'a shell part without full history' 'does not start with a full-history checkout' shell-syntax-part-2 'fetch-depth: 0' 'fetch-depth: 1'
 mutation 'shell gate step softened' 'a gate step has continue-on-error' shell-syntax-gate $'      - name: Every part succeeded\n' $'      - name: Every part succeeded\n        continue-on-error: true\n'
 mutation 'concurrency never cancels' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: false'

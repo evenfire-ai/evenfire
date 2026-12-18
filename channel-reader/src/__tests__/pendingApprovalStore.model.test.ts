@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../channels/slackText'
+import { runErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
   Message,
@@ -66,10 +71,8 @@ const AMBIGUOUS_NOTICE =
 const NOT_WAITING_PROMPT_NOTICE_TELEGRAM =
   'The message you replied to has no approval waiting. Use the buttons on a current ' +
   'approval message, or reply to that message with the command.'
-function refusal(kind: Decision, requestId: string): string {
-  const verb = kind === 'approve' ? 'approval' : 'denial'
-  return `Failed to send ${verb}: No pending approval for request ${requestId}`
-}
+/** The reply to a decision that mcp-host refuses as no longer pending. */
+const NOT_PENDING_REPLY = 'This approval request is no longer pending.'
 
 type Decision = 'approve' | 'deny'
 
@@ -194,7 +197,6 @@ function buildThrough(bot: BotName, message: TelegramUpdateMessage): Message {
     chatId: String(message.chat.id),
     chatType: message.chat.type,
     senderId: String(message.from.id),
-    senderUsername: message.from.username ?? 'no-username',
     senderIsBot: message.from.is_bot,
     hasSenderChat: false,
     messageId: message.message_id,
@@ -230,7 +232,6 @@ function buildPressThrough(bot: BotName, trigger: TelegramUpdateMessage, data: s
     chatId: String(trigger.chat.id),
     chatType: trigger.chat.type,
     senderId: String(SENDER.id),
-    senderUsername: SENDER.username ?? 'no-username',
     senderIsBot: false,
     hasSenderChat: false,
     messageId: nextCallbackId,
@@ -341,6 +342,16 @@ type McpTask = {
   done?: boolean
 }
 
+/**
+ * The CommunicationChannels the model's messages name in their provider
+ * target: one per Telegram bot, plus the Slack and Teams channels. Email
+ * messages carry no provider target.
+ */
+const TELEGRAM_A_CHANNEL = adapterTestChannel('telegram', BOTS.A.channelName)
+const TELEGRAM_B_CHANNEL = adapterTestChannel('telegram', BOTS.B.channelName)
+const SLACK_A_CHANNEL = adapterTestChannel('slack', 'slack-a')
+const TEAMS_A_CHANNEL = adapterTestChannel('teams', 'teams-a')
+
 class Real {
   readonly reader: ChannelReader
   readonly rpc: NonNullable<ChannelReaderOptions['rpcClient']>
@@ -432,6 +443,7 @@ class Real {
         channelType,
         connect: vi.fn(async () => undefined),
         disconnect: vi.fn(async () => undefined),
+        canDeliver: () => true,
         fetchMessages: vi.fn(async () => []),
         sendMessage: vi.fn((...args: unknown[]) => {
           posts += 1
@@ -454,16 +466,37 @@ class Real {
     this.reader = new ChannelReader({
       rpcClient: this.rpc,
       notificationDeliveryClient: null,
-      adapters: new Map<string, ChannelAdapter>(Object.entries(this.adapters)),
+      adapters: new Map<string, ChannelAdapter>([
+        // Both Telegram bots' channels share one token, so they share the
+        // adapter of the first of them by name.
+        [channelAdapterKey('telegram', TELEGRAM_A_CHANNEL), this.adapters.telegram],
+        [channelAdapterKey('slack', SLACK_A_CHANNEL), this.adapters.slack],
+        [channelAdapterKey('teams', TEAMS_A_CHANNEL), this.adapters.teams],
+        // Email messages carry no provider target: they get the adapter stored
+        // under the medium key.
+        ['email', this.adapters.email],
+      ]),
+      channels: [TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL, SLACK_A_CHANNEL, TEAMS_A_CHANNEL],
     })
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
+      sendSlackAnswerReply: (
+        msg: Message,
+        adapter: ChannelAdapter,
+        answer: string,
+        ...rest: unknown[]
+      ) => Promise<void>
     }
     const sendReply = internals.sendReply.bind(this.reader)
     internals.sendReply = async (msg, content, ...rest) => {
       this.replies.push({ label: labelOf(msg), content })
       return sendReply(msg, content, ...rest)
+    }
+    const sendSlackAnswerReply = internals.sendSlackAnswerReply.bind(this.reader)
+    internals.sendSlackAnswerReply = async (msg, adapter, answer, ...rest) => {
+      this.replies.push({ label: labelOf(msg), content: answer })
+      return sendSlackAnswerReply(msg, adapter, answer, ...rest)
     }
     vi.stubGlobal(
       'fetch',
@@ -500,6 +533,16 @@ class Real {
         })
         return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
       })
+    )
+  }
+
+  /** Binds the channels to the injected adapters, as the production adapter pass does. */
+  async bindChannels(): Promise<void> {
+    await this.reader.initializeAdapters(
+      new Map([
+        ...channelCredentials([TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL], { sharedToken: true }),
+        ...channelCredentials([SLACK_A_CHANNEL, TEAMS_A_CHANNEL]),
+      ])
     )
   }
 
@@ -699,10 +742,51 @@ function countRuleTarget(model: Model, slot: string): Exclude<TypedTarget, 'notW
   if (inSlot.length > 1) return 'ambiguous'
   return inSlot[0]
 }
+/**
+ * What a typed command in `scope` decides, as a Telegram reply to `replied`'s
+ * status message or, with no `replied`, by the count rule in its slot.
+ */
+function replyTarget(
+  model: Model,
+  scope: string,
+  replied: Copy | undefined,
+  slotThread: string
+): TypedTarget {
+  const live = replied
+    ? model.entries.find(
+        e =>
+          e.scope === scope &&
+          model.tasks.some(t => t.id === e.taskId && t.copies.includes(replied))
+      )
+    : undefined
+  // A reply to a message of this bot that is not a live prompt decides
+  // nothing while an entry of this bot scope waits (R1).
+  return (
+    live ??
+    (replied && model.entries.some(e => e.scope === scope)
+      ? 'notWaitingPrompt'
+      : countRuleTarget(model, slotOf(scope, slotThread)))
+  )
+}
 function taskOf(model: Model, taskId: string): Task {
   const task = model.tasks.find(t => t.id === taskId)
   if (!task) throw new Error(`model has no task ${taskId}`)
   return task
+}
+/**
+ * The session of one copy's entry, as channel-reader groups it
+ * (`mcpHostSessionOf`): the task's conversation plus the CommunicationChannel
+ * that delivered the copy, on Telegram, Slack and Teams. Email has no
+ * CommunicationChannel part.
+ */
+function copySession(task: Task, copy: Copy): string {
+  if (task.kind === 'email') return task.session
+  const channelName = copy.bot
+    ? BOTS[copy.bot].channelName
+    : task.kind === 'slack'
+      ? 'slack-a'
+      : 'teams-a'
+  return JSON.stringify([task.session, `channels/${channelName}`])
 }
 /** mcp-host holds one task per session: a session is free once its tasks are resolved. */
 function sessionFree(model: Model, session: string): boolean {
@@ -926,11 +1010,7 @@ async function runDecision(
   // L1, S-A, S-B, S-D: exactly one decision, for the entry the model holds.
   expect(decided).toEqual([{ kind: decision, requestId: expected.requestId, success }])
   expect(replies.map(r => r.content)).toEqual([
-    success
-      ? typed
-        ? typedAck(decision, expected)
-        : ACK[decision]
-      : refusal(decision, expected.requestId),
+    success ? (typed ? typedAck(decision, expected) : ACK[decision]) : NOT_PENDING_REPLY,
   ])
   bump(model, 'decisionRpcs')
   if (!success) bump(model, 'refusals')
@@ -1172,7 +1252,7 @@ async function recordPrompt(
       taskId: task.id,
       requestId,
       slot: copy.slot,
-      session: task.session,
+      session: copySession(task, copy),
       token,
     },
     false
@@ -1265,20 +1345,7 @@ class TypeTaughtCommand implements Cmd {
       where.topic = replied.update?.message_thread_id ?? where.topic
       where.slotThread = String(where.topic)
     }
-    const live = replied
-      ? model.entries.find(
-          e =>
-            e.scope === scope &&
-            model.tasks.some(t => t.id === e.taskId && t.copies.includes(replied))
-        )
-      : undefined
-    // A reply to a message of this bot that is not a live prompt decides
-    // nothing while an entry of this bot scope waits (R1).
-    const expected: TypedTarget =
-      live ??
-      (replied && model.entries.some(e => e.scope === scope)
-        ? 'notWaitingPrompt'
-        : countRuleTarget(model, slotOf(scope, where.slotThread)))
+    const expected = replyTarget(model, scope, replied, where.slotThread)
     const payload = typedCommand(
       this.kind,
       bot,
@@ -1296,11 +1363,139 @@ class TypeTaughtCommand implements Cmd {
       expected,
       true
     )
-    if (live) bump(model, 'replyToPromptDecisions')
+    // With a replied message, an entry target is the live entry of its task.
+    if (replied && typeof expected === 'object') bump(model, 'replyToPromptDecisions')
   }
 
   toString(): string {
     return `TypeTaught(${this.kind}, ${this.bot}, ${this.decision}, ${JSON.stringify(this.where)})`
+  }
+}
+
+/**
+ * ReplyToIdlePrompt (copy): the taught command as a Telegram reply to the status
+ * message of a copy whose task has no entry in the copy's scope, while another
+ * entry of that scope waits (R1). TypeTaught draws kind, bot and copy blind and
+ * reaches this state only a few times per test; this command selects it.
+ */
+class ReplyToIdlePromptCommand implements Cmd {
+  constructor(
+    readonly index: Pick,
+    readonly chain: Pick,
+    readonly decision: Decision
+  ) {}
+
+  private candidates(model: Model): Array<{ task: Task; copy: Copy }> {
+    return model.tasks.flatMap(task =>
+      isTelegram(task.kind)
+        ? task.copies
+            .filter(
+              copy =>
+                copy.statusId !== undefined &&
+                !botBlocked(model, copy.bot) &&
+                !model.entries.some(e => e.scope === copy.scope && e.taskId === task.id) &&
+                model.entries.some(e => e.scope === copy.scope)
+            )
+            .map(copy => ({ task, copy }))
+        : []
+    )
+  }
+
+  check(model: Readonly<Model>): boolean {
+    return this.candidates(model as Model).length > 0
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    const { task, copy } = pick(this.candidates(model), this.index)
+    // A reply stays in the replied-to message's topic.
+    const topic = task.kind === 'tg-forum' ? copy.update?.message_thread_id : undefined
+    const expected = replyTarget(model, copy.scope, copy, topic === undefined ? '' : String(topic))
+    if (expected !== 'notWaitingPrompt') {
+      throw new Error(`ReplyToIdlePrompt: the model predicts ${JSON.stringify(expected)}`)
+    }
+    const payload = typedCommand(
+      task.kind,
+      copy.bot,
+      this.decision,
+      {
+        topic,
+        asReply: true,
+        chain: pick([4242, 4343], this.chain),
+        replyToMessageId: copy.statusId,
+      },
+      'taught'
+    )
+    await runDecision(
+      model,
+      real,
+      task.kind,
+      payload,
+      copy.scope.split('@')[0],
+      this.decision,
+      expected,
+      true
+    )
+  }
+
+  toString(): string {
+    return `ReplyToIdlePrompt(#${this.index}, chain #${this.chain}, ${this.decision})`
+  }
+}
+
+/**
+ * TypeInSharedSlot (slot): the taught command, not as a reply, in a slot that
+ * holds several entries (R4-M1). TypeTaught reaches this state only by a blind
+ * draw; this command selects it.
+ */
+class TypeInSharedSlotCommand implements Cmd {
+  constructor(
+    readonly index: Pick,
+    readonly decision: Decision
+  ) {}
+
+  private candidates(model: Model): Array<{ slot: string; task: Task; copy: Copy }> {
+    return [...new Set(model.entries.map(e => e.slot))].flatMap(slot => {
+      const inSlot = model.entries.filter(e => e.slot === slot)
+      if (inSlot.length < 2) return []
+      const task = taskOf(model, inSlot[0].taskId)
+      const copy = task.copies.find(c => c.scope === inSlot[0].scope)
+      if (!copy) throw new Error(`model task ${task.id} has no copy in ${inSlot[0].scope}`)
+      return botBlocked(model, copy.bot) ? [] : [{ slot, task, copy }]
+    })
+  }
+
+  check(model: Readonly<Model>): boolean {
+    return this.candidates(model as Model).length > 0
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    const { slot, task, copy } = pick(this.candidates(model), this.index)
+    const [scope, thread] = JSON.parse(slot) as [string, string]
+    const expected = replyTarget(model, scope, undefined, thread)
+    if (expected !== 'ambiguous') {
+      throw new Error(`TypeInSharedSlot: the model predicts ${JSON.stringify(expected)}`)
+    }
+    const payload = typedCommand(
+      task.kind,
+      copy.bot,
+      this.decision,
+      { topic: task.kind === 'tg-forum' ? Number(thread) : undefined, thread, asReply: false },
+      'taught'
+    )
+    await runDecision(
+      model,
+      real,
+      task.kind,
+      payload,
+      scope.split('@')[0],
+      this.decision,
+      expected,
+      true
+    )
+  }
+
+  toString(): string {
+    return `TypeInSharedSlot(#${this.index}, ${this.decision})`
   }
 }
 
@@ -1468,11 +1663,11 @@ class TerminalCommand implements Cmd {
       })
     )
     await settle(real)
-    // A failed run on Slack shows the run error text (main.ts onTerminal,
-    // channelRunErrorText); the other channels show `Error: <message>`.
+    // A failed run shows the fixed run error text on every channel (main.ts
+    // onTerminal); the Host's message is only logged.
     const text = {
       completed: 'All done.',
-      failed: task.kind === 'slack' ? channelRunErrorText('boom') : 'Error: boom',
+      failed: runErrorText(false),
       cancelled: 'Request cancelled.',
     }[this.status]
     for (const [i, copy] of task.copies.entries()) {
@@ -1666,9 +1861,9 @@ class SecondDecisionWhileTaskAsksAgainCommand implements Cmd {
     expect(replies).toHaveLength(2)
     expect(replies.filter(r => r === ACK.approve)).toHaveLength(1)
     for (const reply of replies.filter(r => r !== ACK.approve)) {
-      expect([refusal('approve', r1), NO_PENDING_REPLY]).toContain(reply)
+      expect([NOT_PENDING_REPLY, NO_PENDING_REPLY]).toContain(reply)
     }
-    expect(replies.filter(r => r === refusal('approve', r1)).length).toBe(decided.length - 1)
+    expect(replies.filter(r => r === NOT_PENDING_REPLY).length).toBe(decided.length - 1)
     for (const copy of task.copies) modelDecide(model, copy.scope, task.id, r1)
     // Two replies; the decided press also edits its copy's status and starts its poll.
     expectIO(model, 2, 1)
@@ -1717,9 +1912,9 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     const { task, copy } = pick(this.eligible(model), this.index)
     const before = countRuleTarget(model, copy.slot)
     // Entries the store of the new prompt leaves beside it in the slot: it
-    // retires the entries of the task's session (modelStore).
+    // retires the entries of the copy's session (modelStore).
     const besideAfter = model.entries.filter(
-      e => e.slot === copy.slot && e.taskId !== task.id && e.session !== task.session
+      e => e.slot === copy.slot && e.taskId !== task.id && e.session !== copySession(task, copy)
     ).length
     const where = {
       topic: copy.update?.is_topic_message ? copy.update.message_thread_id : undefined,
@@ -1773,9 +1968,7 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     } else {
       const success = predictedSuccess(model, before)
       expect(decided).toEqual([{ kind: this.decision, requestId: before.requestId, success }])
-      expect(replies).toEqual([
-        success ? typedAck(this.decision, before) : refusal(this.decision, before.requestId),
-      ])
+      expect(replies).toEqual([success ? typedAck(this.decision, before) : NOT_PENDING_REPLY])
       applyDecision(model, before, success, this.decision)
     }
     await recordPrompts(model, real, task, r2)
@@ -1790,9 +1983,11 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
 /**
  * LateDuplicate (task): the chat message that started a task through one bot
  * reaches the second bot only after the first bot's prompt is stored (S33).
- * mcp-host answers the duplicate with the same task, and the late subscriber
- * gets the task's sticky `suspended`, so the second bot stores a prompt with
- * the same task id and request id.
+ * mcp-host's delivery key names the receiving channel
+ * (mcp-host/src/queue/messageQueue.ts:223-233), so it admits the second bot's
+ * copy as a task of its own, which waits on its own request; the second bot's
+ * stream subscriber gets that task's sticky `suspended`, so the second bot
+ * stores a prompt with its own task id and request id.
  */
 class LateDuplicateCommand implements Cmd {
   constructor(readonly index: Pick) {}
@@ -1806,6 +2001,10 @@ class LateDuplicateCommand implements Cmd {
         task.state === 'waiting' &&
         first.bot !== null &&
         !botBlocked(model, first.bot === 'A' ? 'B' : 'A') &&
+        // The second bot's copy of this chat message has not been delivered yet.
+        !model.tasks.some(other =>
+          other.copies.some(c => c !== first && c.update === first.update)
+        ) &&
         model.entries.some(
           e => e.scope === first.scope && e.taskId === task.id && e.requestId === task.requestId
         )
@@ -1823,9 +2022,16 @@ class LateDuplicateCommand implements Cmd {
     const update = first.update
     if (!isTelegram(task.kind) || !update) throw new Error('late duplicate of a non-Telegram task')
     const bot: BotName = first.bot === 'A' ? 'B' : 'A'
-    const requestId = task.requestId ?? ''
     const firstEntry = model.entries.find(e => e.scope === first.scope && e.taskId === task.id)
-    real.sendAnswers.push({ success: true, taskId: task.id, status: 'pending' })
+    // The second bot's copy is a task of its own that waits on its own request.
+    model.nextId += 1
+    const ownTaskId = `task-${model.nextId}`
+    model.nextId += 1
+    const ownRequestId = `req-${model.nextId}`
+    const firstMcp = real.mcp.get(task.id)
+    if (!firstMcp) throw new Error(`mcp-host has no ${task.id}`)
+    real.mcp.set(ownTaskId, { waiting: ownRequestId, rendered: firstMcp.rendered })
+    real.sendAnswers.push({ success: true, taskId: ownTaskId, status: 'pending' })
     const adapter = real.adapters.telegram
     const postsBefore = vi.mocked(adapter.sendMessage).mock.results.length
     const sendsBefore = vi.mocked(real.rpc.sendMessage).mock.calls.length
@@ -1850,17 +2056,30 @@ class LateDuplicateCommand implements Cmd {
       triggerPending,
     }
     expectIO(model, 1, 0)
-    task.copies.push(copy)
-    // The replayed `suspended` stores the second bot's prompt for the same request.
-    await recordPrompt(model, real, task, copy, requestId)
-    // Reference model (S33, X16): the second bot's prompt of the same task
-    // does not replace the first bot's entry; the session retires only the
-    // entries of other tasks. Both bots hold the request.
+    // The second task belongs to the same conversation, so the model's
+    // one-task-per-session rule holds new triggers there until both resolve.
+    const ownTask: Task = {
+      id: ownTaskId,
+      kind: task.kind,
+      session: task.session,
+      copies: [copy],
+      state: 'waiting',
+      requestId: ownRequestId,
+      everSuspended: true,
+      sessionPick: task.sessionPick,
+    }
+    model.tasks.push(ownTask)
+    // The sticky `suspended` stores the second bot's prompt for its own request.
+    await recordPrompt(model, real, ownTask, copy, ownRequestId)
+    // Reference model (S33, X16): the second bot's prompt does not replace the
+    // first bot's entry, which belongs to another session (its bot's
+    // CommunicationChannel). Each bot holds its own task's request.
     expect(model.entries).toContain(firstEntry)
-    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([
-      first.scope,
-      scope,
-    ])
+    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([first.scope])
+    expect(
+      model.entries.filter(e => e.taskId === ownTaskId).map(e => [e.scope, e.requestId])
+    ).toEqual([[scope, ownRequestId]])
+    expect(ownRequestId).not.toBe(task.requestId)
     bump(model, 'lateDuplicates')
   }
 
@@ -1989,8 +2208,9 @@ const reuseTriggerArb = fc
  * A typed command, not a reply, in a Telegram chat without topics. Only there does
  * one slot hold entries of several sessions (one session per reply chain): a Teams
  * personal chat is one session (X8), a forum topic and a Slack thread are each their
- * own slot, and an email prompt retires the other entries of its slot. Weighting it
- * keeps the ambiguity notice reached in every run.
+ * own slot, and an email prompt retires the other entries of its slot. Its blind
+ * typed commands feed several witnesses. The ambiguity notice does not rest on them:
+ * TypeInSharedSlotCommand selects a slot that holds several entries.
  */
 const sharedSlotTypeTaughtArb = fc
   .tuple(
@@ -2075,6 +2295,10 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
                 .map(args => new TypeTaughtCommand(...args)),
               sharedSlotTypeTaughtArb,
               fc
+                .tuple(pickArb, pickArb, decisionArb)
+                .map(args => new ReplyToIdlePromptCommand(...args)),
+              fc.tuple(pickArb, decisionArb).map(args => new TypeInSharedSlotCommand(...args)),
+              fc
                 .tuple(
                   fc.constantFrom<'tg-group' | 'tg-supergroup' | 'tg-forum' | 'slack'>(
                     'tg-group',
@@ -2133,6 +2357,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               io: { sends: 0, edits: 0 },
             }
             const real = new Real(s)
+            await real.bindChannels()
             // Each command runs to rest, so the store is checked after every one.
             const checked = [...commands].map(command => ({
               check: (m: Readonly<Model>) => command.check(m),

@@ -24,7 +24,12 @@ const composerStateValue = {
   composerReferenceAttachments: [] as never[],
   requestComposerFocus: vi.fn(),
 }
-const chatListValue = { chatList: [], chatListLoading: false, sessionStateByChatId: {} }
+const chatListValue = {
+  chatList: [],
+  chatListLoading: false,
+  sessionStateByChatId: {},
+  sessionUnion: [],
+}
 const actionsValue = {
   chatEndRef: { current: null },
   handleSelectChat: vi.fn(),
@@ -322,6 +327,7 @@ describe('ApprovalModePicker', () => {
       send.release()
     })
     expect(trigger.getAttribute('aria-disabled')).toBeNull()
+    expect(queryByTestId('approval-mode-option-manual')).toBeNull()
     fireEvent.click(trigger)
     await act(async () => {
       fireEvent.click(getByTestId('approval-mode-option-auto'))
