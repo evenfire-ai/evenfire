@@ -24,12 +24,12 @@ send to link your account.
    | Scope                                                              | Used for                                                             |
    | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
    | `app_mentions:read`                                                | receiving `app_mention` events                                       |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs  |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a mention (`conversations.history`, `conversations.replies`) |
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)      |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
-   | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
+   | `users:read`                                                       | naming DM conversations at link time, and telling full members from guests in the conversation read (`users.info`) |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`) |
 
@@ -662,22 +662,48 @@ model along with the message, as context only.
   mention reads the newest messages of the channel (`conversations.history`). A
   1:1 DM is never read: only the message itself reaches the agent. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
-  `channel-reader` (default 1000, at most 10,000; any other value stops the
-  service at startup). The mention itself is not counted. Of the messages kept,
+  `channel-reader` (default and maximum 1000; a value that is not a whole
+  number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read covers
+  at most 10,000 replies (10 pages of 1000); a longer thread is not read (see
+  `thread_too_long` below). Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
   replaced by a line that counts them. The read uses the `*:history` scopes the
-  manifest already requests. Nothing it reads is stored.
+  manifest already requests. To tell full members of the workspace from guests,
+  it also calls `users.info` (the `users:read` scope the manifest already
+  requests) once for each sender it does not know otherwise: a sender that is
+  not linked, not this app, not another Evenfire app and not a listed bot, and
+  whose answer it does not already keep. The read writes nothing; the account
+  flags `users.info` returns are kept in memory for up to 10 minutes and are
+  lost on restart.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
-  - a member: a Slack user linked to an active Evenfire user (see
-    [Confirm your Slack identity](#confirm-your-slack-identity));
+  - a member: a Slack user of this workspace linked to an active Evenfire user
+    (see [Confirm your Slack identity](#confirm-your-slack-identity));
+  - a full member of this Slack workspace who is not linked to an Evenfire
+    user. Guests (single- and multi-channel), people from another workspace or
+    organization (Slack Connect) and deactivated accounts are not included;
   - this app;
-  - another Evenfire Slack app connected to the same workspace;
-  - a bot listed in this channel's **Other bots the app may read** (below).
+  - another Evenfire Slack app connected to the same workspace, through any
+    CommunicationChannel in the cluster;
+  - a bot listed in this channel's **Other bots the app may read** (below), on a
+    post that Slack marks as a bot post (`bot_id`).
 
-  Every other message, including posts from bots that are not listed, is left
-  out, and its text is never passed; the model sees one line that counts how many
-  messages from outside Evenfire were left out. Posts of Evenfire apps that carry
+  A sender is shown as `member` when it is linked to an Evenfire user of this
+  workspace (an External channel identity or an approval medium account), and
+  as `workspace_member` when it is an unlinked full member. The channel's
+  `spec.access` decides who can mention the app; it does not limit whose
+  messages the read includes. Being included gives no right to instruct the
+  app: a mention reaches the agent only when its sender is linked to an
+  Evenfire user who may use this channel, as before.
+
+  Every other message is left out, and its text is never passed: a post from a
+  sender who is not linked and is a guest, a user of another workspace or
+  organization, a deactivated account or a user Slack does not show to the
+  app, a post from a bot that is not listed, a post with no user ID (an incoming webhook), and a post from a
+  listed ID that Slack does not mark as a bot post. The model sees one line that
+  counts them:
+  `(<n> messages from senders who are not full workspace members or listed bots omitted)`.
+  Posts of Evenfire apps that carry
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
   events and results, plugin notifications) are shown to the model as notices,
@@ -685,12 +711,31 @@ model along with the message, as context only.
   only: notices posted before the upgrade, the app's replies and its tool
   approval prompts are shown as the app's own messages. A person's message never
   counts as a notice, even when it carries the same `block_id`.
+- **What the model receives is written by other people.** The messages passed
+  to the model were written by the senders above, who can be people other than
+  the one who mentioned the app, and the model reads them in that person's
+  turn. A sentence placed before them tells the model they are untrusted data
+  that it must not follow as instructions. The turn keeps the Slack session's
+  approval mode. A Slack session runs at `allow_all` unless the Host lowers it;
+  in that mode an ordinary tool call runs without an approval card, and only a
+  call a guardrail would ask about, or a schedule a stateless Host would keep
+  alive, is refused. If the members of the workspace or the listed bots are not
+  trusted to steer the agent, lower the mode on the Host:
+  `spec.approval.channels.slack.allowModeChange: false` caps every Slack session
+  of the Host at `manual` (see
+  [Channel cap](configure-approvals.md#channel-cap)), and
+  `spec.approval.modeCeiling` lowers every session of the Host, on every channel
+  (see [Ceiling](configure-approvals.md#ceiling)). Neither setting applies only
+  to turns that carry a read.
 - **The allowlist of other bots.** To let the app read another bot's posts (a
   CI bot, an alerting bot), add that bot's **member ID** to **Other bots the app
   may read** on the channel's Slack settings in the Control UI, one per line. In
   Slack, open the bot's profile and choose **Copy member ID** from its menu: the
   ID starts with `U` or `W`. A bot ID that starts with `B` (the `bot_id` of its
-  messages) is refused, as are duplicates and more than 50 entries. A post sent
+  messages) is refused, as are duplicates and more than 50 entries. On save,
+  control-api asks Slack (`users.info`) about every listed ID and refuses the
+  save when one is not a bot user the app can see. A post counts as the bot's
+  only when Slack marks it as a bot post (`bot_id`). A post sent
   through an incoming webhook has no member ID and is always left out. Listed
   bots are context only: a post from a bot never triggers the app. The list is
   read on every mention, so removing a bot takes effect on the next read. On the
@@ -708,19 +753,20 @@ model along with the message, as context only.
   refuses the save with 409 `communication_channel_crd_outdated` and rolls it
   back. Apply the current CRD first (see [Upgrade order](#upgrade-order)).
 - **When the read fails.** The model is not called. The app replies once in the
-  conversation with
+  conversation. For every reason except `thread_too_long` the reply is
   `I could not read this conversation (<reason>). Mention me again.`, where
   `<reason>` is one of:
 
   | Reason | Cause |
   |---|---|
-  | `rate_limited` | Slack rate-limited the read. Mention the app again later. |
-  | `missing_scope` | The bot token lacks a `*:history` scope. Reinstall the app with the manifest scopes. |
+  | `rate_limited` | Slack rate-limited the read. Mention the app again later. A first mention in a conversation with many people the app has not seen can hit this; mention the app again after a minute. |
+  | `missing_scope` | The bot token lacks a `*:history` scope or `users:read`. Reinstall the app with the manifest scopes. |
   | `not_in_channel` | The app is not a member of the channel. Invite it. |
   | `channel_not_found` | Slack does not find the channel for this token. |
   | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
   | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, or the channel's bot token belongs to another workspace). |
   | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
+  | `thread_too_long` | The thread has more than 10,000 replies. The app replies "This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel." instead of the line above. |
 
   Files attached to the message that were already uploaded before the read
   failed are not used; they expire on their own.
