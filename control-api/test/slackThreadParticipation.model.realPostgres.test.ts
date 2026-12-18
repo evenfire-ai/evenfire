@@ -75,6 +75,8 @@ const testState = vi.hoisted(() => ({
   gate: null as null | ((label: string) => Promise<void>),
   /** Called after each participation statement completes. */
   committed: null as null | ((statement: string) => void),
+  /** Set per run by E10: called after each statement, with the verify call that committed it. */
+  afterCommit: null as null | ((statement: Statement, call: VerifyCall | undefined) => void),
 }))
 
 vi.mock('../src/db.js', async importOriginal => {
@@ -178,6 +180,8 @@ async function startSlack() {
   const identities = new Map<string, string>()
   /** Users whose next users.info answer is an HTTP 500, once each. */
   const failingOnce = new Set<string>()
+  /** users.info requests received per user, counted before the scheduler gate. */
+  const usersInfoRequests = new Map<string, number>()
   const server = http.createServer(async (req, res) => {
     const token = String(req.headers.authorization ?? '').replace(/^Bearer /, '')
     const url = new URL(req.url ?? '/', 'http://fake.invalid')
@@ -195,6 +199,7 @@ async function startSlack() {
     }
     if (method === 'users.info') {
       const user = url.searchParams.get('user') ?? ''
+      usersInfoRequests.set(user, (usersInfoRequests.get(user) ?? 0) + 1)
       if (testState.gate) await testState.gate(`users.info ${user}`)
       if (failingOnce.delete(user)) {
         return res.writeHead(500, { 'content-type': 'application/json' }).end('{"ok":false}')
@@ -217,6 +222,7 @@ async function startSlack() {
     fake: fake as unknown as FakeSlackWebApi,
     failOnce: (user: string) => failingOnce.add(user),
     clearFailures: () => failingOnce.clear(),
+    usersInfoRequests: (user: string) => usersInfoRequests.get(user) ?? 0,
     close: () => closeServer(server),
   }
 }
@@ -449,6 +455,26 @@ function checkK1(call: VerifyCall): void {
   expect(order, `K-1 order ${label}`).toEqual([...order].sort((a, b) => a - b))
 }
 
+/**
+ * The `fc.assert` parameters of the model properties. `FC_SEED` fixes the seed; without
+ * it the seed comes from the clock. The seed is printed for every run, green or red,
+ * because `fc.assert` reports it only on failure.
+ */
+function fcParameters(numRuns: number): { numRuns: number; seed: number } {
+  const raw = process.env.FC_SEED
+  let seed: number
+  if (raw !== undefined) {
+    seed = Number(raw)
+    if (raw.trim() === '' || !Number.isSafeInteger(seed)) {
+      throw new Error('FC_SEED must be an integer')
+    }
+  } else {
+    seed = Date.now() % 2 ** 31
+  }
+  console.info(`fc seed ${seed} numRuns ${numRuns}`)
+  return { numRuns, seed }
+}
+
 describeRealPostgres('Slack thread participation under concurrency (S9, S10)', () => {
   let adminPool: Pool
   let pool: Pool
@@ -466,7 +492,9 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
     previousSlackApiRoot = config.workflowApprovalSlackApiRoot
     config.workflowApprovalSlackApiRoot = slack.baseUrl
     testState.committed = statement => {
-      callContext.getStore()?.steps.push(statement as Statement)
+      const call = callContext.getStore()
+      call?.steps.push(statement as Statement)
+      testState.afterCommit?.(statement as Statement, call)
     }
   })
 
@@ -624,10 +652,15 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
               }
             }
 
-            // E10, SF-3 at rest: a reply that names nobody, after the run, gets the state
-            // the reference model computes from the events only, and the gate hands it off
-            // only in a `sole` thread. The probe is itself a reply under `rootAuthor`; when
-            // the thread's first post is a bot's, the probe addresses that bot.
+            // SF-3 at rest, through the production state read: a reply that names nobody,
+            // after the run, gets the state the C0 rule gives for the stored rows (every
+            // run, R89 included), and the gate hands it off only in a `sole` thread. The
+            // probe is itself a reply under `rootAuthor`; when the thread's first post is a
+            // bot's, the probe addresses that bot. E10: the probe also gets the state the
+            // reference model computes from the events only. That check is exact except on
+            // residual R89 (E1), whose order this random property does not fix, so here it
+            // accepts either state; E10 forces both orders of R89.
+            const rowsAtRest = await threadRows(conversation, root)
             const handoffsBefore = channelReader.handoffs.length
             const callsBefore = calls.length
             const probe = buildEvent(conversation, root, rootAuthor, {
@@ -639,6 +672,7 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
               expect(await deliver(reader.baseUrl, apps[bot], probe.payload)).toBe(200)
             }
             await new Promise(resolve => setTimeout(resolve, 50))
+            const rowsAfterProbe = await threadRows(conversation, root)
             const inRootEvents = events.filter(event => event.root === root)
             const eventTsInRoot = new Set(inRootEvents.map(event => event.ts))
             const probeHandoffs = channelReader.handoffs.slice(handoffsBefore)
@@ -646,6 +680,17 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
               const probeCall = calls
                 .slice(callsBefore)
                 .find(call => call.targetId === apps[bot].targetId)
+              expect(probeCall?.answer?.threadState, `SF-3 probe ${bot}`).toBe(
+                modelState(rowsAfterProbe, apps[bot].ref)
+              )
+              if (modelState(rowsAtRest, apps[bot].ref) === 'shared') {
+                expect(probeCall?.answer?.threadState, `SF-3 stays shared ${bot}`).toBe('shared')
+              }
+              const handed = probeHandoffs.filter(h => h.host === `host-${apps[bot].name}`)
+              expect(handed.length, `probe hand-off ${bot}`).toBe(
+                modelState(rowsAfterProbe, apps[bot].ref) === 'sole' ? 1 : 0
+              )
+              expect(probeCall, `probe call ${bot}`).toBeDefined()
               const observedProbe = probeCall?.answer?.threadState
               const referenceProbe = referenceThreadState([...inRootEvents, probe], bot, rootAuthor)
               if (referenceProbe.kind === 'deterministic') {
@@ -663,8 +708,6 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
               if (answeredShared) {
                 expect(observedProbe, `SF-2 stays shared ${bot}`).toBe('shared')
               }
-              const handed = probeHandoffs.filter(h => h.host === `host-${apps[bot].name}`)
-              expect(handed.length, `probe hand-off ${bot}`).toBe(observedProbe === 'sole' ? 1 : 0)
             }
           } finally {
             testState.gate = null
@@ -674,26 +717,51 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
           }
         }
       ),
-      { numRuns: 30 }
+      fcParameters(30)
     )
     expect(runs).toBe(30)
     expect(committedStatements).toBeGreaterThan(0)
   }, 240_000)
 
   // E10: for one fixed set of events, every interleaving of the commits gives every
-  // bot the reference model's final state. Residual R89 (E1) is the documented
-  // exception: a bot of another installation named in a thread before this bot is
-  // addressed can commit before or after this bot's row exists; it then leaves the
-  // thread `sole` or `shared`, because the naming rule runs only while the bot follows
-  // the thread alone (`workflowApprovalReader.ts:551`). E1 pins the sequential case
-  // as `none`, `sole`, `sole`.
+  // bot the reference model's final state. The test forces both orders of residual
+  // R89 (E1): a bot of another installation named in a thread before this bot is
+  // addressed. When A's row commits first, the event naming the other bot reads it
+  // and shares the thread (`shared`); when the naming event reads first, there is no
+  // row yet and A then follows alone (`sole`). The naming rule runs only while the
+  // bot follows the thread alone (the naming rule's early return in
+  // `slackThreadParticipation`, `control-api/src/routes/internal/workflowApprovalReader.ts`).
+  // E1 pins the sequential case as `none`, `sole`, `sole`.
   it('E10: every interleaving of the same fixed event set gives each bot the reference final state', async () => {
+    type R89Order = 'insertFirst' | 'selectFirst'
     type Scenario = {
       name: string
       rootAuthor: RootAuthor
       specs: EventSpec[]
-      r89: boolean
+      r89Order?: R89Order
     }
+    /** A participation statement of A's verify call for `events[event]`. */
+    type HeldStep = { event: 0 | 1; statement: Statement }
+    /**
+     * R89: the statement held at the gate, and the statement whose commit releases it.
+     * `events[0]` names C, `events[1]` names A; both are A's calls.
+     */
+    const r89Holds: Record<R89Order, { held: HeldStep; prerequisite: HeldStep }> = {
+      insertFirst: {
+        held: { event: 0, statement: 'SELECT' },
+        prerequisite: { event: 1, statement: 'INSERT' },
+      },
+      selectFirst: {
+        held: { event: 1, statement: 'INSERT' },
+        prerequisite: { event: 0, statement: 'SELECT' },
+      },
+    }
+    const r89Expected: Record<R89Order, 'sole' | 'shared'> = {
+      insertFirst: 'shared',
+      selectFirst: 'sole',
+    }
+    /** Below the reader's verify budget (`waitMs`, workflow-approval-request-reader/src/server.ts). */
+    const holdTimeoutMs = 1000
     const scenarios: Scenario[] = [
       {
         name: 'both bots follow the same thread',
@@ -702,28 +770,34 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
           { place: 'reply', mentions: ['A'], bot: null },
           { place: 'reply', mentions: ['B'], bot: null },
         ],
-        r89: false,
       },
       {
         name: 'one bot follows and an event naming another bot addresses it',
         rootAuthor: 'person',
         specs: [{ place: 'reply', mentions: ['A', 'C'], bot: null }],
-        r89: false,
       },
       {
         name: 'a bot named by a reply under its own first post',
         rootAuthor: 'A',
         specs: [{ place: 'reply', mentions: ['C'], bot: null }],
-        r89: false,
       },
       {
-        name: 'R89: a bot of another installation named before the bot is addressed',
+        name: "R89, A follows first: the event naming C reads A's row and shares it",
         rootAuthor: 'person',
         specs: [
           { place: 'reply', mentions: ['C'], bot: null },
           { place: 'reply', mentions: ['A'], bot: null },
         ],
-        r89: true,
+        r89Order: 'insertFirst',
+      },
+      {
+        name: 'R89, the event naming C reads first: no row, A then follows alone',
+        rootAuthor: 'person',
+        specs: [
+          { place: 'reply', mentions: ['C'], bot: null },
+          { place: 'reply', mentions: ['A'], bot: null },
+        ],
+        r89Order: 'selectFirst',
       },
     ]
     const probeSpec: EventSpec = { place: 'reply', mentions: [], bot: null }
@@ -753,13 +827,38 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
           scenario.rootAuthor
         ),
       }
-      if (scenario.r89) {
+      if (scenario.r89Order) {
         expect(expectedRest.A.kind, `${scenario.name} R89 classification`).toBe(
           'order_dependent_r89'
         )
       }
+      /**
+       * The one state every run of this scenario must reach: the reference state, or for
+       * residual R89 the state of the order the scenario forces, taken from the reference
+       * states by name.
+       */
+      const required = (
+        reference: ReferenceThreadState,
+        label: string
+      ): 'none' | 'sole' | 'shared' => {
+        if (reference.kind === 'deterministic') return reference.state
+        expect(scenario.r89Order, `${label} R89 needs a forced order`).toBeDefined()
+        const state = r89Expected[scenario.r89Order!]
+        expect(reference.states.includes(state), `${label} R89 states include ${state}`).toBe(true)
+        return state
+      }
+      const requiredRest = {
+        A: required(expectedRest.A, `${scenario.name} rest A`),
+        B: required(expectedRest.B, `${scenario.name} rest B`),
+      }
+      const requiredProbe = {
+        A: required(expectedProbe.A, `${scenario.name} probe A`),
+        B: required(expectedProbe.B, `${scenario.name} probe B`),
+      }
+      const hold = scenario.r89Order ? r89Holds[scenario.r89Order] : null
       const seen: Record<'A' | 'B', Set<string>> = { A: new Set(), B: new Set() }
       let runs = 0
+      let holdsReleased = 0
       await fc.assert(
         fc.asyncProperty(fc.scheduler(), async s => {
           runs += 1
@@ -778,8 +877,48 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
             buildEvent(conversation, root, scenario.rootAuthor, spec)
           )
           const probe = buildEvent(conversation, root, scenario.rootAuthor, probeSpec)
+          /** The statement `step` of A's verify call for `events[step.event]`. */
+          const isStep = (step: HeldStep, statement: string, call: VerifyCall | undefined) =>
+            call !== undefined &&
+            call.targetId === appA.targetId &&
+            call.event.ts === events[step.event]!.ts &&
+            statement === step.statement
+          let prerequisiteCommitted = false
+          let releaseHeld: (() => void) | null = null
+          let holdTimer: ReturnType<typeof setTimeout> | undefined
+          let holdExpired = false
+          const usersInfoCBefore = slack.usersInfoRequests(BOT_C)
           try {
-            testState.gate = label => s.schedule(Promise.resolve(), label)
+            testState.afterCommit = (statement, call) => {
+              if (hold && isStep(hold.prerequisite, statement, call)) {
+                prerequisiteCommitted = true
+                releaseHeld?.()
+              }
+            }
+            testState.gate = async statement => {
+              const call = callContext.getStore()
+              const label = call
+                ? `${call.targetId} ${String(call.event.ts)} ${statement}`
+                : statement
+              if (hold && isStep(hold.held, statement, call)) {
+                // R89: the held statement waits for its prerequisite's commit; every
+                // other statement stays in the scheduler's random order.
+                if (!prerequisiteCommitted) {
+                  await new Promise<void>((resolve, reject) => {
+                    holdTimer = setTimeout(() => {
+                      holdExpired = true
+                      reject(new Error(`R89 hold expired: ${label}`))
+                    }, holdTimeoutMs)
+                    releaseHeld = () => {
+                      clearTimeout(holdTimer)
+                      resolve()
+                    }
+                  })
+                }
+                holdsReleased += 1
+              }
+              return s.schedule(Promise.resolve(), label)
+            }
             const deliveries: Promise<number>[] = []
             for (const event of events) {
               for (const bot of ['A', 'B'] as const) {
@@ -788,6 +927,7 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
             }
             const statuses = await s.waitFor(Promise.all(deliveries))
             testState.gate = null
+            expect(holdExpired, `${scenario.name} R89 hold expired`).toBe(false)
             expect(statuses.every(status => status === 200)).toBe(true)
             await new Promise(resolve => setTimeout(resolve, 50))
             // Liveness witness: every delivery reached the real verify route.
@@ -796,66 +936,89 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
               expect(call.status, JSON.stringify(call.answer)).toBe(200)
               checkK1(call)
             }
+            if (scenario.r89Order) {
+              // Liveness witnesses of the forced order, from A's recorded calls.
+              const aCall = (index: 0 | 1) =>
+                calls.find(
+                  call => call.targetId === appA.targetId && call.event.ts === events[index]!.ts
+                )
+              const namingCall = aCall(0)
+              const addressingCall = aCall(1)
+              if (scenario.r89Order === 'insertFirst') {
+                expect(namingCall?.steps, `${scenario.name} A naming event steps`).toEqual([
+                  'SELECT',
+                  'UPDATE',
+                ])
+                expect(
+                  namingCall?.answer?.threadState,
+                  `${scenario.name} A naming event answer`
+                ).toBe('shared')
+                expect(
+                  slack.usersInfoRequests(BOT_C),
+                  `${scenario.name} users.info ${BOT_C} asked`
+                ).toBeGreaterThan(usersInfoCBefore)
+              } else {
+                expect(namingCall?.steps, `${scenario.name} A naming event steps`).toEqual([
+                  'SELECT',
+                ])
+                expect(
+                  namingCall?.answer?.threadState,
+                  `${scenario.name} A naming event answer`
+                ).toBe('none')
+                expect(addressingCall?.steps, `${scenario.name} A addressing event steps`).toEqual([
+                  'INSERT',
+                  'SELECT',
+                ])
+                expect(
+                  addressingCall?.answer?.threadState,
+                  `${scenario.name} A addressing event answer`
+                ).toBe('sole')
+              }
+            }
             const rowsAtRest = await threadRows(conversation, root)
             for (const bot of ['A', 'B'] as const) {
-              const observedRest = modelState(rowsAtRest, apps[bot].ref)
-              const reference = expectedRest[bot]
-              if (reference.kind === 'deterministic') {
-                expect(observedRest, `E10 rest ${scenario.name} ${bot}`).toBe(reference.state)
-              } else {
-                expect(reference.states, `E10 rest R89 ${scenario.name} ${bot}`).toContain(
-                  observedRest
-                )
-              }
+              expect(
+                modelState(rowsAtRest, apps[bot].ref),
+                `E10 rest ${scenario.name} ${bot}`
+              ).toBe(requiredRest[bot])
             }
             const callsBeforeProbe = calls.length
             for (const bot of ['A', 'B'] as const) {
               expect(await deliver(reader.baseUrl, apps[bot], probe.payload)).toBe(200)
             }
             await new Promise(resolve => setTimeout(resolve, 50))
+            const rowsAfterProbe = await threadRows(conversation, root)
             for (const bot of ['A', 'B'] as const) {
               const probeCall = calls
                 .slice(callsBeforeProbe)
                 .find(call => call.targetId === apps[bot].targetId)
+              expect(probeCall, `E10 probe call ${scenario.name} ${bot}`).toBeDefined()
               const observedProbe = probeCall?.answer?.threadState
-              const referenceProbe = expectedProbe[bot]
-              if (referenceProbe.kind === 'deterministic') {
-                expect(observedProbe, `E10 probe ${scenario.name} ${bot}`).toBe(
-                  referenceProbe.state
-                )
-              } else {
-                expect(referenceProbe.states, `E10 probe R89 ${scenario.name} ${bot}`).toContain(
-                  observedProbe
-                )
-              }
+              expect(observedProbe, `E10 probe matches stored rows ${scenario.name} ${bot}`).toBe(
+                modelState(rowsAfterProbe, apps[bot].ref)
+              )
+              expect(observedProbe, `E10 probe ${scenario.name} ${bot}`).toBe(requiredProbe[bot])
               seen[bot].add(String(observedProbe))
             }
           } finally {
+            clearTimeout(holdTimer)
+            testState.afterCommit = null
             testState.gate = null
             await reader.close()
             await channelReader.close()
             await replica.close()
           }
         }),
-        { numRuns: runsPerScenario }
+        fcParameters(runsPerScenario)
       )
       expect(runs, `${scenario.name} runs`).toBe(runsPerScenario)
+      if (hold) {
+        expect(holdsReleased, `${scenario.name} R89 holds released`).toBe(runsPerScenario)
+      }
       for (const bot of ['A', 'B'] as const) {
-        const referenceProbe = expectedProbe[bot]
-        const allowed =
-          referenceProbe.kind === 'deterministic' ? [referenceProbe.state] : referenceProbe.states
-        expect(
-          seen[bot].size,
-          `${scenario.name} ${bot} observed at least one state`
-        ).toBeGreaterThan(0)
-        for (const observed of seen[bot]) {
-          expect(allowed, `${scenario.name} ${bot} observed ${observed}`).toContain(observed)
-        }
-        if (referenceProbe.kind === 'deterministic') {
-          expect([...seen[bot]], `${scenario.name} ${bot} every interleaving`).toEqual([
-            referenceProbe.state,
-          ])
-        }
+        expect([...seen[bot]], `${scenario.name} ${bot} every interleaving`).toEqual([
+          requiredProbe[bot],
+        ])
       }
     }
     expect(scenarioRuns).toBe(scenarios.length * runsPerScenario)
@@ -1312,8 +1475,9 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
   // `slackOpensThread` test reads the same file. `opensThread` sent here is the
   // reader's value (`readerOpensThread`); control-api, knowing the target bot's id,
   // applies `input.opensThread || (!ownMentioned && otherIds.length === 1)`
-  // (`workflowApprovalReader.ts:531`). Each vector is a person's reply under the
-  // target bot's own post, so `addressesBot` (`ownMentioned || firstPostAuthor ===
+  // (`slackThreadParticipation` in
+  // `control-api/src/routes/internal/workflowApprovalReader.ts`). Each vector is a
+  // person's reply under the target bot's own post, so `addressesBot` (`ownMentioned || firstPostAuthor ===
   // botUserId`) is true and the effective value decides whether the row is inserted.
   // The fake Slack answers `users.info` with `is_bot: true` for BOT_A, BOT_B and
   // BOT_C and `false` otherwise.
