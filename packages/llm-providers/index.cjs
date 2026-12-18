@@ -51,6 +51,9 @@ const PROVIDER_IDS = Object.freeze([
   'minimax',
   // Light-driver (OpenAI-compatible shape, non-vanilla auth/host).
   'azure',
+  // OAuth-broker subscription provider. Not part of env-key autodetection.
+  'codex-subscription',
+  'grok-subscription',
 ])
 
 // Model identifiers are transport selectors, not arbitrary user text. Keep
@@ -69,7 +72,8 @@ function apiKeySlot(dataKey, envName) {
 
 /**
  * Credentials each provider loads from the LLM Secret, in priority order (the
- * first is the "primary" slot). Every provider has at least one slot.
+ * first is the "primary" slot). Static-credential providers have at least one
+ * slot; oauth-broker providers have none.
  * @type {Record<string, ReadonlyArray<{dataKey: string, envName: string, required: boolean, multiline?: boolean}>>}
  */
 const PROVIDER_CREDENTIAL_SLOTS = Object.freeze({
@@ -116,6 +120,9 @@ const PROVIDER_CREDENTIAL_SLOTS = Object.freeze({
   minimax: apiKeySlot('minimax-api-key', 'MINIMAX_API_KEY'),
   // Azure: one API key, sent via the `api-key` header (driver concern, not here).
   azure: apiKeySlot('azure-openai-api-key', 'AZURE_OPENAI_API_KEY'),
+  // Subscription brokers: zero Secret slots. Env autodetection must never pick them.
+  'codex-subscription': Object.freeze([]),
+  'grok-subscription': Object.freeze([]),
 })
 
 /**
@@ -145,6 +152,8 @@ const PROVIDER_DISPLAY_LABELS = Object.freeze({
   novita: 'Novita AI',
   minimax: 'MiniMax',
   azure: 'Azure OpenAI',
+  'codex-subscription': 'OpenAI Codex Subscription',
+  'grok-subscription': 'xAI Grok Subscription',
 })
 
 /**
@@ -186,6 +195,8 @@ const PROVIDER_NON_SECRET_ENV = Object.freeze({
     Object.freeze({ envName: 'AZURE_OPENAI_ENDPOINT', required: true }),
     Object.freeze({ envName: 'AZURE_OPENAI_API_VERSION', required: false }),
   ]),
+  'codex-subscription': Object.freeze([]),
+  'grok-subscription': Object.freeze([]),
 })
 
 // SECURITY: use an own-property check, NOT `in`. `in` walks the prototype chain
@@ -214,14 +225,199 @@ function isCredentialSlotOwnedByProvider(provider, credentialSlot) {
   return canonical.includes(credentialSlot)
 }
 
+const OAUTH_BROKER_IDS = Object.freeze(['codex-subscription', 'grok-subscription'])
+
+/**
+ * Pure map builder so tests can inject a second broker id without editing
+ * production PROVIDER_IDS. Production maps call this with OAUTH_BROKER_IDS.
+ * @param {readonly string[]} ids
+ * @param {readonly string[]} brokerIds
+ */
+function buildProviderMaps(ids, brokerIds) {
+  const brokers = new Set(brokerIds)
+  return {
+    PROVIDER_AUTH_MODE: Object.freeze(
+      Object.fromEntries(
+        ids.map(id => [id, brokers.has(id) ? 'oauth-broker' : 'static-credentials'])
+      )
+    ),
+    PROVIDER_MODEL_CATALOG_MODE: Object.freeze(
+      Object.fromEntries(ids.map(id => [id, brokers.has(id) ? 'dynamic' : 'static']))
+    ),
+  }
+}
+
+const { PROVIDER_AUTH_MODE, PROVIDER_MODEL_CATALOG_MODE } = buildProviderMaps(
+  PROVIDER_IDS,
+  OAUTH_BROKER_IDS
+)
+
+/**
+ * Providers whose family is NOT themselves. A subscription broker and the
+ * vendor API that serves the same models are one catalog to an operator, even
+ * though they remain separate runtime providers with separate credentials and
+ * separate `llm_allowed_models` rows.
+ *
+ * Declared explicitly and never derived from the id's text: `grok-subscription`
+ * reads as "grok" but belongs to `xai`, and `codex-subscription` reads as
+ * "codex" but belongs to `openai`. A prefix heuristic is wrong for both.
+ *
+ * A broker added without an entry here keeps a family of its own and renders as
+ * an unrelated catalog group — the symptom this map exists to prevent. The
+ * exhaustiveness assertions in index.test.cjs are what make that visible.
+ * @type {Record<string, string | undefined>}
+ */
+const PROVIDER_FAMILY_OVERRIDES = Object.freeze({
+  'codex-subscription': 'openai',
+  'grok-subscription': 'xai',
+})
+
+/**
+ * Every provider id → the provider id that owns its family. Total over
+ * PROVIDER_IDS; an id absent from the override map owns its own family.
+ * @type {Record<string, string>}
+ */
+const PROVIDER_FAMILY = Object.freeze(
+  Object.fromEntries(
+    PROVIDER_IDS.map(id => [
+      id,
+      Object.prototype.hasOwnProperty.call(PROVIDER_FAMILY_OVERRIDES, id)
+        ? PROVIDER_FAMILY_OVERRIDES[id]
+        : id,
+    ])
+  )
+)
+
+/**
+ * The family of a known provider. Throws on anything else, matching
+ * providerDescriptor: a caller holding an unrecognised string must decide what
+ * to do with it rather than receive an invented family.
+ */
+function providerFamily(id) {
+  if (!isLlmProviderId(id)) {
+    throw new Error(`[llm-providers] unknown provider '${String(id)}'`)
+  }
+  return PROVIDER_FAMILY[id]
+}
+
+/**
+ * The provider ids belonging to a family, in PROVIDER_IDS order. Takes a family
+ * key rather than a provider id, so an unrecognised key is an ordinary answer —
+ * no known provider belongs to it — and returns an empty list, not a throw.
+ */
+function familyProviderIds(family) {
+  return Object.freeze(PROVIDER_IDS.filter(id => PROVIDER_FAMILY[id] === family))
+}
+
+/**
+ * Whether models newly discovered in the public catalog start enabled, per
+ * provider, when the operator has not overridden it. ON only where the
+ * provider publishes its own models under the ids its API accepts. OFF for:
+ * azure (`model` is a deployment name), bedrock (generic ids, not the regional
+ * inference profiles a deployment uses), vertex (per-project quotas/regions,
+ * partner models with `@version` ids), and multi-vendor hosts/aggregators
+ * whose hundreds of models would flood an all-models Host selector.
+ *
+ * Covers exactly the providers with a `static` model catalog. The
+ * oauth-broker providers have no entry: their models come from their own
+ * dynamic per-connection catalog, never from public catalog discovery, so a
+ * `false` here would read as a decision that does not exist.
+ *
+ * @type {Readonly<Record<string, boolean>>}
+ */
+const PROVIDER_CATALOG_AUTO_ENABLE_DEFAULT = Object.freeze({
+  openai: true,
+  claude: true,
+  gemini: true,
+  deepseek: true,
+  mistral: true,
+  xai: true,
+  moonshot: true,
+  minimax: true,
+  zai: true,
+  perplexity: true,
+  azure: false,
+  bedrock: false,
+  vertex: false,
+  openrouter: false,
+  novita: false,
+  together: false,
+  fireworks: false,
+  deepinfra: false,
+  nebius: false,
+  groq: false,
+  cerebras: false,
+  bailian: false,
+})
+
+/** @type {Record<string, string | undefined>} */
+const PROVIDER_EXECUTE_SCOPE = Object.freeze({
+  'codex-subscription': 'llm:codex:execute',
+  'grok-subscription': 'llm:grok:execute',
+})
+
+/** @type {Record<string, string | undefined>} */
+const PROVIDER_PROXY_APP = Object.freeze({
+  'codex-subscription': 'codex-llm-proxy',
+  'grok-subscription': 'grok-llm-proxy',
+})
+
+/** @type {Record<string, string | undefined>} */
+const PROVIDER_PROXY_SERVICE = Object.freeze({
+  'codex-subscription': 'codex-llm-proxy',
+  'grok-subscription': 'grok-llm-proxy',
+})
+
+function providerDescriptor(id) {
+  if (!isLlmProviderId(id)) {
+    throw new Error(`[llm-providers] unknown provider '${String(id)}'`)
+  }
+  return Object.freeze({
+    id,
+    displayLabel: PROVIDER_DISPLAY_LABELS[id],
+    family: PROVIDER_FAMILY[id],
+    authMode: PROVIDER_AUTH_MODE[id],
+    modelCatalogMode: PROVIDER_MODEL_CATALOG_MODE[id],
+    credentialSlots: PROVIDER_CREDENTIAL_SLOTS[id],
+    nonSecretEnv: PROVIDER_NON_SECRET_ENV[id],
+    executeScope: PROVIDER_EXECUTE_SCOPE[id],
+    proxyApp: PROVIDER_PROXY_APP[id],
+    proxyService: PROVIDER_PROXY_SERVICE[id],
+  })
+}
+
+function requireStaticCredentialSlot(descriptor) {
+  if (!descriptor || descriptor.authMode !== 'static-credentials') {
+    throw new Error(
+      `[llm-providers] static credential helper rejects authMode '${descriptor && descriptor.authMode}'`
+    )
+  }
+  const slot = descriptor.credentialSlots && descriptor.credentialSlots[0]
+  if (!slot) {
+    throw new Error('[llm-providers] static credential helper requires a primary slot')
+  }
+  return slot
+}
+
 module.exports = {
+  ...require('./imageInput.cjs'),
   PROVIDER_IDS,
   RUNNABLE_LLM_MODEL_ID_MAX_LENGTH,
   RUNNABLE_LLM_MODEL_ID_PATTERN,
   PROVIDER_CREDENTIAL_SLOTS,
   PROVIDER_DISPLAY_LABELS,
   PROVIDER_NON_SECRET_ENV,
+  PROVIDER_AUTH_MODE,
+  PROVIDER_MODEL_CATALOG_MODE,
+  PROVIDER_FAMILY,
+  PROVIDER_CATALOG_AUTO_ENABLE_DEFAULT,
+  OAUTH_BROKER_IDS,
+  buildProviderMaps,
+  familyProviderIds,
   isCredentialSlotOwnedByProvider,
   isLlmProviderId,
   isRunnableLlmModelId,
+  providerDescriptor,
+  providerFamily,
+  requireStaticCredentialSlot,
 }

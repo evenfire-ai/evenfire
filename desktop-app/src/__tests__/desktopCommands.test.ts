@@ -4,6 +4,7 @@ import path from 'node:path'
 import ts from 'typescript'
 import {
   DESKTOP_COMMANDS,
+  type DesktopCommandId,
   type DesktopShortcutInput,
   desktopBindingCollisionKey,
   getDesktopCommand,
@@ -104,6 +105,16 @@ describe('Desktop command registry', () => {
     expect(DESKTOP_COMMANDS.some(command => command.id === 'tabs.select9')).toBe(false)
   })
 
+  it('binds the chat switcher to Mod+E, gated on a mounted app, without colliding', () => {
+    const switcher = getDesktopCommand('chat.switcher')
+    expect(switcher.defaultBinding).toEqual({ key: 'e', modifier: 'mod' })
+    expect(switcher.eligibility).toBe('app-mounted')
+    expect(matchDesktopCommand(input({ key: 'e' }), 'darwin', 'host')?.id).toBe('chat.switcher')
+    expect(
+      matchDesktopCommand(input({ key: 'e', meta: false, control: true }), 'win32', 'host')?.id
+    ).toBe('chat.switcher')
+  })
+
   it('uses Control for tab cycling on macOS to avoid the reserved Command+Tab app switcher', () => {
     expect(
       matchDesktopCommand(input({ key: 'Tab', meta: false, control: true }), 'darwin', 'host')?.id
@@ -117,8 +128,8 @@ describe('Desktop command registry', () => {
       searchableContent: false,
       composerAvailable: false,
       appMounted: false,
-      conversationOriginAvailable: false,
       applicationBusy: false,
+      editorWorkAvailable: false,
     }
     expect(isDesktopCommandEligible(getDesktopCommand('tabs.select1'), context)).toBe(true)
     expect(isDesktopCommandEligible(getDesktopCommand('tabs.select2'), context)).toBe(false)
@@ -127,6 +138,13 @@ describe('Desktop command registry', () => {
     expect(isDesktopCommandEligible(getDesktopCommand('composer.focus'), context)).toBe(false)
     expect(isDesktopCommandEligible(getDesktopCommand('search.open'), context)).toBe(true)
     expect(isDesktopCommandEligible(getDesktopCommand('auth.logout'), context)).toBe(true)
+    expect(isDesktopCommandEligible(getDesktopCommand('editor.unsavedEdits'), context)).toBe(false)
+    expect(
+      isDesktopCommandEligible(getDesktopCommand('editor.unsavedEdits'), {
+        ...context,
+        editorWorkAvailable: true,
+      })
+    ).toBe(true)
     expect(
       isDesktopCommandEligible(getDesktopCommand('auth.logout'), {
         ...context,
@@ -137,31 +155,30 @@ describe('Desktop command registry', () => {
     expect(
       isDesktopCommandEligible(getDesktopCommand('app.refresh'), { ...context, appMounted: true })
     ).toBe(true)
-    expect(
-      isDesktopCommandEligible(getDesktopCommand('app.backToConversation'), {
-        ...context,
-        appMounted: true,
-        conversationOriginAvailable: true,
-      })
-    ).toBe(true)
   })
 
   it('keeps every approved contextual palette action unbound', () => {
     for (const id of [
       'navigate.plugins',
-      'navigate.contexts',
-      'navigate.teams',
       'navigate.connectors',
       'navigate.files',
       'sidebar.toggle',
       'app.refresh',
       'app.backToApps',
-      'app.backToConversation',
     ] as const) {
       const command = getDesktopCommand(id)
       expect(command.defaultBinding).toBeNull()
       expect(command.visibleInPalette).toBe(true)
       expect(command.visibleInSettings).toBe(false)
     }
+  })
+
+  it('retires the app.backToConversation command entirely', () => {
+    // The drawer now owns the return to the originating conversation, so
+    // back-to-conversation is no longer reachable via palette or shortcut. This
+    // fails at the previous head, where the command still lives in the registry.
+    const retiredId: string = 'app.backToConversation'
+    expect(DESKTOP_COMMANDS.some(command => command.id === retiredId)).toBe(false)
+    expect(() => getDesktopCommand(retiredId as DesktopCommandId)).toThrow()
   })
 })

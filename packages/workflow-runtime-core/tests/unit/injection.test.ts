@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { spawnSync } from 'node:child_process'
 import { requestModelInjection } from '../../src/injection/model'
 import { getPreviousOutputPromptMaxChars, renderPrompt } from '../../src/injection/prompt'
 import { loadSoul } from '../../src/injection/soul'
@@ -6,6 +7,38 @@ import { createStaticRuntimeTokenProvider } from '../../src/runtime-token-provid
 import { AUTH_RETRY_DELAY_MS } from '../../src/status-reporter/authRetry'
 
 describe('renderPrompt()', () => {
+  it('CodeQL 427 bounds malformed template scanning', () => {
+    if (process.env.TEMPLATE_REDOS_CHILD === '1') {
+      const value = '{{{{|'.repeat(200_000)
+      process.stdout.write('TEMPLATE_SCAN_STARTED\n')
+      expect(renderPrompt(value, { step: { id: 'x' } as any, previousOutputs: {} })).toBe(value)
+      return
+    }
+    const child = spawnSync(
+      process.execPath,
+      [
+        'node_modules/vitest/vitest.mjs',
+        'run',
+        'tests/unit/injection.test.ts',
+        '--pool=threads',
+        '--maxWorkers=1',
+        '-t',
+        'CodeQL 427 bounds malformed template scanning',
+      ],
+      {
+        env: { ...process.env, TEMPLATE_REDOS_CHILD: '1' },
+        encoding: 'utf8',
+        timeout: 15_000,
+        killSignal: 'SIGKILL',
+      }
+    )
+    expect(child.stdout).toContain('TEMPLATE_SCAN_STARTED')
+    expect(
+      child.error,
+      'prompt rendering must finish within the generous CPU deadline'
+    ).toBeUndefined()
+    expect(child.status, child.stdout + child.stderr).toBe(0)
+  }, 20_000)
   afterEach(() => {
     delete process.env.CLERUM_WORKFLOW_PREVIOUS_OUTPUT_PROMPT_MAX_CHARS
   })
@@ -180,6 +213,66 @@ describe('requestModelInjection()', () => {
     expect(body.stepId).toBe('s1')
     expect(body.provider).toBe('zai')
     expect(body.model).toBe('glm-4.7')
+  })
+
+  it('refuses a Codex step when grantRedeemable is absent even if WRC returned 2xx', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 202,
+      json: async () => ({ configured: true, identityBound: true }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(
+      requestModelInjection('http://wrc:8082', 'wf', provider(), {
+        stepId: 's1',
+        provider: 'codex-subscription',
+        model: 'gpt-5.1',
+      })
+    ).rejects.toThrow('Codex grant is not redeemable')
+  })
+
+  it('executes an OpenAI step on 2xx even when grantRedeemable is absent', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 202,
+      json: async () => ({ configured: true }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(
+      requestModelInjection('http://wrc:8082', 'wf', provider(), {
+        stepId: 's1',
+        provider: 'openai',
+        model: 'gpt-4',
+      })
+    ).resolves.toBeUndefined()
+  })
+
+  it('executes an Anthropic step on 2xx without a Codex readiness field', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 202 })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(
+      requestModelInjection('http://wrc:8082', 'wf', provider(), {
+        stepId: 's1',
+        provider: 'claude',
+        model: 'claude-3',
+      })
+    ).resolves.toBeUndefined()
+  })
+
+  it('executes a Codex step only when WRC marks the grant redeemable', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 202,
+      json: async () => ({ configured: true, identityBound: true, grantRedeemable: true }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(
+      requestModelInjection('http://wrc:8082', 'wf', provider(), {
+        stepId: 's1',
+        provider: 'codex-subscription',
+        model: 'gpt-5.1',
+      })
+    ).resolves.toBeUndefined()
   })
 
   it('throws when WRC returns non-ok', async () => {

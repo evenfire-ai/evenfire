@@ -31,8 +31,43 @@ repository — never mix its PRs or clusters into this lane.
 - `make minikube-pre-gate-sync` is NOT T2.
 - Product E2E scripts (e.g. `scripts/e2e/e2e-hcc-rollout-readiness.sh`), CI,
   unit suites, and Playwright are separate lanes; none stands in for T2.
-- Health/Playwright are opt-in via `T2_HEALTHCHECK_COMMAND` /
-  `T2_PLAYWRIGHT_COMMAND` (`T2_REQUIRE_PLAYWRIGHT=true` refuses `NOT_RUN`).
+- Health is mandatory and bounded for `targeted-sync` via
+  `T2_HEALTHCHECK_COMMAND`. After `T2_PREFLIGHT_PASS` the orchestrator still
+  fail-louds `PROFILE_UNHEALTHY` if that command is unset — planner PASS is
+  not T2. Health stays opt-in for bootstrap, full reconcile, and
+  already-synced. Playwright is opt-in via `T2_PLAYWRIGHT_COMMAND`
+  (`T2_REQUIRE_PLAYWRIGHT=true` refuses `NOT_RUN`).
+
+## Branch-profile UI port-forwards
+
+First-hand: `scripts/minikube-profiles/branch.mk`.
+Implementation: `branch-profile.sh` in that directory. HARD DENY:
+`ls`/`cat` `~/.cache/clerum/minikube-profiles/`.
+
+```bash
+MINIKUBE_PROFILE=<owned-profile> \
+  make -f scripts/minikube-profiles/branch.mk branch-profile-pf
+MINIKUBE_PROFILE=<owned-profile> \
+  make -f scripts/minikube-profiles/branch.mk branch-profile-health
+```
+
+Host-side hold for Control UI / Desktop. Profile-owned random ports only
+(never `:3000` / `:8090`). Run on the host, not a sandboxed agent shell:
+`make ... branch-profile-pf` that prints `PF` lines and exits 0 can still
+leave registered-but-dead pidfiles when the runner reaps `nohup kubectl`
+children. The planner then fail-louds `PORT_FORWARD_CONFLICT` +
+`DEVELOPMENT_SCOPE_REQUIRED` **before** a transition.
+`T2_PORT_FORWARD_COMMAND` does not skip that pre-transition check. Restore
+with a lasting host `branch-profile-pf` + `branch-profile-health`, then
+re-enter `make minikube-t2`. Not a new profile. Do not `ls`/`cat` the cache.
+`make minikube-pf-all-bg` is a gate refresh only — it does not replace
+`branch-profile-pf`. Do not kill this lane's forwards.
+`branch-profile-pf-health` stops PFs on EXIT. Inner `pre-gate-sync` may use
+`--skip-port-forwards`; never pass that globally into `make minikube-t2`.
+`pre-gate-sync` can restart every deployment and leave the hold bound to
+terminated pods: run `make minikube-t2` on the host with
+`T2_PORT_FORWARD_COMMAND` set to the `branch-profile-pf` command; T2 runs it
+once after an in-run sync, before Health/Playwright (`PortForwards=` evidence).
 
 ## Profile and evidence
 
@@ -45,6 +80,10 @@ repository — never mix its PRs or clusters into this lane.
  The JSON reporter must be complete and green and the Vitest process must also
  exit zero. Role-reset suites use the throwaway `postgres:16-alpine`, never
  shared `control-postgres`.
+- A T1 `next:` line or `REAL_PG_REQUIRED_BUT_UNAVAILABLE` is not a Docker
+  license. Do not `docker run` probes, `docker desktop restart` (destroys the
+  Minikube container), or experiment with published ports. Re-enter
+  `make minikube-t2` or `make minikube-t2-real-postgres` on the owned profile.
 - Self-healing single run: the orchestrator planner (`T2_PLAN_MODE=true`)
  selects `full-reconcile` (naming the deployment) for a bootstrapped profile
  with an unready required deployment — never `PROFILE_UNHEALTHY` before a
@@ -58,8 +97,36 @@ repository — never mix its PRs or clusters into this lane.
  Ready-reader leftovers (claim, stale ReplicaSets, CrashLoopBackOff pods)
  first, and the `gfs-rollout-shim` PATH prefix replaces the reader
  `rollout status` wait with a readiness poll because HCC's gfsReconciler
- strips `restartedAt` and makes generation waits time out.
+ now preserves `restartedAt`; leftover ReplicaSets can still poison a
+ generation-based wait, so the harness still judges reader readiness.
 - Evidence lives under ignored `.local-notes/infra/runs/`; never commit it.
+
+## Host npm vs cluster Ready
+
+`[real-pg-preflight] PASS ... packages=2` only proves host `vitest`+`pg` in
+`control-api` and `gfs-controller`. It does **not** cover `pre-gate-sync`
+`run_if_changed`. `sh: vitest: command not found` +
+`make[1]: *** [minikube-pre-gate-sync] Error 127` after `T2_PREFLIGHT_PASS`
+and Ready deployments is a host `npm ci` gap in the named directory — not
+GFS, not a new profile, not `REAL_PG_SUITE_FAILED`. Cluster Ready ≠ host
+runner. `run_if_changed` dirs: `packages/workflow-runtime-core`,
+`packages/network-policy-core` (`node --test`),
+`packages/external-channel-contracts` (`node --test`), `control-api`,
+`external-rest-api`, `rpc-proxy`, `mcp-host`, `host-context-controller`,
+`workflow-recipes`, `packages/workflow-sdk`,
+`workflow-approval-request-reader`, `control-ui`, `desktop-app` (Node 24 +
+`verify:electron`; no `--ignore-scripts`). `gfs-controller` is not on that
+list. `npm ci` the named dir **and every remaining** package that declares
+dependencies but has no `node_modules` (zero-dependency `node --test`
+packages legitimately have none), then re-enter `make minikube-t2` on the
+same HEAD/profile. `PROFILE_METADATA_MISSING` surfaces as
+`PROFILE_OWNERSHIP_MISMATCH`: restore `profile.env` or stop and ask
+(`scripts/minikube-profiles/branch.mk` never regenerates metadata for an
+existing profile directory), never invent ports. A never-created profile
+has no directory: run `branch-profile-start` (an explicit `MINIKUBE_PROFILE`
+must equal this branch's derived name), then retry. Do not edit tracked files while `make minikube-t2`
+is running: T0 fixtures fail with `fixture mutated the host checkout
+working tree`, and T2 refuses a dirty tree (`DEVELOPMENT_SCOPE_REQUIRED`).
 
 Full workflow: skill `.cursor/skills/minikube-t0-t1-t2/SKILL.md`.
 Deep contract: `docs/testing/minikube-t2-runbook.md`.

@@ -409,25 +409,22 @@ fi
 # shellcheck disable=SC2016
 marker_bindings=(
   "$WATCH_GATE" 'CommunicationChannel watch ended;'
-  "$HCC_K8S_CLIENT" 'CommunicationChannel watch ended; holding stateless lifecycle active'
+  "$HCC_K8S_CLIENT" 'CommunicationChannel watch ended; preserving durable Host lifecycle state'
 
   "$WATCH_GATE" 'Starting CommunicationChannel watch'
-  "$HCC_K8S_CLIENT" '[K8s] Starting CommunicationChannel watch'
+  "$HCC_K8S_CLIENT" 'hccLogger.info(`[K8s] Starting CommunicationChannel watch`)'
 
   "$WATCH_GATE" 'Recovered [0-9]+ CommunicationChannel\(s\) into cache'
   "$HCC_K8S_CLIENT" 'Recovered ${snapshot.channels.length} CommunicationChannel(s) into cache'
 
   "$WATCH_GATE" 'cache recovery failed;'
-  "$HCC_K8S_CLIENT" 'CommunicationChannel cache recovery failed; stateless lifecycle remains held active'
+  "$HCC_K8S_CLIENT" 'CommunicationChannel cache recovery failed; preserving durable Host lifecycle state'
 
   "$WATCH_GATE" 'Listing all CommunicationChannels in namespace ${CHANNEL_NS}'
   "$HCC_K8S_CLIENT" 'Listing all CommunicationChannels in namespace ${config.channelsNamespace}'
 
   "$WATCH_GATE" 'Listing all Hosts in namespace ${HOST_NS}'
   "$HCC_K8S_CLIENT" 'Listing all Hosts in namespace ${config.hostNamespace}'
-
-  "$WATCH_GATE" 'Completed Host reconciliation after (CommunicationChannel recovery|Host watch recovery convergence)$'
-  "$HCC_K8S_CLIENT" 'Completed Host reconciliation after ${reason}'
 
   "$WATCH_GATE" 'CommunicationChannel watch event: DELETED for ${FIXTURE_CHANNEL}'
   "$HCC_K8S_CLIENT" 'CommunicationChannel watch event: ${type} for ${cc.name}'
@@ -436,7 +433,7 @@ marker_bindings=(
   "$HCC_K8S_CLIENT" 'CommunicationChannel watch event: ${type} for ${cc.name}'
 
   "$LOG_HELPER" 'CommunicationChannel watch ended;'
-  "$HCC_K8S_CLIENT" 'CommunicationChannel watch ended; holding stateless lifecycle active'
+  "$HCC_K8S_CLIENT" 'CommunicationChannel watch ended; preserving durable Host lifecycle state'
 
   "$LOG_HELPER" 'Recovered [0-9]+ CommunicationChannel\(s\) into cache'
   "$HCC_K8S_CLIENT" 'Recovered ${snapshot.channels.length} CommunicationChannel(s) into cache'
@@ -444,16 +441,26 @@ marker_bindings=(
   "$LOG_HELPER" 'Listing all Hosts in namespace '
   "$HCC_K8S_CLIENT" 'Listing all Hosts in namespace ${config.hostNamespace}'
 
-  "$LOG_HELPER" 'Host(s) for lifecycle after CommunicationChannel recovery'
+  # The Completed statement is formatted over four lines; its message text is
+  # bound by the readiness pairs below, and this pair pins the generation field
+  # line the helper reads off it (indented as formatted; the other
+  # `ccLifecycleGeneration,` line in k8sClient.ts is indented less).
+  "$LOG_HELPER" '/"msg":"\[K8s\] Completed Host reconciliation after /'
+  "$HCC_K8S_CLIENT" '          ccLifecycleGeneration,'
+
+  "$LOG_HELPER" '"ccLifecycleGeneration":'
+  "$HCC_K8S_CLIENT" 'ccLifecycleGeneration: lifecycleGeneration'
+
+  # The helper selects every fleet pass by the `Reconciling N Host(s) ` prefix.
+  # HCC prints that prefix from two statements: this pair binds the lifecycle
+  # one, the next pair binds the full-mode one.
+  "$LOG_HELPER" '/Reconciling [0-9]+ Host\(s\) /'
   "$HCC_K8S_CLIENT" 'Reconciling ${hosts.length} Host(s) for lifecycle after ${reason}'
 
   "$LOG_HELPER" 'Host(s) after Host watch recovery convergence'
   "$HCC_K8S_CLIENT" 'Reconciling ${hosts.length} Host(s) after ${reason}'
 
-  "$LOG_HELPER" 'Completed Host reconciliation after CommunicationChannel recovery$'
-  "$HCC_K8S_CLIENT" "requestHostFleetReconcile('CommunicationChannel recovery'"
-
-  "$LOG_HELPER" 'Completed Host reconciliation after Host watch recovery convergence$'
+  "$LOG_HELPER" '/"msg":"\[K8s\] Completed Host reconciliation after Host watch recovery convergence"/'
   "$HCC_K8S_CLIENT" "convergenceReason = 'Host watch recovery convergence'"
 
   "$LOG_HELPER" 'Periodic resync'
@@ -498,8 +505,8 @@ marker_bindings=(
   "$MCP_READINESS_GATE" 'Context watch event: MODIFIED for ${CONTEXT_NAME}'
   "$HCC_K8S_CLIENT" 'Context watch event: ${type} for ${context.name}'
 
-  "$MCP_READINESS_GATE" '[NetPol] Reconciling context \"${CONTEXT_ID}\" — allowed servers: []'
-  "$HCC_NETWORK_POLICY_RECONCILER" 'Reconciling context "${contextId}" — allowed servers: [${allowedServers.join('
+  "$MCP_READINESS_GATE" '.msg == "reconciling context network policies"'
+  "$HCC_NETWORK_POLICY_RECONCILER" "hccLogger.info('reconciling context network policies', { contextId, allowedServers })"
 
   "$MCP_READINESS_GATE" "NETPOL_INITIAL_FAILED_MARKER='Initial NetworkPolicy background reconciliation failed:'"
   "$HCC_K8S_CLIENT" 'Initial NetworkPolicy background reconciliation failed:'
@@ -579,6 +586,75 @@ else
   fail "an e2e gate defines a *_MARKER absent from marker_bindings (drift fence would miss it)"
 fi
 
+# The initial Context witness must come from the structured HCC event for the
+# exact fixture Context, not a substring in an unrelated event or old text log.
+# These are local log fixtures; kctl never contacts a cluster.
+initial_empty_context_function="$(
+  sed -n '/^hcc_initial_empty_context_observed() {$/,/^}$/p' "$MCP_READINESS_GATE"
+)"
+run_initial_empty_context_case() (
+  local mode=$1
+  NEW_HCC_POD=hcc-pod
+  HCC_NS=control-plane
+  CONTEXT_ID='fixture-context'
+  MOCK_CONTEXT_LOG="$(jq -cn --arg context "$CONTEXT_ID" '{
+    svc:"host-context-controller",level:"info",
+    msg:"reconciling context network policies",contextId:$context,allowedServers:[]
+  }')"
+  case "$mode" in
+    exact) ;;
+    mixed) MOCK_CONTEXT_LOG="unstructured bootstrap line
+not-json
+null
+42
+[]
+$MOCK_CONTEXT_LOG
+trailing diagnostic" ;;
+    reordered) MOCK_CONTEXT_LOG="$(jq '{allowedServers,contextId,msg,level,svc}' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    wrong-context) MOCK_CONTEXT_LOG="$(jq '.contextId="another-context"' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    nonempty) MOCK_CONTEXT_LOG="$(jq '.allowedServers=["server-a"]' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    missing-servers) MOCK_CONTEXT_LOG="$(jq 'del(.allowedServers)' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    null-servers) MOCK_CONTEXT_LOG="$(jq '.allowedServers=null' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    wrong-service) MOCK_CONTEXT_LOG="$(jq '.svc="another-service"' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    wrong-event) MOCK_CONTEXT_LOG="$(jq '.msg="context reconciliation failed"' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    nested) MOCK_CONTEXT_LOG="$(jq '{detail:.}' <<<"$MOCK_CONTEXT_LOG" | jq -c .)" ;;
+    legacy) MOCK_CONTEXT_LOG="[NetPol] Reconciling context \"${CONTEXT_ID}\" — allowed servers: []" ;;
+    empty) MOCK_CONTEXT_LOG='' ;;
+    api-error) ;;
+    no-pod) NEW_HCC_POD='' ;;
+    *) return 1 ;;
+  esac
+  kctl() {
+    [[ "$*" == 'logs pod/hcc-pod -n control-plane -c host-context-controller' ]] || return 1
+    printf '%s\n' "$MOCK_CONTEXT_LOG"
+    [ "$mode" != api-error ]
+  }
+  [ -n "$initial_empty_context_function" ] || return 1
+  eval "$initial_empty_context_function"
+  hcc_initial_empty_context_observed
+)
+for context_log_case in exact mixed reordered; do
+  if run_initial_empty_context_case "$context_log_case"; then
+    pass "initial Context witness accepts $context_log_case structured HCC evidence"
+  else
+    fail "initial Context witness rejects $context_log_case structured HCC evidence"
+  fi
+done
+for context_log_case in wrong-context nonempty missing-servers null-servers wrong-service wrong-event nested legacy empty api-error no-pod; do
+  if run_initial_empty_context_case "$context_log_case"; then
+    fail "initial Context witness accepts $context_log_case evidence"
+  else
+    pass "initial Context witness rejects $context_log_case evidence"
+  fi
+done
+initial_context_wait="$(sed -n '/initial NetworkPolicy pass to reconcile the fixture/,/initial NetworkPolicy pass never reconciled/p' "$MCP_READINESS_GATE")"
+if [[ "$initial_context_wait" == *'hcc_initial_empty_context_observed'* ]] &&
+   [[ "$initial_context_wait" != *'hcc_log_contains'* ]]; then
+  pass "initial Context readiness wait uses the structured identity-bound witness"
+else
+  fail "initial Context readiness wait does not use the structured identity-bound witness"
+fi
+
 fixture_mcp_runtime_absent_function="$(
   sed -n '/^fixture_mcp_runtime_absent() {$/,/^}$/p' "$MCP_READINESS_GATE"
 )"
@@ -654,8 +730,8 @@ run_clean_window_negative_case() (
     injected)
       kctl() {
         printf '%s\n' \
-          '[K8s] Initial NetworkPolicy post-certification additive reconciliation failed: dns timeout' \
-          '[K8s] Scheduling initial NetworkPolicy background convergence retry 1 in 5000ms'
+          '{"ts":"2026-11-14T21:29:06.428Z","level":"error","svc":"host-context-controller","msg":"[K8s] Initial NetworkPolicy post-certification additive reconciliation failed:","err":{"name":"Error","message":"dns timeout"}}' \
+          '{"ts":"2026-11-14T21:29:06.428Z","level":"warn","svc":"host-context-controller","msg":"[K8s] Scheduling initial NetworkPolicy background convergence retry 1 in 5000ms"}'
       } ;;
     clean) kctl() { printf '%s\n' '[K8s] NetworkPolicy convergence certified'; } ;;
     api-error) kctl() { return 1; } ;;
@@ -983,17 +1059,17 @@ if (
   eval "$hcc_ready_after_revoke_function"
   rc=0
   hcc_ready_after_stale_policy_revoked || rc=$?
-  # A 200 observed WITH the stale policy present is a fatal ordering violation
-  # (rc=2), not a benign retryable "not ready" (rc=1).
-  [ "$rc" -eq 2 ] &&
-    [ "$HCC_READY_PROBE_DIAGNOSTIC" = 'HCC_READY_PROBE category=ready-200-with-stale-policy-present' ]
+  # A1: /ready 200 WITH the stale policy present is the kubelet window.
+  # Retry (rc=1). rc=2 here would abort the first poll after watches sync.
+  [ "$rc" -eq 1 ]
 ); then
-  pass "global readiness evidence flags a surviving divergent policy as a fatal rc=2 ordering violation"
+  pass "global readiness retries while a divergent policy still survives after /ready 200"
 else
-  fail "global readiness can self-confirm (or only soft-fail) while a divergent policy survives"
+  fail "global readiness treats /ready 200 with a surviving divergent policy as terminal"
 fi
-# The loop must PROPAGATE the fatal rc=2 immediately, not retry until a later
-# clean poll turns the violation into a false PASS (the round-2 bug).
+# The loop must KEEP polling through that window and PASS only once the
+# stale policy is gone. wait_until_fast still treats rc=2 as fatal for the
+# identity-stable retain path; this predicate must not emit rc=2.
 wait_until_fast_function="$(
   sed -n '/^wait_until_fast() {$/,/^}$/p' "$MCP_READINESS_GATE"
 )"
@@ -1001,21 +1077,19 @@ if (
   HCC_READY_PROBE_DIAGNOSTIC=""
   POLL=0
   probe_new_hcc_ready_endpoint() { return 0; }
-  # Stale policy present for the first polls, revoked only later. The buggy
-  # retry loop would poll past the fatal first observation and PASS here.
+  # Stale for the first polls, revoked later. A1 must retry, not die on poll 1.
   external_egress_policy_absent() { POLL=$((POLL + 1)); [ "$POLL" -gt 4 ]; }
   eval "$hcc_ready_after_revoke_function"
   eval "$wait_until_fast_function"
   rc=0
-  wait_until_fast 10 "rc=2 propagation" hcc_ready_after_stale_policy_revoked || rc=$?
-  # rc must be the fatal 2, and it must have stopped inside the first predicate
-  # poll (which calls external_egress_policy_absent twice) — POLL<3 proves no
-  # retry occurred.
-  [ "$rc" -eq 2 ] && [ "$POLL" -lt 3 ]
+  wait_until_fast 10 "A1 probe window retry" hcc_ready_after_stale_policy_revoked || rc=$?
+  # Each predicate call samples absence twice. Success needs POLL>4 so the
+  # before/after pair is both absent.
+  [ "$rc" -eq 0 ] && [ "$POLL" -gt 4 ]
 ); then
-  pass "wait_until_fast propagates a fatal rc=2 on the first poll instead of retrying to a false PASS"
+  pass "wait_until_fast retries /ready 200 with a surviving policy until revocation"
 else
-  fail "wait_until_fast retried past a fatal ordering violation to a later clean poll"
+  fail "wait_until_fast no longer waits through the A1 probe window"
 fi
 
 # M6: the third contract signal adjudicates a real /metrics scrape. Extract the
@@ -1317,81 +1391,383 @@ else
   fail "the MCP readiness gate no longer proves B3 retain-identity-stable (or regressed to revoke-same-intent before readiness)"
 fi
 
-printf '%s\n' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] Recovered 2 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Reconciling 5 Host(s) for lifecycle after CommunicationChannel recovery' \
-  '[K8s] Completed Host reconciliation after CommunicationChannel recovery' >"$MOCK_LOG_FILE"
+# Recovery-cycle fixtures. Every line copies the format the HCC logger prints
+# (captured from hccLogger in the host-context-controller unit runs): one JSON
+# object per line, with `ccLifecycleGeneration` after msg on the Recovered line
+# and `mode` plus `ccLifecycleGeneration` after msg on the Completed line.
+hcc_fixture_line() {
+  printf '{"ts":"2026-11-16T21:33:22.237Z","level":"info","svc":"host-context-controller","msg":"[K8s] %s"%s}\n' \
+    "$1" "${2:-}"
+}
+fx_ended() {
+  hcc_fixture_line 'CommunicationChannel watch ended; preserving durable Host lifecycle state until snapshot recovery'
+}
+fx_listed() { hcc_fixture_line 'Listing all Hosts in namespace mcp-host'; }
+# fx_recovered <channels> [generation]; no generation prints the line without the field.
+fx_recovered() {
+  local fields=''
+  [ -z "${2:-}" ] || fields=",\"ccLifecycleGeneration\":$2"
+  hcc_fixture_line "Recovered $1 CommunicationChannel(s) into cache (ccCacheSynced=true)" "$fields"
+}
+fx_reconciling() { hcc_fixture_line "Reconciling $1"; }
+# fx_completed <reason> [mode] [generation]; no mode prints the line without fields.
+fx_completed() {
+  local fields=''
+  [ -z "${2:-}" ] || fields=",\"mode\":\"$2\""
+  [ -z "${3:-}" ] || fields="${fields},\"ccLifecycleGeneration\":$3"
+  hcc_fixture_line "Completed Host reconciliation after $1" "$fields"
+}
+
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '5 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' lifecycle 2
+} >"$MOCK_LOG_FILE"
 if recovery_cycle_used_fresh_host_inventory 1 5; then
   pass "fresh Host LIST before channel recovery is attributed to the same interruption"
 else
   fail "valid LIST-to-recovery ordering was rejected"
 fi
 
-printf '%s\n' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] Recovered 2 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Reconciling 5 Host(s) after Host watch recovery convergence' \
-  '[K8s] Completed Host reconciliation after Host watch recovery convergence' >"$MOCK_LOG_FILE"
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '5 Host(s) after Host watch recovery convergence'
+  fx_completed 'Host watch recovery convergence' full
+} >"$MOCK_LOG_FILE"
 if recovery_cycle_used_fresh_host_inventory 1 5; then
   pass "a causally ordered Host-watch pass may cover the recovered CC and fresh Host inventories"
 else
   fail "a valid covering Host-watch recovery pass was rejected"
 fi
 
-printf '%s\n' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] Reconciling 5 Host(s) after Host watch recovery convergence' \
-  '[K8s] Recovered 2 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Completed Host reconciliation after Host watch recovery convergence' >"$MOCK_LOG_FILE"
-if recovery_cycle_used_fresh_host_inventory 1 5; then
-  fail "a Host-watch pass selected before CC recovery satisfied the covering assertion"
-else
-  pass "covering Host-watch recovery requires recovered CC state before pass selection"
-fi
+# A rejected fixture alone also passes when the matcher can never match. Each
+# negative case below therefore also runs its corrected twin, the same lines
+# with the one defect removed, and passes only when the twin is accepted.
+expect_rejected_with_accepted_twin() {
+  local defective=$1 corrected=$2 accepted_message=$3 pass_message=$4
+  "$defective" >"$MOCK_LOG_FILE"
+  if recovery_cycle_used_fresh_host_inventory 1 5; then
+    fail "$accepted_message"
+    return
+  fi
+  "$corrected" >"$MOCK_LOG_FILE"
+  if ! recovery_cycle_used_fresh_host_inventory 1 5; then
+    fail "the corrected twin of '${pass_message}' was rejected too, so the rejection proves nothing"
+    return
+  fi
+  pass "$pass_message"
+}
 
-printf '%s\n' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Recovered 2 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Reconciling 5 Host(s) for lifecycle after CommunicationChannel recovery' \
-  '[K8s] Completed Host reconciliation after CommunicationChannel recovery' >"$MOCK_LOG_FILE"
-if recovery_cycle_used_fresh_host_inventory 1 5; then
-  fail "a Host LIST from before the interruption satisfied the recovery assertion"
-else
-  pass "a stale pre-interruption Host LIST cannot satisfy recovery"
-fi
+fx_channel_cycle() {
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling "${1:-5} Host(s) for lifecycle after CommunicationChannel recovery"
+  fx_completed 'CommunicationChannel recovery' lifecycle 2
+}
+fx_channel_cycle_stale_count() { fx_channel_cycle 4; }
+fx_channel_cycle_list_before_end() {
+  fx_listed
+  fx_ended
+  fx_recovered 2 2
+  fx_reconciling '5 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' lifecycle 2
+}
+fx_host_cycle() {
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '5 Host(s) after Host watch recovery convergence'
+  fx_completed 'Host watch recovery convergence' full
+}
+fx_host_cycle_selected_before_recovery() {
+  fx_ended
+  fx_listed
+  fx_reconciling '5 Host(s) after Host watch recovery convergence'
+  fx_recovered 2 2
+  fx_completed 'Host watch recovery convergence' full
+}
 
-printf '%s\n' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] Recovered 2 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Reconciling 4 Host(s) for lifecycle after CommunicationChannel recovery' \
-  '[K8s] Completed Host reconciliation after CommunicationChannel recovery' >"$MOCK_LOG_FILE"
-if recovery_cycle_used_fresh_host_inventory 1 5; then
-  fail "a stale Host inventory count satisfied recovery"
-else
-  pass "recovery requires the exact fresh Host inventory count"
-fi
+expect_rejected_with_accepted_twin fx_host_cycle_selected_before_recovery fx_host_cycle \
+  "a Host-watch pass selected before CC recovery satisfied the covering assertion" \
+  "covering Host-watch recovery requires recovered CC state before pass selection"
+expect_rejected_with_accepted_twin fx_channel_cycle_list_before_end fx_channel_cycle \
+  "a Host LIST from before the interruption satisfied the recovery assertion" \
+  "a stale pre-interruption Host LIST cannot satisfy recovery"
+expect_rejected_with_accepted_twin fx_channel_cycle_stale_count fx_channel_cycle \
+  "a stale Host inventory count satisfied recovery" \
+  "recovery requires the exact fresh Host inventory count"
 
-printf '%s\n' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] Recovered 1 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Reconciling 4 Host(s) for lifecycle after CommunicationChannel recovery' \
-  '[K8s] Completed Host reconciliation after CommunicationChannel recovery' \
-  '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery' \
-  '[K8s] Listing all Hosts in namespace mcp-host' \
-  '[K8s] Recovered 2 CommunicationChannel(s) into cache (ccCacheSynced=true)' \
-  '[K8s] Reconciling 5 Host(s) for lifecycle after CommunicationChannel recovery' \
-  '[K8s] Completed Host reconciliation after CommunicationChannel recovery' >"$MOCK_LOG_FILE"
+{
+  fx_ended
+  fx_listed
+  fx_recovered 1 1
+  fx_reconciling '4 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' lifecycle 1
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '5 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' lifecycle 2
+} >"$MOCK_LOG_FILE"
 if recovery_cycle_used_fresh_host_inventory 2 5; then
   pass "recovery attribution selects the requested interruption cycle"
 else
   fail "the second recovery cycle was not isolated from the first"
+fi
+
+# A cycle in which the recovered generation reaches the Hosts through a full
+# pass labelled Context cache recovery (the CC pass returned while the Context
+# cache was not synced). <completion generation> empty prints no field.
+context_recovery_cycle() {
+  fx_ended
+  fx_listed
+  fx_recovered 2 "$1"
+  fx_reconciling '6 Host(s) after Context cache recovery'
+  fx_completed 'Context cache recovery' full "${2-$1}"
+}
+
+context_recovery_cycle 2 >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6 &&
+  [ "$(hcc_recovery_logs | grep -Fc '"ccLifecycleGeneration":2')" = 2 ]; then
+  pass "a full pass that carries the recovered lifecycle generation satisfies recovery under any reason"
+else
+  fail "a full pass labelled Context cache recovery that applied the recovered generation was rejected"
+fi
+
+context_recovery_cycle 2 '' >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  fail "a completion without a lifecycle generation satisfied the channel rule"
+else
+  context_recovery_cycle 2 >"$MOCK_LOG_FILE"
+  if recovery_cycle_used_fresh_host_inventory 1 6; then
+    pass "a completion without a lifecycle generation cannot satisfy the channel rule"
+  else
+    fail "the witness completion carrying the recovered generation was rejected"
+  fi
+fi
+
+context_recovery_cycle 2 1 >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  fail "a completion carrying an older lifecycle generation satisfied the channel rule"
+else
+  context_recovery_cycle 2 >"$MOCK_LOG_FILE"
+  if recovery_cycle_used_fresh_host_inventory 1 6; then
+    pass "a completion carrying an older lifecycle generation cannot satisfy the channel rule"
+  else
+    fail "the witness completion carrying the recovered generation was rejected"
+  fi
+fi
+
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '6 Host(s) after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' full 2
+} >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  pass "a full pass labelled CommunicationChannel recovery satisfies recovery through its generation"
+else
+  fail "a full CommunicationChannel recovery pass that applied the recovered generation was rejected"
+fi
+
+context_recovery_cycle 2 3 >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  pass "a pass carrying a lifecycle generation above the recovered one satisfies recovery"
+else
+  fail "a pass carrying a later lifecycle generation was rejected"
+fi
+
+# The Recovered line must carry its generation, as a current HCC image prints it.
+channel_recovery_cycle() {
+  fx_ended
+  fx_listed
+  fx_recovered 2 "$1"
+  fx_reconciling '6 Host(s) for lifecycle after CommunicationChannel recovery'
+  if [ "$2" = fields ]; then
+    fx_completed 'CommunicationChannel recovery' lifecycle 2
+  else
+    fx_completed 'CommunicationChannel recovery'
+  fi
+}
+channel_recovery_cycle '' fields >"$MOCK_LOG_FILE"
+recovered_without_field=0
+recovery_cycle_used_fresh_host_inventory 1 6 && recovered_without_field=1
+channel_recovery_cycle '' none >"$MOCK_LOG_FILE"
+old_image_lines=0
+recovery_cycle_used_fresh_host_inventory 1 6 && old_image_lines=1
+channel_recovery_cycle 2 fields >"$MOCK_LOG_FILE"
+if [ "$recovered_without_field" = 0 ] && [ "$old_image_lines" = 0 ] &&
+  recovery_cycle_used_fresh_host_inventory 1 6; then
+  pass "a Recovered line without a lifecycle generation cannot satisfy the channel rule"
+else
+  fail "the channel rule passed without the recovered generation, or rejected the witness with it (without=${recovered_without_field}, old=${old_image_lines})"
+fi
+
+# Pass selection follows the latest Reconciling line: a pass with the expected
+# count that never completes cannot lend its count to a later pass.
+non_sticky_cycle() {
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '6 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_reconciling "$1 Host(s) for lifecycle after CommunicationChannel recovery"
+  fx_completed 'CommunicationChannel recovery' lifecycle 2
+}
+non_sticky_cycle 5 >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  fail "an earlier pass with the expected Host count lent its selection to a later pass"
+else
+  non_sticky_cycle 6 >"$MOCK_LOG_FILE"
+  if recovery_cycle_used_fresh_host_inventory 1 6; then
+    pass "pass selection follows the latest Reconciling line"
+  else
+    fail "the witness pass with the expected Host count was rejected"
+  fi
+fi
+
+# recovery_fleet_pass_count: per cycle, every Host-watch recovery convergence
+# completion, plus at most one other completion carrying the recovered
+# generation or a later one.
+assert_fleet_pass_count() {
+  local expected=$1 description=$2 counted
+  counted="$(recovery_fleet_pass_count "$(cat "$MOCK_LOG_FILE")")"
+  if [ "$counted" = "$expected" ]; then
+    pass "fleet pass count: ${description} (${counted})"
+  else
+    fail "fleet pass count: ${description}: expected ${expected}, counted '${counted}'"
+  fi
+}
+
+{
+  context_recovery_cycle 1
+  context_recovery_cycle 2
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 2 "two cycles that each applied their recovered generation count 2"
+fx_completed 'Periodic resync' full >>"$MOCK_LOG_FILE"
+assert_fleet_pass_count 2 "a Periodic resync completion is not counted"
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 2
+  fx_reconciling '6 Host(s) after Periodic resync'
+  fx_completed 'Periodic resync' full
+  fx_reconciling '6 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' lifecycle 1
+  context_recovery_cycle 3
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 1 "a cycle whose completions carry no generation or an older one counts 0"
+
+{
+  context_recovery_cycle 1 2
+  context_recovery_cycle 3
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 2 "a cycle covered only by a later generation counts 1"
+
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 1
+  fx_reconciling '6 Host(s) after CommunicationChannel event convergence fallback'
+  fx_completed 'CommunicationChannel event convergence fallback' full 2
+  context_recovery_cycle 3
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 2 "a merged full pass under the fallback reason covers its cycle"
+
+{
+  context_recovery_cycle 1
+  fx_reconciling '6 Host(s) after CommunicationChannel event convergence fallback'
+  fx_completed 'CommunicationChannel event convergence fallback' full 2
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 1 "a later fallback completion in the same cycle adds nothing"
+
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 1
+  fx_reconciling '6 Host(s) after Host watch recovery convergence'
+  fx_completed 'Host watch recovery convergence' full 1
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 1 "a Host-watch recovery completion carrying the generation counts once"
+
+{
+  fx_ended
+  fx_listed
+  fx_recovered 2 1
+  fx_reconciling '6 Host(s) for lifecycle after CommunicationChannel recovery'
+  fx_completed 'CommunicationChannel recovery' lifecycle 1
+  fx_reconciling '6 Host(s) after Context cache recovery'
+  fx_completed 'Context cache recovery' full 1
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 1 "two completions at the recovered generation in one cycle count 1"
+
+# Generations are compared as numbers. The counter belongs to the HCC process
+# and the gate does not restart HCC, so a run can cross from 9 to 10.
+context_recovery_cycle 9 10 >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  pass "a completion at generation 10 satisfies a cycle recovered at generation 9"
+else
+  fail "a completion at generation 10 was rejected for a cycle recovered at generation 9"
+fi
+assert_fleet_pass_count 1 "a completion at generation 10 covers a cycle recovered at generation 9"
+
+context_recovery_cycle 10 9 >"$MOCK_LOG_FILE"
+if recovery_cycle_used_fresh_host_inventory 1 6; then
+  fail "a completion at generation 9 satisfied a cycle recovered at generation 10"
+else
+  context_recovery_cycle 10 >"$MOCK_LOG_FILE"
+  if recovery_cycle_used_fresh_host_inventory 1 6; then
+    pass "a completion at generation 9 cannot satisfy a cycle recovered at generation 10"
+  else
+    fail "the witness completion at generation 10 was rejected"
+  fi
+fi
+context_recovery_cycle 10 9 >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 0 "a completion at generation 9 does not cover a cycle recovered at generation 10"
+context_recovery_cycle 10 >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 1 "the witness completion at generation 10 covers its cycle"
+
+# A pass that carries the next interruption generation can complete between a
+# cycle's watch end and its Recovered line (Context cache recovery re-lists
+# first). It predates the recovery, so it is not credited to that cycle.
+early_pass_second_cycle() {
+  context_recovery_cycle 2
+  fx_ended
+  fx_reconciling '6 Host(s) after Context cache recovery'
+  fx_completed 'Context cache recovery' full 3
+  fx_listed
+  fx_recovered 2 4
+  [ "$1" = uncovered ] || {
+    fx_reconciling '6 Host(s) for lifecycle after CommunicationChannel recovery'
+    fx_completed 'CommunicationChannel recovery' lifecycle 4
+  }
+}
+early_pass_second_cycle uncovered >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 1 "a pass completed before a cycle's Recovered line is not credited to that cycle"
+early_pass_second_cycle covered >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 2 "the same cycle counts once it is covered after its Recovered line"
+
+{
+  fx_reconciling '6 Host(s) after Host watch recovery convergence'
+  fx_completed 'Host watch recovery convergence' full
+  context_recovery_cycle 1
+} >"$MOCK_LOG_FILE"
+assert_fleet_pass_count 2 "a Host-watch recovery completion before the first cycle is counted"
+
+# The gate's final check takes its count from recovery_fleet_pass_count and
+# bounds it to 2..4. Literal source-code assertions.
+# shellcheck disable=SC2016
+if grep -Fq 'fleet_passes="$(recovery_fleet_pass_count "$final_logs")"' "$WATCH_GATE" &&
+   grep -Fq '[ "$fleet_passes" -ge 2 ] && [ "$fleet_passes" -le 4 ] ||' "$WATCH_GATE" &&
+   [ "$(grep -c 'fleet_passes=' "$WATCH_GATE")" = 1 ]; then
+  pass "the watch-recovery gate bounds the recovery_fleet_pass_count result to 2..4"
+else
+  fail "the watch-recovery gate no longer takes its fleet pass count from recovery_fleet_pass_count, or no longer bounds it to 2..4"
 fi
 
 large_log_tail="$(awk 'BEGIN {
@@ -1614,8 +1990,9 @@ else
 fi
 
 # The caller-selected v1 Context route is a 410 tombstone. This readiness gate
-# may use the temporary PR 2 global metadata inventory, but it must bind the
-# uniquely named fixture back to the expected Context before claiming success.
+# may use the temporary PR 2 global metadata inventory, which is Context-anonymous
+# and carries no per-server Context, so the fixture is bound back to the expected
+# Context through that Context's allowlist before claiming success.
 mcp_final_context_probe="$(
   sed -n '/^probe_hcc_final_context() {$/,/^probe_hcc_ready_pod() {$/p' \
     "$MCP_READINESS_GATE"
@@ -1623,10 +2000,14 @@ mcp_final_context_probe="$(
 # Literal source-code assertions.
 # shellcheck disable=SC2016
 if [[ "$mcp_final_context_probe" == *"get('/api/v1/mcpservers')"* ]] &&
-   [[ "$mcp_final_context_probe" == *'server.contextRef === context'* ]] &&
+   [[ "$mcp_final_context_probe" == *"body.contextRef !== '*'"* ]] &&
+   [[ "$mcp_final_context_probe" != *'server.contextRef'* ]] &&
+   [[ "$mcp_final_context_probe" == *'kctl get context "$CONTEXT_NAME"'* ]] &&
+   [[ "$mcp_final_context_probe" == *'index($server) != null'* ]] &&
+   grep -Fq '.allowlistedBy == $context' "$MCP_READINESS_GATE" &&
    [[ "$mcp_final_context_probe" == *'fixture.status?.ready !== true'* ]] &&
    [[ "$mcp_final_context_probe" != *'/api/v1/mcpservers/context/'* ]]; then
-  pass "MCP readiness final probe uses global metadata and binds the fixture to its Context"
+  pass "MCP readiness final probe uses global metadata and binds the fixture to its Context allowlist"
 else
   fail "MCP readiness final probe calls a retired route or loses Context binding"
 fi

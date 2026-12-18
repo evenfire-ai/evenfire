@@ -2,13 +2,22 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { config } from '../src/config.js'
+import { rootLogger } from '../src/observability/logger.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
+import { PasswordAdmissionError } from '../src/services/auth/passwordCredentialVerification.js'
 
 const directorySvc = vi.hoisted(() => ({
   provisionAdminDesktopWorkspace: vi.fn(),
+  acceptInvitationById: vi.fn(),
+  getPendingMemberInvitationForEmail: vi.fn(),
+  setInvitationPasswordForUser: vi.fn(),
+  withMemberPasswordWorkLease: vi.fn(),
 }))
 // auth.ts imports provisionAdminDesktopWorkspace from the directory barrel; mock the barrel here.
 vi.mock('../src/services/directory/index.js', () => directorySvc)
+vi.mock('../src/services/directory/membership.js', () => ({
+  withMemberPasswordWorkLease: directorySvc.withMemberPasswordWorkLease,
+}))
 
 const adminSvc = vi.hoisted(() => ({
   completeControlAdminEmailChangeRequest: vi.fn(),
@@ -49,6 +58,7 @@ const uiAuth = vi.hoisted(() => ({
 }))
 
 const rateLimit = vi.hoisted(() => ({
+  clearRateLimitHeaders: vi.fn(),
   rateLimitMiddleware: vi.fn(() => (_req: any, _res: any, next: any) => next()),
 }))
 
@@ -72,6 +82,12 @@ describe('routes/adminAuth', () => {
     Object.values(controlAdminInvitationRegistrationSvc).forEach(fn => fn.mockReset())
     Object.values(uiAuth).forEach(fn => fn.mockReset())
     Object.values(rateLimit).forEach(fn => fn.mockClear())
+    directorySvc.withMemberPasswordWorkLease.mockImplementation(
+      async (work: (lease: unknown) => Promise<unknown>) =>
+        work({
+          commitWith: vi.fn(),
+        })
+    )
     adminSvc.isValidAdminEmail.mockReturnValue(true)
     adminSvc.isValidAdminUsername.mockReturnValue(true)
     config.desktopGfsOperatorLinkingEnabled = false
@@ -107,6 +123,8 @@ describe('routes/adminAuth', () => {
       .expect(200)
 
     expect(res.body.token).toBeUndefined()
+    expect(adminToken.signAdminToken).toHaveBeenCalled()
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
     expect(String(res.headers['set-cookie'])).toContain('control_ui_admin_session=admin-jwt')
     expect(String(res.headers['set-cookie'])).toContain('HttpOnly')
     expect(String(res.headers['set-cookie'])).toContain('Secure')
@@ -135,6 +153,8 @@ describe('routes/adminAuth', () => {
       .send({ email: 'Admin@Example.com', username: 'admin', password: 'changeme123!' })
       .expect(200)
 
+    expect(adminToken.signAdminToken).toHaveBeenCalled()
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
     expect(res.body.me).toMatchObject({
       id: 'admin-id',
       username: 'admin',
@@ -506,5 +526,83 @@ describe('routes/adminAuth', () => {
       email: 'admin@example.com',
       passwordHash: expect.stringMatching(/^\$2/),
     })
+  })
+
+  it('logs a structured error when desktop acceptance fails after the admin invitation commits', async () => {
+    const invitationId = '11111111-1111-4111-8111-111111111111'
+    const adminId = '22222222-2222-4222-8222-222222222222'
+    controlAdminInvitationRegistrationSvc.validateControlAdminInvitationToken.mockResolvedValue({
+      email: 'invitee@example.test',
+      invitationUuid: invitationId,
+    })
+    adminSvc.completeControlAdminInvitation.mockResolvedValue({
+      id: adminId,
+      username: 'new-admin',
+      email: 'invitee@example.test',
+      passwordHash: 'hash',
+      sessionVersion: 1,
+      role: 'admin',
+      status: 'active',
+      failedAttempts: 0,
+      lockedUntil: null,
+    })
+    directorySvc.getPendingMemberInvitationForEmail.mockResolvedValue({ id: 'desk-invite' })
+    directorySvc.acceptInvitationById.mockResolvedValue({ error: 'user_retired' })
+    const errorLog = vi.spyOn(rootLogger, 'error').mockImplementation(() => undefined as never)
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminAuthRouter())
+
+    const res = await request(app).post('/admin/auth/control-admin-invitations/complete').send({
+      token: 'example.jwt.value',
+      email: 'invitee@example.test',
+      username: 'new-admin',
+      password: 'example-password',
+    })
+
+    expect(res.status).toBe(409)
+    expect(res.body).toEqual({ error: 'user_retired' })
+    expect(errorLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'control_admin_desktop_acceptance_failed',
+        invitationId,
+        adminId,
+        errorCode: 'user_retired',
+      }),
+      expect.any(String)
+    )
+    const payload = errorLog.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('email')
+    expect(JSON.stringify(payload)).not.toContain('invitee@example.test')
+    errorLog.mockRestore()
+  })
+
+  it('denies bundled desktop completion before consuming the admin invitation when password work is busy', async () => {
+    controlAdminInvitationRegistrationSvc.validateControlAdminInvitationToken.mockResolvedValue({
+      email: 'invitee@example.test',
+      invitationUuid: '11111111-1111-4111-8111-111111111111',
+    })
+    directorySvc.getPendingMemberInvitationForEmail.mockResolvedValue({ id: 'desk-invite' })
+    directorySvc.withMemberPasswordWorkLease.mockRejectedValue(
+      new PasswordAdmissionError(429, 8, 'verification_busy')
+    )
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminAuthRouter())
+
+    const res = await request(app).post('/admin/auth/control-admin-invitations/complete').send({
+      token: 'example.jwt.value',
+      email: 'invitee@example.test',
+      username: 'new-admin',
+      password: 'example-password',
+    })
+
+    expect(res.status).toBe(429)
+    expect(res.headers['retry-after']).toBe('8')
+    expect(res.body).toEqual({ error: 'rate_limited', retryAfterSeconds: 8 })
+    expect(adminSvc.completeControlAdminInvitation).not.toHaveBeenCalled()
+    expect(directorySvc.acceptInvitationById).not.toHaveBeenCalled()
   })
 })

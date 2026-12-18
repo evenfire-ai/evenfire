@@ -2,8 +2,23 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-auth.XXXXXX")"
+source "${ROOT}/scripts/tests/lib/minikube-fixture-repo.sh"
+
+# Cover interruptions during fixture setup, before the host check is ready.
 trap 'rm -rf "${TMP_DIR}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+minikube_test_fixture_repo_init "${ROOT}" "${TMP_DIR}"
+cleanup() {
+  local status=$?
+  if ! minikube_test_assert_host_unchanged; then
+    status=1
+  fi
+  rm -rf "${TMP_DIR}"
+  return "${status}"
+}
+trap cleanup EXIT
 
 STATE_DIR="${TMP_DIR}/state"
 LOG_FILE="${TMP_DIR}/kubectl.log"
@@ -19,24 +34,26 @@ T2_LOCK_ROOT="${TMP_DIR}/locks"
 T2_LOCK_TOKEN='auth-sync-test-token'
 T2_LOCK_DIR="${T2_LOCK_ROOT}/fake.lock"
 T2_PROCESS_START=unavailable
-T2_TEST_BRANCH="$(git -C "${ROOT}" branch --show-current)"
-T2_TEST_HEAD="$(git -C "${ROOT}" rev-parse --verify HEAD)"
-T2_TEST_WORKTREE_ID="$(printf '%s' "${ROOT}" | shasum | awk '{print $1}')"
-T2_TEST_LOCK_KEY="$(printf '%s\0%s\0%s\0%s\0%s' "${ROOT}" "${T2_TEST_BRANCH}" "${T2_TEST_HEAD}" fake fake | shasum | awk '{print $1}')"
+T2_TEST_HEAD="${MINIKUBE_TEST_HEAD}"
+T2_TEST_BRANCH="${MINIKUBE_TEST_BRANCH}"
+T2_TEST_WORKTREE_ID="${MINIKUBE_TEST_WORKTREE_ID}"
+T2_TEST_LOCK_KEY="${MINIKUBE_TEST_LOCK_KEY}"
 mkdir -p "${T2_LOCK_DIR}"
 cat >"${T2_LOCK_DIR}/owner.env" <<EOF
-REPOSITORY=${ROOT}
+REPOSITORY=${MINIKUBE_TEST_PROJECT_DIR}
 BRANCH=${T2_TEST_BRANCH}
 HEAD=${T2_TEST_HEAD}
 PROFILE=fake
 CONTEXT=fake
 WORKTREE_ID=${T2_TEST_WORKTREE_ID}
 LOCK_KEY=${T2_TEST_LOCK_KEY}
+ORIGIN_DEV=${MINIKUBE_TEST_ORIGIN_DEV}
 TOKEN=${T2_LOCK_TOKEN}
 PID=$$
 PROCESS_START=${T2_PROCESS_START}
 EOF
-export T2_PROJECT_DIR="${ROOT}" T2_PROFILE=fake T2_CONTEXT=fake T2_LOCK_ROOT T2_LOCK_TOKEN
+export T2_PROJECT_DIR="${MINIKUBE_TEST_PROJECT_DIR}" T2_PROFILE=fake T2_CONTEXT=fake T2_LOCK_ROOT T2_LOCK_TOKEN
+export T2_PINNED_ORIGIN_DEV="${MINIKUBE_TEST_ORIGIN_DEV}"
 
 cat >"${TMP_DIR}/sleep" <<'SH'
 #!/usr/bin/env bash

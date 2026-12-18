@@ -69,6 +69,29 @@ export function IconCopy({ title, ...props }: IconProps) {
   )
 }
 
+export function IconShare({ title, ...props }: IconProps) {
+  const p = iconSize(props)
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      {...p}
+    >
+      {title ? <title>{title}</title> : null}
+      <path d="M5 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0" />
+      <path d="M3 21v-2a4 4 0 0 1 4 -4h4c.96 0 1.84 .338 2.53 .901" />
+      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+      <path d="M16 19h6" />
+      <path d="M19 16v6" />
+    </svg>
+  )
+}
+
 export function IconX({ title, ...props }: IconProps) {
   const p = iconSize(props)
   return (
@@ -231,6 +254,28 @@ export function IconPaperclip({ title, ...props }: IconProps) {
     >
       {title ? <title>{title}</title> : null}
       <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  )
+}
+
+export function IconHardDrive({ title, ...props }: IconProps) {
+  const p = iconSize(props)
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      {...p}
+    >
+      {title ? <title>{title}</title> : null}
+      <line x1="22" x2="2" y1="12" y2="12" />
+      <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+      <line x1="6" x2="6.01" y1="16" y2="16" />
+      <line x1="10" x2="10.01" y1="16" y2="16" />
     </svg>
   )
 }

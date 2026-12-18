@@ -63,6 +63,12 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
       description: 'queued before restart',
       tool_call_id: `tc_${opts.requestId}`,
       context_snapshot: [],
+      task_budget: {
+        elapsedActiveMs: 0,
+        iterationsUsed: 1,
+        durationMs: 86400000,
+        maxIterations: 1000,
+      },
     }
     const manager = agent.getConversationManager()
     const conv = await manager.getOrCreate(opts.sessionKey)
@@ -101,6 +107,12 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
               description: 'queued before restart',
               tool_call_id: 'tc_r1',
               context_snapshot: [],
+              task_budget: {
+                elapsedActiveMs: 0,
+                iterationsUsed: 1,
+                durationMs: 86400000,
+                maxIterations: 1000,
+              },
             },
             source_message: {
               sender: 'alice',
@@ -197,6 +209,19 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
       channelType: 'telegram',
       channelId: 'chat-1',
     })
+    agent = new AgentStateMachine(new MessageQueue(), new TaskLifecycle(), {
+      autoStart: false,
+      channelCallerContextResolver: async () => ({
+        targetUserId: 'linked-alice',
+        conversationId: 'chat-1',
+      }),
+    })
+    agent.setLLMProvider({
+      completeSingleTurn: vi.fn(),
+      completeSingleTurnWithTools: vi.fn(),
+      getProviderType: () => 'openai' as const,
+    } as any)
+    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
     await seedRehydratedApproval({
       requestId: 'req-bound',
       taskId: 'task-bound',
@@ -205,6 +230,12 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
         sender: 'alice',
         channelType: 'telegram',
         channelId: 'chat-1',
+        linkedUserId: 'linked-alice',
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: 'alice',
+          providerChannelId: 'chat-1',
+        },
       },
     })
 
@@ -235,6 +266,19 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
         channelType: 'telegram',
         channelId: 'chat-1',
       })
+      agent = new AgentStateMachine(new MessageQueue(), new TaskLifecycle(), {
+        autoStart: false,
+        channelCallerContextResolver: async () => ({
+          targetUserId: 'linked-alice',
+          conversationId: 'chat-1',
+        }),
+      })
+      agent.setLLMProvider({
+        completeSingleTurn: vi.fn(),
+        completeSingleTurnWithTools: vi.fn(),
+        getProviderType: () => 'openai' as const,
+      } as any)
+      agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
       await seedRehydratedApproval({
         requestId: 'req-expiring',
         taskId: 'task-expiring',
@@ -243,6 +287,12 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
           sender: 'alice',
           channelType: 'telegram',
           channelId: 'chat-1',
+          linkedUserId: 'linked-alice',
+          providerIdentity: {
+            medium: 'telegram',
+            providerUserId: 'alice',
+            providerChannelId: 'chat-1',
+          },
         },
         expiresAt: now.getTime() + 1_000,
       })

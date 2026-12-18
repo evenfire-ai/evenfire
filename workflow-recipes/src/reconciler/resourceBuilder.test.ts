@@ -25,8 +25,10 @@ import {
   buildUiEgressNetworkPolicy,
   oauthBrokerEgressPolicyName,
   oauthBrokerTokenSecretName,
+  parseOAuthBrokerTokenSecretRecipe,
   recipeHasBackgroundAccessClient,
   resolveCronJobResourceName,
+  resolveOAuthBrokerTokenWatchRecipe,
   resolveResourceName,
   resolveScopedCronJobResourceName,
   resolveScopedResourceName,
@@ -54,7 +56,7 @@ function makeRecipe(overrides?: Partial<WorkflowRecipeCRD['metadata']>): Workflo
       ...overrides,
     },
     spec: {
-      workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine' }],
+      workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
     },
   }
 }
@@ -65,7 +67,7 @@ describe('buildDeployment', () => {
   const workload: DeploymentDef = {
     id: 'nginx',
     type: 'deployment',
-    image: 'nginx:1.30.1-alpine',
+    image: 'nginx:1.30.7-alpine',
     port: 8080,
     replicas: 3,
   }
@@ -76,7 +78,7 @@ describe('buildDeployment', () => {
     expect(dep.kind).toBe('Deployment')
     expect(dep.metadata?.name).toBe('nginx')
     expect(dep.spec?.replicas).toBe(3)
-    expect(dep.spec?.template.spec?.containers[0].image).toBe('nginx:1.30.1-alpine')
+    expect(dep.spec?.template.spec?.containers[0].image).toBe('nginx:1.30.7-alpine')
   })
 
   it('sets standard labels (3.1b)', () => {
@@ -926,6 +928,21 @@ describe('buildSecret', () => {
     expect(secret.metadata?.ownerReferences).toHaveLength(1)
     expect(secret.metadata?.ownerReferences![0].kind).toBe('WorkflowRecipe')
   })
+
+  // The reconciler's secretMatchesDesired skips the PUT by comparing exactly
+  // these fields. A field added here (annotations, immutable, stringData) must
+  // be added to that comparison too, or a change to it is never written.
+  it('emits only the fields secretMatchesDesired compares', () => {
+    const res: SecretResourceDef = { id: 'creds', type: 'secret', data: { password: 's3cret' } }
+    const secret = buildSecret(res, makeRecipe())
+    expect(Object.keys(secret).sort()).toEqual(['apiVersion', 'data', 'kind', 'metadata', 'type'])
+    expect(Object.keys(secret.metadata!).sort()).toEqual([
+      'labels',
+      'name',
+      'namespace',
+      'ownerReferences',
+    ])
+  })
 })
 
 // ─── ConfigMap Builder ──────────────────────────────────────────────
@@ -990,7 +1007,7 @@ describe('buildDeployment - imagePullSecrets', () => {
     const workload: DeploymentDef = {
       id: 'test-deployment',
       type: 'deployment',
-      image: 'nginx:1.30.1-alpine',
+      image: 'nginx:1.30.7-alpine',
       replicas: 1,
     }
     const recipe = makeRecipe()
@@ -1003,7 +1020,7 @@ describe('buildDeployment - imagePullSecrets', () => {
     const workload: DeploymentDef = {
       id: 'test-deployment',
       type: 'deployment',
-      image: 'nginx:1.30.1-alpine',
+      image: 'nginx:1.30.7-alpine',
       imagePullSecrets: [],
       replicas: 1,
     }
@@ -1386,7 +1403,7 @@ describe('clerum.io/mcpserver label for transport workloads', () => {
     const w: DeploymentDef = {
       id: 'nginx',
       type: 'deployment',
-      image: 'nginx:1.30.1-alpine',
+      image: 'nginx:1.30.7-alpine',
       port: 8080,
     }
     const dep = buildDeployment(w, makeRecipe())
@@ -1485,7 +1502,7 @@ describe('resolveWorkloadResourceName', () => {
     kind: 'WorkflowRecipe',
     metadata: { name: 'simple-recipe', namespace: 'sandbox-recipes', uid: 'uid-plain' },
     spec: {
-      workloads: [{ id: 'web-server', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 80 }],
+      workloads: [{ id: 'web-server', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 80 }],
     },
   }
 
@@ -1677,7 +1694,7 @@ describe('sandbox-ui label injection', () => {
     const w: DeploymentDef = {
       id: 'app',
       type: 'deployment',
-      image: 'nginx:1.30.1-alpine',
+      image: 'nginx:1.30.7-alpine',
       port: 8080,
     }
     const dep = buildDeployment(w, makeRecipe())
@@ -2061,6 +2078,30 @@ describe('recipe OAuth broker token', () => {
       oauthClientRefs: ['not-a-client'],
     }
     expect(workloadUsesBackgroundOauth(danglingRef, recipe)).toBe(false)
+  })
+
+  it('resolves watch ADDED only for the canonical oauth-broker-token Secret name', () => {
+    const recipe = 'test-recipe'
+    // The Secret WRC itself writes: the resolver must bind it, so a drift in
+    // the builder's name or labels fails here.
+    const built = buildOAuthBrokerTokenSecret(recipe, 'jwt', 'sandbox-recipes')
+    const canonical = built.metadata?.name ?? ''
+    const labels = built.metadata?.labels ?? {}
+    expect(canonical).toBe(oauthBrokerTokenSecretName(recipe))
+    expect(parseOAuthBrokerTokenSecretRecipe(canonical)).toBe(recipe)
+    expect(parseOAuthBrokerTokenSecretRecipe('wf--oauth-broker-token')).toBeUndefined()
+    expect(resolveOAuthBrokerTokenWatchRecipe(canonical, labels)).toBe(recipe)
+    const withoutRecipeLabel = Object.fromEntries(
+      Object.entries(labels).filter(([key]) => key !== 'clerum.io/recipe')
+    )
+    expect(resolveOAuthBrokerTokenWatchRecipe(canonical, withoutRecipeLabel)).toBe(recipe)
+    expect(resolveOAuthBrokerTokenWatchRecipe('forged-name', labels)).toBeUndefined()
+    expect(
+      resolveOAuthBrokerTokenWatchRecipe(canonical, {
+        ...labels,
+        'clerum.io/component': 'other',
+      })
+    ).toBeUndefined()
   })
 
   it('buildOAuthBrokerTokenSecret stores the token base64-encoded under broker-token', () => {

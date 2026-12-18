@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto'
 import type { PoolClient } from 'pg'
-import { pool } from '../db.js'
+import { pool, rateLimitPool } from '../db.js'
+import { LogThrottle } from '../observability/logThrottle.js'
 import { rootLogger } from '../observability/logger.js'
+import { rateLimitBackendErrorsTotal } from '../observability/metrics.js'
+import { cleanupPasswordIdentifierState } from './auth/passwordCredentialVerification.js'
+import { boundedBucketKey } from './rateLimitBucketKey.js'
 
 /**
  * PG-backed sliding-window-ish rate limiter.
@@ -19,6 +23,16 @@ import { rootLogger } from '../observability/logger.js'
  */
 
 const WINDOW_MS = 60_000
+/**
+ * Retry-After sent by the callers that fail closed with 503 when
+ * `backendAvailable` is false. The count is unknown in that case, so no
+ * window reset can be computed; a short fixed hint spreads the retries.
+ */
+export const RATE_LIMIT_BACKEND_RETRY_AFTER_SECONDS = 2
+
+// One rate_limit_db_error line per bucket key per window. Keys come from
+// clients, so the throttle also caps how many distinct keys it tracks.
+const dbErrorLogThrottle = new LogThrottle(WINDOW_MS)
 
 export type RateLimitCheck = {
   allowed: boolean
@@ -34,6 +48,10 @@ export function currentWindowStartMs(nowMs = Date.now()): number {
 }
 
 type RateLimitQuery = (text: string, values?: unknown[]) => Promise<{ rows: unknown[] }>
+
+function assertPositiveCost(cost: number): void {
+  if (!Number.isSafeInteger(cost) || cost < 1) throw new Error('rate limit cost must be positive')
+}
 
 /**
  * Atomically increment the (bucketKey, windowStart) counter, return the new
@@ -51,7 +69,7 @@ export async function checkAndIncrement(
   cost = 1
 ): Promise<RateLimitCheck> {
   return checkAndIncrementWithQuery(
-    (text, values) => pool.query(text, values),
+    (text, values) => rateLimitPool.query(text, values),
     bucketKey,
     maxPerMinute,
     nowMs,
@@ -61,7 +79,7 @@ export async function checkAndIncrement(
 
 /**
  * Same atomic limiter operation against an explicitly supplied query
- * function. Production callers use the process-wide pool above; the narrow
+ * function. Production callers use the dedicated limiter pool above; the narrow
  * seam lets the real-Postgres integration suite exercise this exact SQL
  * against an isolated database without changing runtime ownership.
  */
@@ -72,32 +90,37 @@ export async function checkAndIncrementWithQuery(
   nowMs = Date.now(),
   cost = 1
 ): Promise<RateLimitCheck> {
-  if (!Number.isSafeInteger(cost) || cost < 1) throw new Error('rate limit cost must be positive')
+  assertPositiveCost(cost)
   const windowStartMs = currentWindowStartMs(nowMs)
   const resetMs = windowStartMs + WINDOW_MS
-
-  let result: { rows: unknown[] } | null | undefined
+  const storedKey = boundedBucketKey(bucketKey)
   try {
-    result = await query(
-      `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, count)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (bucket_key, window_start_ms) DO UPDATE
-         SET count = rate_limit_buckets.count + EXCLUDED.count
-       RETURNING count`,
-      [bucketKey, windowStartMs, cost]
-    )
+    return await incrementFixedWindowWithQuery(query, bucketKey, maxPerMinute, nowMs, cost)
   } catch (err) {
-    // Fail-open on DB errors — the limiter is an abuse gate, not a security
-    // boundary. Log and let the request through so a DB blip cannot take
-    // down all traffic.
-    rootLogger.warn(
-      {
-        event: 'rate_limit_db_error',
-        bucketKey,
-        err: err instanceof Error ? err.message : String(err),
-      },
-      'rate limiter DB error, failing open'
-    )
+    // The service does not decide admission. It reports backendAvailable:false
+    // and each caller decides: rateLimitMiddleware answers 503 or counts the
+    // request in its process-memory fallback, and the external GFS limiter
+    // answers 503.
+    // Bucket keys carry user and workload ids; the log gets the same SHA-256
+    // the external GFS limiter logs as hashedKey, so the lines still join. It
+    // is a correlation id, not anonymization: unsalted, so a low-entropy key
+    // (an IP, an email) can be recovered by guessing. While the backend is
+    // down every request lands here, so the line is throttled per bucket key
+    // and the counter keeps the full count.
+    rateLimitBackendErrorsTotal.inc()
+    const hashedKey = createHash('sha256').update(storedKey).digest('hex')
+    const suppressed = dbErrorLogThrottle.admit(hashedKey)
+    if (suppressed !== undefined) {
+      rootLogger.warn(
+        {
+          event: 'rate_limit_db_error',
+          hashedKey,
+          err: err instanceof Error ? err.message : String(err),
+          suppressed,
+        },
+        'rate limiter DB error, backend unavailable'
+      )
+    }
     return {
       allowed: true,
       remaining: maxPerMinute,
@@ -107,20 +130,88 @@ export async function checkAndIncrementWithQuery(
       backendAvailable: false,
     }
   }
-  // Fail-open if the DB returns no row (e.g. test harness mocking pool.query
-  // with empty rows). Same rationale as the DB-error branch.
+}
+
+/** Strict counterpart for security boundaries; it shares the exact atomic SQL. */
+export async function checkAndIncrementStrict(
+  bucketKey: string,
+  maxPerMinute: number,
+  nowMs = Date.now(),
+  cost = 1
+): Promise<RateLimitCheck> {
+  return checkAndIncrementStrictWithQuery(
+    (text, values) => rateLimitPool.query(text, values),
+    bucketKey,
+    maxPerMinute,
+    nowMs,
+    cost
+  )
+}
+
+/** Strict explicit-query seam for real PostgreSQL and store-failure proofs. */
+export async function checkAndIncrementStrictWithQuery(
+  query: RateLimitQuery,
+  bucketKey: string,
+  maxPerMinute: number,
+  nowMs = Date.now(),
+  cost = 1
+): Promise<RateLimitCheck> {
+  assertPositiveCost(cost)
+  try {
+    return await incrementFixedWindowWithQuery(query, bucketKey, maxPerMinute, nowMs, cost)
+  } catch (err) {
+    reportStrictRateLimitBackendError(bucketKey, err)
+    throw err
+  }
+}
+
+function reportStrictRateLimitBackendError(bucketKey: string, err: unknown): void {
+  rateLimitBackendErrorsTotal.inc()
+  const hashedKey = createHash('sha256').update(boundedBucketKey(bucketKey)).digest('hex')
+  const suppressed = dbErrorLogThrottle.admit(hashedKey)
+  if (suppressed === undefined) return
+
+  const errorName = err instanceof Error ? 'Error' : 'UnknownError'
+  const errorCode =
+    err &&
+    typeof err === 'object' &&
+    'code' in err &&
+    typeof err.code === 'string' &&
+    /^[0-9A-Z]{5}$/.test(err.code)
+      ? err.code
+      : undefined
+  rootLogger.warn(
+    { event: 'rate_limit_db_error', hashedKey, errorName, errorCode, suppressed },
+    'strict rate limiter DB error, backend unavailable'
+  )
+}
+
+async function incrementFixedWindowWithQuery(
+  query: RateLimitQuery,
+  bucketKey: string,
+  maxPerMinute: number,
+  nowMs: number,
+  cost: number
+): Promise<RateLimitCheck> {
+  if (!Number.isSafeInteger(maxPerMinute) || maxPerMinute < 1) {
+    throw new Error('rate limit must be a positive safe integer')
+  }
+  const windowStartMs = currentWindowStartMs(nowMs)
+  const resetMs = windowStartMs + WINDOW_MS
+  // Callers that build keys from client input without calling the middleware
+  // get the same bound; an already bounded key is returned unchanged.
+  const storedKey = boundedBucketKey(bucketKey)
+  const result = await query(
+    `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, count)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (bucket_key, window_start_ms) DO UPDATE
+       SET count = rate_limit_buckets.count + EXCLUDED.count
+     RETURNING count`,
+    [storedKey, windowStartMs, cost]
+  )
   const rows = result && Array.isArray(result.rows) ? result.rows : []
   const row = (rows[0] ?? null) as { count: number | string } | null
-  if (!row) {
-    return {
-      allowed: true,
-      remaining: maxPerMinute,
-      resetMs,
-      windowStartMs,
-      count: 0,
-      backendAvailable: false,
-    }
-  }
+  if (!row) throw new Error('rate limit store returned no admission state')
   const count = Number(row.count)
   const allowed = count <= maxPerMinute
   const remaining = Math.max(0, maxPerMinute - count)
@@ -142,6 +233,8 @@ export type RateLimitConcurrencyLease = {
 export type RateLimitConcurrencyLeaseOptions = {
   /** Test/integration seam; production callers use the dedicated pool client. */
   client?: PoolClient
+  /** Finite credential work must not pin a pool session after its final lease. */
+  releaseIdleClient?: boolean
 }
 
 let concurrencyClient: PoolClient | null = null
@@ -190,6 +283,10 @@ function advisoryKey(value: string): AdvisoryLockKey {
   return { high: digest.readInt32BE(0), low: digest.readInt32BE(4) }
 }
 
+// The advisory-lock client stays on the core pool: advisory locks write no WAL,
+// so synchronous_commit=off buys nothing, and this client is held for the life
+// of the process, which would take one of the limiter pool's few connections
+// permanently.
 async function getConcurrencyClient(): Promise<PoolClient> {
   if (concurrencyClient) return concurrencyClient
   if (!concurrencyClientPromise) {
@@ -309,13 +406,15 @@ export async function acquireRateLimitConcurrencyLease(
         }
         if (!selected) {
           const unlocked = await unlockSlots(client, acquired)
-          if (!unlocked) await invalidateDedicatedConcurrencyClient(client)
+          if (!unlocked || (options.releaseIdleClient && heldSlotsFor(client).size === 0))
+            await invalidateDedicatedConcurrencyClient(client)
           return { allowed: false, backendAvailable: true, release: async () => undefined }
         }
       }
     } catch (error) {
       const unlocked = await unlockSlots(client, acquired)
-      if (!unlocked) await invalidateDedicatedConcurrencyClient(client)
+      if (!unlocked || (options.releaseIdleClient && heldSlotsFor(client).size === 0))
+        await invalidateDedicatedConcurrencyClient(client)
       rootLogger.warn(
         {
           event: 'rate_limit_concurrency_db_error',
@@ -335,7 +434,8 @@ export async function acquireRateLimitConcurrencyLease(
         released = true
         await serializeConcurrencyOperation(async () => {
           const unlocked = await unlockSlots(client, acquired)
-          if (!unlocked) await invalidateDedicatedConcurrencyClient(client)
+          if (!unlocked || (options.releaseIdleClient && heldSlotsFor(client).size === 0))
+            await invalidateDedicatedConcurrencyClient(client)
         })
       },
     }
@@ -348,9 +448,11 @@ export async function acquireRateLimitConcurrencyLease(
  */
 export async function cleanupExpiredBuckets(nowMs = Date.now()): Promise<number> {
   const cutoff = nowMs - 5 * 60_000
-  const result = await pool.query(`DELETE FROM rate_limit_buckets WHERE window_start_ms < $1`, [
-    cutoff,
-  ])
+  const result = await rateLimitPool.query(
+    `DELETE FROM rate_limit_buckets WHERE window_start_ms < $1`,
+    [cutoff]
+  )
+  await cleanupPasswordIdentifierState()
   return result.rowCount ?? 0
 }
 

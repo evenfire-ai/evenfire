@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
+import { DataTable, RowActionMenu } from '@clerum/frontend-components'
 import { AuthGate } from '@components/AuthGate'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
@@ -10,11 +11,11 @@ import { DashboardLayout } from '@components/DashboardLayout'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { IconUsers } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
-import { IconTrash } from '@components/icons'
 import { Button, CheckboxField, Field, TextInput } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { createMemberFromControlAdmin, getAdminTeams, inviteAdminTeamMember } from '@lib/api'
 import type { TeamRole } from '@lib/api'
+import { describeRetiredMemberInvitationError } from '@lib/invitationError'
 import { permissionsForTeamRole, setDeletePermission, setInvitePermission } from '@lib/teamRoles'
 
 const STEPS = ['Member', 'Team'] as const
@@ -33,6 +34,8 @@ const STEP_DETAILS = [
 ] as const
 
 function formatCreateMemberError(error: unknown): string {
+  const retiredMessage = describeRetiredMemberInvitationError(error)
+  if (retiredMessage) return retiredMessage
   const message = error instanceof Error ? error.message : 'Failed to create member'
   if (message.includes('A member with this email')) {
     return 'A member with this email already exists. Open the existing member and add them to more teams instead.'
@@ -280,7 +283,7 @@ export default function CreateMemberPage() {
                       {selectedTeams.length > 0 ? (
                         <div className="cu-permission-selection">
                           <div className="cu-permission-selection__table cu-table-wrap">
-                            <table className="cu-table">
+                            <DataTable className="eft-table cu-table">
                               <thead>
                                 <tr>
                                   <th>Team</th>
@@ -329,25 +332,29 @@ export default function CreateMemberPage() {
                                         />
                                       </td>
                                       <td>
-                                        <button
-                                          type="button"
-                                          className="cu-btn cu-btn--icon cu-btn--danger-icon"
-                                          onClick={() =>
-                                            updateSelectedTeams(
-                                              selectedTeamIds.filter(teamId => teamId !== team.id)
-                                            )
-                                          }
-                                          disabled={saving}
-                                          aria-label={`Remove ${team.name}`}
-                                        >
-                                          <IconTrash width={16} height={16} />
-                                        </button>
+                                        <RowActionMenu
+                                          ariaLabel={`Actions for ${team.name}`}
+                                          actions={[
+                                            {
+                                              key: 'remove',
+                                              label: 'Remove',
+                                              danger: true,
+                                              disabled: saving,
+                                              onSelect: () =>
+                                                updateSelectedTeams(
+                                                  selectedTeamIds.filter(
+                                                    teamId => teamId !== team.id
+                                                  )
+                                                ),
+                                            },
+                                          ]}
+                                        />
                                       </td>
                                     </tr>
                                   )
                                 })}
                               </tbody>
-                            </table>
+                            </DataTable>
                           </div>
                         </div>
                       ) : (

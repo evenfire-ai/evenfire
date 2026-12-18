@@ -1,15 +1,123 @@
-import { Pool, type PoolClient } from 'pg'
+import { type Client, Pool, type PoolClient } from 'pg'
 import {
   type BoundedPoolBudget,
   type PoolConstructor,
   createBoundedPgPoolForConnection,
 } from './boundedPgPool.js'
 import { config } from './config.js'
+import { SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG } from './data/llmCatalogLegacySeeds.js'
 import {
+  COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+  applyCommunicationChannelThreadParticipation,
+} from './migrations/communicationChannelThreadParticipation.js'
+import {
+  DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+  applyDeliveryClaimedMedium,
+} from './migrations/deliveryClaimedMedium.js'
+import {
+  EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+  applyExternalChannelRememberedSenders,
+} from './migrations/externalChannelRememberedSenders.js'
+import {
+  GOVERNED_TRACE_RETENTION_MIGRATION,
+  applyGovernedTraceRetention,
+} from './migrations/governedTraceRetention.js'
+import {
+  GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+  applyGovernedTraceRetentionHardening,
+} from './migrations/governedTraceRetentionHardening.js'
+import { migrationSessionBoundsSql } from './migrations/migrationExecutionPolicy.js'
+import {
+  EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+  LAST_DEV_MIGRATION_VERSION,
+  applyPendingPr1Migrations,
+} from './migrations/migrationRunner.js'
+import {
+  NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+  applyNotificationChannelFallbackDefaultOff,
+} from './migrations/notificationChannelFallbackDefaultOff.js'
+import {
+  NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  applyNotificationPreferredMediumAllowsTeams,
+} from './migrations/notificationPreferredMediumAllowsTeams.js'
+import {
+  WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+  applyWorkflowApprovalLinkCodeUnique,
+} from './migrations/workflowApprovalLinkCodeUnique.js'
+import { rootLogger } from './observability/logger.js'
+import {
+  OIDC_DESKTOP_SIGN_IN_MIGRATION,
+  applyOidcDesktopSignInSchema,
+} from './oidc/desktopSignInSchema.js'
+import { OIDC_MEMBER_LINK_MIGRATION, applyOidcMemberLinkSchema } from './oidc/memberLinkSchema.js'
+import {
+  applyOidcProtocolAttemptBrowserBindingSchema,
+  applyOidcProtocolAttemptExpiryIndexMigration,
+  applyOidcProtocolAttemptSchema,
+} from './oidc/protocolAttemptStore.js'
+import { applyPr2ReadinessEvidenceSchema } from './services/access/pr2ReadinessEvidenceSchema.js'
+import {
+  applyUserAccessFoundationSchema,
+  backfillLegacyPasswordSecurityEpochs,
+} from './services/access/userAccessFoundationSchema.js'
+import { applyAdminSubscriptionRateLimitNamespace } from './services/adminSubscriptionRateLimitMigration.js'
+import {
+  applyPasswordAdmissionSchema,
+  applyPasswordEvaluationRetentionSchema,
+  applyPasswordSuccessAdmissionSchema,
+  assertPasswordAdmissionRolloutReady,
+  passwordVerificationOwnerCount,
+  preparePasswordAdmissionRolloutFence,
+} from './services/auth/passwordAdmissionSchema.js'
+import { applyPasswordWorkOwnershipSchema } from './services/auth/passwordWorkOwnershipSchema.js'
+import { applyCodexCatalogModelsSchema } from './services/codexSubscriptionCatalog.js'
+import {
+  applyCodexChatgptAccountIdSchema,
+  applyCodexGrantDefaultModelSchema,
+  applyCodexMultiConnectionSchema,
+  applyCodexReusableConnectionKeySchema,
+  applyCodexSubscriptionConnectionSchema,
+} from './services/codexSubscriptionConnection.js'
+import { applyCodexSubscriptionOAuthStateSchema } from './services/codexSubscriptionOAuthState.js'
+import {
+  applyEntityChangeCheckpointSchema,
+  applyEntityChangeDefinerSearchPathSchema,
+  applyEntityChangeSchema,
+} from './services/entityChangeSchema.js'
+import {
+  applyGfsUploadAuthorityBindingSchema,
   applyGfsUploadCleanupSchema,
   applyGfsUploadFinalizingSchema,
   applyGfsUploadSessionSchema,
 } from './services/gfsUploadSchema.js'
+import {
+  applyGfsAuthzControlAdminsSchema,
+  applyGfsAuthzGrantsSchema,
+  applyGfsAuthzOperatorLinksSchema,
+  applyGfsAuthzSharesSchema,
+  applyGfsAuthzTeamMembersSchema,
+  applyGfsWatchSessionUsersSchema,
+} from './services/gfsWatch/authzChangedSchema.js'
+import { applyGfsResourceChangedSchema } from './services/gfsWatch/resourceChangedSchema.js'
+import {
+  applyGrokCatalogModelsSchema,
+  applyGrokSubscriptionConnectionSchema,
+  applyGrokSubscriptionOAuthStateSchema,
+  applyGrokSubscriptionTerminalConnectionKeySchema,
+  applyLlmProviderAttemptsGrokBrokerSchema,
+} from './services/grokSubscriptionSchema.js'
+import {
+  applyLlmCatalogPruneColumnsSchema,
+  applyLlmCatalogPruneStateSchema,
+} from './services/llmCatalogPruneStateSchema.js'
+import {
+  applyLlmProviderAttemptConnectionIdSchema,
+  applyLlmProviderAttemptConnectionIntegritySchema,
+  applyLlmProviderAttemptSchema,
+  applyLlmProviderAttemptSdkLinkOnDeleteSetNullSchema,
+  applyLlmProviderAttemptSdkLinkSchema,
+  applyLlmProviderAttemptTicketSchema,
+} from './services/llmProviderAttemptStore.js'
 import { applyMemberRegistrationCredentialsSchema } from './services/memberRegistrationCredentialsSchema.js'
 import {
   addPluginWorkloadSdkAttemptLedgerColumns,
@@ -31,6 +139,10 @@ import {
   repairPluginWorkloadSdkLegacyGrantPolicies,
 } from './services/pluginWorkloadSdkSchema.js'
 import { applyRegistryConnectionSchema } from './services/registryConnectionSchema.js'
+import {
+  SESSION_CATALOG_MIGRATION,
+  applySessionCatalogSchema,
+} from './services/sessionCatalog/sessionCatalogSchema.js'
 
 export type DbClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number | null }>
@@ -50,8 +162,31 @@ export type DbTransactionClient = DbClient & {
   readonly [dbTransactionClientBrand]: 'transaction'
 }
 
+export type DbTransactionOptions = {
+  signal?: AbortSignal
+  onDatabaseFailure?: (error: unknown) => unknown
+  /** Called only after PostgreSQL acknowledges COMMIT. Must be synchronous and non-throwing. */
+  onCommitAcknowledged?: () => void
+  /** Called when COMMIT was sent but PostgreSQL did not acknowledge its outcome. */
+  onCommitOutcomeUnknown?: () => void
+}
+
+const UNKNOWN_COMMIT_OUTCOME_SQLSTATES = new Set(['08007', '40003'])
+
+function isDefinitivePostgresCommitErrorResponse(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const response = error as { name?: unknown; code?: unknown; severity?: unknown }
+  return (
+    response.name === 'error' &&
+    typeof response.code === 'string' &&
+    /^[0-9A-Z]{5}$/.test(response.code) &&
+    response.severity === 'ERROR' &&
+    !UNKNOWN_COMMIT_OUTCOME_SQLSTATES.has(response.code)
+  )
+}
+
 type DbSessionClient = DbClient & {
-  release: () => void
+  release: (destroy?: boolean | Error) => void
 }
 
 type DbConnector = {
@@ -59,12 +194,16 @@ type DbConnector = {
 }
 
 const INIT_DB_LOCK_KEY_SQL = "hashtext('control-api-init-db-v1')::bigint"
+const migrationLogger = rootLogger.child({ module: 'database-migration' })
+const PASSWORD_SUCCESS_ADMISSION_MIGRATION = '0130_password_login_success_admission'
 
 type DbMigration = {
   version: string
   // Equivalent names used before a branch merge renumbered the same migration body.
   legacyVersions?: readonly string[]
   apply: (db: DbClient) => Promise<void>
+  // Extra attempts when the transaction loses a lock wait (runner versions only).
+  lockRetries?: number
 }
 
 export type { BoundedPoolBudget, PoolConstructor } from './boundedPgPool.js'
@@ -97,11 +236,34 @@ const DEFAULT_CORE_POOL_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_CORE_POOL_CONNECTION_TIMEOUT_MS = 2_000
 const DEFAULT_CORE_POOL_STATEMENT_TIMEOUT_MS = 15_000
 
+// The Postgres rate limiter (`rate_limit_buckets` upserts and their prune) has
+// its own pool so a saturated core pool (session auth, SSE LISTEN clients,
+// polling) cannot starve it, and a limiter burst cannot take connections from
+// the rest of the service. synchronous_commit=off: the rows are 60 s counters
+// that the pruner deletes anyway, so losing the last ~200 ms of increments on
+// a Postgres crash is acceptable, and the commit no longer waits on WAL flush
+// while holding the hot bucket row lock.
+const MAX_RATE_LIMIT_POOL_MAX = 16
+const DEFAULT_RATE_LIMIT_POOL_MAX = 6
+const DEFAULT_RATE_LIMIT_POOL_IDLE_TIMEOUT_MS = 30_000
+const DEFAULT_RATE_LIMIT_POOL_CONNECTION_TIMEOUT_MS = 5_000
+const DEFAULT_RATE_LIMIT_POOL_STATEMENT_TIMEOUT_MS = 3_000
+export const RATE_LIMIT_POOL_SESSION_OPTIONS = '-c synchronous_commit=off'
+
+/**
+ * Unset, empty or whitespace-only means the default, as in config.ts. A set
+ * value outside `[min, max]`, or one that is not canonical decimal integer
+ * text, stops startup instead of silently becoming the default. Number() alone
+ * would also read '6.0', '0x6', '6e0' and ' 6' as 6.
+ */
 function boundedEnvInteger(name: string, fallback: number, min: number, max: number): number {
   const raw = process.env[name]
-  if (!raw) return fallback
+  if (raw === undefined || raw.trim() === '') return fallback
   const value = Number(raw)
-  return Number.isInteger(value) && value >= min && value <= max ? value : fallback
+  if (!/^(0|[1-9]\d*)$/.test(raw) || value < min || value > max) {
+    throw new Error(`${name} must be an integer in [${min}, ${max}], got ${JSON.stringify(raw)}`)
+  }
+  return value
 }
 
 export function createBoundedPgPool(
@@ -142,9 +304,45 @@ export function createCorePool(PoolClass: PoolConstructor = Pool): Pool {
 export const pool = createCorePool()
 export const corePool = pool
 
+export function rateLimitPoolBudget(): BoundedPoolBudget {
+  return {
+    max: boundedEnvInteger(
+      'RATE_LIMIT_POOL_MAX',
+      DEFAULT_RATE_LIMIT_POOL_MAX,
+      MIN_POOL_MAX,
+      MAX_RATE_LIMIT_POOL_MAX
+    ),
+    idleTimeoutMillis: DEFAULT_RATE_LIMIT_POOL_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: boundedEnvInteger(
+      'RATE_LIMIT_POOL_CONNECTION_TIMEOUT_MS',
+      DEFAULT_RATE_LIMIT_POOL_CONNECTION_TIMEOUT_MS,
+      MIN_CONNECTION_TIMEOUT_MS,
+      MAX_CONNECTION_TIMEOUT_MS
+    ),
+    statementTimeoutMillis: boundedEnvInteger(
+      'RATE_LIMIT_POOL_STATEMENT_TIMEOUT_MS',
+      DEFAULT_RATE_LIMIT_POOL_STATEMENT_TIMEOUT_MS,
+      MIN_STATEMENT_TIMEOUT_MS,
+      MAX_STATEMENT_TIMEOUT_MS
+    ),
+  }
+}
+
+export function createRateLimitPool(PoolClass: PoolConstructor = Pool): Pool {
+  return createBoundedPgPoolForConnection(
+    config.pgConnectionString,
+    rateLimitPoolBudget(),
+    PoolClass,
+    RATE_LIMIT_POOL_SESSION_OPTIONS
+  )
+}
+
+export const rateLimitPool = createRateLimitPool()
+
 async function applyBaselineSchema(db: DbClient): Promise<void> {
   // Baseline includes additive Phase 0 workflow-trigger tables for fresh
-  // clusters. Existing clusters receive the same tables through migration 0016;
+  // clusters. Existing clusters receive the same tables through migration
+  // 0016_workflow_trigger_shared_foundation;
   // that migration also remains responsible for backfill and preflight checks.
   await db.query(`
     CREATE EXTENSION IF NOT EXISTS "pgcrypto";
@@ -1296,7 +1494,7 @@ async function alignWorkflowRunsAuditRecipeIndex(db: DbClient): Promise<void> {
  * Drop the `trigger_grants_audit.operator_user_id_fkey` foreign key on
  * clusters that bootstrapped before commit 68c81bea.
  *
- * Context: the baseline migration (0001) originally declared this FK as
+ * Context: the baseline migration (0001_control_api_baseline) originally declared this FK as
  * `REFERENCES users(id)`. Commit 68c81bea edited the baseline body in place
  * to add an `ALTER TABLE … DROP CONSTRAINT IF EXISTS …` — but baseline was
  * already recorded in `schema_migrations` on every long-lived cluster, so
@@ -1685,6 +1883,30 @@ async function applyWorkflowRunRetentionColumnsMigration(db: DbClient): Promise<
      WHERE ttl_seconds_after_finished IS NULL;
     ALTER TABLE workflow_schedules
       ALTER COLUMN ttl_seconds_after_finished SET NOT NULL;
+  `)
+}
+
+/**
+ * Mirror of `spec.triggers.schedule.concurrencyPolicy` (and the legacy
+ * `spec.scheduling.concurrencyPolicy`), written by the WRC schedule sync and
+ * enforced by the control-api schedule worker. The default matches the CRD
+ * default (`Forbid`). The CHECK is part of the column definition, so
+ * `ADD COLUMN IF NOT EXISTS` skips the column and its constraint together on a
+ * re-run; the body is idempotent.
+ */
+async function applyWorkflowScheduleConcurrencyPolicyMigration(db: DbClient): Promise<void> {
+  await db.query(`
+    -- The schedule worker takes FOR UPDATE row locks on workflow_schedules every
+    -- sweep and the ALTER needs ACCESS EXCLUSIVE: bound the wait so a stuck
+    -- holder fails the migration Job loudly instead of hanging it (same 60s
+    -- budget and rationale as the plugin workload SDK reconciliation migration).
+    SET LOCAL lock_timeout = '60s';
+    ALTER TABLE workflow_schedules
+      ADD COLUMN IF NOT EXISTS concurrency_policy TEXT NOT NULL DEFAULT 'Forbid'
+        CONSTRAINT workflow_schedules_concurrency_policy_check
+        CHECK (concurrency_policy IN ('Forbid', 'Replace', 'Allow'));
+    -- Pending migrations share one transaction: do not leak the timeout.
+    SET LOCAL lock_timeout = '0';
   `)
 }
 
@@ -3016,10 +3238,512 @@ async function applyControlAdminSessionVersionDefaultSchema(db: DbClient): Promi
   `)
 }
 
-// Exported (read-only) so the migration-order invariant test can assert the
-// array is monotonic by version-string. Applied strictly in array order and
-// tracked by full version-string in `schema_migrations`, so a non-monotonic
-// array is a latent footgun — the test guards it going forward.
+async function applyWorkflowAuthorityBindingsSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS workflow_authority_bindings (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      binding_kind TEXT NOT NULL CHECK (binding_kind IN (
+        'trigger', 'approval_decision', 'approval_consume', 'run_management',
+        'artifact_delete'
+      )),
+      entity_type TEXT NOT NULL CHECK (entity_type IN (
+        'workflow_trigger', 'workflow_run', 'workflow_approval', 'workflow_artifact'
+      )),
+      entity_id TEXT NOT NULL CHECK (
+        NULLIF(BTRIM(entity_id), '') IS NOT NULL AND char_length(entity_id) <= 1024
+      ),
+      binding_version SMALLINT NOT NULL CHECK (binding_version = 2),
+      binding_hash TEXT NOT NULL CHECK (binding_hash ~ '^[0-9a-f]{64}$'),
+      parent_binding_id UUID NULL REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT,
+      transition_id TEXT NULL CHECK (
+        transition_id IS NULL OR transition_id = 'workflow.approval.decide->workflow.approval.consume'
+      ),
+      user_id UUID NOT NULL,
+      session_id UUID NOT NULL,
+      session_version INTEGER NOT NULL CHECK (session_version >= 1),
+      delegation_jti UUID NOT NULL,
+      operation_id TEXT NOT NULL,
+      resource JSONB NOT NULL CHECK (jsonb_typeof(resource) = 'object'),
+      target JSONB NULL CHECK (target IS NULL OR jsonb_typeof(target) = 'object'),
+      target_hash TEXT NOT NULL,
+      access_path_id TEXT NOT NULL,
+      authorization_revision TEXT NOT NULL,
+      path_kind TEXT NOT NULL CHECK (path_kind IN ('direct', 'team')),
+      effective_team_id UUID NULL,
+      behavior_binding_hash TEXT NOT NULL,
+      source_issued_at TIMESTAMPTZ NOT NULL,
+      source_expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (source_expires_at > source_issued_at),
+      CHECK (
+        (path_kind = 'direct' AND effective_team_id IS NULL)
+        OR (path_kind = 'team' AND effective_team_id IS NOT NULL)
+      ),
+      CHECK (
+        (parent_binding_id IS NULL AND transition_id IS NULL)
+        OR (
+          parent_binding_id IS NOT NULL
+          AND transition_id = 'workflow.approval.decide->workflow.approval.consume'
+          AND binding_kind = 'approval_consume'
+          AND entity_type = 'workflow_approval'
+          AND operation_id = 'workflow.approval.consume'
+        )
+      ),
+      UNIQUE (binding_kind, entity_type, entity_id, binding_hash)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS workflow_authority_bindings_delegation_kind_unique
+      ON workflow_authority_bindings (delegation_jti, binding_kind);
+    CREATE INDEX IF NOT EXISTS workflow_authority_bindings_entity
+      ON workflow_authority_bindings (entity_type, entity_id, created_at DESC);
+
+    CREATE OR REPLACE FUNCTION enforce_workflow_authority_binding_parent()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      parent_kind TEXT;
+      parent_entity_type TEXT;
+      parent_entity_id TEXT;
+      parent_operation TEXT;
+    BEGIN
+      IF NEW.parent_binding_id IS NULL THEN
+        RETURN NEW;
+      END IF;
+      SELECT binding_kind, entity_type, entity_id, operation_id
+        INTO parent_kind, parent_entity_type, parent_entity_id, parent_operation
+        FROM workflow_authority_bindings
+       WHERE id = NEW.parent_binding_id;
+      IF parent_kind IS DISTINCT FROM 'approval_decision'
+         OR parent_entity_type IS DISTINCT FROM 'workflow_approval'
+         OR parent_entity_id IS DISTINCT FROM NEW.entity_id
+         OR parent_operation IS DISTINCT FROM 'workflow.approval.decide' THEN
+        RAISE EXCEPTION 'invalid workflow authority transition parent'
+          USING ERRCODE = '23514';
+      END IF;
+      RETURN NEW;
+    END $$;
+    DROP TRIGGER IF EXISTS workflow_authority_binding_parent_guard
+      ON workflow_authority_bindings;
+    CREATE TRIGGER workflow_authority_binding_parent_guard
+      BEFORE INSERT OR UPDATE OF parent_binding_id, transition_id, binding_kind,
+        entity_type, entity_id, operation_id
+      ON workflow_authority_bindings
+      FOR EACH ROW EXECUTE FUNCTION enforce_workflow_authority_binding_parent();
+
+    -- Readers already use these two tables, so each column is added without a
+    -- default (metadata only) and its foreign key NOT VALID (no scan). The
+    -- runner validates the keys after this transaction commits
+    -- (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
+    ALTER TABLE workflow_runs
+      ADD COLUMN IF NOT EXISTS initiating_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS trigger_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS decision_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS consume_authority_binding_id UUID NULL;
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_runs_initiating_authority_binding_id_fkey'
+           AND conrelid = 'workflow_runs'::regclass
+      ) THEN
+        ALTER TABLE workflow_runs
+          ADD CONSTRAINT workflow_runs_initiating_authority_binding_id_fkey
+          FOREIGN KEY (initiating_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_trigger_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_trigger_authority_binding_id_fkey
+          FOREIGN KEY (trigger_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_decision_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_decision_authority_binding_id_fkey
+          FOREIGN KEY (decision_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_consume_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_consume_authority_binding_id_fkey
+          FOREIGN KEY (consume_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+    END $$;
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'workflow_recipes_runtime') THEN
+        GRANT SELECT ON TABLE workflow_authority_bindings TO workflow_recipes_runtime;
+        GRANT SELECT (initiating_authority_binding_id) ON TABLE workflow_runs
+          TO workflow_recipes_runtime;
+      END IF;
+    END $$;
+  `)
+}
+
+async function applyPr2RuntimePrivilegesSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'control_api_runtime') THEN
+        GRANT SELECT, INSERT ON TABLE workflow_authority_bindings TO control_api_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE pr2_readiness_activations TO control_api_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE pr2_readiness_evidence TO control_api_runtime;
+      END IF;
+    END $$;
+  `)
+}
+
+// The CHECK is added NOT VALID (no scan under ACCESS EXCLUSIVE); the runner
+// validates it after this transaction commits (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
+async function applyWorkflowRunFailureReasonSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE workflow_runs
+      ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL;
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_failure_reason_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_failure_reason_check CHECK (
+        failure_reason IS NULL OR failure_reason IN (
+          'workflow_authority_denied',
+          'workflow_authority_not_found',
+          'workflow_authority_access_path_stale',
+          'workflow_authority_invalid_binding'
+        )
+      ) NOT VALID;
+  `)
+}
+
+// Both CHECKs are added NOT VALID and validated after this transaction commits
+// (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS). The phase indexes that admit
+// AuthorizationPaused are built online, after the commit, as idx_wr_phase_v2
+// and idx_wr_owner_v2, which replace idx_wr_phase and idx_wr_owner
+// (PR2_ONLINE_INDEX_PLAN).
+async function applyWorkflowRunAuthorizationPauseSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_phase_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_phase_check CHECK (
+        phase IN ('Pending', 'Running', 'AuthorizationPaused', 'Succeeded', 'Failed', 'Canceled')
+      ) NOT VALID;
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_failure_reason_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_failure_reason_check CHECK (
+        failure_reason IS NULL OR failure_reason IN (
+          'workflow_authority_denied',
+          'workflow_authority_not_found',
+          'workflow_authority_access_path_stale',
+          'workflow_authority_invalid_binding',
+          'workflow_authority_unavailable'
+        )
+      ) NOT VALID;
+  `)
+}
+
+async function applyMcpSecretRollbackPermitSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS mcp_secret_rollback_permits (
+      session_hash BYTEA NOT NULL CHECK (octet_length(session_hash) = 32),
+      namespace TEXT NOT NULL,
+      name TEXT NOT NULL,
+      uid TEXT NOT NULL,
+      resource_version TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp(),
+      claim_token UUID,
+      claim_expires_at TIMESTAMPTZ,
+      PRIMARY KEY (session_hash, namespace, name),
+      CHECK (expires_at > created_at),
+      CHECK (expires_at <= created_at + INTERVAL '120 seconds'),
+      CHECK ((claim_token IS NULL) = (claim_expires_at IS NULL)),
+      CHECK (claim_expires_at IS NULL OR claim_expires_at <= expires_at)
+    );
+
+    CREATE INDEX IF NOT EXISTS mcp_secret_rollback_permits_expires_at_idx
+      ON mcp_secret_rollback_permits (expires_at);
+
+    REVOKE ALL ON TABLE mcp_secret_rollback_permits FROM PUBLIC;
+    GRANT SELECT, INSERT, UPDATE, DELETE
+      ON TABLE mcp_secret_rollback_permits TO control_api_runtime;
+    REVOKE TRUNCATE, REFERENCES, TRIGGER
+      ON TABLE mcp_secret_rollback_permits FROM control_api_runtime;
+  `)
+}
+
+// A control-admin invitation that, when accepted, hands the inviter's access to
+// the invitee and retires the inviter (completeControlAdminInvitation). The
+// column is additive and defaults false. 0118 refuses acceptance of a true row
+// unless the current pod opts in, so an N-1 pod cannot turn the hand-over
+// into a plain invite.
+async function applyControlAdminInvitationReplaceInviterSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE control_admin_invitations
+      ADD COLUMN IF NOT EXISTS replace_inviter BOOLEAN NOT NULL DEFAULT false;
+  `)
+}
+
+// N-1 pods accept an invitation without reading replace_inviter. Without this
+// guard that acceptance commits, the departing admin stays active, and the
+// invitation cannot be replayed. Current pods set the transaction-local GUC
+// before the status update; any other updater fails and leaves the row pending.
+async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise<void> {
+  await db.query(`
+    CREATE OR REPLACE FUNCTION control_admin_invitation_replace_inviter_accept_guard()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      IF NEW.replace_inviter
+         AND NEW.status = 'accepted'
+         AND OLD.status IS DISTINCT FROM 'accepted'
+         AND current_setting('evenfire.replace_inviter_handover', true) IS DISTINCT FROM 'on'
+      THEN
+        RAISE EXCEPTION 'replace_inviter_requires_current_control_api'
+          USING ERRCODE = '23514';
+      END IF;
+      RETURN NEW;
+    END;
+    $$;
+
+    DROP TRIGGER IF EXISTS control_admin_invitations_replace_inviter_accept_guard
+      ON control_admin_invitations;
+    CREATE TRIGGER control_admin_invitations_replace_inviter_accept_guard
+      BEFORE UPDATE ON control_admin_invitations
+      FOR EACH ROW
+      EXECUTE FUNCTION control_admin_invitation_replace_inviter_accept_guard();
+  `)
+}
+
+/**
+ * 0163: External channel identities (Slack email identity).
+ *
+ * - `external_channel_identities` maps one provider key (medium, Slack team or
+ *   Teams tenant, provider account) to exactly one user while active. `origin`
+ *   records how the link was made; `disabled_reason` is set exactly when
+ *   `disabled_at` is. `user_id` has no foreign key, as
+ *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
+ *   disabled identity stays as history. The runtime role cannot delete an
+ *   identity; a link ends by disabling its row.
+ * - `external_channel_unmatched_senders` records senders the email lookup did
+ *   not match, or whose Slack team is not the bot's, per External channel ref
+ *   and provider key. It stores no email address. 0165 adds what the lookup
+ *   found.
+ * - `workflow_approval_medium_accounts.projected` marks account rows the email
+ *   link projects; code-confirmed rows keep the default `false`.
+ * - The active-account unique index excludes Slack; Slack gets its own unique
+ *   index that adds the channel ref, so one Slack account has one active row
+ *   per conversation and External channel.
+ * - `users_lower_email_idx` serves the case-insensitive email match.
+ *
+ * Backfill, Slack only (Teams rows are not read):
+ * 1. Earlier unlinks: for each Slack key that had disabled rows and no active
+ *    row before this migration, one disabled identity per user of those rows,
+ *    `retire` when that user is not active or no longer exists, else
+ *    `user_unlink`. Rows with no workspace form no key. It runs before step 2,
+ *    so a key whose only active row step 2 disables gets none.
+ * 2. Active Slack rows with no channel ref or no workspace cannot authorize;
+ *    they are disabled and any preferred pointer to them is cleared.
+ * 3. A Slack key with active rows of two users aborts the migration with the
+ *    number of such keys and no ids. The operator unlinks one and redeploys.
+ * 4. One active identity per Slack key with active rows, `origin = 'code'`.
+ *
+ * Every statement runs in the runner's one transaction with the receipt, so a
+ * committed identity table means the backfill committed with it. A rerun
+ * (receipt deleted) finds the table and re-applies only the idempotent DDL and
+ * grants: rerunning step 1 would count the rows step 2 disabled as earlier
+ * unlinks.
+ */
+async function applyExternalChannelIdentitiesSchema(db: DbClient): Promise<void> {
+  const existing = await db.query(
+    `SELECT to_regclass('public.external_channel_identities') IS NOT NULL AS present`
+  )
+  const backfilled = (existing.rows[0] as { present: boolean } | undefined)?.present === true
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS external_channel_identities (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL,
+      medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
+      provider_scope_id TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('email', 'code')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      disabled_at TIMESTAMPTZ NULL,
+      disabled_reason TEXT NULL
+        CHECK (disabled_reason IN ('user_unlink', 'admin_removal', 'retire')),
+      CONSTRAINT external_channel_identities_disabled_reason_state
+        CHECK ((disabled_at IS NULL) = (disabled_reason IS NULL))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_eci_active_provider_key
+      ON external_channel_identities (medium, provider_scope_id, provider_account_id)
+      WHERE disabled_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS external_channel_unmatched_senders (
+      communication_channel_ref TEXT NOT NULL,
+      medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
+      provider_scope_id TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      attempt_count INTEGER NOT NULL CHECK (attempt_count > 0),
+      first_seen_at TIMESTAMPTZ NOT NULL,
+      last_seen_at TIMESTAMPTZ NOT NULL,
+      looked_up_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (communication_channel_ref, medium, provider_scope_id, provider_account_id)
+    );
+
+    ALTER TABLE workflow_approval_medium_accounts
+      ADD COLUMN IF NOT EXISTS projected BOOLEAN NOT NULL DEFAULT false;
+
+    DROP INDEX IF EXISTS idx_wama_active_provider_identity;
+    CREATE UNIQUE INDEX idx_wama_active_provider_identity
+      ON workflow_approval_medium_accounts (
+        medium,
+        provider_user_id,
+        COALESCE(provider_workspace_id, ''),
+        COALESCE(provider_channel_id, '')
+      )
+      WHERE disabled_at IS NULL AND medium <> 'slack';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wama_active_provider_channel_identity
+      ON workflow_approval_medium_accounts (
+        medium,
+        provider_user_id,
+        COALESCE(provider_workspace_id, ''),
+        COALESCE(provider_channel_id, ''),
+        COALESCE(communication_channel_ref, '')
+      )
+      WHERE disabled_at IS NULL AND medium = 'slack';
+
+    CREATE INDEX IF NOT EXISTS users_lower_email_idx ON users (lower(email));
+
+    REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM PUBLIC;
+    REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM trace_maintenance_runtime, workflow_recipes_runtime;
+    GRANT SELECT, INSERT, UPDATE ON TABLE external_channel_identities TO control_api_runtime;
+    GRANT SELECT, INSERT, UPDATE, DELETE
+      ON TABLE external_channel_unmatched_senders
+      TO control_api_runtime;
+    REVOKE DELETE ON TABLE external_channel_identities FROM control_api_runtime;
+    REVOKE TRUNCATE, REFERENCES, TRIGGER
+      ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM control_api_runtime;
+  `)
+
+  if (backfilled) return
+
+  // Step 1, read before step 2's disables.
+  await db.query(`
+    WITH slack_rows AS (
+      SELECT user_id, provider_workspace_id, provider_user_id, created_at, disabled_at
+        FROM workflow_approval_medium_accounts
+       WHERE medium = 'slack'
+         AND provider_workspace_id IS NOT NULL
+    ),
+    unlinked_keys AS (
+      SELECT provider_workspace_id, provider_user_id
+        FROM slack_rows
+       GROUP BY provider_workspace_id, provider_user_id
+      HAVING bool_and(disabled_at IS NOT NULL)
+    ),
+    unlinked_users AS (
+      SELECT rows.user_id,
+             rows.provider_workspace_id,
+             rows.provider_user_id,
+             MIN(rows.created_at) AS created_at,
+             MAX(rows.disabled_at) AS disabled_at
+        FROM slack_rows rows
+        JOIN unlinked_keys USING (provider_workspace_id, provider_user_id)
+       GROUP BY rows.user_id, rows.provider_workspace_id, rows.provider_user_id
+    )
+    INSERT INTO external_channel_identities (
+      user_id, medium, provider_scope_id, provider_account_id, origin,
+      created_at, disabled_at, disabled_reason
+    )
+    SELECT unlinked.user_id,
+           'slack',
+           unlinked.provider_workspace_id,
+           unlinked.provider_user_id,
+           'code',
+           unlinked.created_at,
+           unlinked.disabled_at,
+           CASE WHEN users.lifecycle_state = 'active' THEN 'user_unlink' ELSE 'retire' END
+      FROM unlinked_users unlinked
+      LEFT JOIN users ON users.id = unlinked.user_id;
+  `)
+
+  // Step 2.
+  await db.query(`
+    WITH disabled AS (
+      UPDATE workflow_approval_medium_accounts
+         SET disabled_at = now(), updated_at = now()
+       WHERE medium = 'slack'
+         AND disabled_at IS NULL
+         AND (communication_channel_ref IS NULL OR provider_workspace_id IS NULL)
+      RETURNING id
+    )
+    UPDATE user_notification_preferences
+       SET preferred_account_id = NULL, updated_at = now()
+     WHERE preferred_account_id = ANY(ARRAY(SELECT id FROM disabled));
+  `)
+
+  // Step 3: the database raises, so the abort and its count need no read back.
+  await db.query(`
+    DO $$
+    DECLARE
+      conflicting_keys integer;
+    BEGIN
+      SELECT COUNT(*) INTO conflicting_keys
+        FROM (
+          SELECT 1
+            FROM workflow_approval_medium_accounts
+           WHERE medium = 'slack'
+             AND disabled_at IS NULL
+           GROUP BY provider_workspace_id, provider_user_id
+          HAVING COUNT(DISTINCT user_id) > 1
+        ) conflicting;
+      IF conflicting_keys > 0 THEN
+        RAISE EXCEPTION '${EXTERNAL_CHANNEL_IDENTITIES_MIGRATION} aborted: % Slack account(s) have active approval-medium rows of more than one user. Unlink the Slack medium of all but one user per Slack account (admin unlink), then redeploy; see docs/how-to/connect-slack.md', conflicting_keys;
+      END IF;
+    END
+    $$;
+  `)
+
+  // Step 4.
+  await db.query(`
+    INSERT INTO external_channel_identities (
+      user_id, medium, provider_scope_id, provider_account_id, origin, created_at
+    )
+    SELECT user_id, 'slack', provider_workspace_id, provider_user_id, 'code', MIN(created_at)
+      FROM workflow_approval_medium_accounts
+     WHERE medium = 'slack'
+       AND disabled_at IS NULL
+     GROUP BY user_id, provider_workspace_id, provider_user_id;
+  `)
+}
+
+// Exported (read-only) as the canonical migration registry, and so the
+// migration-order invariant test can assert the array is monotonic by
+// version-string. initDb applies every version up to and including
+// LAST_DEV_MIGRATION_VERSION (migrations/migrationRunner.ts) in array order in
+// one dev batch; migrationRunner.ts applies the PR1 and PR2 versions after it.
+// Every applied migration is tracked by its full version-string in
+// `schema_migrations`, so a non-monotonic array is a latent footgun — the test
+// guards it going forward.
 export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     // Keep auto-migrations strictly additive / non-destructive. If we ever
@@ -3267,35 +3991,15 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
           ON llm_model_prices (provider, model) WHERE enabled;
       `)
 
-      // Seed convenience prices (USD per 1,000,000 tokens) for the providers/
-      // models the repo ships with by default, plus a couple of well-known
-      // public models, so cost-unit budgets have example rows to work with out
-      // of the box. ON CONFLICT DO NOTHING keeps this idempotent and never
-      // clobbers an admin-edited price on re-run.
-      //
-      // !!! APPROXIMATE — ADMIN MUST REVIEW. These are plausible public-list
-      // figures, not contractually exact. Some default model ids (e.g.
-      // gpt-5.4-mini, glm-5.1, qwen3-coder-plus) have no published price yet;
-      // values below are best-effort placeholders. Anthropic cache pricing is
-      // modeled as ~0.1x input (cache read) and ~1.25x input (cache write).
-      await db.query(`
-        INSERT INTO llm_model_prices
-          (provider, model, input_token_price, output_token_price, cache_read_token_price, cache_write_token_price)
-        VALUES
-          -- openai (default model gpt-5.4-mini is unreleased → placeholder)
-          ('openai', 'gpt-5.4-mini', 0.15, 0.60, 0.075, 0.15),
-          ('openai', 'gpt-4o', 2.50, 10.00, 1.25, 0),
-          ('openai', 'gpt-4o-mini', 0.15, 0.60, 0.075, 0),
-          -- claude (default model claude-sonnet-4-6 is forward-named → placeholder)
-          ('claude', 'claude-sonnet-4-6', 3.00, 15.00, 0.30, 3.75),
-          ('claude', 'claude-3-5-sonnet', 3.00, 15.00, 0.30, 3.75),
-          ('claude', 'claude-3-5-haiku', 0.80, 4.00, 0.08, 1.00),
-          -- zai / z.ai (glm-5.1 unreleased → placeholder)
-          ('zai', 'glm-5.1', 0.60, 2.20, 0.11, 0),
-          -- bailian / Alibaba Model Studio (qwen3-coder-plus → placeholder)
-          ('bailian', 'qwen3-coder-plus', 1.00, 5.00, 0.20, 0)
-        ON CONFLICT DO NOTHING;
-      `)
+      // The placeholder prices this migration used to seed are retired: a new
+      // installation prices models from the catalog sync, which loads `cost`
+      // when it inserts a model. Installations that already applied the seed
+      // keep those rows: the sync never writes a price for a pair that already
+      // has a price row, and never prices an allowlist row it did not insert,
+      // so removing them would leave the seeded allowlist pairs at $0 in cost
+      // budgets. What the
+      // seed wrote is kept as data in LEGACY_SEEDED_MODEL_PRICES
+      // (src/data/llmCatalogLegacySeeds.ts).
     },
   },
   {
@@ -3525,122 +4229,32 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
         );
       `)
 
-      // Seed the current static catalog (control-ui/lib/llm.ts LLM_MODELS_BY_
-      // PROVIDER, 25 models) so the upgrade is a behavior no-op — the allowlist
-      // reintroduces the model gate R1 removed without disrupting deployed
-      // Hosts. `vendor` is set per row. ON CONFLICT DO NOTHING keeps this
-      // idempotent and never clobbers an admin-edited row on re-run.
-      await db.query(`
-        INSERT INTO llm_allowed_models (provider, model, vendor)
-        VALUES
-          -- openai (runtime) → OpenAI (vendor)
-          ('openai', 'gpt-5.5', 'OpenAI'),
-          ('openai', 'gpt-5.4', 'OpenAI'),
-          ('openai', 'gpt-5.4-mini', 'OpenAI'),
-          ('openai', 'gpt-5.4-nano', 'OpenAI'),
-          ('openai', 'gpt-5.1-codex', 'OpenAI'),
-          ('openai', 'gpt-5.1-codex-mini', 'OpenAI'),
-          -- claude (runtime) → Anthropic (vendor)
-          ('claude', 'claude-opus-4-7', 'Anthropic'),
-          ('claude', 'claude-sonnet-4-6', 'Anthropic'),
-          ('claude', 'claude-haiku-4-5', 'Anthropic'),
-          ('claude', 'claude-opus-4-6', 'Anthropic'),
-          ('claude', 'claude-sonnet-4-5', 'Anthropic'),
-          -- zai (runtime) → Zhipu (vendor)
-          ('zai', 'glm-5.2', 'Zhipu'),
-          ('zai', 'glm-5.1', 'Zhipu'),
-          ('zai', 'glm-5', 'Zhipu'),
-          ('zai', 'glm-5-turbo', 'Zhipu'),
-          ('zai', 'glm-4.7', 'Zhipu'),
-          -- bailian (runtime) hosts multiple vendors under one platform
-          ('bailian', 'qwen3-coder-plus', 'Alibaba'),
-          ('bailian', 'qwen3.5-plus', 'Alibaba'),
-          ('bailian', 'qwen3-coder-next', 'Alibaba'),
-          ('bailian', 'qwen3-max-2026-01-23', 'Alibaba'),
-          ('bailian', 'MiniMax-M2.5', 'MiniMax'),
-          ('bailian', 'glm-5.1', 'Zhipu'),
-          ('bailian', 'glm-5', 'Zhipu'),
-          ('bailian', 'glm-4.7', 'Zhipu'),
-          ('bailian', 'kimi-k2.5', 'Moonshot')
-        ON CONFLICT DO NOTHING;
-      `)
+      // The static catalog this migration used to seed is retired: a new
+      // installation gets its initial catalog from the boot catalog sync.
+      // Installations that already applied the seed keep its rows; 0135
+      // reclassifies the ones models.dev lists. What the seed wrote is kept as
+      // data in LEGACY_SEEDED_ALLOWED_MODELS (src/data/llmCatalogLegacySeeds.ts).
     },
   },
   {
     version: '0057_llm_allowed_models_vertex_bedrock',
-    apply: async db => {
-      // R4: seed a curated allowlist for the two new providers (Google Vertex AI
-      // and Amazon Bedrock). enabled=true — a provider without credentials is
-      // unusable regardless (the "provider usable" chip is an R4.5 concern), so
-      // enabling the rows just makes them selectable once creds are configured.
-      // ON CONFLICT DO NOTHING keeps this idempotent and never clobbers an
-      // admin-edited row. Bedrock model ids are runtime-specific (distinct from
-      // the native `claude` ids); the sonnet id matches registryCore's
-      // bedrock defaultModel (B1).
-      await db.query(`
-        INSERT INTO llm_allowed_models (provider, model, vendor)
-        VALUES
-          -- vertex (runtime) → Google (vendor)
-          ('vertex', 'gemini-2.5-pro', 'Google'),
-          ('vertex', 'gemini-2.5-flash', 'Google'),
-          -- bedrock (runtime) → Anthropic (vendor); Bedrock model ids
-          ('bedrock', 'anthropic.claude-sonnet-4-6-v1:0', 'Anthropic'),
-          ('bedrock', 'anthropic.claude-haiku-4-5-v1:0', 'Anthropic')
-        ON CONFLICT DO NOTHING;
-      `)
-    },
+    // This migration only seeded default allowlist rows, so it is a no-op now:
+    // a new installation gets its initial catalog from the boot catalog sync.
+    // The version stays because installations that applied it have it recorded;
+    // their rows are untouched here and 0135 reclassifies the ones models.dev
+    // lists. What it wrote is kept as data in LEGACY_SEEDED_ALLOWED_MODELS
+    // (src/data/llmCatalogLegacySeeds.ts).
+    apply: async () => {},
   },
   {
     version: '0058_llm_allowed_models_new_providers',
-    apply: async db => {
-      // Seed one sensible default model per new provider added in the LLM
-      // provider expansion (packages/llm-providers now carries 21 ids). Same
-      // shape as 0056/0057: enabled=true (a provider without credentials is
-      // unusable regardless), a `vendor` label for UI grouping, and ON CONFLICT
-      // DO NOTHING to stay idempotent and never clobber an admin-edited row.
-      //
-      // Model strings that embed `/` (together, fireworks, deepinfra, nebius,
-      // novita, openrouter) are plain data — the allowlist keys on
-      // (provider, model) and url-encoding is handled via the surrogate id, so
-      // the slashes carry no routing meaning here.
-      //
-      // azure is intentionally NOT seeded: its `model` is an Azure OpenAI
-      // deployment name, not a catalog id, so there is no sensible default —
-      // the operator registers their own deployment names via /llm-models.
-      await db.query(`
-        INSERT INTO llm_allowed_models (provider, model, vendor)
-        VALUES
-          -- openrouter (runtime) is an aggregator; vendor = model creator
-          ('openrouter', 'anthropic/claude-sonnet-latest', 'OpenRouter'),
-          -- gemini (runtime) → Google (vendor)
-          ('gemini', 'gemini-2.5-flash', 'Google'),
-          -- deepseek (runtime) → DeepSeek (vendor)
-          ('deepseek', 'deepseek-v4-flash', 'DeepSeek'),
-          -- groq (runtime) hosts Meta's Llama
-          ('groq', 'llama-3.3-70b-versatile', 'Meta'),
-          -- together (runtime) hosts Meta's Llama
-          ('together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'Meta'),
-          -- fireworks (runtime) hosts Meta's Llama
-          ('fireworks', 'accounts/fireworks/models/llama-v3p3-70b-instruct', 'Meta'),
-          -- mistral (runtime) → Mistral (vendor)
-          ('mistral', 'mistral-medium-latest', 'Mistral'),
-          -- xai (runtime) → xAI (vendor)
-          ('xai', 'grok-4.3', 'xAI'),
-          -- cerebras (runtime) hosts OpenAI's gpt-oss
-          ('cerebras', 'gpt-oss-120b', 'OpenAI'),
-          -- deepinfra (runtime) hosts DeepSeek
-          ('deepinfra', 'deepseek-ai/DeepSeek-V3.2', 'DeepSeek'),
-          -- perplexity (runtime) → Perplexity (vendor)
-          ('perplexity', 'sonar-pro', 'Perplexity'),
-          -- moonshot (runtime) → Moonshot (vendor)
-          ('moonshot', 'kimi-k2.6', 'Moonshot'),
-          -- nebius (runtime) hosts Alibaba's Qwen
-          ('nebius', 'Qwen/Qwen3-235B-A22B-Instruct-2507', 'Alibaba'),
-          -- novita (runtime) hosts DeepSeek
-          ('novita', 'deepseek/deepseek-v3.2', 'DeepSeek')
-        ON CONFLICT DO NOTHING;
-      `)
-    },
+    // This migration only seeded default allowlist rows, so it is a no-op now:
+    // a new installation gets its initial catalog from the boot catalog sync.
+    // The version stays because installations that applied it have it recorded;
+    // their rows are untouched here and 0135 reclassifies the ones models.dev
+    // lists. What it wrote is kept as data in LEGACY_SEEDED_ALLOWED_MODELS
+    // (src/data/llmCatalogLegacySeeds.ts).
+    apply: async () => {},
   },
   {
     version: '0059_llm_allowed_models_catalog_lifecycle',
@@ -4386,8 +5000,9 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
         DROP TRIGGER IF EXISTS infrastructure_cost_daily_components_no_truncate ON infrastructure_cost_daily_components;
         CREATE TRIGGER infrastructure_cost_daily_components_no_truncate BEFORE TRUNCATE ON infrastructure_cost_daily_components FOR EACH STATEMENT EXECUTE FUNCTION governed_trace_reject_truncate();
 
-        -- Migration 0055 replaces this bootstrap function with the final
-        -- owner-bound retention implementation and dedicated runtime roles.
+        -- Migration 0062_governed_trace_runtime_roles replaces this bootstrap
+        -- function with the final owner-bound retention implementation and
+        -- dedicated runtime roles.
         CREATE OR REPLACE FUNCTION governed_trace_prune_expired_events(
           requested_family TEXT,
           batch_limit INTEGER DEFAULT 1000
@@ -5915,24 +6530,612 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     apply: applyGfsUploadFinalizingSchema,
   },
   {
+    version: '00a0_codex_subscription_connections',
+    apply: applyCodexSubscriptionConnectionSchema,
+  },
+  {
+    version: '00a1_codex_subscription_oauth_states',
+    apply: applyCodexSubscriptionOAuthStateSchema,
+  },
+  {
+    version: '00a2_llm_provider_attempts',
+    apply: applyLlmProviderAttemptSchema,
+  },
+  {
+    version: '00a3_llm_provider_attempt_tickets',
+    apply: applyLlmProviderAttemptTicketSchema,
+  },
+  {
+    version: '00a4_codex_chatgpt_account_id',
+    apply: applyCodexChatgptAccountIdSchema,
+  },
+  {
     version: '0100_seed_minimax_allowed_model',
+    // This migration only seeded default allowlist rows, so it is a no-op now:
+    // a new installation gets its initial catalog from the boot catalog sync.
+    // The version stays because installations that applied it have it recorded;
+    // their rows are untouched here and 0135 reclassifies the ones models.dev
+    // lists. What it wrote is kept as data in LEGACY_SEEDED_ALLOWED_MODELS
+    // (src/data/llmCatalogLegacySeeds.ts).
+    apply: async () => {},
+  },
+  {
+    version: '0101_codex_multi_connection',
+    apply: applyCodexMultiConnectionSchema,
+  },
+  {
+    version: '0102_codex_catalog_models',
+    apply: applyCodexCatalogModelsSchema,
+  },
+  {
+    version: '0103_llm_provider_attempts_connection_id',
+    apply: applyLlmProviderAttemptConnectionIdSchema,
+  },
+  {
+    version: '0104_codex_grant_default_model',
+    apply: applyCodexGrantDefaultModelSchema,
+  },
+  {
+    version: '0105_codex_reusable_connection_key',
+    apply: applyCodexReusableConnectionKeySchema,
+  },
+  {
+    version: '0106_oauth_grants_owner_generalization',
+    // Renamed repeatedly while rebasing onto dev: 0091 -> 0100 -> 0101 -> 0106
+    // (each dev sync collided with a migration dev landed at the same number; the
+    // latest sync brought dev's 0101–0105 codex migrations, so 0101 is now taken
+    // by 0101_codex_multi_connection). Environments where the feature branch
+    // already deployed recorded it under an earlier name (the dev cluster most
+    // likely as 0100_...). legacyVersions lets the runner mark 0106 applied from
+    // that prior row instead of re-running the DDL and leaving an orphan
+    // schema_migrations entry. Every prior name is unique to this migration, so
+    // there is no false-skip.
+    legacyVersions: [
+      '0101_oauth_grants_owner_generalization',
+      '0100_oauth_grants_owner_generalization',
+      '0091_oauth_grants_owner_generalization',
+    ],
+    apply: applyOAuthGrantsOwnerGeneralization,
+  },
+  {
+    version: '0107_llm_provider_attempts_sdk_link',
+    apply: applyLlmProviderAttemptSdkLinkSchema,
+  },
+  {
+    version: '0108_llm_provider_attempts_sdk_link_on_delete_set_null',
+    apply: applyLlmProviderAttemptSdkLinkOnDeleteSetNullSchema,
+  },
+  {
+    version: '0109_grok_subscription_connections',
+    apply: applyGrokSubscriptionConnectionSchema,
+  },
+  {
+    version: '0110_grok_subscription_oauth_states',
+    apply: applyGrokSubscriptionOAuthStateSchema,
+  },
+  {
+    version: '0111_grok_catalog_models',
+    apply: applyGrokCatalogModelsSchema,
+  },
+  {
+    version: '0112_llm_provider_attempts_grok_broker',
+    apply: applyLlmProviderAttemptsGrokBrokerSchema,
+  },
+  {
+    version: '0113_grok_subscription_terminal_connection_key',
+    apply: applyGrokSubscriptionTerminalConnectionKeySchema,
+  },
+  {
+    version: '0114_llm_provider_attempts_connection_integrity',
+    apply: applyLlmProviderAttemptConnectionIntegritySchema,
+  },
+  {
+    // Renumbered from 0109 when `dev` was merged: `dev` had already shipped
+    // `0109_grok_subscription_connections`, so this one moves to the end of the
+    // list rather than claiming a version another migration already uses.
+    version: '0115_llm_allowed_models_image_input',
     apply: async db => {
-      // Seed one sensible default model for the newly added `minimax` provider
-      // (packages/llm-providers). Same shape as 0056/0057/0058: enabled=true (a
-      // provider without credentials is unusable regardless), a `vendor` label
-      // for UI grouping, and ON CONFLICT DO NOTHING so the migration stays
-      // idempotent and never clobbers an admin-edited row. `MiniMax-M2` mirrors
-      // registryCore's minimax defaultModel. Operators curate the rest via
-      // /llm-models.
+      // #654 — model-level image-input capability + evidence for the allowlist.
+      //
+      // ADDITIVE and NULLABLE. Every pre-existing row reads as `unknown` (no
+      // affirmative capability): the shared contract
+      // (`@clerum/llm-providers` normalizeImageInputCapability) maps absent or
+      // malformed metadata to `{ state: 'unknown' }`, so a legacy row can never
+      // become affirmative support by accident, and this migration alone changes
+      // no runtime behavior — enforcement acts only where a capability exists.
+      //
+      // The CHECK constrains the ONE field no reader may have to guess (`state`)
+      // against a non-object/scalar payload. The nested evidence is validated
+      // strictly on write by the service (shared parser) and normalized on read,
+      // so `state` here is a backstop, not the only gate.
+      //
+      // All three conjuncts are load-bearing, because a CHECK accepts NULL:
+      // `jsonb_typeof` alone would let `{}` through (`'{}'::jsonb->>'state'` is
+      // NULL, so the IN list yields NULL, not FALSE), and `? 'state'` alone
+      // would let `{"state": null}` through (`?` is true while `->>` is NULL).
+      // COALESCE is what turns that untyped NULL into a real FALSE.
       await db.query(`
-        INSERT INTO llm_allowed_models (provider, model, vendor)
-        VALUES
-          ('minimax', 'MiniMax-M2', 'MiniMax')
-        ON CONFLICT DO NOTHING;
+        ALTER TABLE llm_allowed_models
+          ADD COLUMN IF NOT EXISTS image_input JSONB;
+        DO $$ BEGIN
+          ALTER TABLE llm_allowed_models
+            ADD CONSTRAINT llm_allowed_models_image_input_state_check
+            CHECK (
+              image_input IS NULL
+              OR (
+                jsonb_typeof(image_input) = 'object'
+                AND image_input ? 'state'
+                AND COALESCE(
+                  image_input->>'state' IN ('supported','unsupported','unknown'),
+                  false
+                )
+              )
+            );
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $$;
+      `)
+
+      // This migration is PURELY ADDITIVE: it adds the column and the CHECK, and
+      // writes no data. It used to hand-curate two Z.AI ids from their public
+      // docs, which was a stand-in for not knowing any model's image capability.
+      // The catalog sync now derives that from models.dev `modalities.input` for
+      // every model, including those two (#654), so the seed would only have
+      // pinned `curated` provenance the sync is required never to overwrite —
+      // freezing exactly the rows a test harness needs to be able to refresh.
+    },
+  },
+  {
+    version: '0116_mcp_secret_rollback_permits',
+    // Renumbered twice while syncing onto dev: 0101 -> 0109 -> 0116. This branch
+    // introduced the migration as 0101; the first sync brought dev's 0101–0108
+    // (codex multi-connection through the SDK-link FK) and pushed it to 0109;
+    // this sync brought dev's 0109–0115 (grok subscriptions through the
+    // allowed-models image-input column), so 0109 is now taken by
+    // 0109_grok_subscription_connections and the migration moves to the end of
+    // the list rather than claiming a version another migration already uses.
+    // Environments where this feature branch was already deployed recorded it
+    // under one of the earlier names. legacyVersions lets the runner mark 0116
+    // applied from that prior row instead of re-running the DDL and leaving an
+    // orphan schema_migrations entry. Both prior names are unique to this
+    // migration, so there is no false-skip.
+    legacyVersions: ['0101_mcp_secret_rollback_permits', '0109_mcp_secret_rollback_permits'],
+    apply: applyMcpSecretRollbackPermitSchema,
+  },
+  {
+    version: '0117_control_admin_invitation_replace_inviter',
+    apply: applyControlAdminInvitationReplaceInviterSchema,
+  },
+  {
+    version: '0118_control_admin_replace_inviter_accept_guard',
+    apply: applyControlAdminReplaceInviterAcceptGuard,
+  },
+  {
+    // Renumbered twice while syncing onto dev: 0116 -> 0117 -> 0119. The first
+    // sync brought dev's 0116_mcp_secret_rollback_permits; this one brought
+    // dev's 0117/0118 control-admin replace-inviter pair, which already shipped
+    // in a release, so the oauth-19 dynamic-clients migrations move past them
+    // rather than claiming a version another migration already uses.
+    // Environments where this feature branch was already deployed (the oauth-19
+    // dev cluster) recorded it under one of the earlier names; legacyVersions
+    // lets the runner mark 0119 applied from that prior row instead of
+    // re-running the DDL and leaving an orphan schema_migrations entry. Both
+    // prior names are unique to this migration, so there is no false-skip.
+    version: '0119_dynamic_clients_table',
+    legacyVersions: ['0116_dynamic_clients_table', '0117_dynamic_clients_table'],
+    apply: applyDynamicClientsTable,
+  },
+  {
+    // Renumbered twice while syncing onto dev (0117 -> 0118 -> 0120), moving in
+    // lockstep with the table migration above. Same legacyVersions rationale:
+    // the prior names are unique to this migration.
+    version: '0120_dynamic_clients_runtime_access',
+    legacyVersions: ['0117_dynamic_clients_runtime_access', '0118_dynamic_clients_runtime_access'],
+    apply: applyDynamicClientsRuntimeAccess,
+  },
+  {
+    // Install-identity columns for the DCR/OAuth state (install_id + cr_uid on
+    // dynamic_clients, cr_uid on oauth_grants). Renumbered 0119 -> 0121 while
+    // syncing onto dev (dev's 0117/0118 pushed the oauth-19 migrations down by
+    // two); the pre-renumber name is unique to this migration, so legacyVersions
+    // marks it applied on environments that already ran it.
+    version: '0121_oauth_install_identity',
+    legacyVersions: ['0119_oauth_install_identity'],
+    apply: applyOAuthInstallIdentity,
+  },
+  {
+    version: '0122_durable_entity_change_feed',
+    // This feature was deployed both before the two replace-inviter migrations
+    // and at its original 0117 slot; it also shipped at 0119 before current dev
+    // claimed that numeric slot for dynamic clients. Preserve all identities so
+    // an upgrade records 0122 without rerunning entity-change DDL.
+    legacyVersions: [
+      '0116_durable_entity_change_feed',
+      '0117_durable_entity_change_feed',
+      '0119_durable_entity_change_feed',
+    ],
+    apply: applyEntityChangeSchema,
+  },
+  {
+    version: '0123_entity_change_checkpoint_cursor_convergence',
+    // The checkpoint fix shipped at 0120 before current dev assigned that slot
+    // to dynamic-client runtime grants. This migration only replaces the
+    // checkpoint function; retain the old identity so deployed databases skip
+    // duplicate DDL while recording the new monotonic version.
+    legacyVersions: ['0120_entity_change_checkpoint_cursor_convergence'],
+    apply: applyEntityChangeCheckpointSchema,
+  },
+  {
+    version: '0124_entity_change_definer_search_path',
+    apply: applyEntityChangeDefinerSearchPathSchema,
+  },
+  {
+    version: '0125_admin_subscription_rate_limit_namespace',
+    apply: applyAdminSubscriptionRateLimitNamespace,
+  },
+  {
+    version: '0126_bug192_password_admission',
+    // Preserve the deployed identity after dev assigned slot 0125 to admin admission.
+    legacyVersions: ['0125_bug192_password_admission'],
+    apply: applyPasswordAdmissionSchema,
+  },
+  {
+    version: '0127_password_evaluation_retention',
+    apply: applyPasswordEvaluationRetentionSchema,
+  },
+  {
+    version: '0128_password_work_ownership',
+    apply: applyPasswordWorkOwnershipSchema,
+  },
+  {
+    version: '0129_workflow_schedules_concurrency_policy',
+    apply: applyWorkflowScheduleConcurrencyPolicyMigration,
+  },
+  {
+    version: '0130_password_login_success_admission',
+    apply: applyPasswordSuccessAdmissionSchema,
+  },
+  {
+    version: '0131_llm_provider_catalog_settings',
+    apply: async db => {
+      // Operator overrides of the per-provider catalog auto-enable policy. No
+      // CHECK on `provider`: a row for a provider later removed from the code
+      // must not block the migration, and the service only writes known ids.
+      // `auto_enable` NULL means "no override": the provider follows the code
+      // default, including a later change of it. The runtime role has no
+      // DELETE, so a reset to the default is an UPDATE to NULL.
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS llm_provider_catalog_settings (
+          provider TEXT PRIMARY KEY,
+          auto_enable BOOLEAN,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_by TEXT
+        );
+
+        REVOKE ALL ON TABLE llm_provider_catalog_settings
+          FROM PUBLIC, control_api_runtime, trace_maintenance_runtime, workflow_recipes_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE llm_provider_catalog_settings
+          TO control_api_runtime;
       `)
     },
   },
+  {
+    version: '0132_llm_catalog_dismissed',
+    apply: async db => {
+      // Pairs an operator removed from the allowlist (DELETE or rename), so the
+      // catalog sync never re-enables them on its own. Append-only for the
+      // runtime: a later CREATE of the same pair deliberately leaves the row,
+      // because it only gates automatic enabling, never an operator's choice.
+      // No FK to llm_allowed_models: the row this records is already gone.
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS llm_catalog_dismissed (
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          dismissed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (provider, model)
+        );
+
+        REVOKE ALL ON TABLE llm_catalog_dismissed
+          FROM PUBLIC, control_api_runtime, trace_maintenance_runtime, workflow_recipes_runtime;
+        GRANT SELECT, INSERT ON TABLE llm_catalog_dismissed TO control_api_runtime;
+      `)
+    },
+  },
+  {
+    version: '0133_llm_allowed_models_catalog_status',
+    apply: async db => {
+      // The lifecycle tag models.dev puts on a discovered model, so the attention
+      // feed can flag an enabled model the catalog now calls deprecated. Not part
+      // of the served allowlist. Anything outside the known tags is stored as NULL
+      // by the sync, so the CHECK can never fail a run on upstream data. The
+      // runtime's table-level grant (legacy DML) already covers a new column.
+      await db.query(`
+        ALTER TABLE llm_allowed_models
+          ADD COLUMN IF NOT EXISTS catalog_status TEXT NULL;
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+             WHERE conname = 'llm_allowed_models_catalog_status_check'
+               AND conrelid = 'llm_allowed_models'::regclass
+          ) THEN
+            ALTER TABLE llm_allowed_models
+              ADD CONSTRAINT llm_allowed_models_catalog_status_check
+              CHECK (catalog_status IS NULL OR catalog_status IN ('deprecated', 'alpha', 'beta'));
+          END IF;
+        END
+        $$;
+      `)
+    },
+  },
+  {
+    version: '0134_llm_catalog_sync_runs_provider_counts',
+    apply: async db => {
+      // Per-provider outcome of each catalog sync run (inserted, auto-enabled,
+      // skipped, ineligible by rule, dismissed, priced). JSONB rather than one
+      // column per counter: the breakdown is diagnostic, read whole, and its keys
+      // follow the eligibility rules, which may grow. NULL on runs recorded before
+      // this column existed. The runtime's append grant on the table covers it.
+      await db.query(`
+        ALTER TABLE llm_catalog_sync_runs
+          ADD COLUMN IF NOT EXISTS provider_counts JSONB NULL;
+      `)
+    },
+  },
+  {
+    version: '0135_llm_retire_seeded_catalog',
+    apply: applyRetireSeededLlmCatalog,
+  },
+  {
+    version: '0136_llm_catalog_dismissed_backfill',
+    apply: async db => {
+      // A pair an operator deleted before llm_catalog_dismissed existed has no
+      // tombstone, so the first catalog sync with its provider's auto-enable on
+      // would insert it enabled again. Every DELETE through the admin API has
+      // always written an audit row with action 'delete', so those removals are
+      // recovered from it. A pair renamed away before the upgrade cannot be:
+      // the audit row of a rename names only the new pair. No filter on the
+      // pair being present again: the runtime keeps a tombstone after a later
+      // CREATE too, and it only gates enabling a pair the sync inserts.
+      await db.query(`
+        INSERT INTO llm_catalog_dismissed (provider, model, dismissed_at)
+        SELECT provider, model, MIN(created_at)
+          FROM llm_allowed_models_audit
+         WHERE action = 'delete'
+         GROUP BY provider, model
+        ON CONFLICT (provider, model) DO NOTHING;
+      `)
+    },
+  },
+  {
+    version: '0137_user_access_foundation',
+    apply: applyUserAccessFoundationSchema,
+  },
+  {
+    version: '0138_legacy_password_security_epoch_backfill',
+    apply: backfillLegacyPasswordSecurityEpochs,
+  },
+  {
+    version: '0139_llm_catalog_prune_columns',
+    // The alias is the version an earlier head of this change applied both
+    // parts under, in one migration; such a database already has the columns
+    // and the CHECK, and the next migration is idempotent over it.
+    legacyVersions: ['0139_llm_catalog_prune_state'],
+    apply: applyLlmCatalogPruneColumnsSchema,
+  },
+  {
+    version: '0140_llm_catalog_prune_episodes',
+    apply: applyLlmCatalogPruneStateSchema,
+  },
+  {
+    version: '0141_gfs_resource_changed_notify',
+    apply: applyGfsResourceChangedSchema,
+  },
+  {
+    version: '0142_gfs_authz_grants_notify',
+    apply: applyGfsAuthzGrantsSchema,
+  },
+  {
+    version: '0143_gfs_authz_shares_notify',
+    apply: applyGfsAuthzSharesSchema,
+  },
+  {
+    version: '0144_gfs_authz_operator_links_notify',
+    apply: applyGfsAuthzOperatorLinksSchema,
+  },
+  {
+    version: '0145_gfs_authz_control_admins_notify',
+    apply: applyGfsAuthzControlAdminsSchema,
+  },
+  {
+    version: '0146_gfs_authz_team_members_notify',
+    apply: applyGfsAuthzTeamMembersSchema,
+    // Every login writes users and team_members: CREATE TRIGGER on them can
+    // lose its lock wait at a busy moment, which should not fail the Job.
+    lockRetries: 2,
+  },
+  {
+    version: '0147_gfs_watch_session_users_notify',
+    apply: applyGfsWatchSessionUsersSchema,
+    lockRetries: 2,
+  },
+  {
+    version: '0148_oidc_protocol_attempts',
+    // Full version strings from earlier OIDC slots. They do not match the
+    // GFS notify migrations that now own 0141–0147.
+    legacyVersions: [
+      '0130_oidc_protocol_attempts',
+      '0131_oidc_protocol_attempts',
+      '0139_oidc_protocol_attempts',
+      '0141_oidc_protocol_attempts',
+      '0145_oidc_protocol_attempts',
+    ],
+    apply: applyOidcProtocolAttemptSchema,
+  },
+  {
+    version: '0149_oidc_protocol_attempt_expiry_index',
+    legacyVersions: [
+      '0132_oidc_protocol_attempt_expiry_index',
+      '0140_oidc_protocol_attempt_expiry_index',
+      '0142_oidc_protocol_attempt_expiry_index',
+      '0146_oidc_protocol_attempt_expiry_index',
+    ],
+    apply: applyOidcProtocolAttemptExpiryIndexMigration,
+  },
+  {
+    version: '0150_oidc_protocol_attempt_browser_binding',
+    legacyVersions: [
+      '0133_oidc_protocol_attempt_browser_binding',
+      '0141_oidc_protocol_attempt_browser_binding',
+      '0143_oidc_protocol_attempt_browser_binding',
+      '0147_oidc_protocol_attempt_browser_binding',
+    ],
+    apply: applyOidcProtocolAttemptBrowserBindingSchema,
+  },
+  {
+    // PR2 follows dev's last migration, 0150_oidc_protocol_attempt_browser_binding,
+    // in consecutive slots. No shared database recorded an earlier PR2 name,
+    // so none is carried as an alias.
+    version: '0151_workflow_authority_bindings',
+    apply: applyWorkflowAuthorityBindingsSchema,
+  },
+  {
+    version: '0152_gfs_upload_authority_bindings',
+    apply: applyGfsUploadAuthorityBindingSchema,
+  },
+  {
+    version: '0153_pr2_readiness_evidence',
+    apply: applyPr2ReadinessEvidenceSchema,
+  },
+  {
+    version: '0154_pr2_runtime_privileges',
+    apply: applyPr2RuntimePrivilegesSchema,
+  },
+  {
+    version: '0155_workflow_run_failure_reason',
+    apply: applyWorkflowRunFailureReasonSchema,
+  },
+  {
+    version: '0156_workflow_authorization_pause',
+    apply: applyWorkflowRunAuthorizationPauseSchema,
+  },
+  {
+    version: GOVERNED_TRACE_RETENTION_MIGRATION,
+    legacyVersions: ['0151_governed_trace_retention_indexed'],
+    apply: applyGovernedTraceRetention,
+  },
+  {
+    version: GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+    legacyVersions: ['0153_governed_trace_retention_hardening'],
+    apply: applyGovernedTraceRetentionHardening,
+  },
+  {
+    version: OIDC_MEMBER_LINK_MIGRATION,
+    apply: applyOidcMemberLinkSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign key to users needs a lock on users, as 0159's does.
+    version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
+    apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on a table every channel claim poll reads.
+    version: NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+    apply: applyNotificationChannelFallbackDefaultOff,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on the same table, as 0161's does.
+    version: NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+    apply: applyNotificationPreferredMediumAllowsTeams,
+    lockRetries: 2,
+  },
+  {
+    // users_lower_email_idx needs a lock on users, as 0159's and 0160's do.
+    version: EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+    apply: applyExternalChannelIdentitiesSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on notification_deliveries, which
+    // every channel claim poll reads and updates.
+    version: DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+    apply: applyDeliveryClaimedMedium,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on users, which every sign-in
+    // reads and updates.
+    version: EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+    apply: applyExternalChannelRememberedSenders,
+    lockRetries: 2,
+  },
+  {
+    version: WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+    apply: applyWorkflowApprovalLinkCodeUnique,
+  },
+  {
+    version: COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+    apply: applyCommunicationChannelThreadParticipation,
+  },
+  {
+    // Its foreign keys to users need a lock on users, as 0159's does.
+    version: SESSION_CATALOG_MIGRATION,
+    apply: applySessionCatalogSchema,
+    lockRetries: 2,
+  },
 ]
+
+/**
+ * Hands the retired seed catalog over to the catalog sync on installations that
+ * applied the seeds, without deleting or disabling anything a Host may use.
+ *
+ * - Seeded pairs models.dev lists become `source='discovery'`, so the sync
+ *   tracks them (`last_seen_at`, `stale`, the deprecated status). The match is
+ *   the explicit pair list, never `source='manual'` alone: that would also take
+ *   pairs an operator added by hand (Azure deployments, Bedrock inference
+ *   profiles), which the sync would then mark stale. Pairs models.dev does not
+ *   list stay `manual` for the same reason. `enabled`, display name and context
+ *   window are not written here. The sync changes `enabled` on an existing
+ *   row only through the catalog prune and its re-enable, and only on rows it
+ *   manages (`enabled_managed_by = 'catalog'`), which these pairs are not. It
+ *   never changes the display name or context window of an enabled row; on a
+ *   disabled one it only fills them while they are NULL.
+ * - 0044's placeholder prices are left in place. The sync loads a catalog
+ *   price only when it inserts the model, and never over an existing price
+ *   row. Half of these pairs are seeded allowlist rows the sync will never
+ *   insert, so a deleted placeholder would leave them unpriced and cost
+ *   budgets would count their usage as $0, opening the spend control. An
+ *   approximate price keeps it counting until an admin reviews it under
+ *   Cost -> LLM prices.
+ *
+ * Retiring the seeds is an exception to the fix-forward rule (which keeps
+ * existing and fresh installations on the same data): the shipped migrations
+ * were edited in place (0044's price seed, the allowlist seeds of 0056, 0057,
+ * 0058 and 0100). A migration added
+ * after the seeds cannot make a fresh install empty without also deleting rows
+ * that Hosts on upgraded installs may be serving. So the two differ by design:
+ * a fresh install starts with no seeded rows and no prices, an upgraded one
+ * keeps the seeded rows (the ones models.dev lists handed to the sync, the rest
+ * left manual) and the placeholder prices. `schema_migrations` keys each
+ * applied migration by version name, with no checksum of its body, so editing
+ * the bodies does not make an upgraded install run them again.
+ */
+async function applyRetireSeededLlmCatalog(db: DbClient): Promise<void> {
+  await db.query(
+    `UPDATE llm_allowed_models AS t
+        SET source = 'discovery'
+       FROM unnest($1::text[], $2::text[]) AS s(provider, model)
+      WHERE t.provider = s.provider
+        AND t.model = s.model
+        AND t.source = 'manual'`,
+    [
+      SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG.map(([provider]) => provider),
+      SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG.map(([, model]) => model),
+    ]
+  )
+}
 
 async function consolidateWorkflowAllowedUsersToTriggers(db: DbClient): Promise<void> {
   // `workflow_recipe_allowed_users` and `user_workflow_triggers` had identical
@@ -5972,8 +7175,9 @@ async function consolidateWorkflowAllowedUsersToTriggers(db: DbClient): Promise<
   const roleRow = usersRoleColumn.rows[0] as { exists: boolean } | undefined
   if (roleRow?.exists) {
     // Re-seed the sentinel binding (admins → mcp-host/standalone) into the
-    // canonical table. Migration 0006 seeded it into the legacy table; this is
-    // idempotent against admins that joined since 0006 ran.
+    // canonical table. Migration 0006_seed_sentinel_allowlist_for_admins seeded
+    // it into the legacy table; this is idempotent against admins that joined
+    // since that migration ran.
     await db.query(`
       INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name)
       SELECT id, 'mcp-host', 'standalone' FROM users WHERE role = 'admin'
@@ -6033,6 +7237,194 @@ async function applyOAuthServiceGrants(db: DbClient): Promise<void> {
   `)
 }
 
+async function applyOAuthGrantsOwnerGeneralization(db: DbClient): Promise<void> {
+  // U1 — generalize `oauth_grants` beyond recipe-owned grants so OAuth
+  // mcp-servers can own grants too, and introduce the `shared` (context-scoped)
+  // identity grant. NON-DESTRUCTIVE + idempotent: `recipe_namespace`/`recipe_name`
+  // are NOT renamed (they are reinterpreted as owner coordinates); the rename to
+  // `owner_*` is deferred.
+  //
+  //   - `owner_kind`  — discriminator; DEFAULT 'recipe' so every pre-existing row
+  //                     keeps its meaning and uniqueness.
+  //   - `context_id`  — replaces `user_id` in the key for `shared` grants (the
+  //                     Context the shared identity belongs to).
+  //   - `bootstrapped_by_user_id` — audit: who first authorized a shared identity.
+  //                     OUTSIDE the key and never rewritten on refresh.
+  //
+  // The kind/user_id CHECK is REPLACED (not extended) to admit 'shared': without
+  // this, any `shared` INSERT would violate the old `user`/`service`-only CHECK.
+  await db.query(`
+    ALTER TABLE oauth_grants
+      ADD COLUMN IF NOT EXISTS owner_kind TEXT NOT NULL DEFAULT 'recipe';
+    ALTER TABLE oauth_grants
+      ADD COLUMN IF NOT EXISTS context_id TEXT;
+    ALTER TABLE oauth_grants
+      ADD COLUMN IF NOT EXISTS bootstrapped_by_user_id TEXT;
+
+    ALTER TABLE oauth_grants
+      DROP CONSTRAINT IF EXISTS oauth_grants_kind_userid_check;
+    DO $$ BEGIN
+      ALTER TABLE oauth_grants
+        ADD CONSTRAINT oauth_grants_kind_userid_check
+        CHECK ((grant_kind = 'user' AND user_id IS NOT NULL)
+            OR (grant_kind = 'service' AND user_id IS NULL)
+            OR (grant_kind = 'shared' AND user_id IS NULL
+                AND context_id IS NOT NULL
+                AND bootstrapped_by_user_id IS NOT NULL));
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END $$;
+
+    -- Recreate oauth_grants_unique as a superset with owner_kind. Existing rows
+    -- are owner_kind='recipe', so the recipe user-grant uniqueness is preserved;
+    -- a McpServer owner (owner_kind='mcpserver') with the same ns/name can now
+    -- coexist. Governs user grants (non-null user_id) across owner domains.
+    ALTER TABLE oauth_grants
+      DROP CONSTRAINT IF EXISTS oauth_grants_unique;
+    DO $$ BEGIN
+      ALTER TABLE oauth_grants
+        ADD CONSTRAINT oauth_grants_unique
+        UNIQUE (owner_kind, recipe_namespace, recipe_name, user_id, oauth_client_id);
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END $$;
+
+    -- Shared-identity uniqueness: exactly one shared grant per
+    -- (owner, ns, name, context, client). The user/service grants keep their own
+    -- uniqueness (superset constraint + oauth_grants_service_unique). The key
+    -- asymmetry is deliberate: user grants keep user_id (per-user, global across
+    -- contexts), shared grants replace it with context_id (identity scoped to the
+    -- Context, prevents cross-context leakage; sec 5.2/U6).
+    CREATE UNIQUE INDEX IF NOT EXISTS oauth_grants_shared_unique
+      ON oauth_grants (owner_kind, recipe_namespace, recipe_name, context_id, oauth_client_id)
+      WHERE grant_kind = 'shared';
+    -- NOTE (R1-M2): oauth_grants_service_unique (applyOAuthServiceGrants above)
+    -- is DELIBERATELY left owner-blind — it is NOT recreated here with
+    -- owner_kind, unlike its two siblings (oauth_grants_unique,
+    -- oauth_grants_shared_unique). Rationale: service grants are recipe-only.
+    -- OAuth mcp-servers never create them — resolveServerOAuth only ever derives
+    -- grantScope 'user'|'context' (mcpServerOAuthSpec.ts), so an mcp-server's
+    -- grant_kind is never 'service'. Every service row therefore has
+    -- owner_kind='recipe', making (recipe_namespace, recipe_name, oauth_client_id)
+    -- unique without owner_kind in the key. If a future unit lets an
+    -- owner_kind='mcpserver' row take grant_kind='service', this index MUST gain
+    -- owner_kind (else a service INSERT could DO UPDATE a same-key recipe row's
+    -- tokens — silent cross-owner overwrite).
+  `)
+}
+
+async function applyDynamicClientsTable(db: DbClient): Promise<void> {
+  // DCR (RFC 7591) dynamic clients — sibling of `oauth_grants` (spec 02 C2,
+  // D-5, DEC-18). When an AS supports neither a pre-registered client nor CIMD,
+  // control-api registers a client dynamically and persists its credentials
+  // here, with the same at-rest guarantees as oauth_grants: client_secret and
+  // the RFC 7592 registration_access_token are AES-256-GCM encrypted via
+  // `encryptOAuthSecret` (never stored in the clear); client_id is the AS's
+  // public assignment and is mirrored into `spec.oauth.id` on the CR.
+  //
+  // Keyed per-server-CR: (owner_kind, server_namespace, server_name) mirror the
+  // exact coordinates of the pre-registered `${serverName}-oauth-client` Secret
+  // and of oauth_grants — the AS (untrusted) never names the primary key. The
+  // `issuer` column is indexed for audit and a possible additive per-issuer
+  // dedup later; it is deliberately NOT part of the uniqueness key.
+  //
+  // Additive + idempotent (CREATE TABLE IF NOT EXISTS): control-api-only, no CRD.
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS dynamic_clients (
+      id BIGSERIAL PRIMARY KEY,
+      owner_kind TEXT NOT NULL DEFAULT 'mcpserver',
+      server_namespace TEXT NOT NULL,
+      server_name TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      client_id TEXT NOT NULL,
+      client_mode TEXT NOT NULL,
+      client_secret_encrypted TEXT,
+      registration_access_token_encrypted TEXT,
+      registration_client_uri TEXT,
+      client_id_issued_at TIMESTAMPTZ,
+      client_secret_expires_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT dynamic_clients_owner_unique UNIQUE (owner_kind, server_namespace, server_name)
+    );
+    CREATE INDEX IF NOT EXISTS dynamic_clients_issuer_idx ON dynamic_clients (issuer);
+  `)
+}
+
+async function applyDynamicClientsRuntimeAccess(db: DbClient): Promise<void> {
+  // `dynamic_clients` was created (0119) after the base migration's
+  // `GRANT ... ON ALL TABLES IN SCHEMA public`, which only reaches tables that
+  // existed when it ran. Without this the runtime role has f/f/f/f on the table
+  // and no USAGE/SELECT/UPDATE on its identity sequence, so dynamicClientStore's
+  // upsert/select/delete fail and the deploy access-contract verifier aborts on
+  // a coverage violation. dynamicClientStore runs INSERT ... ON CONFLICT DO
+  // UPDATE, SELECT and DELETE → the legacy_dml (S/I/U/D) relation profile and
+  // the legacy_rw (USAGE/SELECT/UPDATE) sequence profile, matching oauth_grants.
+  // Plain GRANTs are idempotent; the table is freshly created with no PUBLIC
+  // grant, so no REVOKE is needed to keep the least-privilege envelope exact.
+  await db.query(`
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE dynamic_clients TO control_api_runtime;
+    GRANT USAGE, SELECT, UPDATE ON SEQUENCE dynamic_clients_id_seq TO control_api_runtime;
+  `)
+}
+
+async function applyOAuthInstallIdentity(db: DbClient): Promise<void> {
+  // Install identity for the DCR/OAuth Postgres state. Rows in dynamic_clients
+  // and oauth_grants were keyed only by (owner_kind, server_namespace,
+  // server_name), so no row knew WHICH installation of the McpServer it belonged
+  // to. Two columns give each row a lifetime owner:
+  //   - install_id: a token the remote-install saga mints before the CR exists,
+  //     so its own compensations only touch its own row.
+  //   - cr_uid: the apiserver's metadata.uid of the owning McpServer (unique per
+  //     object; a same-name reinstall gets a different uid), so post-uninstall
+  //     teardown and orphan reclaim can fence by the exact installation.
+  //
+  // A bound row (cr_uid set) must carry an install_id — the saga always mints one
+  // before binding the CR uid, so a bound-but-install-less row is impossible.
+  //
+  // Greenfield/additive: dynamic_clients ships only on this branch, so no
+  // backfill is possible or needed (legacy rows keep both columns NULL and the
+  // decision logic treats them as name-only). ADD COLUMN is covered by the table
+  // GRANTs from 0119/0120 (legacy_dml), so no new runtime-access grant is needed.
+  // Idempotent: ADD COLUMN IF NOT EXISTS, and each CHECK is guarded on
+  // pg_constraint (Postgres has no ADD CONSTRAINT IF NOT EXISTS).
+  await db.query(`
+    ALTER TABLE dynamic_clients ADD COLUMN IF NOT EXISTS install_id UUID;
+    ALTER TABLE dynamic_clients ADD COLUMN IF NOT EXISTS cr_uid TEXT;
+    ALTER TABLE oauth_grants ADD COLUMN IF NOT EXISTS cr_uid TEXT;
+
+    DO $$ BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'dynamic_clients'::regclass
+           AND conname = 'dynamic_clients_cr_uid_len'
+      ) THEN
+        ALTER TABLE dynamic_clients
+          ADD CONSTRAINT dynamic_clients_cr_uid_len
+          CHECK (cr_uid IS NULL OR char_length(cr_uid) <= 128);
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'dynamic_clients'::regclass
+           AND conname = 'dynamic_clients_bound_needs_install'
+      ) THEN
+        ALTER TABLE dynamic_clients
+          ADD CONSTRAINT dynamic_clients_bound_needs_install
+          CHECK (cr_uid IS NULL OR install_id IS NOT NULL);
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'oauth_grants'::regclass
+           AND conname = 'oauth_grants_cr_uid_len'
+      ) THEN
+        ALTER TABLE oauth_grants
+          ADD CONSTRAINT oauth_grants_cr_uid_len
+          CHECK (cr_uid IS NULL OR char_length(cr_uid) <= 128);
+      END IF;
+    END $$;
+  `)
+}
+
 async function ensureSchemaMigrationsTable(db: DbClient): Promise<void> {
   await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -6056,11 +7448,14 @@ async function recordMigration(db: DbClient, version: string): Promise<void> {
   )
 }
 
-async function applyPendingMigrations(db: DbClient): Promise<void> {
+async function applyPendingLegacyMigrations(db: DbClient): Promise<Set<string>> {
   await ensureSchemaMigrationsTable(db)
   const appliedVersions = await loadAppliedMigrationVersions(db)
 
   for (const migration of CONTROL_API_MIGRATIONS) {
+    // Everything through this bound runs in this single transaction; the versions
+    // after it belong to the PR1 runner (migrations/migrationRunner.ts).
+    if (migration.version > LAST_DEV_MIGRATION_VERSION) break
     if (appliedVersions.has(migration.version)) continue
     if (migration.legacyVersions?.some(version => appliedVersions.has(version))) {
       await recordMigration(db, migration.version)
@@ -6071,30 +7466,153 @@ async function applyPendingMigrations(db: DbClient): Promise<void> {
     await recordMigration(db, migration.version)
     appliedVersions.add(migration.version)
   }
+  return appliedVersions
+}
+
+async function preparePasswordAdmissionMigrationFence(
+  db: DbClient,
+  appliedVersions: Set<string>
+): Promise<boolean> {
+  if (appliedVersions.has(PASSWORD_SUCCESS_ADMISSION_MIGRATION)) return false
+
+  const result = await db.query(`
+    SELECT to_regclass('public.password_identifier_state') AS identifier_state,
+           to_regclass('public.password_verification_work') AS work_owner,
+           to_regclass('public.users') AS users
+  `)
+  const tables = result.rows[0] as
+    | { identifier_state: string | null; work_owner: string | null; users: string | null }
+    | undefined
+  if (!tables?.identifier_state) {
+    if (appliedVersions.size > 0 || tables?.users) {
+      throw new Error(
+        'password admission upgrade is blocked: pre-existing application schema or migration history has no identifier admission state to establish a legacy fence; ' +
+          'deploy the owner-aware release that applies migrations 0126_bug192_password_admission, 0127_password_evaluation_retention, and 0128_password_work_ownership, complete its Recreate rollout, and verify old verifier processes cannot resume before retrying migration 0130_password_login_success_admission'
+      )
+    }
+    return false
+  }
+  if (!tables.work_owner) {
+    throw new Error(
+      'password admission upgrade is blocked: existing identifier state has no durable verifier owner; ' +
+        'deploy the release that applies migration 0128_password_work_ownership, complete its Recreate rollout, and verify old verifier processes cannot resume before retrying migration 0130_password_login_success_admission'
+    )
+  }
+
+  const requiredAdmissionMigrations = [
+    '0126_bug192_password_admission',
+    '0127_password_evaluation_retention',
+    '0128_password_work_ownership',
+  ]
+  const requiredAdmissionMigrationReceipts = requiredAdmissionMigrations.flatMap(version => {
+    const migration = CONTROL_API_MIGRATIONS.find(candidate => candidate.version === version)
+    return migration ? [version, ...(migration.legacyVersions ?? [])] : [version]
+  })
+  const receiptResult = await db.query(
+    `SELECT version FROM schema_migrations
+      WHERE version = ANY($1::text[])
+      /* password-admission-required-receipts */`,
+    [requiredAdmissionMigrationReceipts]
+  )
+  const recordedAdmissionMigrations = new Set(
+    receiptResult.rows.map(row => String((row as { version: string }).version))
+  )
+  const missingAdmissionMigrations = requiredAdmissionMigrations.filter(version => {
+    const migration = CONTROL_API_MIGRATIONS.find(candidate => candidate.version === version)
+    return (
+      !migration ||
+      (!recordedAdmissionMigrations.has(version) &&
+        !migration.legacyVersions?.some(legacyVersion =>
+          recordedAdmissionMigrations.has(legacyVersion)
+        ))
+    )
+  })
+  if (missingAdmissionMigrations.length > 0) {
+    throw new Error(
+      'password admission upgrade is blocked: existing admission tables lack required migration receipts ' +
+        `${missingAdmissionMigrations.join(', ')}; complete the owner-aware Recreate rollout and verify old verifier processes cannot resume before retrying migration 0130_password_login_success_admission`
+    )
+  }
+
+  // dev set only a 60 s lock timeout here and inherited the pool's 15 s
+  // statement timeout. The migration session sets its own 15 s statement
+  // bound, so this transaction raises both to 60 s for the fence wait.
+  await db.query("SET LOCAL lock_timeout = '60s'")
+  await db.query("SET LOCAL statement_timeout = '60s'")
+  await preparePasswordAdmissionRolloutFence(db)
+  return true
+}
+
+async function waitForPasswordVerifierDrain(db: DbClient): Promise<void> {
+  for (;;) {
+    if ((await passwordVerificationOwnerCount(db)) === 0) return
+    // The surrounding Kubernetes migration Job provides the established finite
+    // rollout deadline. Never clear or age-reclaim a durable owner here.
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
 }
 
 export async function initDb(db: DbConnector = pool): Promise<void> {
   const client = await db.connect()
   let locked = false
   let inTransaction = false
+  let destroySession = false
 
   try {
+    for (const sql of migrationSessionBoundsSql(false)) {
+      await client.query(sql)
+    }
     await client.query(`SELECT pg_advisory_lock(${INIT_DB_LOCK_KEY_SQL})`)
     locked = true
 
+    // Ensure the rollout fence is durably committed before the schema transaction
+    // can alter the old verifier's admission state. The session advisory lock is
+    // held across both phases and the owner drain, but no database transaction is.
     await client.query('BEGIN')
     inTransaction = true
-
-    await applyPendingMigrations(client)
-
+    await client.query('SET LOCAL synchronous_commit = on')
+    await ensureSchemaMigrationsTable(client)
+    const initialAppliedVersions = await loadAppliedMigrationVersions(client)
+    const drainLegacyVerifiers = await preparePasswordAdmissionMigrationFence(
+      client,
+      initialAppliedVersions
+    )
     await client.query('COMMIT')
     inTransaction = false
+
+    if (drainLegacyVerifiers) await waitForPasswordVerifierDrain(client)
+
+    await client.query('BEGIN')
+    inTransaction = true
+    await client.query('SET LOCAL synchronous_commit = on')
+    await client.query("SET LOCAL app.password_admission_rollout_migration = 'v2'")
+    const appliedVersions = await applyPendingLegacyMigrations(client)
+    // The explicit readiness probe is meaningful after the migration row is
+    // visible in PostgreSQL. Lightweight migration fakes do not persist rows;
+    // startup still performs this probe through assertDbReady().
+    const completedVersions = await loadAppliedMigrationVersions(client)
+    if (
+      !initialAppliedVersions.has(PASSWORD_SUCCESS_ADMISSION_MIGRATION) &&
+      completedVersions.has(PASSWORD_SUCCESS_ADMISSION_MIGRATION)
+    ) {
+      await assertPasswordAdmissionRolloutReady(client)
+    }
+    await client.query('COMMIT')
+    inTransaction = false
+
+    await applyPendingPr1Migrations({
+      db: client,
+      migrations: CONTROL_API_MIGRATIONS,
+      appliedVersions,
+      recordMigration,
+    })
   } catch (error) {
+    destroySession = true
     if (inTransaction) {
       try {
         await client.query('ROLLBACK')
       } catch (rollbackError) {
-        console.warn('[ControlAPI] initDb rollback failed:', rollbackError)
+        migrationLogger.warn({ err: rollbackError }, 'Database migration rollback failed')
       }
     }
     throw error
@@ -6103,41 +7621,162 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
       try {
         await client.query(`SELECT pg_advisory_unlock(${INIT_DB_LOCK_KEY_SQL})`)
       } catch (unlockError) {
-        console.warn('[ControlAPI] initDb advisory unlock failed:', unlockError)
+        destroySession = true
+        migrationLogger.warn({ err: unlockError }, 'Database migration advisory unlock failed')
       }
     }
-    client.release()
+    client.release(destroySession)
   }
 }
 
 export async function assertDbReady(db: DbClient = pool): Promise<void> {
-  const requiredVersion = CONTROL_API_MIGRATIONS.at(-1)?.version
-  if (!requiredVersion) throw new Error('Control API database has no registered migrations')
-  const result = await db.query(
-    'SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1) AS ready',
-    [requiredVersion]
-  )
-  if (!(result.rows[0] as { ready?: boolean } | undefined)?.ready) {
-    throw new Error(`Control API database is not ready: migration ${requiredVersion} is required`)
+  if (!CONTROL_API_MIGRATIONS.length) {
+    throw new Error('Control API database has no registered migrations')
+  }
+  const applied = await loadAppliedMigrationVersions(db)
+  const missing = CONTROL_API_MIGRATIONS.filter(migration => {
+    if (applied.has(migration.version)) return false
+    return !migration.legacyVersions?.some(version => applied.has(version))
+  }).map(migration => migration.version)
+  if (missing.length) {
+    throw new Error(`Control API database is not ready: missing migrations ${missing.join(', ')}`)
+  }
+  if (applied.has(PASSWORD_SUCCESS_ADMISSION_MIGRATION)) {
+    await assertPasswordAdmissionRolloutReady(db)
   }
 }
 
 export async function withTransaction<T>(
-  work: (db: DbTransactionClient) => Promise<T>
+  work: (db: DbTransactionClient) => Promise<T>,
+  // Injectable only so the carrier's client lifecycle can be unit-tested against
+  // a fake Pool; production always uses the module-level core pool.
+  txPool: Pool = pool,
+  options: DbTransactionOptions = {}
 ): Promise<T> {
-  const client = (await pool.connect()) as PoolClient
+  const signal = options.signal
+  const mapDatabaseFailure = (error: unknown): unknown =>
+    options.onDatabaseFailure ? options.onDatabaseFailure(error) : error
+  signal?.throwIfAborted()
+  let client: PoolClient & Pick<Client, 'end' | 'connection'>
+  try {
+    client = (await txPool.connect()) as typeof client
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw mapDatabaseFailure(error)
+  }
   let transactionStarted = false
   let commitSent = false
+  let transactionFinished = false
+  let originalIdleTimeout: string | undefined
   let releaseError: Error | boolean | undefined
+
+  // pg-pool removes its idle 'error' listener while a client is checked out.
+  // Hold one for the transaction lifetime so out-of-band backend termination
+  // cannot become an uncaught EventEmitter error, and destroy the poisoned
+  // connection on release.
+  let asyncClientError: Error | undefined
+  const onClientError = (err: unknown): void => {
+    asyncClientError ??= err instanceof Error ? err : new Error(String(err))
+  }
+  client.on('error', onClientError)
+
+  let termination: Promise<void> | undefined
+  const terminateClient = (reason: Error | boolean): void => {
+    releaseError ??= reason
+    if (termination) return
+    termination = client.end().catch(error => {
+      releaseError ??= error instanceof Error ? error : true
+    })
+    client.connection.stream.destroy()
+  }
+  const onAbort = (): void => {
+    terminateClient(signal?.reason instanceof Error ? signal.reason : true)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
+
+  const executeQuery = async (
+    text: string,
+    values?: unknown[],
+    checkSignalAfter = true
+  ): Promise<{ rows: unknown[]; rowCount: number | null }> => {
+    signal?.throwIfAborted()
+    try {
+      const result = await client.query(text, values)
+      if (checkSignalAfter) signal?.throwIfAborted()
+      return result
+    } catch (error) {
+      if (
+        text === 'COMMIT' &&
+        commitSent &&
+        !transactionFinished &&
+        !isDefinitivePostgresCommitErrorResponse(error)
+      ) {
+        options.onCommitOutcomeUnknown?.()
+      }
+      signal?.throwIfAborted()
+      throw mapDatabaseFailure(error)
+    }
+  }
+
+  const transactionClient: DbClient =
+    signal || options.onDatabaseFailure
+      ? Object.assign(Object.create(client) as DbClient, {
+          query: (text: string, values?: unknown[]) => executeQuery(text, values),
+        })
+      : (client as DbClient)
   try {
-    await client.query('BEGIN')
+    signal?.throwIfAborted()
+    if (signal) {
+      const settings = await client.query<{
+        statement_timeout_ms: string | null
+        idle_timeout_ms: string | null
+      }>(`SELECT
+        (SELECT setting FROM pg_settings WHERE name = 'statement_timeout') AS statement_timeout_ms,
+        (SELECT setting FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout') AS idle_timeout_ms`)
+      signal.throwIfAborted()
+      const statementTimeout = settings.rows[0]?.statement_timeout_ms
+      const idleTimeout = settings.rows[0]?.idle_timeout_ms
+      const statementMs = Number(statementTimeout)
+      const idleMs = Number(idleTimeout)
+      if (
+        typeof statementTimeout !== 'string' ||
+        !/^\d+$/.test(statementTimeout) ||
+        !Number.isInteger(statementMs) ||
+        statementMs < 100 ||
+        statementMs > 30_000 ||
+        typeof idleTimeout !== 'string' ||
+        !/^\d+$/.test(idleTimeout) ||
+        !Number.isSafeInteger(idleMs)
+      ) {
+        throw new Error('Invalid effective PostgreSQL cancellation timeout bounds')
+      }
+      if (idleMs === 0 || idleMs > statementMs) {
+        originalIdleTimeout = idleTimeout
+        await client.query('SELECT set_config($1, $2, false)', [
+          'idle_in_transaction_session_timeout',
+          statementTimeout,
+        ])
+        signal.throwIfAborted()
+      }
+    }
+    await executeQuery('BEGIN', undefined, false)
     transactionStarted = true
+    signal?.throwIfAborted()
+    if (signal) {
+      signal.throwIfAborted()
+      await client.query("SET LOCAL client_connection_check_interval = '100ms'")
+    }
     // The brand is nominal-only (a declared unique symbol); the checked-out
     // client IS the transaction session, so this cast is the single blessed
     // point where the brand is minted (issue #375 M3).
-    const result = await work(client as unknown as DbTransactionClient)
+    signal?.throwIfAborted()
+    const result = await work(transactionClient as unknown as DbTransactionClient)
+    signal?.throwIfAborted()
     commitSent = true
-    await client.query('COMMIT')
+    await executeQuery('COMMIT', undefined, false)
+    transactionFinished = true
+    options.onCommitAcknowledged?.()
     return result
   } catch (error) {
     if (commitSent || !transactionStarted) {
@@ -6145,12 +7784,51 @@ export async function withTransaction<T>(
     } else {
       try {
         await client.query('ROLLBACK')
+        transactionFinished = true
       } catch (rollbackError) {
-        releaseError = rollbackError instanceof Error ? rollbackError : true
+        if (!signal?.aborted) {
+          releaseError = rollbackError instanceof Error ? rollbackError : true
+        }
       }
     }
+    signal?.throwIfAborted()
     throw error
   } finally {
+    if (
+      originalIdleTimeout !== undefined &&
+      transactionFinished &&
+      !releaseError &&
+      !asyncClientError &&
+      !signal?.aborted
+    ) {
+      try {
+        await client.query('SELECT set_config($1, $2, false)', [
+          'idle_in_transaction_session_timeout',
+          originalIdleTimeout,
+        ])
+      } catch (restoreError) {
+        releaseError = restoreError instanceof Error ? restoreError : true
+      }
+    }
+    if (signal && (releaseError || asyncClientError || signal.aborted)) {
+      terminateClient(
+        signal.aborted
+          ? signal.reason instanceof Error
+            ? signal.reason
+            : true
+          : (releaseError ?? asyncClientError ?? true)
+      )
+    }
+    if (termination) await termination
+    signal?.removeEventListener('abort', onAbort)
+    client.removeListener('error', onClientError)
+    // A client that emitted 'error' mid-checkout is poisoned; destroy it. Keep an
+    // existing releaseError (the primary failure from work/commit/rollback) and
+    // adopt the async one only when the sync path saw none, so a truthy value
+    // always reaches release() and pg-pool never recycles the bad connection.
+    if (asyncClientError && !releaseError) {
+      releaseError = asyncClientError
+    }
     client.release(releaseError)
   }
 }
@@ -6175,6 +7853,18 @@ const LLM_MODEL_LOCK_NAMESPACE = 'llm-model:'
 export const HOST_MODEL_WRITE_CARRIER_IDLE_TIMEOUT_MS = boundedEnvInteger(
   'CONTROL_API_HOST_MODEL_WRITE_LOCK_IDLE_TIMEOUT_MS',
   DEFAULT_CARRIER_IDLE_TIMEOUT_MS,
+  MIN_CARRIER_IDLE_TIMEOUT_MS,
+  MAX_CARRIER_IDLE_TIMEOUT_MS
+)
+
+// Idle-in-transaction bound for the REACTIVE OAuth-refresh carrier transaction —
+// the one that holds a per-grant `FOR UPDATE` row lock across the refresh POST.
+// Default 20s > the 15s HTTP AbortSignal so the client aborts a hung AS first;
+// the GUC is only the backstop for a wedged abort. Same [1s, 60s] bounds as the
+// host↔model carrier.
+export const OAUTH_REFRESH_LOCK_CARRIER_IDLE_TIMEOUT_MS = boundedEnvInteger(
+  'CONTROL_API_OAUTH_REFRESH_LOCK_IDLE_TIMEOUT_MS',
+  20_000,
   MIN_CARRIER_IDLE_TIMEOUT_MS,
   MAX_CARRIER_IDLE_TIMEOUT_MS
 )
@@ -6221,4 +7911,27 @@ export async function boundCarrierTransactionIdleTimeout(
   ms: number = HOST_MODEL_WRITE_CARRIER_IDLE_TIMEOUT_MS
 ): Promise<void> {
   await db.query(`SELECT set_config('idle_in_transaction_session_timeout', $1, true)`, [String(ms)])
+}
+
+/**
+ * Prove the carrier session is still in its transaction before a Kubernetes
+ * write. `idle_in_transaction_session_timeout` ends the session while this
+ * process is waiting on something else; the next statement fails. Callers must
+ * not dispatch the write after that failure.
+ */
+export async function assertCarrierTransactionAlive(db: DbTransactionClient): Promise<void> {
+  await db.query('SELECT 1')
+}
+
+/**
+ * Bound the idle-in-transaction tenancy of the reactive OAuth-refresh carrier
+ * transaction — the one that HOLDS the per-grant `FOR UPDATE` row lock across the
+ * refresh POST (mini-spec 16, R2-M1). While that POST is awaited no statement
+ * runs, so this GUC is the only timeout that can release the row lock + pool
+ * connection if the AS hangs. Thin wrapper over
+ * {@link boundCarrierTransactionIdleTimeout} pinned to the OAuth carrier's own
+ * env-bounded value.
+ */
+export async function boundOAuthRefreshLockIdleTimeout(db: DbTransactionClient): Promise<void> {
+  await boundCarrierTransactionIdleTimeout(db, OAUTH_REFRESH_LOCK_CARRIER_IDLE_TIMEOUT_MS)
 }

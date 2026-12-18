@@ -1,27 +1,40 @@
 import type { FormEvent } from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useAuthContext } from '@contexts/AuthContext'
-import { Button, Field, IconButton, MenuItem, StatusBanner, TextInput } from '@components/Common'
-import { ConfirmDialog } from '@components/ConfirmDialog'
-import {
-  LOCALHOST_RUNTIME_CONFIG_OPTION_ID,
-  createLocalhostRuntimeConfigOption,
-} from '@constants/runtimeConfig'
-import { formatDesktopAppVersionTooltip, useDesktopAppInfo } from '@hooks/useDesktopAppInfo'
-import type { DesktopRuntimeConfigOption } from '../../../../src/types'
+import { AuthBrand } from '@components/AuthBrand'
+import { BrowserSignInPanel } from '@components/BrowserSignInPanel'
+import { Button, Field, StatusBanner, TextInput } from '@components/Common'
+import { RuntimeConfigDock } from '@components/RuntimeConfigDock'
+import { BROWSER_SIGN_IN_COPY } from '@constants/browserSignIn'
 
+/**
+ * Sign-in for a configured environment.
+ *
+ * A cold install never reaches this page — the unauthenticated branch renders
+ * onboarding instead, so the invitation email form that used to
+ * live here now belongs to the wizard's invited step. AuthPage has
+ * exactly one mode again: sign in, plus the environment dock and its inline
+ * add-environment form.
+ *
+ * How to sign in comes from main's login model for the bound environment
+ * (design §10.1): "Continue with <label>", the password form, or both, and
+ * otherwise a message with Retry and no form. The page reads the model each
+ * time it shows.
+ */
 export function AuthPage() {
   const {
+    booting,
     busy,
     email,
     password,
-    desktopSetupStarted,
+    runtimeConfigState,
     runtimeConfigSetupName,
     runtimeConfigSetupExternalRestApiBaseUrl,
     authTransitioning,
-    runtimeConfigState,
-    runtimeConfigMissing,
     backendSwitchHint,
+    browserSignIn,
+    loginScreen,
+    refreshLoginMethods,
     setEmail,
     setPassword,
     setRuntimeConfigSetupName,
@@ -29,49 +42,43 @@ export function AuthPage() {
     setStatus,
     handlePasswordLogin,
     handleSwitchLoginBackend,
-    handleStartDesktopSetup,
     handleSaveRuntimeConfig,
-    handleDeleteRuntimeConfig,
-    handleSelectRuntimeConfig,
-    handleClearRuntimeConfigSelection,
+    handleStartBrowserSignIn,
+    handleCancelBrowserSignIn,
   } = useAuthContext()
 
-  const runtimeConfigOptions = runtimeConfigState?.options || []
-  const activeRuntimeConfigId = runtimeConfigState?.activeOptionId ?? null
-  const selectedRuntimeConfig = runtimeConfigOptions.find(
-    option => option.id === activeRuntimeConfigId
-  )
+  // Main reads the methods each time the login screen shows (design §10.1). Nothing else reads
+  // them on mount, so without this the model stays `loading`.
+  useEffect(() => {
+    refreshLoginMethods()
+  }, [refreshLoginMethods])
+
+  // While a browser sign-in redeems, main is installing a session the server already issued; a
+  // password sign-in now would discard it (D14, G1-m7). A waiting one leaves the form usable
+  // (decision 9).
+  const redeeming = browserSignIn.phase === 'redeeming'
   const hasPasswordLoginCredentials = Boolean(email.trim()) && Boolean(password)
   const [runtimeSetupVisible, setRuntimeSetupVisible] = useState(false)
+  const environmentKey = runtimeConfigState?.envKey
+  const [passwordView, setPasswordView] = useState<{
+    environmentKey: string | undefined
+    selected?: boolean
+  }>({ environmentKey })
+  // Start each environment at its own available methods.
+  if (passwordView.environmentKey !== environmentKey) setPasswordView({ environmentKey })
   const hasRuntimeSetupValues =
     Boolean(runtimeConfigSetupName.trim()) &&
     Boolean(runtimeConfigSetupExternalRestApiBaseUrl.trim())
-  const [runtimeMenuOpen, setRuntimeMenuOpen] = useState(false)
   const [forgotPasswordBusy, setForgotPasswordBusy] = useState(false)
-  const [pendingDeleteOption, setPendingDeleteOption] = useState<DesktopRuntimeConfigOption | null>(
-    null
-  )
-  const runtimeDockRef = useRef<HTMLDivElement | null>(null)
-  const savedRuntimeConfigOptions = runtimeConfigOptions.filter(option => option.source === 'file')
-  const localhostRuntimeConfigOption = runtimeConfigOptions.find(
-    option => option.source === 'localhost'
-  )
-  const displayedLocalhostRuntimeConfigOption =
-    localhostRuntimeConfigOption || createLocalhostRuntimeConfigOption()
-  const desktopAppInfo = useDesktopAppInfo()
-  const desktopVersionTooltip = formatDesktopAppVersionTooltip(desktopAppInfo)
+  // `authTransitioning` also holds while a browser sign-in redeems (decision 8), which is not a
+  // password sign-in, so the submit says "Signing in..." only for the flows that set the flag
+  // themselves (R-15).
+  const passwordSigningIn = authTransitioning && !redeeming
 
   const handlePasswordSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!busy && hasPasswordLoginCredentials) {
+    if (!busy && !redeeming && hasPasswordLoginCredentials) {
       handlePasswordLogin()
-    }
-  }
-
-  const handleInvitationSetupSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!busy && email.trim()) {
-      handleStartDesktopSetup()
     }
   }
 
@@ -88,9 +95,14 @@ export function AuthPage() {
     }
   }
 
+  // Saving an environment and the backend switch change the binding, which would discard a
+  // browser sign-in that redeems (R-38). The controller refuses both then (I-1); the page shows
+  // it by disabling them on the widened flag, as the dock does.
+  const environmentChangeBlocked = busy || authTransitioning
+
   const handleRuntimeSetupSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!busy && hasRuntimeSetupValues) {
+    if (!environmentChangeBlocked && hasRuntimeSetupValues) {
       handleSaveRuntimeConfig().then(state => {
         if (state) setRuntimeSetupVisible(false)
       })
@@ -101,66 +113,158 @@ export function AuthPage() {
     setRuntimeSetupVisible(false)
   }
 
-  const handleRuntimeOptionSelect = (optionId: string) => {
-    setRuntimeMenuOpen(false)
-    if (
-      optionId === activeRuntimeConfigId &&
-      (selectedRuntimeConfig?.source === 'localhost' ||
-        optionId === LOCALHOST_RUNTIME_CONFIG_OPTION_ID)
-    ) {
-      handleClearRuntimeConfigSelection()
-      return
-    }
-    handleSelectRuntimeConfig(optionId)
-  }
+  const renderPasswordForm = (canGoBack: boolean) => (
+    <form className="auth-form-stack" onSubmit={handlePasswordSubmit}>
+      <Field label="Email" htmlFor="email-input" wrapperClassName="auth-form-row">
+        <TextInput
+          id="email-input"
+          autoFocus={canGoBack}
+          type="email"
+          placeholder="you@evenfire.com"
+          value={email}
+          disabled={redeeming}
+          onChange={event => setEmail(event.target.value)}
+        />
+      </Field>
+      <Field label="Password" htmlFor="password-input" wrapperClassName="auth-form-row">
+        <TextInput
+          id="password-input"
+          type="password"
+          placeholder="Your password"
+          value={password}
+          disabled={redeeming}
+          onChange={event => setPassword(event.target.value)}
+        />
+      </Field>
+      <Button block disabled={!hasPasswordLoginCredentials || busy || redeeming} type="submit">
+        {passwordSigningIn ? (
+          <span className="auth-button-loading">
+            <span className="auth-button-spinner" aria-hidden="true" />
+            Signing in...
+          </span>
+        ) : (
+          'Sign in'
+        )}
+      </Button>
+      <button
+        type="button"
+        className="auth-inline-link"
+        onClick={() => void handleForgotPasswordClick()}
+        disabled={busy || forgotPasswordBusy}
+      >
+        Forgot password
+      </button>
+      {canGoBack ? (
+        <Button
+          block
+          variant="ghost"
+          disabled={busy}
+          onClick={() => setPasswordView({ environmentKey, selected: false })}
+        >
+          Back
+        </Button>
+      ) : null}
+      {backendSwitchHint ? (
+        <StatusBanner tone="warn">
+          <span className="auth-backend-hint">
+            <span>
+              Couldn’t reach <strong>{backendSwitchHint.activeLabel}</strong>. A local Evenfire
+              looks like it’s running — switch to <strong>{backendSwitchHint.targetLabel}</strong>{' '}
+              and retry?
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="soft"
+              block
+              disabled={environmentChangeBlocked}
+              onClick={() => void handleSwitchLoginBackend()}
+            >
+              {`Switch to ${backendSwitchHint.targetLabel} & retry`}
+            </Button>
+          </span>
+        </StatusBanner>
+      ) : null}
+    </form>
+  )
 
-  const confirmDeleteRuntimeOption = () => {
-    if (!pendingDeleteOption) return
-    handleDeleteRuntimeConfig(pendingDeleteOption.id)
-    setPendingDeleteOption(null)
-  }
-
-  useEffect(() => {
-    if (!runtimeMenuOpen) {
-      return
-    }
-
-    const handleDocumentPointerDown = (event: PointerEvent) => {
-      if (runtimeDockRef.current?.contains(event.target as Node)) {
-        return
+  /** The login screen for main's model (design §10.1). */
+  const renderLoginScreen = () => {
+    switch (loginScreen.kind) {
+      case 'loading':
+        return (
+          <p className="auth-flow-card__copy" role="status">
+            <span className="auth-button-loading">
+              <span className="auth-button-spinner" aria-hidden="true" />
+              {BROWSER_SIGN_IN_COPY.loadingMethods}
+            </span>
+          </p>
+        )
+      case 'misconfigured':
+      case 'unreachable':
+        // No form and no guess: Retry reads the methods again. Not while an auth action runs:
+        // a binding change in flight (each sets `busy`) has moved the request epoch, and a read
+        // sent then could apply the binding being left until the change's own read lands
+        // (Task 13 review).
+        return (
+          <div className="auth-form-stack">
+            {loginScreen.kind === 'misconfigured' ? (
+              <StatusBanner tone="error" text={BROWSER_SIGN_IN_COPY.misconfigured} />
+            ) : (
+              <StatusBanner tone="warn" text={BROWSER_SIGN_IN_COPY.unreachable} />
+            )}
+            <Button
+              block
+              disabled={busy || authTransitioning}
+              onClick={() => refreshLoginMethods()}
+            >
+              {BROWSER_SIGN_IN_COPY.retry}
+            </Button>
+          </div>
+        )
+      case 'methods': {
+        const { provider, password: passwordAllowed } = loginScreen
+        const showPasswordForm = passwordAllowed && (!provider || passwordView.selected === true)
+        return (
+          <>
+            {provider ? (
+              <BrowserSignInPanel
+                label={provider.label}
+                showStart={!showPasswordForm}
+                view={browserSignIn}
+                startDisabled={booting || busy || authTransitioning}
+                onStart={() => void handleStartBrowserSignIn()}
+                onCancel={handleCancelBrowserSignIn}
+              />
+            ) : null}
+            {showPasswordForm ? renderPasswordForm(provider !== null) : null}
+            {provider && passwordAllowed && !showPasswordForm ? (
+              <Button
+                block
+                variant="soft"
+                color="neutral"
+                autoFocus={passwordView.selected === false}
+                onClick={() => setPasswordView({ environmentKey, selected: true })}
+              >
+                {BROWSER_SIGN_IN_COPY.passwordOption}
+              </Button>
+            ) : null}
+          </>
+        )
       }
-
-      setRuntimeMenuOpen(false)
     }
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setRuntimeMenuOpen(false)
-      }
-    }
-
-    document.addEventListener('pointerdown', handleDocumentPointerDown)
-    document.addEventListener('keydown', handleEscape)
-
-    return () => {
-      document.removeEventListener('pointerdown', handleDocumentPointerDown)
-      document.removeEventListener('keydown', handleEscape)
-    }
-  }, [runtimeMenuOpen])
+  }
 
   return (
     <main className="auth-page">
       <section className="auth-card glass-card">
         <header className="auth-card__header">
-          <div className="auth-brand" title={desktopVersionTooltip}>
-            <img className="auth-brand-mark" src="./logo.svg" alt="" aria-hidden="true" />
-            <span className="auth-brand-copy">
-              <span className="auth-brand-title">Evenfire</span>
-              <span className="auth-brand-subtitle">Desktop App</span>
-            </span>
-          </div>
+          <AuthBrand />
         </header>
 
+        {/* Sign-in stays content-sized. The fixed height belongs to the
+            onboarding wizard, which needs it because its steps differ wildly
+            in length; sign-in has one short form and reads better snug. */}
         {runtimeSetupVisible ? (
           <form className="auth-form-stack" onSubmit={handleRuntimeSetupSubmit}>
             <Field
@@ -189,7 +293,11 @@ export function AuthPage() {
                 onChange={event => setRuntimeConfigSetupExternalRestApiBaseUrl(event.target.value)}
               />
             </Field>
-            <Button block disabled={!hasRuntimeSetupValues || busy} type="submit">
+            <Button
+              block
+              disabled={!hasRuntimeSetupValues || environmentChangeBlocked}
+              type="submit"
+            >
               Save environment
             </Button>
             <button
@@ -201,236 +309,11 @@ export function AuthPage() {
               Go back to login
             </button>
           </form>
-        ) : null}
-
-        {!runtimeConfigMissing && !runtimeSetupVisible ? (
-          <form className="auth-form-stack" onSubmit={handlePasswordSubmit}>
-            <Field label="Email" htmlFor="email-input" wrapperClassName="auth-form-row">
-              <TextInput
-                id="email-input"
-                type="email"
-                placeholder="you@evenfire.com"
-                value={email}
-                onChange={event => setEmail(event.target.value)}
-              />
-            </Field>
-            <Field label="Password" htmlFor="password-input" wrapperClassName="auth-form-row">
-              <TextInput
-                id="password-input"
-                type="password"
-                placeholder="Your password"
-                value={password}
-                onChange={event => setPassword(event.target.value)}
-              />
-            </Field>
-            <Button block disabled={!hasPasswordLoginCredentials || busy} type="submit">
-              {authTransitioning ? (
-                <span className="auth-button-loading">
-                  <span className="auth-button-spinner" aria-hidden="true" />
-                  Signing in...
-                </span>
-              ) : (
-                'Sign in'
-              )}
-            </Button>
-            <button
-              type="button"
-              className="auth-inline-link"
-              onClick={() => void handleForgotPasswordClick()}
-              disabled={busy || forgotPasswordBusy}
-            >
-              Forgot password
-            </button>
-            {backendSwitchHint ? (
-              <StatusBanner tone="warn">
-                <span className="auth-backend-hint">
-                  <span>
-                    Couldn’t reach <strong>{backendSwitchHint.activeLabel}</strong>. A local
-                    Evenfire looks like it’s running — switch to{' '}
-                    <strong>{backendSwitchHint.targetLabel}</strong> and retry?
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="soft"
-                    block
-                    disabled={busy}
-                    onClick={() => void handleSwitchLoginBackend()}
-                  >
-                    {`Switch to ${backendSwitchHint.targetLabel} & retry`}
-                  </Button>
-                </span>
-              </StatusBanner>
-            ) : null}
-          </form>
-        ) : null}
-
-        {runtimeConfigMissing && !runtimeSetupVisible ? (
-          <form className="auth-form-stack" onSubmit={handleInvitationSetupSubmit}>
-            <Field
-              label="Email"
-              htmlFor="desktop-setup-email-input"
-              wrapperClassName="auth-form-row"
-            >
-              <TextInput
-                id="desktop-setup-email-input"
-                type="email"
-                placeholder="you@evenfire.com"
-                value={email}
-                onChange={event => setEmail(event.target.value)}
-              />
-            </Field>
-            <Button block disabled={!email.trim() || busy} type="submit">
-              {authTransitioning ? (
-                <span className="auth-button-loading">
-                  <span className="auth-button-spinner" aria-hidden="true" />
-                  Opening setup...
-                </span>
-              ) : desktopSetupStarted ? (
-                'Open setup again'
-              ) : (
-                'Continue setup'
-              )}
-            </Button>
-          </form>
-        ) : null}
+        ) : (
+          renderLoginScreen()
+        )}
       </section>
-      {runtimeConfigState ? (
-        <aside className="auth-runtime-dock" ref={runtimeDockRef}>
-          <IconButton
-            className="auth-runtime-dock__toggle"
-            aria-label="Open environment selector"
-            aria-expanded={runtimeMenuOpen}
-            aria-controls="auth-runtime-dock-panel"
-            label="Open environment selector"
-            onClick={() => setRuntimeMenuOpen(open => !open)}
-            variant="soft"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <path d="M19.43 12.98a7.9 7.9 0 0 0 .05-.98 7.9 7.9 0 0 0-.05-.98l2.11-1.65a.48.48 0 0 0 .12-.61l-2-3.46a.49.49 0 0 0-.58-.22l-2.49 1a7.2 7.2 0 0 0-1.7-.98l-.38-2.65A.49.49 0 0 0 14 2h-4a.49.49 0 0 0-.49.41l-.38 2.65a7.2 7.2 0 0 0-1.7.98l-2.49-1a.49.49 0 0 0-.58.22l-2 3.46a.48.48 0 0 0 .12.61l2.11 1.65a7.9 7.9 0 0 0-.05.98 7.9 7.9 0 0 0 .05.98l-2.11 1.65a.48.48 0 0 0-.12.61l2 3.46a.49.49 0 0 0 .58.22l2.49-1a7.2 7.2 0 0 0 1.7.98l.38 2.65A.49.49 0 0 0 10 22h4a.49.49 0 0 0 .49-.41l.38-2.65a7.2 7.2 0 0 0 1.7-.98l2.49 1a.49.49 0 0 0 .58-.22l2-3.46a.48.48 0 0 0-.12-.61Zm-7.43 2.52A3.5 3.5 0 1 1 15.5 12 3.5 3.5 0 0 1 12 15.5Z" />
-            </svg>
-          </IconButton>
-          {runtimeMenuOpen ? (
-            <div className="auth-runtime-dock__panel glass-card" id="auth-runtime-dock-panel">
-              <div className="auth-runtime-menu__header">
-                <span className="auth-runtime-menu__label">Environment</span>
-                <IconButton
-                  aria-label="Add environment"
-                  disabled={busy || authTransitioning}
-                  label="Add environment"
-                  onClick={() => {
-                    setRuntimeMenuOpen(false)
-                    setRuntimeSetupVisible(true)
-                  }}
-                  size="sm"
-                  variant="ghost"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                    <path d="M12 5v14" />
-                    <path d="M5 12h14" />
-                  </svg>
-                </IconButton>
-              </div>
-              <div className="auth-runtime-menu">
-                {savedRuntimeConfigOptions.length > 0 ? (
-                  <section className="auth-runtime-menu__section">
-                    {savedRuntimeConfigOptions.map(option => {
-                      const selected = option.id === activeRuntimeConfigId
-                      return (
-                        <div
-                          key={option.id}
-                          className={`auth-runtime-menu__row${selected ? ' selected' : ''}`}
-                        >
-                          <MenuItem
-                            className={`auth-runtime-menu__select${selected ? ' selected' : ''}`}
-                            active={selected}
-                            disabled={busy || authTransitioning}
-                            leadingIcon={
-                              <span className="auth-runtime-menu__check" aria-hidden="true">
-                                {selected ? (
-                                  <svg viewBox="0 0 24 24" focusable="false">
-                                    <path d="M20 6 9 17l-5-5" />
-                                  </svg>
-                                ) : null}
-                              </span>
-                            }
-                            onClick={() => handleRuntimeOptionSelect(option.id)}
-                          >
-                            {option.label}
-                          </MenuItem>
-                          <IconButton
-                            className="auth-runtime-menu__delete"
-                            aria-label={`Delete ${option.appName} environment`}
-                            color="danger"
-                            disabled={busy || authTransitioning}
-                            label={`Delete ${option.appName}`}
-                            onClick={() => setPendingDeleteOption(option)}
-                            size="sm"
-                            title={`Delete ${option.appName}`}
-                            variant="ghost"
-                          >
-                            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                              <path d="M3 6h18" />
-                              <path d="M8 6V4h8v2" />
-                              <path d="M6 6l1 15h10l1-15" />
-                              <path d="M10 10v7" />
-                              <path d="M14 10v7" />
-                            </svg>
-                          </IconButton>
-                        </div>
-                      )
-                    })}
-                  </section>
-                ) : null}
-                {displayedLocalhostRuntimeConfigOption ? (
-                  <section className="auth-runtime-menu__section">
-                    {(() => {
-                      const option = displayedLocalhostRuntimeConfigOption
-                      const selected = option.id === activeRuntimeConfigId
-                      return (
-                        <MenuItem
-                          className={`auth-runtime-menu__select auth-runtime-menu__select--standalone${
-                            selected ? ' selected' : ''
-                          }`}
-                          active={selected}
-                          disabled={busy || authTransitioning}
-                          leadingIcon={
-                            <span className="auth-runtime-menu__check" aria-hidden="true">
-                              {selected ? (
-                                <svg viewBox="0 0 24 24" focusable="false">
-                                  <path d="M20 6 9 17l-5-5" />
-                                </svg>
-                              ) : null}
-                            </span>
-                          }
-                          onClick={() => handleRuntimeOptionSelect(option.id)}
-                        >
-                          Localhost
-                        </MenuItem>
-                      )
-                    })()}
-                  </section>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-        </aside>
-      ) : null}
-      {pendingDeleteOption ? (
-        <ConfirmDialog
-          title="Delete environment?"
-          body={
-            <p>
-              Delete <strong>{pendingDeleteOption.appName}</strong>? This only removes the local
-              desktop environment configuration.
-            </p>
-          }
-          confirmLabel="Delete"
-          tone="danger"
-          onCancel={() => setPendingDeleteOption(null)}
-          onConfirm={confirmDeleteRuntimeOption}
-        />
-      ) : null}
+      <RuntimeConfigDock onAddEnvironment={() => setRuntimeSetupVisible(true)} />
     </main>
   )
 }

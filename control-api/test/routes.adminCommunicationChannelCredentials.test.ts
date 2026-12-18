@@ -2,7 +2,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
-import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+
+// The CC delete disables the channel's account rows in the database;
+// these route tests have no database, so the service is replaced and its call
+// asserted where the delete succeeds.
+const identityMocks = vi.hoisted(() => ({
+  disableCommunicationChannelAccounts: vi.fn(),
+}))
+vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks)
 
 // vi.fn() arrays mirror the pattern in routes.adminChannelSecrets.test.ts —
 // minimal hand-crafted gateway double that exposes only the K8sGateway methods
@@ -31,6 +39,7 @@ function makeApp(): express.Express {
 describe('admin communicationchannels — credentials cascade', () => {
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
   })
 
   // ── B4: mandatory credentials for provider CommunicationChannels ─────────
@@ -77,13 +86,13 @@ describe('admin communicationchannels — credentials cascade', () => {
   })
 
   it('B4: POST provider CC (telegram) WITH credentialsSecretRef already in spec → ok (no 400)', async () => {
-    // A user may pre-create the Secret and supply credentialsSecretRef directly.
+    // A user may create the channel's own credentials Secret first and reference it.
     // The Secret must actually hold the provider's key: since #312 a ref alone
     // no longer proves the provider can work (routes.providerTransition.test.ts).
     gatewayMock.getSecret.mockResolvedValue({ data: { 'telegram-bot-token': 'dGc=' } })
     gatewayMock.createResource.mockResolvedValue({
       metadata: { name: 'bot', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'my-existing-secret' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-bot-credentials' } },
     })
 
     const res = await request(makeApp())
@@ -93,7 +102,7 @@ describe('admin communicationchannels — credentials cascade', () => {
         spec: {
           hostRef: 'h1',
           telegram: [{ channelId: '1', chatType: 'private', userIds: ['123'] }],
-          credentialsSecretRef: { name: 'my-existing-secret' },
+          credentialsSecretRef: { name: 'cc-bot-credentials' },
         },
       })
 
@@ -160,7 +169,11 @@ describe('admin communicationchannels — credentials cascade', () => {
   })
 
   it('POST communicationchannels with credentials creates Secret + CC and injects credentialsSecretRef', async () => {
-    gatewayMock.createSecret.mockResolvedValue({ name: 'cc-foo-credentials' })
+    gatewayMock.createSecret.mockResolvedValue({
+      name: 'cc-foo-credentials',
+      uid: 'uid-cc-foo-credentials',
+      resourceVersion: '1',
+    })
     gatewayMock.createResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
       spec: {
@@ -204,7 +217,11 @@ describe('admin communicationchannels — credentials cascade', () => {
   })
 
   it('POST: rolls back Secret if CC create fails', async () => {
-    gatewayMock.createSecret.mockResolvedValue({ name: 'cc-foo-credentials' })
+    gatewayMock.createSecret.mockResolvedValue({
+      name: 'cc-foo-credentials',
+      uid: 'uid-cc-foo-credentials',
+      resourceVersion: '1',
+    })
     gatewayMock.createResource.mockRejectedValue(new Error('CC create failed'))
     gatewayMock.deleteSecret.mockResolvedValue({})
 
@@ -220,7 +237,10 @@ describe('admin communicationchannels — credentials cascade', () => {
       })
 
     expect(res.status).toBeGreaterThanOrEqual(500)
-    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels')
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
+      uid: 'uid-cc-foo-credentials',
+      resourceVersion: '1',
+    })
   })
 
   it('PUT /admin/communication-channels/:name/credentials patches existing Secret', async () => {
@@ -228,23 +248,99 @@ describe('admin communicationchannels — credentials cascade', () => {
       metadata: { name: 'foo', namespace: 'channels' },
       spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
-    gatewayMock.mergeSecret.mockResolvedValue({})
+    gatewayMock.mergeSecret.mockResolvedValue({
+      name: 'cc-foo-credentials',
+      namespace: 'channels',
+      keys: ['slack-bot-token', 'telegram-bot-token'],
+    })
 
     const res = await request(makeApp())
       .put('/admin/communication-channels/foo/credentials')
-      .send({ 'telegram-bot-token': 'new-token' })
+      .send({ 'telegram-bot-token': 'new-token', 'slack-bot-token': 'slack-token' })
 
     expect(res.status).toBe(200)
+    expect(res.body).toEqual({
+      name: 'foo',
+      secretName: 'cc-foo-credentials',
+      namespace: 'channels',
+      rotated: true,
+      rotatedKeys: ['slack-bot-token', 'telegram-bot-token'],
+    })
     expect(gatewayMock.mergeSecret).toHaveBeenCalledWith(
       expect.objectContaining({
         name: 'cc-foo-credentials',
         namespace: 'channels',
-        stringData: { 'telegram-bot-token': 'new-token' },
+        stringData: { 'telegram-bot-token': 'new-token', 'slack-bot-token': 'slack-token' },
       })
     )
     // Existing-ref branch must NOT recreate the Secret or rewrite the CC.
     expect(gatewayMock.createSecret).not.toHaveBeenCalled()
     expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+  })
+
+  it('SECURITY: PUT credentials (rotated:true) response is names-only and leaks no secret VALUE', async () => {
+    // Regression for a pre-existing confidentiality leak (blame 5d663a4): the
+    // rotated:true branch used to respond `result: merged`, and `merged` is the
+    // full k8s Secret returned by patchNamespacedSecret — its `.data` carries
+    // the base64 VALUES of every stored key, INCLUDING keys the caller never
+    // sent. Those values then travel in the HTTP response body into surfaces
+    // that don't protect secrets (access logs, proxies, error trackers,
+    // DevTools). The route must mirror the #223 policy (secrets.ts): names-only.
+    //
+    // Mutation guard: mock mergeSecret to return exactly such a populated Secret
+    // and assert NO secret value appears at any depth. This test goes RED if the
+    // handler ever echoes the Secret object again (e.g. `result: merged`).
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+    })
+    const NEW_TOKEN_PLAIN = 'tg-new-token'
+    const SLACK_TOKEN_PLAIN = 'xoxb-super-secret'
+    const EMAIL_PW_PLAIN = 'hunter2'
+    const NEW_TOKEN_B64 = Buffer.from(NEW_TOKEN_PLAIN, 'utf8').toString('base64')
+    const SLACK_TOKEN_B64 = Buffer.from(SLACK_TOKEN_PLAIN, 'utf8').toString('base64')
+    const EMAIL_PW_B64 = Buffer.from(EMAIL_PW_PLAIN, 'utf8').toString('base64')
+    gatewayMock.mergeSecret.mockResolvedValue({
+      apiVersion: 'v1',
+      kind: 'Secret',
+      metadata: { name: 'cc-foo-credentials', namespace: 'channels' },
+      type: 'Opaque',
+      data: {
+        'telegram-bot-token': NEW_TOKEN_B64,
+        // Keys the caller did NOT send — over-return must never bring these back.
+        'slack-bot-token': SLACK_TOKEN_B64,
+        'email-password': EMAIL_PW_B64,
+      },
+    })
+
+    const res = await request(makeApp()).put('/admin/communication-channels/foo/credentials').send({
+      'telegram-bot-token': NEW_TOKEN_PLAIN,
+      'slack-bot-token': SLACK_TOKEN_PLAIN,
+    })
+
+    expect(res.status).toBe(200)
+    // Names-only contract: metadata + the rotated key NAMES the caller sent.
+    expect(res.body).toEqual({
+      name: 'foo',
+      secretName: 'cc-foo-credentials',
+      namespace: 'channels',
+      rotated: true,
+      rotatedKeys: ['slack-bot-token', 'telegram-bot-token'],
+    })
+    expect(res.body).not.toHaveProperty('result')
+    // Belt-and-suspenders: no secret value (base64 or plaintext) at ANY depth,
+    // including the caller-sent token in either encoding.
+    const serialized = JSON.stringify(res.body)
+    for (const needle of [
+      NEW_TOKEN_B64,
+      NEW_TOKEN_PLAIN,
+      SLACK_TOKEN_B64,
+      EMAIL_PW_B64,
+      SLACK_TOKEN_PLAIN,
+      EMAIL_PW_PLAIN,
+    ]) {
+      expect(serialized).not.toContain(needle)
+    }
   })
 
   it('PUT credentials on CC without credentialsSecretRef creates Secret + patches CC', async () => {
@@ -253,18 +349,31 @@ describe('admin communicationchannels — credentials cascade', () => {
       spec: { hostRef: 'h1' },
     })
     gatewayMock.createSecret.mockResolvedValue({})
-    gatewayMock.updateResource.mockResolvedValue({})
+    gatewayMock.updateResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+    })
 
     const res = await request(makeApp())
       .put('/admin/communication-channels/foo/credentials')
-      .send({ 'telegram-bot-token': 'tok' })
+      .send({ 'telegram-bot-token': 'tok', 'slack-bot-token': 'slack-tok' })
 
     expect(res.status).toBe(200)
+    // Names-only for the rotated:false branch too: return the written key NAMES,
+    // never the raw CRD object.
+    expect(res.body).toEqual({
+      name: 'foo',
+      secretName: 'cc-foo-credentials',
+      namespace: 'channels',
+      rotated: false,
+      rotatedKeys: ['slack-bot-token', 'telegram-bot-token'],
+    })
+    expect(res.body).not.toHaveProperty('result')
     expect(gatewayMock.createSecret).toHaveBeenCalledWith(
       expect.objectContaining({
         name: 'cc-foo-credentials',
         namespace: 'channels',
-        stringData: { 'telegram-bot-token': 'tok' },
+        stringData: { 'telegram-bot-token': 'tok', 'slack-bot-token': 'slack-tok' },
       })
     )
     expect(gatewayMock.updateResource).toHaveBeenCalledWith(
@@ -305,6 +414,19 @@ describe('admin communicationchannels — credentials cascade', () => {
       metadata: { name: 'foo', namespace: 'channels' },
       spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
+    // The identity is captured BEFORE the CC is deleted, so the cascade delete
+    // is fenced against the object that was actually inspected. Without this
+    // read the route cannot fence, skips the delete, and every assertion below
+    // about deleteSecret would be vacuous.
+    gatewayMock.getSecret.mockResolvedValue({
+      metadata: {
+        name: 'cc-foo-credentials',
+        namespace: 'channels',
+        uid: 'uid-cc-foo-credentials',
+        resourceVersion: '7',
+      },
+      data: {},
+    })
     gatewayMock.deleteSecret.mockResolvedValue({})
     gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
 
@@ -316,7 +438,14 @@ describe('admin communicationchannels — credentials cascade', () => {
       'foo',
       'channels'
     )
-    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels')
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledWith('channels/foo')
+    // A name-addressed delete would remove a same-name Secret created in the
+    // gap after the CC was deleted. The preconditions bind the delete to the
+    // object this request read.
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
+      uid: 'uid-cc-foo-credentials',
+      resourceVersion: '7',
+    })
     // Order matters: CC delete must precede Secret delete so HCC's
     // SecretInformer doesn't observe the Secret-gone event while the CC is
     // still in the cache (which would produce a transient empty-data hash
@@ -329,7 +458,20 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('DELETE: Secret 404 after CC delete is tolerated', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'gone' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+    })
+    // The Secret is present at capture time and disappears before the cascade
+    // delete lands — that race is exactly what this test covers. Without the
+    // read the route skips the delete entirely and the 200 below is reached
+    // without ever exercising the 404 tolerance the test name claims.
+    gatewayMock.getSecret.mockResolvedValue({
+      metadata: {
+        name: 'cc-foo-credentials',
+        namespace: 'channels',
+        uid: 'uid-gone',
+        resourceVersion: '3',
+      },
+      data: {},
     })
     const e404 = Object.assign(new Error('not found'), { statusCode: 404 })
     gatewayMock.deleteSecret.mockRejectedValue(e404)
@@ -343,6 +485,12 @@ describe('admin communicationchannels — credentials cascade', () => {
       'foo',
       'channels'
     )
+    // Liveness witness: the 200 only means "tolerated" if the delete was
+    // actually attempted and rejected. A skipped delete also yields 200.
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
+      uid: 'uid-gone',
+      resourceVersion: '3',
+    })
   })
 
   it('DELETE: non-404 Secret error after CC delete is logged but does not fail the request', async () => {
@@ -350,22 +498,63 @@ describe('admin communicationchannels — credentials cascade', () => {
       metadata: { name: 'foo', namespace: 'channels' },
       spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
+    gatewayMock.getSecret.mockResolvedValue({
+      metadata: {
+        name: 'cc-foo-credentials',
+        namespace: 'channels',
+        uid: 'uid-cc-foo-credentials',
+        resourceVersion: '9',
+      },
+      data: {},
+    })
     const e500 = Object.assign(new Error('boom'), { statusCode: 500 })
     gatewayMock.deleteSecret.mockRejectedValue(e500)
     gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const errorSpy = vi.spyOn(adminResourcesLogger, 'error').mockImplementation(() => undefined)
 
     const res = await request(makeApp()).delete('/admin/communicationchannels/foo')
 
-    // CC delete already succeeded; Secret-cleanup failure shouldn't crash
-    // the request. Operator sees the warn in logs and can clean up manually.
+    // CC delete already succeeded; the Secret-cleanup failure is logged (now via
+    // the pino logger, not console) and MUST NOT crash the request — the observable
+    // contract is a 200 with the Secret-delete attempted (T4: assert the outcome,
+    // not the log transport).
     expect(res.status).toBe(200)
     expect(gatewayMock.deleteResource).toHaveBeenCalledWith(
       'communicationchannels',
       'foo',
       'channels'
     )
+    // Liveness witness: a failed capture ALSO logs an error and returns 200, so
+    // the spy alone cannot tell "delete failed" from "delete never attempted".
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
+      uid: 'uid-cc-foo-credentials',
+      resourceVersion: '9',
+    })
     expect(errorSpy).toHaveBeenCalled()
     errorSpy.mockRestore()
+  })
+
+  it('DELETE: a failure to disable the account rows after CC delete fails the request', async () => {
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1' },
+    })
+    gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
+    identityMocks.disableCommunicationChannelAccounts.mockRejectedValue(
+      new Error('account rows not disabled')
+    )
+
+    const res = await request(makeApp()).delete('/admin/communicationchannels/foo')
+
+    expect(res.status).toBe(500)
+    // Witness: the request failed at the account rows, after the CC was deleted.
+    expect(gatewayMock.deleteResource).toHaveBeenCalledExactlyOnceWith(
+      'communicationchannels',
+      'foo',
+      'channels'
+    )
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
+      'channels/foo'
+    )
   })
 })

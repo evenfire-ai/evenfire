@@ -358,7 +358,7 @@ describe('HostReconciler wake fast-path — wake × state transition matrix', ()
       )
       expect(
         logSpy.mock.calls
-          .map(args => String(args[0]))
+          .map(args => JSON.parse(String(args[0])).msg as string)
           .some(line => line.includes('phase=replicas_patched'))
       ).toBe(true)
     } finally {
@@ -421,6 +421,7 @@ describe('HostReconciler wake fast-path — wake × state transition matrix', ()
     expect(ensureBootstrap).toHaveBeenCalledWith(expect.anything(), {
       forceFreshForWake: false,
       targetSuspended: false,
+      prepareForResourceChange: true,
     })
     // The guard re-ran the durable wake transition.
     const writes = lifecycleStatusWrites(customApi)
@@ -456,6 +457,7 @@ describe('HostReconciler wake fast-path — wake × state transition matrix', ()
     expect(ensureBootstrap).toHaveBeenCalledWith(expect.anything(), {
       forceFreshForWake: false,
       targetSuspended: false,
+      prepareForResourceChange: true,
     })
   })
 
@@ -510,8 +512,18 @@ describe('HostReconciler wake fast-path — durability and restart behavior', ()
 
   it('Deployment recreated while suspended stays at replicas=0 when the wake is already handled', async () => {
     const { reconciler, appsApi } = createReconciler()
-    // The mock create succeeds (no 409), i.e. the Deployment does not exist
-    // yet — exactly the "recreated while suspended" case.
+    // The principal Deployment is absent until this reconcile creates it.
+    let principalCreated = false
+    const readDeployment = appsApi.readNamespacedDeployment.getMockImplementation()!
+    appsApi.readNamespacedDeployment.mockImplementation(request => {
+      if (request.name === 'stateless-host' && !principalCreated)
+        return Promise.reject({ code: 404 })
+      return readDeployment(request)
+    })
+    appsApi.createNamespacedDeployment.mockImplementation(async request => {
+      if (request.body.metadata?.name === 'stateless-host') principalCreated = true
+      return request.body
+    })
     await reconciler.reconcile(
       makeWakeHost({ wakeRequested: '2', state: 'suspended', wakeHandledGeneration: 2 })
     )
@@ -571,7 +583,7 @@ describe('HostReconciler wake fast-path — durability and restart behavior', ()
         String(args[0]).includes('Malformed clerum.io/wake-requested')
       )
       expect(malformedLogs).toHaveLength(1)
-      expect(String(malformedLogs[0][0])).toContain('"not-a-number"')
+      expect(JSON.parse(String(malformedLogs[0][0])).msg).toContain('"not-a-number"')
     } finally {
       errorSpy.mockRestore()
     }
@@ -589,7 +601,7 @@ describe('HostReconciler wake fast-path — structured wake timestamps (Stage 6,
       await reconciler.reconcile(makeWakeHost({ wakeRequested: '2', state: 'suspended' }))
 
       const wakeLines = logSpy.mock.calls
-        .map(args => String(args[0]))
+        .map(args => JSON.parse(String(args[0])).msg as string)
         .filter(line => line.startsWith('[StatelessWake]'))
       expect(wakeLines).toEqual([
         expect.stringMatching(
@@ -618,7 +630,7 @@ describe('HostReconciler wake fast-path — structured wake timestamps (Stage 6,
         makeWakeHost({ wakeRequested: '4', state: 'draining', wakeHandledGeneration: 1 })
       )
 
-      const lines = logSpy.mock.calls.map(args => String(args[0]))
+      const lines = logSpy.mock.calls.map(args => JSON.parse(String(args[0])).msg as string)
       const phases = lines
         .filter(line => line.startsWith('[StatelessWake]'))
         .map(line => /phase=(\w+)/.exec(line)?.[1])
@@ -673,7 +685,7 @@ describe('HostReconciler — scale-transition counter (Stage 6 metric)', () => {
       await reconciler.suspendHostFromHeartbeat(host, 'idle', 2)
 
       const metricLines = logSpy.mock.calls
-        .map(args => String(args[0]))
+        .map(args => JSON.parse(String(args[0])).msg as string)
         .filter(line => line.startsWith('[StatelessMetric]'))
       expect(metricLines).toEqual([
         '[StatelessMetric] scale_transition host=stateless-host direction=up total=1',
@@ -681,7 +693,7 @@ describe('HostReconciler — scale-transition counter (Stage 6 metric)', () => {
       ])
 
       const suspendLines = logSpy.mock.calls
-        .map(args => String(args[0]))
+        .map(args => JSON.parse(String(args[0])).msg as string)
         .filter(line => line.startsWith('[StatelessSuspend]'))
       expect(suspendLines).toEqual([
         expect.stringMatching(
@@ -710,7 +722,7 @@ describe('HostReconciler wake fast-path — AP-1 fresh re-decide at the commit p
 
       expect(customApi.patchNamespacedCustomObjectStatus).not.toHaveBeenCalled()
       expect(appsApi.patchNamespacedDeployment).not.toHaveBeenCalled()
-      const lines = logSpy.mock.calls.map(args => String(args[0]))
+      const lines = logSpy.mock.calls.map(args => JSON.parse(String(args[0])).msg as string)
       expect(lines.filter(line => line.startsWith('[StatelessWake]'))).toEqual([])
       expect(lines.filter(line => line.includes('Wake fast-path for'))).toEqual([])
     } finally {
@@ -776,7 +788,7 @@ describe('HostReconciler wake fast-path — AP-1 fresh re-decide at the commit p
       expect(writes[0].lifecycle).toEqual({ state: 'active', wakeHandledGeneration: 5 })
       expect(appsApi.patchNamespacedDeployment).toHaveBeenCalledTimes(1)
       const phases = logSpy.mock.calls
-        .map(args => String(args[0]))
+        .map(args => JSON.parse(String(args[0])).msg as string)
         .filter(line => line.startsWith('[StatelessWake]'))
         .map(line => /phase=(\w+)/.exec(line)?.[1])
       expect(phases).toEqual(['wake_observed', 'status_flipped', 'replicas_patched'])
@@ -804,7 +816,7 @@ describe('HostReconciler wake fast-path — AP-1 fresh re-decide at the commit p
       expect(writes.at(-1)?.lifecycle).toEqual({ state: 'active', wakeHandledGeneration: 2 })
       expect(appsApi.patchNamespacedDeployment).toHaveBeenCalledTimes(1)
       const flipped = logSpy.mock.calls
-        .map(args => String(args[0]))
+        .map(args => JSON.parse(String(args[0])).msg as string)
         .filter(line => line.includes('phase=status_flipped'))
       expect(flipped).toHaveLength(1)
     } finally {
@@ -829,7 +841,7 @@ describe('HostReconciler wake fast-path — AP-1 fresh re-decide at the commit p
       expect(customApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
       expect(appsApi.patchNamespacedDeployment).not.toHaveBeenCalled()
       const flipped = logSpy.mock.calls
-        .map(args => String(args[0]))
+        .map(args => JSON.parse(String(args[0])).msg as string)
         .filter(line => line.includes('phase=status_flipped'))
       expect(flipped).toEqual([])
     } finally {

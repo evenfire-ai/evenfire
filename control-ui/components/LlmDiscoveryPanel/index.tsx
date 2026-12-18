@@ -1,14 +1,22 @@
 'use client'
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ConfirmationDialog,
+  DataTable,
+  GroupedTableBody,
+  TableStateRow,
+  TableViewport,
+  useTableSort,
+} from '@clerum/frontend-components'
+import { LlmCatalogAutoEnableDialog } from '@components/LlmCatalogAutoEnableDialog'
 import { LlmProviderIcon } from '@components/LlmProviderIcon'
 import { IconModels } from '@components/Sidebar/icons'
-import { SkeletonTableRows } from '@components/SkeletonTableRows'
 import { TableHeaderRow } from '@components/TableHeaderRow'
 import type { TableHeaderColumn } from '@components/TableHeaderRow/types'
 import { TablePanelHeader } from '@components/TablePanelHeader'
 import { useToast } from '@components/Toast'
-import { IconChevronRight, IconRefresh } from '@components/icons'
+import { IconRefresh, IconX } from '@components/icons'
 import {
   type LlmAllowedModel,
   type LlmDiscoveryStatus,
@@ -18,130 +26,30 @@ import {
   syncDiscovery,
   updateLlmModel,
 } from '@lib/api'
-import { formatContextWindow, getProviderDisplayLabel } from '@lib/llm'
-import { type SortDirection, TableSortHeader, compareNullsLast, toggleSort } from '@lib/tableSort'
+import { cn } from '@lib/cn'
+import {
+  catalogGroupKey,
+  formatContextWindow,
+  formatLocalTimestamp,
+  getProviderDisplayLabel,
+} from '@lib/llm'
+import { describeDiscoverySync } from '@lib/llmDiscoverySync'
+import type { DiscoverySyncNotice } from '@lib/llmDiscoverySync.types'
 import type { LlmDiscoveryPanelProps } from './types'
+
+// The queue lists disabled rows, including ones the catalog prune turned off.
+// The sync may turn such a row back on before the operator clicks; without the
+// pin, an enable that equals the stored value leaves the row to the sync, which
+// can prune it again.
+const ENABLE_PINNED = { enabled: true, pinEnabled: true } as const
 
 const CONFIGMAP_DEFERRED_WARNING =
   'Propagation to the cluster is delayed and will reconcile shortly.'
 
-type ProviderModelGroup = [provider: string, models: LlmAllowedModel[]]
-
-type ProviderGroupRowProps = {
-  colSpan: number
-  expanded: boolean
-  models: LlmAllowedModel[]
-  onToggle: () => void
-  provider: string
-}
-
-type ReviewSortKey = 'model' | 'vendor' | 'contextWindow'
-
-// Numeric columns lead descending (largest context window first); text columns
-// lead ascending (alphabetical). Picking a different column resets to that
-// column's natural default so the operator always sees the most useful order.
-const REVIEW_SORT_DEFAULT_DIR: Record<ReviewSortKey, SortDirection> = {
-  contextWindow: 'desc',
-  model: 'asc',
-  vendor: 'asc',
-}
-
-function compareReviewByKey(key: ReviewSortKey) {
-  return (a: LlmAllowedModel, b: LlmAllowedModel): number => {
-    switch (key) {
-      case 'model':
-        return a.model.localeCompare(b.model)
-      case 'vendor':
-        return (a.vendor ?? '').localeCompare(b.vendor ?? '')
-      case 'contextWindow':
-        return (a.context_window_tokens ?? 0) - (b.context_window_tokens ?? 0)
-    }
-  }
-}
-
-function compareReviewModel(a: LlmAllowedModel, b: LlmAllowedModel): number {
-  return a.model.localeCompare(b.model)
-}
+type ReviewSortKey = 'provider' | 'model' | 'vendor' | 'contextWindow'
 
 function modelLabel(model: LlmAllowedModel): string {
   return `${getProviderDisplayLabel(model.provider)}/${model.model}`
-}
-
-function formatRunAt(value: string | null | undefined): string {
-  if (!value) return ''
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
-}
-
-function groupByProvider(
-  models: LlmAllowedModel[],
-  sortKey: ReviewSortKey | null,
-  sortDir: SortDirection
-): ProviderModelGroup[] {
-  const groups = new Map<string, LlmAllowedModel[]>()
-  for (const model of models) {
-    const group = groups.get(model.provider)
-    if (group) group.push(model)
-    else groups.set(model.provider, [model])
-  }
-  if (sortKey) {
-    const direction = sortDir === 'asc' ? 1 : -1
-    const byKey = compareReviewByKey(sortKey)
-    for (const group of groups.values()) {
-      group.sort((a, b) => {
-        if (sortKey === 'contextWindow') {
-          const nullOrder = compareNullsLast(a.context_window_tokens, b.context_window_tokens)
-          if (nullOrder !== null) return nullOrder
-        }
-        const diff = byKey(a, b) * direction
-        if (diff !== 0) return diff
-        return compareReviewModel(a, b)
-      })
-    }
-  }
-  return Array.from(groups.entries()).sort(([left], [right]) =>
-    getProviderDisplayLabel(left).localeCompare(getProviderDisplayLabel(right))
-  )
-}
-
-function ProviderGroupRow({
-  colSpan,
-  expanded,
-  models,
-  onToggle,
-  provider,
-}: ProviderGroupRowProps) {
-  const providerLabel = getProviderDisplayLabel(provider)
-  return (
-    <tr className="cu-llm-model-group__row">
-      <td colSpan={colSpan}>
-        <button
-          type="button"
-          className="cu-llm-model-group__toggle"
-          onClick={onToggle}
-          aria-expanded={expanded}
-          aria-label={`${expanded ? 'Collapse' : 'Expand'} ${providerLabel} review models`}
-        >
-          <span className="cu-llm-model-group__chevron" aria-hidden="true">
-            <IconChevronRight
-              className={expanded ? 'is-expanded' : undefined}
-              width={18}
-              height={18}
-            />
-          </span>
-          <LlmProviderIcon provider={provider} label={providerLabel} />
-          <span className="cu-llm-model-group__provider">{providerLabel}</span>
-          <span className="cu-llm-model-group__count">
-            {models.length} model{models.length === 1 ? '' : 's'}
-          </span>
-          <span className="cu-llm-model-group__summary">Awaiting operator enablement</span>
-          <span className="cu-llm-model-group__action" aria-hidden="true">
-            {expanded ? 'Hide models' : 'Show models'}
-          </span>
-        </button>
-      </td>
-    </tr>
-  )
 }
 
 export function LlmDiscoveryPanel({
@@ -156,29 +64,62 @@ export function LlmDiscoveryPanel({
   const [statusLoading, setStatusLoading] = useState(false)
   const [error, setError] = useState('')
   const [syncing, setSyncing] = useState(false)
+  const [syncNotice, setSyncNotice] = useState<DiscoverySyncNotice | null>(null)
   const [pendingId, setPendingId] = useState<string | null>(null)
   const [bulkEnabling, setBulkEnabling] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [autoEnableOpen, setAutoEnableOpen] = useState(false)
   const [expandedProviders, setExpandedProviders] = useState<Set<string>>(new Set())
-  const [sortKey, setSortKey] = useState<ReviewSortKey | null>(null)
-  const [sortDir, setSortDir] = useState<SortDirection>('asc')
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [enableConfirmation, setEnableConfirmation] = useState<
+    { kind: 'single'; model: LlmAllowedModel } | { kind: 'bulk' } | null
+  >(null)
   const statusRequestGeneration = useRef(0)
+  const syncButtonRef = useRef<HTMLButtonElement>(null)
 
   const isInitialLoad = loading && items.length === 0
   const reviewQueue = useMemo(
     () => items.filter(model => model.source === 'discovery' && !model.enabled && !model.stale),
     [items]
   )
-  const reviewGroups = useMemo(
-    () => groupByProvider(reviewQueue, sortKey, sortDir),
-    [reviewQueue, sortDir, sortKey]
-  )
+  const reviewSort = useTableSort<LlmAllowedModel, ReviewSortKey>({
+    rows: reviewQueue,
+    defaultKey: 'provider',
+    defaultDirections: { contextWindow: 'desc' },
+    identity: model => model.id,
+    accessors: {
+      provider: model => getProviderDisplayLabel(model.provider),
+      model: model => model.model,
+      vendor: model => model.vendor,
+      contextWindow: model => model.context_window_tokens,
+    },
+  })
 
   const selectedCount = useMemo(
     () => reviewQueue.reduce((count, model) => (selectedIds.has(model.id) ? count + 1 : count), 0),
     [reviewQueue, selectedIds]
   )
   const allSelected = reviewQueue.length > 0 && selectedCount === reviewQueue.length
+  const groupedReviewRows = useMemo(() => {
+    const groups = new Map<string, LlmAllowedModel[]>()
+    for (const model of reviewSort.sortedRows) {
+      const provider = catalogGroupKey(model.provider)
+      const group = groups.get(provider)
+      if (group) group.push(model)
+      else groups.set(provider, [model])
+    }
+    return Array.from(groups.entries()).sort(([left], [right]) =>
+      getProviderDisplayLabel(left).localeCompare(getProviderDisplayLabel(right))
+    )
+  }, [reviewSort.sortedRows])
+
+  function setProviderExpanded(provider: string, expanded: boolean) {
+    setExpandedProviders(current => {
+      const next = new Set(current)
+      if (expanded) next.add(provider)
+      else next.delete(provider)
+      return next
+    })
+  }
 
   useEffect(() => {
     let active = true
@@ -225,15 +166,6 @@ export function LlmDiscoveryPanel({
     })
   }
 
-  function toggleProvider(provider: string) {
-    setExpandedProviders(previous => {
-      const next = new Set(previous)
-      if (next.has(provider)) next.delete(provider)
-      else next.add(provider)
-      return next
-    })
-  }
-
   async function handleRefresh() {
     const generation = ++statusRequestGeneration.current
     setStatusLoading(true)
@@ -252,6 +184,7 @@ export function LlmDiscoveryPanel({
     const generation = ++statusRequestGeneration.current
     setSyncing(true)
     setError('')
+    setSyncNotice(null)
     try {
       const result = await syncDiscovery()
       await onRefresh()
@@ -264,10 +197,9 @@ export function LlmDiscoveryPanel({
           staled: result.staled,
         })
       }
-      showToast(
-        `Synced from ${result.source}: +${result.added} new, ${result.updated} updated, ${result.staled} marked stale`,
-        { tone: 'success' }
-      )
+      const feedback = describeDiscoverySync(result)
+      setSyncNotice(feedback.notice)
+      showToast(feedback.toast, { tone: 'success' })
     } catch (caught) {
       if (isSilentApiError(caught)) return
       const message = caught instanceof Error ? caught.message : 'Discovery sync failed'
@@ -279,12 +211,18 @@ export function LlmDiscoveryPanel({
     }
   }
 
+  // The dismissed button leaves the DOM; without this, focus falls to <body>.
+  function dismissSyncNotice() {
+    setSyncNotice(null)
+    syncButtonRef.current?.focus()
+  }
+
   async function handleEnable(model: LlmAllowedModel) {
     const label = modelLabel(model)
     setPendingId(model.id)
     setError('')
     try {
-      await updateLlmModel(model.id, { enabled: true })
+      await updateLlmModel(model.id, ENABLE_PINNED)
       await onRefresh()
       showToast(`${label} enabled.`, { tone: 'success' })
     } catch (caught) {
@@ -311,7 +249,7 @@ export function LlmDiscoveryPanel({
     let results: PromiseSettledResult<unknown>[] = []
     try {
       results = await Promise.allSettled(
-        targets.map(model => updateLlmModel(model.id, { enabled: true }))
+        targets.map(model => updateLlmModel(model.id, ENABLE_PINNED))
       )
       setSelectedIds(new Set())
       await onRefresh()
@@ -344,52 +282,85 @@ export function LlmDiscoveryPanel({
     showToast(message, { tone: 'error' })
   }
 
-  const renderSortHeader = (key: ReviewSortKey, label: string) => (
-    <TableSortHeader
-      activeKey={sortKey}
-      defaultDirections={REVIEW_SORT_DEFAULT_DIR}
-      direction={sortDir}
-      label={label}
-      onSort={nextKey =>
-        toggleSort(nextKey, sortKey, REVIEW_SORT_DEFAULT_DIR, setSortKey, setSortDir)
-      }
-      sortKey={key}
-    />
+  function confirmEnable() {
+    const confirmation = enableConfirmation
+    setEnableConfirmation(null)
+    if (confirmation?.kind === 'single') void handleEnable(confirmation.model)
+    if (confirmation?.kind === 'bulk') void handleBulkEnable()
+  }
+
+  const reviewColumns: TableHeaderColumn[] = (
+    [
+      {
+        key: 'select',
+        width: '2.75rem',
+        label: (
+          <input
+            type="checkbox"
+            checked={allSelected}
+            ref={element => {
+              if (element) element.indeterminate = selectedCount > 0 && !allSelected
+            }}
+            onChange={toggleAll}
+            disabled={reviewQueue.length === 0 || bulkEnabling}
+            aria-label={allSelected ? 'Deselect all review models' : 'Select all review models'}
+          />
+        ),
+      },
+      { key: 'model', label: 'Model', minWidth: '12rem' },
+      { key: 'vendor', label: 'Vendor', width: '10rem' },
+      {
+        key: 'contextWindow',
+        label: 'Context window',
+        align: 'right',
+        width: '9rem',
+      },
+      { key: 'actions', width: '7rem', align: 'right', ariaLabel: 'Actions' },
+    ] satisfies TableHeaderColumn[]
+  ).map(column =>
+    column.key === 'select' || column.key === 'actions'
+      ? column
+      : {
+          ...column,
+          activeDirection: reviewSort.key === column.key ? reviewSort.direction : null,
+          defaultDirection: column.key === 'contextWindow' ? 'desc' : 'asc',
+          onSort: () => reviewSort.sortBy(column.key as ReviewSortKey),
+        }
   )
 
-  const reviewColumns: TableHeaderColumn[] = [
-    {
-      key: 'select',
-      width: '2.75rem',
-      label: (
-        <input
-          type="checkbox"
-          checked={allSelected}
-          ref={element => {
-            if (element) element.indeterminate = selectedCount > 0 && !allSelected
-          }}
-          onChange={toggleAll}
-          disabled={reviewQueue.length === 0 || bulkEnabling}
-          aria-label={allSelected ? 'Deselect all review models' : 'Select all review models'}
-        />
-      ),
-    },
-    { key: 'model', label: renderSortHeader('model', 'Model'), minWidth: '12rem' },
-    { key: 'vendor', label: renderSortHeader('vendor', 'Vendor'), width: '10rem' },
-    {
-      key: 'contextWindow',
-      label: renderSortHeader('contextWindow', 'Context window'),
-      align: 'right',
-      width: '9rem',
-    },
-    { key: 'actions', width: '7rem', align: 'right', ariaLabel: 'Actions' },
+  const providerColumns: TableHeaderColumn[] = [
+    { key: 'provider', label: 'Provider' },
+    { key: 'models', label: 'Models' },
+    { key: 'details', label: 'Details' },
+    { key: 'actions', label: 'Actions', align: 'right' },
   ]
 
   return (
     <>
       {error ? (
-        <div className="cu-banner cu-banner--error cu-llm-models-error" role="alert">
+        <div className="cu-banner cu-banner--error cu-llm-models-banner" role="alert">
           {error}
+        </div>
+      ) : null}
+      {syncNotice ? (
+        <div
+          className={cn(
+            'cu-banner',
+            `cu-banner--${syncNotice.tone}`,
+            'cu-banner--dismissible',
+            'cu-llm-models-banner'
+          )}
+          role={syncNotice.tone === 'warn' ? 'alert' : 'status'}
+        >
+          <span>{syncNotice.message}</span>
+          <button
+            type="button"
+            className="cu-banner__dismiss"
+            aria-label="Dismiss sync notice"
+            onClick={dismissSyncNotice}
+          >
+            <IconX width={16} height={16} />
+          </button>
         </div>
       ) : null}
 
@@ -401,31 +372,63 @@ export function LlmDiscoveryPanel({
               LLM Models
             </>
           }
-          subtitle="Newly synced models land here disabled. Enable only the models you want available to agents and runtime."
-          actions={
+          subtitle="The catalog sync brings in newly released models. If a provider's auto-enable setting is on, qualifying models are added enabled and appear in the Catalog tab; a run can hold some back until you sync again. Every other new model is added disabled and waits here for review. Enable only the models you want available to agents and runtime."
+          secondaryActions={
             <>
               <button
                 type="button"
-                className="cu-btn cu-btn--icon cu-btn--toolbar"
-                onClick={() => void handleRefresh()}
-                disabled={loading || statusLoading || isInitialLoad}
-                aria-label={loading || statusLoading ? 'Refreshing…' : 'Reload discovery review'}
+                className="cu-btn cu-btn--ghost cu-btn--sm"
+                onClick={() => setAutoEnableOpen(true)}
               >
-                <IconRefresh
-                  className={loading || statusLoading ? 'cu-spin' : undefined}
-                  width={18}
-                  height={18}
-                />
+                Auto-enable settings
               </button>
-              <button
-                type="button"
-                className="cu-btn cu-btn--primary cu-btn--sm"
-                onClick={() => void handleSync()}
-                disabled={syncing || isInitialLoad}
-              >
-                {syncing ? 'Syncing…' : 'Sync catalog'}
-              </button>
+              {selectedCount > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="cu-btn cu-btn--ghost cu-btn--sm"
+                    onClick={() => setSelectedIds(new Set())}
+                    disabled={bulkEnabling}
+                  >
+                    Unselect all
+                  </button>
+                  <button
+                    type="button"
+                    className="cu-btn cu-btn--primary cu-btn--sm"
+                    onClick={() => setEnableConfirmation({ kind: 'bulk' })}
+                    disabled={bulkEnabling}
+                  >
+                    {bulkEnabling ? 'Enabling…' : `Enable ${selectedCount} selected`}
+                  </button>
+                </>
+              ) : null}
             </>
+          }
+          primaryAction={
+            <button
+              ref={syncButtonRef}
+              type="button"
+              className="cu-btn cu-btn--primary cu-btn--sm"
+              onClick={() => void handleSync()}
+              disabled={syncing || isInitialLoad}
+            >
+              {syncing ? 'Syncing…' : 'Sync catalog'}
+            </button>
+          }
+          refreshAction={
+            <button
+              type="button"
+              className="cu-btn cu-btn--icon cu-btn--toolbar"
+              onClick={() => void handleRefresh()}
+              disabled={loading || statusLoading || isInitialLoad}
+              aria-label={loading || statusLoading ? 'Refreshing…' : 'Reload discovery review'}
+            >
+              <IconRefresh
+                className={loading || statusLoading ? 'cu-spin' : undefined}
+                width={18}
+                height={18}
+              />
+            </button>
           }
         />
         <div className="cu-discovery-bar">
@@ -433,7 +436,7 @@ export function LlmDiscoveryPanel({
           <div className="cu-discovery-status" role="status">
             <span>
               {status
-                ? `Last synced ${formatRunAt(status.ranAt)}`
+                ? `Last synced ${formatLocalTimestamp(status.ranAt)}`
                 : 'Not synced yet. Run a sync to pull the latest catalog.'}
             </span>
             {status ? (
@@ -453,89 +456,145 @@ export function LlmDiscoveryPanel({
           </div>
         </div>
 
-        {selectedCount > 0 ? (
-          <div className="cu-discovery-bulkbar">
-            <span className="cu-muted">{selectedCount} selected</span>
-            <button
-              type="button"
-              className="cu-btn cu-btn--primary cu-btn--sm"
-              onClick={() => void handleBulkEnable()}
-              disabled={bulkEnabling}
-            >
-              {bulkEnabling ? 'Enabling…' : `Enable ${selectedCount} selected`}
-            </button>
-          </div>
-        ) : null}
-
-        {isInitialLoad ? (
-          <div className="cu-table-wrap cu-table-wrap--sticky-header">
-            <table className="cu-table cu-table--header-band">
-              <thead>
-                <TableHeaderRow columns={reviewColumns} />
-              </thead>
+        <TableViewport className="cu-table-wrap cu-table-wrap--sticky-header">
+          <DataTable
+            className="eft-table cu-table cu-table--header-band cu-llm-review-table"
+            variant="grouped"
+          >
+            <thead>
+              <TableHeaderRow columns={providerColumns} />
+            </thead>
+            {isInitialLoad ? (
               <tbody>
-                <SkeletonTableRows columns={reviewColumns.length} rows={4} />
+                <TableStateRow
+                  colSpan={providerColumns.length}
+                  kind="loading"
+                  message="Loading discovery review…"
+                />
               </tbody>
-            </table>
-          </div>
-        ) : reviewQueue.length === 0 ? (
-          <div className="cu-empty">
-            No models awaiting review. Sync the catalog to pull newly released models.
-          </div>
-        ) : (
-          <div className="cu-table-wrap cu-table-wrap--sticky-header">
-            <table className="cu-table cu-table--header-band cu-llm-review-table">
-              <thead>
-                <TableHeaderRow columns={reviewColumns} />
-              </thead>
-              {reviewGroups.map(([provider, models]) => {
+            ) : reviewQueue.length === 0 ? (
+              <tbody>
+                <TableStateRow
+                  colSpan={providerColumns.length}
+                  message="No models awaiting review. Sync the catalog to pull newly released models."
+                />
+              </tbody>
+            ) : (
+              groupedReviewRows.map(([provider, models]) => {
+                const providerLabel = getProviderDisplayLabel(provider)
                 const expanded = expandedProviders.has(provider)
+
                 return (
-                  <tbody key={provider} className="cu-llm-model-group">
-                    <ProviderGroupRow
-                      colSpan={reviewColumns.length}
-                      expanded={expanded}
-                      models={models}
-                      onToggle={() => toggleProvider(provider)}
-                      provider={provider}
-                    />
-                    {expanded
-                      ? models.map(model => (
-                          <tr key={model.id} className="cu-table__row cu-llm-model-row">
-                            <td>
-                              <input
-                                type="checkbox"
-                                checked={selectedIds.has(model.id)}
-                                onChange={() => toggleRow(model.id)}
-                                disabled={bulkEnabling}
-                                aria-label={`Select ${modelLabel(model)}`}
-                              />
-                            </td>
-                            <td className="cu-px-model">{model.model}</td>
-                            <td>{model.vendor || '—'}</td>
-                            <td className="cu-px-num">
-                              {formatContextWindow(model.context_window_tokens)}
-                            </td>
-                            <td className="cu-px-actions">
-                              <button
-                                type="button"
-                                className="cu-btn cu-btn--primary cu-btn--sm"
-                                onClick={() => void handleEnable(model)}
-                                disabled={pendingId === model.id || bulkEnabling}
-                              >
-                                {pendingId === model.id ? 'Enabling…' : 'Enable'}
-                              </button>
-                            </td>
-                          </tr>
-                        ))
-                      : null}
-                  </tbody>
+                  <GroupedTableBody
+                    childBodyClassName="cu-llm-model-group__children"
+                    childHeader={<TableHeaderRow columns={reviewColumns} />}
+                    childTableClassName="cu-llm-review-table__children"
+                    className="cu-llm-model-group"
+                    colSpan={providerColumns.length}
+                    disclosureClassName="cu-llm-model-group__toggle"
+                    disclosureLabel={isExpanded =>
+                      `${isExpanded ? 'Collapse' : 'Expand'} ${providerLabel} review models`
+                    }
+                    expanded={expanded}
+                    groupId={provider}
+                    key={provider}
+                    nestedChildTable
+                    onExpandedChange={nextExpanded => setProviderExpanded(provider, nextExpanded)}
+                    summaryCells={[
+                      {
+                        key: 'provider',
+                        content: (
+                          <>
+                            <LlmProviderIcon provider={provider} label={providerLabel} />
+                            <span className="cu-llm-model-group__provider">{providerLabel}</span>
+                          </>
+                        ),
+                      },
+                      {
+                        key: 'models',
+                        content: (
+                          <span className="cu-llm-model-group__count">
+                            {models.length} model{models.length === 1 ? '' : 's'}
+                          </span>
+                        ),
+                      },
+                      {
+                        key: 'details',
+                        content: (
+                          <span className="cu-llm-model-group__summary">Awaiting review</span>
+                        ),
+                      },
+                      {
+                        key: 'actions',
+                        className: 'cu-llm-model-group__action-cell',
+                        content: (
+                          <span className="cu-llm-model-group__action" aria-hidden="true">
+                            {expanded ? 'Hide models' : 'Show models'}
+                          </span>
+                        ),
+                      },
+                    ]}
+                  >
+                    {models.map(model => (
+                      <tr key={model.id} className="cu-table__row cu-llm-model-row">
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(model.id)}
+                            onChange={() => toggleRow(model.id)}
+                            disabled={bulkEnabling}
+                            aria-label={`Select ${modelLabel(model)}`}
+                          />
+                        </td>
+                        <td className="cu-px-model">{model.model}</td>
+                        <td>{model.vendor || '—'}</td>
+                        <td className="cu-px-num">
+                          {formatContextWindow(model.context_window_tokens)}
+                        </td>
+                        <td className="cu-px-actions">
+                          <button
+                            type="button"
+                            className="cu-btn cu-btn--primary cu-btn--sm"
+                            onClick={() => setEnableConfirmation({ kind: 'single', model })}
+                            disabled={pendingId === model.id || bulkEnabling}
+                          >
+                            {pendingId === model.id ? 'Enabling…' : 'Enable'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </GroupedTableBody>
                 )
-              })}
-            </table>
-          </div>
-        )}
+              })
+            )}
+          </DataTable>
+        </TableViewport>
       </div>
+      <LlmCatalogAutoEnableDialog
+        open={autoEnableOpen}
+        onDismiss={() => setAutoEnableOpen(false)}
+      />
+      <ConfirmationDialog
+        open={enableConfirmation !== null}
+        onCancel={() => setEnableConfirmation(null)}
+        onConfirm={confirmEnable}
+        title={
+          enableConfirmation?.kind === 'single'
+            ? `Enable ${modelLabel(enableConfirmation.model)}?`
+            : `Enable ${selectedCount} selected models?`
+        }
+        description={
+          enableConfirmation?.kind === 'single'
+            ? 'This model will become available to agents and runtime.'
+            : `This will enable ${selectedCount} models. Each model is updated independently.`
+        }
+        confirmLabel={
+          enableConfirmation?.kind === 'single'
+            ? `Enable ${modelLabel(enableConfirmation.model)}`
+            : `Enable ${selectedCount} models`
+        }
+        pending={pendingId !== null || bulkEnabling}
+      />
     </>
   )
 }

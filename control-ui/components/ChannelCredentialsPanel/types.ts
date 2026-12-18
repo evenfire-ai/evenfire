@@ -1,3 +1,4 @@
+import type { SecretEditState } from '@clerum/frontend-components'
 import type { ChannelType } from '../../lib/channelTypes'
 
 export type { ChannelType }
@@ -34,6 +35,9 @@ export type CredentialDraft = {
   'email-password'?: string
 }
 
+export type CredentialKey = keyof CredentialDraft
+export type CredentialEditStates = Partial<Record<CredentialKey, SecretEditState>>
+
 export type ChannelCredentialsPanelProps = {
   /** CommunicationChannel resource name. The Secret is keyed by this value
    *  server-side (`cc-<ccName>-credentials` in the `channels` namespace). */
@@ -44,6 +48,7 @@ export type ChannelCredentialsPanelProps = {
    *  CC create call in the same request (the control-api handler atomically
    *  creates Secret + CC). */
   pending?: boolean
+  requiredKeys?: CredentialKey[]
   /** Called whenever the draft changes in `pending` mode. The parent stores
    *  the buffer and forwards it as a `credentials` block on the CC POST. */
   onPendingChange?: (creds: CredentialDraft) => void
@@ -82,6 +87,13 @@ export type ChannelCredentialsPanelProps = {
   /** Re-runs the stored-key read. Only meaningful alongside
    *  `storedKeysError` — the panel does not own that request. */
   onRetryStoredKeys?: () => void
+  /** Parent-owned edit state for existing channels. When supplied, credential
+   *  changes are staged here and persisted only by the parent form's Save. */
+  editStates?: CredentialEditStates
+  /** Updates one staged credential without performing a network request. */
+  onEditStateChange?: (key: CredentialKey, state: SecretEditState) => void
+  /** Disables staged controls while the parent save coordinator is running. */
+  saving?: boolean
   /** Render masked provider fields without rotation/delete controls. */
   readOnly?: boolean
 }

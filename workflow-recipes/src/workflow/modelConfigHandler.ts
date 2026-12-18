@@ -10,12 +10,23 @@
  * per-attempt broker.
  */
 import {
+  CODEX_UNASSIGNED_CONNECTION_KEY,
+  GROK_PROVIDER,
+  assignedCodexConnectionKey,
+  parseGrokAllowedModelsSnapshot,
+  projectGrokExecution,
+  snapshotForAssignedCodexGrant,
+} from '@clerum/codex-catalog-projection'
+import {
+  PROVIDER_AUTH_MODE,
   PROVIDER_CREDENTIAL_SLOTS,
   isCredentialSlotOwnedByProvider,
   isLlmProviderId,
   isRunnableLlmModelId,
 } from '@clerum/llm-providers'
 import { createLogger } from '../observability/logger'
+import { readVerifiedSdkOnlyCodexBinding } from './sdkOnlyCodexBinding'
+import { readVerifiedSdkOnlyGrokBinding } from './sdkOnlyGrokBinding'
 
 // ─── Types ──────────────────────────────────────────────────────────────
 
@@ -70,7 +81,9 @@ export interface PluginSdkCredentialTarget {
  * The allowlist gate needs it: an existing-but-empty CM must deny-all, whereas
  * an absent CM drops into degraded mode. See {@link ModelConfigHandler.handle}.
  */
-export type ConfigMapPresence = { exists: false } | { exists: true; data: Record<string, string> }
+export type ConfigMapPresence =
+  | { exists: false }
+  | { exists: true; data: Record<string, string>; annotations?: Record<string, string> }
 
 export interface K8sSecretReader {
   readConfigMap(namespace: string, name: string): Promise<Record<string, string> | null>
@@ -98,6 +111,23 @@ export interface McpHostClient {
       capabilityFamily?: 'promptBridge' | 'clientNotifications'
       provider?: string
       model?: string
+      contractVersion?: 2 | 3
+      /** Codex bootstrap only. */
+      codexBinding?: {
+        connectionKey: string
+        catalogRevision: number
+        credentialRevision: number
+        model: string
+        bindingHash: string
+      } | null
+      /** Grok bootstrap only. */
+      subscriptionBinding?: {
+        connectionKey: string
+        catalogRevision: number
+        credentialRevision: number
+        model: string
+        bindingHash: string
+      } | null
     }
   ): Promise<{ status: number; body: Record<string, unknown> }>
 }
@@ -117,7 +147,29 @@ export type DegradedModeValidator = () => Promise<ConfigureModelResult | null>
 export interface HandleOptions {
   /** Enforced only when the allowlist ConfigMap does not exist (see R3.5). */
   validateDegraded?: DegradedModeValidator
+  /** Assigned Codex grant. Empty/missing is unassigned and never inherits. */
+  codexConnectionKey?: string
+  /**
+   * Assigned Grok grant (canonical `subscription-connection-ref`). Empty/missing
+   * is unassigned; the Codex key is never consulted for Grok.
+   */
+  grokConnectionKey?: string
 }
+
+/** Per-broker assigned grant keys. Each broker reads only its own key. */
+type BrokerConnectionKeys = Pick<HandleOptions, 'codexConnectionKey' | 'grokConnectionKey'>
+
+/** WRC process switches the broker needs to agree with the recipe verdict. */
+export interface ModelConfigHandlerOptions {
+  /**
+   * WRC_GROK_SUBSCRIPTION_ENABLED. Off (the default) means no Grok grant is
+   * redeemable here, matching `projectCodexRecipeVerdict`, which already
+   * withholds the Grok scope, egress, binding and pod env.
+   */
+  grokSubscriptionEnabled?: boolean
+}
+
+type AllowlistGate = BrokerConnectionKeys & { grokSubscriptionEnabled: boolean }
 
 // ─── Handler ────────────────────────────────────────────────────────────
 
@@ -181,12 +233,62 @@ function parseAllowedModels(raw: string | undefined, provider: string): Set<stri
   return allowed
 }
 
+function isModelAllowed(
+  provider: string,
+  model: string,
+  allowlistCm: { data: Record<string, string>; annotations?: Record<string, string> },
+  gate: AllowlistGate
+): boolean {
+  const cm = { metadata: { annotations: allowlistCm.annotations ?? {} }, data: allowlistCm.data }
+  if (provider === GROK_PROVIDER) {
+    // The local master switch comes first: with it off the recipe pod has no
+    // Grok provider, so no grant can be redeemed whatever the ConfigMap says.
+    if (!gate.grokSubscriptionEnabled) return false
+    // Grok redeemability is the Grok projection of the assigned Grok grant:
+    // `grok-enabled`, the grant's own `grok-connections` row (status + models).
+    // The Codex parser would see the flat union of every Grok grant.
+    const grokKey = assignedCodexConnectionKey(gate.grokConnectionKey)
+    if (grokKey === CODEX_UNASSIGNED_CONNECTION_KEY) return false
+    return (
+      projectGrokExecution(
+        { model: { provider, name: model } },
+        parseGrokAllowedModelsSnapshot(cm, grokKey)
+      ).eligibility === 'eligible'
+    )
+  }
+  if (isLlmProviderId(provider) && PROVIDER_AUTH_MODE[provider] === 'oauth-broker') {
+    const snapshot = snapshotForAssignedCodexGrant(
+      assignedCodexConnectionKey(gate.codexConnectionKey),
+      cm,
+      { flagEnabled: false }
+    )
+    const key = `${provider}:${model}`
+    const enabled = new Set(snapshot.enabledModels ?? [])
+    const stale = new Set(snapshot.staleModels ?? [])
+    return enabled.has(key) && !stale.has(key)
+  }
+  return parseAllowedModels(allowlistCm.data[provider], provider).has(model)
+}
+
 export class ModelConfigHandler {
+  private readonly grokSubscriptionEnabled: boolean
+
   constructor(
     private readonly k8s: K8sSecretReader,
     private readonly mcpHost: McpHostClient,
-    private readonly objectStorage?: ObjectStorageReader
-  ) {}
+    private readonly objectStorage?: ObjectStorageReader,
+    options: ModelConfigHandlerOptions = {}
+  ) {
+    this.grokSubscriptionEnabled = options.grokSubscriptionEnabled === true
+  }
+
+  private allowlistGate(keys: BrokerConnectionKeys = {}): AllowlistGate {
+    return {
+      codexConnectionKey: keys.codexConnectionKey,
+      grokConnectionKey: keys.grokConnectionKey,
+      grokSubscriptionEnabled: this.grokSubscriptionEnabled,
+    }
+  }
 
   /**
    * Publish an SDK host's public bootstrap binding without resolving a Secret.
@@ -199,7 +301,14 @@ export class ModelConfigHandler {
     model: string | undefined,
     mcpHostEndpoint: string,
     wrcConfigureToken: string,
-    capabilityFamily: 'promptBridge' | 'clientNotifications' = 'promptBridge'
+    capabilityFamily: 'promptBridge' | 'clientNotifications' = 'promptBridge',
+    codexBinding?: {
+      connectionKey: string
+      catalogRevision: number
+      credentialRevision: number
+      model: string
+      bindingHash: string
+    } | null
   ): Promise<ConfigureModelResult> {
     if (
       capabilityFamily === 'promptBridge' &&
@@ -218,6 +327,14 @@ export class ModelConfigHandler {
           ...(capabilityFamily === 'clientNotifications' ? { capabilityFamily } : {}),
           ...(provider ? { provider } : {}),
           ...(model ? { model } : {}),
+          ...(provider === 'codex-subscription'
+            ? { contractVersion: 3, ...(codexBinding ? { codexBinding } : {}) }
+            : provider === 'grok-subscription'
+              ? {
+                  contractVersion: 3,
+                  ...(codexBinding ? { subscriptionBinding: codexBinding } : {}),
+                }
+              : { contractVersion: 2 }),
         }
       )
       if (result.status >= 400) {
@@ -229,10 +346,12 @@ export class ModelConfigHandler {
             typeof result.body.policyReady === 'boolean' &&
             typeof result.body.policyState === 'string'
           : isBootstrapIdentityProof(result.body)
+      const expectedContractVersion =
+        provider === 'codex-subscription' || provider === 'grok-subscription' ? 3 : 2
       if (
         result.body.configured !== true ||
         result.body.ready !== true ||
-        result.body.contractVersion !== 2 ||
+        result.body.contractVersion !== expectedContractVersion ||
         (capabilityFamily === 'clientNotifications'
           ? result.body.capabilityFamily !== capabilityFamily
           : result.body.capabilityFamily !== undefined &&
@@ -241,12 +360,44 @@ export class ModelConfigHandler {
           (result.body.provider !== provider || result.body.model !== model)) ||
         !familyProofValid
       ) {
+        // A host that configured itself successfully but answered v2 to a
+        // Codex bootstrap is running a pre-v3 image — a stale workload, not a
+        // broker outage. Tag it so WRC can report `codex_bootstrap_contract_stale`
+        // instead of burning the configure budget into "provider unavailable".
+        const codexContractStale =
+          expectedContractVersion === 3 &&
+          result.body.configured === true &&
+          result.body.ready === true &&
+          result.body.contractVersion === 2
         return {
           status: 502,
-          body: { error: 'mcp_host bootstrap identity is not Plugin Workload SDK v2' },
+          body: {
+            error:
+              expectedContractVersion === 3
+                ? 'mcp_host bootstrap identity is not Plugin Workload SDK v3'
+                : 'mcp_host bootstrap identity is not Plugin Workload SDK v2',
+            ...(codexContractStale ? { policyReason: 'codex_bootstrap_contract_stale' } : {}),
+          },
         }
       }
       const policyProof = capabilityFamily === 'promptBridge' && isBootstrapPolicyProof(result.body)
+      // Shape alone is not proof: re-derive the policy hash and pin the model
+      // so a host cannot echo a well-formed binding for another model or with
+      // a hash that does not match its own five fields.
+      // Without a model there is no pin to apply, and an unpinned
+      // binding could be for another model. Refuse it rather than accept it
+      // blind — the pin is the point of this call.
+      // Strict slots, matching mcp-host: a Codex binding travels only as
+      // `codexBinding`, a Grok binding only as `subscriptionBinding`, and a
+      // provider never republishes the other broker's slot.
+      const verifiedCodexBinding =
+        model && provider === 'codex-subscription'
+          ? readVerifiedSdkOnlyCodexBinding(result.body.codexBinding, model)
+          : null
+      const verifiedGrokBinding =
+        model && provider === 'grok-subscription'
+          ? readVerifiedSdkOnlyGrokBinding(result.body.subscriptionBinding, model)
+          : null
       return {
         status: 202,
         body: {
@@ -254,8 +405,10 @@ export class ModelConfigHandler {
           ready: true,
           provider,
           model,
-          contractVersion: 2,
+          contractVersion: expectedContractVersion,
           capabilityFamily,
+          ...(verifiedCodexBinding ? { codexBinding: verifiedCodexBinding } : {}),
+          ...(verifiedGrokBinding ? { subscriptionBinding: verifiedGrokBinding } : {}),
           ...(typeof result.body.policyReady === 'boolean'
             ? { policyReady: result.body.policyReady }
             : {}),
@@ -323,8 +476,7 @@ export class ModelConfigHandler {
     if (!allowlistCm.exists) {
       return { status: 503, body: { error: 'Provider configuration unavailable' } }
     }
-    const allowed = parseAllowedModels(allowlistCm.data[target.provider], target.provider)
-    if (!allowed.has(target.model)) {
+    if (!isModelAllowed(target.provider, target.model, allowlistCm, this.allowlistGate())) {
       return { status: 403, body: { error: 'Provider target is not enabled' } }
     }
 
@@ -403,9 +555,12 @@ export class ModelConfigHandler {
       CONFIGMAP_NAMESPACE,
       ALLOWLIST_CONFIGMAP_NAME
     )
+    const brokerBacked = PROVIDER_AUTH_MODE[req.provider] === 'oauth-broker'
     if (allowlistCm.exists) {
-      const allowed = parseAllowedModels(allowlistCm.data[req.provider], req.provider)
-      if (!allowed.has(req.model)) {
+      const allowed = isModelAllowed(req.provider, req.model, allowlistCm, this.allowlistGate(opts))
+      // oauth-broker configure is identity-only. Spend is gated by
+      // grantRedeemable on the coordinator and by authorize, not by 4xx here.
+      if (!allowed && !brokerBacked) {
         return {
           status: 403,
           body: {
@@ -424,6 +579,56 @@ export class ModelConfigHandler {
       if (opts?.validateDegraded) {
         const degradedError = await opts.validateDegraded()
         if (degradedError) return degradedError
+      }
+    }
+
+    // Broker-backed providers never resolve or mount a Secret. Control API
+    // remains the OAuth custodian; WRC only forwards provider/model identity.
+    if (brokerBacked) {
+      const configureBody: Record<string, unknown> = {
+        provider: req.provider,
+        model: req.model,
+      }
+      if (req.soulStorageRef && this.objectStorage) {
+        try {
+          const content = await this.objectStorage.download(
+            req.soulStorageRef.bucket,
+            req.soulStorageRef.key
+          )
+          if (content) configureBody.soulContent = content
+        } catch {
+          createLogger('wrc', 'model-config-handler').warn(
+            'SOUL download failed — continuing without step SOUL override',
+            { stepId: req.stepId }
+          )
+        }
+      }
+      try {
+        const result = await this.mcpHost.configure(
+          mcpHostEndpoint,
+          wrcConfigureToken,
+          configureBody
+        )
+        if (mcpHostConfigureRejected(result)) {
+          return {
+            status: 502,
+            body: { error: 'mcp_host configure failed', mcpHostStatus: result.status },
+          }
+        }
+      } catch {
+        return { status: 502, body: { error: 'mcp_host configure unreachable' } }
+      }
+      return {
+        status: 202,
+        body: {
+          configured: true,
+          provider: req.provider,
+          model: req.model,
+          identityBound: true,
+          grantRedeemable:
+            allowlistCm.exists &&
+            isModelAllowed(req.provider, req.model, allowlistCm, this.allowlistGate(opts)),
+        },
       }
     }
 
@@ -447,7 +652,8 @@ export class ModelConfigHandler {
     const resolvedFallbacks = await this.resolveFallbacks(
       req,
       configMap,
-      allowlistCm.exists ? allowlistCm.data : null
+      allowlistCm.exists ? allowlistCm : null,
+      opts
     )
 
     // 3. Optional SOUL download
@@ -487,7 +693,7 @@ export class ModelConfigHandler {
 
     try {
       const result = await this.mcpHost.configure(mcpHostEndpoint, wrcConfigureToken, configureBody)
-      if (result.status >= 400) {
+      if (mcpHostConfigureRejected(result)) {
         return {
           status: 502,
           body: { error: 'mcp_host configure failed', mcpHostStatus: result.status },
@@ -574,7 +780,8 @@ export class ModelConfigHandler {
   private async resolveFallbacks(
     req: ConfigureModelRequest,
     configMap: Record<string, string>,
-    allowlist: Record<string, string> | null
+    allowlist: { data: Record<string, string>; annotations?: Record<string, string> } | null,
+    keys?: BrokerConnectionKeys
   ): Promise<Array<{ provider: string; model: string; apiKey: string; llmSecretName: string }>> {
     const fallbacks = req.fallbacks
     if (!fallbacks || fallbacks.length === 0) return []
@@ -599,8 +806,13 @@ export class ModelConfigHandler {
         log.warn('Skipping fallback with invalid provider/model', { stepId: req.stepId })
         continue
       }
-      const allowed = parseAllowedModels(allowlist[entry.provider], entry.provider)
-      if (!allowed.has(entry.model)) {
+      const allowed = isModelAllowed(
+        entry.provider,
+        entry.model,
+        allowlist,
+        this.allowlistGate(keys)
+      )
+      if (!allowed) {
         log.warn('Skipping fallback model not in allowlist', {
           stepId: req.stepId,
           provider: entry.provider,
@@ -633,11 +845,21 @@ export class ModelConfigHandler {
   }
 }
 
+/** mcp-host /configure answers HTTP 200 even when configured:false. */
+function mcpHostConfigureRejected(result: {
+  status: number
+  body?: Record<string, unknown>
+}): boolean {
+  return result.status >= 400 || result.body?.configured === false
+}
+
 function isBootstrapIdentityProof(body: Record<string, unknown>): boolean {
+  const expectedVersion =
+    body.provider === 'codex-subscription' || body.provider === 'grok-subscription' ? 3 : 2
   return (
     body.configured === true &&
     body.ready === true &&
-    body.contractVersion === 2 &&
+    body.contractVersion === expectedVersion &&
     typeof body.provider === 'string' &&
     body.provider.length > 0 &&
     typeof body.model === 'string' &&

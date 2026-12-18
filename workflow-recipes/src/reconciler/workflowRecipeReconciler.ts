@@ -14,9 +14,16 @@
  * 11. Handle delete (reverse dependency order, skip PVCs)
  */
 import * as k8s from '@kubernetes/client-node'
-import { STATE_ANNOTATION } from '@clerum/network-policy-core'
+import {
+  type EgressEntry,
+  RESOLVED_AT_ANNOTATION,
+  STATE_ANNOTATION,
+  TARGETS_ANNOTATION,
+  serializeState,
+} from '@clerum/network-policy-core'
 import { OperatorConfig, loadConfig } from '../config'
 import { getPool } from '../db'
+import { createLogger } from '../observability/logger'
 import {
   ConfigMapResourceDef,
   CronJobDef,
@@ -31,6 +38,7 @@ import {
   StatefulSetDef,
   StatusCondition,
   WorkflowRecipeCRD,
+  WorkflowRecipeSpec,
   WorkflowRecipeStatus,
   WorkloadDef,
 } from '../types'
@@ -41,21 +49,42 @@ import {
 import { HttpMcpHostClient } from '../workflow/httpMcpHostClient'
 import { JwtTokenFactory } from '../workflow/jwtTokenFactory'
 import { K8sSecretReaderImpl } from '../workflow/k8sSecretReaderImpl'
+import {
+  readRecipeCodexConnectionRef,
+  readRecipeGrokConnectionRef,
+} from '../workflow/llmAllowedModelsSnapshot'
 import { ModelConfigHandler } from '../workflow/modelConfigHandler'
 import { buildCoordinatorGfsNetworkPolicy } from '../workflow/networkPolicyFactory'
-import type { EagerSdkBootstrapProof } from '../workflow/pluginWorkloadSdkProvisioner'
+import type {
+  EagerSdkBootstrapProof,
+  NetworkPolicyPassSummary,
+  WorkflowNetworkPolicyApplySummary,
+} from '../workflow/pluginWorkloadSdkProvisioner'
 import { HttpPluginWorkloadSdkRevocationClient } from '../workflow/pluginWorkloadSdkRevocationClient'
 import { deriveWorkflowRuntimePlan } from '../workflow/runtimePlan'
 import { validateWorkflowRecipeLimits } from '../workflow/workflowLimits'
 import {
+  LegacyNetworkPolicyDeletePendingError,
+  NETWORK_POLICY_OWNERSHIP_CONDITION_TYPES,
+  type NetworkPolicyMarkerWriter,
   WORKFLOW_OUTPUT_CONDITION_TYPES,
   WorkflowReconciler,
   WorkflowReconcilerDeps,
+  hasLegacyNetworkPolicyDeletePendingMarker,
+  hasNetworkPolicyRetryPendingMarker,
+  networkPolicyConditionsChanged,
+  networkPolicyMarkerConditions,
+  translateNetworkPolicyPassSummary,
 } from '../workflow/workflowReconciler'
 import { evaluateComputedValues } from './computedValuesEvaluator'
 import { CRD_GROUP, CRD_VERSION, WORKFLOWRECIPE_PLURAL } from './crdConstants'
+import { deleteOutcomeFields, observeNamespacedDelete, shouldRecordDelete } from './deleteOutcome'
 import { sort as sortDependencies } from './dependencyGraph'
-import { type AccumulateOutput, accumulateExternalEgress } from './externalEgressAccumulator'
+import {
+  type AccumulateOutput,
+  accumulateExternalEgress,
+  contractExternalEgress,
+} from './externalEgressAccumulator'
 import {
   type FqdnLookup,
   defaultFqdnLookup,
@@ -74,7 +103,12 @@ import {
   buildInternalDependencyEgressNetworkPolicy,
   buildInternalDependencyIngressNetworkPolicy,
 } from './internalDependencyNetworkPolicies'
-import { getErrorCode, isRetryableInfraError } from './k8sErrors'
+import {
+  ResourceVanishedAfterConflictError,
+  RetryableReconcileError,
+  getErrorCode,
+  isRetryableInfraError,
+} from './k8sErrors'
 import {
   DelegationDeps,
   cleanupDelegation,
@@ -86,6 +120,19 @@ import {
   waitForExternalEgressReady,
   waitForNetworkReady,
 } from './mcpDelegation'
+import {
+  effectivePolicyTypes,
+  intersectNetworkPolicyRules,
+  networkPolicySpecSignature,
+} from './networkPolicyContraction'
+import {
+  type NetworkPolicyFamily,
+  buildNetworkPolicyReplacement,
+  classifyOwnerlessNetworkPolicyOwnership,
+  decideNetworkPolicyConvergence,
+  networkPolicyMetadataMatchesDesired,
+} from './networkPolicyConvergence'
+import { OAuthBrokerDeleteLedger } from './oauthBrokerDeleteLedger'
 import { issueOAuthBrokerToken } from './oauthBrokerTokenIssuerClient'
 import {
   PLUGIN_WORKLOAD_SDK_CONDITION_TYPE,
@@ -101,11 +148,18 @@ import * as rb from './resourceBuilder'
 import {
   classifySecretAccess,
   combineSecretAccess,
+  deniedSecretRevocationDigest,
   isSecretAccessibleByRecipe,
   parseSecretOwnership,
 } from './secretOwnership'
 import { SecretReverseIndex } from './secretReverseIndex'
-import { SPEC_HASH_ANNOTATION, specHashUnchanged, stampSpecHash } from './specHash'
+import {
+  type GatedManifest,
+  SPEC_HASH_ANNOTATION,
+  controllerOwnerUidMatches,
+  specHashUnchanged,
+  stampSpecHash,
+} from './specHash'
 import { isTerminal, transition } from './stateMachine'
 import {
   buildWebhookGatewayResources,
@@ -124,6 +178,196 @@ const PARENT_RECIPE_LABEL = 'clerum.io/parent-recipe'
 const WORKFLOW_RUN_ID_LABEL = 'clerum.io/workflow-run-id'
 const WORKFLOW_ACTOR_ID_LABEL = 'clerum.io/workflow-actor-id'
 const WORKFLOW_ACTOR_TYPE_LABEL = 'clerum.io/workflow-actor-type'
+/** Written on a pod template by `kubectl rollout restart`. */
+const RESTARTED_AT_ANNOTATION = 'kubectl.kubernetes.io/restartedAt'
+/**
+ * Returned by a replaceFn that re-read the live object after a 409 and chose not
+ * to write it; `replaceResource` then skips its "Updated resource" log.
+ */
+const NO_WRITE = Symbol('no-write')
+export const TRANSPORT_NETWORK_CONDITION_TYPE = 'TransportExternalEgressReady'
+const TRANSPORT_NETWORK_CONDITION_TYPES = new Set([TRANSPORT_NETWORK_CONDITION_TYPE])
+
+export function hasPendingTransportNetworkReadiness(recipe: WorkflowRecipeCRD): boolean {
+  return (
+    recipe.status?.conditions?.some(
+      condition =>
+        condition.type === TRANSPORT_NETWORK_CONDITION_TYPE && condition.status !== 'True'
+    ) ?? false
+  )
+}
+
+/**
+ * Issue #1349 — true when the run's terminal compute teardown has been recorded
+ * on the run CR (`status.terminalRunTeardown.completedAt`). The record is removed
+ * before the run is deployed again, so it describes the current terminal entry.
+ */
+export function hasTerminalRunTeardownRecord(recipe: WorkflowRecipeCRD): boolean {
+  return typeof recipe.status?.terminalRunTeardown?.completedAt === 'string'
+}
+
+/** RFC 6901 — escape one reference token of a JSON Pointer. */
+function jsonPointerToken(key: string): string {
+  return key.replace(/~/g, '~0').replace(/\//g, '~1')
+}
+
+/**
+ * The workloads the terminal run teardown deletes: transport runtimes that are
+ * not StatefulSets and declare no volumeClaimTemplates (#558: never delete
+ * stateful data here). A workload of another type that declares
+ * volumeClaimTemplates is kept as well, although the field creates no PVC for
+ * it: only a StatefulSet turns volumeClaimTemplates into PVCs (the Secret-denial
+ * teardown deletes such a workload, see {@link isDeletedBySecretDenialTeardown}).
+ */
+export function isRemovedByTerminalRunTeardown(workload: WorkloadDef): boolean {
+  if (!workload.transport) return false
+  if (workload.type === 'statefulset') return false
+  return !(workload as { volumeClaimTemplates?: unknown[] }).volumeClaimTemplates?.length
+}
+
+/**
+ * The workloads the Secret-denial teardown deletes. A StatefulSet is kept (its
+ * PVCs hold data): it is re-rendered without the denied refs and its Pods are
+ * restarted. Every other type is deleted; only a StatefulSet turns
+ * volumeClaimTemplates into PVCs.
+ */
+export function isDeletedBySecretDenialTeardown(workload: WorkloadDef): boolean {
+  return workload.type !== 'statefulset'
+}
+
+/**
+ * Issue #1349 — true when no workload that names a Secret (`envSecret` or
+ * `imagePullSecrets`) is left deployed with it after the terminal teardown: each
+ * one is deleted by the terminal teardown ({@link isRemovedByTerminalRunTeardown})
+ * or is denied and deleted by the Secret-denial teardown
+ * ({@link isDeletedBySecretDenialTeardown}). A denied StatefulSet does not count:
+ * the denial teardown keeps it and re-renders it with its accessible refs. A
+ * workload whose Secret is accessible or missing and that the terminal teardown
+ * keeps makes it false.
+ */
+export function noSecretBearingWorkloadsRemain(
+  recipe: WorkflowRecipeCRD,
+  deniedWorkloadIds: ReadonlySet<string>
+): boolean {
+  return (recipe.spec.workloads ?? [])
+    .filter(w => Boolean(w.envSecret?.name) || (w.imagePullSecrets?.length ?? 0) > 0)
+    .every(
+      w =>
+        isRemovedByTerminalRunTeardown(w) ||
+        (deniedWorkloadIds.has(w.id) && isDeletedBySecretDenialTeardown(w))
+    )
+}
+
+/** Issue #637 — outcome of the steady-state Secret ownership enforcer. */
+interface SteadyOwnershipOutcome {
+  conditions: StatusCondition[]
+  hadDenied: boolean
+  needsRequeue: boolean
+  requeueReason?: string
+  /**
+   * Issue #1349 — the denied workloads were torn down, but this pass's revocation
+   * record was not stored: the denial is published and the pass requeues.
+   */
+  revocationRecordPending: boolean
+  /**
+   * Workloads denied in this pass. When `hadDenied`, each was torn down in this
+   * pass or under a recorded revocation of the same denial. Empty otherwise.
+   */
+  deniedWorkloadIds: ReadonlySet<string>
+}
+
+/**
+ * Issue #637 — shape a steady enforcer outcome into the `ReconcileResult` a
+ * short-circuit returns, or `null` to let it fall through to its steady return.
+ */
+function steadyOwnershipResult(
+  outcome: SteadyOwnershipOutcome,
+  phase: RecipePhase
+): ReconcileResult | null {
+  if (outcome.needsRequeue) {
+    // Could not verify or could not tear down — requeue (transient) rather than
+    // report a clean or revoked status. `skipStatusPatch` + `requeueAfterMs`
+    // schedules a deterministic retry without writing a misleading condition.
+    return {
+      phase,
+      message: `EnvSecretOwnershipDenied recheck deferred: ${outcome.requeueReason} — requeuing`,
+      workloadStatuses: [],
+      requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
+      skipStatusPatch: true,
+    }
+  }
+  if (outcome.hadDenied) {
+    return {
+      phase,
+      message: 'EnvSecretOwnershipDenied: foreign Secret ref revoked on steady workflow',
+      workloadStatuses: [],
+      secretOwnershipConditions: outcome.conditions,
+      ...(outcome.revocationRecordPending ? { requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS } : {}),
+    }
+  }
+  return null
+}
+
+/**
+ * A workflow latched `failed` by a transient infra error skips the terminal
+ * block and is handed to the inner reconciler as `recovering`. Policy failures
+ * never self-heal: their message embeds operator-controlled workload fields.
+ * For a workflow the real error is on `workflowExecution.message` (the top-level
+ * message is just "Workflow failed"), so both messages are checked.
+ */
+export function isWorkflowLatchedByTransientError(recipe: WorkflowRecipeCRD): boolean {
+  const currentPhase = recipe.status?.phase ?? 'candidate'
+  return (
+    currentPhase === 'failed' &&
+    !recipe.status?.message?.startsWith('Policy violation:') &&
+    (isRetryableInfraError(recipe.status?.message) ||
+      isRetryableInfraError(recipe.status?.workflowExecution?.message))
+  )
+}
+
+/**
+ * Issue #1349 — a patch response that lacks a status field the controller just
+ * sent means the cluster's WorkflowRecipe CRD is older than the controller and
+ * the apiserver pruned the field.
+ */
+export class StatusRecordPrunedError extends Error {
+  constructor(field: string) {
+    super(
+      `The WorkflowRecipe CRD on this cluster does not declare status.${field}; ` +
+        'apply the CRDs of this release (workflowrecipes.clerum.io) before this controller image'
+    )
+    this.name = 'StatusRecordPrunedError'
+  }
+}
+
+/**
+ * Issue #1349 — per-workload revocation gate. `digest` identifies the denial
+ * (denied Secret names and versions); `alreadyApplied` is true when
+ * `status.secretOwnershipRevocations[workloadId]` holds that same digest.
+ */
+interface SecretRevocationGate {
+  digest: string | undefined
+  alreadyApplied: boolean
+}
+
+function pendingTransportNetworkConditions(
+  recipe: WorkflowRecipeCRD,
+  message: string
+): StatusCondition[] {
+  const previous = recipe.status?.conditions?.find(
+    condition => condition.type === TRANSPORT_NETWORK_CONDITION_TYPE
+  )
+  return [
+    {
+      type: TRANSPORT_NETWORK_CONDITION_TYPE,
+      status: 'False',
+      reason: 'ExternalEgressPending',
+      message,
+      lastTransitionTime:
+        previous?.status === 'False' ? previous.lastTransitionTime : new Date().toISOString(),
+    },
+  ]
+}
 
 function externalEgressReadinessError(
   recipeName: string,
@@ -131,11 +375,13 @@ function externalEgressReadinessError(
 ): Error {
   const pending = result.pending.map(name => `${name}: pending`)
   const failed = result.failed.map(({ name, message }) => `${name}: ${message}`)
-  return new Error(
+  const message =
     `External egress policy readiness not achieved for WorkflowRecipe "${recipeName}". ` +
-      `${[...pending, ...failed].join('; ')}. ` +
-      `External egress bindings are not enforceable until HCC reports ExternalEgressReady=True.`
-  )
+    `${[...pending, ...failed].join('; ')}. ` +
+    `External egress bindings are not enforceable until HCC reports ExternalEgressReady=True.`
+  return result.failed.length === 0
+    ? new TransportNetworkReadinessPendingError(message)
+    : new Error(message)
 }
 
 function clusterNetworkPolicyEnforcementError(recipeName: string): Error {
@@ -159,6 +405,32 @@ function declaresInheritedParentResources(recipe: WorkflowRecipeCRD): boolean {
         ownerRef.controller === true
     )
   )
+}
+
+/**
+ * Order `a.b.c.d/32` strings by address, not by lexeme (issue #299).
+ *
+ * A plain string sort puts "140.82.112.4/32" before "93.184.216.10/32" because
+ * it compares '1' to '9' — the opposite of the numeric order, and confusing in
+ * a record meant to be read. The accumulator already emits its entries in a
+ * stable key order, so this is about the record's OWN readable contract rather
+ * than about rescuing an unordered input.
+ *
+ * INVARIANT IT RELIES ON: input is always a valid IPv4 `a.b.c.d/32`. That holds
+ * upstream — `resolveExternalEgress` emits `/32` only from `result.ipv4`
+ * (AAAA is resolved and dropped), and `parseState` admits an entry only if
+ * `isValidIpv4`. A non-numeric octet would yield NaN and an unstable order —
+ * never a throw — so if IPv6 egress is ever added, order silently degrades
+ * here and this comparator is the place to fix.
+ */
+function compareCidrByAddress(a: string, b: string): number {
+  const octets = (cidr: string) => cidr.split('/')[0].split('.').map(Number)
+  const left = octets(a)
+  const right = octets(b)
+  for (let i = 0; i < 4; i += 1) {
+    if (left[i] !== right[i]) return left[i] - right[i]
+  }
+  return 0
 }
 
 function isTerminalWorkflowStatusPhase(phase: unknown): boolean {
@@ -413,34 +685,55 @@ function validateWorkloadBindings(
   })
 }
 
-/**
- * Thrown by a reconcile step that failed for a transient reason (e.g. a DNS
- * SERVFAIL/timeout while resolving egress FQDNs) rather than a permanent
- * misconfiguration. The top-level reconcile catch maps this to the non-terminal
- * `degraded` phase so the periodic reconcile retries and the recipe self-heals
- * once the underlying dependency recovers — instead of bricking it at the
- * terminal `failed` phase, which is never retried.
- */
-export class RetryableReconcileError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message)
-    this.name = 'RetryableReconcileError'
-    // Preserve the underlying error so logs (and any `.cause`-walking
-    // classifier such as isRetryableInfraError's collectSocketCodes) can still
-    // see the original transport/HTTP signal even though we re-message it for
-    // the recipe status. Re-wrapping with `: ${String(error)}` alone would
-    // flatten the chain and discard `.code`/`.cause`.
-    if (options && 'cause' in options) {
-      ;(this as { cause?: unknown }).cause = options.cause
-    }
-  }
-}
+// Defined in k8sErrors so mcpDelegation can raise it too; re-exported here for
+// the callers that import it from the reconciler.
+export { RetryableReconcileError }
 
 class NetworkPolicyOwnershipConflictError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'NetworkPolicyOwnershipConflictError'
   }
+}
+
+class NetworkPolicyInfraError extends Error {
+  readonly code?: string | number
+
+  constructor(message: string, cause: unknown, code?: string | number) {
+    super(message, { cause })
+    this.name = 'NetworkPolicyInfraError'
+    this.code = code
+  }
+}
+
+interface NetworkPolicyApplyOptions {
+  family: NetworkPolicyFamily
+  existing?: k8s.V1NetworkPolicy | null
+  recipeName?: string
+}
+
+interface NetworkPolicyReadResult {
+  existing: k8s.V1NetworkPolicy | null
+  recoveredFromReadFailure: boolean
+}
+
+/** A fenced mutation lost its snapshot; only a fresh reconciliation may retry. */
+class NetworkPolicyReplanRequiredError extends RetryableReconcileError {
+  override name = 'NetworkPolicyReplanRequiredError'
+}
+
+class TransportNetworkReadinessPendingError extends RetryableReconcileError {
+  override name = 'TransportNetworkReadinessPendingError'
+}
+
+function throwNetworkPolicyMutationError(error: unknown, name: string, namespace: string): never {
+  if (getErrorCode(error) === 409 || getErrorCode(error) === 404) {
+    throw new NetworkPolicyReplanRequiredError(
+      `NetworkPolicy "${name}" in ${namespace} changed during a fenced mutation; a fresh reconciliation is required`,
+      { cause: error }
+    )
+  }
+  throw error
 }
 
 class InternalDependencyReconcileError extends Error {
@@ -502,6 +795,15 @@ export interface ReconcileResult {
    * UI/API-consumable reasons that should not be inferred from free-form messages.
    */
   workloadConditions?: StatusCondition[]
+  /** Undefined preserves admission state; [] clears it only after a full admission check. */
+  transportNetworkConditions?: StatusCondition[]
+  /**
+   * `WorkflowNetworkPolicyOwnership` from this pass's policy apply. Undefined
+   * keeps the published condition (the pass never reached the apply); `[]`
+   * removes it (no policy is owned by another controller — a pending retry
+   * does not count as a conflict — or the lane manages none).
+   */
+  networkPolicyOwnershipConditions?: StatusCondition[]
   /** SDK-only eager-host provider health, kept separate from workflow phase. */
   pluginWorkloadSdkProviderUnavailable?: boolean
   /** SDK host identity is ready, but an operator prompt policy is not active yet. */
@@ -538,13 +840,23 @@ export interface ReconcileResult {
    * backoff. Set for steady-state PROGRESS requeues (phase === 'deploying',
    * waiting on a Pod we created to advance). Progress is not an error, so it
    * must NOT inherit the transient-error backoff curve: exponential growth would
-   * stretch the poll cadence toward the 60s cap and re-expose the 240s mcp-host
-   * readiness deadline (MCP_HOST_READINESS_WAIT_TIMEOUT_MS) that this requeue
-   * exists to beat. Transient-ERROR requeues (skipStatusPatch) leave this
-   * false/undefined so genuine flakiness still backs off.
+   * stretch the poll cadence toward the 60s cap and delay each deploying
+   * sub-phase of a run by up to that long. Transient-ERROR requeues
+   * (skipStatusPatch) leave this false/undefined so genuine flakiness still
+   * backs off.
    */
   requeueFixedInterval?: boolean
+  /** A legacy-only timer must not repeat the recipe's runtime lifecycle. */
+  requeueOperation?: 'legacy-network-policy-delete'
 }
+
+type LegacyNetworkPolicyDeleteRetryResult = Pick<
+  ReconcileResult,
+  | 'requeueAfterMs'
+  | 'requeueFixedInterval'
+  | 'requeueOperation'
+  | 'networkPolicyOwnershipConditions'
+>
 
 /**
  * Base requeue delay for a transient (skipStatusPatch) reconcile result. The
@@ -691,6 +1003,99 @@ export function egressSignature(policy: k8s.V1NetworkPolicy): string {
   )
 }
 
+function contractionWriteNeeded(
+  existing: k8s.V1NetworkPolicy,
+  desired: k8s.V1NetworkPolicy
+): boolean {
+  if (networkPolicySpecSignature(existing) !== networkPolicySpecSignature(desired)) return true
+  const currentAnnotations = existing.metadata?.annotations ?? {}
+  const desiredAnnotations = desired.metadata?.annotations ?? {}
+  return [STATE_ANNOTATION, TARGETS_ANNOTATION, RESOLVED_AT_ANNOTATION].some(
+    key => currentAnnotations[key] !== desiredAnnotations[key]
+  )
+}
+
+/**
+ * Intersect a desired policy with the rules already enforced by the live
+ * snapshot. Used only by the pre-DNS contraction phase: it may remove rules but
+ * can never add one. Selector/policy-type drift cannot be proven subtractive,
+ * so the caller revokes the policy instead.
+ */
+function subtractiveNetworkPolicy(
+  existing: k8s.V1NetworkPolicy,
+  desired: k8s.V1NetworkPolicy | null
+): k8s.V1NetworkPolicy | null {
+  if (!desired) return null
+  const existingSelector = JSON.stringify(canonicalize(existing.spec?.podSelector ?? {}))
+  const desiredSelector = JSON.stringify(canonicalize(desired.spec?.podSelector ?? {}))
+  const existingTypes = JSON.stringify(effectivePolicyTypes(existing.spec))
+  const desiredTypes = JSON.stringify(effectivePolicyTypes(desired.spec))
+  if (existingSelector !== desiredSelector || existingTypes !== desiredTypes) return null
+
+  const contractedSpec: k8s.V1NetworkPolicySpec = { ...desired.spec! }
+  if (desired.spec?.egress !== undefined) {
+    contractedSpec.egress = intersectNetworkPolicyRules(
+      existing.spec?.egress,
+      desired.spec.egress,
+      'to'
+    )
+  }
+  if (desired.spec?.ingress !== undefined) {
+    contractedSpec.ingress = intersectNetworkPolicyRules(
+      existing.spec?.ingress,
+      desired.spec.ingress,
+      '_from'
+    )
+  }
+  const contracted: k8s.V1NetworkPolicy = { ...desired, spec: contractedSpec }
+
+  // State is authorization provenance for later fail-static rounds. Keep only
+  // entries represented by a retained live ipBlock+port rule so a transient DNS
+  // failure cannot re-add an annotation-only destination that was not enforced.
+  const rawState = contracted.metadata?.annotations?.[STATE_ANNOTATION]
+  if (rawState) {
+    const livePairs = new Set<string>()
+    for (const rule of contractedSpec.egress ?? []) {
+      for (const peer of rule.to ?? []) {
+        const cidr = peer.ipBlock?.cidr
+        if (!cidr?.endsWith('/32')) continue
+        for (const port of rule.ports ?? []) {
+          livePairs.add(
+            `${cidr.slice(0, -3)}\u0000${String(port.port)}\u0000${port.protocol ?? 'TCP'}`
+          )
+        }
+      }
+    }
+    const entries = (JSON.parse(rawState) as EgressEntry[]).filter(entry =>
+      livePairs.has(`${entry.ip}\u0000${entry.port}\u0000${entry.protocol}`)
+    )
+    const priorResolvedAt = contracted.metadata?.annotations?.[RESOLVED_AT_ANNOTATION]
+    contracted.metadata = {
+      ...(contracted.metadata ?? {}),
+      annotations: {
+        ...(contracted.metadata?.annotations ?? {}),
+        ...serializeState({ entries }),
+        ...(priorResolvedAt ? { [RESOLVED_AT_ANNOTATION]: priorResolvedAt } : {}),
+      },
+    }
+  }
+  return contracted
+}
+
+interface WorkloadEgressContractionPlan {
+  plans: Array<{
+    workload: WorkloadDef
+    namespace: string
+    policyName: string
+    externalDeclared: Array<{ fqdn: string; port: number }>
+  }>
+  ingressSourcesByTarget: Map<string, rb.WorkloadIngressSource[]>
+}
+
+interface RecipeEgressContractionPlan {
+  workload: WorkloadEgressContractionPlan
+}
+
 export class WorkflowRecipeReconciler {
   private appsApi: k8s.AppsV1Api
   private batchApi: k8s.BatchV1Api
@@ -708,9 +1113,19 @@ export class WorkflowRecipeReconciler {
   // F2 gate) and the safe direction; under-refreshing would reopen #299.
   private externalEgressMinObservedTtlMs = Infinity
   private secretReverseIndex: SecretReverseIndex | null
+  private readonly oauthBrokerDeleteLedger = new OAuthBrokerDeleteLedger()
   private verifyWorkflowRunProvenance: NonNullable<
     WorkflowRecipeReconcilerDeps['verifyWorkflowRunProvenance']
   >
+
+  /**
+   * Re-arms the Secret delete for a recipe whose token Secret was (re)created.
+   * The NetworkPolicy TTL is untouched: a watch reconnect replays ADDED for
+   * every existing token and must not reset it.
+   */
+  invalidateOAuthBrokerSecretLedger(recipeName: string): void {
+    this.oauthBrokerDeleteLedger.invalidateSecret(recipeName)
+  }
 
   constructor(kc: k8s.KubeConfig, config?: OperatorConfig, deps?: WorkflowRecipeReconcilerDeps) {
     this.appsApi = kc.makeApiClient(k8s.AppsV1Api)
@@ -767,9 +1182,11 @@ export class WorkflowRecipeReconciler {
     if (controlApiPem) {
       const { initializeControlApiPublicKey } = await import('../workflow/restEndpoints')
       await initializeControlApiPublicKey(controlApiPem)
-      console.log('[WR-Reconciler] control-api JWT public key loaded — admin delegation enabled')
+      createLogger('wrc', 'workflow-recipes').info(
+        '[WR-Reconciler] control-api JWT public key loaded — admin delegation enabled'
+      )
     } else {
-      console.warn(
+      createLogger('wrc', 'workflow-recipes').warn(
         '[WR-Reconciler] CONTROL_API_PUBLIC_KEY_PEM not set — admin artifact delegation will return 401'
       )
     }
@@ -796,6 +1213,9 @@ export class WorkflowRecipeReconciler {
         enableCustomCoordinatorImage: this.config.enableCustomCoordinatorImage,
         enableSnippetRuntime: this.config.enableSnippetRuntime,
         pluginWorkloadSdkEnabled: this.config.pluginWorkloadSdkEnabled,
+        grokSubscriptionEnabled: this.config.grokSubscriptionEnabled,
+        profileUiBaseUrl: this.config.profileUiBaseUrl,
+        allowLoopbackProfileUi: this.config.allowLoopbackProfileUi,
         maxWorkflowSteps: this.config.maxWorkflowSteps,
         allowedCoordinatorImagePrefixes: this.config.allowedCoordinatorImagePrefixes,
         requireCoordinatorImageDigest: this.config.requireCoordinatorImageDigest,
@@ -824,12 +1244,14 @@ export class WorkflowRecipeReconciler {
       // configure path (Option A). Same wiring as mcp/server.ts.
       modelConfigHandler: new ModelConfigHandler(
         new K8sSecretReaderImpl(this.coreApi),
-        new HttpMcpHostClient()
+        new HttpMcpHostClient(),
+        undefined,
+        { grokSubscriptionEnabled: this.config.grokSubscriptionEnabled }
       ),
       pluginWorkloadSdkRevocationClient: new HttpPluginWorkloadSdkRevocationClient(),
     }
     this.workflowReconciler = new WorkflowReconciler(deps)
-    console.log('[WR-Reconciler] Workflow subsystem initialized')
+    createLogger('wrc', 'workflow-recipes').info('[WR-Reconciler] Workflow subsystem initialized')
   }
 
   private get delegationDeps(): DelegationDeps {
@@ -844,7 +1266,7 @@ export class WorkflowRecipeReconciler {
    */
   private async cleanupPluginWorkloadSdkOrThrow(
     recipeName: string,
-    options: { preserveWorkflowRuntime?: boolean } = {}
+    options: { preserveWorkflowRuntime?: boolean; recipeUid?: string; recipeDeleted?: boolean } = {}
   ): Promise<void> {
     if (!this.workflowReconciler) {
       throw new Error('workflow subsystem is not initialized; SDK cleanup cannot be confirmed')
@@ -878,7 +1300,8 @@ export class WorkflowRecipeReconciler {
       const result = await waitForExternalEgressReady(
         this.delegationDeps,
         externalServers,
-        namespace
+        namespace,
+        recipe.metadata.name
       )
       if (!result.ready) {
         throw externalEgressReadinessError(recipe.metadata.name, result)
@@ -890,12 +1313,13 @@ export class WorkflowRecipeReconciler {
       const { ready, pending } = await waitForNetworkReady(
         this.delegationDeps,
         genericServers,
-        namespace
+        namespace,
+        recipe.metadata.name
       )
       if (!ready) {
-        console.warn(
-          `[WR-Reconciler] Generic network readiness not confirmed for: ${pending.join(', ')}`
-        )
+        createLogger('wrc', recipe.metadata.name).warn('Generic network readiness not confirmed', {
+          value1: pending.join(', '),
+        })
       }
     }
   }
@@ -911,8 +1335,9 @@ export class WorkflowRecipeReconciler {
       throw clusterNetworkPolicyEnforcementError(recipe.metadata.name)
     }
     if (this.config.networkPolicyEnforcementMode === 'warn') {
-      console.warn(
-        `[WR-Reconciler] NetworkPolicy enforcement mode is "warn" for recipe "${recipe.metadata.name}". ${policyReadiness}, but packet-level cluster enforcement must still be validated before treating this as a security gate.`
+      createLogger('wrc', recipe.metadata.name).warn(
+        'NetworkPolicy enforcement is in warn mode; packet-level enforcement still requires validation',
+        { name: recipe.metadata.name, policyReadiness }
       )
     }
   }
@@ -939,8 +1364,9 @@ export class WorkflowRecipeReconciler {
         parentLabel !== ownerRecipeName ||
         recipe.metadata.annotations?.[INHERITED_PARENT_RESOURCES_ANNOTATION] !== 'true'
       ) {
-        console.warn(
-          `[WR-Reconciler] Ignoring controller ownerReference "${ownerRecipeName}" on workflow "${recipe.metadata.name}" because normal DB-run inheritance metadata is incomplete or inconsistent`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Ignoring controller ownerReference because DB-run inheritance metadata is inconsistent',
+          { ownerRecipeName, name: recipe.metadata.name }
         )
         return recipe.metadata.name
       }
@@ -952,8 +1378,9 @@ export class WorkflowRecipeReconciler {
       )
       if (!verifiedOwnerRecipeName) {
         if (parentLabel) {
-          console.warn(
-            `[WR-Reconciler] Ignoring ${PARENT_RECIPE_LABEL}="${parentLabel}" on workflow "${recipe.metadata.name}" because controller ownerReference "${ownerRecipeName}" could not be verified`
+          createLogger('wrc', recipe.metadata.name).warn(
+            'Ignoring parent-recipe label because controller ownership could not be verified',
+            { PARENT_RECIPE_LABEL, parentLabel, name: recipe.metadata.name, ownerRecipeName }
           )
         }
         return recipe.metadata.name
@@ -973,16 +1400,17 @@ export class WorkflowRecipeReconciler {
           )
         }
         if (provenance === 'invalid') {
-          console.warn(
-            `[WR-Reconciler] Ignoring controller ownerReference "${ownerRecipeName}" on workflow "${recipe.metadata.name}" because workflow_runs does not bind run "${workflowRunId}" to this exact parent and child`
+          createLogger('wrc', recipe.metadata.name).warn(
+            'Ignoring controller ownerReference because workflow_runs does not bind the exact parent and child',
+            { ownerRecipeName, name: recipe.metadata.name, workflowRunId }
           )
           return recipe.metadata.name
         }
       } catch (error) {
         if (error instanceof RuntimeScopeResolutionPendingError) throw error
-        console.warn(
-          `[WR-Reconciler] Deferring runtime scope resolution for workflow "${recipe.metadata.name}" because DB-run provenance is temporarily unavailable:`,
-          error
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Deferring runtime scope resolution because DB-run provenance is unavailable',
+          { name: recipe.metadata.name, err: error }
         )
         throw new RuntimeScopeResolutionPendingError(
           `DB-run provenance is temporarily unavailable for workflow "${recipe.metadata.name}"`,
@@ -994,11 +1422,73 @@ export class WorkflowRecipeReconciler {
     }
 
     if (parentLabel) {
-      console.warn(
-        `[WR-Reconciler] Ignoring ${PARENT_RECIPE_LABEL}="${parentLabel}" on workflow "${recipe.metadata.name}" because no controller WorkflowRecipe ownerReference is present`
+      createLogger('wrc', recipe.metadata.name).warn(
+        'Ignoring parent-recipe label without a controller WorkflowRecipe ownerReference',
+        { PARENT_RECIPE_LABEL, parentLabel, name: recipe.metadata.name }
       )
     }
     return recipe.metadata.name
+  }
+
+  private claimedCodexParent(recipe: WorkflowRecipeCRD): boolean {
+    const parentLabel = recipe.metadata.labels?.[PARENT_RECIPE_LABEL]?.trim()
+    const ownerRef = recipe.metadata.ownerReferences?.some(
+      ref =>
+        ref.kind === 'WorkflowRecipe' &&
+        ref.controller === true &&
+        typeof ref.name === 'string' &&
+        ref.name.trim().length > 0
+    )
+    return Boolean(parentLabel || ownerRef)
+  }
+
+  private async loadCodexParent(
+    recipe: WorkflowRecipeCRD,
+    runtimeScopeRecipeName: string
+  ): Promise<{ spec: WorkflowRecipeSpec | null; annotations?: Record<string, string> }> {
+    if (runtimeScopeRecipeName === recipe.metadata.name) return { spec: null }
+    try {
+      const live = (await this.customApi.getNamespacedCustomObject({
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: recipe.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: runtimeScopeRecipeName,
+      })) as { metadata?: { annotations?: Record<string, string> }; spec?: WorkflowRecipeSpec }
+      return { spec: live.spec ?? null, annotations: live.metadata?.annotations }
+    } catch {
+      return { spec: null }
+    }
+  }
+
+  private async bindCodexReconcileContext(
+    recipe: WorkflowRecipeCRD,
+    runtimeScopeRecipeName: string
+  ): Promise<void> {
+    const setter = this.workflowReconciler?.setCodexReconcileContext
+    if (typeof setter !== 'function') return
+    const parent = await this.loadCodexParent(recipe, runtimeScopeRecipeName)
+    // The Codex grant (connection key) follows the same authority rule as the
+    // Codex spec: the runtime-scope parent's annotation when inherited, the
+    // recipe's own annotation when standalone. Missing/unreadable annotations
+    // resolve to the fail-closed `unassigned` sentinel inside the reader.
+    const recipeUid = recipe.metadata.uid?.trim()
+    // No Kubernetes uid yet → skip bind. Miss stays fail-closed `unassigned`;
+    // never key the Map by recipe name.
+    if (!recipeUid) return
+    const grantAnnotations =
+      runtimeScopeRecipeName !== recipe.metadata.name
+        ? parent.annotations
+        : recipe.metadata.annotations
+    setter.call(this.workflowReconciler, {
+      recipeUid,
+      recipeName: recipe.metadata.name,
+      runtimeScopeRecipeName,
+      claimedParent: this.claimedCodexParent(recipe),
+      parentSpec: parent.spec,
+      connectionKey: readRecipeCodexConnectionRef(grantAnnotations),
+      grokConnectionKey: readRecipeGrokConnectionRef(grantAnnotations),
+    })
   }
 
   private async hasVerifiedInheritedParentResources(recipe: WorkflowRecipeCRD): Promise<boolean> {
@@ -1050,14 +1540,16 @@ export class WorkflowRecipeReconciler {
 
       const liveOwnerUid = liveOwner.metadata?.uid
       if (liveOwner.metadata?.deletionTimestamp) {
-        console.warn(
-          `[WR-Reconciler] Ignoring controller ownerReference "${ownerRecipeName}" on workflow "${recipe.metadata.name}" because the owner is deleting`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Ignoring controller ownerReference because the owner is deleting',
+          { ownerRecipeName, name: recipe.metadata.name }
         )
         return null
       }
       if (liveOwnerUid !== ownerRecipeUid) {
-        console.warn(
-          `[WR-Reconciler] Ignoring controller ownerReference "${ownerRecipeName}" on workflow "${recipe.metadata.name}" because owner UID did not match the live WorkflowRecipe`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Ignoring controller ownerReference because the live owner UID differs',
+          { ownerRecipeName, name: recipe.metadata.name }
         )
         return null
       }
@@ -1065,14 +1557,15 @@ export class WorkflowRecipeReconciler {
     } catch (error) {
       const code = getErrorCode(error)
       if (code === 404) {
-        console.warn(
-          `[WR-Reconciler] Ignoring controller ownerReference "${ownerRecipeName}" on workflow "${recipe.metadata.name}" because the owner WorkflowRecipe was not found`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Ignoring controller ownerReference because the owner was not found',
+          { ownerRecipeName, name: recipe.metadata.name }
         )
         return null
       }
-      console.warn(
-        `[WR-Reconciler] Deferring runtime scope resolution for workflow "${recipe.metadata.name}" because the owner WorkflowRecipe is temporarily unavailable:`,
-        error
+      createLogger('wrc', recipe.metadata.name).warn(
+        'Deferring runtime scope resolution because the owner is unavailable',
+        { name: recipe.metadata.name, err: error }
       )
       throw new RuntimeScopeResolutionPendingError(
         `Owner WorkflowRecipe "${ownerRecipeName}" is temporarily unavailable`,
@@ -1088,6 +1581,7 @@ export class WorkflowRecipeReconciler {
     if (!this.workflowReconciler) return
     const runtimeScopeRecipeName =
       resolvedRuntimeScopeRecipeName ?? (await this.workflowRuntimeScopeRecipeName(recipe))
+    await this.bindCodexReconcileContext(recipe, runtimeScopeRecipeName)
     const coordinatorRefresher = this.workflowReconciler as WorkflowReconciler & {
       ensureCoordinatorRuntimeCredentials?: (
         recipeNamespace: string,
@@ -1104,9 +1598,9 @@ export class WorkflowRecipeReconciler {
         runtimeScopeRecipeName
       )
     } catch (error) {
-      console.error(
-        `[WR-Reconciler] Failed to repair coordinator runtime credentials for steady-state workflow "${recipe.metadata.name}"; continuing without phase change:`,
-        error
+      createLogger('wrc', recipe.metadata.name).error(
+        'Failed to repair coordinator runtime credentials; continuing without phase change',
+        { name: recipe.metadata.name, err: error }
       )
     }
     try {
@@ -1114,28 +1608,284 @@ export class WorkflowRecipeReconciler {
         recipe.metadata.namespace,
         recipe.metadata.name,
         recipe.spec,
-        runtimeScopeRecipeName
+        runtimeScopeRecipeName,
+        recipe.metadata.uid
       )
     } catch (error) {
-      console.error(
-        `[WR-Reconciler] Failed to repair mcpHost runtime credentials for steady-state workflow "${recipe.metadata.name}"; continuing without phase change:`,
-        error
+      createLogger('wrc', recipe.metadata.name).error(
+        'Failed to repair mcpHost runtime credentials; continuing without phase change',
+        { name: recipe.metadata.name, err: error }
       )
     }
     try {
-      await this.workflowReconciler.refreshRuntimeHttpEgressNetworkPolicies(
+      const refreshed = await this.workflowReconciler.refreshRuntimeHttpEgressNetworkPolicies(
         recipe.metadata.namespace,
         recipe.metadata.name,
         recipe.metadata.uid ?? recipe.metadata.name,
         recipe.spec,
         runtimeScopeRecipeName
       )
+      // This path publishes no status and schedules no requeue, so a pending
+      // retry would otherwise leave only per-policy warn lines. Conflicts were
+      // already logged at warn by the apply and stay there.
+      if (refreshed.retryPending) {
+        createLogger('wrc', recipe.metadata.name).error(
+          'Runtime HTTP egress refresh left a NetworkPolicy pending a retry; a later refresh retries it',
+          { name: recipe.metadata.name }
+        )
+      }
     } catch (error) {
-      console.error(
-        `[WR-Reconciler] Failed to refresh runtime HTTP egress for steady-state workflow "${recipe.metadata.name}"; keeping last valid NetworkPolicy:`,
-        error
+      createLogger('wrc', recipe.metadata.name).error(
+        'Failed to refresh runtime HTTP egress; keeping the last valid NetworkPolicy',
+        { name: recipe.metadata.name, err: error }
       )
     }
+  }
+
+  /**
+   * Applies the run-lane NetworkPolicies again from a short-circuit when the
+   * published marker says an apply is pending a retry. Those short-circuits
+   * never reach `WorkflowReconciler.reconcile()`, so without this a policy
+   * left pending a retry would stay unapplied until the run ends. The retry
+   * only applies the desired policies, with a verdict computed for this pass;
+   * it prunes no run-lane policy, because the run's pods may still use any
+   * lane. A marker that carries only a pending prune (`PrunePending`) does not
+   * enter: the retry could not clear it. A pending prune carried next to the
+   * apply survives the retry, and the leftover waits for the next reconcile()
+   * pass or the finalizer sweep (see
+   * `WorkflowReconciler.retryRunLaneNetworkPolicies`).
+   *
+   * Returns the requeue delay the short-circuit must add: the progress base
+   * while a policy is still pending, the transient base when the apply threw
+   * (the marker is kept), and `undefined` once the policies converged or when
+   * there was nothing to retry.
+   */
+  private async retryPendingRunLaneNetworkPolicies(
+    recipe: WorkflowRecipeCRD,
+    workflowRuntimeSpec: WorkflowRecipeCRD['spec'],
+    runtimeScopeRecipeName: string,
+    coordinatorGfsPolicyCanOpen: boolean,
+    awaitsTriggeredRun: boolean
+  ): Promise<number | undefined> {
+    if (
+      !this.workflowReconciler ||
+      !coordinatorGfsPolicyCanOpen ||
+      awaitsTriggeredRun ||
+      !hasNetworkPolicyRetryPendingMarker(recipe.status?.conditions)
+    ) {
+      return undefined
+    }
+    let summary: WorkflowNetworkPolicyApplySummary
+    try {
+      summary = await this.workflowReconciler.retryRunLaneNetworkPolicies(
+        recipe.metadata.name,
+        recipe.metadata.uid ?? '',
+        workflowRuntimeSpec,
+        runtimeScopeRecipeName,
+        recipe.metadata.labels?.[WORKFLOW_RUN_ID_LABEL]
+      )
+    } catch (error) {
+      createLogger('wrc', recipe.metadata.name).error(
+        'Failed to reapply run-lane NetworkPolicies pending a retry; keeping the marker',
+        { name: recipe.metadata.name, err: error }
+      )
+      return TRANSIENT_REQUEUE_BASE_MS
+    }
+    await this.publishNetworkPolicyMarkerWriter(recipe, { kind: 'apply-retry', summary })
+    return summary.retryPending ? WORKFLOW_PROGRESS_REQUEUE_BASE_MS : undefined
+  }
+
+  /**
+   * R4-L4: the `legacy-retry` writer. Enters only while the published group
+   * says the legacy mcp-servers internet policy is pending a delete. The
+   * delete shares the reconcile() pass's per-recipe backoff, so inside the
+   * window it sends no request. `removed` clears the legacy fact with a
+   * conditions-only patch and carries the apply and prune facts; `pending`
+   * writes nothing, and the `reconcile()` wrapper requeues for the rest of
+   * the window.
+   */
+  private async retryPendingLegacyNetworkPolicyDelete(recipe: WorkflowRecipeCRD): Promise<void> {
+    if (
+      !this.workflowReconciler ||
+      !hasLegacyNetworkPolicyDeletePendingMarker(recipe.status?.conditions)
+    ) {
+      return
+    }
+    const legacy = await this.workflowReconciler.retryLegacyMcpServersInternetEgressDelete(
+      recipe.metadata.name,
+      recipe.metadata.uid ?? ''
+    )
+    if (legacy === 'pending') return
+    await this.publishNetworkPolicyMarkerWriter(recipe, { kind: 'legacy-retry', legacy })
+  }
+
+  /**
+   * The timer's only operation: retry the shared legacy DELETE and publish its
+   * condition group. Reread after the asynchronous DELETE so a replacement CR,
+   * deletion or newer policy facts cannot receive this snapshot's status.
+   * Resource-version conflicts retry through the watcher's bounded timer; the
+   * shared gone ledger prevents another DELETE while that patch converges.
+   */
+  async retryPendingLegacyNetworkPolicyDeleteOnly(
+    recipe: WorkflowRecipeCRD
+  ): Promise<LegacyNetworkPolicyDeleteRetryResult> {
+    if (
+      !this.workflowReconciler ||
+      !recipe.metadata.uid ||
+      recipe.metadata.namespace !== this.config.sandboxNamespace ||
+      recipe.metadata.deletionTimestamp ||
+      !hasLegacyNetworkPolicyDeletePendingMarker(recipe.status?.conditions)
+    )
+      return {}
+
+    const legacy = await this.workflowReconciler.retryLegacyMcpServersInternetEgressDelete(
+      recipe.metadata.name,
+      recipe.metadata.uid
+    )
+    let live: WorkflowRecipeCRD
+    try {
+      live = (await this.customApi.getNamespacedCustomObject({
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: recipe.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: recipe.metadata.name,
+      })) as WorkflowRecipeCRD
+    } catch (error) {
+      if (getErrorCode(error) === 404) return {}
+      throw error
+    }
+    if (
+      live.metadata.uid !== recipe.metadata.uid ||
+      live.metadata.name !== recipe.metadata.name ||
+      live.metadata.namespace !== recipe.metadata.namespace ||
+      live.metadata.deletionTimestamp ||
+      !hasLegacyNetworkPolicyDeletePendingMarker(live.status?.conditions)
+    )
+      return {}
+
+    if (legacy === 'pending') {
+      const result: LegacyNetworkPolicyDeleteRetryResult = {}
+      this.requeueForPendingLegacyNetworkPolicyDelete(live, result)
+      return result
+    }
+    const fresh = networkPolicyMarkerConditions(
+      { kind: 'legacy-retry', legacy },
+      live.status?.conditions,
+      new Date().toISOString()
+    )
+    const conditions =
+      mergeOwnedConditions(
+        live.status?.conditions,
+        fresh,
+        NETWORK_POLICY_OWNERSHIP_CONDITION_TYPES
+      ) ?? []
+    if (!live.metadata.resourceVersion) {
+      throw new RetryableReconcileError(
+        'Cannot publish legacy policy retry without recipe resourceVersion'
+      )
+    }
+    await this.customApi.patchNamespacedCustomObjectStatus(
+      {
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: live.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: live.metadata.name,
+        body: {
+          metadata: { uid: live.metadata.uid, resourceVersion: live.metadata.resourceVersion },
+          status: { conditions },
+        },
+      },
+      { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
+    )
+    if (recipe.status) recipe.status.conditions = conditions
+    return {}
+  }
+
+  /**
+   * R4-L4: a pass that leaves `DeletePending` published and asks for no other
+   * requeue is requeued at a fixed interval for the rest of the legacy
+   * delete's backoff window, at least 1 s. The group the pass publishes wins
+   * over the one it found; a pass that publishes no group keeps the found
+   * one, including a legacy-retry patch made during the pass.
+   */
+  private requeueForPendingLegacyNetworkPolicyDelete(
+    recipe: WorkflowRecipeCRD,
+    result: LegacyNetworkPolicyDeleteRetryResult
+  ): void {
+    if (
+      !this.workflowReconciler ||
+      recipe.metadata.namespace !== this.config.sandboxNamespace ||
+      recipe.metadata.deletionTimestamp ||
+      result.requeueAfterMs !== undefined
+    )
+      return
+    const conditions = result.networkPolicyOwnershipConditions ?? recipe.status?.conditions
+    if (!hasLegacyNetworkPolicyDeletePendingMarker(conditions)) return
+    result.requeueAfterMs = Math.max(
+      1_000,
+      this.workflowReconciler.legacyMcpServersInternetEgressRetryDelayMs(
+        recipe.metadata.name,
+        recipe.metadata.uid ?? ''
+      )
+    )
+    result.requeueFixedInterval = true
+    result.requeueOperation = 'legacy-network-policy-delete'
+  }
+
+  /**
+   * Settles the marker once the run is terminal. The run no longer needs its
+   * policies, so a pending apply is dropped: there is nothing left to retry.
+   * A pending or unevaluated prune is kept: the terminal teardown deletes the
+   * run's pods, not its run-lane policies, so a leftover may still be live and
+   * only a later reconcile() prune or the finalizer removes it. The ownership
+   * condition, if any, stays published. Opens a patch only when the marker
+   * changes.
+   */
+  private async settleNetworkPolicyMarkerForTerminalRun(recipe: WorkflowRecipeCRD): Promise<void> {
+    await this.publishNetworkPolicyMarkerWriter(recipe, { kind: 'terminal' })
+  }
+
+  /**
+   * Publishes the NetworkPolicy condition group `writer` produces, outside
+   * `patchStatus`, for the paths that return before it. Opens a patch only
+   * when the group changes; every other condition is kept.
+   */
+  private async publishNetworkPolicyMarkerWriter(
+    recipe: WorkflowRecipeCRD,
+    writer: NetworkPolicyMarkerWriter
+  ): Promise<void> {
+    const existing = recipe.status?.conditions
+    const fresh = networkPolicyMarkerConditions(writer, existing, new Date().toISOString())
+    if (!networkPolicyConditionsChanged(existing, fresh)) return
+    await this.publishNetworkPolicyConditions(
+      recipe,
+      mergeOwnedConditions(existing, fresh, NETWORK_POLICY_OWNERSHIP_CONDITION_TYPES) ?? []
+    )
+  }
+
+  /**
+   * A conditions-only merge patch. A full `patchStatus` here would recompute
+   * the SDK capability projection without a bootstrap proof, which is why the
+   * short-circuits skip it.
+   */
+  private async publishNetworkPolicyConditions(
+    recipe: WorkflowRecipeCRD,
+    conditions: StatusCondition[]
+  ): Promise<void> {
+    await this.customApi.patchNamespacedCustomObjectStatus(
+      {
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: recipe.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: recipe.metadata.name,
+        body: { status: { conditions } },
+      },
+      { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
+    )
+    if (recipe.status) recipe.status.conditions = conditions
   }
 
   async refreshInProgressWorkflowRuntimeCredentials(recipe: WorkflowRecipeCRD): Promise<void> {
@@ -1144,7 +1894,8 @@ export class WorkflowRecipeReconciler {
     const workflowInProgress =
       workflowPhase === 'initializing' ||
       workflowPhase === 'running' ||
-      workflowPhase === 'recovering'
+      workflowPhase === 'recovering' ||
+      workflowPhase === 'authorization_paused'
 
     if (!isWorkflow || !workflowInProgress || recipe.metadata.deletionTimestamp) return
 
@@ -1152,8 +1903,9 @@ export class WorkflowRecipeReconciler {
   }
 
   private staleRecipeResult(recipe: WorkflowRecipeCRD, stage: string): ReconcileResult {
-    console.warn(
-      `[WR-Reconciler] Skipping stale reconcile for "${recipe.metadata.name}" at ${stage}; recipe is gone or deleting`
+    createLogger('wrc', recipe.metadata.name).warn(
+      'Skipping stale reconcile because the recipe is gone or deleting',
+      { name: recipe.metadata.name, stage }
     )
     return {
       phase: recipe.status?.phase ?? 'candidate',
@@ -1268,7 +2020,9 @@ export class WorkflowRecipeReconciler {
       name: recipe.metadata.name,
       body: patch,
     })
-    console.log(`[WR-Reconciler] Added finalizer to "${recipe.metadata.name}"`)
+    createLogger('wrc', recipe.metadata.name).info('Added recipe finalizer', {
+      name: recipe.metadata.name,
+    })
   }
 
   async removeFinalizer(recipe: WorkflowRecipeCRD): Promise<void> {
@@ -1287,14 +2041,17 @@ export class WorkflowRecipeReconciler {
       })
     } catch (error) {
       if (getErrorCode(error) === 404) {
-        console.warn(
-          `[WR-Reconciler] Finalizer already gone for "${recipe.metadata.name}" because the recipe no longer exists`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Finalizer already gone because the recipe no longer exists',
+          { name: recipe.metadata.name }
         )
         return
       }
       throw error
     }
-    console.log(`[WR-Reconciler] Removed finalizer from "${recipe.metadata.name}"`)
+    createLogger('wrc', recipe.metadata.name).info('Removed recipe finalizer', {
+      name: recipe.metadata.name,
+    })
   }
 
   // ─── Main Pipeline ────────────────────────────────────────────────
@@ -1308,7 +2065,16 @@ export class WorkflowRecipeReconciler {
     // (e.g. observeCurrentWorkloadStatus) leave the projection undefined, which
     // both consumers treat as "no SDK opinion this pass".
     const result = await this.reconcileInternal(recipe)
+    this.requeueForPendingLegacyNetworkPolicyDelete(recipe, result)
     result.pluginWorkloadSdkProjection = this.projectPluginWorkloadSdk(recipe, result)
+    createLogger('wrc', recipe.metadata.name).info('recipe reconciliation completed', {
+      recipe: recipe.metadata.name,
+      namespace: recipe.metadata.namespace,
+      uid: recipe.metadata.uid,
+      generation: recipe.metadata.generation,
+      phase: result.phase,
+      requeueAfterMs: result.requeueAfterMs ?? 0,
+    })
     return result
   }
 
@@ -1317,13 +2083,15 @@ export class WorkflowRecipeReconciler {
     const ns = recipe.metadata.namespace
     const currentPhase = recipe.status?.phase ?? 'candidate'
     let sdkOnlyProviderUnavailable = false
+    let sdkOnlyCapabilityRemovalTeardownConfirmed = false
 
     // Defense-in-depth: the VAP + admin-API already enforce this invariant,
     // but a manually-applied CRD in another namespace must not be reconciled.
     const allowedNamespaces = [this.config.sandboxNamespace]
     if (!allowedNamespaces.includes(ns)) {
-      console.warn(
-        `[WR-Reconciler] Refusing to reconcile "${name}" — namespace "${ns}" is not in allowlist (${allowedNamespaces.join(', ')}). This recipe bypassed the admission layer; leaving untouched.`
+      createLogger('wrc', recipe.metadata.name).warn(
+        'Refusing to reconcile a recipe outside the namespace allowlist',
+        { name, ns, value3: allowedNamespaces.join(', ') }
       )
       return {
         phase: 'failed',
@@ -1333,9 +2101,7 @@ export class WorkflowRecipeReconciler {
       }
     }
 
-    console.log(
-      `[WR-Reconciler] Reconciling "${name}" in namespace "${ns}" (phase: ${currentPhase})`
-    )
+    createLogger('wrc', recipe.metadata.name).info('Reconciling recipe', { name, ns, currentPhase })
 
     if (!(await this.recipeStillActive(recipe))) {
       return this.staleRecipeResult(recipe, 'initial check')
@@ -1351,6 +2117,7 @@ export class WorkflowRecipeReconciler {
       try {
         await this.cleanupPluginWorkloadSdkOrThrow(name, {
           preserveWorkflowRuntime: isWorkflow,
+          recipeUid: recipe.metadata.uid,
         })
       } catch (error) {
         return {
@@ -1358,13 +2125,24 @@ export class WorkflowRecipeReconciler {
           message: `Plugin Workload SDK teardown failed while the feature flag is disabled: ${String(error)}`,
           workloadStatuses: [],
           skipStatusPatch: true,
-          requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
+          requeueAfterMs:
+            error instanceof LegacyNetworkPolicyDeletePendingError
+              ? error.retryAfterMs
+              : TRANSIENT_REQUEUE_BASE_MS,
+          requeueFixedInterval: error instanceof LegacyNetworkPolicyDeletePendingError,
         }
       }
       return {
         phase: currentPhase,
         message: 'Plugin Workload SDK disabled after confirmed teardown',
         workloadStatuses: [],
+        // The confirmed teardown deleted every SDK policy (the legacy one by
+        // name included), so no policy is managed: the unmanaged writer.
+        networkPolicyOwnershipConditions: networkPolicyMarkerConditions(
+          { kind: 'unmanaged' },
+          recipe.status?.conditions,
+          new Date().toISOString()
+        ),
         pluginWorkloadSdkTeardownConfirmed: true,
       }
     }
@@ -1383,6 +2161,7 @@ export class WorkflowRecipeReconciler {
       try {
         await this.cleanupPluginWorkloadSdkOrThrow(name, {
           preserveWorkflowRuntime: isWorkflow,
+          recipeUid: recipe.metadata.uid,
         })
       } catch (error) {
         return {
@@ -1390,10 +2169,30 @@ export class WorkflowRecipeReconciler {
           message: `Plugin Workload SDK teardown failed after capability removal: ${String(error)}`,
           workloadStatuses: [],
           skipStatusPatch: true,
-          requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
+          requeueAfterMs:
+            error instanceof LegacyNetworkPolicyDeletePendingError
+              ? error.retryAfterMs
+              : TRANSIENT_REQUEUE_BASE_MS,
+          requeueFixedInterval: error instanceof LegacyNetworkPolicyDeletePendingError,
         }
       }
+      // A stepless recipe managed policies only through the SDK, and the
+      // teardown above deleted them all, so the group is cleared here: the
+      // terminal and validation returns below never reach the SDK-only lane.
+      // A workflow recipe keeps its run lane, which still manages policies.
+      if (!isWorkflow) {
+        sdkOnlyCapabilityRemovalTeardownConfirmed = true
+        await this.publishNetworkPolicyMarkerWriter(recipe, { kind: 'unmanaged' })
+      }
     }
+
+    // R4-L4 / R5-J1: the validation, policy and step-limit returns and the
+    // workflow short-circuits below never reach the inner reconcile(), so a
+    // legacy mcp-servers internet policy pending a delete is retried here,
+    // before all of them (the `legacy-retry` writer). Every pass that leaves
+    // DeletePending published has then either sent the DELETE or is inside
+    // its backoff window, and the wrapper's requeue is that window.
+    await this.retryPendingLegacyNetworkPolicyDelete(recipe)
 
     const limitError = validateWorkflowRecipeLimits(recipe.spec, this.config)
     if (limitError) {
@@ -1419,7 +2218,10 @@ export class WorkflowRecipeReconciler {
       if (violations.length > 0) {
         if (isWorkflow) await this.revokeCoordinatorGfsNetworkPolicy(recipe)
         const details = violations.map(v => `[${v.policy}] ${v.rule}: ${v.message}`).join('; ')
-        console.error(`[WR-Reconciler] Policy violation for "${name}": ${details}`)
+        createLogger('wrc', recipe.metadata.name).error('Recipe policy violation', {
+          name,
+          details,
+        })
         return {
           phase: 'failed',
           message: `Policy violation: ${details}`,
@@ -1442,11 +2244,7 @@ export class WorkflowRecipeReconciler {
     // workload. Policy failures stay terminal until the spec is fixed (which
     // re-arms enforcement). The classifier is also anchored to transport-error
     // shapes (see isRetryableInfraError) so an embedded token can't match.
-    const latchedByTransientError =
-      currentPhase === 'failed' &&
-      !recipe.status?.message?.startsWith('Policy violation:') &&
-      (isRetryableInfraError(recipe.status?.message) ||
-        isRetryableInfraError(recipe.status?.workflowExecution?.message))
+    const latchedByTransientError = isWorkflowLatchedByTransientError(recipe)
 
     // ─── Workflow Detection — must come BEFORE non-deployable guard ────
     // Workflow recipes have their own lifecycle managed by the coordinator Pod.
@@ -1498,9 +2296,9 @@ export class WorkflowRecipeReconciler {
         approvalScopeRecipeName = await this.workflowRuntimeScopeRecipeName(recipe)
       } catch (error) {
         if (!(error instanceof RuntimeScopeResolutionPendingError)) throw error
-        console.warn(
-          `[WR-Reconciler] Runtime scope resolution pending for workflow "${name}"; keeping current state and requeueing:`,
-          error
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Runtime scope resolution pending; keeping current state and requeueing',
+          { name, err: error }
         )
         return {
           phase: currentPhase as RecipePhase,
@@ -1516,7 +2314,26 @@ export class WorkflowRecipeReconciler {
         }
       }
 
-      if (currentPhase === 'active' && awaitsTriggeredRun && !wfExecPhase) {
+      // B3(a): the awaiting-trigger, terminal, in-progress and active
+      // short-circuits below return before the first-deploy path that calls
+      // ensureOAuthBrokerTokenSecret, so the token-ADDED re-reconcile would
+      // never reach the reap. Only the delete branch runs here (issuance stays
+      // on the first-deploy path and the rotation loop), and the delete ledger
+      // decides: no DELETE until a token ADDED was observed for the recipe,
+      // then one per generation or ADDED. The first-deploy path below skips
+      // its own call when this one ran, so a failed DELETE is not repeated in
+      // the same pass.
+      const oauthBrokerTokenReapedEarly = !rb.recipeHasBackgroundAccessClient(recipe)
+      if (oauthBrokerTokenReapedEarly) {
+        await this.ensureOAuthBrokerTokenSecret(recipe)
+      }
+
+      if (
+        currentPhase === 'active' &&
+        awaitsTriggeredRun &&
+        !wfExecPhase &&
+        !hasPendingTransportNetworkReadiness(recipe)
+      ) {
         // Plugin Workload SDK recipes (BOTH families) keep an eager mcp-host and
         // must fall through to the inner reconcile: promptBridge so
         // ensureEagerSdkMcpHost retries the /configure (the short-circuit below
@@ -1534,8 +2351,10 @@ export class WorkflowRecipeReconciler {
           // Issue #637 — this awaiting-trigger short-circuit also returns before the
           // Step 8 ownership gate, yet the recipe's envSecret/imagePullSecrets
           // workloads were already deployed on the first-deploy pass. Enforce
-          // revocation (teardown only, no redeploy) so a mid-life re-label is honored
-          // even while the workflow idles awaiting its trigger.
+          // revocation so a mid-life re-label is honored even while the workflow
+          // idles awaiting its trigger. Only denied workloads are touched: they are
+          // torn down, except a denied StatefulSet, which is kept and updated
+          // without the denied refs (see enforceActiveWorkflowSecretOwnership).
           const awaitOwnership = await this.revokeOrRequeueSteadyWorkflow(recipe, 'active')
           if (awaitOwnership) return awaitOwnership
           return {
@@ -1570,28 +2389,48 @@ export class WorkflowRecipeReconciler {
         // PRESERVE the artifact-reader pod, the workflow-output PVC, the
         // run-scoped CR, and the DB run history so /output artifacts stay
         // downloadable until the archive-cron deletes the CR.
-        await this.teardownTerminalRunComputeIfRunScoped(recipe)
+        // Issue #1349 — runs once per terminal entry: a completed teardown is
+        // recorded on the run CR and later passes skip it. A failed step (or a
+        // record that was not stored) is retried through a requeue.
+        const terminalTeardownSettled = await this.teardownTerminalRunComputeIfRunScoped(recipe)
         // Issue #637 — a terminal (completed/failed/cancelled) workflow that is NOT
         // run-scoped keeps its steady envSecret/imagePullSecrets workloads. Enforce
         // revocation on a mid-life re-label here too (run-scoped compute is already
         // torn down above; this teardown is idempotent/404-tolerant).
-        const terminalOwnership = await this.revokeOrRequeueSteadyWorkflow(recipe, derivedPhase)
-        if (terminalOwnership) return terminalOwnership
+        const ownershipOutcome = await this.enforceActiveWorkflowSecretOwnership(recipe)
+        // Issue #1349 — written before the denial return below, which is the
+        // common case for a run child whose Secrets all name the parent recipe.
+        const secretFactSettled = await this.recordNoSecretBearingWorkloads(
+          recipe,
+          ownershipOutcome
+        )
+        const withTeardownRetry = (result: ReconcileResult): ReconcileResult =>
+          (terminalTeardownSettled && secretFactSettled) || result.requeueAfterMs !== undefined
+            ? result
+            : { ...result, requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS }
+        const terminalOwnership = steadyOwnershipResult(ownershipOutcome, derivedPhase)
+        if (terminalOwnership) return withTeardownRetry(terminalOwnership)
+        await this.settleNetworkPolicyMarkerForTerminalRun(recipe)
         // The recipe phase may remain active across running -> completed. Still
         // patch once if the top-level message is stale so UIs do not show a
         // completed execution as still running.
         if (currentPhase === derivedPhase) {
-          return {
+          return withTeardownRetry({
             phase: derivedPhase,
             message: derivedMessage,
             workloadStatuses: [],
             skipStatusPatch: recipe.status?.message === derivedMessage,
-          }
+          })
         }
-        console.log(
-          `[WR-Reconciler] Workflow "${name}" ${wfExecPhase} — transitioning recipe phase: ${currentPhase} → ${derivedPhase}`
+        createLogger('wrc', recipe.metadata.name).info(
+          'Transitioning recipe phase from workflow execution state',
+          { name, wfExecPhase, currentPhase, derivedPhase }
         )
-        return { phase: derivedPhase, message: derivedMessage, workloadStatuses: [] }
+        return withTeardownRetry({
+          phase: derivedPhase,
+          message: derivedMessage,
+          workloadStatuses: [],
+        })
       }
 
       if (!this.workflowReconciler) {
@@ -1607,18 +2446,24 @@ export class WorkflowRecipeReconciler {
       // EXCEPTION: "initializing" and "recovering" phases mean pods may not exist yet,
       // may be broken (e.g. CreateContainerConfigError), or were just deleted by crash
       // recovery. We MUST reconcile to allow infrastructure creation to complete.
-      if (wfInProgress && (currentPhase === 'deploying' || currentPhase === 'failed')) {
+      if (
+        wfInProgress &&
+        (currentPhase === 'deploying' || currentPhase === 'failed') &&
+        !hasPendingTransportNetworkReadiness(recipe)
+      ) {
         if (wfExecPhase === 'initializing' || wfExecPhase === 'recovering') {
-          console.log(
-            `[WR-Reconciler] Workflow "${name}" ${wfExecPhase} — allowing reconcile for pod creation`
+          createLogger('wrc', recipe.metadata.name).info(
+            'Allowing workflow reconciliation for pod creation',
+            { name, wfExecPhase }
           )
           // Fall through to WorkflowReconciler.reconcile() which will create/recreate pods
         } else {
           if (coordinatorGfsPolicyCanOpen) {
             await this.ensureCoordinatorGfsNetworkPolicyIfEnabled(recipe)
           }
-          console.log(
-            `[WR-Reconciler] Workflow "${name}" in-progress (wf: ${wfExecPhase}) — skipping reconcile`
+          createLogger('wrc', recipe.metadata.name).info(
+            'Skipping reconciliation for an in-progress workflow',
+            { name, wfExecPhase }
           )
           await this.ensureSteadyWorkflowRuntimeCredentials(recipe, approvalScopeRecipeName)
           // Issue #637 — same revocation enforcement as the active short-circuit
@@ -1629,27 +2474,42 @@ export class WorkflowRecipeReconciler {
             (wfExecPhase === 'running' ? 'active' : currentPhase) as RecipePhase
           )
           if (inProgressOwnership) return inProgressOwnership
+          const inProgressRequeueMs = await this.retryPendingRunLaneNetworkPolicies(
+            recipe,
+            policyPreflight.workflowRuntimeSpec,
+            approvalScopeRecipeName,
+            coordinatorGfsPolicyCanOpen,
+            awaitsTriggeredRun
+          )
           const derivedPhase: RecipePhase = wfExecPhase === 'running' ? 'active' : currentPhase
           return {
             phase: derivedPhase,
             message: `Workflow ${wfExecPhase}`,
             workloadStatuses: [],
             skipStatusPatch: currentPhase === derivedPhase,
+            ...(inProgressRequeueMs !== undefined
+              ? { requeueAfterMs: inProgressRequeueMs, requeueFixedInterval: false }
+              : {}),
           }
         }
       }
 
       // "active" covers both completed workflow infrastructure and an already-active
       // recipe whose current execution is still running.
-      if (currentPhase === 'active' && !awaitsTriggeredRun) {
+      if (
+        currentPhase === 'active' &&
+        !awaitsTriggeredRun &&
+        !hasPendingTransportNetworkReadiness(recipe)
+      ) {
         if (coordinatorGfsPolicyCanOpen) {
           await this.ensureCoordinatorGfsNetworkPolicyIfEnabled(recipe)
         }
         await this.ensureSteadyWorkflowRuntimeCredentials(recipe, approvalScopeRecipeName)
         // Issue #637 — this short-circuit runs BEFORE the Step 8 ownership gate to
         // protect the coordinator 409-window. Enforce Secret-ownership revocation on
-        // the active workload(s) (teardown only, no redeploy) and re-seed the
-        // SecretReverseIndex for restart durability. Surface the denial so the
+        // the active workload(s) and re-seed the SecretReverseIndex for restart
+        // durability. Only denied workloads are touched: they are torn down, except
+        // a denied StatefulSet, which is kept and updated without the denied refs. Surface the denial so the
         // operator re-labels the Secret.
         const activeOwnership = await this.revokeOrRequeueSteadyWorkflow(recipe, 'active')
         if (activeOwnership) return activeOwnership
@@ -1665,11 +2525,21 @@ export class WorkflowRecipeReconciler {
         // level-triggered (requeue + watchdog) so it lands on the next
         // non-running pass.
         if (!recipe.spec.pluginWorkloadSdk || wfInProgress) {
+          const activeRequeueMs = await this.retryPendingRunLaneNetworkPolicies(
+            recipe,
+            policyPreflight.workflowRuntimeSpec,
+            approvalScopeRecipeName,
+            coordinatorGfsPolicyCanOpen,
+            awaitsTriggeredRun
+          )
           return {
             phase: 'active' as RecipePhase,
             message: wfExecPhase ? `Workflow ${wfExecPhase}` : 'Workflow completed',
             workloadStatuses: [],
             skipStatusPatch: true,
+            ...(activeRequeueMs !== undefined
+              ? { requeueAfterMs: activeRequeueMs, requeueFixedInterval: false }
+              : {}),
           }
         }
       }
@@ -1708,8 +2578,9 @@ export class WorkflowRecipeReconciler {
         // otherwise it propagates out of the workflow branch where the watcher
         // swallows it with no deterministic retry (issue #571).
         if (isRetryableInfraError(error)) {
-          console.warn(
-            `[WR-Reconciler] Transient infra error assigning instances for "${recipe.metadata.name}" — will retry: ${String(error)}`
+          createLogger('wrc', recipe.metadata.name).warn(
+            'Transient infrastructure error assigning workload instances; will retry',
+            { name: recipe.metadata.name, err: error }
           )
           return {
             phase: (recipe.status?.phase ?? 'deploying') as RecipePhase,
@@ -1795,34 +2666,62 @@ export class WorkflowRecipeReconciler {
       let workflowInternalDependencyConditions: StatusCondition[] | undefined
       let workflowSecretOwnershipConditions: StatusCondition[] | undefined
       let workflowWorkloadConditions: StatusCondition[] | undefined
+      let workflowTransportNetworkConditions: StatusCondition[] | undefined =
+        workflowWorkloads.length === 0 ? [] : undefined
+      let workflowSecretRevocationRecordPending = false
+      // Issue #1349 (D4) — both creation sites (workflow workloads below and the
+      // inner reconcile) follow; the record must be gone before either runs.
+      await this.clearTerminalRunTeardownRecordBeforeDeploy(recipe)
       if (workflowWorkloads.length > 0) {
-        console.log(
-          `[WR-Reconciler] Deploying ${workflowWorkloads.length} workflow workload(s) for "${name}"`
-        )
+        createLogger('wrc', recipe.metadata.name).info('Deploying workflow workloads', {
+          length: workflowWorkloads.length,
+          name,
+        })
         try {
-          const workflowDeploy = await this.deployWorkflowWorkloads(recipe, name)
+          const workflowDeploy = await this.deployWorkflowWorkloads(
+            recipe,
+            name,
+            oauthBrokerTokenReapedEarly
+          )
           workflowInternalDependencyConditions = workflowDeploy.internalDependencyConditions
           workflowWorkloadConditions = workflowDeploy.workloadConditions
+          workflowTransportNetworkConditions = workflowDeploy.transportNetworkConditions
           // Issue #637 — surface the EnvSecretOwnershipDenied condition from the
           // workflow build path too; previously it was computed and dropped, so a
           // denied workflow workload degraded silently with no status condition.
           workflowSecretOwnershipConditions = workflowDeploy.secretOwnershipConditions
+          workflowSecretRevocationRecordPending =
+            workflowDeploy.secretRevocationRecordPending === true
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           const internalDependencyConditions =
             error instanceof InternalDependencyReconcileError ? error.conditions : undefined
           const workloadConditions =
             error instanceof ImmutableStatefulSetDriftError ? [error.condition] : undefined
-          if (error instanceof RetryableReconcileError) {
-            // Transient infra failure (e.g. DNS SERVFAIL on egress). Degrade
-            // instead of failing so the next reconcile retries before the
-            // workflow runs — don't mark workflowPhase failed.
+          if (
+            error instanceof RetryableReconcileError ||
+            error instanceof NetworkPolicyInfraError
+          ) {
+            const safe = this.safeInfrastructureErrorFields(error)
+            const retryableMessage =
+              error instanceof RetryableReconcileError
+                ? message
+                : `Workflow workload infrastructure temporarily unavailable (${safe.errorCode ?? safe.errorName})`
+            // Transient infra failure (e.g. DNS SERVFAIL or a NetworkPolicy
+            // optimistic-concurrency race). Degrade instead of failing and
+            // schedule a deterministic retry before the workflow runs — a
+            // status patch alone only emits a status-only MODIFIED event and
+            // cannot be relied on to enter the full reconcile path again.
             return {
               phase: 'degraded' as RecipePhase,
-              message,
+              message: retryableMessage,
               workloadStatuses: [],
               internalDependencyConditions,
               workloadConditions,
+              requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
+              ...(error instanceof TransportNetworkReadinessPendingError
+                ? { transportNetworkConditions: pendingTransportNetworkConditions(recipe, message) }
+                : {}),
             }
           }
           return {
@@ -1836,8 +2735,9 @@ export class WorkflowRecipeReconciler {
         }
       }
 
-      console.log(
-        `[WR-Reconciler] Workflow "${name}" first deploy (${recipe.spec.steps!.length} steps) — creating infrastructure`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Creating workflow infrastructure for first deployment',
+        { name, length: recipe.spec.steps!.length }
       )
       // Recovery handoff: when this workflow was latched `failed` by a transient
       // infra blip, hand the inner reconciler a `recovering` execution phase
@@ -1860,6 +2760,7 @@ export class WorkflowRecipeReconciler {
             resourceInstances: recipe.status.resourceInstances,
           }
         : undefined
+      await this.bindCodexReconcileContext(recipe, approvalScopeRecipeName)
       const result = await this.workflowReconciler.reconcile(
         name,
         recipe.metadata.uid ?? '',
@@ -1885,7 +2786,9 @@ export class WorkflowRecipeReconciler {
         workflowPhase: result.workflowPhase,
         clearWorkflowExecution: result.clearWorkflowExecution,
         workflowConditions: result.workflowConditions,
+        networkPolicyOwnershipConditions: result.networkPolicyOwnershipConditions,
         workloadConditions: workflowWorkloadConditions,
+        transportNetworkConditions: workflowTransportNetworkConditions,
         pluginWorkloadSdkBootstrapProof: result.pluginWorkloadSdkBootstrapProof,
         pluginWorkloadSdkPolicyPending: result.pluginWorkloadSdkPolicyPending,
         // Thread the inner reconciler's transient-skip up so the watcher leaves
@@ -1898,25 +2801,55 @@ export class WorkflowRecipeReconciler {
         // fires no CR MODIFIED event — without this timer the run wedges at
         // phase=deploying forever (mcp-host pod never created) and dbRunProcessor
         // logs "orphaned running run reclaimed" every reclaim tick. Terminal /
-        // active / failed results keep `undefined` so steady-state does not
-        // requeue.
+        // active / failed results keep `undefined` (unless a NetworkPolicy retry
+        // is pending, below) so steady-state does not requeue.
         //
         // Priority: a transient ERROR (skipStatusPatch) wins over PROGRESS
         // (deploying). The error path keeps exponential backoff; the progress
         // path requeues at a FIXED interval (requeueFixedInterval) so a run
         // advancing through its deploying sub-phases does NOT inherit the
         // transient-error backoff curve — exponential growth there would
-        // degrade the poll cadence toward the 60s cap and re-expose the 240s
-        // mcp-host readiness deadline this requeue exists to beat (see §5 and
-        // requeueFixedInterval doc).
+        // degrade the poll cadence toward the 60s cap and delay each deploying
+        // sub-phase by up to that long (see §5 and requeueFixedInterval doc).
+        //
+        // Plugin Workload SDK policy-pending also requeues, but on the backoff
+        // path: it waits for an operator grant, which arrives by event or by the
+        // 30s credential-refresh floor. Polling cannot advance it, and it has no
+        // deadline that bounds a fixed-interval loop.
+        //
+        // A NetworkPolicy left pending a retry (terminating, or still contended
+        // after the bounded apply rounds) requeues on the backoff path unless
+        // the phase is `deploying`: nothing bounds how long the deletion or the
+        // contention lasts. An ownership conflict does not requeue; it waits for
+        // an operator and is published as a condition. The SDK-only lane joins
+        // its own TRANSIENT_REQUEUE_BASE_MS term instead; the two bases differ
+        // by lane only because each flag joins that lane's existing requeue
+        // term, and both are 5s.
+        //
+        // The pending retry is also published as the
+        // WorkflowNetworkPoliciesConverged=False/RetryPending marker. The
+        // requeued pass can stop at a short-circuit above, before
+        // WorkflowReconciler.reconcile(): the in-progress and active
+        // short-circuits reapply the run-lane policies while the marker names
+        // a pending apply, and the terminal branch drops that fact. A pending
+        // prune (PrunePending) adds no requeue and survives both; only a
+        // later reconcile() prune or the finalizer clears it. The
+        // awaiting-trigger short-circuit does not reapply; the triggered run
+        // applies them.
+        //
+        // Issue #1349 — a Secret revocation record that was not stored joins
+        // last, only when no other term set a requeue: the next pass repeats
+        // the revocation round and records it.
         requeueAfterMs: result.skipStatusPatch
           ? TRANSIENT_REQUEUE_BASE_MS
-          : result.phase === 'deploying' || result.pluginWorkloadSdkPolicyPending
+          : result.phase === 'deploying' ||
+              result.pluginWorkloadSdkPolicyPending ||
+              result.networkPolicyRetryPending
             ? WORKFLOW_PROGRESS_REQUEUE_BASE_MS
-            : undefined,
-        requeueFixedInterval:
-          !result.skipStatusPatch &&
-          (result.phase === 'deploying' || result.pluginWorkloadSdkPolicyPending === true),
+            : workflowSecretRevocationRecordPending
+              ? TRANSIENT_REQUEUE_BASE_MS
+              : undefined,
+        requeueFixedInterval: !result.skipStatusPatch && result.phase === 'deploying',
         internalDependencyConditions: workflowInternalDependencyConditions,
         secretOwnershipConditions: workflowSecretOwnershipConditions,
       }
@@ -1984,18 +2917,21 @@ export class WorkflowRecipeReconciler {
       (recipe.status?.workloads?.length ?? 0) > 0 &&
       (recipe.status?.workloads ?? []).every(w => w.ready === true)
     if (latchedByTransientError) {
-      console.log(
-        `[WR-Reconciler] Recipe "${name}" is failed with a transient infra message — re-reconciling to self-heal`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Retrying a recipe failed by transient infrastructure',
+        { name }
       )
     }
     if (latchedBySharedMcpInternalDependencyBoundary) {
-      console.log(
-        `[WR-Reconciler] Recipe "${name}" is failed by a shared mcp-server internal-dependency boundary decision — re-reconciling to self-heal`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Retrying a recipe failed by a shared MCP internal-dependency boundary',
+        { name }
       )
     }
     if (latchedDespiteHealthyWorkloads) {
-      console.log(
-        `[WR-Reconciler] Recipe "${name}" is failed but all observed workloads are ready — re-reconciling to re-derive phase from live health`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Retrying a failed recipe whose observed workloads are ready',
+        { name }
       )
     }
     if (
@@ -2004,9 +2940,10 @@ export class WorkflowRecipeReconciler {
       !latchedBySharedMcpInternalDependencyBoundary &&
       !latchedDespiteHealthyWorkloads
     ) {
-      console.log(
-        `[WR-Reconciler] Skipping non-deployable recipe "${name}" (phase: ${currentPhase})`
-      )
+      createLogger('wrc', recipe.metadata.name).info('Skipping non-deployable recipe', {
+        name,
+        currentPhase,
+      })
       return {
         phase: currentPhase as RecipePhase,
         message: recipe.status?.message ?? `Recipe is in ${currentPhase} state`,
@@ -2174,8 +3111,9 @@ export class WorkflowRecipeReconciler {
       try {
         await this.ensureOAuthBrokerTokenSecret(recipe)
       } catch (err) {
-        console.warn(
-          `[WR-Reconciler] Broker-token issuance failed during reconcile for "${name}" (will retry via rotation loop): ${err instanceof Error ? err.message : String(err)}`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Broker-token issuance failed during reconcile; the rotation loop will retry',
+          { name, err }
         )
       }
 
@@ -2195,6 +3133,7 @@ export class WorkflowRecipeReconciler {
             `(transient read error) — requeuing before delegating or rendering workloads`
         )
       }
+      await this.clearSecretRevocationsBeforeRender(recipe, secretOwnership.deniedWorkloadIds)
 
       // Step 7b: Pre-deploy McpServer CRDs for network isolation (Option C handshake)
       // Creates McpServer CRDs with clerum.io/pre-deploy annotation BEFORE workload
@@ -2216,12 +3155,16 @@ export class WorkflowRecipeReconciler {
             secretKeys
           )
           if (preDeployedServers.length > 0) {
-            console.log(
-              `[WR-Reconciler] Pre-deployed ${preDeployedServers.length} McpServer(s) for network isolation`
+            createLogger('wrc', recipe.metadata.name).info(
+              'Pre-deployed McpServers for network isolation',
+              { length: preDeployedServers.length }
             )
           }
         } catch (error) {
-          console.error(`[WR-Reconciler] Pre-deploy failed for "${name}":`, error)
+          createLogger('wrc', recipe.metadata.name).error('Recipe pre-deploy failed', {
+            name,
+            err: error,
+          })
           // The pre-deploy McpServer handshake is an eventually-consistent
           // wait on HCC reconciling the child McpServers + NetworkPolicies. A
           // failure here means HCC has not caught up yet, NOT that the recipe
@@ -2241,7 +3184,9 @@ export class WorkflowRecipeReconciler {
       // Step 7c: Wait for HCC to confirm network isolation
       if (preDeployedServers.length > 0) {
         await this.waitForTransportNetworkReadiness(recipe, preDeployedServers, mcpBatchNs)
-        console.log(`[WR-Reconciler] Transport network readiness checked for MCP workloads`)
+        createLogger('wrc', recipe.metadata.name).info(
+          '[WR-Reconciler] Transport network readiness checked for MCP workloads'
+        )
       }
 
       if (!(await this.recipeStillActive(recipe))) {
@@ -2253,24 +3198,33 @@ export class WorkflowRecipeReconciler {
       // reuse that verdict so render and delegation share one source of truth.
       const workloadStatuses: ReconcileResult['workloadStatuses'] = []
       const workloadConditions: StatusCondition[] = []
-      // Issue #637 — set when a denied workload's teardown throws; drives a requeue
-      // (see requeueAfterMs at the return) so the revocation is retried deterministically
+      // Issue #637 — set when a denied workload's teardown throws, or when the update
+      // of a StatefulSet revoked earlier throws; drives a requeue (see requeueAfterMs at
+      // the return) so the failed step is retried deterministically: for a teardown,
       // instead of leaving a foreign-credentialed pod live until the next event.
       let deniedTeardownFailed = false
+      const revokedEntries: Record<string, string> = {}
       for (const workloadId of sortOrder) {
         const workload = (recipe.spec.workloads ?? []).find(w => w.id === workloadId)!
 
         if (secretOwnership.deniedWorkloadIds.has(workload.id)) {
           // Ownership-refused Secret ref — do not render. Tear down any prior
           // instance and surface the denial so the operator labels the Secret.
-          await this.teardownDeniedWorkload(workload, recipe, secretKeys).catch(err => {
+          const revocation = this.secretRevocationFor(recipe, workload, secretKeys)
+          try {
+            await this.teardownDeniedWorkload(workload, recipe, secretKeys, revocation)
+            if (!revocation.alreadyApplied && revocation.digest !== undefined) {
+              revokedEntries[workload.id] = revocation.digest
+            }
+          } catch (err) {
             deniedTeardownFailed = true
-            console.error(
-              `[WR-Reconciler] Issue #637: teardown of denied workload "${workload.id}" failed; ` +
-                `will requeue:`,
-              err
+            createLogger('wrc', recipe.metadata.name).error(
+              revocation.alreadyApplied
+                ? 'Update of a revoked StatefulSet failed; will requeue'
+                : 'Teardown of denied workload failed; will requeue',
+              { id: workload.id, err }
             )
-          })
+          }
           workloadStatuses.push({
             id: workload.id,
             phase: 'failed',
@@ -2343,6 +3297,11 @@ export class WorkflowRecipeReconciler {
           })
         }
       }
+      // Issue #1349 — record the workloads revoked in this pass, also when another
+      // workload's teardown failed. A record that was not stored requeues the pass.
+      const secretRevocationRecordPending =
+        Object.keys(revokedEntries).length > 0 &&
+        !(await this.publishStatusRecord(recipe, { secretOwnershipRevocations: revokedEntries }))
 
       // Step 9: Create services for workloads with ports (no transport)
       for (const workload of recipe.spec.workloads ?? []) {
@@ -2375,7 +3334,12 @@ export class WorkflowRecipeReconciler {
                 body: svc,
               })
             },
-            `Service "${svcName}"`
+            `Service "${svcName}"`,
+            {
+              manifest: svc,
+              readExisting: () =>
+                this.coreApi.readNamespacedService({ name: svcName, namespace: svcNs }),
+            }
           )
         }
       }
@@ -2394,6 +3358,7 @@ export class WorkflowRecipeReconciler {
       // Step 9b: Sandbox UI egress policy + symmetric ingress on each
       // internal-egress target (without the ingress side the target stays
       // behind deny-all-<ns> and UI→backend traffic is dropped).
+      const externalEgressPlan = await this.prepareRecipeEgressContractions(recipe)
       await this.reconcileUiEgressPolicy(recipe)
       await this.reconcileUiIngressPolicies(recipe)
       // Egress for background-OAuth workloads → control-api broker route.
@@ -2405,7 +3370,7 @@ export class WorkflowRecipeReconciler {
       // any sibling targets it points at. MCP workloads inherit egress
       // through HCC via the McpServer CRD path; UI workloads use
       // `spec.ui.egress.*` which is handled by reconcileUiEgressPolicy.
-      await this.reconcileWorkloadEgressPolicies(recipe)
+      await this.reconcileWorkloadEgressPolicies(recipe, externalEgressPlan.workload)
 
       // Step 9d: WRC-owned intra-recipe internal dependency policies.
       // This lane is separate from HCC binding-allow and legacy wl-* policies.
@@ -2447,12 +3412,16 @@ export class WorkflowRecipeReconciler {
             secretKeys
           )
           if (delegated.length > 0) {
-            console.log(
-              `[WR-Reconciler] Delegated ${delegated.length} MCP server(s): ${delegated.join(', ')}`
-            )
+            createLogger('wrc', recipe.metadata.name).info('Delegated MCP servers', {
+              length: delegated.length,
+              value2: delegated.join(', '),
+            })
           }
         } catch (error) {
-          console.error(`[WR-Reconciler] MCP delegation failed for "${name}":`, error)
+          createLogger('wrc', recipe.metadata.name).error('MCP delegation failed', {
+            name,
+            err: error,
+          })
           // Same eventually-consistent handshake rationale as the pre-deploy
           // step above: delegation depends on HCC having persisted the child
           // McpServers/Context. A failure is transient (HCC not caught up),
@@ -2495,6 +3464,28 @@ export class WorkflowRecipeReconciler {
         sdkOnlyRuntime?.phase === 'active' &&
         recipe.spec.pluginWorkloadSdk !== undefined &&
         sdkOnlyRuntime.pluginWorkloadSdkBootstrapProof?.ready !== true
+      // Only a completed capability-removal teardown proves this lane manages
+      // no policy. A missing runtime alone evaluated nothing and must preserve
+      // the published apply, prune, ownership and legacy-delete facts.
+      const now = new Date().toISOString()
+      const {
+        networkPolicyRetryPending: sdkOnlyNetworkPolicyRetryPending,
+        ...sdkOnlyNetworkPolicyOwnership
+      } = sdkOnlyRuntime
+        ? translateNetworkPolicyPassSummary(
+            sdkOnlyRuntime.networkPolicies,
+            recipe.status?.conditions,
+            now
+          )
+        : sdkOnlyCapabilityRemovalTeardownConfirmed
+          ? {
+              networkPolicyOwnershipConditions: networkPolicyMarkerConditions(
+                { kind: 'unmanaged' },
+                recipe.status?.conditions,
+                now
+              ),
+            }
+          : {}
       if (sdkOnlyRuntime?.phase === 'failed') {
         return {
           phase: 'failed',
@@ -2504,6 +3495,17 @@ export class WorkflowRecipeReconciler {
           internalDependencyConditions,
           secretOwnershipConditions: secretOwnership.conditions,
           workloadConditions,
+          transportNetworkConditions: [],
+          // Without a summary the host returned before the policy apply, so
+          // the field stays undefined and patchStatus keeps what was published.
+          // A pod that failed after the apply publishes what the apply found.
+          ...sdkOnlyNetworkPolicyOwnership,
+          // A policy the apply left pending a retry is requeued on the backoff
+          // path, as the workflow lane does for its eager `failed` return.
+          // `failed` itself sets no requeue.
+          ...(sdkOnlyNetworkPolicyRetryPending
+            ? { requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS, requeueFixedInterval: false }
+            : {}),
         }
       }
 
@@ -2556,22 +3558,30 @@ export class WorkflowRecipeReconciler {
         internalDependencyConditions,
         secretOwnershipConditions: secretOwnership.conditions,
         workloadConditions,
+        transportNetworkConditions: [],
+        ...sdkOnlyNetworkPolicyOwnership,
         pluginWorkloadSdkProviderUnavailable: sdkOnlyProviderUnavailable,
         pluginWorkloadSdkPolicyPending: sdkOnlyPolicyPending,
         pluginWorkloadSdkBootstrapProof: sdkOnlyRuntime?.pluginWorkloadSdkBootstrapProof,
         // Issue #637 — requeue if a denied workload's teardown failed (deniedTeardownFailed),
         // so the revocation is retried rather than left to the next event.
+        // A NetworkPolicy left unwritten (terminating, or still contended after
+        // the bounded apply rounds) is retried the same way; an ownership
+        // conflict is not.
         requeueAfterMs:
           legacyRawCleanupPending ||
           deniedTeardownFailed ||
+          secretRevocationRecordPending ||
           sdkOnlyRuntime?.phase === 'deploying' ||
           sdkOnlyRuntime?.phase === 'provider_unavailable' ||
           sdkOnlyPolicyPending ||
-          sdkOnlyBootstrapPending
+          sdkOnlyBootstrapPending ||
+          sdkOnlyNetworkPolicyRetryPending
             ? TRANSIENT_REQUEUE_BASE_MS
             : undefined,
-        requeueFixedInterval:
-          sdkOnlyPolicyPending || sdkOnlyRuntime?.phase === 'deploying' || sdkOnlyBootstrapPending,
+        // Policy-pending waits for an operator grant (event or the 30s refresh
+        // floor), so it requeues with backoff; only boot progress is fixed-interval.
+        requeueFixedInterval: sdkOnlyRuntime?.phase === 'deploying' || sdkOnlyBootstrapPending,
       }
     } catch (error) {
       // Transient failures must not brick a healthy recipe at the terminal,
@@ -2579,18 +3589,28 @@ export class WorkflowRecipeReconciler {
       //
       // (1) RetryableReconcileError — explicitly thrown for a transient step
       //     (e.g. DNS SERVFAIL/timeout on egress resolution). Degrade so the
-      //     periodic reconcile retries and the recipe self-heals once the
-      //     dependency recovers. egressResolutionError() raises this ONLY when
+      //     watcher schedules a deterministic retry and the recipe self-heals
+      //     once the dependency recovers. egressResolutionError() raises this ONLY when
       //     every failure was transient; a permanent failure yields a plain
       //     Error that must stay terminal (fail-closed) below.
       if (error instanceof RetryableReconcileError) {
-        console.warn(
-          `[WR-Reconciler] Transient failure reconciling "${name}" (will retry): ${error.message}`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Transient reconciliation failure; will retry',
+          { name, err: error }
         )
         return {
           phase: 'degraded',
           message: error.message,
           workloadStatuses: [],
+          requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
+          ...(error instanceof TransportNetworkReadinessPendingError
+            ? {
+                transportNetworkConditions: pendingTransportNetworkConditions(
+                  recipe,
+                  error.message
+                ),
+              }
+            : {}),
         }
       }
       // (2) A raw retryable infra error (connect ETIMEDOUT/ECONNRESET, 5xx,
@@ -2608,9 +3628,13 @@ export class WorkflowRecipeReconciler {
       //     decision and hiding the permanent misconfiguration.
       const isEgressResolutionError =
         error instanceof Error && error.message.includes('egress resolution failed')
-      if (!isEgressResolutionError && isRetryableInfraError(error)) {
-        console.warn(
-          `[WR-Reconciler] Transient infra error reconciling "${name}" — keeping phase "${currentPhase}", will retry: ${String(error)}`
+      if (
+        !isEgressResolutionError &&
+        (error instanceof NetworkPolicyInfraError || isRetryableInfraError(error))
+      ) {
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Transient infrastructure error during reconciliation; keeping phase and retrying',
+          { name, currentPhase, err: error }
         )
         return {
           phase: currentPhase as RecipePhase,
@@ -2628,7 +3652,10 @@ export class WorkflowRecipeReconciler {
           requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
         }
       }
-      console.error(`[WR-Reconciler] Failed to reconcile "${name}":`, error)
+      createLogger('wrc', recipe.metadata.name).error('Recipe reconciliation failed', {
+        name,
+        err: error,
+      })
       return {
         phase: 'failed',
         message: String(error),
@@ -2641,6 +3668,8 @@ export class WorkflowRecipeReconciler {
     phase: 'active' | 'awaiting_policy' | 'deploying' | 'failed' | 'provider_unavailable'
     message: string
     pluginWorkloadSdkBootstrapProof?: EagerSdkBootstrapProof
+    /** Undefined when the pass returned before applying the policies. */
+    networkPolicies?: NetworkPolicyPassSummary
   }> {
     if (!this.workflowReconciler) {
       return {
@@ -2648,11 +3677,14 @@ export class WorkflowRecipeReconciler {
         message: 'Plugin Workload SDK subsystem not initialized — missing clerum-wrc-signing-key',
       }
     }
+    const runtimeScopeRecipeName = await this.workflowRuntimeScopeRecipeName(recipe)
+    await this.bindCodexReconcileContext(recipe, runtimeScopeRecipeName)
     return this.workflowReconciler.reconcilePluginWorkloadSdkOnly(
       recipe.metadata.name,
       recipe.metadata.uid ?? '',
       recipe.metadata.namespace,
-      recipe.spec
+      recipe.spec,
+      runtimeScopeRecipeName
     )
   }
 
@@ -2845,10 +3877,10 @@ export class WorkflowRecipeReconciler {
       const readyReplicas = dep.status?.readyReplicas ?? 0
       ready = readyReplicas >= 1
     } catch (error) {
-      console.warn(
-        `[WR-Reconciler] Could not read webhook-gateway Deployment for "${name}":`,
-        error
-      )
+      createLogger('wrc', recipe.metadata.name).warn('Could not read webhook-gateway Deployment', {
+        name,
+        err: error,
+      })
     }
     if (ready) {
       conditions.push(
@@ -2898,7 +3930,15 @@ export class WorkflowRecipeReconciler {
           body: built.configConfigMap,
         })
       },
-      `WebhookGateway ConfigMap "${gatewayConfigMapName(recipeName)}"`
+      `WebhookGateway ConfigMap "${gatewayConfigMapName(recipeName)}"`,
+      {
+        manifest: built.configConfigMap,
+        readExisting: () =>
+          this.coreApi.readNamespacedConfigMap({
+            name: gatewayConfigMapName(recipeName),
+            namespace: ns,
+          }),
+      }
     )
 
     await this.createOrReplace(
@@ -2915,7 +3955,15 @@ export class WorkflowRecipeReconciler {
           body: built.deployment,
         })
       },
-      `WebhookGateway Deployment "${gatewayResourceName(recipeName)}"`
+      `WebhookGateway Deployment "${gatewayResourceName(recipeName)}"`,
+      {
+        manifest: built.deployment,
+        readExisting: () =>
+          this.appsApi.readNamespacedDeployment({
+            name: gatewayResourceName(recipeName),
+            namespace: ns,
+          }),
+      }
     )
 
     await this.createOrReplace(
@@ -2933,31 +3981,27 @@ export class WorkflowRecipeReconciler {
           body: built.service,
         })
       },
-      `WebhookGateway Service "${gatewayServiceName(recipeName)}"`
+      `WebhookGateway Service "${gatewayServiceName(recipeName)}"`,
+      {
+        manifest: built.service,
+        readExisting: () =>
+          this.coreApi.readNamespacedService({
+            name: gatewayServiceName(recipeName),
+            namespace: ns,
+          }),
+      }
     )
 
+    // The gateway policies use the same live convergence path as other
+    // WRC-authored NetworkPolicies (issue #575). Their controller ownerReference
+    // is part of the comparison, so recreating a recipe under the same name repairs
+    // a stale UID instead of accepting the old garbage-collection lineage.
     for (const policy of [
       built.proxyIngressPolicy,
       built.handlerEgressPolicy,
       built.handlerIngressPolicy,
     ]) {
-      const policyName = policy.metadata!.name!
-      await this.createOrReplace(
-        () => this.networkingApi.createNamespacedNetworkPolicy({ namespace: ns, body: policy }),
-        async () => {
-          const existing = await this.networkingApi.readNamespacedNetworkPolicy({
-            name: policyName,
-            namespace: ns,
-          })
-          policy.metadata!.resourceVersion = existing.metadata?.resourceVersion
-          return this.networkingApi.replaceNamespacedNetworkPolicy({
-            name: policyName,
-            namespace: ns,
-            body: policy,
-          })
-        },
-        `WebhookGateway NetworkPolicy "${policyName}"`
-      )
+      await this.applyNetworkPolicy(policy, ns, { family: 'webhook-gateway' })
     }
   }
 
@@ -3015,11 +4059,15 @@ export class WorkflowRecipeReconciler {
 
   private async deployWorkflowWorkloads(
     recipe: WorkflowRecipeCRD,
-    name: string
+    name: string,
+    oauthBrokerTokenReapedEarly: boolean
   ): Promise<{
     internalDependencyConditions: StatusCondition[]
     secretOwnershipConditions: StatusCondition[]
     workloadConditions: StatusCondition[]
+    transportNetworkConditions?: StatusCondition[]
+    /** Issue #1349 — a revocation record was not stored; the caller requeues. */
+    secretRevocationRecordPending?: boolean
   }> {
     const workloads = recipe.spec.workloads ?? []
     if (workloads.length === 0)
@@ -3029,8 +4077,9 @@ export class WorkflowRecipeReconciler {
         workloadConditions: [],
       }
     if (!(await this.recipeStillActive(recipe))) {
-      console.warn(
-        `[WR-Reconciler] Skipping workflow workload deploy for "${name}"; recipe is gone or deleting`
+      createLogger('wrc', recipe.metadata.name).warn(
+        'Skipping workload deployment because the recipe is gone or deleting',
+        { name }
       )
       return {
         internalDependencyConditions: [],
@@ -3057,6 +4106,7 @@ export class WorkflowRecipeReconciler {
           `(transient read error) — requeuing before delegating or rendering workloads`
       )
     }
+    await this.clearSecretRevocationsBeforeRender(recipe, secretOwnership.deniedWorkloadIds)
 
     // Pre-deploy McpServer CRDs for network isolation.
     // MCP batch targets `this.config.namespace` (= mcp-server), not the
@@ -3073,7 +4123,10 @@ export class WorkflowRecipeReconciler {
           secretKeys
         )
       } catch (err) {
-        console.error(`[WR-Reconciler] Pre-deploy MCP failed for workflow "${name}":`, err)
+        createLogger('wrc', recipe.metadata.name).error('MCP pre-deploy failed for workflow', {
+          name,
+          err,
+        })
         // Eventually-consistent HCC handshake (see the non-workflow pre-deploy
         // step). Throw RetryableReconcileError so the workflow deploy path
         // (which maps it to `degraded`) retries instead of failing the run.
@@ -3088,8 +4141,9 @@ export class WorkflowRecipeReconciler {
       await this.waitForTransportNetworkReadiness(recipe, preDeployedServers, mcpBatchNs)
     }
     if (!(await this.recipeStillActive(recipe))) {
-      console.warn(
-        `[WR-Reconciler] Skipping workflow workload materialization for "${name}"; recipe is gone or deleting`
+      createLogger('wrc', recipe.metadata.name).warn(
+        'Skipping workload materialization because the recipe is gone or deleting',
+        { name }
       )
       return {
         internalDependencyConditions: [],
@@ -3101,13 +4155,17 @@ export class WorkflowRecipeReconciler {
     // Provision the OAuth broker token Secret before workloads so the
     // RECIPE_OAUTH_BROKER_TOKEN secretKeyRef resolves on first pod start.
     // Non-fatal — same rationale as the non-workflow branch above. The
-    // periodic rotation loop will retry on its own cadence.
-    try {
-      await this.ensureOAuthBrokerTokenSecret(recipe)
-    } catch (err) {
-      console.warn(
-        `[WR-Reconciler] Broker-token issuance failed during workflow reconcile for "${name}" (will retry via rotation loop): ${err instanceof Error ? err.message : String(err)}`
-      )
+    // periodic rotation loop will retry on its own cadence. Skipped when the
+    // early reap in reconcile() already ran the delete branch for this pass.
+    if (!oauthBrokerTokenReapedEarly) {
+      try {
+        await this.ensureOAuthBrokerTokenSecret(recipe)
+      } catch (err) {
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Broker-token issuance failed during workflow reconciliation; rotation will retry',
+          { name, err }
+        )
+      }
     }
 
     // Create/update workload resources in dependency order. Secret ownership was
@@ -3116,25 +4174,52 @@ export class WorkflowRecipeReconciler {
     // manifests as an unrendered workload (its dependent steps fail to connect)
     // plus the per-workload log below, so the workflow degrades without leaking a
     // foreign credential.
+    const revokedEntries: Record<string, string> = {}
     for (const workloadId of sortOrder) {
       const workload = workloads.find(w => w.id === workloadId)!
       if (secretOwnership.deniedWorkloadIds.has(workload.id)) {
-        console.error(
-          `[WR-Reconciler] EnvSecretOwnershipDenied for workflow workload "${workloadId}" in ` +
-            `"${name}": ${secretOwnership.messageByWorkload.get(workloadId) ?? 'foreign Secret reference'}`
-        )
+        const revocation = this.secretRevocationFor(recipe, workload, secretKeys)
+        if (!revocation.alreadyApplied) {
+          createLogger('wrc', recipe.metadata.name).error(
+            'Secret ownership denied for workflow workload',
+            {
+              workloadId,
+              name,
+              value3:
+                secretOwnership.messageByWorkload.get(workloadId) ?? 'foreign Secret reference',
+            }
+          )
+        }
         try {
-          await this.teardownDeniedWorkload(workload, recipe, secretKeys)
+          await this.teardownDeniedWorkload(workload, recipe, secretKeys, revocation)
+          if (!revocation.alreadyApplied && revocation.digest !== undefined) {
+            revokedEntries[workload.id] = revocation.digest
+          }
         } catch (err) {
+          // Issue #1349 — record the workloads already revoked in this pass
+          // before failing it; the retry then repeats only the failed one. A
+          // failed record write needs nothing more: this pass requeues anyway.
+          if (Object.keys(revokedEntries).length > 0) {
+            await this.publishStatusRecord(recipe, { secretOwnershipRevocations: revokedEntries })
+          }
           // Issue #637 — fail-loud + fail-closed. A denied workflow workload whose
           // teardown failed must NOT be left as a silent swallow (the prior
           // foreign-credentialed pod may still be live). Degrade + requeue so the
           // steady-state ownership backstop (workflowNeedsOwnershipBackstop) and this
           // retry re-attempt the revocation. The caller's catch converts a
           // RetryableReconcileError into a degraded result that the watcher requeues.
+          // For a StatefulSet revoked in an earlier pass the failed step is its update:
+          // the credential is already gone. The pass stops here, as it does for a
+          // StatefulSet that is not denied (see the `statefulset` rethrow below), but
+          // the error is classified as retryable: the recipe is degraded and
+          // requeued, and an immutable drift does not set the StatefulSetImmutableDrift
+          // condition that the rethrow below produces.
           throw new RetryableReconcileError(
-            `Issue #637: teardown of denied workflow workload "${workloadId}" failed; ` +
-              `requeueing to retry revocation: ${err instanceof Error ? err.message : String(err)}`,
+            (revocation.alreadyApplied
+              ? `Issue #1349: update of revoked workflow StatefulSet "${workloadId}" failed; requeueing: `
+              : `Issue #637: teardown of denied workflow workload "${workloadId}" failed; ` +
+                'requeueing to retry revocation: ') +
+              (err instanceof Error ? err.message : String(err)),
             { cause: err }
           )
         }
@@ -3171,15 +4256,22 @@ export class WorkflowRecipeReconciler {
             break
         }
       } catch (err) {
-        console.error(
-          `[WR-Reconciler] Failed to deploy workload "${workloadId}" for workflow "${name}":`,
-          err
-        )
+        createLogger('wrc', recipe.metadata.name).error('Failed to deploy workflow workload', {
+          workloadId,
+          name,
+          err,
+        })
         if (workload.type === 'statefulset') {
           throw err
         }
       }
     }
+    // Issue #1349 — a record that was not stored does not fail the deploy: the
+    // caller keeps this pass's result and requeues, and the next pass repeats
+    // the revocation round.
+    const secretRevocationRecordPending =
+      Object.keys(revokedEntries).length > 0 &&
+      !(await this.publishStatusRecord(recipe, { secretOwnershipRevocations: revokedEntries }))
 
     // Create Services for workloads with ports
     for (const workload of workloads) {
@@ -3208,12 +4300,17 @@ export class WorkflowRecipeReconciler {
               body: svc,
             })
           },
-          `Service "${svcName}"`
+          `Service "${svcName}"`,
+          {
+            manifest: svc,
+            readExisting: () =>
+              this.coreApi.readNamespacedService({ name: svcName, namespace: svcNs }),
+          }
         )
       } catch (err) {
-        console.error(
-          `[WR-Reconciler] Service creation failed for workload "${workload.id}" in workflow "${name}":`,
-          err
+        createLogger('wrc', recipe.metadata.name).error(
+          'Service creation failed for workflow workload',
+          { id: workload.id, name, err }
         )
       }
     }
@@ -3221,23 +4318,17 @@ export class WorkflowRecipeReconciler {
     // Sandbox UI egress policy + symmetric ingress on internal-egress
     // targets (no-op when spec.ui is unset; idempotent)
     try {
+      const externalEgressPlan = await this.prepareRecipeEgressContractions(recipe)
       await this.reconcileUiEgressPolicy(recipe)
       await this.reconcileUiIngressPolicies(recipe)
       await this.reconcileOAuthBrokerEgressPolicy(recipe)
-    } catch (err) {
-      console.error(
-        `[WR-Reconciler] UI egress/ingress policies failed for workflow "${name}":`,
-        err
-      )
-      throw err
-    }
 
-    // Per-workload egressBindings → NetworkPolicies (idempotent; no-op when
-    // no workload declares egressBindings).
-    try {
-      await this.reconcileWorkloadEgressPolicies(recipe)
+      // Per-workload egressBindings → NetworkPolicies (idempotent; no-op when
+      // no workload declares egressBindings). Its subtractive phase already ran
+      // recipe-wide above, before the first DNS lookup.
+      await this.reconcileWorkloadEgressPolicies(recipe, externalEgressPlan.workload)
     } catch (err) {
-      console.error(`[WR-Reconciler] Workload egress policies failed for workflow "${name}":`, err)
+      createLogger('wrc', name).error('recipe network policy reconciliation failed', { err })
       throw err
     }
 
@@ -3255,13 +4346,15 @@ export class WorkflowRecipeReconciler {
     // Children live in `mcp-server` (mcpBatchNs), not the recipe's own ns.
     if (hasTransport) {
       if (!(await this.recipeStillActive(recipe))) {
-        console.warn(
-          `[WR-Reconciler] Skipping workflow MCP delegation for "${name}"; recipe is gone or deleting`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Skipping MCP delegation because the recipe is gone or deleting',
+          { name }
         )
         return {
           internalDependencyConditions,
           secretOwnershipConditions: secretOwnership.conditions,
           workloadConditions: [],
+          secretRevocationRecordPending,
         }
       }
       try {
@@ -3272,12 +4365,16 @@ export class WorkflowRecipeReconciler {
           secretKeys
         )
         if (delegated.length > 0) {
-          console.log(
-            `[WR-Reconciler] MCP delegation for workflow "${name}": ${delegated.join(', ')}`
-          )
+          createLogger('wrc', recipe.metadata.name).info('Delegated workflow MCP servers', {
+            name,
+            value2: delegated.join(', '),
+          })
         }
       } catch (err) {
-        console.error(`[WR-Reconciler] MCP delegation failed for workflow "${name}":`, err)
+        createLogger('wrc', recipe.metadata.name).error('Workflow MCP delegation failed', {
+          name,
+          err,
+        })
         // Same eventually-consistent HCC handshake as the non-workflow
         // delegation step: degrade + retry instead of failing the run.
         throw new RetryableReconcileError(
@@ -3292,6 +4389,8 @@ export class WorkflowRecipeReconciler {
       internalDependencyConditions,
       secretOwnershipConditions: secretOwnership.conditions,
       workloadConditions: [],
+      transportNetworkConditions: [],
+      secretRevocationRecordPending,
     }
   }
 
@@ -3300,8 +4399,9 @@ export class WorkflowRecipeReconciler {
   async reconcileDelete(recipe: WorkflowRecipeCRD): Promise<void> {
     const name = recipe.metadata.name
 
-    console.log(`[WR-Reconciler] Deleting resources for "${name}"`)
+    createLogger('wrc', recipe.metadata.name).info('Deleting recipe resources', { name })
     this.secretReverseIndex?.delete(name)
+    this.oauthBrokerDeleteLedger.forgetRecipe(name)
 
     // ─── Workflow Delete (Stage 1) ────────────────────────────────────
     const isWorkflow = recipe.spec.steps !== undefined && recipe.spec.steps.length > 0
@@ -3310,9 +4410,18 @@ export class WorkflowRecipeReconciler {
       // the shared mcp-host/token resources. Hybrid recipes must not bypass
       // broker revocation merely because they also have coordinator state.
       if (recipe.spec.pluginWorkloadSdk || recipe.status?.pluginWorkloadSdk) {
-        await this.cleanupPluginWorkloadSdkOrThrow(name, { preserveWorkflowRuntime: true })
+        await this.cleanupPluginWorkloadSdkOrThrow(name, {
+          preserveWorkflowRuntime: true,
+          recipeUid: recipe.metadata.uid,
+          recipeDeleted: true,
+        })
       }
-      await this.workflowReconciler.reconcileDelete(name, recipe.metadata.namespace, recipe.spec)
+      await this.workflowReconciler.reconcileDelete(
+        name,
+        recipe.metadata.namespace,
+        recipe.spec,
+        recipe.metadata.uid
+      )
       await this.cleanupDelegationIfNeeded(recipe)
       await this.cleanupDeclaredRuntimeResources(recipe)
       return
@@ -3322,7 +4431,10 @@ export class WorkflowRecipeReconciler {
     // a capability may have been removed in an update before Kubernetes emits
     // the final delete event, and cleanup must still revoke its host tokens.
     if (recipe.spec.pluginWorkloadSdk || recipe.status?.pluginWorkloadSdk) {
-      await this.cleanupPluginWorkloadSdkOrThrow(name)
+      await this.cleanupPluginWorkloadSdkOrThrow(name, {
+        recipeUid: recipe.metadata.uid,
+        recipeDeleted: true,
+      })
     }
 
     await this.cleanupDelegationIfNeeded(recipe)
@@ -3337,7 +4449,10 @@ export class WorkflowRecipeReconciler {
     try {
       await cleanupDelegation(this.delegationDeps, recipe, this.config.namespace)
     } catch (error) {
-      console.error(`[WR-Reconciler] Delegation cleanup failed for "${name}":`, error)
+      createLogger('wrc', recipe.metadata.name).error('Delegation cleanup failed', {
+        name,
+        err: error,
+      })
       throw error
     }
   }
@@ -3352,21 +4467,29 @@ export class WorkflowRecipeReconciler {
    * pluginWorkloadSdk hosts, trigger infrastructure, classic non-run recipes —
    * never carry that label and are left untouched.
    *
-   * Best-effort and idempotent: deleting already-gone pods is a 404 no-op, and
-   * any failure is logged + swallowed so the terminal status patch still lands.
+   * Idempotent: deleting already-gone pods is a 404 no-op. A failed step is
+   * logged and does not skip the others; the function then returns false and
+   * writes no record, so the caller requeues and the next pass repeats every
+   * step, while the terminal status patch still lands. A transport Deployment
+   * delete that fails with anything but a 404 throws, which fails its step.
    * NEVER deletes the artifact-reader, the PVC, the CR, or the DB run row — the
    * CR's finalizer cascade (reconcileDelete) at archive-cron TTL owns those.
    */
-  private async teardownTerminalRunComputeIfRunScoped(recipe: WorkflowRecipeCRD): Promise<void> {
+  private async teardownTerminalRunComputeIfRunScoped(recipe: WorkflowRecipeCRD): Promise<boolean> {
     const name = recipe.metadata.name
     const runId = recipe.metadata.labels?.[WORKFLOW_RUN_ID_LABEL]?.trim()
-    if (!runId) return // not a run-scoped recipe — leave long-lived infra alone
+    if (!runId) return true // not a run-scoped recipe — leave long-lived infra alone
+    // Issue #1349 — this terminal entry's teardown already completed and is
+    // recorded on the run CR. The record is removed before any re-deploy, so
+    // nothing was created since; repeating the deletes would only re-send 404s.
+    if (hasTerminalRunTeardownRecord(recipe)) return true
 
     // Each step is independently best-effort: an error in one MUST NOT skip the
     // others (thermo-nuclear/sec-context-depth finding — a shared try would let
-    // a blip in step 1 leak the transport Deployment). All failures are logged
-    // and swallowed so the terminal status patch still lands; the archive-cron
-    // finalizer cascade is the backstop for anything left behind.
+    // a blip in step 1 leak the transport Deployment). Failures are logged, the
+    // terminal status patch still lands, and no record is written, so the caller
+    // requeues and the next pass repeats all three steps. The archive-cron
+    // finalizer cascade remains the backstop for anything left behind.
     const completed: string[] = []
     const failures: string[] = []
     const workflowReconciler = this.workflowReconciler
@@ -3379,11 +4502,16 @@ export class WorkflowRecipeReconciler {
         completed.push('compute-pods(coordinator,mcp-host,snippet-runner)')
       } catch (error) {
         failures.push('compute-pods')
-        console.error(
-          `[WR-Reconciler] Terminal compute-pod teardown failed for "${name}" (run ${runId}):`,
-          error
-        )
+        createLogger('wrc', recipe.metadata.name).error('Terminal compute-pod teardown failed', {
+          name,
+          runId,
+          err: error,
+        })
       }
+    } else {
+      // Without the workflow subsystem the compute pods were not deleted, so the
+      // teardown is not complete and must not be recorded as such.
+      failures.push('compute-pods(workflow subsystem not initialized)')
     }
 
     // 2. Cross-namespace transport runtime in mcp-server (e.g. web-search).
@@ -3401,10 +4529,11 @@ export class WorkflowRecipeReconciler {
       }
     } catch (error) {
       failures.push('mcp-server-delegation')
-      console.error(
-        `[WR-Reconciler] Terminal delegation cleanup failed for "${name}" (run ${runId}):`,
-        error
-      )
+      createLogger('wrc', recipe.metadata.name).error('Terminal delegation cleanup failed', {
+        name,
+        runId,
+        err: error,
+      })
     }
 
     // 3. WRC-owned transport Deployment(s) in mcp-server. See step 2 rationale.
@@ -3415,17 +4544,226 @@ export class WorkflowRecipeReconciler {
       }
     } catch (error) {
       failures.push('transport-deployments')
-      console.error(
-        `[WR-Reconciler] Terminal transport-Deployment teardown failed for "${name}" (run ${runId}):`,
-        error
+      createLogger('wrc', recipe.metadata.name).error(
+        'Terminal transport Deployment teardown failed',
+        { name, runId, err: error }
       )
     }
 
-    console.log(
-      `[WR-Reconciler] Workflow "${name}" terminal (run ${runId}) — cleanup attempted [${completed.join('; ') || 'nothing'}]` +
-        `${failures.length ? `; failed (left for archive-cron) [${failures.join(', ')}]` : ''}` +
-        `; preserved artifact-reader + output PVC + output-anchor + CR + DB`
+    createLogger('wrc', recipe.metadata.name).info(
+      'Terminal workflow cleanup attempted; artifacts, output resources, recipe and database retained',
+      {
+        name,
+        runId,
+        value3: completed.join('; ') || 'nothing',
+        value4: failures.length ? `; failed (retried on requeue) [${failures.join(', ')}]` : '',
+      }
     )
+    if (failures.length > 0) return false
+
+    return this.publishStatusRecord(recipe, {
+      terminalRunTeardown: { completedAt: new Date().toISOString() },
+    })
+  }
+
+  /**
+   * Issue #1349 — write a record fragment (`terminalRunTeardown` and/or
+   * `secretOwnershipRevocations`) with a merge patch that names only that
+   * fragment, so no other status writer can strip it and it strips nothing.
+   * The `noSecretBearingWorkloads` fact has its own writer,
+   * {@link publishNoSecretBearingWorkloads}.
+   *
+   * The apiserver answers with the stored object. When a key that was sent is
+   * missing from the answer, the cluster's CRD predates these fields and the
+   * apiserver pruned them: that is reported as an error naming the CRD.
+   *
+   * Returns `true` only when the fragment is stored; the in-memory status is
+   * updated only then. A failure is logged here and never thrown: every caller
+   * asks for a requeue instead, so the pass keeps its result and its status patch.
+   */
+  private async publishStatusRecord(
+    recipe: WorkflowRecipeCRD,
+    fragment: {
+      terminalRunTeardown?: { completedAt: string }
+      secretOwnershipRevocations?: Record<string, string>
+    }
+  ): Promise<boolean> {
+    try {
+      const stored = (await this.customApi.patchNamespacedCustomObjectStatus(
+        {
+          group: CRD_GROUP,
+          version: CRD_VERSION,
+          namespace: recipe.metadata.namespace,
+          plural: WORKFLOWRECIPE_PLURAL,
+          name: recipe.metadata.name,
+          body: { status: fragment },
+        },
+        { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
+      )) as WorkflowRecipeCRD | undefined
+      const storedStatus = stored?.status
+      // Presence and type, not equality: the readers only need the field to be
+      // there. The API server stores the date-time string as sent (`format` is
+      // validated, not rewritten), which the `test` op of
+      // publishNoSecretBearingWorkloads relies on.
+      for (const [key, value] of Object.entries(fragment.terminalRunTeardown ?? {})) {
+        const storedValue = (
+          storedStatus?.terminalRunTeardown as Record<string, unknown> | undefined
+        )?.[key]
+        if (typeof storedValue !== typeof value) {
+          throw new StatusRecordPrunedError(`terminalRunTeardown.${key}`)
+        }
+      }
+      for (const [key, value] of Object.entries(fragment.secretOwnershipRevocations ?? {})) {
+        if (storedStatus?.secretOwnershipRevocations?.[key] !== value) {
+          throw new StatusRecordPrunedError('secretOwnershipRevocations')
+        }
+      }
+    } catch (error) {
+      createLogger('wrc', recipe.metadata.name).error(
+        'Run status record was not stored; requeueing',
+        { name: recipe.metadata.name, value2: Object.keys(fragment).join(','), err: error }
+      )
+      return false
+    }
+
+    const status = (recipe.status ?? {}) as WorkflowRecipeStatus
+    if (fragment.terminalRunTeardown) {
+      status.terminalRunTeardown = {
+        ...status.terminalRunTeardown,
+        ...fragment.terminalRunTeardown,
+      } as WorkflowRecipeStatus['terminalRunTeardown']
+    }
+    if (fragment.secretOwnershipRevocations) {
+      status.secretOwnershipRevocations = {
+        ...status.secretOwnershipRevocations,
+        ...fragment.secretOwnershipRevocations,
+      }
+    }
+    recipe.status = status as typeof recipe.status
+    return true
+  }
+
+  /**
+   * Issue #1349 (D4) — remove the terminal teardown record before a run-scoped
+   * recipe can be deployed again (latched retry, coordinator `recovering`,
+   * admin retry), so the next terminal entry tears down what this pass creates.
+   *
+   * Reads the LIVE object: a pass can run on an object captured before the run
+   * turned terminal, and its in-memory status would not show the record. A failed
+   * read or patch propagates, so the pass stops before anything is created and
+   * the watcher retries it.
+   */
+  private async clearTerminalRunTeardownRecordBeforeDeploy(
+    recipe: WorkflowRecipeCRD
+  ): Promise<void> {
+    if (!recipe.metadata.labels?.[WORKFLOW_RUN_ID_LABEL]?.trim()) return
+    const live = await this.readLiveRecipeForRecordClear(recipe)
+    if (!live) return
+    if (!live.status?.terminalRunTeardown) return
+
+    await this.customApi.patchNamespacedCustomObjectStatus(
+      {
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: recipe.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: recipe.metadata.name,
+        body: { status: { terminalRunTeardown: null } },
+      },
+      { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
+    )
+    if (recipe.status) delete recipe.status.terminalRunTeardown
+    createLogger('wrc', recipe.metadata.name).info(
+      'Cleared terminal run teardown record before re-deploy',
+      { name: recipe.metadata.name }
+    )
+  }
+
+  /**
+   * Issue #1349 — remove the Secret revocation entry of every workload this pass
+   * is about to render (each workload it did not deny), before the first render
+   * or McpServer delegation. An entry means "torn down for this denial and not
+   * rendered with the denied refs since"; a render ends that, so a later denial of
+   * the same Secret version runs the teardown again instead of being skipped by
+   * the gate. A kept StatefulSet is still updated, without those refs, while its
+   * entry stands.
+   *
+   * Reads the LIVE object: the pass can run on an object whose in-memory status
+   * lacks an entry that is stored. A failed read or patch ends the pass with a
+   * requeue before anything is rendered. Whenever the live read returns the recipe
+   * and no patch failed, the in-memory entries of every rendered id are removed
+   * too, also when no stored entry needed a patch, so a stale in-memory entry
+   * cannot outlive the pass. When the live read finds the recipe gone, replaced or
+   * being deleted, nothing is cleared, in memory or stored.
+   */
+  private async clearSecretRevocationsBeforeRender(
+    recipe: WorkflowRecipeCRD,
+    deniedWorkloadIds: ReadonlySet<string>
+  ): Promise<void> {
+    const rendered = (recipe.spec.workloads ?? [])
+      .map(workload => workload.id)
+      .filter(id => !deniedWorkloadIds.has(id))
+    if (rendered.length === 0) return
+    try {
+      const live = await this.readLiveRecipeForRecordClear(recipe)
+      if (!live) return
+      const stored = live.status?.secretOwnershipRevocations ?? {}
+      const stale = rendered.filter(id => stored[id] !== undefined)
+      if (stale.length > 0) {
+        await this.customApi.patchNamespacedCustomObjectStatus(
+          {
+            group: CRD_GROUP,
+            version: CRD_VERSION,
+            namespace: recipe.metadata.namespace,
+            plural: WORKFLOWRECIPE_PLURAL,
+            name: recipe.metadata.name,
+            body: {
+              status: {
+                secretOwnershipRevocations: Object.fromEntries(stale.map(id => [id, null])),
+              },
+            },
+          },
+          { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
+        )
+        createLogger('wrc', recipe.metadata.name).info(
+          'Removed Secret revocation records before re-render',
+          { name: recipe.metadata.name, value2: stale.join(', ') }
+        )
+      }
+    } catch (error) {
+      throw new RetryableReconcileError(
+        `Secret revocation record of WorkflowRecipe "${recipe.metadata.name}" could not be ` +
+          'cleared — requeuing before delegating or rendering workloads',
+        { cause: error }
+      )
+    }
+    const inMemory = recipe.status?.secretOwnershipRevocations
+    if (inMemory) for (const id of rendered) delete inMemory[id]
+  }
+
+  /**
+   * Issue #1349 — the live WorkflowRecipe for a status record clear, or null when
+   * it is gone (404), was replaced (another uid) or is being deleted. Any other
+   * read error propagates.
+   */
+  private async readLiveRecipeForRecordClear(
+    recipe: WorkflowRecipeCRD
+  ): Promise<WorkflowRecipeCRD | null> {
+    let live: WorkflowRecipeCRD
+    try {
+      live = (await this.customApi.getNamespacedCustomObject({
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: recipe.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: recipe.metadata.name,
+      })) as WorkflowRecipeCRD
+    } catch (error) {
+      if (getErrorCode(error) === 404) return null
+      throw error
+    }
+    if (live.metadata?.uid !== recipe.metadata.uid || live.metadata?.deletionTimestamp) return null
+    return live
   }
 
   /**
@@ -3436,31 +4774,40 @@ export class WorkflowRecipeReconciler {
    * - Only workloads with a `transport` field (the MCP servers). Non-transport
    *   workloads are left to the CR finalizer's `cleanupDeclaredRuntimeResources`.
    * - StatefulSets and any workload declaring `volumeClaimTemplates` are SKIPPED
-   *   so a PVC-backed transport workload can never trigger data loss (#558).
+   *   (#558: never delete stateful data here). Only a StatefulSet turns
+   *   `volumeClaimTemplates` into PVCs; a workload of another type that declares
+   *   them is skipped as well (see {@link isRemovedByTerminalRunTeardown}).
    * - The resource name is the RUN-SCOPED name (`status.workloadInstances` /
    *   UID-derived hash via resolveWorkloadRuntimeResourceName), so a delete
    *   cannot reach a sibling run's or the parent recipe's workloads.
    * - The namespace is `resolveWorkloadNamespace(workload)` which, for transport
    *   workloads, is the mcp-server namespace.
-   * - `deleteWorkload`→`safeDelete` swallows 404, so this is idempotent and a
-   *   no-op once the Deployment is gone.
+   * - A 404 is success, so this is idempotent and a no-op once the Deployment
+   *   is gone.
    *
    * Returns the list of resolved Deployment names targeted (for logs). A
-   * non-404 delete error is logged by safeDelete and left for archive-cron.
+   * non-404 delete error does not stop the other workloads' deletes; after the
+   * loop the first such error is thrown, so the caller records no completed
+   * teardown and the next pass retries (issue #1349).
    */
   private async deleteTransportRuntimeWorkloads(recipe: WorkflowRecipeCRD): Promise<string[]> {
     const targeted: string[] = []
+    const errors: unknown[] = []
     for (const workload of recipe.spec.workloads ?? []) {
-      if (!workload.transport) continue
-      // Defense in depth: never delete a stateful/PVC-backed workload here.
-      if (workload.type === 'statefulset') continue
-      if ((workload as { volumeClaimTemplates?: unknown[] }).volumeClaimTemplates?.length) continue
+      // Skip what this teardown keeps: non-transport workloads, StatefulSets and
+      // workloads that declare volumeClaimTemplates.
+      if (!isRemovedByTerminalRunTeardown(workload)) continue
 
       const ns = this.resolveWorkloadNamespace(workload, recipe.spec.ui?.workloadRef)
       const resourceName = rb.resolveWorkloadRuntimeResourceName(recipe, workload)
-      await this.deleteWorkload(workload.type, resourceName, ns)
-      targeted.push(resourceName)
+      try {
+        await this.deleteWorkload(workload.type, resourceName, ns, { throwOnError: true })
+        targeted.push(resourceName)
+      } catch (error) {
+        errors.push(error)
+      }
     }
+    if (errors.length > 0) throw errors[0]
     return targeted
   }
 
@@ -3496,7 +4843,9 @@ export class WorkflowRecipeReconciler {
     // PVCs: honor clerum.io/pvc-retention annotation (default: "retain").
     const pvcRetention = recipe.metadata.annotations?.['clerum.io/pvc-retention'] ?? 'retain'
     if (await this.hasVerifiedInheritedParentResources(recipe)) {
-      console.log(`[WR-Reconciler] Skipping inherited parent resources for child "${name}"`)
+      createLogger('wrc', recipe.metadata.name).info('Skipping inherited parent resources', {
+        name,
+      })
       return
     }
 
@@ -3544,8 +4893,9 @@ export class WorkflowRecipeReconciler {
                 `PVC "${res.id}" in ${resNs}`
               )
             } else {
-              console.log(
-                `[WR-Reconciler] Retaining PVC "${res.id}" (pvc-retention: ${pvcRetention})`
+              createLogger('wrc', recipe.metadata.name).info(
+                'Retaining PVC according to retention policy',
+                { id: res.id, pvcRetention }
               )
             }
             break
@@ -3554,16 +4904,9 @@ export class WorkflowRecipeReconciler {
     }
 
     // The OAuth broker token Secret + its egress NetworkPolicy (Path B) carry
-    // no ownerReference, so they are reaped explicitly here. safeDelete
-    // swallows 404 when the recipe never used background OAuth.
-    await this.safeDelete(
-      () =>
-        this.coreApi.deleteNamespacedSecret({
-          name: rb.oauthBrokerTokenSecretName(recipe.metadata.name),
-          namespace: this.config.sandboxNamespace,
-        }),
-      `Secret "${rb.oauthBrokerTokenSecretName(recipe.metadata.name)}" in ${this.config.sandboxNamespace}`
-    )
+    // no ownerReference, so they are reaped explicitly here. A 404 is logged
+    // as already gone when the recipe never used background OAuth.
+    await this.deleteOAuthBrokerTokenOnFinalize(recipe.metadata.name)
     await this.safeDelete(
       () =>
         this.networkingApi.deleteNamespacedNetworkPolicy({
@@ -3623,64 +4966,120 @@ export class WorkflowRecipeReconciler {
 
   /**
    * Create-or-replace a managed object. When `idempotency` is supplied, the
-   * desired manifest is stamped with a spec-hash annotation and, on the
-   * already-exists (409) path, the existing object's stamped hash is compared to
-   * the desired hash — if they match the replace PUT is SKIPPED entirely.
+   * desired manifest is stamped with a spec-hash annotation and the object is
+   * READ FIRST: absent → POST, present with the desired hash → no write at all,
+   * present with another hash → PUT; a read failure other than 404 propagates
+   * before any write. Without `idempotency` the object is created first and
+   * replaced on 409.
    *
    * This is what stops the generation churn: WRC reconciles every workload on a
    * periodic resync, and an unconditional full replace re-defaults server-managed
    * fields, bumping metadata.generation with no real change (→ a degraded↔active
    * status flap and a downstream HCC NetworkPolicy no-op write storm). Skipping
-   * unchanged writes makes the reconcile idempotent. See specHash.ts.
+   * unchanged writes makes the reconcile idempotent, and reading first keeps the
+   * steady state from sending a POST only to have it rejected with 409.
+   * See specHash.ts.
    */
   private async createOrReplace(
     createFn: () => Promise<unknown>,
     replaceFn: () => Promise<unknown>,
     label: string,
     idempotency?: {
-      manifest: { metadata?: { annotations?: { [key: string]: string } } }
-      readExisting: () => Promise<{ metadata?: { annotations?: { [key: string]: string } } } | null>
+      manifest: GatedManifest
+      readExisting: () => Promise<GatedManifest>
+      /** Throws when the live object belongs to someone else; runs before the hash compare. */
+      assertOwned?: (existing: GatedManifest) => void
     }
   ): Promise<void> {
-    if (idempotency) stampSpecHash(idempotency.manifest)
+    if (idempotency) {
+      stampSpecHash(idempotency.manifest)
+      const gate = await this.applyGate(idempotency)
+      if (gate === 'unchanged') {
+        createLogger('wrc', 'workflow-recipes').info(
+          'Resource spec hash unchanged; skipping update',
+          { label }
+        )
+        return
+      }
+      if (gate === 'changed') {
+        await this.replaceResource(replaceFn, label)
+        return
+      }
+    }
     try {
       await createFn()
-      console.log(`[WR-Reconciler] Created ${label}`)
+      createLogger('wrc', 'workflow-recipes').info('Created resource', { label })
     } catch (error: unknown) {
-      if (getErrorCode(error) === 409) {
-        if (idempotency && (await this.applyIsNoop(idempotency))) {
-          console.log(`[WR-Reconciler] ${label} unchanged (spec-hash match); skipping update`)
-          return
-        }
-        try {
-          await replaceFn()
-          console.log(`[WR-Reconciler] Updated ${label}`)
-        } catch (updateError) {
-          console.error(`[WR-Reconciler] Failed to update ${label}:`, updateError)
-          throw updateError
-        }
-      } else {
-        console.error(`[WR-Reconciler] Failed to create ${label}:`, error)
+      if (getErrorCode(error) !== 409) {
+        createLogger('wrc', 'workflow-recipes').error('Failed to create resource', {
+          label,
+          err: error,
+        })
         throw error
       }
+      // Without a gate this is the create-first probe. With one, another writer
+      // created the object between our read and this POST: re-enter the gate.
+      if (idempotency) {
+        const raced = await this.applyGate(idempotency)
+        if (raced === 'unchanged') {
+          createLogger('wrc', 'workflow-recipes').info(
+            'Resource spec hash unchanged; skipping update',
+            { label }
+          )
+          return
+        }
+        if (raced === 'absent')
+          throw new ResourceVanishedAfterConflictError(label, { cause: error })
+      }
+      await this.replaceResource(replaceFn, label)
+    }
+  }
+
+  private async replaceResource(replaceFn: () => Promise<unknown>, label: string): Promise<void> {
+    try {
+      if ((await replaceFn()) === NO_WRITE) return
+      createLogger('wrc', 'workflow-recipes').info('Updated resource', { label })
+    } catch (updateError) {
+      createLogger('wrc', 'workflow-recipes').error('Failed to update resource', {
+        label,
+        err: updateError,
+      })
+      throw updateError
     }
   }
 
   /**
-   * True when the existing object already carries the desired spec-hash, so the
-   * replace would be a no-op. A read failure returns false (fall through to
-   * replace) — never skip an update we cannot prove is unnecessary.
+   * Read the live object and decide the write: `absent` (404; the client never
+   * resolves a read to null, it returns the object or throws) → create,
+   * `unchanged` (it carries the desired spec-hash and the same controller owner
+   * uid) → no write, `changed` → replace. When the caller passes `assertOwned`,
+   * it runs on the live object before the hash compare, so a matching hash never
+   * stands in for ownership.
+   *
+   * Any read failure other than a 404 propagates. The gate then cannot say
+   * whether the object exists, and every replace path re-reads before it
+   * writes, so a write would meet the same failure one call later. The
+   * reconcile catch classifies the error exactly as it classified a failed
+   * create before the read-first change: 429, 5xx and socket errors keep the
+   * phase and requeue; other statuses are terminal.
    */
-  private async applyIsNoop(idempotency: {
-    manifest: { metadata?: { annotations?: { [key: string]: string } } }
-    readExisting: () => Promise<{ metadata?: { annotations?: { [key: string]: string } } } | null>
-  }): Promise<boolean> {
+  private async applyGate(idempotency: {
+    manifest: GatedManifest
+    readExisting: () => Promise<GatedManifest>
+    assertOwned?: (existing: GatedManifest) => void
+  }): Promise<'absent' | 'unchanged' | 'changed'> {
+    let existing: GatedManifest
     try {
-      const existing = await idempotency.readExisting()
-      return specHashUnchanged(idempotency.manifest, existing ?? null)
-    } catch {
-      return false
+      existing = await idempotency.readExisting()
+    } catch (error) {
+      if (getErrorCode(error) !== 404) throw error
+      return 'absent'
     }
+    idempotency.assertOwned?.(existing)
+    return specHashUnchanged(idempotency.manifest, existing) &&
+      controllerOwnerUidMatches(idempotency.manifest, existing)
+      ? 'unchanged'
+      : 'changed'
   }
 
   private stableComparableString(value: unknown): string {
@@ -3813,6 +5212,28 @@ export class WorkflowRecipeReconciler {
     return fields
   }
 
+  /**
+   * The desired pod template with the live template's
+   * `kubectl.kubernetes.io/restartedAt` carried over, on a copy, so the hashed
+   * manifest never contains it. `kubectl rollout restart` writes that annotation;
+   * a `replace /spec/template` without it would remove it and roll the Pods once
+   * more. Every other live-only template key is still dropped by the replace.
+   */
+  private withLiveRestartedAt(
+    desired: k8s.V1PodTemplateSpec | undefined,
+    existing: k8s.V1PodTemplateSpec | undefined
+  ): k8s.V1PodTemplateSpec | undefined {
+    const restartedAt = existing?.metadata?.annotations?.[RESTARTED_AT_ANNOTATION]
+    if (desired === undefined || restartedAt === undefined) return desired
+    return {
+      ...desired,
+      metadata: {
+        ...desired.metadata,
+        annotations: { ...desired.metadata?.annotations, [RESTARTED_AT_ANNOTATION]: restartedAt },
+      },
+    }
+  }
+
   private buildStatefulSetMutableSpecPatch(
     desired: k8s.V1StatefulSet,
     existing: k8s.V1StatefulSet
@@ -3826,14 +5247,15 @@ export class WorkflowRecipeReconciler {
     if (!this.equalComparable(desiredSpec.replicas, existingSpec.replicas)) {
       patch.replicas = desiredSpec.replicas
     }
+    const desiredTemplate = this.withLiveRestartedAt(desiredSpec.template, existingSpec.template)
     if (
-      desiredSpec.template !== undefined &&
+      desiredTemplate !== undefined &&
       !this.equalComparable(
-        this.normalizePodTemplate(desiredSpec.template),
+        this.normalizePodTemplate(desiredTemplate),
         this.normalizePodTemplate(existingSpec.template)
       )
     ) {
-      patch.template = desiredSpec.template
+      patch.template = desiredTemplate
     }
     for (const key of [
       'ordinals',
@@ -3871,30 +5293,86 @@ export class WorkflowRecipeReconciler {
     })
   }
 
+  // Read-first, like ensureTransportService in mcpDelegation.ts (#760): GET the
+  // StatefulSet; create it only on a 404; a 409 on that create re-reads. A POST
+  // against an existing StatefulSet is a rejected write the audit log counts.
   private async createOrPatchStatefulSet(
     statefulSet: k8s.V1StatefulSet,
     namespace: string,
-    name: string
+    name: string,
+    options: { ignoreSpecHash?: boolean } = {}
   ): Promise<void> {
     const desiredHash = stampSpecHash(statefulSet)
-    try {
-      await this.appsApi.createNamespacedStatefulSet({ namespace, body: statefulSet })
-      console.log(`[WR-Reconciler] Created StatefulSet "${name}" in ${namespace}`)
-      return
-    } catch (error: unknown) {
-      if (getErrorCode(error) !== 409) {
-        console.error(
-          `[WR-Reconciler] Failed to create StatefulSet "${name}" in ${namespace}:`,
-          error
-        )
-        throw error
+    let existing = await this.readStatefulSetIfPresent(name, namespace)
+    if (!existing) {
+      try {
+        await this.appsApi.createNamespacedStatefulSet({ namespace, body: statefulSet })
+        createLogger('wrc', 'workflow-recipes').info('Created StatefulSet', { name, namespace })
+        return
+      } catch (error: unknown) {
+        if (getErrorCode(error) !== 409) {
+          createLogger('wrc', 'workflow-recipes').error('Failed to create StatefulSet', {
+            name,
+            namespace,
+            err: error,
+          })
+          throw error
+        }
+        // Another writer created it between our read and this POST. A 404 on
+        // this re-read means it is gone again; the 404 is the cause, as in
+        // ensureTransportService.
+        try {
+          existing = await this.appsApi.readNamespacedStatefulSet({ name, namespace })
+        } catch (readError: unknown) {
+          if (getErrorCode(readError) !== 404) throw readError
+          throw new ResourceVanishedAfterConflictError(`StatefulSet "${name}" in ${namespace}`, {
+            cause: readError,
+          })
+        }
       }
     }
+    await this.reconcileExistingStatefulSet(
+      statefulSet,
+      existing,
+      desiredHash,
+      namespace,
+      name,
+      options
+    )
+  }
 
-    const existing = await this.appsApi.readNamespacedStatefulSet({ name, namespace })
-    if (existing.metadata?.annotations?.[SPEC_HASH_ANNOTATION] === desiredHash) {
-      console.log(
-        `[WR-Reconciler] StatefulSet "${name}" in ${namespace} unchanged (spec-hash match); skipping update`
+  /** The live StatefulSet, or null on a 404; every other read error is rethrown. */
+  private async readStatefulSetIfPresent(
+    name: string,
+    namespace: string
+  ): Promise<k8s.V1StatefulSet | null> {
+    try {
+      return await this.appsApi.readNamespacedStatefulSet({ name, namespace })
+    } catch (error: unknown) {
+      if (getErrorCode(error) === 404) return null
+      throw error
+    }
+  }
+
+  private async reconcileExistingStatefulSet(
+    statefulSet: k8s.V1StatefulSet,
+    existing: k8s.V1StatefulSet,
+    desiredHash: string,
+    namespace: string,
+    name: string,
+    options: { ignoreSpecHash?: boolean } = {}
+  ): Promise<void> {
+    // `ignoreSpecHash` (the Secret-denial teardown only): the hash records which
+    // manifest WRC last sent, not what the API server stored. A template that an
+    // older strategic-merge patch left with leftovers carries the desired hash, so
+    // the revocation compares the templates instead of trusting it.
+    if (
+      !options.ignoreSpecHash &&
+      existing.metadata?.annotations?.[SPEC_HASH_ANNOTATION] === desiredHash
+    ) {
+      createLogger('wrc', 'workflow-recipes').info(
+        'StatefulSet spec hash unchanged; skipping update',
+        { name, namespace }
       )
       return
     }
@@ -3904,36 +5382,99 @@ export class WorkflowRecipeReconciler {
       throw this.immutableStatefulSetDriftError(name, namespace, immutableDriftFields)
     }
 
+    // A JSON Patch (RFC 6902), not a strategic merge: `replace /spec/template`
+    // substitutes the whole pod template, so an env entry, pull Secret or volume
+    // the desired template omits is removed. A strategic merge merges those lists
+    // by key and keeps what the patch omits. The patch is applied atomically, so
+    // the hash and the template land together. client-node 1.4.0 already defaults
+    // this operation to application/json-patch+json; the middleware keeps the
+    // content type explicit and independent of the client version. The stored
+    // `kubectl.kubernetes.io/restartedAt` annotation is the one exception: the patch
+    // value carries it over ({@link withLiveRestartedAt}).
     const specPatch = this.buildStatefulSetMutableSpecPatch(statefulSet, existing)
-    const patchBody: {
-      metadata: { annotations: Record<string, string> }
-      spec?: Record<string, unknown>
-    } = {
-      metadata: { annotations: { [SPEC_HASH_ANNOTATION]: desiredHash } },
+    const operations: Array<{ op: 'add' | 'replace'; path: string; value: unknown }> = []
+    for (const [key, value] of Object.entries(specPatch)) {
+      operations.push({ op: key === 'template' ? 'replace' : 'add', path: `/spec/${key}`, value })
     }
-    if (Object.keys(specPatch).length > 0) patchBody.spec = specPatch
+    operations.push(
+      existing.metadata?.annotations
+        ? {
+            op: 'add',
+            path: `/metadata/annotations/${jsonPointerToken(SPEC_HASH_ANNOTATION)}`,
+            value: desiredHash,
+          }
+        : {
+            op: 'add',
+            path: '/metadata/annotations',
+            value: { [SPEC_HASH_ANNOTATION]: desiredHash },
+          }
+    )
 
     await this.appsApi.patchNamespacedStatefulSet(
-      { name, namespace, body: patchBody },
-      {
-        middleware: [
-          k8s.setHeaderMiddleware('Content-Type', 'application/strategic-merge-patch+json'),
-        ],
-      }
+      { name, namespace, body: operations },
+      { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/json-patch+json')] }
     )
-    const patchKind = patchBody.spec ? 'metadata+mutable spec' : 'metadata'
-    console.log(`[WR-Reconciler] Patched StatefulSet "${name}" in ${namespace} (${patchKind})`)
+    const patchKind = Object.keys(specPatch).length > 0 ? 'metadata+mutable spec' : 'metadata'
+    createLogger('wrc', 'workflow-recipes').info('Patched StatefulSet', {
+      name,
+      namespace,
+      patchKind,
+    })
+  }
+
+  /**
+   * Finalizer reap of the oauth-broker token Secret. Logs exactly as
+   * `safeDelete` does and swallows a failure the same way (#949), but hands
+   * the observed outcome to the ledger: only a 2xx/404 with no token ADDED
+   * while the DELETE was in flight clears the token-seen epoch. A failed
+   * DELETE keeps it, so a recipe recreated under the same name still reaps
+   * the leftover token.
+   */
+  private async deleteOAuthBrokerTokenOnFinalize(recipeName: string): Promise<void> {
+    const secretName = rb.oauthBrokerTokenSecretName(recipeName)
+    const namespace = this.config.sandboxNamespace
+    const label = `Secret "${secretName}" in ${namespace}`
+    const epochBeforeDelete = this.oauthBrokerDeleteLedger.secretEpoch(recipeName)
+    const outcome = await observeNamespacedDelete(() =>
+      this.coreApi.deleteNamespacedSecret({ name: secretName, namespace })
+    )
+    const log = createLogger('wrc', 'workflow-recipes')
+    switch (outcome.kind) {
+      case 'deleted':
+        log.info('Deleted resource', { label })
+        break
+      case 'gone':
+        log.info('Resource already gone', { label })
+        break
+      case 'failed':
+        log.error('Failed to delete resource', { label, err: outcome.error })
+        return
+      default: {
+        const _exhaustive: never = outcome
+        return _exhaustive
+      }
+    }
+    if (!this.oauthBrokerDeleteLedger.noteSecretGone(recipeName, epochBeforeDelete)) {
+      log.info('oauth-broker-token Secret re-added during finalizer delete; keeping it seen', {
+        recipe: recipeName,
+      })
+    }
   }
 
   private async safeDelete(deleteFn: () => Promise<unknown>, label: string): Promise<void> {
     try {
       await deleteFn()
-      console.log(`[WR-Reconciler] Deleted ${label}`)
+      createLogger('wrc', 'workflow-recipes').info('Deleted resource', { label })
     } catch (error: unknown) {
       if (getErrorCode(error) === 404) {
-        console.log(`[WR-Reconciler] ${label} already gone`)
+        createLogger('wrc', 'workflow-recipes').info('Resource already gone', {
+          label,
+        })
       } else {
-        console.error(`[WR-Reconciler] Failed to delete ${label}:`, error)
+        createLogger('wrc', 'workflow-recipes').error('Failed to delete resource', {
+          label,
+          err: error,
+        })
       }
     }
   }
@@ -3948,13 +5489,18 @@ export class WorkflowRecipeReconciler {
   private async deleteOrThrow(deleteFn: () => Promise<unknown>, label: string): Promise<void> {
     try {
       await deleteFn()
-      console.log(`[WR-Reconciler] Deleted ${label}`)
+      createLogger('wrc', 'workflow-recipes').info('Deleted resource', { label })
     } catch (error: unknown) {
       if (getErrorCode(error) === 404) {
-        console.log(`[WR-Reconciler] ${label} already gone`)
+        createLogger('wrc', 'workflow-recipes').info('Resource already gone', {
+          label,
+        })
         return
       }
-      console.error(`[WR-Reconciler] Failed to delete ${label}:`, error)
+      createLogger('wrc', 'workflow-recipes').error('Failed to delete resource', {
+        label,
+        err: error,
+      })
       throw error
     }
   }
@@ -3980,16 +5526,22 @@ export class WorkflowRecipeReconciler {
       existing = await read()
     } catch (error: unknown) {
       if (getErrorCode(error) === 404) {
-        console.log(`[WR-Reconciler] ${label} already gone`)
+        createLogger('wrc', recipe.metadata.name).info('Resource already gone', {
+          label,
+        })
       } else {
-        console.error(`[WR-Reconciler] Skipping delete of ${label} — ownership read failed:`, error)
+        createLogger('wrc', recipe.metadata.name).error(
+          'Skipping resource deletion because ownership could not be read',
+          { label, err: error }
+        )
       }
       return
     }
     const owner = existing.metadata?.labels?.['clerum.io/recipe']
     if (owner !== recipe.metadata.name) {
-      console.log(
-        `[WR-Reconciler] Skipping delete of ${label} — owned by "${owner ?? 'unset'}", not "${recipe.metadata.name}" (issue #571)`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Skipping resource deletion because another recipe owns it',
+        { label, value2: owner ?? 'unset', name: recipe.metadata.name }
       )
       return
     }
@@ -3997,36 +5549,97 @@ export class WorkflowRecipeReconciler {
   }
 
   /**
-   * Reconcile the per-recipe `ui-egress-<recipeName>` NetworkPolicy in
-   * `sandboxUiNamespace`. Ensures the policy converges with `recipe.spec.ui`:
-   *   - spec.ui set   → create-or-replace the policy
-   *   - spec.ui unset → delete any leftover policy from a prior reconcile
-   *
-   * The policy lives in a different namespace from the WorkflowRecipe CRD, so
-   * it carries no ownerReference and relies on this method (and reconcileDelete)
-   * for cleanup.
+   * One recipe-wide subtractive barrier. Every WRC policy whose authorization
+   * derives from UI/workload egress intent is narrowed before any resolver call
+   * in any lane. Later phases may add current intent only after their own lookup
+   * succeeds; a UI fault can therefore no longer strand a removed workload or
+   * symmetric-ingress permission.
+   */
+  private async prepareRecipeEgressContractions(
+    recipe: WorkflowRecipeCRD
+  ): Promise<RecipeEgressContractionPlan> {
+    await this.contractUiEgressPolicy(recipe)
+    const workload = await this.contractWorkloadEgressPolicies(recipe)
+    await this.contractUiIngressPolicies(recipe)
+    await this.contractWorkloadIngressPolicies(recipe, workload.ingressSourcesByTarget)
+    return { workload }
+  }
+
+  private async contractUiEgressPolicy(
+    recipe: WorkflowRecipeCRD
+  ): Promise<k8s.V1NetworkPolicy | null> {
+    const namespace = this.config.sandboxUiNamespace
+    const policyName = `ui-egress-${recipe.metadata.name}`
+    const existing = await this.readNetworkPolicyOrNull(policyName, namespace)
+    if (!existing) return null
+
+    const externals = recipe.spec.ui?.egress?.external ?? []
+    const declarations = externals.map(entry => ({ fqdn: entry.fqdn, port: entry.port }))
+    const contraction = contractExternalEgress({
+      externals: declarations,
+      previousAnnotations: existing.metadata?.annotations,
+      now: Date.now(),
+      config: {
+        overlapMs: this.config.externalEgressOverlapSeconds * 1000,
+        maxEntries: this.config.externalEgressMaxEntries,
+      },
+      isAllowedIp: ip => !isBlockedExternalIPv4(ip),
+    })
+    const needsStateAnnotations =
+      declarations.length > 0 ||
+      contraction.entries.length > 0 ||
+      existing.metadata?.annotations?.[STATE_ANNOTATION] !== undefined
+    const desired = rb.buildUiEgressNetworkPolicy(
+      recipe,
+      namespace,
+      this.config.sandboxNamespace,
+      contraction.resolved,
+      needsStateAnnotations ? contraction.annotations : undefined
+    )
+    return this.applyNetworkPolicyContraction({
+      existing,
+      desired: subtractiveNetworkPolicy(existing, desired),
+      namespace,
+      recipeName: recipe.metadata.name,
+    })
+  }
+
+  /**
+   * Reconcile the additive/fail-static half of the per-recipe UI policy. The
+   * caller supplies the snapshot returned by the recipe-wide contraction pass,
+   * which has already narrowed UI, workload, and symmetric ingress policies
+   * before the first DNS lookup can fail.
    */
   private async reconcileUiEgressPolicy(recipe: WorkflowRecipeCRD): Promise<void> {
     const policyName = `ui-egress-${recipe.metadata.name}`
     const ns = this.config.sandboxUiNamespace
 
     const externals = recipe.spec.ui?.egress?.external ?? []
-    const { resolved, failures } = await resolveExternalEgress(externals, this.fqdnLookup)
+    const externalDeclarations = externals.map(e => ({ fqdn: e.fqdn, port: e.port }))
+    const egressConfig = {
+      overlapMs: this.config.externalEgressOverlapSeconds * 1000,
+      maxEntries: this.config.externalEgressMaxEntries,
+    }
+
+    let resolution: Awaited<ReturnType<typeof resolveExternalEgress>>
+    try {
+      resolution = await resolveExternalEgress(externals, this.fqdnLookup)
+    } catch (error: unknown) {
+      // DNS/controller latency is a race window. Re-contract from a fresh read
+      // before propagating so a concurrent widening cannot survive merely
+      // because the lookup itself faulted.
+      await this.contractUiEgressPolicy(recipe)
+      throw error
+    }
+    const existing = await this.contractUiEgressPolicy(recipe)
+    const { resolved, failures } = resolution
     this.recordExternalEgressTtl(resolved)
 
-    // Permanent failures (no-records / blocked range) never author a partial
-    // policy — fail exactly as the single-snapshot resolver did.
     const permanentFailures = failures.filter(f => !f.retryable)
-    if (permanentFailures.length > 0) {
-      throw egressResolutionError(
-        `WorkflowRecipe "${recipe.metadata.name}" ui external egress resolution failed`,
-        permanentFailures
-      )
-    }
+    let blockingFailures = permanentFailures
 
     let effectiveResolved: rb.ResolvedExternalEgressInput[] = resolved
     let stateAnnotations: Record<string, string> | undefined
-    let existing: k8s.V1NetworkPolicy | null = null
     let egressRenewalDue = false
     // H-E: the write gate compares rendered spec.egress (ipBlock cidr+port, no
     // fqdn), so a rename old.example.com→new.example.com onto the SAME ip/port is
@@ -4034,41 +5647,34 @@ export class WorkflowRecipeReconciler {
     // annotation and losing the overlap grace when the new name later rotates.
     // acc.changed is over (fqdn,ip,port,protocol), so it catches the rename.
     let egressStateChanged = false
-    // R1-M2: read the live policy for ALL cases, not only external egress, so an
-    // internal-only sibling policy (ui.egress.internal[] with no external[]) can
-    // hit the no-op gate below instead of being rewritten on every reconcile —
-    // which the 60s external-egress refresh loop amplifies for mixed recipes. For
-    // external egress it also seeds the accumulator's rehydration (H5).
-    existing = await this.readNetworkPolicyOrNull(policyName, ns)
     if (externals.length > 0) {
       // issue #299: fold this DNS snapshot into the accumulated sliding-window
       // set persisted on the live policy's annotations (rehydrate H5).
       const acc = accumulateExternalEgress({
-        externals: externals.map(e => ({ fqdn: e.fqdn, port: e.port })),
+        externals: externalDeclarations,
         resolveResult: { resolved, failures },
         previousAnnotations: existing?.metadata?.annotations,
         now: Date.now(),
-        config: {
-          overlapMs: this.config.externalEgressOverlapSeconds * 1000,
-          maxEntries: this.config.externalEgressMaxEntries,
-        },
+        config: egressConfig,
       })
       // Bootstrap fail-closed: a transient resolver failure with NOTHING to
       // freeze (no rehydratable prior set) must not author an empty policy.
       if (acc.entries.length === 0 && failures.length > 0) {
-        throw egressResolutionError(
-          `WorkflowRecipe "${recipe.metadata.name}" ui external egress resolution failed`,
-          failures
-        )
+        blockingFailures = failures
       }
       // Audit L3: a transient failure of a newly-added FQDN (with resolving
       // siblings) does not throw and freezes nothing — surface it so the missing
       // egress until the next refresh is not silent.
       if (failures.length > 0) {
-        console.warn(
-          `[WR-Reconciler] ${policyName}: ${failures.length} external egress FQDN(s) failed to resolve this round; policy written without them until the next refresh converges: ${failures
-            .map(f => `${f.fqdn} (${f.retryable ? 'transient' : 'permanent'})`)
-            .join(', ')}`
+        createLogger('wrc', recipe.metadata.name).warn(
+          'External egress FQDN resolution failed; next refresh must converge the policy',
+          {
+            policyName,
+            length: failures.length,
+            value3: failures
+              .map(f => `${f.fqdn} (${f.retryable ? 'transient' : 'permanent'})`)
+              .join(', '),
+          }
         )
       }
       this.warnEgressAccumulator(policyName, acc)
@@ -4095,11 +5701,30 @@ export class WorkflowRecipeReconciler {
       stateAnnotations
     )
 
-    if (!policy) {
-      await this.safeDelete(
-        () => this.networkingApi.deleteNamespacedNetworkPolicy({ name: policyName, namespace: ns }),
-        `NetworkPolicy "${policyName}" in ${ns}`
+    if (blockingFailures.length > 0) {
+      if (existing) {
+        await this.applyNetworkPolicyContraction({
+          existing,
+          desired: subtractiveNetworkPolicy(existing, policy),
+          namespace: ns,
+          recipeName: recipe.metadata.name,
+        })
+      }
+      throw egressResolutionError(
+        `WorkflowRecipe "${recipe.metadata.name}" ui external egress resolution failed`,
+        blockingFailures
       )
+    }
+
+    if (!policy) {
+      if (existing) {
+        await this.applyNetworkPolicyContraction({
+          existing,
+          desired: null,
+          namespace: ns,
+          recipeName: recipe.metadata.name,
+        })
+      }
       return
     }
 
@@ -4108,32 +5733,50 @@ export class WorkflowRecipeReconciler {
     // write when the persisted window is aging (renewalDue, audit M1), even if
     // the set is unchanged, so a stable-then-rotated IP keeps its overlap grace.
     if (!this.egressWriteNeeded(existing, policy) && !egressRenewalDue && !egressStateChanged) {
-      console.log(
-        `[WR-Reconciler] NetworkPolicy "${policyName}" in ${ns} egress set unchanged — no-op`
+      createLogger('wrc', recipe.metadata.name).info('NetworkPolicy egress set unchanged; no-op', {
+        policyName,
+        ns,
+      })
+    } else {
+      await this.applyOwnedRecipeNetworkPolicy(policy, ns, recipe.metadata.name, existing !== null)
+      // #299: the policy has landed — record the set it actually enforces.
+      this.logResolvedEgressSet(
+        recipe.metadata.name,
+        policyName,
+        externals.map(e => e.fqdn),
+        effectiveResolved,
+        egressStateChanged
       )
-      return
+    }
+  }
+
+  private async contractUiIngressPolicies(recipe: WorkflowRecipeCRD): Promise<void> {
+    const namespace = this.config.sandboxNamespace
+    const portsByWorkload = new Map<string, Set<number>>()
+    for (const rule of recipe.spec.ui?.egress?.internal ?? []) {
+      const ports = portsByWorkload.get(rule.workloadRef) ?? new Set<number>()
+      ports.add(rule.port)
+      portsByWorkload.set(rule.workloadRef, ports)
     }
 
-    await this.createOrReplace(
-      () =>
-        this.networkingApi.createNamespacedNetworkPolicy({
-          namespace: ns,
-          body: policy,
-        }),
-      async () => {
-        const existing = await this.networkingApi.readNamespacedNetworkPolicy({
-          name: policyName,
-          namespace: ns,
-        })
-        policy.metadata!.resourceVersion = existing.metadata?.resourceVersion
-        return this.networkingApi.replaceNamespacedNetworkPolicy({
-          name: policyName,
-          namespace: ns,
-          body: policy,
-        })
-      },
-      `NetworkPolicy "${policyName}" in ${ns}`
-    )
+    for (const workload of recipe.spec.workloads ?? []) {
+      const name = rb.uiIngressPolicyName(recipe.metadata.name, workload.id)
+      const existing = await this.readNetworkPolicyOrNull(name, namespace)
+      if (!existing) continue
+      const desired = rb.buildUiIngressNetworkPolicy(
+        recipe,
+        workload.id,
+        [...(portsByWorkload.get(workload.id) ?? [])],
+        namespace,
+        this.config.sandboxUiNamespace
+      )
+      await this.applyNetworkPolicyContraction({
+        existing,
+        desired: subtractiveNetworkPolicy(existing, desired),
+        namespace,
+        recipeName: recipe.metadata.name,
+      })
+    }
   }
 
   /**
@@ -4177,7 +5820,10 @@ export class WorkflowRecipeReconciler {
         await this.deleteUiIngressIfExists(recipe.metadata.name, w.id, ns)
         continue
       }
-      await this.applyNetworkPolicy(policy, ns)
+      await this.applyNetworkPolicy(policy, ns, {
+        family: 'ui-ingress',
+        recipeName: recipe.metadata.name,
+      })
     }
   }
 
@@ -4187,10 +5833,14 @@ export class WorkflowRecipeReconciler {
     namespace: string
   ): Promise<void> {
     const name = rb.uiIngressPolicyName(recipeName, workloadId)
-    await this.safeDelete(
-      () => this.networkingApi.deleteNamespacedNetworkPolicy({ name, namespace }),
-      `NetworkPolicy "${name}" in ${namespace}`
-    )
+    const existing = await this.readNetworkPolicyOrNull(name, namespace)
+    if (!existing) return
+    await this.applyNetworkPolicyContraction({
+      existing,
+      desired: null,
+      namespace,
+      recipeName,
+    })
   }
 
   private internalDependencyCondition(
@@ -4327,7 +5977,7 @@ export class WorkflowRecipeReconciler {
         )
         if (!policy) continue
         rememberDesired(policy)
-        await this.applyNetworkPolicy(policy, sourceNamespace)
+        await this.applyNetworkPolicy(policy, sourceNamespace, { family: 'internal-dependency' })
       }
 
       for (const [targetWorkloadId, sources] of sourcesByTarget.entries()) {
@@ -4342,11 +5992,14 @@ export class WorkflowRecipeReconciler {
         )
         if (!policy) continue
         rememberDesired(policy)
-        await this.applyNetworkPolicy(policy, targetNamespace)
+        await this.applyNetworkPolicy(policy, targetNamespace, { family: 'internal-dependency' })
       }
 
       await this.pruneStaleInternalDependencyPolicies(recipe, desiredByNamespace)
     } catch (error) {
+      if (error instanceof RetryableReconcileError || error instanceof NetworkPolicyInfraError) {
+        throw error
+      }
       const reason =
         error instanceof NetworkPolicyOwnershipConflictError
           ? 'OwnershipConflict'
@@ -4402,13 +6055,125 @@ export class WorkflowRecipeReconciler {
         if (!name || desiredNames.has(name)) continue
         try {
           await this.networkingApi.deleteNamespacedNetworkPolicy({ name, namespace })
-          console.log(
-            `[WR-Reconciler] Deleted stale internal-dependency NetworkPolicy "${name}" in ${namespace}`
+          createLogger('wrc', recipe.metadata.name).info(
+            'Deleted stale internal-dependency NetworkPolicy',
+            { name, namespace }
           )
         } catch (error) {
           if (getErrorCode(error) !== 404) throw error
         }
       }
+    }
+  }
+
+  private async contractWorkloadEgressPolicies(
+    recipe: WorkflowRecipeCRD
+  ): Promise<WorkloadEgressContractionPlan> {
+    const workloads = recipe.spec.workloads ?? []
+    const uiWorkloadId = recipe.spec.ui?.workloadRef
+    const ingressSourcesByTarget = new Map<string, rb.WorkloadIngressSource[]>()
+    const plans: WorkloadEgressContractionPlan['plans'] = []
+
+    for (const workload of workloads) {
+      if (workload.transport) continue
+      if (uiWorkloadId && workload.id === uiWorkloadId) continue
+      const namespace = this.resolveWorkloadNamespace(workload, uiWorkloadId)
+      const bindings = workload.egressBindings ?? []
+      if (bindings.length === 0) {
+        await this.deleteWorkloadEgressIfExists(recipe.metadata.name, workload.id, namespace)
+        continue
+      }
+
+      const externalDeclared: Array<{ fqdn: string; port: number }> = []
+      for (const binding of bindings) {
+        if (!binding.dns || binding.port == null) continue
+        const resolved = rb.resolveClusterLocalBinding(binding.dns, recipe, namespace)
+        if (resolved?.kind === 'cluster-local') {
+          const sources = ingressSourcesByTarget.get(resolved.workloadId) ?? []
+          sources.push({
+            fromWorkloadId: workload.id,
+            fromNamespace: namespace,
+            port: binding.port,
+            protocol: (binding.protocol ?? 'TCP') as 'TCP' | 'UDP',
+          })
+          ingressSourcesByTarget.set(resolved.workloadId, sources)
+        } else if (!resolved) {
+          externalDeclared.push({ fqdn: binding.dns, port: binding.port })
+        }
+      }
+
+      const policyName = rb.workloadEgressPolicyName(recipe.metadata.name, workload.id)
+      await this.contractOneWorkloadEgressPolicy(recipe, workload, namespace, externalDeclared)
+      plans.push({ workload, namespace, policyName, externalDeclared })
+    }
+
+    return { plans, ingressSourcesByTarget }
+  }
+
+  private async contractOneWorkloadEgressPolicy(
+    recipe: WorkflowRecipeCRD,
+    workload: WorkloadDef,
+    namespace: string,
+    externalDeclared: Array<{ fqdn: string; port: number }>
+  ): Promise<k8s.V1NetworkPolicy | null> {
+    const policyName = rb.workloadEgressPolicyName(recipe.metadata.name, workload.id)
+    const existing = await this.readNetworkPolicyOrNull(policyName, namespace)
+    if (!existing) return null
+
+    const contraction = contractExternalEgress({
+      externals: externalDeclared,
+      previousAnnotations: existing.metadata?.annotations,
+      now: Date.now(),
+      config: {
+        overlapMs: this.config.externalEgressOverlapSeconds * 1000,
+        maxEntries: this.config.externalEgressMaxEntries,
+      },
+      isAllowedIp: ip => !isBlockedExternalIPv4(ip),
+    })
+    const needsStateAnnotations =
+      externalDeclared.length > 0 ||
+      contraction.entries.length > 0 ||
+      existing.metadata?.annotations?.[STATE_ANNOTATION] !== undefined
+    const desired = rb.buildWorkloadEgressNetworkPolicy(
+      workload,
+      recipe,
+      namespace,
+      contraction.resolved,
+      needsStateAnnotations ? contraction.annotations : undefined
+    )
+    return this.applyNetworkPolicyContraction({
+      existing,
+      desired: subtractiveNetworkPolicy(existing, desired),
+      namespace,
+      recipeName: recipe.metadata.name,
+    })
+  }
+
+  private async contractWorkloadIngressPolicies(
+    recipe: WorkflowRecipeCRD,
+    ingressSourcesByTarget: Map<string, rb.WorkloadIngressSource[]>
+  ): Promise<void> {
+    const workloads = recipe.spec.workloads ?? []
+    const uiWorkloadId = recipe.spec.ui?.workloadRef
+    for (const workload of workloads) {
+      if (workload.transport) continue
+      if (uiWorkloadId && workload.id === uiWorkloadId) continue
+      const namespace = this.resolveWorkloadNamespace(workload, uiWorkloadId)
+      const name = rb.workloadIngressPolicyName(recipe.metadata.name, workload.id)
+      const existing = await this.readNetworkPolicyOrNull(name, namespace)
+      if (!existing) continue
+      const desired = rb.buildWorkloadIngressNetworkPolicy(
+        workload,
+        recipe,
+        namespace,
+        ingressSourcesByTarget.get(workload.id) ?? []
+      )
+      await this.applyNetworkPolicyContraction({
+        existing,
+        desired: subtractiveNetworkPolicy(existing, desired),
+        namespace,
+        recipeName: recipe.metadata.name,
+      })
     }
   }
 
@@ -4427,80 +6192,45 @@ export class WorkflowRecipeReconciler {
    * silent authorization drift, so any unresolved or blocked hostname fails
    * the reconcile before policy apply.
    */
-  private async reconcileWorkloadEgressPolicies(recipe: WorkflowRecipeCRD): Promise<void> {
+  private async reconcileWorkloadEgressPolicies(
+    recipe: WorkflowRecipeCRD,
+    preparation: WorkloadEgressContractionPlan
+  ): Promise<void> {
     const workloads = recipe.spec.workloads ?? []
     if (workloads.length === 0) return
     const uiWorkloadId = recipe.spec.ui?.workloadRef
+    const { plans, ingressSourcesByTarget } = preparation
 
-    // Aggregate ingress sources keyed by target workload id. Filled as we
-    // walk each source workload's cluster-local bindings.
-    const ingressSourcesByTarget = new Map<string, rb.WorkloadIngressSource[]>()
-
-    for (const w of workloads) {
-      // Skip MCP + UI workloads — covered by other code paths.
-      if (w.transport) continue
-      if (uiWorkloadId && w.id === uiWorkloadId) continue
-      const wlNs = this.resolveWorkloadNamespace(w, uiWorkloadId)
-      const bindings = w.egressBindings ?? []
-      if (bindings.length === 0) {
-        // Reap any policy left over from a previous reconcile that DID
-        // have bindings — keeps the policy set in lockstep with the spec.
-        await this.deleteWorkloadEgressIfExists(recipe.metadata.name, w.id, wlNs)
-        continue
+    // Phase 2: resolve and add/freeze only the identities that survived phase 1.
+    for (const plan of plans) {
+      const { workload: w, namespace: wlNs, policyName: wlPolicyName, externalDeclared } = plan
+      let resolution: Awaited<ReturnType<typeof resolveExternalEgress>>
+      try {
+        resolution = await resolveExternalEgress(externalDeclared, this.fqdnLookup)
+      } catch (error: unknown) {
+        await this.contractOneWorkloadEgressPolicy(recipe, w, wlNs, externalDeclared)
+        throw error
       }
-
-      // Split into cluster-local sibling targets vs external FQDNs.
-      const externalDeclared: { fqdn: string; port: number }[] = []
-      for (const b of bindings) {
-        if (!b.dns || b.port == null) continue
-        const port = b.port
-        const resolved = rb.resolveClusterLocalBinding(b.dns, recipe, wlNs)
-        if (resolved && resolved.kind === 'cluster-local') {
-          const sources = ingressSourcesByTarget.get(resolved.workloadId) ?? []
-          sources.push({
-            fromWorkloadId: w.id,
-            fromNamespace: wlNs,
-            port,
-            protocol: (b.protocol ?? 'TCP') as 'TCP' | 'UDP',
-          })
-          ingressSourcesByTarget.set(resolved.workloadId, sources)
-        } else if (!resolved) {
-          // null = treat as external FQDN
-          externalDeclared.push({ fqdn: b.dns, port })
-        }
-        // resolved.kind === 'mismatch' is unreachable here — validation
-        // ran upstream and would have thrown.
-      }
-
-      const { resolved: resolvedExternal, failures } = await resolveExternalEgress(
-        externalDeclared.map(e => ({ fqdn: e.fqdn, port: e.port })),
-        this.fqdnLookup
+      let existingWlPolicy = await this.contractOneWorkloadEgressPolicy(
+        recipe,
+        w,
+        wlNs,
+        externalDeclared
       )
+      const { resolved: resolvedExternal, failures } = resolution
       this.recordExternalEgressTtl(resolvedExternal)
 
-      // Permanent failures never author a partial policy — fail as before.
       const permanentFailures = failures.filter(f => !f.retryable)
-      if (permanentFailures.length > 0) {
-        throw egressResolutionError(
-          `WorkflowRecipe "${recipe.metadata.name}" workload "${w.id}" egress resolution failed`,
-          permanentFailures
-        )
-      }
+      let blockingFailures = permanentFailures
 
       let effectiveExternal: rb.ResolvedExternalEgressInput[] = resolvedExternal
       let wlStateAnnotations: Record<string, string> | undefined
-      let existingWlPolicy: k8s.V1NetworkPolicy | null = null
       let wlEgressRenewalDue = false
       let wlEgressStateChanged = false // H-E: catch fqdn-attribution-only changes
-      const wlPolicyName = rb.workloadEgressPolicyName(recipe.metadata.name, w.id)
-      // R1-M2: read the live policy for ALL cases so an internal-only (cluster-
-      // local) workload egress policy hits the no-op gate instead of churning
-      // every reconcile; for external egress it also seeds rehydration (H5).
-      existingWlPolicy = await this.readNetworkPolicyOrNull(wlPolicyName, wlNs)
       if (externalDeclared.length > 0) {
         // issue #299: accumulate the sliding-window egress set (rehydrate H5).
         const acc = accumulateExternalEgress({
-          externals: externalDeclared.map(e => ({ fqdn: e.fqdn, port: e.port })),
+          externals: externalDeclared,
           resolveResult: { resolved: resolvedExternal, failures },
           previousAnnotations: existingWlPolicy?.metadata?.annotations,
           now: Date.now(),
@@ -4511,10 +6241,7 @@ export class WorkflowRecipeReconciler {
         })
         // Bootstrap fail-closed: transient failure with nothing to freeze.
         if (acc.entries.length === 0 && failures.length > 0) {
-          throw egressResolutionError(
-            `WorkflowRecipe "${recipe.metadata.name}" workload "${w.id}" egress resolution failed`,
-            failures
-          )
+          blockingFailures = failures
         }
         this.warnEgressAccumulator(wlPolicyName, acc)
         // Defense-in-depth (audit M3): re-validate rehydrated IPs vs blocked ranges.
@@ -4538,8 +6265,30 @@ export class WorkflowRecipeReconciler {
         effectiveExternal,
         wlStateAnnotations
       )
+      if (blockingFailures.length > 0) {
+        if (existingWlPolicy) {
+          await this.applyNetworkPolicyContraction({
+            existing: existingWlPolicy,
+            desired: subtractiveNetworkPolicy(existingWlPolicy, policy),
+            namespace: wlNs,
+            recipeName: recipe.metadata.name,
+          })
+        }
+        throw egressResolutionError(
+          `WorkflowRecipe "${recipe.metadata.name}" workload "${w.id}" egress resolution failed`,
+          blockingFailures
+        )
+      }
       if (!policy) {
-        await this.deleteWorkloadEgressIfExists(recipe.metadata.name, w.id, wlNs)
+        if (existingWlPolicy) {
+          await this.applyNetworkPolicyContraction({
+            existing: existingWlPolicy,
+            desired: null,
+            namespace: wlNs,
+            recipeName: recipe.metadata.name,
+          })
+          existingWlPolicy = null
+        }
         continue
       }
       // issue #299: NO-OP when the accumulated set and rules are already live —
@@ -4549,12 +6298,25 @@ export class WorkflowRecipeReconciler {
         !wlEgressRenewalDue &&
         !wlEgressStateChanged
       ) {
-        console.log(
-          `[WR-Reconciler] NetworkPolicy "${wlPolicyName}" in ${wlNs} egress set unchanged — no-op`
+        createLogger('wrc', recipe.metadata.name).info(
+          'network policy egress set unchanged; skipping live apply',
+          { policy: wlPolicyName, namespace: wlNs, family: 'workload-egress' }
         )
         continue
       }
-      await this.applyNetworkPolicy(policy, wlNs)
+      await this.applyNetworkPolicy(policy, wlNs, {
+        family: 'workload-egress',
+        recipeName: recipe.metadata.name,
+        existing: existingWlPolicy,
+      })
+      // #299: the policy has landed — record the set it actually enforces.
+      this.logResolvedEgressSet(
+        recipe.metadata.name,
+        wlPolicyName,
+        externalDeclared.map(e => e.fqdn),
+        effectiveExternal,
+        wlEgressStateChanged
+      )
     }
 
     // Now ingress side: for each target workload that any sibling pointed
@@ -4573,7 +6335,10 @@ export class WorkflowRecipeReconciler {
         await this.deleteWorkloadIngressIfExists(recipe.metadata.name, w.id, wlNs)
         continue
       }
-      await this.applyNetworkPolicy(policy, wlNs)
+      await this.applyNetworkPolicy(policy, wlNs, {
+        family: 'workload-ingress',
+        recipeName: recipe.metadata.name,
+      })
     }
   }
 
@@ -4613,8 +6378,225 @@ export class WorkflowRecipeReconciler {
       return await this.networkingApi.readNamespacedNetworkPolicy({ name, namespace })
     } catch (error: unknown) {
       if (getErrorCode(error) === 404) return null
+      if (isRetryableInfraError(error)) {
+        const safe = this.safeInfrastructureErrorFields(error)
+        throw new NetworkPolicyInfraError(
+          `NetworkPolicy "${name}" in ${namespace} read temporarily unavailable (${safe.errorCode ?? safe.errorName})`,
+          error,
+          safe.errorCode
+        )
+      }
       throw error
     }
+  }
+
+  private assertRecipeNetworkPolicyOwnership(
+    existing: k8s.V1NetworkPolicy,
+    recipeName: string,
+    policyName: string,
+    namespace: string
+  ): void {
+    const labels = existing.metadata?.labels ?? {}
+    if (
+      labels['clerum.io/managed-by'] !== 'workflow-recipes' ||
+      labels['clerum.io/recipe'] !== recipeName
+    ) {
+      throw new NetworkPolicyOwnershipConflictError(
+        `Refusing to mutate NetworkPolicy "${policyName}" in ${namespace}: existing policy is not owned by WorkflowRecipe "${recipeName}"`
+      )
+    }
+  }
+
+  private assertMutableRecipeNetworkPolicy(
+    snapshot: k8s.V1NetworkPolicy,
+    recipeName: string,
+    policyName: string,
+    namespace: string
+  ): void {
+    // Recipe-scoped policies are label-owned, not garbage-collection owned.
+    // Check every freshly read snapshot, including final apply after DNS.
+    if (snapshot.metadata?.deletionTimestamp) {
+      throw new RetryableReconcileError(
+        `NetworkPolicy "${policyName}" in ${namespace} is terminating; retrying after deletion`
+      )
+    }
+    this.assertRecipeNetworkPolicyOwnership(snapshot, recipeName, policyName, namespace)
+    const ownership = classifyOwnerlessNetworkPolicyOwnership(snapshot)
+    if (ownership.kind === 'conflict') {
+      throw new NetworkPolicyOwnershipConflictError(
+        `Refusing to mutate NetworkPolicy "${policyName}" in ${namespace}: ${ownership.reason}`
+      )
+    }
+  }
+
+  /**
+   * Apply a strictly subtractive pre-DNS transition against the exact snapshot
+   * that was read. This path never creates a policy and therefore cannot add an
+   * authorization before DNS succeeds. ResourceVersion/UID fencing makes a
+   * concurrent replacement fail loud instead of mutating a newer object.
+   */
+  private async applyNetworkPolicyContraction(input: {
+    existing: k8s.V1NetworkPolicy
+    desired: k8s.V1NetworkPolicy | null
+    namespace: string
+    recipeName: string
+  }): Promise<k8s.V1NetworkPolicy | null> {
+    const { existing, desired, namespace, recipeName } = input
+    const policyName = existing.metadata?.name
+    const resourceVersion = existing.metadata?.resourceVersion
+    if (!policyName || !resourceVersion) {
+      throw new Error('NetworkPolicy contraction requires policy name and resourceVersion')
+    }
+    this.assertMutableRecipeNetworkPolicy(existing, recipeName, policyName, namespace)
+
+    if (desired === null) {
+      const uid = existing.metadata?.uid
+      if (!uid) throw new Error('NetworkPolicy contraction delete requires policy uid')
+      try {
+        await this.networkingApi.deleteNamespacedNetworkPolicy({
+          name: policyName,
+          namespace,
+          body: { preconditions: { uid, resourceVersion } },
+        })
+      } catch (error: unknown) {
+        if (getErrorCode(error) !== 404) {
+          throwNetworkPolicyMutationError(error, policyName, namespace)
+        }
+      }
+      createLogger('wrc', recipeName).info('contracted recipe network policy', {
+        policy: policyName,
+        namespace,
+        action: 'delete',
+      })
+      return null
+    }
+
+    if (!contractionWriteNeeded(existing, desired)) return existing
+    const replacement = buildNetworkPolicyReplacement(desired, existing)
+    try {
+      await this.networkingApi.replaceNamespacedNetworkPolicy({
+        name: policyName,
+        namespace,
+        body: replacement,
+      })
+    } catch (error: unknown) {
+      throwNetworkPolicyMutationError(error, policyName, namespace)
+    }
+    let live: k8s.V1NetworkPolicy
+    try {
+      live = await this.networkingApi.readNamespacedNetworkPolicy({
+        name: policyName,
+        namespace,
+      })
+    } catch (error: unknown) {
+      if (getErrorCode(error) === 404) return null
+      throw error
+    }
+    this.assertMutableRecipeNetworkPolicy(live, recipeName, policyName, namespace)
+    const liveUid = live.metadata?.uid
+    const liveResourceVersion = live.metadata?.resourceVersion
+    if (
+      live.metadata?.name !== policyName ||
+      live.metadata?.namespace !== namespace ||
+      !liveUid ||
+      !liveResourceVersion
+    ) {
+      throw new NetworkPolicyOwnershipConflictError(
+        `NetworkPolicy "${policyName}" in ${namespace} has incomplete or inconsistent identity after contraction`
+      )
+    }
+    if (existing.metadata?.uid && liveUid !== existing.metadata.uid) {
+      throw new NetworkPolicyReplanRequiredError(
+        `NetworkPolicy "${policyName}" in ${namespace} changed identity during contraction`
+      )
+    }
+    const provenLive = subtractiveNetworkPolicy(live, desired)
+    if (!provenLive || contractionWriteNeeded(live, provenLive)) {
+      // The apiserver read-back is broader or carries provenance that does not
+      // match its enforced rules. Do not let phase 2 treat the request body as
+      // reality; revoke this exact owned identity and force a clean re-plan.
+      try {
+        await this.networkingApi.deleteNamespacedNetworkPolicy({
+          name: policyName,
+          namespace,
+          body: { preconditions: { uid: liveUid, resourceVersion: liveResourceVersion } },
+        })
+      } catch (error: unknown) {
+        if (getErrorCode(error) !== 404)
+          throwNetworkPolicyMutationError(error, policyName, namespace)
+      }
+      throw new NetworkPolicyOwnershipConflictError(
+        `NetworkPolicy "${policyName}" in ${namespace} did not read back as the requested contraction`
+      )
+    }
+    createLogger('wrc', recipeName).info('contracted recipe network policy', {
+      policy: policyName,
+      namespace,
+      action: 'replace',
+    })
+    return live
+  }
+
+  /**
+   * `liveExists` says whether the caller's read this pass found the policy.
+   * When it did, the create probe is skipped and the replace runs directly; the
+   * replace still re-reads and fences on that fresh resourceVersion, because a
+   * contraction earlier in the same pass may have written the policy after the
+   * caller's snapshot.
+   */
+  private async applyOwnedRecipeNetworkPolicy(
+    policy: k8s.V1NetworkPolicy,
+    namespace: string,
+    recipeName: string,
+    liveExists: boolean
+  ): Promise<void> {
+    const policyName = policy.metadata?.name
+    if (!policyName) throw new Error('Recipe NetworkPolicy requires a name')
+    const label = `NetworkPolicy "${policyName}" in ${namespace}`
+    const replaceLive = async () => {
+      let live: k8s.V1NetworkPolicy
+      try {
+        live = await this.networkingApi.readNamespacedNetworkPolicy({
+          name: policyName,
+          namespace,
+        })
+      } catch (error: unknown) {
+        if (getErrorCode(error) === 404) {
+          throw new NetworkPolicyReplanRequiredError(
+            `NetworkPolicy "${policyName}" in ${namespace} disappeared before replace; a fresh reconciliation is required`,
+            { cause: error }
+          )
+        }
+        throw error
+      }
+      this.assertMutableRecipeNetworkPolicy(live, recipeName, policyName, namespace)
+      if (!live.metadata?.resourceVersion) {
+        throw new NetworkPolicyOwnershipConflictError(
+          `Refusing to replace NetworkPolicy "${policyName}" in ${namespace}: live resourceVersion is missing`
+        )
+      }
+      const replacement = buildNetworkPolicyReplacement(policy, live)
+      try {
+        return await this.networkingApi.replaceNamespacedNetworkPolicy({
+          name: policyName,
+          namespace,
+          body: replacement,
+        })
+      } catch (error: unknown) {
+        // This PUT is fenced by the freshly checked owner/resourceVersion.
+        // Losing that snapshot is unfinished convergence, not bad user intent.
+        throwNetworkPolicyMutationError(error, policyName, namespace)
+      }
+    }
+    if (liveExists) {
+      await this.replaceResource(replaceLive, label)
+      return
+    }
+    await this.createOrReplace(
+      () => this.networkingApi.createNamespacedNetworkPolicy({ namespace, body: policy }),
+      replaceLive,
+      label
+    )
   }
 
   /**
@@ -4654,6 +6636,7 @@ export class WorkflowRecipeReconciler {
     desired: k8s.V1NetworkPolicy
   ): boolean {
     if (!existing) return true
+    if (!networkPolicyMetadataMatchesDesired(desired, existing)) return true
     // Decide the write off the ENFORCED rules (the ipBlock set + ports), NOT the
     // raw state annotation: serializeState embeds expiresAt/lastObservedAt, which
     // renew on every OK tick, so comparing the annotation string would rewrite
@@ -4682,44 +6665,289 @@ export class WorkflowRecipeReconciler {
    */
   private warnEgressAccumulator(policyName: string, acc: AccumulateOutput): void {
     if (acc.frozenFqdns.length > 0) {
-      console.warn(
-        `[WR-Reconciler] ${policyName}: egress set FROZEN (fail-static) for ${acc.frozenFqdns.join(
-          ', '
-        )} — DNS resolution is transiently failing; serving last-known IPs, not pruning.`
+      createLogger('wrc', 'workflow-recipes').warn(
+        'External egress frozen during transient DNS failure; serving last accepted IPs',
+        { policyName, value2: acc.frozenFqdns.join(', ') }
       )
     }
     if (acc.overCap) {
-      console.warn(
-        `[WR-Reconciler] ${policyName}: egress set hit the maxEntries cap — evicted ${acc.evicted.length} least-recently-observed entr${
-          acc.evicted.length === 1 ? 'y' : 'ies'
-        } (never rejecting the policy).`
+      createLogger('wrc', 'workflow-recipes').warn(
+        'External egress exceeded maxEntries; evicted least-recently-observed entries',
+        { policyName, length: acc.evicted.length, value3: acc.evicted.length === 1 ? 'y' : 'ies' }
       )
     }
   }
 
-  private async applyNetworkPolicy(policy: k8s.V1NetworkPolicy, namespace: string): Promise<void> {
-    const policyName = policy.metadata!.name!
-    await this.createOrReplace(
-      () =>
-        this.networkingApi.createNamespacedNetworkPolicy({
-          namespace,
-          body: policy,
-        }),
-      async () => {
-        const existing = await this.networkingApi.readNamespacedNetworkPolicy({
-          name: policyName,
-          namespace,
-        })
-        this.assertInternalDependencyPolicyOwnership(policy, existing, namespace)
-        policy.metadata!.resourceVersion = existing.metadata?.resourceVersion
-        return this.networkingApi.replaceNamespacedNetworkPolicy({
-          name: policyName,
-          namespace,
-          body: policy,
-        })
-      },
-      `NetworkPolicy "${policyName}" in ${namespace}`
+  /**
+   * Record the external egress set that was just written — one entry per
+   * declared FQDN — so the WRC lane leaves a reconstructable history (#299).
+   *
+   * WHY THIS EXISTS. HCC emits `[NetPol] Resolved <fqdn> → [cidrs]` per DNS
+   * binding (`host-context-controller/src/networkPolicyReconciler.ts`), so its
+   * lane can be replayed from retained logs: which addresses a host actually
+   * used over weeks, whether that universe is closed, whether it drifts. WRC has
+   * had its own resolution path since the SAME initial commit (`fqdnResolver.ts`)
+   * and simply never got the equivalent record; #299 later added the sliding
+   * window on top of it. The asymmetry is an omission, not a consequence of
+   * arriving later — and `wl-egress-*`/`ui-egress-*` is the lane where the hosts
+   * whose DNS round outruns their retention sit, so the half of the fleet that
+   * most needs the history is the half that had none.
+   *
+   * PER FQDN, NOT PER POLICY. `egress.external[]` is a list, so one policy
+   * routinely covers several hosts. Flattening their IPs into a single union
+   * cannot answer which host used which address — the only question the history
+   * exists for. Keyed by `source.fqdn`, this matches HCC's shape.
+   *
+   * AFTER THE WRITE, ON THE ENFORCED SET. Called once the policy has landed, and
+   * given the post-M3 (`isBlockedExternalIPv4`) filtered set that was actually
+   * rendered — not the accumulator's raw entries, which can still carry a
+   * rehydrated blocked address the policy then drops. A record that disagrees
+   * with the policy is worse than no record: it would attest to an allowance
+   * that never existed.
+   *
+   * ON CHANGE ONLY. `changed` is `acc.changed` — true iff the
+   * (fqdn,ip,port,protocol) set differs from the persisted state, so a
+   * timestamp-only refresh stays silent. It is ONE of the three terms the H4
+   * write gate keys on, so every entry here corresponds to a write that landed;
+   * the converse does not hold — a renewal (M1) or an annotation migration
+   * writes without emitting one.
+   *
+   * A DECLARED FQDN THAT RESOLVED TO NOTHING STILL EMITS, with `cidrs: []`. A
+   * set collapsing to empty is the most consequential event in the series and
+   * must not be indistinguishable from "nothing happened".
+   *
+   * WHAT THE RECORD DOES NOT CARRY. `cidrs` and `ports` are two independent
+   * deduped projections, not pairs: a host on `(A,443)` and `(B,8443)` renders
+   * `cidrs:[A,B] ports:[443,8443]`, which reads the same as both addresses on
+   * both ports. The record is an ADDRESS history — that is what it is for — so
+   * it matches the enforced policy on each projection, not on their pairing.
+   */
+  private logResolvedEgressSet(
+    recipeName: string,
+    policyName: string,
+    declaredFqdns: string[],
+    resolved: rb.ResolvedExternalEgressInput[],
+    changed: boolean
+  ): void {
+    if (!changed) return
+    const log = createLogger('wrc', recipeName)
+    for (const fqdn of [...new Set(declaredFqdns)].sort()) {
+      const forHost = resolved.filter(r => r.source.fqdn === fqdn)
+      log.info('resolved external egress set', {
+        policy: policyName,
+        fqdn,
+        // Sorted by ADDRESS so an unchanged set renders byte-identically and a
+        // real change is visible as a diff. Ports are carried separately because
+        // `changed` is defined over (fqdn,ip,port,protocol): a port-only change
+        // must not render an identical entry.
+        cidrs: [...new Set(forHost.map(r => r.cidr))].sort(compareCidrByAddress),
+        ports: [...new Set(forHost.map(r => r.port))].sort((a, b) => a - b),
+      })
+    }
+  }
+
+  /**
+   * Reconcile one WRC-authored NetworkPolicy from the live object, not from the
+   * legacy spec-hash seal. NetworkPolicy is an enforcement resource: a stored
+   * annotation can describe what WRC wrote previously while the live spec or
+   * lifecycle ownership has since drifted. One validated live snapshot therefore
+   * owns both the no-op decision and the resourceVersion used by a replace.
+   */
+  private async applyNetworkPolicy(
+    policy: k8s.V1NetworkPolicy,
+    namespace: string,
+    options: NetworkPolicyApplyOptions
+  ): Promise<void> {
+    const desired = structuredClone(policy)
+    const policyName = desired.metadata?.name
+    if (!policyName) throw new Error('Cannot apply a NetworkPolicy without metadata.name')
+    desired.metadata = desired.metadata ?? {}
+    desired.metadata.namespace = desired.metadata.namespace ?? namespace
+    this.assertDesiredNetworkPolicyOwner(desired, options.family, namespace)
+
+    const recipeName =
+      desired.metadata?.labels?.['clerum.io/recipe'] ??
+      desired.metadata?.labels?.['clerum.io/recipe-name'] ??
+      policyName
+    const log = createLogger('wrc', recipeName)
+    const fields = { policy: policyName, namespace, family: options.family }
+    const hasSuppliedExisting = Object.prototype.hasOwnProperty.call(options, 'existing')
+    let readResult: NetworkPolicyReadResult = hasSuppliedExisting
+      ? { existing: options.existing ?? null, recoveredFromReadFailure: false }
+      : await this.readNetworkPolicyForApply(policyName, namespace, log, fields)
+    let existing = readResult.existing
+
+    if (!existing) {
+      try {
+        await this.networkingApi.createNamespacedNetworkPolicy({ namespace, body: desired })
+        log.info('network policy created', fields)
+        return
+      } catch (error: unknown) {
+        if (getErrorCode(error) !== 409) {
+          log.error('network policy create failed', {
+            ...fields,
+            ...this.safeInfrastructureErrorFields(error),
+          })
+          if (isRetryableInfraError(error)) {
+            const safe = this.safeInfrastructureErrorFields(error)
+            throw new NetworkPolicyInfraError(
+              `NetworkPolicy "${policyName}" in ${namespace} create temporarily unavailable (${safe.errorCode ?? safe.errorName})`,
+              error,
+              safe.errorCode
+            )
+          }
+          throw error
+        }
+        // A real create race is exceptional in the read-first path. Re-read once
+        // and evaluate the winner from scratch; never blind-replace after 409.
+        readResult = await this.readNetworkPolicyForApply(policyName, namespace, log, fields)
+        existing = readResult.existing
+        if (!existing) {
+          throw new RetryableReconcileError(
+            `NetworkPolicy "${policyName}" in ${namespace} still absent after create conflict`,
+            { cause: error }
+          )
+        }
+      }
+    }
+
+    // Deletion wins over ownership: a terminating object cannot be adopted or
+    // safely classified from partial labels. Wait for 404, then recreate from the
+    // current desired state.
+    if (existing.metadata?.deletionTimestamp) {
+      throw new RetryableReconcileError(
+        `NetworkPolicy "${policyName}" in ${namespace} is terminating; retrying after deletion`
+      )
+    }
+
+    // Domain invariants run outside the read catch. A confirmed veto propagates
+    // immediately and can never be replaced by a second transport error.
+    if (options.recipeName) {
+      this.assertRecipeNetworkPolicyOwnership(existing, options.recipeName, policyName, namespace)
+    }
+    this.assertInternalDependencyPolicyOwnership(desired, existing, namespace)
+    const decision = decideNetworkPolicyConvergence(options.family, desired, existing)
+    if (decision.action === 'conflict') {
+      throw new NetworkPolicyOwnershipConflictError(
+        `Refusing to replace NetworkPolicy "${policyName}" in ${namespace}: ${decision.reason}`
+      )
+    }
+    if (decision.action === 'retry') {
+      // The early deletion guard currently handles this before ownership checks.
+      // Keep the pure decision's retry outcome fail-closed at this consumer too.
+      throw new RetryableReconcileError(
+        `NetworkPolicy "${policyName}" in ${namespace} is terminating; retrying after deletion`
+      )
+    }
+    if (decision.action === 'unchanged' && !readResult.recoveredFromReadFailure) {
+      log.info('network policy unchanged; skipping update', fields)
+      return
+    }
+
+    const resourceVersion = existing.metadata?.resourceVersion
+    if (!resourceVersion) {
+      throw new RetryableReconcileError(
+        `NetworkPolicy "${policyName}" in ${namespace} has no resourceVersion`
+      )
+    }
+    const replacement = buildNetworkPolicyReplacement(desired, existing)
+    try {
+      await this.networkingApi.replaceNamespacedNetworkPolicy({
+        name: policyName,
+        namespace,
+        body: replacement,
+      })
+      log.info('network policy replaced', {
+        ...fields,
+        reason: decision.action === 'unchanged' ? 'read-recovery' : decision.reason,
+      })
+    } catch (error: unknown) {
+      log.error('network policy replace failed', {
+        ...fields,
+        ...this.safeInfrastructureErrorFields(error),
+      })
+      const errorCode = getErrorCode(error)
+      if (errorCode === 404 || errorCode === 409) {
+        throw new RetryableReconcileError(
+          `NetworkPolicy "${policyName}" in ${namespace} ${errorCode === 404 ? 'disappeared' : 'changed'} during replace`,
+          { cause: error }
+        )
+      }
+      if (isRetryableInfraError(error)) {
+        const safe = this.safeInfrastructureErrorFields(error)
+        throw new NetworkPolicyInfraError(
+          `NetworkPolicy "${policyName}" in ${namespace} replace temporarily unavailable (${safe.errorCode ?? safe.errorName})`,
+          error,
+          safe.errorCode
+        )
+      }
+      throw error
+    }
+  }
+
+  private assertDesiredNetworkPolicyOwner(
+    desired: k8s.V1NetworkPolicy,
+    family: NetworkPolicyFamily,
+    namespace: string
+  ): void {
+    const controllerOwners = (desired.metadata?.ownerReferences ?? []).filter(
+      owner => owner.controller === true
     )
+    const invalidControllerOwner =
+      controllerOwners.length > 1 || controllerOwners.some(owner => !owner.uid)
+    const gatewayOwnerMissing = family === 'webhook-gateway' && controllerOwners.length !== 1
+    if (invalidControllerOwner || gatewayOwnerMissing) {
+      throw new NetworkPolicyOwnershipConflictError(
+        `Refusing to apply NetworkPolicy "${desired.metadata?.name ?? '<unknown>'}" in ${namespace}: desired controller owner is incomplete`
+      )
+    }
+  }
+
+  private async readNetworkPolicyForApply(
+    name: string,
+    namespace: string,
+    log: ReturnType<typeof createLogger>,
+    fields: { policy: string; namespace: string; family: NetworkPolicyFamily }
+  ): Promise<NetworkPolicyReadResult> {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        return {
+          existing: await this.readNetworkPolicyOrNull(name, namespace),
+          recoveredFromReadFailure: attempt > 1,
+        }
+      } catch (error: unknown) {
+        if (attempt === 2) {
+          throw error
+        }
+        log.warn('network policy read unavailable; retrying once', {
+          ...fields,
+          ...this.safeInfrastructureErrorFields(error),
+        })
+      }
+    }
+    return { existing: null, recoveredFromReadFailure: false }
+  }
+
+  private safeInfrastructureErrorFields(error: unknown): {
+    errorName: string
+    errorCode?: string | number
+    retryable: boolean
+  } {
+    const candidateCode = (error as { code?: unknown } | null)?.code
+    const candidateName = error instanceof Error ? error.name : 'UnknownError'
+    const errorCode =
+      typeof candidateCode === 'number'
+        ? candidateCode
+        : typeof candidateCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(candidateCode)
+          ? candidateCode
+          : getErrorCode(error)
+    return {
+      errorName: /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(candidateName)
+        ? candidateName
+        : 'UnknownError',
+      ...(errorCode === undefined ? {} : { errorCode }),
+      retryable: isRetryableInfraError(error),
+    }
   }
 
   private coordinatorGfsNetworkPolicy(recipe: WorkflowRecipeCRD): k8s.V1NetworkPolicy {
@@ -4786,30 +7014,71 @@ export class WorkflowRecipeReconciler {
     const namespace = this.config.sandboxNamespace
     const policy = this.coordinatorGfsNetworkPolicy(recipe)
     const name = policy.metadata!.name!
+    const label = `NetworkPolicy "${name}" in ${namespace}`
+    const matchesDesired = (existing: k8s.V1NetworkPolicy): boolean => {
+      const desiredLabels = policy.metadata?.labels ?? {}
+      const existingLabels = existing.metadata?.labels ?? {}
+      const labelsMatch = Object.entries(desiredLabels).every(
+        ([key, value]) => existingLabels[key] === value
+      )
+      // client-node rebuilds a read object in its own key order, so the spec
+      // comparison must not depend on key order. Comparing the whole spec is
+      // safe only while the builder sets every field the apiserver defaults
+      // (`policyTypes`, `ports[].protocol`); otherwise every pass would PUT.
+      // networkPolicyFactory.gfs.test.ts pins the builder's full spec.
+      return labelsMatch && this.equalComparable(existing.spec, policy.spec)
+    }
+    const replaceWith = (existing: k8s.V1NetworkPolicy) => {
+      policy.metadata!.resourceVersion = existing.metadata?.resourceVersion
+      return this.networkingApi.replaceNamespacedNetworkPolicy({
+        name,
+        namespace,
+        body: policy,
+      })
+    }
+
+    // Read first so a converged policy costs one GET instead of a POST that
+    // the apiserver rejects with 409. Only a 404 falls through to the create
+    // path; any other read failure propagates.
+    let existing: k8s.V1NetworkPolicy | null
+    try {
+      existing = await this.networkingApi.readNamespacedNetworkPolicy({ name, namespace })
+    } catch (error: unknown) {
+      if (getErrorCode(error) !== 404) throw error
+      existing = null
+    }
+    if (existing) {
+      this.assertCoordinatorGfsNetworkPolicyOwnership(existing, recipe.metadata.name, namespace)
+      if (matchesDesired(existing)) {
+        createLogger('wrc', recipe.metadata.name).info(
+          'NetworkPolicy matches desired state; skipping update',
+          { label }
+        )
+        return
+      }
+      const live = existing
+      await this.replaceResource(() => replaceWith(live), label)
+      return
+    }
+
     await this.createOrReplace(
       () => this.networkingApi.createNamespacedNetworkPolicy({ namespace, body: policy }),
       async () => {
-        const existing = await this.networkingApi.readNamespacedNetworkPolicy({
+        const raced = await this.networkingApi.readNamespacedNetworkPolicy({
           name,
           namespace,
         })
-        this.assertCoordinatorGfsNetworkPolicyOwnership(existing, recipe.metadata.name, namespace)
-        const desiredLabels = policy.metadata?.labels ?? {}
-        const existingLabels = existing.metadata?.labels ?? {}
-        const labelsMatch = Object.entries(desiredLabels).every(
-          ([key, value]) => existingLabels[key] === value
-        )
-        if (labelsMatch && JSON.stringify(existing.spec) === JSON.stringify(policy.spec)) {
-          return existing
+        this.assertCoordinatorGfsNetworkPolicyOwnership(raced, recipe.metadata.name, namespace)
+        if (matchesDesired(raced)) {
+          createLogger('wrc', recipe.metadata.name).info(
+            'NetworkPolicy matches desired state; skipping update',
+            { label }
+          )
+          return NO_WRITE
         }
-        policy.metadata!.resourceVersion = existing.metadata?.resourceVersion
-        return this.networkingApi.replaceNamespacedNetworkPolicy({
-          name,
-          namespace,
-          body: policy,
-        })
+        return replaceWith(raced)
       },
-      `NetworkPolicy "${name}" in ${namespace}`
+      label
     )
   }
 
@@ -4871,10 +7140,14 @@ export class WorkflowRecipeReconciler {
     namespace: string
   ): Promise<void> {
     const name = rb.workloadEgressPolicyName(recipeName, workloadId)
-    await this.safeDelete(
-      () => this.networkingApi.deleteNamespacedNetworkPolicy({ name, namespace }),
-      `NetworkPolicy "${name}" in ${namespace}`
-    )
+    const existing = await this.readNetworkPolicyOrNull(name, namespace)
+    if (!existing) return
+    await this.applyNetworkPolicyContraction({
+      existing,
+      desired: null,
+      namespace,
+      recipeName,
+    })
   }
 
   private async deleteWorkloadIngressIfExists(
@@ -4883,10 +7156,14 @@ export class WorkflowRecipeReconciler {
     namespace: string
   ): Promise<void> {
     const name = rb.workloadIngressPolicyName(recipeName, workloadId)
-    await this.safeDelete(
-      () => this.networkingApi.deleteNamespacedNetworkPolicy({ name, namespace }),
-      `NetworkPolicy "${name}" in ${namespace}`
-    )
+    const existing = await this.readNetworkPolicyOrNull(name, namespace)
+    if (!existing) return
+    await this.applyNetworkPolicyContraction({
+      existing,
+      desired: null,
+      namespace,
+      recipeName,
+    })
   }
 
   // ─── Workload Ensure Methods ──────────────────────────────────────
@@ -4991,12 +7268,14 @@ export class WorkflowRecipeReconciler {
         )
         combined = combined ? combineSecretAccess(combined, access) : access
         if (access.state === 'denied') {
-          console.error(
-            `[WR-Reconciler] Refusing to project Secret "${name}" (ns ${secretNs}) into recipe "${recipe.metadata.name}" — not owned or shared; label clerum.io/shared=true or clerum.io/owner-recipe=${recipe.metadata.name}`
+          createLogger('wrc', recipe.metadata.name).error(
+            'Refusing to project a Secret that is neither owned nor shared',
+            { name, secretNs, name3: recipe.metadata.name, name4: recipe.metadata.name }
           )
         } else if (access.state === 'error') {
-          console.warn(
-            `[WR-Reconciler] Secret "${name}" (ns ${secretNs}) ownership could not be verified for recipe "${recipe.metadata.name}" — failing closed and requeuing`
+          createLogger('wrc', recipe.metadata.name).warn(
+            'Secret ownership could not be verified; failing closed and requeueing',
+            { name, secretNs, name3: recipe.metadata.name }
           )
         }
       }
@@ -5080,8 +7359,12 @@ export class WorkflowRecipeReconciler {
    * coordinator's 409-free window. That left a revocation hole: a Secret
    * re-labeled foreign mid-run was never torn down, because the SecretWatcher
    * fan-out routes through that same short-circuited reconcile. This helper runs
-   * ONLY the ownership gate + targeted teardown of denied workloads — it does NOT
-   * redeploy workloads or touch the coordinator, so the 409-window is preserved.
+   * ONLY the ownership gate + targeted teardown of denied workloads, so the
+   * 409-window is preserved: it does not touch the coordinator or any workload
+   * that is not denied. A denied StatefulSet is kept rather than deleted; the
+   * teardown re-renders it without the denied refs, and once its revocation is
+   * recorded each pass still applies spec changes to it through the spec-hash
+   * gate, so its Pods can roll mid-run.
    *
    * Calling `readReferencedSecrets` also re-seeds the `SecretReverseIndex`, so
    * watcher coverage survives a WRC restart for in-flight workflow recipes (the
@@ -5094,15 +7377,20 @@ export class WorkflowRecipeReconciler {
    * rather than silently skipping or — worse — reporting `hadDenied` (which would
    * write `EnvSecretOwnershipDenied=True` while the foreign credential is still
    * live because the delete actually failed). `hadDenied` is returned ONLY when
-   * every denied workload was torn down successfully.
+   * every denied workload was torn down successfully. Issue #1349 — when only the
+   * revocation record was not stored, `hadDenied` is returned with
+   * `revocationRecordPending`, so the denial is published and the pass requeues.
    */
-  private async enforceActiveWorkflowSecretOwnership(recipe: WorkflowRecipeCRD): Promise<{
-    conditions: StatusCondition[]
-    hadDenied: boolean
-    needsRequeue: boolean
-    requeueReason?: string
-  }> {
-    const clean = { conditions: [] as StatusCondition[], hadDenied: false, needsRequeue: false }
+  private async enforceActiveWorkflowSecretOwnership(
+    recipe: WorkflowRecipeCRD
+  ): Promise<SteadyOwnershipOutcome> {
+    const clean: SteadyOwnershipOutcome = {
+      conditions: [],
+      hadDenied: false,
+      needsRequeue: false,
+      revocationRecordPending: false,
+      deniedWorkloadIds: new Set(),
+    }
     const hasSecretRefs = (recipe.spec.workloads ?? []).some(
       w => !!w.envSecret?.name || (w.imagePullSecrets ?? []).length > 0
     )
@@ -5115,8 +7403,9 @@ export class WorkflowRecipeReconciler {
       // Read failed — do NOT silently skip (that would leave a foreign Secret
       // projected with a healthy status). Requeue and retry, matching the deploy
       // path's fail-closed contract for an unverifiable Secret.
-      console.warn(
-        `[WR-Reconciler] Issue #637: ownership recheck read failed for "${recipe.metadata.name}" — requeuing: ${String(error)}`
+      createLogger('wrc', recipe.metadata.name).warn(
+        'Secret ownership recheck failed; requeueing',
+        { name: recipe.metadata.name, err: error }
       )
       return { ...clean, needsRequeue: true, requeueReason: 'Secret read failed' }
     }
@@ -5133,96 +7422,234 @@ export class WorkflowRecipeReconciler {
       }
     }
     if (secretOwnership.deniedWorkloadIds.size === 0) {
-      return { conditions: secretOwnership.conditions, hadDenied: false, needsRequeue: false }
+      return { ...clean, conditions: secretOwnership.conditions }
     }
 
     const failedTeardowns: string[] = []
+    // StatefulSets revoked in an earlier pass whose update to the current spec failed.
+    const failedUpdates: string[] = []
+    const revokedEntries: Record<string, string> = {}
     for (const workload of recipe.spec.workloads ?? []) {
       if (!secretOwnership.deniedWorkloadIds.has(workload.id)) continue
-      console.warn(
-        `[WR-Reconciler] Issue #637: revoking steady workflow workload "${workload.id}" of ` +
-          `"${recipe.metadata.name}" — ${
-            secretOwnership.messageByWorkload.get(workload.id) ?? 'foreign Secret ref'
-          }`
-      )
+      const revocation = this.secretRevocationFor(recipe, workload, secretKeys)
+      if (!revocation.alreadyApplied) {
+        createLogger('wrc', recipe.metadata.name).warn(
+          'Revoking steady workflow workload because Secret access was denied',
+          {
+            id: workload.id,
+            name: recipe.metadata.name,
+            value3: secretOwnership.messageByWorkload.get(workload.id) ?? 'foreign Secret ref',
+          }
+        )
+      }
       try {
-        await this.teardownDeniedWorkload(workload, recipe, secretKeys)
+        await this.teardownDeniedWorkload(workload, recipe, secretKeys, revocation)
+        if (!revocation.alreadyApplied && revocation.digest !== undefined) {
+          revokedEntries[workload.id] = revocation.digest
+        }
       } catch (error) {
         // Teardown FAILED (e.g. RBAC 403 / apiserver 5xx). The foreign credential
         // is still live, so we must NOT report the workload as revoked. Requeue so
         // the next pass retries; the EnvSecretOwnershipDenied condition is written
-        // only once teardown actually succeeds.
-        failedTeardowns.push(workload.id)
-        console.error(
-          `[WR-Reconciler] Issue #637: teardown FAILED for denied workload "${workload.id}" of ` +
-            `"${recipe.metadata.name}" — requeuing: ${String(error)}`
+        // only once teardown actually succeeds. When the revocation was recorded in
+        // an earlier pass, the failed step is the update of the kept StatefulSet: the
+        // credential is already gone, and the pass is requeued so the update is
+        // retried.
+        ;(revocation.alreadyApplied ? failedUpdates : failedTeardowns).push(workload.id)
+        createLogger('wrc', recipe.metadata.name).error(
+          revocation.alreadyApplied
+            ? 'Update of a revoked StatefulSet failed; requeueing'
+            : 'Denied workload teardown failed; requeueing',
+          { id: workload.id, name: recipe.metadata.name, err: error }
         )
       }
     }
-    if (failedTeardowns.length > 0) {
+    // Issue #1349 — record the workloads revoked in this pass, also when another
+    // workload's teardown failed, so the next pass does not repeat them.
+    const revocationRecordStored =
+      Object.keys(revokedEntries).length === 0 ||
+      (await this.publishStatusRecord(recipe, { secretOwnershipRevocations: revokedEntries }))
+    if (failedTeardowns.length > 0 || failedUpdates.length > 0) {
       return {
         ...clean,
         needsRequeue: true,
-        requeueReason: `teardown failed for ${failedTeardowns.join(', ')}`,
+        requeueReason: [
+          ...(failedTeardowns.length > 0
+            ? [`teardown failed for ${failedTeardowns.join(', ')}`]
+            : []),
+          ...(failedUpdates.length > 0
+            ? [`update of revoked StatefulSet failed for ${failedUpdates.join(', ')}`]
+            : []),
+        ].join('; '),
       }
     }
-    return { conditions: secretOwnership.conditions, hadDenied: true, needsRequeue: false }
+    return {
+      conditions: secretOwnership.conditions,
+      hadDenied: true,
+      needsRequeue: false,
+      revocationRecordPending: !revocationRecordStored,
+      deniedWorkloadIds: secretOwnership.deniedWorkloadIds,
+    }
   }
 
   /**
    * Issue #637 — run steady-state ownership enforcement at a reconcile
    * short-circuit and convert the outcome into a `ReconcileResult` the caller
    * returns directly, or `null` to let the caller fall through to its normal
-   * (cheap) steady return. Centralizes the requeue/denial result shaping so all
-   * four steady short-circuits (awaiting-trigger, in-progress, active, terminal)
-   * stay fail-closed-consistent.
+   * (cheap) steady return. The result shaping is in `steadyOwnershipResult`: the
+   * awaiting-trigger, in-progress and active short-circuits call this wrapper,
+   * and the terminal block calls the enforcer and that function directly, so
+   * all four stay fail-closed-consistent.
    */
   private async revokeOrRequeueSteadyWorkflow(
     recipe: WorkflowRecipeCRD,
     phase: RecipePhase
   ): Promise<ReconcileResult | null> {
-    const outcome = await this.enforceActiveWorkflowSecretOwnership(recipe)
-    if (outcome.needsRequeue) {
-      // Could not verify or could not tear down — requeue (transient) rather than
-      // report a clean or revoked status. `skipStatusPatch` + `requeueAfterMs`
-      // schedules a deterministic retry without writing a misleading condition.
-      return {
-        phase,
-        message: `EnvSecretOwnershipDenied recheck deferred: ${outcome.requeueReason} — requeuing`,
-        workloadStatuses: [],
-        requeueAfterMs: TRANSIENT_REQUEUE_BASE_MS,
-        skipStatusPatch: true,
-      }
+    return steadyOwnershipResult(await this.enforceActiveWorkflowSecretOwnership(recipe), phase)
+  }
+
+  /**
+   * Issue #1349 — after the terminal pass, record that no workload naming a Secret
+   * is left deployed with it, so the ownership backstop can skip this run child.
+   * Only the terminal block calls this, and only after the enforcer: the record
+   * lives inside `terminalRunTeardown`, which is removed before any re-deploy.
+   * The fact is added with a JSON Patch that the API server applies only while the
+   * stored `completedAt` is the one this pass holds
+   * ({@link publishNoSecretBearingWorkloads}).
+   * Returns false when the write was due and was not stored, so the caller requeues.
+   */
+  private async recordNoSecretBearingWorkloads(
+    recipe: WorkflowRecipeCRD,
+    outcome: SteadyOwnershipOutcome
+  ): Promise<boolean> {
+    if (!recipe.metadata.labels?.[WORKFLOW_RUN_ID_LABEL]?.trim()) return true
+    const completedAt = recipe.status?.terminalRunTeardown?.completedAt
+    if (
+      typeof completedAt !== 'string' ||
+      outcome.needsRequeue ||
+      outcome.revocationRecordPending
+    ) {
+      return true
     }
-    if (outcome.hadDenied) {
-      return {
-        phase,
-        message: 'EnvSecretOwnershipDenied: foreign Secret ref revoked on steady workflow',
-        workloadStatuses: [],
-        secretOwnershipConditions: outcome.conditions,
-      }
+    if (recipe.status?.terminalRunTeardown?.noSecretBearingWorkloads === true) return true
+    const workloads = recipe.spec.workloads ?? []
+    if (!workloads.some(w => !!w.envSecret?.name || (w.imagePullSecrets ?? []).length > 0)) {
+      return true
     }
-    return null
+    if (!noSecretBearingWorkloadsRemain(recipe, outcome.deniedWorkloadIds)) return true
+    return this.publishNoSecretBearingWorkloads(recipe, completedAt)
+  }
+
+  /**
+   * Issue #1349 — add `noSecretBearingWorkloads` to the stored terminal teardown
+   * record, and only to the record this pass saw: a JSON Patch whose `test`
+   * operation requires the stored `completedAt` to be the one in memory. When the
+   * pass ran on an object read before a re-deploy removed the record, or before
+   * a later terminal entry wrote another one, the API server rejects the patch
+   * and nothing is written, so the fact is never stored without its record.
+   *
+   * Returns `true` only when the fact is stored; the in-memory status is updated
+   * only then. A failure is logged here and never thrown, as in
+   * {@link publishStatusRecord}: the caller asks for a requeue.
+   */
+  private async publishNoSecretBearingWorkloads(
+    recipe: WorkflowRecipeCRD,
+    completedAt: string
+  ): Promise<boolean> {
+    try {
+      const stored = (await this.customApi.patchNamespacedCustomObjectStatus(
+        {
+          group: CRD_GROUP,
+          version: CRD_VERSION,
+          namespace: recipe.metadata.namespace,
+          plural: WORKFLOWRECIPE_PLURAL,
+          name: recipe.metadata.name,
+          body: [
+            {
+              op: 'test',
+              path: '/status/terminalRunTeardown/completedAt',
+              value: completedAt,
+            },
+            {
+              op: 'add',
+              path: '/status/terminalRunTeardown/noSecretBearingWorkloads',
+              value: true,
+            },
+          ],
+        },
+        { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/json-patch+json')] }
+      )) as WorkflowRecipeCRD | undefined
+      if (stored?.status?.terminalRunTeardown?.noSecretBearingWorkloads !== true) {
+        throw new StatusRecordPrunedError('terminalRunTeardown.noSecretBearingWorkloads')
+      }
+    } catch (error) {
+      createLogger('wrc', recipe.metadata.name).error(
+        'Run status record was not stored; requeueing',
+        { name: recipe.metadata.name, value2: 'terminalRunTeardown', err: error }
+      )
+      return false
+    }
+    const status = recipe.status as WorkflowRecipeStatus
+    status.terminalRunTeardown = { completedAt, noSecretBearingWorkloads: true }
+    return true
+  }
+
+  /**
+   * Issue #1349 — the revocation gate of one denied workload. An entry is removed
+   * before its workload is rendered with the denied refs again
+   * ({@link clearSecretRevocationsBeforeRender}), so a stored entry means the
+   * workload was torn down for that denial and not rendered with the denied refs
+   * since. A kept StatefulSet is still updated, without those refs, while its
+   * entry stands. A later denial of a re-labeled Secret carries another
+   * resourceVersion, hence another digest.
+   */
+  private secretRevocationFor(
+    recipe: WorkflowRecipeCRD,
+    workload: WorkloadDef,
+    secretKeys: rb.SecretKeysByName
+  ): SecretRevocationGate {
+    const refNames = [
+      ...(workload.envSecret?.name ? [workload.envSecret.name] : []),
+      ...(workload.imagePullSecrets ?? []),
+    ]
+    const digest = deniedSecretRevocationDigest(refNames, secretKeys)
+    return {
+      digest,
+      alreadyApplied:
+        digest !== undefined && recipe.status?.secretOwnershipRevocations?.[workload.id] === digest,
+    }
   }
 
   /**
    * Fail-closed teardown of a workload whose Secret ref is ownership-denied.
-   * Stateful/PVC-backed workloads are NOT deleted (data-loss guard, parity with
-   * deleteTransportRuntimeWorkloads) — they are left NotReady and the operator
-   * must rotate the (potentially compromised) Secret; see plan §10.
+   * Only a StatefulSet is kept (data-loss guard: its PVCs hold data, see
+   * {@link isDeletedBySecretDenialTeardown}); it is re-rendered without the
+   * denied refs and its Pods are restarted. Every other type is deleted. The
+   * operator must still rotate the (potentially compromised) Secret.
+   *
+   * Issue #1349 — `revocation` is this workload's gate (see
+   * {@link secretRevocationFor}). A denial already revoked under the same digest
+   * is not torn down again: a deleted workload stays deleted, and a kept
+   * StatefulSet is only brought up to date with the spec through the spec-hash
+   * gate, with no Pod delete. A steady denial is therefore revoked once per denied
+   * Secret version instead of on every pass. A failed update propagates like a
+   * failed teardown, and the caller requeues.
    */
   private async teardownDeniedWorkload(
     workload: WorkloadDef,
     recipe: WorkflowRecipeCRD,
-    secretKeys: rb.SecretKeysByName
+    secretKeys: rb.SecretKeysByName,
+    revocation: SecretRevocationGate
   ): Promise<void> {
+    // A workload the teardown deletes stays deleted while its record stands.
+    if (revocation.alreadyApplied && isDeletedBySecretDenialTeardown(workload)) return
     // Issue #637 — for transport workloads the McpServer CRD + transport Service
     // (in mcp-server) carry the projected envSecret/imagePullSecrets to HCC. The
     // create-time skip only stops NEW foreign refs; on REVOCATION an already
     // materialized McpServer CRD keeps feeding the foreign credential until it is
     // removed. These objects are not stateful, so this runs even when the workload
-    // itself is PVC-backed and left running below. Idempotent (404-tolerant).
-    if (workload.transport) {
+    // itself is a StatefulSet, which is kept below. Idempotent (404-tolerant).
+    if (!revocation.alreadyApplied && workload.transport) {
       await deleteTransportDelegation(this.delegationDeps, recipe, workload, this.config.namespace)
     }
     const ns = this.resolveWorkloadNamespace(workload, recipe.spec.ui?.workloadRef)
@@ -5232,25 +7659,44 @@ export class WorkflowRecipeReconciler {
     // StatefulSet without the denied Secret ref (buildEnvVars drops a 'denied'
     // secretKeyRef) and delete ONLY the managed Pod(s) so they restart from the
     // credential-free template. This stops continued injection; the operator must
-    // still rotate the (potentially compromised) Secret to fully remediate.
-    if (workload.type === 'statefulset') {
+    // still rotate the (potentially compromised) Secret to fully remediate. The
+    // revocation's re-render ignores the spec hash: a template an older
+    // strategic-merge patch left with the foreign refs carries the desired hash, so
+    // the templates are compared and the whole template is replaced when they differ.
+    if (!isDeletedBySecretDenialTeardown(workload)) {
+      // Issue #1349 — a StatefulSet that was never deployed has nothing to
+      // re-render and no Pod to restart. Read it first: ensureStatefulSet creates
+      // the headless Service and the StatefulSet when they are absent.
+      const existing = await this.readStatefulSetIfPresent(
+        rb.resolveStatefulSetResourceName(recipe, workload.id),
+        ns
+      )
+      if (!existing) return
       const isolationLevel: SecurityIsolationLevel =
         recipe.spec.security?.isolationLevel ?? 'minimal'
-      await this.ensureStatefulSet(workload as StatefulSetDef, recipe, isolationLevel, secretKeys)
-      await this.deleteStatefulSetManagedPods(workload as StatefulSetDef, recipe, ns)
+      // A StatefulSet revoked earlier under this digest keeps following the spec:
+      // the update goes through the spec-hash gate like any other StatefulSet
+      // (an unchanged spec writes nothing) and the StatefulSet controller rolls
+      // the Pods. Only the revocation itself ignores the hash and deletes the Pods.
+      await this.ensureStatefulSet(workload as StatefulSetDef, recipe, isolationLevel, secretKeys, {
+        ignoreSpecHash: !revocation.alreadyApplied,
+      })
+      if (!revocation.alreadyApplied) {
+        await this.deleteStatefulSetManagedPods(workload as StatefulSetDef, recipe, ns)
+      }
       return
     }
-    // A non-StatefulSet workload that nonetheless declares volumeClaimTemplates is
-    // malformed for K8s; keep the data-loss guard rather than guess a safe re-render.
-    if ((workload as { volumeClaimTemplates?: unknown[] }).volumeClaimTemplates?.length) return
 
+    // Issue #1349 — every other type is deleted, including one that declares
+    // volumeClaimTemplates: only buildStatefulSet turns them into PVCs, so there
+    // is no data to protect.
     const resourceName = rb.resolveWorkloadRuntimeResourceName(recipe, workload)
     // Issue #637 — throwOnError so a non-404 delete failure (RBAC 403 / apiserver 5xx)
-    // PROPAGATES: the denied-workload teardown callers (deploy non-workflow ~1879,
-    // deploy workflow ~2632, steady enforcer ~3997) requeue and retry instead of
-    // writing a false "revoked" status over a still-live foreign credential. Brings
-    // Deployment/CronJob/Job/DaemonSet to parity with the StatefulSet/transport paths,
-    // which already re-throw non-404.
+    // PROPAGATES: the denied-workload teardown callers (the non-workflow deploy path
+    // in reconcileInternal, deployWorkflowWorkloads and enforceActiveWorkflowSecretOwnership)
+    // requeue and retry instead of writing a false "revoked" status over a still-live
+    // foreign credential. Brings Deployment/CronJob/Job/DaemonSet to parity with the
+    // StatefulSet/transport paths, which already re-throw non-404.
     await this.deleteWorkload(workload.type, resourceName, ns, { throwOnError: true })
   }
 
@@ -5272,9 +7718,9 @@ export class WorkflowRecipeReconciler {
         namespace,
         labelSelector: `app=${resourceName}`,
       })
-      console.log(
-        `[WR-Reconciler] Issue #637: deleted StatefulSet "${resourceName}" managed Pods in ` +
-          `${namespace} (Secret ownership revoked); PVCs and StatefulSet preserved`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Deleted StatefulSet pods after Secret ownership revocation; preserving StatefulSet and PVCs',
+        { resourceName, namespace }
       )
     } catch (error) {
       if (getErrorCode(error) !== 404) throw error
@@ -5324,7 +7770,8 @@ export class WorkflowRecipeReconciler {
     w: StatefulSetDef,
     recipe: WorkflowRecipeCRD,
     level: SecurityIsolationLevel,
-    secretKeys?: rb.SecretKeysByName
+    secretKeys?: rb.SecretKeysByName,
+    options: { ignoreSpecHash?: boolean } = {}
   ): Promise<void> {
     const { statefulSet, headlessService } = rb.buildStatefulSet(w, recipe, level, secretKeys, {
       pluginWorkloadSdkEnabled: this.config.pluginWorkloadSdkEnabled,
@@ -5367,9 +7814,10 @@ export class WorkflowRecipeReconciler {
       }
     )
     // Then StatefulSet. StatefulSet immutable fields cannot be full-replaced
-    // safely once PVC-backed workloads exist; patch only mutable fields and
-    // surface immutable drift as status instead of retrying a doomed PUT.
-    await this.createOrPatchStatefulSet(statefulSet, ns, stsName)
+    // safely once PVC-backed workloads exist; patch only mutable fields (the pod
+    // template is replaced whole with a JSON Patch) and surface immutable drift
+    // as status instead of retrying a doomed PUT.
+    await this.createOrPatchStatefulSet(statefulSet, ns, stsName, options)
   }
 
   private statefulSetPvcNames(workload: StatefulSetDef, statefulSetName: string): string[] {
@@ -5633,7 +8081,18 @@ export class WorkflowRecipeReconciler {
       }
     }
 
-    return this.workloadStatusResult(workloadStatuses)
+    const result = this.workloadStatusResult(workloadStatuses)
+    if (hasPendingTransportNetworkReadiness(recipe)) {
+      const condition = recipe.status?.conditions?.find(
+        condition => condition.type === TRANSPORT_NETWORK_CONDITION_TYPE
+      )
+      return {
+        ...result,
+        phase: 'degraded',
+        message: condition?.message ?? 'Transport external egress admission is pending',
+      }
+    }
+    return result
   }
 
   private workloadStatusResult(
@@ -5839,7 +8298,10 @@ export class WorkflowRecipeReconciler {
     // PVCs: create only (never replace — immutable after creation)
     try {
       await this.coreApi.createNamespacedPersistentVolumeClaim({ namespace: ns, body: manifest })
-      console.log(`[WR-Reconciler] Created PVC "${res.id}" in ${ns}`)
+      createLogger('wrc', recipe.metadata.name).info('Created PVC', {
+        id: res.id,
+        ns,
+      })
     } catch (error: unknown) {
       if (getErrorCode(error) === 409) {
         const existing = await this.coreApi.readNamespacedPersistentVolumeClaim({
@@ -5847,7 +8309,10 @@ export class WorkflowRecipeReconciler {
           namespace: ns,
         })
         this.assertExistingResourcePvcOwnedByRecipe(existing, manifest, res, recipe, ns)
-        console.log(`[WR-Reconciler] PVC "${res.id}" already exists in ${ns} (owned, skip)`)
+        createLogger('wrc', recipe.metadata.name).info(
+          'Owned PVC already exists; skipping creation',
+          { id: res.id, ns }
+        )
       } else {
         throw error
       }
@@ -5896,7 +8361,46 @@ export class WorkflowRecipeReconciler {
       ns,
       recipe.metadata.namespace ?? this.config.sandboxNamespace
     )
-    if (res.generateKeys && res.generateKeys.length > 0) {
+    const label = `Secret "${res.id}" in ${ns}`
+    const generatesKeys = Boolean(res.generateKeys && res.generateKeys.length > 0)
+
+    // Read first, compared structurally rather than by spec-hash: a hash of
+    // user data written to an annotation would expose it to offline guessing,
+    // and generated keys differ on every build so a hash would never match.
+    // Only a 404 falls through to the create path below; any other read
+    // failure propagates.
+    let existing: k8s.V1Secret | null
+    try {
+      existing = await this.coreApi.readNamespacedSecret({ name, namespace: ns })
+    } catch (error) {
+      if (getErrorCode(error) !== 404) throw error
+      existing = null
+    }
+    if (existing) {
+      this.assertExistingResourceOwnedByRecipe(existing, name, res.id, recipe, ns, 'Secret')
+      if (generatesKeys) {
+        createLogger('wrc', 'workflow-recipes').info(
+          'Secret with generated keys exists; keeping its keys',
+          { label }
+        )
+        return
+      }
+      if (this.secretMatchesDesired(manifest, existing)) {
+        createLogger('wrc', 'workflow-recipes').info(
+          'Secret matches desired state; skipping update',
+          { label }
+        )
+        return
+      }
+      manifest.metadata!.resourceVersion = existing.metadata?.resourceVersion
+      await this.replaceResource(
+        () => this.coreApi.replaceNamespacedSecret({ name, namespace: ns, body: manifest }),
+        label
+      )
+      return
+    }
+
+    if (generatesKeys) {
       // Create-only semantics: random credentials are generated once and must not be
       // rotated on subsequent reconcile loops (rotation would silently break running
       // workloads that have the original values mounted via envFrom/envSecret).
@@ -5908,8 +8412,13 @@ export class WorkflowRecipeReconciler {
           // Secret; issue #571), then skip replace to preserve the generated keys.
           const existing = await this.coreApi.readNamespacedSecret({ name, namespace: ns })
           this.assertExistingResourceOwnedByRecipe(existing, name, res.id, recipe, ns, 'Secret')
+          createLogger('wrc', 'workflow-recipes').info(
+            'Secret with generated keys exists; keeping its keys',
+            { label }
+          )
+          return NO_WRITE
         },
-        `Secret "${res.id}" in ${ns}`
+        label
       )
     } else {
       await this.createOrReplace(
@@ -5926,9 +8435,37 @@ export class WorkflowRecipeReconciler {
             body: manifest,
           })
         },
-        `Secret "${res.id}" in ${ns}`
+        label
       )
     }
+  }
+
+  /**
+   * A live Secret needs no write when its data and type equal the desired ones,
+   * it carries every desired label, and its controller ownerReference points at
+   * the same owner uid (none on either side for a cross-namespace Secret).
+   *
+   * These are all the fields `buildSecret` emits; annotations, `immutable` and
+   * `stringData` are not compared because it never sets them. A field added to
+   * the builder must be added here too, or a change to it is never written
+   * (pinned by the `buildSecret` field-set test in resourceBuilder.test.ts).
+   */
+  private secretMatchesDesired(desired: k8s.V1Secret, existing: k8s.V1Secret): boolean {
+    if (
+      this.stableComparableString(desired.data ?? {}) !==
+      this.stableComparableString(existing.data ?? {})
+    ) {
+      return false
+    }
+    if (desired.type !== existing.type) return false
+    const liveLabels = existing.metadata?.labels ?? {}
+    const labelsMatch = Object.entries(desired.metadata?.labels ?? {}).every(
+      ([key, value]) => liveLabels[key] === value
+    )
+    if (!labelsMatch) return false
+    const controllerUid = (secret: k8s.V1Secret) =>
+      secret.metadata?.ownerReferences?.find(ref => ref.controller)?.uid
+    return controllerUid(desired) === controllerUid(existing)
   }
 
   /**
@@ -5970,12 +8507,49 @@ export class WorkflowRecipeReconciler {
     const secretName = rb.oauthBrokerTokenSecretName(recipeName)
 
     if (!rb.recipeHasBackgroundAccessClient(recipe)) {
-      await this.safeDelete(
-        () => this.coreApi.deleteNamespacedSecret({ name: secretName, namespace: ns }),
-        `Secret "${secretName}" in ${ns}`
+      const generation = recipe.metadata.generation
+      if (!this.oauthBrokerDeleteLedger.shouldDeleteSecret(recipe.metadata)) {
+        // Every non-backgroundAccess pass reaches this, so it stays at debug.
+        createLogger('wrc', recipeName).debug(
+          'Skipping oauth-broker-token delete; no token seen, or this generation already reaped it',
+          { recipe: recipeName, generation }
+        )
+        return
+      }
+      const epochBeforeDelete = this.oauthBrokerDeleteLedger.secretEpoch(recipeName)
+      const outcome = await observeNamespacedDelete(() =>
+        this.coreApi.deleteNamespacedSecret({ name: secretName, namespace: ns })
       )
+      const log = createLogger('wrc', recipeName)
+      if (outcome.kind === 'failed') {
+        log.error('Failed to delete oauth-broker-token Secret', {
+          secretName,
+          ns,
+          ...deleteOutcomeFields(outcome),
+          err: outcome.error,
+        })
+      } else {
+        log.info('oauth-broker-token Secret delete', {
+          secretName,
+          ns,
+          ...deleteOutcomeFields(outcome),
+        })
+      }
+      if (
+        shouldRecordDelete(outcome) &&
+        !this.oauthBrokerDeleteLedger.recordSecretDelete(recipe.metadata, epochBeforeDelete)
+      ) {
+        log.info('oauth-broker-token Secret re-added during delete; not recording', {
+          recipe: recipeName,
+          generation,
+        })
+      }
       return
     }
+
+    // This generation wants the token: a queued pass still carrying an older
+    // generation without backgroundAccess must not delete it after its ADDED.
+    this.oauthBrokerDeleteLedger.noteSecretProvisioned(recipe.metadata)
 
     let existing: k8s.V1Secret | null = null
     try {
@@ -6001,16 +8575,19 @@ export class WorkflowRecipeReconciler {
         { name: secretName, namespace: ns, body: { data: manifest.data } },
         { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
       )
-      console.log(`[WR-Reconciler] Refreshed Secret "${secretName}" in ${ns}`)
+      createLogger('wrc', recipe.metadata.name).info('Refreshed Secret', { secretName, ns })
       return
     }
 
     try {
       await this.coreApi.createNamespacedSecret({ namespace: ns, body: manifest })
-      console.log(`[WR-Reconciler] Created Secret "${secretName}" in ${ns}`)
+      createLogger('wrc', recipe.metadata.name).info('Created Secret', { secretName, ns })
     } catch (err) {
       if (getErrorCode(err) !== 409) throw err
-      console.log(`[WR-Reconciler] Secret "${secretName}" already exists in ${ns} (skip)`)
+      createLogger('wrc', recipe.metadata.name).info('Secret already exists; skipping creation', {
+        secretName,
+        ns,
+      })
     }
   }
 
@@ -6033,13 +8610,39 @@ export class WorkflowRecipeReconciler {
       this.config.controlPlaneNamespace
     )
     if (!policy) {
-      await this.safeDelete(
-        () => this.networkingApi.deleteNamespacedNetworkPolicy({ name: policyName, namespace: ns }),
-        `NetworkPolicy "${policyName}" in ${ns}`
+      const recipeName = recipe.metadata.name
+      const generation = recipe.metadata.generation
+      if (!this.oauthBrokerDeleteLedger.shouldDeletePolicy(recipe.metadata)) {
+        createLogger('wrc', recipeName).debug(
+          'Skipping oauth-broker-egress delete; generation already seen',
+          { recipe: recipeName, generation }
+        )
+        return
+      }
+      const outcome = await observeNamespacedDelete(() =>
+        this.networkingApi.deleteNamespacedNetworkPolicy({ name: policyName, namespace: ns })
       )
+      const log = createLogger('wrc', recipeName)
+      if (outcome.kind === 'failed') {
+        log.error('Failed to delete oauth-broker-egress NetworkPolicy', {
+          policyName,
+          ns,
+          ...deleteOutcomeFields(outcome),
+          err: outcome.error,
+        })
+      } else {
+        log.info('oauth-broker-egress NetworkPolicy delete', {
+          policyName,
+          ns,
+          ...deleteOutcomeFields(outcome),
+        })
+      }
+      if (shouldRecordDelete(outcome)) {
+        this.oauthBrokerDeleteLedger.recordPolicyDelete(recipe.metadata)
+      }
       return
     }
-    await this.applyNetworkPolicy(policy, ns)
+    await this.applyNetworkPolicy(policy, ns, { family: 'oauth-broker-egress' })
   }
 
   private async ensureConfigMap(
@@ -6073,7 +8676,15 @@ export class WorkflowRecipeReconciler {
           body: manifest,
         })
       },
-      `ConfigMap "${res.id}" in ${ns}`
+      `ConfigMap "${res.id}" in ${ns}`,
+      // The gate checks ownership before the hash, so a ConfigMap labelled for
+      // another recipe is refused even when it carries this manifest's hash.
+      {
+        manifest,
+        readExisting: () => this.coreApi.readNamespacedConfigMap({ name, namespace: ns }),
+        assertOwned: existing =>
+          this.assertExistingResourceOwnedByRecipe(existing, name, res.id, recipe, ns, 'ConfigMap'),
+      }
     )
   }
 
@@ -6152,34 +8763,36 @@ export class WorkflowRecipeReconciler {
           : undefined)
 
     if (isWorkflow && workflowPhase) {
-      try {
-        const liveRecipe = (await this.customApi.getNamespacedCustomObject({
-          group: CRD_GROUP,
-          version: CRD_VERSION,
-          namespace: recipe.metadata.namespace,
-          plural: WORKFLOWRECIPE_PLURAL,
-          name: recipe.metadata.name,
-        })) as WorkflowRecipeCRD
-        const liveExecution = liveRecipe.status?.workflowExecution
-        if (
-          liveExecution?.phase &&
-          workflowPhase === 'initializing' &&
-          liveExecution.phase !== 'initializing'
-        ) {
-          existingWorkflowExecution = liveExecution
-          workflowPhase = undefined
-        } else if (
-          isTerminalWorkflowStatusPhase(liveExecution?.phase) &&
-          (!explicitWorkflowPhase || liveExecution?.phase !== workflowPhase)
-        ) {
-          existingWorkflowExecution = liveExecution
-          workflowPhase = undefined
-        } else if (liveExecution) {
-          existingWorkflowExecution = liveExecution
-        }
-      } catch {
-        // Best-effort race guard only; keep the original status patch path if
-        // the live read fails.
+      // `recipe` is the object this pass started from. Since then the workflow
+      // reconciler may have patched workflowExecution in this same pass (it
+      // writes `attempt + 1` before it replaces a pod), and the coordinator
+      // reports phases through the status endpoint. The patch below is built
+      // on this read, so a failed read fails the pass: the watcher drops a
+      // recipe that is gone (404) and retries after any other error. Patching
+      // from `recipe` instead would write the older `attempt` and phase back.
+      const liveRecipe = (await this.customApi.getNamespacedCustomObject({
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace: recipe.metadata.namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name: recipe.metadata.name,
+      })) as WorkflowRecipeCRD
+      const liveExecution = liveRecipe.status?.workflowExecution
+      if (
+        liveExecution?.phase &&
+        workflowPhase === 'initializing' &&
+        liveExecution.phase !== 'initializing'
+      ) {
+        existingWorkflowExecution = liveExecution
+        workflowPhase = undefined
+      } else if (
+        isTerminalWorkflowStatusPhase(liveExecution?.phase) &&
+        (!explicitWorkflowPhase || liveExecution?.phase !== workflowPhase)
+      ) {
+        existingWorkflowExecution = liveExecution
+        workflowPhase = undefined
+      } else if (liveExecution) {
+        existingWorkflowExecution = liveExecution
       }
     }
 
@@ -6214,6 +8827,32 @@ export class WorkflowRecipeReconciler {
         recipe.status?.conditions,
       result.workloadConditions
     )
+    const priorTransportConditions =
+      workloadReconcileMergedConditions ??
+      secretOwnershipMergedConditions ??
+      internalDependencyMergedConditions ??
+      workflowOutputMergedConditions ??
+      webhookMergedConditions ??
+      recipe.status?.conditions
+    // Observers and earlier failures cannot discharge an admission requirement.
+    const transportNetworkMergedConditions =
+      result.transportNetworkConditions === undefined
+        ? undefined
+        : mergeOwnedConditions(
+            priorTransportConditions,
+            result.transportNetworkConditions,
+            TRANSPORT_NETWORK_CONDITION_TYPES
+          )
+    // A pass that never reached the NetworkPolicy apply cannot say whether a
+    // conflict is gone, so undefined keeps the published condition.
+    const networkPolicyOwnershipMergedConditions =
+      result.networkPolicyOwnershipConditions === undefined
+        ? undefined
+        : mergeOwnedConditions(
+            transportNetworkMergedConditions ?? priorTransportConditions,
+            result.networkPolicyOwnershipConditions,
+            NETWORK_POLICY_OWNERSHIP_CONDITION_TYPES
+          )
     // Plugin Workload SDK conditions are derived so every status patch carries a
     // consistent projection of spec.pluginWorkloadSdk + feature flag, while the
     // SDK-only provider health bit is propagated explicitly through
@@ -6225,7 +8864,9 @@ export class WorkflowRecipeReconciler {
     const pluginSdkProjection =
       result.pluginWorkloadSdkProjection ?? this.projectPluginWorkloadSdk(recipe, result, now)
     const pluginSdkMergedConditions = mergePluginWorkloadSdkConditions(
-      workloadReconcileMergedConditions ??
+      networkPolicyOwnershipMergedConditions ??
+        transportNetworkMergedConditions ??
+        workloadReconcileMergedConditions ??
         secretOwnershipMergedConditions ??
         internalDependencyMergedConditions ??
         workflowOutputMergedConditions ??
@@ -6235,6 +8876,8 @@ export class WorkflowRecipeReconciler {
     )
     const mergedConditions =
       pluginSdkMergedConditions ??
+      networkPolicyOwnershipMergedConditions ??
+      transportNetworkMergedConditions ??
       workloadReconcileMergedConditions ??
       secretOwnershipMergedConditions ??
       internalDependencyMergedConditions ??
@@ -6278,9 +8921,10 @@ export class WorkflowRecipeReconciler {
       { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
     )
 
-    console.log(
-      `[WR-Reconciler] Status patched for "${recipe.metadata.name}": phase=${result.phase}`
-    )
+    createLogger('wrc', recipe.metadata.name).info('Patched recipe status', {
+      name: recipe.metadata.name,
+      phase: result.phase,
+    })
   }
 
   // ─── UUID Instance Assignment ──────────────────────────────────────
@@ -6331,9 +8975,10 @@ export class WorkflowRecipeReconciler {
         },
         { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
       )
-      console.log(
-        `[WR-Reconciler] Assigned workload instances for "${recipe.metadata.name}": ${JSON.stringify(instances)}`
-      )
+      createLogger('wrc', recipe.metadata.name).info('Assigned workload instances', {
+        name: recipe.metadata.name,
+        value2: JSON.stringify(instances),
+      })
     }
 
     return newlyAssigned
@@ -6375,8 +9020,9 @@ export class WorkflowRecipeReconciler {
     ) {
       // Logged once (only reached when no instance is recorded yet) — the single
       // observable marker that a fleet migration re-scoped this workload.
-      console.log(
-        `[WR-Reconciler] Migrating workload "${workload.id}" of recipe "${recipe.metadata.name}" to scoped name "${scopedName}" (issue #571)`
+      createLogger('wrc', recipe.metadata.name).info(
+        'Migrating workload to its scoped resource name',
+        { id: workload.id, name: recipe.metadata.name, scopedName }
       )
       return scopedName
     }
@@ -6445,9 +9091,10 @@ export class WorkflowRecipeReconciler {
         },
         { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
       )
-      console.log(
-        `[WR-Reconciler] Assigned ${Object.keys(instances).length} resource instance(s) for "${recipe.metadata.name}"`
-      )
+      createLogger('wrc', recipe.metadata.name).info('Assigned resource instances', {
+        length: Object.keys(instances).length,
+        name: recipe.metadata.name,
+      })
     }
 
     return newlyAssigned
@@ -6609,8 +9256,9 @@ export class WorkflowRecipeReconciler {
       if (!observedStatus?.ready) {
         if (anyOwned) {
           cleanupPending = true
-          console.log(
-            `[WR-Reconciler] Legacy StatefulSet cleanup for ${namespace}/${workload.id} deferred until scoped workload is ready`
+          createLogger('wrc', recipe.metadata.name).info(
+            'Deferring legacy StatefulSet cleanup until scoped workload is ready',
+            { namespace, id: workload.id }
           )
         }
         continue
@@ -6750,8 +9398,9 @@ export class WorkflowRecipeReconciler {
       if (!observedStatus?.ready) {
         if (anyOwned) {
           cleanupPending = true
-          console.log(
-            `[WR-Reconciler] Legacy Deployment cleanup for ${namespace}/${workload.id} deferred until scoped workload is ready`
+          createLogger('wrc', recipe.metadata.name).info(
+            'Deferring legacy Deployment cleanup until scoped workload is ready',
+            { namespace, id: workload.id }
           )
         }
         continue
@@ -6842,7 +9491,9 @@ export class WorkflowRecipeReconciler {
   ): Promise<void> {
     try {
       await deleteFn()
-      console.log(`[WR-Reconciler] Deleted ${description}`)
+      createLogger('wrc', 'workflow-recipes').info('Deleted workload resource', {
+        description,
+      })
     } catch (err: unknown) {
       if (getErrorCode(err) === 404) {
         return

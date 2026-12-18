@@ -1,17 +1,30 @@
 'use client'
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
+import { AttachConnectorCredentials } from '@components/AttachConnectorCredentials'
 import { AuthGate } from '@components/AuthGate'
 import { FormSectionsSkeleton } from '@components/BodyLoadingSkeleton'
+import { ChangeConnectorSecret } from '@components/ChangeConnectorSecret'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { EgressEditor } from '@components/EgressEditor'
+import { OAuthImmutableFields } from '@components/OAuthImmutableFields'
 import { IconCable } from '@components/Sidebar/icons'
 import { TabBar } from '@components/TabBar'
 import { useToast } from '@components/Toast'
 import { UpdateConnectorCredentials } from '@components/UpdateConnectorCredentials'
+import {
+  nonCanonicalEnvSecretName,
+  resolveEnvSecret,
+  resolveRegistryCredentialSource,
+} from '@components/UpdateConnectorCredentials/mcpServerCredentialResolvers'
+import {
+  isRecipeOwned,
+  resolveCredentialSurface,
+} from '@components/UpdateConnectorCredentials/resolveCredentialSurface'
+import { Button, FormSection } from '@components/ui'
 import {
   CONNECTOR_EDIT_DEFAULT_TAB,
   CONNECTOR_EDIT_TABS,
@@ -21,48 +34,27 @@ import {
 import { CONTROL_ROUTES } from '@constants/routes'
 import { getAgentDisplayName } from '@lib/agentName'
 import {
-  getContextTeams,
-  getContextUsers,
+  getAgentTeams,
+  getAgentUsers,
   getContexts,
   getHosts,
   getMcpServer,
   updateMcpServer,
 } from '@lib/api'
-import type {
-  ContextResource,
-  EgressBinding,
-  EnvSecret,
-  EnvSecretKeyMapping,
-  McpServerResource,
-} from '@lib/api'
+import type { ContextResource, EgressBinding, HostResource, McpServerResource } from '@lib/api'
 import {
-  contextNamesForConnector,
+  hostOwnedContextNamesForConnector,
   mergeAccessSummaries,
   sortAccessPrincipals,
 } from '@lib/connectorAccess'
+import {
+  credentialAttachUnavailable,
+  credentialReferenceChangeUnavailable,
+  sameCredentialSpec,
+} from '@lib/connectorCredentials'
+import { buildMcpEgressStatus, deriveEgressEditorInputs } from '@lib/egressModel'
 import type { EgressEditorStatus } from '@lib/egressModel'
-
-/**
- * Narrows `server.spec.envSecret` (typed as `unknown` on the generic
- * `AnyRecord` spec) into the shape UpdateConnectorCredentials needs. A
- * malformed or partial envSecret (missing name, keys not an array, or no
- * usable key mappings) is treated the same as "no envSecret" — there is
- * nothing safely rotatable through this form either way.
- */
-function resolveEnvSecret(spec: Record<string, unknown> | undefined): EnvSecret | undefined {
-  const raw = spec?.envSecret
-  if (!raw || typeof raw !== 'object') return undefined
-  const candidate = raw as { name?: unknown; keys?: unknown }
-  if (typeof candidate.name !== 'string' || !Array.isArray(candidate.keys)) return undefined
-  const keys = candidate.keys.filter(
-    (k): k is EnvSecretKeyMapping =>
-      Boolean(k) &&
-      typeof (k as EnvSecretKeyMapping).secretKey === 'string' &&
-      typeof (k as EnvSecretKeyMapping).envVar === 'string'
-  )
-  if (keys.length === 0) return undefined
-  return { name: candidate.name, keys }
-}
+import { extractOAuthImmutables, oauthClientSecretRefName } from '@lib/oauthInstall'
 
 function parseConnectorEditTab(value: string | string[] | undefined): ConnectorEditTab {
   const candidate = Array.isArray(value) ? value[0] : value
@@ -75,20 +67,6 @@ type ContextAccess = {
   users: Array<{ id: string; label: string }>
 }
 
-function resolveRegistryCredentialSource(
-  metadata: McpServerResource['metadata'] | undefined
-): { name: string; version: string } | undefined {
-  const labels = (metadata?.labels ?? {}) as Record<string, unknown>
-  const annotations = (metadata?.annotations ?? {}) as Record<string, unknown>
-  const name = String(
-    annotations['clerum.io/catalog-id'] ?? labels['clerum.io/catalog-id'] ?? ''
-  ).trim()
-  const version = String(
-    annotations['clerum.io/catalog-version'] ?? labels['clerum.io/catalog-version'] ?? ''
-  ).trim()
-  return name && version ? { name, version } : undefined
-}
-
 const EMPTY_CONTEXT_ACCESS: ContextAccess = { agents: [], teams: [], users: [] }
 
 const CONTEXT_ACCESS_GROUPS: Array<{ key: keyof ContextAccess; title: string }> = [
@@ -96,6 +74,10 @@ const CONTEXT_ACCESS_GROUPS: Array<{ key: keyof ContextAccess; title: string }> 
   { key: 'teams', title: 'Teams' },
   { key: 'agents', title: 'Agents' },
 ]
+
+/** Keyboard focus must survive the credentials-panel swap when the change
+ *  flow closes, so the trigger is addressed by a stable element id. */
+const CHANGE_SECRET_TRIGGER_ID = 'change-assigned-secret-trigger'
 
 export default function EditMcpServerPage() {
   const router = useRouter()
@@ -109,21 +91,29 @@ export default function EditMcpServerPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
+  const [changeSource, setChangeSource] = useState<McpServerResource | null>(null)
+  const [attachActive, setAttachActive] = useState(false)
+  const [attachBusy, setAttachBusy] = useState(false)
+  const [egressDirty, setEgressDirty] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [egressBindings, setEgressBindings] = useState<EgressBinding[] | undefined>(undefined)
   const [egressStatus, setEgressStatus] = useState<EgressEditorStatus | null>(null)
   const [contextAccess, setContextAccess] = useState<ContextAccess>(EMPTY_CONTEXT_ACCESS)
   const [contextNames, setContextNames] = useState<string[]>([])
+  const [owningAgents, setOwningAgents] = useState<ContextAccess['agents']>([])
   const [loadingContexts, setLoadingContexts] = useState(true)
   const [contextListError, setContextListError] = useState('')
   const [contextAccessError, setContextAccessError] = useState('')
   const [loadingContextAccess, setLoadingContextAccess] = useState(false)
 
   function backToList() {
+    if (attachBusy) return
     router.push(CONTROL_ROUTES.connectors.root)
   }
 
   function selectTab(next: ConnectorEditTab) {
+    if (attachBusy) return
     if (next === CONNECTOR_EDIT_DEFAULT_TAB) {
       router.replace(CONTROL_ROUTES.connectors.edit(name))
     } else {
@@ -131,12 +121,21 @@ export default function EditMcpServerPage() {
     }
   }
 
+  const baselineEgress = useMemo(() => {
+    const inputs = deriveEgressEditorInputs(
+      server?.spec?.egressBindings as EgressBinding[] | undefined,
+      { allowCidr: true }
+    )
+    return buildMcpEgressStatus(inputs.mode, inputs.domainInput, inputs.portInput)
+  }, [server?.spec?.egressBindings])
+
   const handleEgressChange = useCallback(
     (nextBindings: EgressBinding[] | undefined, nextStatus: EgressEditorStatus) => {
       setEgressBindings(nextBindings)
       setEgressStatus(nextStatus)
+      setEgressDirty(!sameCredentialSpec(nextStatus, baselineEgress))
     },
-    []
+    [baselineEgress]
   )
 
   useEffect(() => {
@@ -148,9 +147,11 @@ export default function EditMcpServerPage() {
         const result = await getMcpServer(name)
         if (cancelled) return
         setServer(result)
+        setEgressDirty(false)
         setEgressBindings((result.spec?.egressBindings as EgressBinding[] | undefined) ?? undefined)
       } catch (error) {
         if (!cancelled) {
+          setServer(null)
           setLoadError(error instanceof Error ? error.message : 'Failed to load connector')
         }
       } finally {
@@ -161,7 +162,7 @@ export default function EditMcpServerPage() {
     return () => {
       cancelled = true
     }
-  }, [name])
+  }, [name, reloadTick])
 
   useEffect(() => {
     let cancelled = false
@@ -169,13 +170,26 @@ export default function EditMcpServerPage() {
       setLoadingContexts(true)
       setContextListError('')
       try {
-        const result = await getContexts()
+        const [contextsResult, hostsResult] = await Promise.all([getContexts(), getHosts()])
         if (cancelled) return
-        setContextNames(contextNamesForConnector((result.items ?? []) as ContextResource[], name))
+        const contexts = (contextsResult.items ?? []) as ContextResource[]
+        const hosts = (hostsResult.items ?? []) as HostResource[]
+        const nextContextNames = hostOwnedContextNamesForConnector(contexts, hosts, name)
+        const contextNameSet = new Set(nextContextNames)
+        const agentsById = new Map<string, ContextAccess['agents'][number]>()
+        for (const host of hosts) {
+          const contextRef = host.spec?.contextRef ?? ''
+          const id = String(host.metadata?.name ?? '').trim()
+          if (!contextNameSet.has(contextRef) || !id) continue
+          agentsById.set(id, { id, label: getAgentDisplayName(id, hosts) })
+        }
+        setContextNames(nextContextNames)
+        setOwningAgents(sortAccessPrincipals([...agentsById.values()]))
       } catch {
         if (!cancelled) {
           setContextNames([])
-          setContextListError('Context access data is unavailable. Try again later.')
+          setOwningAgents([])
+          setContextListError('Agent access data is unavailable. Try again later.')
         }
       } finally {
         if (!cancelled) setLoadingContexts(false)
@@ -200,31 +214,27 @@ export default function EditMcpServerPage() {
     setContextAccessError('')
 
     void (async () => {
-      const [hostsResults, contextResults] = await Promise.all([
-        Promise.allSettled([getHosts()]),
-        Promise.all(
-          contextNames.map(async contextName => {
-            const [usersResult, teamsResult] = await Promise.allSettled([
-              getContextUsers(contextName),
-              getContextTeams(contextName),
-            ])
-            return { contextName, usersResult, teamsResult }
-          })
-        ),
-      ])
+      // Resolve the AGENTS whose scopes carry this connector, then read their
+      // user/team grants — the same mappings operators manage in Users &
+      // Teams — instead of the legacy scope-centric context sub-resources.
+      const agentResults = await Promise.all(
+        owningAgents.map(async agent => {
+          const [usersResult, teamsResult] = await Promise.allSettled([
+            getAgentUsers(agent.id),
+            getAgentTeams(agent.id),
+          ])
+          return { agent, usersResult, teamsResult }
+        })
+      )
       if (cancelled) return
 
-      const hostsResult = hostsResults[0]
-      const failed =
-        hostsResult.status === 'rejected' ||
-        contextResults.some(
-          result =>
-            result.usersResult.status === 'rejected' || result.teamsResult.status === 'rejected'
-        )
-      const hosts = hostsResult.status === 'fulfilled' ? (hostsResult.value.items ?? []) : []
+      const failed = agentResults.some(
+        result =>
+          result.usersResult.status === 'rejected' || result.teamsResult.status === 'rejected'
+      )
       setContextAccess(
         mergeAccessSummaries(
-          contextResults.map(({ contextName, usersResult, teamsResult }) => ({
+          agentResults.map(({ agent, usersResult, teamsResult }) => ({
             users:
               usersResult.status === 'fulfilled'
                 ? sortAccessPrincipals(
@@ -243,14 +253,7 @@ export default function EditMcpServerPage() {
                     }))
                   )
                 : [],
-            agents: sortAccessPrincipals(
-              hosts
-                .filter(host => String(host.spec?.contextRef ?? '').trim() === contextName)
-                .map(host => {
-                  const agentName = host.metadata?.name || 'unknown'
-                  return { id: agentName, label: getAgentDisplayName(agentName) || agentName }
-                })
-            ),
+            agents: [agent],
           }))
         )
       )
@@ -265,11 +268,11 @@ export default function EditMcpServerPage() {
     return () => {
       cancelled = true
     }
-  }, [contextNames])
+  }, [contextNames, owningAgents])
 
   async function handleSave(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!server?.spec || saving || egressStatus?.errors.length) return
+    if (!server?.spec || saving || attachBusy || egressStatus?.errors.length) return
     setSaving(true)
     setSaveError('')
     try {
@@ -292,10 +295,54 @@ export default function EditMcpServerPage() {
   const envSecret = server?.spec
     ? resolveEnvSecret(server.spec as Record<string, unknown>)
     : undefined
+  const nonCanonicalSecretName = server?.spec
+    ? nonCanonicalEnvSecretName(server.spec as Record<string, unknown>)
+    : undefined
+  const oauthImmutables = server?.spec
+    ? extractOAuthImmutables(server.spec as Record<string, unknown>)
+    : null
   const registryCredentialSource = useMemo(
     () => resolveRegistryCredentialSource(server?.metadata),
     [server?.metadata]
   )
+
+  const attachUnavailable = server ? credentialAttachUnavailable(server) : undefined
+  const onSpecSaved = useCallback((updated: McpServerResource) => {
+    setAttachActive(true)
+    setServer(updated)
+  }, [])
+  const onAttachFinished = useCallback(() => {
+    setAttachActive(false)
+    setChangeSource(null)
+    setAttachBusy(false)
+    setReloadTick(tick => tick + 1)
+  }, [])
+
+  // The change flow replaces the whole credentials panel; after it closes the
+  // trigger remounts (after a reload when a save happened). Park the return
+  // focus until the panel has settled, then hand focus back to the trigger.
+  const returnFocusState = useRef<'idle' | 'waiting-reload' | 'ready'>('idle')
+  const finishChangeFlow = useCallback(() => {
+    returnFocusState.current = 'waiting-reload'
+    onAttachFinished()
+  }, [onAttachFinished])
+  const cancelChangeFlow = useCallback(() => {
+    returnFocusState.current = 'ready'
+    setChangeSource(null)
+  }, [])
+  useEffect(() => {
+    if (returnFocusState.current === 'waiting-reload') {
+      // A save schedules a reload; focus must wait for it to finish.
+      if (loading) returnFocusState.current = 'ready'
+      return
+    }
+    if (returnFocusState.current !== 'ready') return
+    if (loading || changeSource || attachActive) return
+    const trigger = document.getElementById(CHANGE_SECRET_TRIGGER_ID)
+    if (!trigger) return
+    returnFocusState.current = 'idle'
+    trigger.focus()
+  }, [loading, changeSource, attachActive])
 
   return (
     <AuthGate>
@@ -305,7 +352,7 @@ export default function EditMcpServerPage() {
             <CreatePageHeader
               icon={<IconCable />}
               title={`Edit Connector: ${name}`}
-              subtitle="Review context access, rotate credentials, and update external egress for this connector."
+              subtitle="Review agent access, rotate credentials, and update external egress for this connector."
               backLabel="Back to connectors"
               onBack={backToList}
             />
@@ -318,6 +365,7 @@ export default function EditMcpServerPage() {
             onChange={selectTab}
             options={CONNECTOR_EDIT_TABS.map(tab => ({
               value: tab,
+              disabled: attachBusy,
               label: CONNECTOR_EDIT_TAB_LABELS[tab],
               href:
                 tab === CONNECTOR_EDIT_DEFAULT_TAB
@@ -326,7 +374,11 @@ export default function EditMcpServerPage() {
             }))}
           />
 
-          {loadError ? <div className="cu-banner cu-banner--error">{loadError}</div> : null}
+          {loadError ? (
+            <div className="cu-banner cu-banner--error" role="alert">
+              {loadError}
+            </div>
+          ) : null}
 
           {loading ? (
             activeTab === 'credentials' ? (
@@ -356,45 +408,156 @@ export default function EditMcpServerPage() {
             )
           ) : server ? (
             activeTab === 'credentials' ? (
-              <div className="cu-connector-edit-form">
-                <UpdateConnectorCredentials
-                  serverName={name}
-                  envSecret={envSecret}
-                  registryCredentialSource={registryCredentialSource}
-                />
-              </div>
-            ) : activeTab === 'context' ? (
               <div className="cu-connector-edit-form cu-connector-edit-content">
-                <section className="cu-form-section" aria-labelledby="connector-context-title">
+                {changeSource ? (
+                  <ChangeConnectorSecret
+                    serverName={name}
+                    server={changeSource}
+                    reference={resolveEnvSecret(changeSource.spec)!}
+                    blockedReason={
+                      egressDirty
+                        ? 'Save or discard your egress changes before changing the assigned Secret.'
+                        : saving
+                          ? 'Wait for the egress save to finish.'
+                          : undefined
+                    }
+                    onBusyChange={setAttachBusy}
+                    onSpecSaved={setServer}
+                    onFinished={finishChangeFlow}
+                    onCancel={cancelChangeFlow}
+                  />
+                ) : attachActive || !attachUnavailable ? (
+                  <>
+                    <AttachConnectorCredentials
+                      key={name}
+                      serverName={name}
+                      server={server}
+                      registryCredentialSource={registryCredentialSource}
+                      blockedReason={
+                        egressDirty
+                          ? 'Save or discard your egress changes before attaching credentials.'
+                          : saving
+                            ? 'Wait for the egress save to finish.'
+                            : undefined
+                      }
+                      onBusyChange={setAttachBusy}
+                      onSpecSaved={onSpecSaved}
+                      onFinished={onAttachFinished}
+                    />
+                    {egressDirty && !attachBusy ? (
+                      <Button
+                        onClick={() => {
+                          setEgressBindings(
+                            server.spec?.egressBindings as EgressBinding[] | undefined
+                          )
+                          setEgressStatus(null)
+                          setEgressDirty(false)
+                        }}
+                      >
+                        Discard egress changes
+                      </Button>
+                    ) : null}
+                  </>
+                ) : nonCanonicalSecretName !== undefined ? (
+                  <div className="cu-banner cu-banner--error" role="alert">
+                    This connector stores a non-canonical Secret name:{' '}
+                    <code>{JSON.stringify(nonCanonicalSecretName)}</code>. Correct the connector
+                    reference before editing credentials.
+                  </div>
+                ) : oauthImmutables ? (
+                  // OAuth credentials live in clientSecretRef, not envSecret.
+                  <OAuthImmutableFields
+                    oauth={oauthImmutables}
+                    credentialSecretName={oauthClientSecretRefName(
+                      server.spec as Record<string, unknown>
+                    )}
+                  />
+                ) : envSecret ? (
+                  <>
+                    {!credentialReferenceChangeUnavailable(server) ? (
+                      <FormSection
+                        title="Assigned Secret"
+                        description="Choose a Secret and its key mappings. Rotate individual values below."
+                      >
+                        <div className="cu-assigned-secret-row">
+                          <div
+                            className="cu-assigned-secret-field"
+                            role="group"
+                            aria-labelledby="connector-current-secret-label"
+                          >
+                            <span
+                              className="cu-assigned-secret-field__label"
+                              id="connector-current-secret-label"
+                            >
+                              Current Secret
+                            </span>
+                            <div className="cu-assigned-secret-field__value">{envSecret.name}</div>
+                          </div>
+                          <Button
+                            id={CHANGE_SECRET_TRIGGER_ID}
+                            variant="primary"
+                            disabled={attachBusy || saving || egressDirty}
+                            onClick={() => setChangeSource(server)}
+                          >
+                            Change assigned Secret
+                          </Button>
+                        </div>
+                        {egressDirty ? (
+                          <p role="status">
+                            Save or discard your egress changes before changing the assigned Secret.
+                          </p>
+                        ) : null}
+                      </FormSection>
+                    ) : null}
+                    <UpdateConnectorCredentials
+                      perKeyEditing
+                      onBusyChange={setAttachBusy}
+                      serverName={name}
+                      envSecret={envSecret}
+                      registryCredentialSource={registryCredentialSource}
+                      surface={resolveCredentialSurface(
+                        server.status?.conditions,
+                        server.spec as { managed?: boolean } | undefined
+                      )}
+                      // Ownership is a spec fact, independent of observed status.
+                      recipeOwned={isRecipeOwned(server.spec as { managed?: boolean } | undefined)}
+                    />
+                  </>
+                ) : (
+                  <FormSection title="Connector credentials">
+                    <p className="cu-muted">{attachUnavailable}</p>
+                  </FormSection>
+                )}
+              </div>
+            ) : activeTab === 'access' ? (
+              <div className="cu-connector-edit-form cu-connector-edit-content">
+                <section className="cu-form-section" aria-labelledby="connector-access-title">
                   <div className="cu-form-section__header">
-                    <h2 id="connector-context-title" className="cu-form-section__title">
-                      Context access
+                    <h2 id="connector-access-title" className="cu-form-section__title">
+                      Agent access
                     </h2>
                     <p className="cu-form-section__description">
-                      This connector is available in the contexts shown below. Context assignments
-                      are derived from the current Context allowlists and cannot be changed here
-                      yet.
+                      This connector is available to the agents, teams, and users shown below.
+                      Assignments are derived from the current access setup and cannot be changed
+                      here yet.
                     </p>
                   </div>
 
                   {loadingContexts ? (
                     <p className="cu-muted" role="status">
-                      Loading contexts…
+                      Loading agent access…
                     </p>
                   ) : contextListError ? (
                     <div className="cu-banner cu-banner--warn" role="alert">
                       {contextListError}
                     </div>
-                  ) : (
-                    <p className="cu-connector-edit-context-name" aria-label="Connector contexts">
-                      Contexts:{' '}
-                      <strong>{contextNames.length > 0 ? contextNames.join(', ') : 'None'}</strong>
-                    </p>
-                  )}
+                  ) : contextNames.length === 0 ? (
+                    <p className="cu-muted">No agents have access to this connector yet.</p>
+                  ) : null}
 
                   {!loadingContexts && !contextListError && contextNames.length > 0 ? (
                     loadingContextAccess ? (
-                      <p className="cu-muted">Loading context access…</p>
+                      <p className="cu-muted">Loading agent access…</p>
                     ) : (
                       <>
                         {contextAccessError ? (
@@ -402,19 +565,19 @@ export default function EditMcpServerPage() {
                             {contextAccessError}
                           </p>
                         ) : null}
-                        <section className="cu-registry-context-access" aria-label="Context access">
+                        <section className="cu-entity-access" aria-label="Agent access">
                           {CONTEXT_ACCESS_GROUPS.map(group => (
                             <section
-                              className="cu-registry-context-access__group"
+                              className="cu-entity-access__group"
                               data-kind={group.key}
                               key={group.key}
                             >
-                              <div className="cu-registry-context-access__heading">
+                              <div className="cu-entity-access__heading">
                                 <h4>{group.title}</h4>
                                 <span>{contextAccess[group.key].length}</span>
                               </div>
                               {contextAccess[group.key].length > 0 ? (
-                                <ul className="cu-registry-context-access__list">
+                                <ul className="cu-entity-access__list">
                                   {contextAccess[group.key].map(principal => (
                                     <li key={principal.id}>
                                       <span>{principal.label}</span>
@@ -444,16 +607,6 @@ export default function EditMcpServerPage() {
                     <strong>Image:</strong>{' '}
                     <code>{typeof server.spec?.image === 'string' ? server.spec.image : '-'}</code>
                   </div>
-                  <div>
-                    <strong>Contexts:</strong>{' '}
-                    <code>
-                      {loadingContexts
-                        ? 'Loading…'
-                        : contextListError
-                          ? 'Unavailable'
-                          : contextNames.join(', ') || '-'}
-                    </code>
-                  </div>
                 </div>
 
                 <EgressEditor
@@ -475,7 +628,7 @@ export default function EditMcpServerPage() {
                   <button
                     type="button"
                     className="cu-btn cu-btn--ghost"
-                    disabled={saving}
+                    disabled={saving || attachBusy}
                     onClick={backToList}
                   >
                     Cancel
@@ -483,7 +636,7 @@ export default function EditMcpServerPage() {
                   <button
                     type="submit"
                     className="cu-btn cu-btn--primary"
-                    disabled={saving || Boolean(egressStatus?.errors.length)}
+                    disabled={saving || attachBusy || Boolean(egressStatus?.errors.length)}
                   >
                     {saving ? 'Saving...' : 'Save egress'}
                   </button>

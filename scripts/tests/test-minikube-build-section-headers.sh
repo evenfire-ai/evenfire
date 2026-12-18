@@ -24,6 +24,26 @@ FAIL=0
 # condition fails one direction or the other.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+source "$REPO_ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+raw_fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-build.XXXXXX")" || exit 1
+# Canonical path, as minikube-fixture-repo.sh does: run_build passes
+# T2_PROJECT_DIR="$d/repo" and build-images.sh compares it with its own
+# `cd && pwd`, so a raw path with `//` (macOS TMPDIR ends with `/`) is refused.
+FIXTURE_ROOT="$(cd -- "$raw_fixture_root" && pwd -P)" || { rm -rf -- "$raw_fixture_root"; exit 1; }
+verify_host_on_exit() {
+  local result=$?
+  trap - EXIT
+  rm -rf "$FIXTURE_ROOT" || result=1
+  if [[ -n "${MINIKUBE_TEST_HOST_ROOT:-}" ]]; then
+    minikube_test_assert_host_unchanged || result=1
+  fi
+  exit "$result"
+}
+trap verify_host_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="$FIXTURE_ROOT"
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAIL=1; }
@@ -61,6 +81,15 @@ STUB
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${TEST_LOG_FILE:?}"
 case "${1:-}" in
+  context)
+    if [[ "${2:-}" == inspect ]]; then
+      if [[ "$*" == *SkipTLSVerify* ]]; then
+        printf 'unix:///tmp/evenfire-docker.sock\tfalse\t{}\n'
+      else
+        printf 'unix:///tmp/evenfire-docker.sock\n'
+      fi
+    fi
+    ;;
   inspect) echo "sha256:deadbeef0000cafedeadbeef0000cafedeadbeef" ;;
   # Empty: the host daemon holds no public image yet, so the public-image loop
   # takes its `docker pull` branch instead of "already present -- skipping".
@@ -72,15 +101,33 @@ STUB
   chmod +x "$d/bin/minikube" "$d/bin/kubectl" "$d/bin/docker"
 }
 
+# The real builder now refuses every Docker/Minikube mutation without the
+# inherited branch-profile lease. This fixture is intentionally not a live
+# worktree or cluster, so it models only the child boundary; the real lease
+# implementation is covered by test-minikube-build-images-hardening.sh.
+write_fixture_mutation_lock_stub() {
+  local d=$1
+  cat > "$d/repo/scripts/minikube/require-t2-mutation-lock.sh" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+  chmod +x "$d/repo/scripts/minikube/require-t2-mutation-lock.sh"
+}
+
 # An isolated PROJECT_DIR that is a copy of the real repo's deploy/ + scripts/,
 # so the script under test is the real one and reads the real manifest.
 prepare_repo() {
   local d=$1
+  if [[ -n "${MINIKUBE_TEST_HOST_ROOT:-}" ]]; then
+    minikube_test_assert_host_unchanged || return 1
+  fi
+  minikube_test_fixture_repo_init "$REPO_ROOT" "$d" || return 1
   make_stubs "$d"
   mkdir -p "$d/repo"
   cp -R "$REPO_ROOT/deploy" "$d/repo/deploy"
   cp -R "$REPO_ROOT/scripts" "$d/repo/scripts"
   rm -rf "$d/repo/deploy/minikube"
+  write_fixture_mutation_lock_stub "$d"
   # An empty daemon inventory. Every base/public image then takes the "pull it"
   # branch, which is the slower path through the script and therefore the one
   # most likely to print something unexpected.
@@ -98,6 +145,9 @@ run_build() {
   RUN_OUT="$(PATH="$d/bin:$PATH" \
     TEST_LOG_FILE="$d/ops.log" \
     TEST_PRESENT_JSON="$d/present.json" \
+    T2_PROJECT_DIR="$d/repo" T2_PROFILE=clerum-test T2_CONTEXT=clerum-test \
+    MINIKUBE_PROFILE=clerum-test CONTROL_API_REAL_PG_CONTEXT=clerum-test \
+    DOCKER_HOST=unix:///tmp/evenfire-docker.sock \
     bash "$d/repo/scripts/minikube/build-images.sh" "$@" 2>&1)"
   RUN_RC=$?
 }
@@ -138,7 +188,7 @@ banners_absent() {
 # script when IMAGE_SOURCE=ghcr.
 assert_the_public_only_run_prints_no_build_banner() {
   local d shown
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   shown="$(banners_present "$RUN_OUT")"
@@ -154,7 +204,7 @@ assert_the_public_only_run_prints_no_build_banner() {
 # vacuous: the run that printed nothing about building also built nothing.
 assert_the_public_only_run_really_builds_nothing() {
   local d builds
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   builds="$(docker_build_count "$d")"
@@ -171,7 +221,7 @@ assert_the_public_only_run_really_builds_nothing() {
 # would pass every case above.
 assert_the_public_only_run_still_loads_the_public_images() {
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   if [ "$RUN_RC" -eq 0 ] \
@@ -188,7 +238,7 @@ assert_the_public_only_run_still_loads_the_public_images() {
 # in minikube" was the last thing the ghcr path printed.
 assert_the_public_only_summary_does_not_claim_images_were_built() {
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   if [ "$RUN_RC" -eq 0 ] \
@@ -210,7 +260,7 @@ assert_the_public_only_summary_does_not_claim_images_were_built() {
 # inverting the condition) fails here.
 assert_a_real_build_run_prints_every_build_banner() {
   local d missing
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --skip-public
   missing="$(banners_absent "$RUN_OUT")"
@@ -225,7 +275,7 @@ assert_a_real_build_run_prints_every_build_banner() {
 # Same pairing as the ghcr case: the run that announced builds performed them.
 assert_a_real_build_run_really_builds() {
   local d builds
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --skip-public
   builds="$(docker_build_count "$d")"
@@ -239,7 +289,7 @@ assert_a_real_build_run_really_builds() {
 
 assert_a_real_build_run_still_reports_a_build_summary() {
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --skip-public
   if [ "$RUN_RC" -eq 0 ] \

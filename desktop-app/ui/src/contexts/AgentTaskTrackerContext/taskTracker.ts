@@ -1,8 +1,17 @@
+import { readApprovalInputPreview, readShellCard } from '@hooks/domain/trackerToProgress'
 import { classifyTier } from '@hooks/useTaskTier'
 import { buildResponseFileAttachments } from '@lib/chatMessageAttachments'
-import { extractAssistantReply } from '@lib/format'
+import {
+  extractAssistantReply,
+  isAuthorizationError,
+  isConfirmedHostAccessRevoked,
+} from '@lib/format'
 import type { ProgressStep } from '@/uiTypes'
-import type { SessionTokensLite, TaskProgressStreamEvent } from '../../../../src/types'
+import type {
+  ChatMessageAttachment,
+  SessionTokensLite,
+  TaskProgressStreamEvent,
+} from '../../../../src/types'
 import {
   type AgentTaskTracker,
   type AttachOptions,
@@ -589,6 +598,19 @@ export class TaskTracker implements AgentTaskTracker {
             ? {
                 requestId: sd.requestId,
                 displayName: sd.displayName || 'Unknown Tool',
+                // U5: preserved so downstream (stepper prompt, deep-link
+                // correlation) can distinguish a connect_required suspension and
+                // resume the right task. Undefined for ordinary approvals.
+                reason: sd.reason,
+                mcpServerName: sd.mcpServerName,
+                ...(sd.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false } : {}),
+                inputPreview: readApprovalInputPreview(
+                  (sd as { inputPreview?: unknown }).inputPreview
+                ),
+                ...(() => {
+                  const shellCard = readShellCard((sd as { shellCard?: unknown }).shellCard)
+                  return shellCard ? { shellCard } : {}
+                })(),
               }
             : undefined
         })
@@ -614,12 +636,37 @@ export class TaskTracker implements AgentTaskTracker {
           return
         }
         if (td.status === 'failed' && td.error?.message) {
+          const failedTaskId = state.taskId
+          let attachments: ChatMessageAttachment[] = []
+          try {
+            const { agentRef } = parseTaskKey(key)
+            const result = await window.clerum.rpc.getTaskResult(agentRef, failedTaskId, [agentRef])
+            attachments = buildResponseFileAttachments(result)
+          } catch (error) {
+            if (isAuthorizationError(error)) {
+              if (this.states.get(key)?.taskId !== failedTaskId) return
+              this.mutate(key, s => {
+                s.status = 'failed'
+                s.terminalResult = {
+                  kind: 'error',
+                  source: 'authority',
+                  message: 'Host authorization rejected',
+                  authority: isConfirmedHostAccessRevoked(error) ? 'revoked' : 'uncertain',
+                }
+              })
+              await this.fireTerminal(key)
+              return
+            }
+            // Preserve the authoritative terminal error if artifact retrieval fails.
+          }
+          if (this.states.get(key)?.taskId !== failedTaskId) return
           this.mutate(key, s => {
             s.status = 'failed'
             s.terminalResult = {
               kind: 'error',
               source: 'failed',
               message: td.error!.message!,
+              ...(attachments.length ? { attachments } : {}),
               code: td.error!.code,
               provider: td.error!.provider,
             }
@@ -643,6 +690,29 @@ export class TaskTracker implements AgentTaskTracker {
           if (this.states.get(key)?.taskId !== completedTaskId) return
           const reply = extractAssistantReply(result)
           const attachments = buildResponseFileAttachments(result)
+          // A durable failure may arrive after a terminal event with no error
+          // detail. Preserve that authoritative envelope; treating it as a reply
+          // would release the retained visual input and report false success.
+          const envelope = result as {
+            success?: boolean
+            error?: string | { message?: string; code?: string; provider?: string }
+          }
+          if (envelope.error || envelope.success === false || td.status === 'failed') {
+            const error = envelope.error
+            this.mutate(key, s => {
+              s.status = 'failed'
+              s.terminalResult = {
+                kind: 'error',
+                source: 'failed',
+                message: typeof error === 'string' ? error : (error?.message ?? 'The task failed.'),
+                code: typeof error === 'object' ? error.code : undefined,
+                provider: typeof error === 'object' ? error.provider : undefined,
+                ...(attachments.length ? { attachments } : {}),
+              }
+            })
+            await this.fireTerminal(key)
+            return
+          }
           this.mutate(key, s => {
             s.status = 'completed'
             s.terminalResult = {
@@ -651,7 +721,7 @@ export class TaskTracker implements AgentTaskTracker {
               ...(attachments.length ? { attachments } : {}),
             }
           })
-        } catch {
+        } catch (error) {
           // Same post-await identity guard on the failure branch — a replacement
           // during the await must not have its state overwritten with this error.
           if (this.states.get(key)?.taskId !== completedTaskId) return
@@ -659,8 +729,17 @@ export class TaskTracker implements AgentTaskTracker {
             s.status = 'failed'
             s.terminalResult = {
               kind: 'error',
-              source: 'result_fetch',
-              message: 'Failed to retrieve task result after completion',
+              source: isAuthorizationError(error) ? 'authority' : 'result_fetch',
+              message: isAuthorizationError(error)
+                ? 'Host authorization rejected'
+                : 'Failed to retrieve task result after completion',
+              ...(isAuthorizationError(error)
+                ? {
+                    authority: isConfirmedHostAccessRevoked(error)
+                      ? ('revoked' as const)
+                      : ('uncertain' as const),
+                  }
+                : {}),
             }
           })
         }

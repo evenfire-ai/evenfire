@@ -6,23 +6,83 @@
  *
  * Phase 1: Pure type definitions — no runtime behavior changes.
  */
+import type { FileReferenceDigest, FileReferenceV1 } from '@clerum/gfs-interaction-policy'
+import type { LlmProviderId } from '@clerum/llm-providers'
+import type { IncomingMessage as HostIncomingMessage } from '../server/types'
+import type { GfsImageSource } from '../visualInput/policy'
+import type { ApprovalMode } from './approval/approvalMode'
+import type { ShellCardDescriptor } from './approval/shellCard'
+import type { AttachmentReadLedgerSnapshot } from './attachments/attachmentReadBudget'
 import type { SystemPromptParts } from './reasoning/systemPrompt'
 
 // ─── Message Types ──────────────────────────────────────────
 
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool'
 
+/**
+ * Wire provenance of an image part (issue #650). The Host resolves it from the
+ * trusted attachment that produced the bytes, and the Codex V2 contract carries
+ * it so a visual part stays attributable to the message or tool call it came
+ * from. Provenance never reaches a provider that maps parts field by field.
+ */
+export type MessageContentImageSource =
+  | { kind: 'attachment'; attachmentId: string; messageId: string }
+  | { kind: 'tool'; attachmentId: string; toolCallId: string }
+
+/** sourceIdentityOnly is internal projection metadata; it never belongs to the provider wire. */
 export type MessageContentPart =
-  | { type: 'text'; text: string }
-  | { type: 'image'; mimeType: 'image/jpeg' | 'image/png'; data: string }
+  | { type: 'text'; text: string; sourceIdentityOnly?: true }
+  | {
+      type: 'image'
+      mimeType: 'image/jpeg' | 'image/png'
+      data: string
+      /** Extra source copy, omitted from the legacy view while another current frame represents it. */
+      sourceIdentityOnly?: true
+      /** Producer-measured image shape; used by provider-attempt policy without redecoding. */
+      width?: number
+      height?: number
+      /** Optional producer-attached display name for channel-retained demotion notices. */
+      filename?: string
+      /** Strict container framing check result from /ingest; only true images may reach providers. */
+      visualValid?: boolean
+      /**
+       * Optional so pre-#650 producers and provider translators keep compiling;
+       * `codexSubscription` rejects an image part without a usable source
+       * instead of shipping an unattributable frame.
+       */
+      source?: MessageContentImageSource | GfsImageSource
+    }
 
 export interface ChatMessage {
   role: MessageRole
   content: string
-  contentParts?: MessageContentPart[] // only set when tool results have images
+  /**
+   * Set when the turn carries images (user attachments or tool-result frames).
+   * Invariant: when parts are present, `content` is the '\n'-join of the text
+   * parts. The Codex V2 parser enforces that equality, and the local producers
+   * below keep both fields in sync.
+   */
+  contentParts?: MessageContentPart[]
+  /**
+   * Issue #654 / #1640 — distinguishes non-Desktop image origins:
+   * - `'tool_result'`: screenshots/images returned by tools (withheld on non-vision models).
+   * - `'channel_retained'`: images retained from Telegram/Slack/Teams in `ChannelAttachmentStore`
+   *   (demoted gracefully on non-vision models, failover, invalid framing, or visual-limit overflow).
+   * Absent for Desktop `rpc` user inline images, which retain `#654/#669` hard-refusal.
+   */
+  imageOrigin?: 'tool_result' | 'channel_retained'
   tool_call_id?: string
   name?: string
   tool_calls?: ToolCall[] | null
+  /**
+   * Provider reasoning that must accompany the assistant tool call on the next
+   * OpenAI-compatible request. ZAI GLM reasoning models require this field to
+   * remain on the same tool-call message; it is absent for providers that do
+   * not return reasoning.
+   */
+  reasoning_content?: string | null
+  /** Opaque provider state that must travel with this assistant tool-call message. */
+  provider_continuation?: ProviderContinuation
   /**
    * IronClaw invariant #2 (P.3, Opción D): lateral field that points at a
    * spillover blob written by T1.5. `content` always stays a string (a rich
@@ -30,6 +90,70 @@ export interface ChatMessage {
    * format never breaks. The resolver swaps in the full body at resume time.
    */
   spillover_ref?: string
+}
+
+/**
+ * Authoritative text of a message whose parts are present. Codex V2 defines
+ * `content` as the '\n'-join of the text parts, so producers and the provider
+ * adapter derive it from the same place instead of trusting two copies that can
+ * disagree after redaction.
+ */
+export function textContentFromParts(parts: MessageContentPart[]): string {
+  return parts
+    .filter((part): part is Extract<MessageContentPart, { type: 'text' }> => part.type === 'text')
+    .map(part => part.text)
+    .join('\n')
+}
+
+/**
+ * Prepend `prefix` to the text carried by `parts` without reordering them. The
+ * `<turn-context>` block uses this so a message with images keeps `content` and
+ * its text parts equal after the prepend.
+ */
+export function prependTextToParts(
+  parts: MessageContentPart[],
+  prefix: string
+): MessageContentPart[] {
+  const index = parts.findIndex(part => part.type === 'text')
+  if (index < 0) return [{ type: 'text', text: prefix }, ...parts]
+  return parts.map((part, i) =>
+    i === index && part.type === 'text' ? { ...part, text: prefix + part.text } : part
+  )
+}
+
+/**
+ * Opaque reasoning state a provider returned with a tool-call turn, replayed on
+ * the next request of the same tool loop so the model does not re-derive it.
+ */
+export interface ProviderContinuation {
+  /**
+   * Replayed only to a driver with the same four fields. `epoch` identifies the
+   * driver instance: `{provider, model}` alone cannot tell two credentials, or a
+   * cold resume, apart, and a blob is only valid for the account that made it.
+   */
+  owner: {
+    provider: LlmProviderId
+    protocol: 'openai-responses'
+    model: string
+    epoch: string
+  }
+  /**
+   * Original output order. Reasoning items are opaque and never interpreted or
+   * shown. Function calls and the message are markers only: their content comes
+   * from the same ChatMessage's `tool_calls` and `content` at encode time, so
+   * the message stays the single source of truth for what is replayed.
+   */
+  layout: readonly (
+    | { kind: 'reasoning'; item: unknown }
+    | { kind: 'function_call'; call_id: string; id: string }
+    | { kind: 'message'; id: string }
+  )[]
+  /**
+   * Digest of the decoded `{tool_calls, hasContent}`. A message whose calls or
+   * text-presence changed after decode no longer matches, and its layout is not
+   * replayed.
+   */
+  digest: string
 }
 
 export interface ToolCall {
@@ -61,6 +185,53 @@ export interface Attachment {
   sizeBytes?: number
   redactionState?: 'applied' | 'scanned' | 'skipped:binary'
   producer?: string
+  /** Producer-validated provenance; never supplied by model arguments. */
+  visualSource?: GfsImageSource
+  /** Inline `kind:'file'` only: media type the host detected from the bytes. */
+  detectedMediaType?: string
+  /** Inline `kind:'file'` only: digest the host recomputed and verified. */
+  digest?: FileReferenceDigest
+  /**
+   * Inline `kind:'file'` only, set by admission. Internal: it is described to
+   * the model through the turn context and never serialized as content.
+   */
+  fileReference?: FileReferenceV1
+}
+
+/** #666 R4-M2 — file-attachment metadata kept for durable resume, no bytes. */
+export type ResumeFileAttachment = Omit<Attachment, 'dataBase64'> & { kind: 'file' }
+
+/**
+ * #666 R4-M2 — the source message persisted with an approval so a cold
+ * restart rebuilds the file-reference pins and attachment lines. Image
+ * attachments are dropped (their content lives in the frozen snapshot) and
+ * inline file bytes (dataBase64) never persist.
+ */
+export type ResumeSourceMessage = Pick<
+  HostIncomingMessage,
+  | 'content'
+  | 'channelType'
+  | 'channelId'
+  | 'sender'
+  | 'timestamp'
+  | 'messageId'
+  | 'hostRef'
+  | 'threadId'
+  | 'replyThreadId'
+  | 'imageModel'
+  | 'fileReferenceResolutions'
+  | 'locationReferenceResolutions'
+  | 'authorityV2'
+  | 'channelAttachmentIds'
+  | 'attachmentIngestErrors'
+> & {
+  /** Only the team scope survives; the channel's raw payload is not persisted. */
+  metadata?: { teamId: string }
+  attachments?: ResumeFileAttachment[]
+  /** Issue #1640 (X11) — originating verified linked user ID; a cold boot restores it as `admittedLinkedUserId` for the channel reconcile's identity scope. */
+  linkedUserId?: string
+  /** Issue #1640 (X11) — minimal allowlisted provider identity; the channel reconcile's identity scope reads it on a rehydrated approval. */
+  providerIdentity?: HostIncomingMessage['providerIdentity']
 }
 
 // ─── Completion Types ───────────────────────────────────────
@@ -129,6 +300,12 @@ export interface CompletionResponse {
   /** True only when the provider response carried authoritative token counters. */
   usage_reported?: boolean
   finish_reason: FinishReason
+  /**
+   * Physical ledger identity when the provider authorized a spend (Codex).
+   * Absent for static-credential providers that use a separate ticket issuer.
+   */
+  providerAttemptId?: string
+  providerAttemptIndex?: number
 }
 
 export interface ToolCompletionRequest {
@@ -151,6 +328,8 @@ export interface ToolCompletionRequest {
 export interface ToolCompletionResponse {
   content: string | null
   tool_calls: ToolCall[] | null
+  reasoning_content?: string | null
+  provider_continuation?: ProviderContinuation
   usage: TokenUsage
   /** True only when the provider response carried authoritative token counters. */
   usage_reported?: boolean
@@ -170,7 +349,29 @@ export interface ReasoningContext {
 
 export type RespondResult =
   | { type: 'text'; content: string }
-  | { type: 'tool_calls'; calls: ToolCall[]; content?: string; usage?: TokenUsage }
+  | {
+      type: 'tool_calls'
+      calls: ToolCall[]
+      content?: string
+      reasoning_content?: string | null
+      provider_continuation?: ProviderContinuation
+      usage?: TokenUsage
+    }
+  | {
+      /**
+       * The provider stopped at its output limit while emitting tool calls, so
+       * at least the last call's arguments may be partial. The loop decides
+       * whether to ask the model to recover or to end the turn.
+       */
+      type: 'truncated_tool_calls'
+      calls: ToolCall[]
+      content?: string
+      reasoning_content?: string | null
+      usage?: TokenUsage
+      usage_reported?: boolean
+      /** Model that produced the response, for diagnostics. */
+      model?: string
+    }
   | { type: 'need_approval'; approval: PendingApproval }
   | { type: 'error'; error: Error }
 
@@ -183,6 +384,8 @@ export interface ToolResult {
   is_error: boolean
   attachments?: Attachment[]
   metadata?: Record<string, unknown>
+  /** Token estimate of the final model-visible message; not part of its content. */
+  emittedMessageCost?: number
   /**
    * Pre-sanitization content for user-facing output preview.
    * WARNING: bypasses the XML safety wrapper. Do NOT use in LLM messages.
@@ -195,6 +398,19 @@ export interface ToolResult {
    * resume time. Undefined for inline results.
    */
   spillover_ref?: string
+  /**
+   * Set only by a trusted tool's `finalizeResult` (after the safety transform):
+   * the turn ends after this batch with `message` as the reply, and no further
+   * model call is made. Later calls of the batch are answered without running.
+   */
+  stopTurn?: { message: string }
+  /**
+   * Set on a result a pending approval carries from an earlier batch of its
+   * turn: the approval's `context_snapshot` already holds this result's tool
+   * message, so a resume must not append it again. Tool-call ids cannot tell
+   * the batches apart, because some drivers restart them on every response.
+   */
+  answeredInSnapshot?: true
 }
 
 export interface ToolOutput {
@@ -307,6 +523,29 @@ export interface Conversation {
   pending_approval?: PendingApproval
   auto_approved_tools: Set<string>
   /**
+   * Exact tool names denied in this conversation → the user who denied each
+   * (null when unknown). Checked before any allowlist and persisted on
+   * `sessions.denied_tools`. Read and change it only through denialPolicy.
+   */
+  denials?: Map<string, string | null>
+  /**
+   * Session-scoped tools (SESSION_SCOPED_APPROVAL_TOOLS) approved without
+   * "always" during the current task. Every later call of the task proceeds,
+   * including after resumes; `startTurn` clears it when the next user message
+   * starts a new task. Ephemeral (like `auto_approved_tools`): not persisted,
+   * so a cold resume asks again. Absent until the first such approval.
+   */
+  task_approved_tools?: Set<string>
+  /**
+   * Typed git shell commands this task already redirected to `git_read`
+   * (trimmed, whitespace collapsed). Sending the same command again takes the
+   * normal path. Cleared
+   * with `task_approved_tools`; ephemeral, so a cold resume may redirect once more.
+   */
+  task_git_redirected?: Set<string>
+  /** A redirect happened; the next model turn's batch is counted for compliance. */
+  git_redirect_pending?: boolean
+  /**
    * Guardrail doom-loop counter (spec §6.4) — tracks consecutive identical
    * `(resolved tool, effective-input)` tool calls across turns within a task.
    * Ephemeral (like `auto_approved_tools`): not persisted; resets on resume.
@@ -315,6 +554,14 @@ export interface Conversation {
   guardrail_doom_loop?: { lastKey?: string; count: number }
   created_at: Date
   updated_at: Date
+  /**
+   * Server-authoritative session title (spec 15). Materialized on turn 1 from
+   * the first user input (redacted + truncated) and projected to the desktop
+   * catalog. RAM mirror of the durable `sessions.title` column, rehydrated on
+   * cold-load (`reconstruct.ts`). Kept in RAM for dual-store projection parity.
+   * `undefined` until the first turn materializes it (or a future rename sets it).
+   */
+  title?: string
   /**
    * D.1 — task currently in flight for this conversation. Set on `startTurn`,
    * cleared on any terminal transition (complete/fail/cancel). Lives in RAM
@@ -387,6 +634,42 @@ export interface Conversation {
    * `undefined` ⇔ no selection (today's behaviour).
    */
   modelSelections?: Record<string, string>
+  /**
+   * #654 (migration 015) — durable revision of `modelSelections` for this
+   * session, mirrored from `sessions.model_selection_revision` and rehydrated on
+   * cold-load. It is the compare-and-swap token of the selection write: the
+   * writer sends the revision it read, and a write whose base is already stale
+   * is rejected instead of overwriting the row that got there first. `undefined`
+   * ⇔ the row has not been read yet; the durable default is 0.
+   */
+  modelSelectionRevision?: number
+  /**
+   * Stored approval mode (`sessions.approval_mode`, migration 019). Unknown
+   * or missing values read as `manual`. This is the stored choice, not the
+   * effective mode.
+   */
+  approval_mode: ApprovalMode
+  /**
+   * Channel type loaded from `sessions.channel_type`. Set at creation from
+   * the caller's `channelType`, never from the parsed session key. Absent
+   * when the column is null.
+   */
+  channel_type?: string
+  /**
+   * Migration 020 — live verified linked user ID for external channel sessions.
+   * Absent on Desktop `rpc` sessions and legacy pre-migration-020 rows.
+   */
+  linked_user_id?: string | null
+  /**
+   * Last effective mode applied to this in-memory session. Unset until the
+   * first sync. Not persisted.
+   */
+  last_effective_approval_mode?: ApprovalMode
+  /**
+   * Auto-mode shell grants for this chat. Memory only: a cold reconstruct
+   * starts with `wholeTool: false` and an empty command set.
+   */
+  auto_shell_grants: { wholeTool: boolean; commands: Set<string> }
 }
 
 /**
@@ -402,8 +685,9 @@ export interface ContextBreakdown {
      * active (the stable bridge), this reflects natives + the 3 bridge tools
      * only — deferrable MCP schemas LEAVE this array and instead appear
      * transiently in `messages` via `clerum__tool_describe` / `clerum__tool_call`
-     * outputs. So a sharp drop here when the bridge engages is expected, not a
-     * breakdown bug.
+     * outputs. With native `auto` (#1003) the natives larger than the native
+     * discovery budget leave it the same way. So a sharp drop here when either
+     * engages is expected, not a breakdown bug.
      */
     systemTools: number
     metaContext: number
@@ -478,7 +762,36 @@ export interface TurnToolCall {
   spillover_ref?: string
 }
 
+export interface TaskExecutionBudgetSnapshot {
+  elapsedActiveMs: number
+  iterationsUsed: number
+  durationMs: number
+  maxIterations: number
+  /** Cumulative source-read work; payloads are not durable task budget data. */
+  visualReadBytes?: number
+  /**
+   * C15/C16 — the turn's attachment read ledger, carried inside this existing
+   * JSON column. Data-only counts; no file bytes, no content.
+   */
+  attachmentReadLedger?: AttachmentReadLedgerSnapshot
+}
+
 export interface PendingApproval {
+  task_budget?: TaskExecutionBudgetSnapshot
+  /** Set only by reconstruction of migration-marked legacy rows. */
+  legacy_budget?: boolean
+  /**
+   * Durable grant scope of this request (pending_approvals.authorization_scope).
+   * `turn_tools` (the name is historical) marks an ordinary card: approving it
+   * may store the tool's exact name (Always approve) or a per-task approval for
+   * a session-scoped tool, never anything turn-wide. `exact_invocation` (forced
+   * gates, denial re-asks, guardrail and live-tool cards) authorizes only the
+   * call it shows. Legacy NULL rows are treated as exact. Every view derives
+   * "Always approve" eligibility from this field (pendingApprovalView).
+   */
+  authorization_scope?: 'turn_tools' | 'exact_invocation'
+  /** Internal atomic replacement instruction; not persisted in the snapshot. */
+  replaces_request_id?: string
   request_id: string
   tool_name: string
   /** Producer-owned governed replay classification; never inferred by Control UI. */
@@ -495,12 +808,40 @@ export interface PendingApproval {
   /** Attachments collected before suspension. Kept off the LLM message context
    *  but preserved across approval resume so response-file downloads survive. */
   attachments?: Attachment[]
+  /**
+   * #666 R4-M2 — the sanitized source message persisted with the approval so a
+   * cold restart rebuilds the file-reference pins and attachment metadata.
+   * Inline attachment bytes (dataBase64) are stripped before persisting.
+   */
+  sourceMessage?: ResumeSourceMessage
   /** Intent summary (LLM's explanation of why this tool was called),
    *  captured at suspend time so resumeAfterApproval can preserve it on the
    *  re-emitted tool_start event. */
   intent_summary?: string
   /** Exact active-turn context retained while this approval is pending. */
   traceContext?: TraceContextV1 | null
+  /**
+   * U5 — suspension reason. Absent / 'approval_required' is the default HITL
+   * gate (back-compat). 'connect_required' is a REACTIVE OAuth-consent
+   * suspension: the live tool call surfaced a 401 on an oauth mcp-server and the
+   * user must (re)connect before the tool can run. Persisted durably so a cold
+   * restart rehydrates the right kind of suspension — never a generic approval.
+   */
+  reason?: 'approval_required' | 'connect_required'
+  /** U5 — the oauth mcp-server to connect. Set iff reason==='connect_required'. */
+  mcpServerName?: string
+  /**
+   * Why this card asks again: 'denied' = this exact tool was denied in the
+   * chat; 'denials_active' = the tool can start other tools (workflow_trigger,
+   * cron_manage create/enable/trigger) while a denial is active. Live only, not
+   * persisted.
+   */
+  reask?: 'denied' | 'denials_active'
+  /**
+   * Shell card projection. Absent after a restart; that card is answered as once.
+   * Not a database column.
+   */
+  shellCard?: ShellCardDescriptor
 }
 
 // ─── Loop Types ─────────────────────────────────────────────
@@ -509,7 +850,13 @@ export type LoopResult =
   | { type: 'response'; content: string; usage: TokenUsage; attachments?: Attachment[] }
   | { type: 'need_approval'; approval: PendingApproval }
   | { type: 'error'; error: Error }
-  | { type: 'exhaustion'; message: string; iterations: number; attachments?: Attachment[] }
+  | {
+      type: 'exhaustion'
+      reason?: 'iteration_limit' | 'task_budget' | 'turn_stop'
+      message: string
+      iterations: number
+      attachments?: Attachment[]
+    }
   | { type: 'cancelled'; reason?: string }
 
 export type AgentEventType =

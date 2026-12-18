@@ -4,7 +4,7 @@
 // per-image flags rather than pretending one list serves all three consumers.
 //
 // JSON rather than YAML deliberately: scripts here use node: builtins only (the
-// shell-syntax CI job has no npm ci), and GitHub Actions can consume JSON
+// shell-syntax CI jobs have no npm ci), and GitHub Actions can consume JSON
 // directly via fromJSON() for the build matrix. A YAML parser would be a
 // dependency on both sides.
 import fs from 'node:fs'

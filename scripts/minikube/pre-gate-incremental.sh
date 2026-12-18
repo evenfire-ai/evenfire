@@ -25,13 +25,44 @@ INCREMENTAL_UNMAPPED=()
 INCREMENTAL_REPULL_ALL=false
 INCREMENTAL_SHADOWED=()
 INCREMENTAL_DOCKER_ENV_APPLIED=false
+INCREMENTAL_DEADLINE_RUNNER="${INCREMENTAL_DEADLINE_RUNNER:-${PROJECT_DIR}/scripts/minikube/run-with-deadline.mjs}"
+INCREMENTAL_RUNTIME_TIMEOUT_SECONDS="${INCREMENTAL_RUNTIME_TIMEOUT_SECONDS:-30}"
+INCREMENTAL_IMAGE_LOAD_TIMEOUT_SECONDS="${INCREMENTAL_IMAGE_LOAD_TIMEOUT_SECONDS:-1800}"
+
+incremental_validate_deadline() {
+  local name="$1" value="$2" maximum="$3"
+  if ! [[ "${value}" =~ ^[1-9][0-9]*$ ]] || (( 10#${value} > maximum )); then
+    log "ERROR: ${name} must be an integer from 1 to ${maximum}" >&2
+    return 1
+  fi
+}
+
+incremental_validate_deadline INCREMENTAL_RUNTIME_TIMEOUT_SECONDS \
+  "${INCREMENTAL_RUNTIME_TIMEOUT_SECONDS}" 300 || exit 1
+incremental_validate_deadline INCREMENTAL_IMAGE_LOAD_TIMEOUT_SECONDS \
+  "${INCREMENTAL_IMAGE_LOAD_TIMEOUT_SECONDS}" 3600 || exit 1
+[[ -f "${INCREMENTAL_DEADLINE_RUNNER}" ]] || {
+  log "ERROR: bounded runtime helper is missing: ${INCREMENTAL_DEADLINE_RUNNER}" >&2
+  exit 1
+}
+
+incremental_run_with_deadline() {
+  local label="$1" timeout_seconds="$2"
+  shift 2
+  node "${INCREMENTAL_DEADLINE_RUNNER}" \
+    --timeout-seconds "${timeout_seconds}" \
+    --heartbeat-seconds "${MINIKUBE_DOCKER_HEARTBEAT_SECONDS:-20}" \
+    --kill-grace-seconds "${MINIKUBE_DOCKER_KILL_GRACE_SECONDS:-5}" \
+    --label "${label}" -- "$@"
+}
 
 incremental_add_target() {
   local selector="$1" namespace="$2" deployment="$3" target
   target="${selector}|${namespace}|${deployment}"
 
   local existing
-  for existing in "${INCREMENTAL_TARGETS[@]}"; do
+  # The `+` expansion keeps an empty array valid under `set -u` on bash 3.2.
+  for existing in ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}; do
     [[ "${existing}" == "${target}" ]] && return 0
   done
   INCREMENTAL_TARGETS+=("${target}")
@@ -39,13 +70,13 @@ incremental_add_target() {
 
 # The commit the cluster's images were last synced to, or nothing.
 #
-# In ghcr mode the marker is only a usable baseline while the image set it was
-# stamped against is still in place. `make minikube-setup` re-pulls every
-# release image, discarding any shadow build, and does not touch this marker --
-# so a marker whose acquisition stamp predates the current one describes a
-# cluster that no longer exists, and trusting its gitHead would compute an empty
-# delta and gate on release code. Local mode has no such hazard: a full local
-# build puts every image at the tree state the marker names.
+# The marker is only a usable baseline while the image set it was stamped
+# against is still the set the profile can prove. Both a GHCR acquisition and a
+# local build can replace image IDs without changing gitHead; trusting that
+# head after a newer acquisition would compute an empty delta and gate without
+# proving that the running pods use the newly acquired images. A stamp mismatch
+# therefore invalidates the baseline in every image mode; the caller chooses
+# the established full local build or GHCR recovery path below.
 incremental_marker_git_head() {
   local git_head marker_generated
   git_head="$(${KC} get configmap "${CLUSTER_SYNC_STATE_CONFIGMAP}" -n control-plane \
@@ -53,12 +84,11 @@ incremental_marker_git_head() {
   if [[ -z "${git_head}" ]]; then
     return 0
   fi
-  if [[ "${IMAGE_SOURCE}" == "ghcr" ]]; then
-    marker_generated="$(${KC} get configmap "${CLUSTER_SYNC_STATE_CONFIGMAP}" -n control-plane \
-      -o jsonpath='{.data.imagesGeneratedAt}' 2>/dev/null || true)"
-    if [[ "${marker_generated}" != "${IMAGES_GENERATED_AT:-}" ]]; then
-      return 0
-    fi
+  marker_generated="$(${KC} get configmap "${CLUSTER_SYNC_STATE_CONFIGMAP}" -n control-plane \
+    -o jsonpath='{.data.imagesGeneratedAt}' 2>/dev/null || true)"
+  if [[ -z "${marker_generated}" || -z "${IMAGES_GENERATED_AT:-}" ||
+        "${marker_generated}" != "${IMAGES_GENERATED_AT}" ]]; then
+    return 0
   fi
   printf '%s' "${git_head}"
 }
@@ -77,13 +107,21 @@ incremental_use_minikube_docker() {
     INCREMENTAL_DOCKER_ENV_APPLIED=true
     return 0
   fi
-  if ! env_script="$(minikube -p "${PROFILE}" docker-env)"; then
+  if ! env_script="$(incremental_run_with_deadline incremental-docker-env \
+    "${INCREMENTAL_RUNTIME_TIMEOUT_SECONDS}" \
+    minikube -p "${PROFILE}" docker-env --shell bash)" || \
+     [[ -z "${env_script}" ]] || \
+     ! grep -Eq '(^|[[:space:]])export[[:space:]]+DOCKER_HOST=' <<<"${env_script}"; then
     # >&2 because this runs inside a command substitution on the baseline
     # path, where anything on stdout would be captured AS the baseline.
-    log "ERROR: could not point Docker at minikube's daemon; a shadow build would land in the wrong daemon" >&2
+    log "ERROR: DOCKER_ENV_UNRESOLVED: could not point Docker at minikube's daemon; a shadow build would land in the wrong daemon" >&2
     exit 1
   fi
   eval "${env_script}"
+  if [[ -z "${DOCKER_HOST:-}" ]]; then
+    log "ERROR: DOCKER_ENV_UNRESOLVED: minikube docker-env did not set DOCKER_HOST" >&2
+    exit 1
+  fi
   unset DOCKER_API_VERSION 2>/dev/null || true
   INCREMENTAL_DOCKER_ENV_APPLIED=true
 }
@@ -101,7 +139,9 @@ incremental_release_baseline_commit() {
   incremental_use_minikube_docker
   for probe in control-api workflow-recipes external-rest-api; do
     ref="ghcr.io/evenfire-ai/${probe}:${IMAGE_TAG}"
-    revision="$(docker inspect --format='{{index .Config.Labels "org.opencontainers.image.revision"}}' "${ref}" 2>&1)"
+    revision="$(incremental_run_with_deadline incremental-image-inspect \
+      "${INCREMENTAL_RUNTIME_TIMEOUT_SECONDS}" \
+      docker inspect --format='{{index .Config.Labels "org.opencontainers.image.revision"}}' "${ref}")"
     rc=$?
     if [[ "${rc}" -ne 0 ]]; then
       continue
@@ -154,6 +194,34 @@ incremental_classify_path() {
     channel-reader/*) incremental_add_target channel-reader channels channel-reader-chatllm ;;
     mcp-proxy/*) incremental_add_target mcp-proxy mcp-server mcp-proxy ;;
     control-ui/*) incremental_add_target control-ui control-plane control-ui ;;
+    packages/jwt-key-policy/*)
+      # All three images consume this one policy/store package. Package-only
+      # changes must rebuild each consumer, including GHCR shadow builds.
+      incremental_add_target control-api control-plane control-api
+      incremental_add_target external-rest-api profiles external-rest-api
+      incremental_add_target rpc-proxy rpc-proxy rpc-proxy
+      ;;
+    packages/desktop-app-links/*)
+      # The control-api, external-rest-api, mcp-host, profile-ui and
+      # workflow-recipes Dockerfiles COPY this package (share links, desktop
+      # discovery, EvenDrive web links in agent results, the desktop hand-off
+      # links, and EvenDrive links on recipe outputs), so a package-only change
+      # rebuilds exactly those images. The `workflow` selector also rebuilds
+      # workflow-coordinator, whose Dockerfile COPYs the package too.
+      # desktop-app also depends on it but ships no cluster image.
+      incremental_add_target control-api control-plane control-api
+      incremental_add_target external-rest-api profiles external-rest-api
+      incremental_add_target mcp-host mcp-host chatllm
+      incremental_add_target profile-ui profiles profile-ui
+      incremental_add_target workflow control-plane workflow-recipes
+      ;;
+    packages/gfs-interaction-policy/*)
+      # Control UI imports the GFS naming policy and mcp-host imports the
+      # FileReference v1 contract and byte classifier; both Dockerfiles COPY
+      # the package, so a change here changes exactly those two image outputs.
+      incremental_add_target control-ui control-plane control-ui
+      incremental_add_target mcp-host mcp-host chatllm
+      ;;
     packages/display-field/*)
       # display-field is consumed ONLY by the control-api and control-ui images
       # (their Dockerfiles COPY it and their field validation runs off it), so a
@@ -165,8 +233,19 @@ incremental_classify_path() {
       incremental_add_target control-api control-plane control-api
       incremental_add_target control-ui control-plane control-ui
       ;;
+    packages/session-catalog-contract/*)
+      # The control-api (catalog ingest and wire validation), mcp-host (catalog
+      # outbox and rebuild wire) and host-context-controller (rebuild
+      # registration) Dockerfiles COPY this package, so a package-only change
+      # rebuilds exactly those three images.
+      incremental_add_target control-api control-plane control-api
+      incremental_add_target mcp-host mcp-host chatllm
+      incremental_add_target host-context-controller control-plane host-context-controller
+      ;;
     profile-ui/*) incremental_add_target profile-ui profiles profile-ui ;;
     webhook-proxy/*) incremental_add_target webhook-proxy webhook-ingress webhook-proxy ;;
+    codex-llm-proxy/*) incremental_add_target codex-llm-proxy control-plane codex-llm-proxy ;;
+    grok-llm-proxy/*) incremental_add_target grok-llm-proxy control-plane grok-llm-proxy ;;
     tests/e2e/fixtures/workflow-plugin-sdk-e2e/*)
       incremental_add_target workflow-plugin-sdk-e2e sandbox-recipes workflow-plugin-sdk-e2e
       ;;
@@ -324,12 +403,16 @@ incremental_shadow_selector() {
       log "  ${local_ref} has no published counterpart; the local build is what runs"
       continue
     fi
-    if ! docker tag "${local_ref}" "${shadow_ref}"; then
+    if ! incremental_run_with_deadline incremental-image-tag \
+      "${INCREMENTAL_RUNTIME_TIMEOUT_SECONDS}" \
+      docker tag "${local_ref}" "${shadow_ref}"; then
       log "ERROR: could not shadow ${shadow_ref} with ${local_ref}; the gate would test undeployed code"
       exit 1
     fi
     if [[ "${MINIKUBE_MULTI_NODE:-false}" == "true" ]]; then
-      minikube -p "${PROFILE}" image load "${shadow_ref}" >/dev/null
+      incremental_run_with_deadline incremental-image-load \
+        "${INCREMENTAL_IMAGE_LOAD_TIMEOUT_SECONDS}" \
+        minikube -p "${PROFILE}" image load "${shadow_ref}" >/dev/null
     fi
     INCREMENTAL_SHADOWED+=("${shadow_ref} <- ${local_ref}")
     shadowed=$((shadowed + 1))
@@ -399,7 +482,10 @@ incremental_build_images() {
     log "Building all images because the change cannot be safely targeted"
     (
       cd "${PROJECT_DIR}"
-      make minikube-build-images
+      # pre-gate-sync already holds the profile lock; the target's lock wrapper
+      # must validate that lease instead of acquiring it again (PROFILE_BUSY).
+      # minikube-verify-images has no lock wrapper and needs no lease.
+      T2_SKIP_LOCK=true T2_LOCK_TOKEN="${T2_LOCK_TOKEN}" make minikube-build-images
       make minikube-verify-images
     )
     return 0
@@ -433,7 +519,8 @@ incremental_build_images_ghcr() {
     log "Re-pulling the release image set (${IMAGE_TAG}) before shadowing the changed images"
     (
       cd "${PROJECT_DIR}"
-      make minikube-pull-images
+      # Same inherited lease as the full local build above.
+      T2_SKIP_LOCK=true T2_LOCK_TOKEN="${T2_LOCK_TOKEN}" make minikube-pull-images
       make minikube-verify-images
     )
   fi
@@ -463,6 +550,9 @@ incremental_build_images_ghcr() {
 incremental_restart_targets() {
   local target selector remainder namespace deployment deployment_key deployment_probe
   local restarted="|"
+  local restart_rpc_proxy=false restart_hcc=false
+  local -a restart_hosts=()
+  local restart_hosts_count=0
 
   for target in "${INCREMENTAL_TARGETS[@]}"; do
     selector="${target%%|*}"
@@ -470,6 +560,19 @@ incremental_restart_targets() {
     namespace="${remainder%%|*}"
     deployment="${remainder#*|}"
     deployment_key="|${namespace}/${deployment}|"
+
+    # These three workloads form one protocol transition. Defer them until
+    # after independent service restarts so the RPC Proxy / HCC / Host order is
+    # selected by the explicit cohort barrier below.
+    case "${namespace}/${deployment}" in
+      rpc-proxy/rpc-proxy) restart_rpc_proxy=true; continue ;;
+      control-plane/host-context-controller) restart_hcc=true; continue ;;
+      mcp-host/*)
+        restart_hosts+=("${deployment}")
+        restart_hosts_count=$((restart_hosts_count + 1))
+        continue
+        ;;
+    esac
 
     [[ "${restarted}" == *"${deployment_key}"* ]] && continue
     restarted+="${namespace}/${deployment}|"
@@ -485,9 +588,9 @@ incremental_restart_targets() {
     ${KC} rollout restart "deployment/${deployment}" -n "${namespace}" >/dev/null
     log "Restarted ${namespace}/${deployment} for image selector ${selector}"
     if [[ "${namespace}/${deployment}" == "gfs/gfsc-reader" ]]; then
-      # HCC owns the reader template and strips kubectl's restartedAt
-      # annotation. The canonical shim judges Ready replicas/pods instead of
-      # waiting forever on a deployment generation HCC can rewrite.
+      # HCC now preserves kubectl's restartedAt. The canonical shim still
+      # judges Ready replicas/pods because leftover ReplicaSets can poison a
+      # generation-based wait.
       PATH="${PROJECT_DIR}/scripts/minikube/gfs-rollout-shim:${PATH}" \
         CONTEXT="${PROFILE}" ${KC} rollout status "deployment/${deployment}" \
           -n "${namespace}" --timeout=120s >/dev/null
@@ -495,6 +598,19 @@ incremental_restart_targets() {
       rollout_if_present "${namespace}" "${deployment}"
     fi
   done
+
+  if [[ "${restart_rpc_proxy}" == true || "${restart_hcc}" == true ||
+        "${restart_hosts_count}" -gt 0 ]]; then
+    local -a edge_args=(restart-targets --context "${PROFILE}")
+    [[ "${restart_rpc_proxy}" != true ]] || edge_args+=(--restart-proxy)
+    [[ "${restart_hcc}" != true ]] || edge_args+=(--restart-hcc)
+    local host_target
+    for host_target in ${restart_hosts[@]+"${restart_hosts[@]}"}; do
+      edge_args+=(--restart-host "${host_target}")
+    done
+    bash "${PROJECT_DIR}/scripts/minikube/rollout-rpc-proxy-edge-protocol.sh" \
+      "${edge_args[@]}"
+  fi
 }
 
 incremental_requires_database_reconcile() {

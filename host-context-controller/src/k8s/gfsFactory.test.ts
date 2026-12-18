@@ -39,6 +39,8 @@ const config: GfsFactoryConfig = {
   readerPgSecretKey: 'connection-string',
   driveName: 'main',
   tokenAudience: 'gfs-controller',
+  agentReadRlPerMinPerReplica: 300,
+  agentWriteRlPerMinPerReplica: 120,
 }
 
 function gfs(spec: GlobalFileSystemCRD['spec'] = {}): GlobalFileSystemCRD {
@@ -147,6 +149,12 @@ describe('gfsFactory writer Deployment', () => {
       'gfs-controller-db'
     )
     expect(byName('GFS_JWT_PUBLIC_KEY')?.valueFrom?.configMapKeyRef?.name).toBe('gfs-config')
+    // The controller has no call to control-api, so it gets no control-api
+    // credential: the permission-store DSN is its only Secret reference.
+    expect(env.filter(e => e.valueFrom?.secretKeyRef).map(e => e.name)).toEqual([
+      'GFS_PG_CONNECTION_STRING',
+    ])
+    expect(env.filter(e => e.name.startsWith('GFS_CONTROL_API_'))).toEqual([])
     expect(byName('GFS_SYNC_COPY_MAX_OBJECTS')).toBeUndefined()
     expect(byName('GFS_SYNC_COPY_MAX_BYTES')).toBeUndefined()
     expect(byName('GFS_SYNC_COPY_TIMEOUT_MS')).toBeUndefined()
@@ -163,8 +171,8 @@ describe('gfsFactory writer Deployment', () => {
       maxWriteBodyBytes: '25165824',
       uploadV2Enabled: 'true',
       uploadProtocolMaxFileBytes: '1073741824',
-      uploadProductMaxFileBytes: '209715200',
-      uploadMaxFileBytes: '209715200',
+      uploadProductMaxFileBytes: '314572800',
+      uploadMaxFileBytes: '314572800',
       uploadPreferredChunkBytes: '8388608',
       uploadMaxChunkBytes: '16777216',
       uploadMinPartBytes: '1048576',
@@ -184,8 +192,8 @@ describe('gfsFactory writer Deployment', () => {
     }
     const uploadEnv = {
       GFS_UPLOAD_PROTOCOL_MAX_FILE_BYTES: '1073741824',
-      GFS_UPLOAD_PRODUCT_MAX_FILE_BYTES: '209715200',
-      GFS_UPLOAD_MAX_FILE_BYTES: '209715200',
+      GFS_UPLOAD_PRODUCT_MAX_FILE_BYTES: '314572800',
+      GFS_UPLOAD_MAX_FILE_BYTES: '314572800',
       GFS_UPLOAD_PREFERRED_CHUNK_BYTES: '8388608',
       GFS_UPLOAD_MAX_CHUNK_BYTES: '16777216',
       GFS_UPLOAD_MIN_PART_BYTES: '1048576',
@@ -219,6 +227,30 @@ describe('gfsFactory writer Deployment', () => {
       if (role === 'writer') expect(byName('GFS_UPLOAD_V2_ENABLED')?.value).toBe('true')
       else expect(byName('GFS_UPLOAD_V2_ENABLED')).toBeUndefined()
     }
+  })
+
+  it('sets both agent rate-limit budgets from the operator config on every role', () => {
+    const configured = {
+      ...config,
+      agentReadRlPerMinPerReplica: 45,
+      agentWriteRlPerMinPerReplica: 7,
+    }
+    const roles = ['writer', 'reader'] as const
+    const seen: string[] = []
+    for (const role of roles) {
+      const env =
+        buildDeployment(gfs(), configured, role).spec?.template.spec?.containers[0].env ?? []
+      const byName = (name: string) => env.filter(item => item.name === name)
+      expect(byName('GFS_STORAGE_ROLE')[0]?.value).toBe(role)
+      expect(byName('GFS_AGENT_READ_RL_PER_MIN_PER_REPLICA')).toEqual([
+        { name: 'GFS_AGENT_READ_RL_PER_MIN_PER_REPLICA', value: '45' },
+      ])
+      expect(byName('GFS_AGENT_WRITE_RL_PER_MIN_PER_REPLICA')).toEqual([
+        { name: 'GFS_AGENT_WRITE_RL_PER_MIN_PER_REPLICA', value: '7' },
+      ])
+      seen.push(role)
+    }
+    expect(seen).toEqual(['writer', 'reader'])
   })
 
   it('runs non-root, drops all caps, read-only rootfs (reconciler owns securityContext)', () => {
@@ -347,6 +379,9 @@ describe('gfsFactory NetworkPolicies', () => {
     expect(pg).toBeDefined()
     const pgTo = pg?.to?.[0] as { podSelector?: { matchLabels?: Record<string, string> } }
     expect(pgTo.podSelector?.matchLabels?.app).toBe('control-postgres')
+    // DNS and Postgres are the whole egress: no path to control-api.
+    expect(egress).toHaveLength(2)
+    expect(egress.filter(r => r.ports?.some(p => p.port === 8090))).toEqual([])
   })
 
   it('adds kube-dns service-ip egress only when GKE NodeLocal DNS CIDR is configured', () => {

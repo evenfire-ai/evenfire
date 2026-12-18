@@ -13,10 +13,62 @@ export interface McpServerTransport {
 }
 
 /**
+ * Reference to a key within a Kubernetes Secret.
+ */
+export interface McpServerSecretRef {
+  name: string
+  key: string
+}
+
+/**
+ * OAuth broker configuration for an mcp-server (auth.type === 'oauth').
+ *
+ * Present iff `spec.auth.type === 'oauth'`. control-api owns the OAuth flow and
+ * resolves tokens per connection just-in-time; HCC does NOT mount the token as
+ * env (invariant O4 stays intact — this type only lets the controller type the
+ * discriminator; the runtime token carril is mcp-host's, not HCC's).
+ */
+export interface McpServerOAuth {
+  id: string
+  // Baked-carril only. Full control-api adapter set — must mirror the
+  // mcpserver.yaml `oauth.provider` enum, control-api `providers.ts`
+  // `OAuthProvider`, and workflow-recipes `OAuthProvider`. U2 (spec 06) added
+  // monday/clickup/vercel. The sourced carriles (`spec.oauth.source: 'remote'`
+  // — spec 02 — and `'generic'` — spec 01 S3) carry NO provider and instead
+  // pin their own endpoints/knobs; those fields are deliberately NOT modelled
+  // here because HCC reads only `grantScope` (deriveAuthKind) and `bearerInBody`
+  // from the oauth block (the CR is spread verbatim into the inventory in
+  // k8sClient, so unmodelled sourced fields pass through untyped and unread —
+  // the token carril is mcp-host's/control-api's, never HCC's). A generic/remote
+  // CR therefore flows through HCC with `provider` absent at runtime; no HCC
+  // read dereferences it. Do not "fix" this by adding 'generic'/'remote' to the
+  // provider union — they are carriles, not providers (Option A, spec 01 DEC-28).
+  provider:
+    | 'salesforce'
+    | 'slack'
+    | 'notion'
+    | 'microsoft-graph'
+    | 'google'
+    | 'monday'
+    | 'clickup'
+    | 'vercel'
+  clientIdRef: McpServerSecretRef
+  clientSecretRef: McpServerSecretRef
+  scopes?: string[]
+  backgroundAccess?: boolean
+  grantScope?: 'user' | 'context'
+  // Remote transport quirk (mini-spec 19 §D-8, CRD IMM-6): true iff the resource
+  // advertises `bearer_methods_supported:["body"]`, so mcp-host must present the
+  // access token in the request body, not the Authorization header. Non-secret;
+  // HCC only projects it to the inventory (as AuthorizedMcpServerInfo.bearerInBody).
+  bearerInBody?: boolean
+}
+
+/**
  * McpServer authentication configuration.
  */
 export interface McpServerAuth {
-  type: 'none' | 'bearer' | 'basic' | 'apiKey'
+  type: 'none' | 'bearer' | 'basic' | 'apiKey' | 'oauth'
   secretRef?: string
   secretKey?: string
 }
@@ -109,7 +161,6 @@ export interface McpServerSpec {
   // Ownership contract:
   // - managed:true or omitted => HCC owns the runtime.
   // - managed:false => WRC owns the runtime; HCC only exposes discovery/status.
-  contextRef: string
   description?: string
   image: string
   imagePullPolicy?: 'Always' | 'IfNotPresent' | 'Never'
@@ -121,6 +172,9 @@ export interface McpServerSpec {
   args?: string[]
   transport: McpServerTransport
   auth?: McpServerAuth
+  // OAuth broker config; present iff auth.type === 'oauth'. Typing only — HCC
+  // does NOT mount the resolved token as env (O4 stays intact).
+  oauth?: McpServerOAuth
   serverConfig?: McpServerConfig
   envMapping?: McpServerEnvMapping
   env?: McpServerEnvVar[]
@@ -361,6 +415,22 @@ export interface ContextCRD {
 export interface HostModelSpec {
   provider?: LlmProviderId
   name?: string
+  connectionRef?: string
+}
+
+export interface HostAllowedModel {
+  provider?: string
+  model?: string
+}
+
+export interface HostLlmPolicyFallback {
+  provider?: string
+  model?: string
+  credentialSlot?: string
+}
+
+export interface HostLlmPolicySpec {
+  fallbacks?: HostLlmPolicyFallback[]
 }
 
 export interface HostDesktopSpec {
@@ -384,9 +454,32 @@ export type HostWorkflowControlScope =
   | 'workflow:approval:resolve'
   | 'workflow:approval:decide'
 
+export type DerivedPlatformScope = 'llm:codex:execute' | 'llm:grok:execute'
+// The full effective runtime control scope set minted into an mcp-host control
+// JWT: the user-declarable workflow-control scopes PLUS every HCC-derived scope
+// — `oauth:user-token` (see {@link HostRuntimeControlScope}) and the codex
+// `llm:codex:execute` derive. Both derives can co-occur on one Host, so this
+// must be their union, not either alone.
+export type EffectiveMcpHostControlScope = HostRuntimeControlScope | DerivedPlatformScope
+
 export interface HostWorkflowControlSpec {
   scopes?: HostWorkflowControlScope[]
 }
+
+/**
+ * Runtime control scopes minted into an mcp-host's control JWT. This is the
+ * DERIVED superset of the user-declarable {@link HostWorkflowControlScope}:
+ * HCC appends `oauth:user-token` for a Host runtime that fronts an enabled
+ * `auth.type: oauth` mcp-server, so the mcp-host can call control-api's OAuth
+ * user-token broker on that connection's behalf.
+ *
+ * `oauth:user-token` is HCC-derived and MUST NEVER be user-declarable: it is
+ * deliberately absent from {@link HostWorkflowControlScope} and from the Host
+ * CRD `spec.workflowControl.scopes` enum. HCC computes it per reconcile from
+ * the referenced Context's McpServer allow-list; nothing writes it back to the
+ * Host CR.
+ */
+export type HostRuntimeControlScope = HostWorkflowControlScope | 'oauth:user-token'
 
 /**
  * A single installed-hook reference inside Host.spec.guardrails.hooks[phase].
@@ -430,9 +523,11 @@ export interface HostGuardrailsSpec {
 export interface HostSpec {
   host: string
   contextRef: string
-  secretRef: string
+  secretRef?: string
   channels?: string[]
   model?: HostModelSpec
+  allowedModels?: HostAllowedModel[]
+  llmPolicy?: HostLlmPolicySpec
   approval?: Record<string, unknown>
   desktop?: HostDesktopSpec
   lifecycle?: HostLifecycleSpec
@@ -460,10 +555,12 @@ export interface HostLifecycleStatus {
   state: HostLifecycleState
   /**
    * Highest observed Host generation whose wake trigger has been handled.
-   * Written by the mcp-host runtime; HCC only preserves it across writes.
+   * Written by HCC itself when it handles a wake (statelessLifecycleExecutor:
+   * the wake fast-path and the pre-scale-down wake guard); other lifecycle
+   * writes preserve it.
    */
   wakeHandledGeneration: number
-  /** Human-readable explanation when the stateless request was rejected. */
+  /** Human-readable rejection or temporary suspension-block reason. */
   reason?: string
 }
 
@@ -504,9 +601,12 @@ export interface HostCRD {
 
 // ─── CommunicationChannel CRD ──────────────────────────────────────────────
 //
-// HCC only inspects `spec.hostRef` to count CCs per Host (see #281). The full
-// CC schema (telegram[], email[], slack[] adapter configs) is owned by the
-// per-Host channel-reader pod's own CC watch and never enters HCC's model.
+// HCC reads only `spec.hostRef` and `spec.credentialsSecretRef.name`: the first
+// groups CommunicationChannels per Host (#281), the second decides the
+// channel's SecretResolved condition and, only when it names the channel's own
+// credentials Secret, adds that Secret to the per-Host reader's Role and
+// credentials revision. The full CC schema (telegram[], email[], slack[] adapter configs) is
+// owned by the per-Host channel-reader pod's own CC watch and never enters HCC's model.
 
 export interface CommunicationChannelSpec {
   hostRef: string
@@ -569,9 +669,13 @@ export interface McpServerStatus {
 export interface McpServerInfo {
   name: string
   description?: string
-  contextRef: string
   transport: McpServerTransport
   auth?: McpServerAuth
+  // OAuth broker config; present iff auth.type === 'oauth'. Discovery metadata
+  // only — mcp-host dispatches the per-connection partition from `authKind`
+  // (derived separately), not from this field, which currently has no consumer.
+  // HCC does NOT mount the resolved token as env (O4 stays intact).
+  oauth?: McpServerOAuth
   enabled: boolean
   status: McpServerStatus
 }
@@ -581,6 +685,7 @@ export interface McpServerInfo {
  */
 export interface McpServersResponse {
   servers: McpServerInfo[]
+  // Legacy constant '*' of the v1 route; no consumer reads it. Goes away with that route.
   contextRef: string
   timestamp: string
 }

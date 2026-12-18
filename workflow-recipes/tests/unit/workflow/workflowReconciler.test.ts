@@ -7,7 +7,10 @@
  * Deps: { coreApi, customApi, networkingApi, batchApi?, config, tokenFactory }
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type * as k8s from '@kubernetes/client-node'
+import type { CodexExecutionProjection } from '@clerum/codex-catalog-projection'
 import { mintRecipeHostGfsToken } from '../../../src/gfsBinding'
+import { captureLogger } from '../../../src/reconciler/__tests__/captureLogger'
 import {
   resolveStatefulSetHeadlessServiceName,
   resolveWorkloadMcpServerLabel,
@@ -17,12 +20,36 @@ import {
   issueMcpHostRuntimeTokens,
   issueMcpHostWorkflowControlToken,
 } from '../../../src/workflow/mcpHostRuntimeTokenIssuerClient'
-import { buildMcpHostRouteAliasServiceName } from '../../../src/workflow/resourceNames'
+import { buildWorkflowNetworkPolicies } from '../../../src/workflow/networkPolicyFactory'
+import type { NetworkPolicyPassSummary } from '../../../src/workflow/pluginWorkloadSdkProvisioner'
 import {
+  buildArtifactReaderHeadlessService,
+  buildMcpHostHeadlessService,
+  buildMcpHostRouteAliasHeadlessService,
+  buildSnippetRunnerHeadlessService,
+} from '../../../src/workflow/podFactory'
+import {
+  buildArtifactReaderServiceName,
+  buildMcpHostRouteAliasServiceName,
+  buildMcpHostServiceName,
+  buildSnippetRunnerServiceName,
+} from '../../../src/workflow/resourceNames'
+import { deriveWorkflowRuntimePlan } from '../../../src/workflow/runtimePlan'
+import {
+  LEGACY_NETWORK_POLICY_DELETE_BACKOFF_BASE_MS,
+  LegacyNetworkPolicyDeletePendingError,
   type WorkflowRecipeSpec,
   WorkflowReconciler,
   type WorkflowReconcilerDeps,
+  buildNetworkPolicyConvergedCondition,
+  buildNetworkPolicyOwnershipConditions,
+  hasLegacyNetworkPolicyDeletePendingMarker,
+  networkPolicyConditionsChanged,
+  networkPolicyMarkerConditions,
+  networkPolicyMarkerFacts,
+  translateNetworkPolicyPassSummary,
 } from '../../../src/workflow/workflowReconciler'
+import { asApiserverNetworkPolicy } from './asApiserverNetworkPolicy'
 
 vi.mock('../../../src/workflow/mcpHostRuntimeTokenIssuerClient', () => ({
   issueMcpHostRuntimeTokens: vi.fn().mockResolvedValue({
@@ -353,6 +380,126 @@ function makeNetworkingApi() {
   }
 }
 
+/**
+ * Stateful NetworkPolicy double. Stored objects are what the apiserver would
+ * return (`asApiserverNetworkPolicy`), never the body that was sent, so a
+ * second pass only converges if the comparison tolerates apiserver defaults.
+ * create rejects 409 when present; replace rejects 404 when absent and 409 on a
+ * stale resourceVersion.
+ */
+function makeApiserverNetworkingApi() {
+  const live = new Map<string, k8s.V1NetworkPolicy>()
+  let revision = 100
+  const key = (namespace: string, name: string) => `${namespace}/${name}`
+  const store = (namespace: string, body: k8s.V1NetworkPolicy): k8s.V1NetworkPolicy => {
+    revision += 1
+    const stored = asApiserverNetworkPolicy({
+      ...body,
+      metadata: { ...body.metadata, namespace },
+    })
+    stored.metadata = { ...stored.metadata, resourceVersion: String(revision) }
+    live.set(key(namespace, stored.metadata.name!), stored)
+    return structuredClone(stored)
+  }
+  const api = {
+    createNamespacedNetworkPolicy: vi.fn(
+      async ({ namespace, body }: { namespace: string; body: k8s.V1NetworkPolicy }) => {
+        if (live.has(key(namespace, body.metadata!.name!))) throw { code: 409 }
+        return store(namespace, body)
+      }
+    ),
+    readNamespacedNetworkPolicy: vi.fn(
+      async ({ name, namespace }: { name: string; namespace: string }) => {
+        const found = live.get(key(namespace, name))
+        if (!found) throw { code: 404 }
+        return structuredClone(found)
+      }
+    ),
+    replaceNamespacedNetworkPolicy: vi.fn(
+      async ({
+        name,
+        namespace,
+        body,
+      }: {
+        name: string
+        namespace: string
+        body: k8s.V1NetworkPolicy
+      }) => {
+        const found = live.get(key(namespace, name))
+        if (!found) throw { code: 404 }
+        if (body.metadata?.resourceVersion !== found.metadata?.resourceVersion) {
+          throw { code: 409 }
+        }
+        return store(namespace, body)
+      }
+    ),
+    deleteNamespacedNetworkPolicy: vi.fn(
+      async ({ name, namespace }: { name: string; namespace: string }) => {
+        if (!live.delete(key(namespace, name))) throw { code: 404 }
+        return {}
+      }
+    ),
+    listNamespacedNetworkPolicy: vi.fn(
+      async ({ namespace, labelSelector }: { namespace: string; labelSelector?: string }) => ({
+        items: [...live.values()]
+          .filter(
+            policy =>
+              (policy.metadata?.namespace ?? namespace) === namespace &&
+              policyMatchesLabelSelector(policy.metadata?.labels, labelSelector)
+          )
+          .map(policy => structuredClone(policy)),
+      })
+    ),
+  }
+  return { api, live, key }
+}
+
+function policyMatchesLabelSelector(
+  labels: Record<string, string> | undefined,
+  labelSelector: string | undefined
+): boolean {
+  if (!labelSelector) return true
+  const present = labels ?? {}
+  return labelSelector.split(',').every(term => {
+    const trimmed = term.trim()
+    const eq = trimmed.indexOf('=')
+    if (eq < 0) return false
+    return present[trimmed.slice(0, eq)] === trimmed.slice(eq + 1)
+  })
+}
+
+function createdPolicyNames(networkingApi: ReturnType<typeof makeNetworkingApi>): string[] {
+  return networkingApi.createNamespacedNetworkPolicy.mock.calls.map(
+    ([arg]) => (arg as { body?: k8s.V1NetworkPolicy }).body?.metadata?.name ?? ''
+  )
+}
+
+function captureRunLaneNetworkPolicyLogs(): {
+  entries: Array<Record<string, unknown>>
+  restore: () => void
+} {
+  const previousLevel = process.env.LOG_LEVEL
+  process.env.LOG_LEVEL = 'info'
+  const entries: Array<Record<string, unknown>> = []
+  const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+    const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk as Uint8Array).toString()
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('{')) continue
+      const parsed = JSON.parse(line) as Record<string, unknown>
+      if (String(parsed.msg).includes('NetworkPolicy')) entries.push(parsed)
+    }
+    return true
+  }) as unknown as typeof process.stdout.write)
+  return {
+    entries,
+    restore: () => {
+      spy.mockRestore()
+      if (previousLevel === undefined) delete process.env.LOG_LEVEL
+      else process.env.LOG_LEVEL = previousLevel
+    },
+  }
+}
+
 function hasPublicHttpEgressRule(policy: {
   spec?: {
     egress?: Array<{
@@ -484,6 +631,36 @@ function makeEncodedGfsAccess(
       scopes,
     })
   ).toString('base64')
+}
+
+type LiveService = ReturnType<typeof buildMcpHostHeadlessService>
+
+function asLiveService(service: LiveService, resourceVersion: string): LiveService {
+  return { ...service, metadata: { ...service.metadata, resourceVersion } }
+}
+
+/** Serve `readNamespacedService` from a fixed set of live Services; 404 for any other name. */
+function serveLiveServices(deps: WorkflowReconcilerDeps, live: LiveService[]): void {
+  const byKey = new Map(
+    live.map(service => [`${service.metadata?.namespace}/${service.metadata?.name}`, service])
+  )
+  vi.mocked(deps.coreApi.readNamespacedService).mockImplementation(async ({ name, namespace }) => {
+    const service = byKey.get(`${namespace}/${name}`)
+    if (!service) throw { code: 404 }
+    return structuredClone(service)
+  })
+}
+
+function createdServiceNamesOf(deps: WorkflowReconcilerDeps): Array<string | undefined> {
+  return vi
+    .mocked(deps.coreApi.createNamespacedService)
+    .mock.calls.map(([arg]) => arg.body?.metadata?.name)
+}
+
+function serviceReadsOf(deps: WorkflowReconcilerDeps, name: string): number {
+  return vi
+    .mocked(deps.coreApi.readNamespacedService)
+    .mock.calls.filter(([arg]) => arg.name === name).length
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -1866,7 +2043,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('refreshes runtime HTTP egress policies with DNS overlap for active snippets', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
       metadata: {
         resourceVersion: 'rv-1',
@@ -1913,6 +2089,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
       ([arg]) => arg.body?.metadata?.name === 'test-wf-snippet-runner-egress'
     )?.[0].body
     expect(replaced).toBeDefined()
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-snippet-runner-egress')
     expect(publicHttpEgressCidrs(replaced!)).toEqual(['93.184.216.34/32', '93.184.216.35/32'])
     expect(replaced!.metadata!.annotations).toMatchObject({
       'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.35/32',
@@ -1926,7 +2103,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('refreshes coordinator and snippet runtime HTTP egress policies with one overlap window', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     const laterPreviousExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
     networkingApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
       if (name === 'test-wf-coord-to-wrc') {
@@ -2001,6 +2177,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
     for (const name of ['test-wf-coord-to-wrc', 'test-wf-snippet-runner-egress']) {
       const policy = replacedPolicies[name]
       expect(policy).toBeDefined()
+      expect(createdPolicyNames(networkingApi)).not.toContain(name)
       expect(publicHttpEgressCidrs(policy!)).toEqual([
         '93.184.216.33/32',
         '93.184.216.34/32',
@@ -2028,7 +2205,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('does not extend older runtime HTTP egress CIDR expiries during a new DNS rollover', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     const olderPreviousExpiresAt = new Date(Date.now() + 60 * 1000).toISOString()
     networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
       metadata: {
@@ -2079,6 +2255,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
       ([arg]) => arg.body?.metadata?.name === 'test-wf-snippet-runner-egress'
     )?.[0].body
     expect(replaced).toBeDefined()
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-snippet-runner-egress')
     expect(publicHttpEgressCidrs(replaced!)).toEqual([
       '93.184.216.34/32',
       '93.184.216.35/32',
@@ -2095,7 +2272,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('prunes expired runtime HTTP egress overlap CIDRs even when DNS refresh fails', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     const activePreviousExpiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
     networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
       metadata: {
@@ -2149,12 +2325,207 @@ describe('WorkflowReconciler — reconcile loop', () => {
       ([arg]) => arg.body?.metadata?.name === 'test-wf-snippet-runner-egress'
     )?.[0].body
     expect(replaced).toBeDefined()
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-snippet-runner-egress')
     expect(publicHttpEgressCidrs(replaced!)).toEqual(['93.184.216.35/32', '93.184.216.36/32'])
     expect(replaced!.metadata!.annotations).toMatchObject({
       'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.36/32',
       'clerum.io/runtime-http-egress-previous-cidrs': '93.184.216.35/32',
       'clerum.io/runtime-http-egress-previous-expires-at': activePreviousExpiresAt,
     })
+  })
+
+  it('leaves a terminating policy unwritten on the DNS-failure prune and still rejects with the DNS error', async () => {
+    const logs = captureRunLaneNetworkPolicyLogs()
+    try {
+      const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+      const activePreviousExpiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
+      networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
+        metadata: {
+          resourceVersion: 'rv-1',
+          deletionTimestamp: new Date('2026-09-23T10:00:00.000Z'),
+          annotations: {
+            'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.36/32',
+            'clerum.io/runtime-http-egress-previous-cidrs': '93.184.216.34/32,93.184.216.35/32',
+            'clerum.io/runtime-http-egress-previous-expires-at': activePreviousExpiresAt,
+            'clerum.io/runtime-http-egress-previous-cidr-expiries': JSON.stringify({
+              '93.184.216.34/32': '2000-01-01T00:00:00.000Z',
+              '93.184.216.35/32': activePreviousExpiresAt,
+            }),
+          },
+        },
+      })
+      const reconciler = new WorkflowReconciler(
+        makeDeps({
+          networkingApi: networkingApi as never,
+          resolveRuntimeHttpEgressCidrs: vi.fn().mockRejectedValue(new Error('ENOTFOUND')),
+          config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+        })
+      )
+      const spec = makeSpec({
+        agent: undefined,
+        runtimeEgress: { http: { allowedHosts: ['api.example.com'] } },
+        steps: [
+          {
+            id: 'snippet',
+            run: {
+              type: 'snippet',
+              language: 'typescript',
+              code: 'return await sdk.http.fetchJson("https://api.example.com/data")',
+              capabilities: {
+                http: { allowedHosts: ['api.example.com'] },
+              },
+            },
+          },
+        ],
+      })
+
+      await expect(
+        reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+      ).rejects.toThrow('ENOTFOUND')
+
+      expect(
+        networkingApi.readNamespacedNetworkPolicy.mock.calls.filter(
+          ([arg]) => (arg as { name: string }).name === 'test-wf-snippet-runner-egress'
+        ).length
+      ).toBeGreaterThanOrEqual(2)
+      expect(
+        logs.entries.some(
+          entry =>
+            entry.level === 'warn' &&
+            entry.reason === 'terminating' &&
+            String(entry.msg).includes('NetworkPolicy "test-wf-snippet-runner-egress"')
+        )
+      ).toBe(true)
+      // The refresh rethrows the DNS error, so the prune's own error line is
+      // the only record that a policy still carries the CIDRs it meant to drop.
+      expect(
+        logs.entries.some(
+          entry =>
+            entry.level === 'error' &&
+            String(entry.msg).includes('DNS-failure prune left a NetworkPolicy pending a retry')
+        )
+      ).toBe(true)
+      expect(networkingApi.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+      expect(networkingApi.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+    } finally {
+      logs.restore()
+    }
+  })
+
+  it('keeps the CIDRs of a policy owned by another controller out of the DNS-failure prune', async () => {
+    const logs = captureRunLaneNetworkPolicyLogs()
+    try {
+      const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+      const livePolicies: Record<string, k8s.V1NetworkPolicy> = {
+        // Ours: the rollover to .35 is done and its .34 overlap has expired.
+        'test-wf-coord-to-wrc': {
+          metadata: {
+            name: 'test-wf-coord-to-wrc',
+            resourceVersion: 'rv-coord',
+            annotations: {
+              'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.35/32',
+              'clerum.io/runtime-http-egress-previous-cidrs': '93.184.216.34/32',
+              'clerum.io/runtime-http-egress-previous-expires-at': '2000-01-01T00:00:00.000Z',
+            },
+          },
+        },
+        // Another controller's: frozen on the CIDR DNS no longer returns.
+        'test-wf-snippet-runner-egress': {
+          metadata: {
+            name: 'test-wf-snippet-runner-egress',
+            resourceVersion: 'rv-runner',
+            ownerReferences: [
+              {
+                apiVersion: 'apps/v1',
+                kind: 'Deployment',
+                name: 'another-controller',
+                uid: 'foreign-owner-uid',
+                controller: true,
+              },
+            ],
+            annotations: {
+              'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.34/32',
+            },
+          },
+        },
+      }
+      networkingApi.readNamespacedNetworkPolicy.mockImplementation(
+        async ({ name }: { name: string }) => {
+          const found = livePolicies[name]
+          if (!found) throw { code: 404 }
+          return structuredClone(found)
+        }
+      )
+      const reconciler = new WorkflowReconciler(
+        makeDeps({
+          networkingApi: networkingApi as never,
+          resolveRuntimeHttpEgressCidrs: vi.fn().mockRejectedValue(new Error('ENOTFOUND')),
+          config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+        })
+      )
+      const spec = makeSpec({
+        agent: undefined,
+        // A custom coordinator adds coord-to-wrc next to snippet-runner-egress.
+        coordinatorImage: 'registry.example/custom-coordinator:1',
+        runtimeEgress: { http: { allowedHosts: ['api.example.com'] } },
+        steps: [
+          {
+            id: 'snippet',
+            run: {
+              type: 'snippet',
+              language: 'typescript',
+              code: 'return await sdk.http.fetchJson("https://api.example.com/data")',
+              capabilities: {
+                http: { allowedHosts: ['api.example.com'] },
+              },
+            },
+          },
+        ],
+      })
+
+      await expect(
+        reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+      ).rejects.toThrow('ENOTFOUND')
+
+      // Liveness: the prune read both policies and applied the runner, which
+      // the ownership branch refused.
+      const readNames = networkingApi.readNamespacedNetworkPolicy.mock.calls.map(
+        ([arg]) => (arg as { name: string }).name
+      )
+      expect(readNames).toEqual(
+        expect.arrayContaining(['test-wf-coord-to-wrc', 'test-wf-snippet-runner-egress'])
+      )
+      expect(
+        logs.entries.some(
+          entry =>
+            entry.level === 'warn' &&
+            entry.reason === 'owner-reference-mismatch' &&
+            String(entry.msg).includes('test-wf-snippet-runner-egress')
+        )
+      ).toBe(true)
+
+      const replaced = networkingApi.replaceNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg)
+      expect(replaced.map(arg => arg.name)).toEqual(['test-wf-coord-to-wrc'])
+      expect(publicHttpEgressCidrs(replaced[0]!.body)).toEqual(['93.184.216.35/32'])
+      expect(replaced[0]!.body.metadata?.annotations).toMatchObject({
+        'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.35/32',
+      })
+      expect(
+        replaced[0]!.body.metadata?.annotations?.['clerum.io/runtime-http-egress-previous-cidrs']
+      ).toBeUndefined()
+    } finally {
+      logs.restore()
+    }
   })
 
   it('creates runtime HTTP egress policies without previous overlap on first refresh', async () => {
@@ -2211,7 +2582,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('drops expired runtime HTTP egress overlap CIDRs on refresh', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
       metadata: {
         resourceVersion: 'rv-1',
@@ -2258,6 +2628,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
       ([arg]) => arg.body?.metadata?.name === 'test-wf-snippet-runner-egress'
     )?.[0].body
     expect(replaced).toBeDefined()
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-snippet-runner-egress')
     expect(publicHttpEgressCidrs(replaced!)).toEqual(['93.184.216.35/32'])
     expect(
       replaced!.metadata!.annotations!['clerum.io/runtime-http-egress-previous-cidrs']
@@ -2269,7 +2640,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('drops invalid, private, or untrusted-future runtime HTTP egress overlap CIDRs from annotations', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
       metadata: {
         resourceVersion: 'rv-1',
@@ -2318,6 +2688,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
       ([arg]) => arg.body?.metadata?.name === 'test-wf-snippet-runner-egress'
     )?.[0].body
     expect(replaced).toBeDefined()
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-snippet-runner-egress')
     expect(publicHttpEgressCidrs(replaced!)).toEqual(['93.184.216.34/32', '93.184.216.35/32'])
     expect(replaced!.metadata!.annotations!['clerum.io/runtime-http-egress-previous-cidrs']).toBe(
       '93.184.216.34/32'
@@ -2588,7 +2959,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
 
   it('replaces existing NetworkPolicies so removed HTTP egress cannot persist', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     networkingApi.readNamespacedNetworkPolicy.mockResolvedValue({
       metadata: { name: 'test-wf-coord-to-wrc', resourceVersion: 'rv-1' },
     })
@@ -2620,6 +2990,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
       ([arg]) => arg.name === 'test-wf-coord-to-wrc'
     )?.[0].body
     expect(coordPolicy).toBeDefined()
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-coord-to-wrc')
     expect(coordPolicy!.metadata!.resourceVersion).toBe('rv-1')
     expect(hasPublicHttpEgressRule(coordPolicy!)).toBe(false)
   })
@@ -2649,11 +3020,946 @@ describe('WorkflowReconciler — reconcile loop', () => {
         ([arg]) => arg.body?.metadata?.name === 'test-wf-mcp-servers-egress-internet'
       )
     ).toBe(false)
+
+    networkingApi.deleteNamespacedNetworkPolicy.mockClear()
+    networkingApi.listNamespacedNetworkPolicy.mockClear()
+    const second = await reconciler.reconcile(
+      'test-wf',
+      'uid-123',
+      'sandbox-recipes',
+      makeSpec({ mcpServers: ['redis-mcp'] })
+    )
+    expect(second.workflowPhase).not.toBe('failed')
+    expect(networkingApi.listNamespacedNetworkPolicy).toHaveBeenCalled()
+    expect(networkingApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith({
+      name: 'test-wf-mcp-servers-egress-internet',
+      namespace: 'mcp-server',
+    })
+  })
+
+  // R4-L4: a 403 does not mark the policy gone; the next DELETE waits for the
+  // end of its backoff window (60 s after the first failure).
+  it('G3: does not skip the legacy internet NP after DELETE 403, and retries it once its backoff window ends', async () => {
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    networkingApi.deleteNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => {
+      if (name === 'test-wf-mcp-servers-egress-internet' && namespace === 'mcp-server') {
+        throw { code: 403 }
+      }
+      return {}
+    })
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        networkingApi: networkingApi as never,
+      })
+    )
+    const legacyDeletes = () =>
+      networkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+        ([arg]) =>
+          arg.name === 'test-wf-mcp-servers-egress-internet' && arg.namespace === 'mcp-server'
+      )
+    const t0 = new Date('2026-09-23T10:00:00.000Z').getTime()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(t0)
+      const first = await reconciler.reconcile(
+        'test-wf',
+        'uid-123',
+        'sandbox-recipes',
+        makeSpec({ mcpServers: ['redis-mcp'] })
+      )
+      expect(legacyDeletes()).toHaveLength(1)
+      expect(
+        (first.networkPolicyOwnershipConditions ?? []).filter(
+          c => c.type === 'WorkflowLegacyNetworkPolicyRemoved'
+        )
+      ).toMatchObject([{ status: 'False', reason: 'DeletePending' }])
+
+      vi.setSystemTime(t0 + 30_000)
+      const inside = await reconciler.reconcile(
+        'test-wf',
+        'uid-123',
+        'sandbox-recipes',
+        makeSpec({ mcpServers: ['redis-mcp'] })
+      )
+      // Liveness witness: the pass reached the prune (the legacy fact is
+      // published), and inside the window it sent no DELETE.
+      expect(
+        (inside.networkPolicyOwnershipConditions ?? []).filter(
+          c => c.type === 'WorkflowLegacyNetworkPolicyRemoved'
+        )
+      ).toMatchObject([{ status: 'False', reason: 'DeletePending' }])
+      expect(legacyDeletes()).toHaveLength(1)
+      expect(reconciler.legacyMcpServersInternetEgressRetryDelayMs('test-wf', 'uid-123')).toBe(
+        30_000
+      )
+
+      vi.setSystemTime(t0 + 60_000)
+      await reconciler.reconcile(
+        'test-wf',
+        'uid-123',
+        'sandbox-recipes',
+        makeSpec({ mcpServers: ['redis-mcp'] })
+      )
+      expect(legacyDeletes()).toHaveLength(2)
+      // The second failure doubles the window.
+      expect(reconciler.legacyMcpServersInternetEgressRetryDelayMs('test-wf', 'uid-123')).toBe(
+        120_000
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('R4-L4: doubles the legacy DELETE backoff up to 1 h, and a 404 ends it', async () => {
+    const LEGACY = 'test-wf-mcp-servers-egress-internet'
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    let legacyAnswer = { code: 403 }
+    networkingApi.deleteNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => {
+      if (name === LEGACY && namespace === 'mcp-server') throw legacyAnswer
+      return {}
+    })
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        networkingApi: networkingApi as never,
+      })
+    )
+    const legacyDeletes = () =>
+      networkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+        ([arg]) => arg.name === LEGACY && arg.namespace === 'mcp-server'
+      )
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      let now = new Date('2026-09-23T10:00:00.000Z').getTime()
+      const windows: number[] = []
+      for (let attempt = 0; attempt < 8; attempt++) {
+        vi.setSystemTime(now)
+        expect(
+          await reconciler.retryLegacyMcpServersInternetEgressDelete('test-wf', 'uid-123')
+        ).toBe('pending')
+        const delay = reconciler.legacyMcpServersInternetEgressRetryDelayMs('test-wf', 'uid-123')
+        windows.push(delay)
+        now += delay
+      }
+
+      expect(windows).toEqual([
+        60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000, 3_600_000,
+      ])
+      expect(legacyDeletes()).toHaveLength(8)
+
+      legacyAnswer = { code: 404 }
+      vi.setSystemTime(now)
+      expect(await reconciler.retryLegacyMcpServersInternetEgressDelete('test-wf', 'uid-123')).toBe(
+        'removed'
+      )
+      expect(reconciler.legacyMcpServersInternetEgressRetryDelayMs('test-wf', 'uid-123')).toBe(0)
+      expect(legacyDeletes()).toHaveLength(9)
+      // Observed gone: a later retry answers from the gone set, with no DELETE.
+      expect(await reconciler.retryLegacyMcpServersInternetEgressDelete('test-wf', 'uid-123')).toBe(
+        'removed'
+      )
+      expect(legacyDeletes()).toHaveLength(9)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('R4-L4: the finalizer deletes the unlabelled legacy internet policy by name in the mcp-server namespace', async () => {
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    // The label sweep finds nothing: the legacy policy predates the labels.
+    networkingApi.listNamespacedNetworkPolicy.mockResolvedValue({ items: [] })
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        networkingApi: networkingApi as never,
+      })
+    )
+
+    await reconciler.reconcileDelete('test-wf', 'sandbox-recipes', makeSpec(), 'uid-123')
+
+    // Liveness witness: the fixed run-lane list was deleted by name.
+    expect(networkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith({
+      name: 'test-wf-mcp-host-to-servers',
+      namespace: 'sandbox-recipes',
+    })
+    expect(networkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith({
+      name: 'test-wf-mcp-servers-egress-internet',
+      namespace: 'mcp-server',
+    })
+  })
+
+  it('clears the legacy internet NP process set on recipe delete so a recreate can delete again', async () => {
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        networkingApi: networkingApi as never,
+      })
+    )
+
+    await reconciler.reconcile(
+      'test-wf',
+      'uid-123',
+      'sandbox-recipes',
+      makeSpec({ mcpServers: ['redis-mcp'] })
+    )
+    networkingApi.deleteNamespacedNetworkPolicy.mockClear()
+    await reconciler.reconcileDelete('test-wf', 'sandbox-recipes', makeSpec(), 'uid-123')
+    await reconciler.reconcile(
+      'test-wf',
+      'uid-123',
+      'sandbox-recipes',
+      makeSpec({ mcpServers: ['redis-mcp'] })
+    )
+    expect(networkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith({
+      name: 'test-wf-mcp-servers-egress-internet',
+      namespace: 'mcp-server',
+    })
+  })
+
+  it('keys the legacy internet NP ledger by recipe uid, so a recreated recipe deletes again', async () => {
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        networkingApi: networkingApi as never,
+      })
+    )
+    const legacyDeletes = () =>
+      networkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+        ([arg]) =>
+          arg.name === 'test-wf-mcp-servers-egress-internet' && arg.namespace === 'mcp-server'
+      )
+    const reconcileWithUid = (uid: string) =>
+      reconciler.reconcile(
+        'test-wf',
+        uid,
+        'sandbox-recipes',
+        makeSpec({ mcpServers: ['redis-mcp'] })
+      )
+
+    await reconcileWithUid('uid-a')
+    await reconcileWithUid('uid-a')
+    // Witness: the ledger suppresses the repeat for the same uid.
+    expect(legacyDeletes()).toHaveLength(1)
+
+    // Same name, new uid, and no reconcileDelete seen by this process (another
+    // replica handled the delete): a new identity must not be suppressed.
+    await reconcileWithUid('uid-b')
+    expect(legacyDeletes()).toHaveLength(2)
+  })
+
+  describe('B2 desired-set NetworkPolicy prune', () => {
+    const RECIPE = 'test-wf'
+    const SANDBOX = 'sandbox-recipes'
+    const TWO_TERM_SELECTOR = `clerum.io/recipe=${RECIPE},clerum.io/managed-by=wrc`
+    const CODEX_PROXY = `${RECIPE}-mcp-host-to-codex-proxy`
+    const GROK_PROXY = `${RECIPE}-mcp-host-to-grok-proxy`
+    const COORD_TO_WRC = `${RECIPE}-coord-to-wrc`
+    const COORD_TO_MCP_HOST = `${RECIPE}-coord-to-mcp-host`
+    const WRC_LABELS = {
+      'clerum.io/recipe': RECIPE,
+      'clerum.io/managed-by': 'wrc',
+    }
+
+    function ineligibleProjection(
+      overrides: Partial<CodexExecutionProjection> = {}
+    ): CodexExecutionProjection {
+      return {
+        targets: [],
+        eligibleTargets: [],
+        derivedScopes: [],
+        requiresCodexProxyEgress: false,
+        driftHashInput: '',
+        catalogContentHash: null,
+        catalogRevision: null,
+        connectionRevision: null,
+        eligibility: 'ineligible',
+        reason: 'static_only',
+        ...overrides,
+      }
+    }
+
+    function seedLivePolicy(
+      apiserver: ReturnType<typeof makeApiserverNetworkingApi>,
+      name: string,
+      labels: Record<string, string>,
+      namespace = SANDBOX
+    ): void {
+      apiserver.live.set(apiserver.key(namespace, name), {
+        apiVersion: 'networking.k8s.io/v1',
+        kind: 'NetworkPolicy',
+        metadata: { name, namespace, labels },
+        spec: { podSelector: {}, policyTypes: ['Egress'] },
+      })
+    }
+
+    function listCalls(
+      api: ReturnType<typeof makeApiserverNetworkingApi>['api']
+    ): Array<{ namespace: string; labelSelector?: string }> {
+      return api.listNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg)
+    }
+
+    function sandboxDeletes(
+      api: ReturnType<typeof makeApiserverNetworkingApi>['api']
+    ): Array<{ name: string; namespace: string }> {
+      return api.deleteNamespacedNetworkPolicy.mock.calls
+        .map(([arg]) => arg)
+        .filter(arg => arg.namespace === SANDBOX)
+    }
+
+    async function applyPolicies(
+      reconciler: WorkflowReconciler,
+      opts: {
+        codex?: Partial<CodexExecutionProjection>
+        grok?: Partial<CodexExecutionProjection> & { requiresGrokProxyEgress?: boolean }
+        awaitsTriggeredRun?: boolean
+        eagerSdkMcpHost?: boolean
+      } = {}
+    ): Promise<{ retryPending: boolean }> {
+      const spec = makeSpec()
+      const runtime = deriveWorkflowRuntimePlan(spec, {
+        recipeName: RECIPE,
+        runtimeScopeRecipeName: RECIPE,
+        workflowRunId: opts.awaitsTriggeredRun ? undefined : 'run-1',
+      })
+      const codex = ineligibleProjection({
+        requiresCodexProxyEgress: false,
+        ...opts.codex,
+      })
+      const grok = {
+        ...ineligibleProjection(),
+        requiresCodexProxyEgress: false,
+        requiresGrokProxyEgress: false,
+        ...opts.grok,
+      }
+      return (await (
+        reconciler as unknown as {
+          applyWorkflowNetworkPolicies: (
+            recipeName: string,
+            recipeUid: string,
+            spec: WorkflowRecipeSpec,
+            runtime: ReturnType<typeof deriveWorkflowRuntimePlan>,
+            awaitsTriggeredRun: boolean,
+            codexProjection: CodexExecutionProjection,
+            eagerSdkMcpHost: boolean,
+            grokProjection: typeof grok
+          ) => Promise<{ retryPending: boolean }>
+        }
+      ).applyWorkflowNetworkPolicies(
+        RECIPE,
+        'uid-123',
+        spec,
+        runtime,
+        opts.awaitsTriggeredRun === true,
+        codex,
+        opts.eagerSdkMcpHost === true,
+        grok
+      )) as { retryPending: boolean }
+    }
+
+    function expectListWitness(
+      api: ReturnType<typeof makeApiserverNetworkingApi>['api'],
+      times = 1
+    ): void {
+      expect(listCalls(api)).toEqual(
+        Array.from({ length: times }, () => ({
+          namespace: SANDBOX,
+          labelSelector: TWO_TERM_SELECTOR,
+        }))
+      )
+    }
+
+    /**
+     * Liveness witness for the negative prune tests: a catalog member that is not
+     * desired sits in the same LIST and must be deleted. If the prune loop never
+     * ran, "X was not deleted" would hold anyway; the sibling's delete proves the
+     * loop iterated over the listed items.
+     */
+    function seedPrunableSibling(apiserver: ReturnType<typeof makeApiserverNetworkingApi>): void {
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+    }
+
+    function expectPrunableSiblingDeleted(
+      apiserver: ReturnType<typeof makeApiserverNetworkingApi>
+    ): void {
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).toContain(GROK_PROXY)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, GROK_PROXY))).toBe(false)
+    }
+
+    it('does not delete a listed name that is outside the run-lane catalog', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, `${RECIPE}-obsolete-wrc`, WRC_LABELS)
+      seedPrunableSibling(apiserver)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler)
+
+      expectListWitness(apiserver.api)
+      expectPrunableSiblingDeleted(apiserver)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).not.toContain(`${RECIPE}-obsolete-wrc`)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, `${RECIPE}-obsolete-wrc`))).toBe(true)
+    })
+
+    it('G1: reserved coordinator-to-gfs survives a run-lane apply', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      const gfsName = `${RECIPE}-coordinator-to-gfs`
+      seedLivePolicy(apiserver, gfsName, WRC_LABELS)
+      seedLivePolicy(apiserver, `${RECIPE}-obsolete-wrc`, WRC_LABELS)
+      seedLivePolicy(apiserver, COORD_TO_WRC, WRC_LABELS)
+      seedLivePolicy(apiserver, `${RECIPE}-oauth-broker-egress`, {
+        'clerum.io/recipe': RECIPE,
+        'clerum.io/managed-by': 'workflow-recipes',
+      })
+      seedLivePolicy(apiserver, `${RECIPE}-outer-unknown-wrc`, WRC_LABELS)
+      seedLivePolicy(apiserver, 'other-recipe-coordinator-to-gfs', {
+        'clerum.io/recipe': 'other-recipe',
+        'clerum.io/managed-by': 'wrc',
+      })
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler)
+
+      expectListWitness(apiserver.api)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).toEqual([GROK_PROXY])
+      expect(apiserver.live.has(apiserver.key(SANDBOX, gfsName))).toBe(true)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, `${RECIPE}-obsolete-wrc`))).toBe(true)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, COORD_TO_WRC))).toBe(true)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, `${RECIPE}-oauth-broker-egress`))).toBe(true)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, `${RECIPE}-outer-unknown-wrc`))).toBe(true)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, 'other-recipe-coordinator-to-gfs'))).toBe(
+        true
+      )
+      expect(apiserver.live.has(apiserver.key(SANDBOX, GROK_PROXY))).toBe(false)
+    })
+
+    it('deletes a seeded leftover Grok proxy and does not name-delete when unseeded', async () => {
+      const seeded = makeApiserverNetworkingApi()
+      seedLivePolicy(seeded, GROK_PROXY, WRC_LABELS)
+      const seededReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: seeded.api as never })
+      )
+      await applyPolicies(seededReconciler)
+      expectListWitness(seeded.api)
+      expect(sandboxDeletes(seeded.api).map(d => d.name)).toEqual([GROK_PROXY])
+
+      const unseeded = makeApiserverNetworkingApi()
+      const unseededReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: unseeded.api as never })
+      )
+      await applyPolicies(unseededReconciler)
+      expectListWitness(unseeded.api)
+      expect(sandboxDeletes(unseeded.api).map(d => d.name)).not.toContain(GROK_PROXY)
+    })
+
+    it('deletes a seeded leftover Codex proxy and does not name-delete when unseeded', async () => {
+      const seeded = makeApiserverNetworkingApi()
+      seedLivePolicy(seeded, CODEX_PROXY, WRC_LABELS)
+      const seededReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: seeded.api as never })
+      )
+      await applyPolicies(seededReconciler)
+      expect(sandboxDeletes(seeded.api).map(d => d.name)).toEqual([CODEX_PROXY])
+
+      const unseeded = makeApiserverNetworkingApi()
+      const unseededReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: unseeded.api as never })
+      )
+      await applyPolicies(unseededReconciler)
+      expect(sandboxDeletes(unseeded.api).map(d => d.name)).not.toContain(CODEX_PROXY)
+    })
+
+    it('c2: awaiting-trigger prunes a run-only leftover that apply(false) would keep', async () => {
+      const leftover = `${RECIPE}-wrc-to-artifact-reader`
+      const awaiting = makeApiserverNetworkingApi()
+      seedLivePolicy(awaiting, leftover, WRC_LABELS)
+      const awaitingReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: awaiting.api as never })
+      )
+      await applyPolicies(awaitingReconciler, { awaitsTriggeredRun: true })
+      expect(sandboxDeletes(awaiting.api).map(d => d.name)).toEqual([leftover])
+
+      const running = makeApiserverNetworkingApi()
+      seedLivePolicy(running, leftover, WRC_LABELS)
+      const runningReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: running.api as never })
+      )
+      await applyPolicies(runningReconciler, { awaitsTriggeredRun: false })
+      expect(sandboxDeletes(running.api).map(d => d.name)).not.toContain(leftover)
+      expect(running.live.has(running.key(SANDBOX, leftover))).toBe(true)
+    })
+
+    it('does not delete in the sandbox namespace when the LIST is empty', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler)
+
+      expectListWitness(apiserver.api)
+      expect(sandboxDeletes(apiserver.api)).toEqual([])
+    })
+
+    it('does not delete a listed policy that is in the desired set', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, COORD_TO_WRC, WRC_LABELS)
+      seedPrunableSibling(apiserver)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler)
+
+      expectPrunableSiblingDeleted(apiserver)
+      expect(sandboxDeletes(apiserver.api).filter(d => d.name === COORD_TO_WRC)).toEqual([])
+      expect(apiserver.live.has(apiserver.key(SANDBOX, COORD_TO_WRC))).toBe(true)
+    })
+
+    it('does not prune an uncatalogued policy carrying the recipe label pair; LIST is issued once', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, `${RECIPE}-oauth-broker-egress`, {
+        'clerum.io/recipe': RECIPE,
+        'clerum.io/managed-by': 'workflow-recipes',
+      })
+      seedPrunableSibling(apiserver)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler)
+
+      expectListWitness(apiserver.api)
+      expectPrunableSiblingDeleted(apiserver)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).not.toContain(
+        `${RECIPE}-oauth-broker-egress`
+      )
+      expect(apiserver.live.has(apiserver.key(SANDBOX, `${RECIPE}-oauth-broker-egress`))).toBe(true)
+    })
+
+    it('keeps an unlisted-as-desired proxy while eligibility is uncertain, and deletes the twin', async () => {
+      const uncertain = makeApiserverNetworkingApi()
+      seedLivePolicy(uncertain, CODEX_PROXY, WRC_LABELS)
+      const debugLog = captureLogger('debug')
+      try {
+        const uncertainReconciler = new WorkflowReconciler(
+          makeDeps({ networkingApi: uncertain.api as never })
+        )
+        await applyPolicies(uncertainReconciler, {
+          codex: { eligibility: 'uncertain', requiresCodexProxyEgress: false, reason: 'forbidden' },
+        })
+        // The skip names why the proxy survives.
+        expect(debugLog).toHaveBeenCalledWith(
+          'Skipping run-lane NP prune',
+          expect.objectContaining({ policy: CODEX_PROXY, reason: 'uncertain' })
+        )
+      } finally {
+        debugLog.mockRestore()
+      }
+      expectListWitness(uncertain.api)
+      expect(sandboxDeletes(uncertain.api).map(d => d.name)).not.toContain(CODEX_PROXY)
+      expect(uncertain.live.has(uncertain.key(SANDBOX, CODEX_PROXY))).toBe(true)
+
+      const decided = makeApiserverNetworkingApi()
+      seedLivePolicy(decided, CODEX_PROXY, WRC_LABELS)
+      const decidedReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: decided.api as never })
+      )
+      await applyPolicies(decidedReconciler, {
+        codex: { eligibility: 'ineligible', requiresCodexProxyEgress: false },
+      })
+      expectListWitness(decided.api)
+      expect(sandboxDeletes(decided.api).map(d => d.name)).toContain(CODEX_PROXY)
+    })
+
+    it('keeps a desired live Codex proxy and deletes an undesired Grok proxy only on the first pass', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, CODEX_PROXY, WRC_LABELS)
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler, {
+        codex: { eligibility: 'eligible', requiresCodexProxyEgress: true, reason: 'granted' },
+      })
+      expectListWitness(apiserver.api)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).toEqual([GROK_PROXY])
+      expect(apiserver.live.has(apiserver.key(SANDBOX, CODEX_PROXY))).toBe(true)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, GROK_PROXY))).toBe(false)
+
+      apiserver.api.listNamespacedNetworkPolicy.mockClear()
+      apiserver.api.deleteNamespacedNetworkPolicy.mockClear()
+      await applyPolicies(reconciler, {
+        codex: { eligibility: 'eligible', requiresCodexProxyEgress: true, reason: 'granted' },
+      })
+      expectListWitness(apiserver.api)
+      expect(sandboxDeletes(apiserver.api)).toEqual([])
+    })
+
+    it('keeps an unlisted-as-desired Grok proxy while eligibility is uncertain, and deletes the twin', async () => {
+      const uncertain = makeApiserverNetworkingApi()
+      seedLivePolicy(uncertain, GROK_PROXY, WRC_LABELS)
+      const uncertainReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: uncertain.api as never })
+      )
+      await applyPolicies(uncertainReconciler, {
+        grok: { eligibility: 'uncertain', requiresGrokProxyEgress: false, reason: 'forbidden' },
+      })
+      expectListWitness(uncertain.api)
+      expect(sandboxDeletes(uncertain.api).map(d => d.name)).not.toContain(GROK_PROXY)
+      expect(uncertain.live.has(uncertain.key(SANDBOX, GROK_PROXY))).toBe(true)
+
+      const decided = makeApiserverNetworkingApi()
+      seedLivePolicy(decided, GROK_PROXY, WRC_LABELS)
+      const decidedReconciler = new WorkflowReconciler(
+        makeDeps({ networkingApi: decided.api as never })
+      )
+      await applyPolicies(decidedReconciler, {
+        grok: { eligibility: 'ineligible', requiresGrokProxyEgress: false },
+      })
+      expectListWitness(decided.api)
+      expect(sandboxDeletes(decided.api).map(d => d.name)).toContain(GROK_PROXY)
+    })
+
+    it('does not prune a catalog-named recipes-lane policy (two-term selector)', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, COORD_TO_MCP_HOST, {
+        'clerum.io/recipe': RECIPE,
+        'clerum.io/managed-by': 'workflow-recipes',
+      })
+      seedPrunableSibling(apiserver)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler, { awaitsTriggeredRun: true })
+
+      expectListWitness(apiserver.api)
+      expectPrunableSiblingDeleted(apiserver)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).not.toContain(COORD_TO_MCP_HOST)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, COORD_TO_MCP_HOST))).toBe(true)
+    })
+
+    it('deletes a leftover coord-to-mcp-host when awaiting trigger', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, COORD_TO_MCP_HOST, WRC_LABELS)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler, { awaitsTriggeredRun: true })
+
+      expectListWitness(apiserver.api)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).toContain(COORD_TO_MCP_HOST)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, COORD_TO_MCP_HOST))).toBe(false)
+    })
+
+    it('R1-M1: does not prune a catalog policy that carries an ownerReference (apply refuses it too)', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, COORD_TO_MCP_HOST, WRC_LABELS)
+      const seeded = apiserver.live.get(apiserver.key(SANDBOX, COORD_TO_MCP_HOST))!
+      seeded.metadata = {
+        ...seeded.metadata,
+        ownerReferences: [
+          {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            name: 'someone-else',
+            uid: 'uid-deployment',
+            controller: true,
+          },
+        ],
+      }
+      seedPrunableSibling(apiserver)
+      const warnLog = captureLogger('warn')
+      try {
+        const reconciler = new WorkflowReconciler(
+          makeDeps({ networkingApi: apiserver.api as never })
+        )
+
+        await applyPolicies(reconciler, { awaitsTriggeredRun: true })
+
+        expectListWitness(apiserver.api)
+        // Liveness witness: the WRC-owned sibling in the same LIST was pruned.
+        expectPrunableSiblingDeleted(apiserver)
+        expect(sandboxDeletes(apiserver.api).map(d => d.name)).not.toContain(COORD_TO_MCP_HOST)
+        expect(apiserver.live.has(apiserver.key(SANDBOX, COORD_TO_MCP_HOST))).toBe(true)
+        expect(warnLog).toHaveBeenCalledWith('Skipping run-lane NP prune', {
+          recipe: RECIPE,
+          policy: COORD_TO_MCP_HOST,
+          reason: 'owner-reference-mismatch',
+        })
+      } finally {
+        warnLog.mockRestore()
+      }
+    })
+
+    it('eager SDK path still prunes a leftover Grok proxy', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      await applyPolicies(reconciler, { awaitsTriggeredRun: true, eagerSdkMcpHost: true })
+
+      expectListWitness(apiserver.api)
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).toContain(GROK_PROXY)
+    })
+
+    // A prune DELETE that did not land is prune-pending, not a pending retry:
+    // it publishes PrunePending and does not requeue (R3-L3).
+    it('marks the prune pending, not a retry, when a leftover prune DELETE fails', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+      apiserver.api.deleteNamespacedNetworkPolicy.mockImplementation(
+        async ({ name, namespace }: { name: string; namespace: string }) => {
+          if (name === GROK_PROXY) throw { code: 403, message: 'forbidden' }
+          if (!apiserver.live.delete(apiserver.key(namespace, name))) throw { code: 404 }
+          return {}
+        }
+      )
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      const summary = await applyPolicies(reconciler)
+      expect(summary.prune).toBe('pending')
+      expect(summary.retryPending).toBe(false)
+      expect(apiserver.live.has(apiserver.key(SANDBOX, GROK_PROXY))).toBe(true)
+    })
+
+    it.each([
+      { code: 404, prune: 'converged' },
+      { code: 409, prune: 'pending' },
+      { code: 500, prune: 'pending' },
+    ])('prune DELETE answering $code leaves the prune $prune', async ({ code, prune }) => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+      apiserver.api.deleteNamespacedNetworkPolicy.mockImplementation(
+        async ({ name, namespace }: { name: string; namespace: string }) => {
+          if (name === GROK_PROXY) throw { code }
+          if (!apiserver.live.delete(apiserver.key(namespace, name))) throw { code: 404 }
+          return {}
+        }
+      )
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      const summary = await applyPolicies(reconciler)
+
+      // Liveness witness: the prune reached the DELETE for the leftover.
+      expect(sandboxDeletes(apiserver.api).map(d => d.name)).toContain(GROK_PROXY)
+      expect(summary.prune).toBe(prune)
+      expect(summary.retryPending).toBe(false)
+    })
+
+    it('logs prune failures as an error object, never as a pre-flattened message string', async () => {
+      const errorLog = captureLogger('error')
+      try {
+        // A client exception whose message embeds the response body and headers: the
+        // logger only redacts those when it receives the error itself.
+        const failure = Object.assign(new Error('HTTP-Code: 403 Body: "{}" Headers: {}'), {
+          code: 403,
+        })
+        const apiserver = makeApiserverNetworkingApi()
+        seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+        apiserver.api.deleteNamespacedNetworkPolicy.mockImplementation(
+          async ({ name, namespace }: { name: string; namespace: string }) => {
+            if (name === GROK_PROXY) throw failure
+            if (!apiserver.live.delete(apiserver.key(namespace, name))) throw { code: 404 }
+            return {}
+          }
+        )
+        apiserver.api.listNamespacedNetworkPolicy.mockRejectedValueOnce(failure)
+        const reconciler = new WorkflowReconciler(
+          makeDeps({ networkingApi: apiserver.api as never })
+        )
+
+        await applyPolicies(reconciler) // LIST fails
+        await applyPolicies(reconciler) // LIST ok, DELETE of the leftover fails
+
+        const fields = (message: string) =>
+          errorLog.mock.calls.find(([msg]) => msg === message)?.[1] as
+            | Record<string, unknown>
+            | undefined
+        for (const message of [
+          'Run-lane NP prune LIST failed; apply outcome is kept',
+          'Run-lane NP prune delete failed',
+        ]) {
+          expect(fields(message), message).toBeDefined()
+          expect(fields(message)?.err).toBe(failure)
+          expect(fields(message)).not.toHaveProperty('error')
+        }
+      } finally {
+        errorLog.mockRestore()
+      }
+    })
+
+    it('marks the legacy policy pending, apart from the prune, when the legacy internet NP DELETE fails', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      apiserver.api.deleteNamespacedNetworkPolicy.mockImplementation(
+        async ({ name, namespace }: { name: string; namespace: string }) => {
+          if (name === `${RECIPE}-mcp-servers-egress-internet`) {
+            throw { code: 403, message: 'forbidden' }
+          }
+          if (!apiserver.live.delete(apiserver.key(namespace, name))) throw { code: 404 }
+          return {}
+        }
+      )
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      const summary = await applyPolicies(reconciler)
+      // Liveness witness: the legacy delete was attempted.
+      expect(
+        apiserver.api.deleteNamespacedNetworkPolicy.mock.calls.filter(
+          ([arg]: [{ name: string }]) => arg.name === `${RECIPE}-mcp-servers-egress-internet`
+        )
+      ).toHaveLength(1)
+      // R4-L3: the legacy delete is its own fact; the catalog prune converged.
+      expect(summary.legacy).toBe('pending')
+      expect(summary.prune).toBe('converged')
+      expect(summary.retryPending).toBe(false)
+    })
+
+    // R4-L6: a failed LIST evaluated nothing. It is not a DELETE that did
+    // not land, so it is its own prune fact, `unevaluated`.
+    it('R4-L6: marks the prune unevaluated, not pending, and keeps the apply outcome when the prune LIST fails', async () => {
+      const apiserver = makeApiserverNetworkingApi()
+      seedLivePolicy(apiserver, GROK_PROXY, WRC_LABELS)
+      apiserver.api.listNamespacedNetworkPolicy.mockRejectedValue({ code: 500, message: 'boom' })
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: apiserver.api as never }))
+
+      const summary = await applyPolicies(reconciler)
+      expect(summary.prune).toBe('unevaluated')
+      expect(summary.retryPending).toBe(false)
+      expect(sandboxDeletes(apiserver.api)).toEqual([])
+      expect(apiserver.live.has(apiserver.key(SANDBOX, GROK_PROXY))).toBe(true)
+      // The apply outcome survives: the legacy internet policy prune that runs
+      // after the catalog prune is still attempted despite the failed LIST.
+      expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalled()
+      expect(
+        apiserver.api.deleteNamespacedNetworkPolicy.mock.calls.filter(
+          ([arg]: [{ name: string }]) => arg.name === `${RECIPE}-mcp-servers-egress-internet`
+        )
+      ).toHaveLength(1)
+    })
+  })
+
+  describe('B3(d) skip coordinator DELETE after same-pass 404', () => {
+    const COORDINATOR = 'test-wf-coordinator'
+    const MCP_HOST = 'test-wf-mcp-host'
+    const SANDBOX = 'sandbox-recipes'
+
+    function podReads(coreApi: ReturnType<typeof makeCoreApi>, name: string): number {
+      return coreApi.readNamespacedPod.mock.calls.filter(([arg]) => arg.name === name).length
+    }
+
+    function podDeletes(coreApi: ReturnType<typeof makeCoreApi>, name: string): number {
+      return coreApi.deleteNamespacedPod.mock.calls.filter(([arg]) => arg.name === name).length
+    }
+
+    it('does not delete the coordinator when same-pass GET is 404', async () => {
+      const coreApi = makeCoreApi(false)
+      const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
+
+      const result = await reconciler.reconcile('test-wf', 'uid-123', SANDBOX, makeSpec())
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(podReads(coreApi, COORDINATOR)).toBe(2)
+      expect(podDeletes(coreApi, COORDINATOR)).toBe(0)
+    })
+
+    it('G4: deletes the coordinator when GET 200 has an empty status.phase', async () => {
+      const coreApi = makeCoreApi(false)
+      coreApi.readNamespacedPod.mockImplementation(async ({ name }: { name: string }) => {
+        if (name === COORDINATOR) return { metadata: { name }, status: {} }
+        throw { code: 404 }
+      })
+      const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
+
+      await reconciler.reconcile('test-wf', 'uid-123', SANDBOX, makeSpec())
+
+      expect(podReads(coreApi, COORDINATOR)).toBe(2)
+      expect(podDeletes(coreApi, COORDINATOR)).toBe(1)
+    })
+
+    it('G4: a 403 on coordinator GET does not skip as 404', async () => {
+      const coreApi = makeCoreApi(false)
+      coreApi.readNamespacedPod.mockImplementation(async ({ name }: { name: string }) => {
+        if (name === COORDINATOR) throw { code: 403, message: 'forbidden' }
+        throw { code: 404 }
+      })
+      const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
+
+      const result = await reconciler.reconcile('test-wf', 'uid-123', SANDBOX, makeSpec())
+
+      expect(result.workflowPhase).toBe('failed')
+      // The 403 stops the reconcile at the first coordinator read; a 403
+      // mapped to absent would continue to a second read.
+      expect(podReads(coreApi, COORDINATOR)).toBe(1)
+      expect(podDeletes(coreApi, COORDINATOR)).toBe(0)
+    })
+
+    it('c2: does not delete a Running coordinator when workflowRunId is set', async () => {
+      const coreApi = makeCoreApi(true)
+      const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
+
+      await reconciler.reconcile(
+        'test-wf',
+        'uid-123',
+        SANDBOX,
+        makeSpec(),
+        undefined,
+        undefined,
+        undefined,
+        'run-1'
+      )
+
+      expect(podReads(coreApi, COORDINATOR)).toBe(3)
+      expect(podDeletes(coreApi, COORDINATOR)).toBe(0)
+    })
+
+    it('deletes the coordinator when same-pass getPodPhase is Running', async () => {
+      const coreApi = makeCoreApi(true)
+      const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
+
+      await reconciler.reconcile('test-wf', 'uid-123', SANDBOX, makeSpec())
+
+      expect(podReads(coreApi, COORDINATOR)).toBe(3)
+      expect(podDeletes(coreApi, COORDINATOR)).toBe(1)
+      expect(coreApi.deleteNamespacedPod).toHaveBeenCalledWith({
+        name: COORDINATOR,
+        namespace: SANDBOX,
+      })
+    })
+
+    it('neither reads nor deletes mcp-host when needsMcpHost is false', async () => {
+      const coreApi = makeCoreApi(false)
+      const reconciler = new WorkflowReconciler(
+        makeDeps({
+          coreApi: coreApi as never,
+          config: {
+            ...makeConfig(),
+            enableSnippetRuntime: true,
+            snippetRunnerImage: 'clerum/workflow-snippet-runner:test',
+          } as never,
+        })
+      )
+
+      await reconciler.reconcile(
+        'test-wf',
+        'uid-123',
+        SANDBOX,
+        makeSpec({
+          agent: undefined,
+          steps: [{ id: 'snippet', run: snippetRun() }],
+        })
+      )
+
+      expect(podReads(coreApi, MCP_HOST)).toBe(0)
+      expect(podDeletes(coreApi, MCP_HOST)).toBe(0)
+      // Snippet-only has needsMcpHost=false, so awaitsTriggeredRun is false and
+      // B3(d) does not run. The coordinator is still read for crash recovery.
+      expect(podReads(coreApi, COORDINATOR)).toBe(2)
+      expect(podDeletes(coreApi, COORDINATOR)).toBe(0)
+    })
+
+    it('does not delete mcp-host when same-pass GET is 404', async () => {
+      const coreApi = makeCoreApi(false)
+      const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
+
+      const result = await reconciler.reconcile('test-wf', 'uid-123', SANDBOX, makeSpec())
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(podReads(coreApi, MCP_HOST)).toBe(2)
+      expect(podDeletes(coreApi, MCP_HOST)).toBe(0)
+    })
   })
 
   it('retries NetworkPolicy replace once when resourceVersion is stale', async () => {
     const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
-    networkingApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
     const readCounts = new Map<string, number>()
     const coordResourceVersions: Array<string | undefined> = []
     networkingApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
@@ -2699,6 +4005,1914 @@ describe('WorkflowReconciler — reconcile loop', () => {
     )
     expect(coordCalls).toHaveLength(2)
     expect(coordResourceVersions).toEqual(['rv-1', 'rv-2'])
+    expect(readCounts.get('test-wf-coord-to-wrc')).toBe(2)
+    expect(createdPolicyNames(networkingApi)).not.toContain('test-wf-coord-to-wrc')
+  })
+
+  describe('run-lane NetworkPolicy convergence against apiserver-shaped live objects', () => {
+    const RUN_LANE_POLICY_NAMES = [
+      'sandbox-recipes/test-wf-coord-to-snippet-runner',
+      'sandbox-recipes/test-wf-coord-to-snippet-runner-ingress',
+      'sandbox-recipes/test-wf-coord-to-wrc',
+      'sandbox-recipes/test-wf-snippet-runner-egress',
+      'sandbox-recipes/test-wf-wrc-to-artifact-reader',
+    ]
+
+    function readPolicyNames(api: ReturnType<typeof makeApiserverNetworkingApi>['api']): string[] {
+      return api.readNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg.name).sort()
+    }
+
+    function runtimeEgressSpec(): WorkflowRecipeSpec {
+      return makeSpec({
+        agent: undefined,
+        runtimeEgress: { http: { allowedHosts: ['api.example.com'] } },
+        steps: [
+          {
+            id: 'snippet',
+            run: {
+              type: 'snippet',
+              language: 'typescript',
+              code: 'return await sdk.http.fetchJson("https://api.example.com/data")',
+              capabilities: { http: { allowedHosts: ['api.example.com'] } },
+            },
+          },
+        ],
+      })
+    }
+
+    it('writes nothing on a second pass once every policy is live', async () => {
+      const logs = captureRunLaneNetworkPolicyLogs()
+      try {
+        const { api, live } = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+        expect(first.workflowPhase).not.toBe('failed')
+        expect([...live.keys()].sort()).toEqual(RUN_LANE_POLICY_NAMES)
+
+        api.createNamespacedNetworkPolicy.mockClear()
+        api.readNamespacedNetworkPolicy.mockClear()
+        api.replaceNamespacedNetworkPolicy.mockClear()
+        logs.entries.length = 0
+
+        const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        expect(second.workflowPhase).not.toBe('failed')
+        const expectedNames = RUN_LANE_POLICY_NAMES.map(entry => entry.split('/')[1]!).sort()
+        expect(readPolicyNames(api)).toEqual(expectedNames)
+        expect(api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        for (const name of expectedNames) {
+          expect(
+            logs.entries.some(entry =>
+              String(entry.msg).includes(`Unchanged NetworkPolicy "${name}"`)
+            )
+          ).toBe(true)
+        }
+      } finally {
+        logs.restore()
+      }
+    })
+
+    // The factory always sends policyTypes and port protocols, so the reconcile
+    // tests above never depend on the apiserver default tolerance. This drives the
+    // run-lane apply directly with a policy that omits both.
+    it('leaves a policy unchanged when the apiserver filled the defaults the desired omits', async () => {
+      const logs = captureRunLaneNetworkPolicyLogs()
+      try {
+        const { api, live, key } = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const applyNetworkPolicy = (
+          reconciler as unknown as {
+            applyNetworkPolicy(policy: k8s.V1NetworkPolicy): Promise<unknown>
+          }
+        ).applyNetworkPolicy.bind(reconciler)
+        const name = 'test-wf-defaults-omitted'
+        const desired = (): k8s.V1NetworkPolicy => ({
+          apiVersion: 'networking.k8s.io/v1',
+          kind: 'NetworkPolicy',
+          metadata: {
+            name,
+            namespace: 'sandbox-recipes',
+            labels: { 'clerum.io/managed-by': 'wrc', 'clerum.io/recipe': 'test-wf' },
+          },
+          spec: {
+            podSelector: { matchLabels: { app: 'test-wf-coordinator' } },
+            egress: [{ ports: [{ port: 443 }] }],
+          },
+        })
+
+        expect(await applyNetworkPolicy(desired())).toEqual({ policy: name, action: 'created' })
+        const stored = live.get(key('sandbox-recipes', name))
+        expect(stored?.spec?.policyTypes).toEqual(['Ingress', 'Egress'])
+        expect(stored?.spec?.egress?.[0]?.ports?.[0]?.protocol).toBe('TCP')
+
+        api.createNamespacedNetworkPolicy.mockClear()
+        api.readNamespacedNetworkPolicy.mockClear()
+        api.replaceNamespacedNetworkPolicy.mockClear()
+        logs.entries.length = 0
+
+        expect(await applyNetworkPolicy(desired())).toEqual({ policy: name, action: 'unchanged' })
+        expect(readPolicyNames(api)).toEqual([name])
+        expect(api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(
+          logs.entries.filter(entry =>
+            String(entry.msg).includes(`Unchanged NetworkPolicy "${name}"`)
+          )
+        ).toHaveLength(1)
+      } finally {
+        logs.restore()
+      }
+    })
+
+    it('replaces exactly the drifted policy with its live resourceVersion', async () => {
+      const { api, live, key } = makeApiserverNetworkingApi()
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+      const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+      await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+      const driftedKey = key('sandbox-recipes', 'test-wf-coord-to-wrc')
+      const drifted = live.get(driftedKey)
+      expect(drifted).toBeDefined()
+      drifted!.spec = { ...drifted!.spec!, podSelector: { matchLabels: { app: 'edited-by-hand' } } }
+      const liveResourceVersion = drifted!.metadata!.resourceVersion
+
+      api.createNamespacedNetworkPolicy.mockClear()
+      api.readNamespacedNetworkPolicy.mockClear()
+      api.replaceNamespacedNetworkPolicy.mockClear()
+
+      const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+      expect(second.workflowPhase).not.toBe('failed')
+      expect(readPolicyNames(api)).toContain('test-wf-coord-to-wrc')
+      expect(api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(1)
+      const [replaceArg] = api.replaceNamespacedNetworkPolicy.mock.calls[0]!
+      expect(replaceArg.name).toBe('test-wf-coord-to-wrc')
+      expect(replaceArg.body.metadata?.resourceVersion).toBe(liveResourceVersion)
+      expect(live.get(driftedKey)!.spec!.podSelector).not.toEqual({
+        matchLabels: { app: 'edited-by-hand' },
+      })
+      expect(api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+    })
+
+    it('refresh leaves a policy owned by another controller untouched and warns', async () => {
+      const logs = captureRunLaneNetworkPolicyLogs()
+      try {
+        const { api, live, key } = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(
+          makeDeps({
+            networkingApi: api as never,
+            resolveRuntimeHttpEgressCidrs: vi.fn().mockResolvedValue(['93.184.216.34/32']),
+            config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+          })
+        )
+        const spec = runtimeEgressSpec()
+        await reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+        const foreign = live.get(key('sandbox-recipes', 'test-wf-snippet-runner-egress'))
+        expect(foreign).toBeDefined()
+        foreign!.metadata = {
+          ...foreign!.metadata,
+          ownerReferences: [
+            {
+              apiVersion: 'apps/v1',
+              kind: 'Deployment',
+              name: 'another-controller',
+              uid: 'foreign-owner-uid',
+              controller: true,
+            },
+          ],
+        }
+
+        api.readNamespacedNetworkPolicy.mockClear()
+        api.replaceNamespacedNetworkPolicy.mockClear()
+        logs.entries.length = 0
+
+        await expect(
+          reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+            'sandbox-recipes',
+            'test-wf',
+            'uid-123',
+            spec
+          )
+        ).resolves.toEqual({
+          conflicts: [
+            { policy: 'test-wf-snippet-runner-egress', reason: 'owner-reference-mismatch' },
+          ],
+          retryPending: false,
+        })
+
+        expect(readPolicyNames(api)).toContain('test-wf-snippet-runner-egress')
+        expect(
+          api.replaceNamespacedNetworkPolicy.mock.calls.filter(
+            ([arg]) => arg.name === 'test-wf-snippet-runner-egress'
+          )
+        ).toHaveLength(0)
+        // Only the ownership branch emits this reason; a vanished-after-conflict
+        // warning also names the policy and must not satisfy this witness.
+        expect(
+          logs.entries.some(
+            entry =>
+              entry.level === 'warn' &&
+              entry.reason === 'owner-reference-mismatch' &&
+              String(entry.msg).includes('test-wf-snippet-runner-egress')
+          )
+        ).toBe(true)
+      } finally {
+        logs.restore()
+      }
+    })
+
+    it('refresh returns a pending retry for a terminating policy and leaves it unwritten', async () => {
+      const { api, live, key } = makeApiserverNetworkingApi()
+      const reconciler = new WorkflowReconciler(
+        makeDeps({
+          networkingApi: api as never,
+          resolveRuntimeHttpEgressCidrs: vi.fn().mockResolvedValue(['93.184.216.34/32']),
+          config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+        })
+      )
+      const spec = runtimeEgressSpec()
+      await reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+        'sandbox-recipes',
+        'test-wf',
+        'uid-123',
+        spec
+      )
+      const terminating = live.get(key('sandbox-recipes', 'test-wf-snippet-runner-egress'))
+      expect(terminating).toBeDefined()
+      terminating!.metadata = {
+        ...terminating!.metadata,
+        deletionTimestamp: new Date('2026-09-23T10:00:00.000Z'),
+      }
+
+      api.readNamespacedNetworkPolicy.mockClear()
+      api.replaceNamespacedNetworkPolicy.mockClear()
+
+      await expect(
+        reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+      ).resolves.toEqual({ conflicts: [], retryPending: true })
+
+      expect(readPolicyNames(api)).toContain('test-wf-snippet-runner-egress')
+      expect(
+        api.replaceNamespacedNetworkPolicy.mock.calls.filter(
+          ([arg]) => arg.name === 'test-wf-snippet-runner-egress'
+        )
+      ).toHaveLength(0)
+    })
+
+    describe('runtime HTTP egress resolved-at', () => {
+      // runtimeEgressSpec has no coordinator, so the snippet runner is the
+      // only runtime HTTP egress policy.
+      const RUNTIME_EGRESS_POLICIES = ['test-wf-snippet-runner-egress']
+      const RESOLVED_AT = 'clerum.io/runtime-http-egress-resolved-at'
+      const FIRST_PASS_AT = new Date('2026-09-23T10:00:00.000Z')
+      const SECOND_PASS_AT = new Date('2026-09-23T10:05:00.000Z')
+
+      afterEach(() => {
+        vi.useRealTimers()
+      })
+
+      async function refreshTwice(resolveRuntimeHttpEgressCidrs: ReturnType<typeof vi.fn>) {
+        const apiserver = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(
+          makeDeps({
+            networkingApi: apiserver.api as never,
+            resolveRuntimeHttpEgressCidrs,
+            config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+          })
+        )
+        const spec = runtimeEgressSpec()
+        vi.useFakeTimers({ toFake: ['Date'] })
+        vi.setSystemTime(FIRST_PASS_AT)
+        await reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+        for (const name of RUNTIME_EGRESS_POLICIES) {
+          expect(
+            apiserver.live.get(apiserver.key('sandbox-recipes', name))?.metadata?.annotations?.[
+              RESOLVED_AT
+            ]
+          ).toBe(FIRST_PASS_AT.toISOString())
+        }
+
+        apiserver.api.createNamespacedNetworkPolicy.mockClear()
+        apiserver.api.readNamespacedNetworkPolicy.mockClear()
+        apiserver.api.replaceNamespacedNetworkPolicy.mockClear()
+        vi.setSystemTime(SECOND_PASS_AT)
+        const second = await reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+        return { ...apiserver, second }
+      }
+
+      it('keeps the live resolved-at and writes nothing when the resolved set is unchanged', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const resolve = vi.fn().mockResolvedValue(['93.184.216.34/32'])
+          const { api, live, key, second } = await refreshTwice(resolve)
+
+          expect(resolve).toHaveBeenCalledTimes(2)
+          expect(readPolicyNames(api)).toEqual(expect.arrayContaining(RUNTIME_EGRESS_POLICIES))
+          expect(api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          for (const name of RUNTIME_EGRESS_POLICIES) {
+            expect(
+              live.get(key('sandbox-recipes', name))?.metadata?.annotations?.[RESOLVED_AT]
+            ).toBe(FIRST_PASS_AT.toISOString())
+          }
+          // No write is also what a deferred retry produces. The Unchanged line,
+          // which the first pass cannot emit because it creates the policy, and
+          // the empty summary prove the second pass decided the policy converged.
+          expect(second).toEqual({ conflicts: [], retryPending: false })
+          for (const name of RUNTIME_EGRESS_POLICIES) {
+            expect(
+              logs.entries.filter(entry =>
+                String(entry.msg).includes(`Unchanged NetworkPolicy "${name}"`)
+              )
+            ).toHaveLength(1)
+          }
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('stamps the current time on a policy that is missing although its sibling is unchanged', async () => {
+        const apiserver = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(
+          makeDeps({
+            networkingApi: apiserver.api as never,
+            resolveRuntimeHttpEgressCidrs: vi.fn().mockResolvedValue(['93.184.216.34/32']),
+            config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+          })
+        )
+        // A custom coordinator adds coord-to-wrc next to snippet-runner-egress.
+        const spec: WorkflowRecipeSpec = {
+          ...runtimeEgressSpec(),
+          coordinatorImage: 'registry.example/custom-coordinator:1',
+        }
+        vi.useFakeTimers({ toFake: ['Date'] })
+        vi.setSystemTime(FIRST_PASS_AT)
+        await reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+        const coordKey = apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc')
+        const runnerKey = apiserver.key('sandbox-recipes', 'test-wf-snippet-runner-egress')
+        for (const policyKey of [coordKey, runnerKey]) {
+          expect(apiserver.live.get(policyKey)?.metadata?.annotations?.[RESOLVED_AT]).toBe(
+            FIRST_PASS_AT.toISOString()
+          )
+        }
+        expect(apiserver.live.delete(coordKey)).toBe(true)
+
+        apiserver.api.createNamespacedNetworkPolicy.mockClear()
+        vi.setSystemTime(SECOND_PASS_AT)
+        await reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+          'sandbox-recipes',
+          'test-wf',
+          'uid-123',
+          spec
+        )
+
+        // The unchanged sibling must not lend its old resolved-at to a policy
+        // that did not exist: the recreated one carries the current time.
+        const created = apiserver.api.createNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg)
+        expect(created.map(arg => arg.body.metadata?.name)).toEqual(['test-wf-coord-to-wrc'])
+        expect(created[0]!.body.metadata?.annotations?.[RESOLVED_AT]).toBe(
+          SECOND_PASS_AT.toISOString()
+        )
+        expect(apiserver.live.get(coordKey)?.metadata?.annotations?.[RESOLVED_AT]).toBe(
+          SECOND_PASS_AT.toISOString()
+        )
+      })
+
+      it('stamps the current time when the resolved set changes', async () => {
+        const resolve = vi
+          .fn()
+          .mockResolvedValueOnce(['93.184.216.34/32'])
+          .mockResolvedValueOnce(['93.184.216.35/32'])
+        const { api } = await refreshTwice(resolve)
+
+        const replaced = api.replaceNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg)
+        expect(replaced.map(arg => arg.name).sort()).toEqual(RUNTIME_EGRESS_POLICIES)
+        for (const arg of replaced) {
+          expect(arg.body.metadata?.annotations).toMatchObject({
+            [RESOLVED_AT]: SECOND_PASS_AT.toISOString(),
+            'clerum.io/runtime-http-egress-current-cidrs': '93.184.216.35/32',
+            'clerum.io/runtime-http-egress-previous-cidrs': '93.184.216.34/32',
+          })
+        }
+      })
+
+      it('keeps the live resolved-at through a DNS-failure prune, so later failures and a healthy refresh write nothing', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const apiserver = makeApiserverNetworkingApi()
+          const resolve = vi
+            .fn()
+            .mockResolvedValueOnce(['93.184.216.34/32'])
+            .mockResolvedValueOnce(['93.184.216.35/32'])
+            .mockRejectedValueOnce(new Error('ENOTFOUND'))
+            .mockRejectedValueOnce(new Error('ENOTFOUND'))
+            .mockResolvedValueOnce(['93.184.216.35/32'])
+          const reconciler = new WorkflowReconciler(
+            makeDeps({
+              networkingApi: apiserver.api as never,
+              resolveRuntimeHttpEgressCidrs: resolve,
+              config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+            })
+          )
+          const spec = runtimeEgressSpec()
+          const refresh = () =>
+            reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+              'sandbox-recipes',
+              'test-wf',
+              'uid-123',
+              spec
+            )
+          const clearCalls = () => {
+            apiserver.api.createNamespacedNetworkPolicy.mockClear()
+            apiserver.api.readNamespacedNetworkPolicy.mockClear()
+            apiserver.api.replaceNamespacedNetworkPolicy.mockClear()
+          }
+          const liveAnnotations = (name: string) =>
+            apiserver.live.get(apiserver.key('sandbox-recipes', name))?.metadata?.annotations
+
+          // Two healthy passes leave the live policy with a resolved-at and a
+          // previous CIDR whose overlap window is still open.
+          vi.useFakeTimers({ toFake: ['Date'] })
+          vi.setSystemTime(FIRST_PASS_AT)
+          await refresh()
+          vi.setSystemTime(SECOND_PASS_AT)
+          await refresh()
+          for (const name of RUNTIME_EGRESS_POLICIES) {
+            expect(liveAnnotations(name)).toMatchObject({
+              [RESOLVED_AT]: SECOND_PASS_AT.toISOString(),
+              'clerum.io/runtime-http-egress-previous-cidrs': '93.184.216.34/32',
+            })
+          }
+
+          // DNS fails after the overlap expired: the prune drops the expired
+          // CIDR in one PUT per policy and carries the live resolved-at over.
+          const pruneAt = new Date(SECOND_PASS_AT.getTime() + 24 * 60 * 60 * 1000)
+          clearCalls()
+          vi.setSystemTime(pruneAt)
+          await expect(refresh()).rejects.toThrow('ENOTFOUND')
+          const pruned = apiserver.api.replaceNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg)
+          expect(pruned.map(arg => arg.name).sort()).toEqual(RUNTIME_EGRESS_POLICIES)
+          for (const arg of pruned) {
+            expect(arg.body.metadata?.annotations?.[RESOLVED_AT]).toBe(SECOND_PASS_AT.toISOString())
+            expect(
+              arg.body.metadata?.annotations?.['clerum.io/runtime-http-egress-previous-cidrs']
+            ).toBeUndefined()
+          }
+
+          // A second DNS failure reads the policies and has nothing to prune.
+          clearCalls()
+          vi.setSystemTime(new Date(pruneAt.getTime() + 30_000))
+          await expect(refresh()).rejects.toThrow('ENOTFOUND')
+          expect(readPolicyNames(apiserver.api)).toEqual(
+            expect.arrayContaining(RUNTIME_EGRESS_POLICIES)
+          )
+          expect(apiserver.api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(apiserver.api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+
+          // DNS recovers with the same set: the refresh finds the policies
+          // converged and keeps the resolved-at the prune preserved.
+          clearCalls()
+          vi.setSystemTime(new Date(pruneAt.getTime() + 60_000))
+          await expect(refresh()).resolves.toEqual({ conflicts: [], retryPending: false })
+          expect(resolve).toHaveBeenCalledTimes(5)
+          expect(readPolicyNames(apiserver.api)).toEqual(
+            expect.arrayContaining(RUNTIME_EGRESS_POLICIES)
+          )
+          expect(apiserver.api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(apiserver.api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          for (const name of RUNTIME_EGRESS_POLICIES) {
+            expect(liveAnnotations(name)?.[RESOLVED_AT]).toBe(SECOND_PASS_AT.toISOString())
+            expect(
+              logs.entries.filter(entry =>
+                String(entry.msg).includes(`Unchanged NetworkPolicy "${name}"`)
+              )
+            ).toHaveLength(1)
+          }
+        } finally {
+          logs.restore()
+        }
+      })
+
+      describe('DNS rollover while the snippet runner policy is left unwritten', () => {
+        const COORD = 'test-wf-coord-to-wrc'
+        const RUNNER = 'test-wf-snippet-runner-egress'
+        const OLD_CIDR = '93.184.216.34/32'
+        const NEW_CIDR = '93.184.216.35/32'
+        const CURRENT_CIDRS = 'clerum.io/runtime-http-egress-current-cidrs'
+        const PREVIOUS_CIDRS = 'clerum.io/runtime-http-egress-previous-cidrs'
+        const REFRESH_INTERVAL_MS = 30_000
+        // 40 minutes of refreshes: eight times the 300 s overlap window.
+        const REFRESHES_AFTER_ROLLOVER = 80
+
+        /**
+         * Create both policies on the old CIDR, freeze the runner policy, move
+         * DNS to the new CIDR and refresh every 30 s. Returns the coordinator
+         * replaces seen during the loop; the mocks and `logs` then hold only one
+         * further refresh.
+         */
+        async function rolloverWithFrozenRunner(
+          logs: ReturnType<typeof captureRunLaneNetworkPolicyLogs>,
+          freeze: (runner: k8s.V1NetworkPolicy) => void
+        ) {
+          const apiserver = makeApiserverNetworkingApi()
+          let resolved = [OLD_CIDR]
+          const resolve = vi.fn(async () => resolved)
+          const reconciler = new WorkflowReconciler(
+            makeDeps({
+              networkingApi: apiserver.api as never,
+              resolveRuntimeHttpEgressCidrs: resolve,
+              config: { ...makeConfig(), enableSnippetRuntime: true } as never,
+            })
+          )
+          // A custom coordinator adds coord-to-wrc next to snippet-runner-egress.
+          const spec: WorkflowRecipeSpec = {
+            ...runtimeEgressSpec(),
+            coordinatorImage: 'registry.example/custom-coordinator:1',
+          }
+          const refresh = () =>
+            reconciler.refreshRuntimeHttpEgressNetworkPolicies(
+              'sandbox-recipes',
+              'test-wf',
+              'uid-123',
+              spec
+            )
+          const coordKey = apiserver.key('sandbox-recipes', COORD)
+          const runnerKey = apiserver.key('sandbox-recipes', RUNNER)
+
+          vi.useFakeTimers({ toFake: ['Date'] })
+          let now = FIRST_PASS_AT.getTime()
+          vi.setSystemTime(now)
+          await refresh()
+          for (const policyKey of [coordKey, runnerKey]) {
+            expect(apiserver.live.get(policyKey)?.metadata?.annotations?.[CURRENT_CIDRS]).toBe(
+              OLD_CIDR
+            )
+          }
+          freeze(apiserver.live.get(runnerKey)!)
+
+          resolved = [NEW_CIDR]
+          apiserver.api.replaceNamespacedNetworkPolicy.mockClear()
+          for (let pass = 0; pass < REFRESHES_AFTER_ROLLOVER; pass += 1) {
+            now += REFRESH_INTERVAL_MS
+            vi.setSystemTime(now)
+            await refresh()
+          }
+          const coordReplacesDuringLoop = apiserver.api.replaceNamespacedNetworkPolicy.mock.calls
+            .map(([arg]) => arg)
+            .filter(arg => arg.name === COORD)
+
+          apiserver.api.createNamespacedNetworkPolicy.mockClear()
+          apiserver.api.readNamespacedNetworkPolicy.mockClear()
+          apiserver.api.replaceNamespacedNetworkPolicy.mockClear()
+          logs.entries.length = 0
+          now += REFRESH_INTERVAL_MS
+          vi.setSystemTime(now)
+          const last = await refresh()
+          return { ...apiserver, resolve, coordKey, runnerKey, coordReplacesDuringLoop, last }
+        }
+
+        it('drops the old CIDR from the owned policy and stops replacing it when the sibling has a foreign owner', async () => {
+          const logs = captureRunLaneNetworkPolicyLogs()
+          try {
+            const { api, live, resolve, coordKey, runnerKey, coordReplacesDuringLoop, last } =
+              await rolloverWithFrozenRunner(logs, runner => {
+                runner.metadata = {
+                  ...runner.metadata,
+                  ownerReferences: [
+                    {
+                      apiVersion: 'apps/v1',
+                      kind: 'Deployment',
+                      name: 'another-controller',
+                      uid: 'foreign-owner-uid',
+                      controller: true,
+                    },
+                  ],
+                }
+              })
+
+            // Liveness: every pass resolved DNS; the last one read both policies
+            // by name for the egress state and again for the apply, and reached
+            // the ownership branch for the runner.
+            expect(resolve).toHaveBeenCalledTimes(REFRESHES_AFTER_ROLLOVER + 2)
+            expect(readPolicyNames(api)).toEqual([COORD, COORD, RUNNER, RUNNER])
+            expect(last).toEqual({
+              conflicts: [{ policy: RUNNER, reason: 'owner-reference-mismatch' }],
+              retryPending: false,
+            })
+            expect(
+              logs.entries.some(
+                entry =>
+                  entry.level === 'warn' &&
+                  entry.reason === 'owner-reference-mismatch' &&
+                  String(entry.msg).includes(RUNNER)
+              )
+            ).toBe(true)
+            // The foreign policy keeps the old CIDR it was frozen with.
+            expect(live.get(runnerKey)?.metadata?.annotations?.[CURRENT_CIDRS]).toBe(OLD_CIDR)
+
+            // One replace opens the overlap, one closes it once it expires.
+            expect(coordReplacesDuringLoop).toHaveLength(2)
+            const lastReplaced = coordReplacesDuringLoop.at(-1)!.body
+            expect(publicHttpEgressCidrs(lastReplaced)).toEqual([NEW_CIDR])
+            expect(lastReplaced.metadata?.annotations?.[PREVIOUS_CIDRS]).toBeUndefined()
+            expect(publicHttpEgressCidrs(live.get(coordKey)!)).toEqual([NEW_CIDR])
+
+            expect(
+              api.replaceNamespacedNetworkPolicy.mock.calls.filter(([arg]) => arg.name === COORD)
+            ).toHaveLength(0)
+            expect(
+              logs.entries.filter(entry =>
+                String(entry.msg).includes(`Unchanged NetworkPolicy "${COORD}"`)
+              )
+            ).toHaveLength(1)
+          } finally {
+            logs.restore()
+          }
+        })
+
+        it('drops the old CIDR from the owned policy and stops replacing it when the sibling is terminating', async () => {
+          const logs = captureRunLaneNetworkPolicyLogs()
+          try {
+            const { api, live, resolve, coordKey, runnerKey, coordReplacesDuringLoop, last } =
+              await rolloverWithFrozenRunner(logs, runner => {
+                runner.metadata = {
+                  ...runner.metadata,
+                  deletionTimestamp: new Date('2026-09-23T10:00:00.000Z'),
+                }
+              })
+
+            expect(resolve).toHaveBeenCalledTimes(REFRESHES_AFTER_ROLLOVER + 2)
+            expect(readPolicyNames(api)).toEqual([COORD, COORD, RUNNER, RUNNER])
+            expect(last).toEqual({ conflicts: [], retryPending: true })
+            expect(
+              logs.entries.some(
+                entry =>
+                  entry.level === 'warn' &&
+                  entry.reason === 'terminating' &&
+                  String(entry.msg).includes(`NetworkPolicy "${RUNNER}"`)
+              )
+            ).toBe(true)
+            expect(live.get(runnerKey)?.metadata?.annotations?.[CURRENT_CIDRS]).toBe(OLD_CIDR)
+
+            expect(coordReplacesDuringLoop).toHaveLength(2)
+            const lastReplaced = coordReplacesDuringLoop.at(-1)!.body
+            expect(publicHttpEgressCidrs(lastReplaced)).toEqual([NEW_CIDR])
+            expect(lastReplaced.metadata?.annotations?.[PREVIOUS_CIDRS]).toBeUndefined()
+            expect(publicHttpEgressCidrs(live.get(coordKey)!)).toEqual([NEW_CIDR])
+
+            expect(
+              api.replaceNamespacedNetworkPolicy.mock.calls.filter(([arg]) => arg.name === COORD)
+            ).toHaveLength(0)
+            expect(
+              logs.entries.filter(entry =>
+                String(entry.msg).includes(`Unchanged NetworkPolicy "${COORD}"`)
+              )
+            ).toHaveLength(1)
+          } finally {
+            logs.restore()
+          }
+        })
+      })
+    })
+
+    it('reports a foreign-owned run-lane policy as a condition and keeps the run alive', async () => {
+      const { api, live, key } = makeApiserverNetworkingApi()
+      const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+      const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+      const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+      expect(first.workflowPhase).not.toBe('failed')
+      const foreign = live.get(key('sandbox-recipes', 'test-wf-coord-to-wrc'))
+      expect(foreign).toBeDefined()
+      // Drift the spec too, so that without the ownership check the pass would PUT.
+      foreign!.spec = { ...foreign!.spec!, podSelector: { matchLabels: { drifted: 'yes' } } }
+      foreign!.metadata = {
+        ...foreign!.metadata,
+        ownerReferences: [
+          {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            name: 'another-controller',
+            uid: 'foreign-owner-uid',
+            controller: true,
+          },
+        ],
+      }
+      api.readNamespacedNetworkPolicy.mockClear()
+      api.replaceNamespacedNetworkPolicy.mockClear()
+
+      const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+      const expectedNames = RUN_LANE_POLICY_NAMES.map(entry => entry.split('/')[1]!).sort()
+      expect(readPolicyNames(api)).toEqual(expectedNames)
+      expect(second.phase).not.toBe('failed')
+      expect(second.workflowPhase).not.toBe('failed')
+      expect(second.networkPolicyOwnershipConditions).toEqual([
+        expect.objectContaining({
+          type: 'WorkflowNetworkPolicyOwnership',
+          status: 'False',
+          reason: 'OwnershipConflict',
+          message: expect.stringContaining('test-wf-coord-to-wrc'),
+        }),
+      ])
+      expect(
+        api.replaceNamespacedNetworkPolicy.mock.calls.filter(
+          ([arg]) => arg.name === 'test-wf-coord-to-wrc'
+        )
+      ).toHaveLength(0)
+      // A conflict is not transient: it waits for an operator, not a timer.
+      expect(second.networkPolicyRetryPending).toBeFalsy()
+    })
+
+    it('flags a retry for a run-lane policy that is being deleted and leaves it unwritten', async () => {
+      const logs = captureRunLaneNetworkPolicyLogs()
+      try {
+        const { api, live, key } = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+        expect(first.workflowPhase).not.toBe('failed')
+        expect(first.networkPolicyRetryPending).toBeFalsy()
+        const terminating = live.get(key('sandbox-recipes', 'test-wf-coord-to-wrc'))
+        expect(terminating).toBeDefined()
+        // Drift the spec too, so that without the deletion check the pass would PUT.
+        terminating!.spec = {
+          ...terminating!.spec!,
+          podSelector: { matchLabels: { drifted: 'yes' } },
+        }
+        terminating!.metadata = {
+          ...terminating!.metadata,
+          deletionTimestamp: new Date('2026-09-23T10:00:00Z'),
+        }
+        api.readNamespacedNetworkPolicy.mockClear()
+        api.replaceNamespacedNetworkPolicy.mockClear()
+        logs.entries.length = 0
+
+        const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        expect(readPolicyNames(api)).toContain('test-wf-coord-to-wrc')
+        expect(second.networkPolicyRetryPending).toBe(true)
+        expect(second.phase).not.toBe('failed')
+        expect(second.workflowPhase).not.toBe('failed')
+        // A policy being deleted is not a conflict: the pass reached the apply
+        // and found none, so the owned set holds only the RetryPending marker.
+        expect(second.networkPolicyOwnershipConditions).toEqual([
+          expect.objectContaining({
+            type: 'WorkflowNetworkPoliciesConverged',
+            status: 'False',
+            reason: 'RetryPending',
+          }),
+        ])
+        expect(
+          api.replaceNamespacedNetworkPolicy.mock.calls.filter(
+            ([arg]) => arg.name === 'test-wf-coord-to-wrc'
+          )
+        ).toHaveLength(0)
+        // The retry warn carries the decision's reason, not a fixed phrase.
+        expect(
+          logs.entries.filter(
+            entry =>
+              entry.level === 'warn' &&
+              String(entry.msg).includes('test-wf-coord-to-wrc') &&
+              String(entry.msg).includes('retrying later')
+          )
+        ).toEqual([expect.objectContaining({ reason: 'terminating' })])
+      } finally {
+        logs.restore()
+      }
+    })
+
+    it('flags a contended retry, without failing, after a concurrent writer wins all three replaces of a run-lane policy', async () => {
+      const logs = captureRunLaneNetworkPolicyLogs()
+      try {
+        const { api, live, key } = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+        expect(first.workflowPhase).not.toBe('failed')
+        const contendedKey = key('sandbox-recipes', 'test-wf-coord-to-wrc')
+        const contended = live.get(contendedKey)
+        expect(contended).toBeDefined()
+        contended!.spec = { ...contended!.spec!, podSelector: { matchLabels: { drifted: 'yes' } } }
+        const liveResourceVersion = contended!.metadata!.resourceVersion
+
+        // Another writer updates the policy just before each of our replaces, so
+        // every one carries a resourceVersion that is already stale.
+        const apiserverReplace = api.replaceNamespacedNetworkPolicy.getMockImplementation()!
+        let concurrentWrites = 0
+        api.replaceNamespacedNetworkPolicy.mockImplementation(async arg => {
+          if (arg.name === 'test-wf-coord-to-wrc') {
+            concurrentWrites += 1
+            const current = live.get(contendedKey)!
+            live.set(contendedKey, {
+              ...current,
+              metadata: { ...current.metadata, resourceVersion: `concurrent-${concurrentWrites}` },
+            })
+          }
+          return apiserverReplace(arg)
+        })
+        api.readNamespacedNetworkPolicy.mockClear()
+        api.replaceNamespacedNetworkPolicy.mockClear()
+        logs.entries.length = 0
+
+        const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        expect(
+          api.readNamespacedNetworkPolicy.mock.calls.filter(
+            ([arg]) => arg.name === 'test-wf-coord-to-wrc'
+          )
+        ).toHaveLength(3)
+        // Bounded: three writes, the same ceiling as the create-then-two-replaces
+        // apply this PR replaces.
+        expect(
+          api.replaceNamespacedNetworkPolicy.mock.calls
+            .filter(([arg]) => arg.name === 'test-wf-coord-to-wrc')
+            .map(([arg]) => arg.body.metadata?.resourceVersion)
+        ).toEqual([liveResourceVersion, 'concurrent-1', 'concurrent-2'])
+        expect(second.phase).not.toBe('failed')
+        expect(second.workflowPhase).not.toBe('failed')
+        expect(second.networkPolicyRetryPending).toBe(true)
+        expect(
+          logs.entries.filter(
+            entry => entry.level === 'warn' && String(entry.msg).includes('test-wf-coord-to-wrc')
+          )
+        ).toEqual([
+          expect.objectContaining({
+            reason: 'contended',
+            msg: 'NetworkPolicy "test-wf-coord-to-wrc" is still contended after 3 write attempts; retrying later',
+          }),
+        ])
+      } finally {
+        logs.restore()
+      }
+    })
+
+    describe('replace failures after the read', () => {
+      async function reconcileWithFailingReplace(
+        failReplace: (
+          arg: { name: string; namespace: string },
+          live: Map<string, k8s.V1NetworkPolicy>,
+          api: ReturnType<typeof makeApiserverNetworkingApi>['api']
+        ) => Promise<never> | undefined,
+        logs?: { entries: Array<Record<string, unknown>> }
+      ) {
+        const apiserver = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(
+          makeDeps({ networkingApi: apiserver.api as never })
+        )
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+        expect(first.workflowPhase).not.toBe('failed')
+        const drifted = apiserver.live.get(apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc'))
+        expect(drifted).toBeDefined()
+        // What the first pass stored: the desired policy as the apiserver keeps it.
+        const convergedSpec = structuredClone(drifted!.spec!)
+        drifted!.spec = { ...drifted!.spec!, podSelector: { matchLabels: { drifted: 'yes' } } }
+
+        const apiserverReplace =
+          apiserver.api.replaceNamespacedNetworkPolicy.getMockImplementation()!
+        apiserver.api.replaceNamespacedNetworkPolicy.mockImplementation(
+          async arg => failReplace(arg, apiserver.live, apiserver.api) ?? apiserverReplace(arg)
+        )
+        apiserver.api.readNamespacedNetworkPolicy.mockClear()
+        apiserver.api.replaceNamespacedNetworkPolicy.mockClear()
+        apiserver.api.createNamespacedNetworkPolicy.mockClear()
+        // Only the second pass is under test; drop the first pass's "Created" lines.
+        logs?.entries.splice(0)
+
+        const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+        const contendedCalls = (mock: typeof apiserver.api.readNamespacedNetworkPolicy) =>
+          mock.mock.calls.filter(([arg]) => arg.name === 'test-wf-coord-to-wrc')
+        return {
+          second,
+          apiserver,
+          convergedSpec,
+          reads: contendedCalls(apiserver.api.readNamespacedNetworkPolicy),
+          replaces: apiserver.api.replaceNamespacedNetworkPolicy.mock.calls.filter(
+            ([arg]) => arg.name === 'test-wf-coord-to-wrc'
+          ),
+          creates: apiserver.api.createNamespacedNetworkPolicy.mock.calls.filter(
+            ([arg]) => arg.body.metadata?.name === 'test-wf-coord-to-wrc'
+          ),
+        }
+      }
+
+      it('recreates the policy in the same pass when it is deleted between the read and the replace', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const { second, apiserver, convergedSpec, reads, replaces, creates } =
+            await reconcileWithFailingReplace((arg, live) => {
+              if (arg.name !== 'test-wf-coord-to-wrc') return undefined
+              // Another actor deletes the policy after our read, so the
+              // apiserver double answers the PUT with 404.
+              expect(live.delete(`${arg.namespace}/${arg.name}`)).toBe(true)
+              return undefined
+            }, logs)
+
+          // Read, 404 on the PUT, read again (absent), create.
+          expect(reads).toHaveLength(2)
+          expect(replaces).toHaveLength(1)
+          expect(creates).toHaveLength(1)
+          // The recreated object is the desired policy, nothing wider.
+          expect(
+            apiserver.live.get(apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc'))!.spec
+          ).toEqual(convergedSpec)
+          expect(second.phase).not.toBe('failed')
+          expect(second.workflowPhase).not.toBe('failed')
+          expect(second.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            logs.entries
+              .filter(entry => String(entry.msg).includes('test-wf-coord-to-wrc'))
+              .map(entry => [entry.level, entry.msg])
+          ).toEqual([['info', 'Created NetworkPolicy "test-wf-coord-to-wrc"']])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('propagates a replace error that is neither a conflict nor a deletion', async () => {
+        const { second, reads, replaces } = await reconcileWithFailingReplace(arg => {
+          if (arg.name !== 'test-wf-coord-to-wrc') return undefined
+          return Promise.reject(
+            Object.assign(new Error('HTTP-Code: 422 Message: NetworkPolicy is invalid'), {
+              code: 422,
+            })
+          )
+        })
+
+        expect(reads).toHaveLength(1)
+        expect(replaces).toHaveLength(1)
+        expect(second.workflowPhase).toBe('failed')
+        expect(second.message).toContain('HTTP-Code: 422')
+      })
+
+      it('recreates the policy in the same pass when it is deleted after a replace conflict', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const { second, apiserver, convergedSpec, reads, replaces, creates } =
+            await reconcileWithFailingReplace((arg, live) => {
+              if (arg.name !== 'test-wf-coord-to-wrc') return undefined
+              // Another actor deletes the policy and our PUT loses the race, so
+              // the re-read after the conflict finds nothing.
+              expect(live.delete(`${arg.namespace}/${arg.name}`)).toBe(true)
+              return Promise.reject({ code: 409 })
+            }, logs)
+
+          expect(reads).toHaveLength(2)
+          expect(replaces).toHaveLength(1)
+          expect(creates).toHaveLength(1)
+          expect(
+            apiserver.live.get(apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc'))!.spec
+          ).toEqual(convergedSpec)
+          expect(second.phase).not.toBe('failed')
+          expect(second.workflowPhase).not.toBe('failed')
+          expect(second.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            logs.entries
+              .filter(entry => String(entry.msg).includes('test-wf-coord-to-wrc'))
+              .map(entry => [entry.level, entry.msg])
+          ).toEqual([['info', 'Created NetworkPolicy "test-wf-coord-to-wrc"']])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('leaves an equal copy alone when another writer recreates the policy between our 404 and our create', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          let createRaces = 0
+          const { second, apiserver, convergedSpec, reads, replaces, creates } =
+            await reconcileWithFailingReplace((arg, live, api) => {
+              if (arg.name !== 'test-wf-coord-to-wrc') return undefined
+              expect(live.delete(`${arg.namespace}/${arg.name}`)).toBe(true)
+              // Before our create lands, another writer stores the desired
+              // policy, so our POST answers 409 and the next read finds it.
+              const apiserverCreate = api.createNamespacedNetworkPolicy.getMockImplementation()!
+              api.createNamespacedNetworkPolicy.mockImplementationOnce(async create => {
+                createRaces += 1
+                await apiserverCreate(create)
+                return apiserverCreate(create)
+              })
+              return undefined
+            }, logs)
+
+          expect(createRaces).toBe(1)
+          // Read, 404 on the PUT, read (absent), create 409, read (equal).
+          expect(reads).toHaveLength(3)
+          expect(replaces).toHaveLength(1)
+          expect(creates).toHaveLength(1)
+          expect(
+            apiserver.live.get(apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc'))!.spec
+          ).toEqual(convergedSpec)
+          expect(second.workflowPhase).not.toBe('failed')
+          expect(second.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            logs.entries
+              .filter(entry => String(entry.msg).includes('test-wf-coord-to-wrc'))
+              .map(entry => [entry.level, entry.msg])
+          ).toEqual([['info', 'Unchanged NetworkPolicy "test-wf-coord-to-wrc"; skipping update']])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      // The decision is taken again on the object the re-read returns, not
+      // reused from the first read: a writer that wins the replace may also
+      // take the policy over or start deleting it.
+      function concurrentWriterOnFirstReplace(
+        rewrite: (current: k8s.V1NetworkPolicy) => k8s.V1NetworkPolicy
+      ) {
+        let concurrentWrites = 0
+        return (
+          arg: { name: string; namespace: string },
+          live: Map<string, k8s.V1NetworkPolicy>
+        ): Promise<never> | undefined => {
+          if (arg.name !== 'test-wf-coord-to-wrc' || concurrentWrites > 0) return undefined
+          concurrentWrites += 1
+          const liveKey = `${arg.namespace}/${arg.name}`
+          const current = live.get(liveKey)
+          expect(current).toBeDefined()
+          const rewritten = rewrite(current!)
+          live.set(liveKey, {
+            ...rewritten,
+            metadata: { ...rewritten.metadata, resourceVersion: 'concurrent-1' },
+          })
+          return Promise.reject({ code: 409 })
+        }
+      }
+
+      it('reports a conflict, without a second replace, when the re-read after a replace conflict finds a foreign owner', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const { second, reads, replaces } = await reconcileWithFailingReplace(
+            concurrentWriterOnFirstReplace(current => ({
+              ...current,
+              metadata: {
+                ...current.metadata,
+                ownerReferences: [
+                  {
+                    apiVersion: 'apps/v1',
+                    kind: 'Deployment',
+                    name: 'another-controller',
+                    uid: 'foreign-owner-uid',
+                    controller: true,
+                  },
+                ],
+              },
+            }))
+          )
+
+          expect(reads).toHaveLength(2)
+          expect(replaces).toHaveLength(1)
+          expect(second.phase).not.toBe('failed')
+          expect(second.workflowPhase).not.toBe('failed')
+          expect(second.networkPolicyOwnershipConditions).toEqual([
+            expect.objectContaining({
+              type: 'WorkflowNetworkPolicyOwnership',
+              status: 'False',
+              reason: 'OwnershipConflict',
+              message:
+                'NetworkPolicy ownership conflict: test-wf-coord-to-wrc (owner-reference-mismatch)',
+            }),
+          ])
+          // A conflict waits for an operator, not a timer.
+          expect(second.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            logs.entries.filter(
+              entry => entry.level === 'warn' && String(entry.msg).includes('test-wf-coord-to-wrc')
+            )
+          ).toEqual([
+            expect.objectContaining({
+              reason: 'owner-reference-mismatch',
+              msg: 'NetworkPolicy "test-wf-coord-to-wrc" is not owned by this workflow; leaving it',
+            }),
+          ])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('flags a retry, without a second replace, when the re-read after a replace conflict finds the policy terminating', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const { second, reads, replaces } = await reconcileWithFailingReplace(
+            concurrentWriterOnFirstReplace(current => ({
+              ...current,
+              metadata: {
+                ...current.metadata,
+                deletionTimestamp: new Date('2026-09-23T10:00:00.000Z'),
+              },
+            }))
+          )
+
+          expect(reads).toHaveLength(2)
+          expect(replaces).toHaveLength(1)
+          expect(second.phase).not.toBe('failed')
+          expect(second.workflowPhase).not.toBe('failed')
+          expect(second.networkPolicyRetryPending).toBe(true)
+          // Being deleted is not a conflict: the owned set holds only the
+          // RetryPending marker.
+          expect(second.networkPolicyOwnershipConditions).toEqual([
+            expect.objectContaining({
+              type: 'WorkflowNetworkPoliciesConverged',
+              status: 'False',
+              reason: 'RetryPending',
+            }),
+          ])
+          expect(
+            logs.entries.filter(
+              entry => entry.level === 'warn' && String(entry.msg).includes('test-wf-coord-to-wrc')
+            )
+          ).toEqual([
+            expect.objectContaining({
+              reason: 'terminating',
+              msg: 'NetworkPolicy "test-wf-coord-to-wrc" cannot be written yet; retrying later',
+            }),
+          ])
+        } finally {
+          logs.restore()
+        }
+      })
+    })
+
+    describe('create conflicts, read errors and stale runtime state', () => {
+      const CONTENDED = 'test-wf-coord-to-wrc'
+
+      function callsFor<T extends { name?: string; body?: k8s.V1NetworkPolicy }>(mock: {
+        mock: { calls: Array<[T]> }
+      }): T[] {
+        return mock.mock.calls
+          .map(([arg]) => arg)
+          .filter(arg => (arg.name ?? arg.body?.metadata?.name) === CONTENDED)
+      }
+
+      it('replaces the winner of a create race with the winner resourceVersion', async () => {
+        const { api, live, key } = makeApiserverNetworkingApi()
+        const apiserverCreate = api.createNamespacedNetworkPolicy.getMockImplementation()!
+        let winnerResourceVersion: string | undefined
+        api.createNamespacedNetworkPolicy.mockImplementation(async arg => {
+          if (arg.body.metadata?.name === CONTENDED) {
+            // Another writer creates a drifted copy between our 404 read and our POST.
+            const winner = await apiserverCreate({
+              namespace: arg.namespace,
+              body: {
+                ...arg.body,
+                spec: { ...arg.body.spec!, podSelector: { matchLabels: { app: 'race-winner' } } },
+              },
+            })
+            winnerResourceVersion = winner.metadata?.resourceVersion
+          }
+          return apiserverCreate(arg)
+        })
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(callsFor(api.readNamespacedNetworkPolicy)).toHaveLength(2)
+        expect(callsFor(api.createNamespacedNetworkPolicy)).toHaveLength(1)
+        const replaces = callsFor(api.replaceNamespacedNetworkPolicy)
+        expect(replaces).toHaveLength(1)
+        expect(winnerResourceVersion).toBeDefined()
+        expect(replaces[0]!.body.metadata?.resourceVersion).toBe(winnerResourceVersion)
+        expect(live.get(key('sandbox-recipes', CONTENDED))!.spec!.podSelector).not.toEqual({
+          matchLabels: { app: 'race-winner' },
+        })
+      })
+
+      it('creates again in the same pass when a create conflicts and the re-read finds nothing', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const { api, live, key } = makeApiserverNetworkingApi()
+          const apiserverCreate = api.createNamespacedNetworkPolicy.getMockImplementation()!
+          let conflicts = 0
+          api.createNamespacedNetworkPolicy.mockImplementation(async arg => {
+            // The winner of the first race is deleted again before our re-read.
+            if (arg.body.metadata?.name === CONTENDED && conflicts === 0) {
+              conflicts += 1
+              throw { code: 409 }
+            }
+            return apiserverCreate(arg)
+          })
+          const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+          const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+          const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+          expect(conflicts).toBe(1)
+          expect(callsFor(api.readNamespacedNetworkPolicy)).toHaveLength(2)
+          expect(callsFor(api.createNamespacedNetworkPolicy)).toHaveLength(2)
+          expect(callsFor(api.replaceNamespacedNetworkPolicy)).toHaveLength(0)
+          expect(live.has(key('sandbox-recipes', CONTENDED))).toBe(true)
+          expect(result.phase).not.toBe('failed')
+          expect(result.workflowPhase).not.toBe('failed')
+          expect(result.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            logs.entries
+              .filter(entry => String(entry.msg).includes(CONTENDED))
+              .map(entry => [entry.level, entry.msg])
+          ).toEqual([['info', `Created NetworkPolicy "${CONTENDED}"`]])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('flags a contended retry after three creates that all conflict, and writes no fourth time', async () => {
+        const logs = captureRunLaneNetworkPolicyLogs()
+        try {
+          const { api } = makeApiserverNetworkingApi()
+          const apiserverCreate = api.createNamespacedNetworkPolicy.getMockImplementation()!
+          api.createNamespacedNetworkPolicy.mockImplementation(async arg => {
+            // Every winner is deleted again before our re-read.
+            if (arg.body.metadata?.name === CONTENDED) throw { code: 409 }
+            return apiserverCreate(arg)
+          })
+          const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+          const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+          const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+          expect(callsFor(api.readNamespacedNetworkPolicy)).toHaveLength(3)
+          expect(callsFor(api.createNamespacedNetworkPolicy)).toHaveLength(3)
+          expect(callsFor(api.replaceNamespacedNetworkPolicy)).toHaveLength(0)
+          expect(result.phase).not.toBe('failed')
+          expect(result.workflowPhase).not.toBe('failed')
+          expect(result.networkPolicyRetryPending).toBe(true)
+          expect(
+            logs.entries.filter(
+              entry => entry.level === 'warn' && String(entry.msg).includes(CONTENDED)
+            )
+          ).toEqual([
+            expect.objectContaining({
+              reason: 'contended',
+              msg: `NetworkPolicy "${CONTENDED}" is still contended after 3 write attempts; retrying later`,
+            }),
+          ])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('fails the run on a create error other than 409 and does not replace', async () => {
+        const { api } = makeApiserverNetworkingApi()
+        const apiserverCreate = api.createNamespacedNetworkPolicy.getMockImplementation()!
+        api.createNamespacedNetworkPolicy.mockImplementation(async arg => {
+          if (arg.body.metadata?.name === CONTENDED) {
+            throw Object.assign(new Error('HTTP-Code: 500 Message: etcd unavailable'), {
+              code: 500,
+            })
+          }
+          return apiserverCreate(arg)
+        })
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        expect(callsFor(api.readNamespacedNetworkPolicy)).toHaveLength(1)
+        expect(callsFor(api.createNamespacedNetworkPolicy)).toHaveLength(1)
+        expect(callsFor(api.replaceNamespacedNetworkPolicy)).toHaveLength(0)
+        // A 500 is not a conflict: it leaves the apply and reaches the reconcile catch.
+        expect(result.message).toContain('HTTP-Code: 500')
+      })
+
+      it('fails the run on a read error other than 404 and writes nothing for that policy', async () => {
+        const { api } = makeApiserverNetworkingApi()
+        const apiserverRead = api.readNamespacedNetworkPolicy.getMockImplementation()!
+        api.readNamespacedNetworkPolicy.mockImplementation(async arg => {
+          if (arg.name === CONTENDED) {
+            throw Object.assign(new Error('HTTP-Code: 403 Message: forbidden'), { code: 403 })
+          }
+          return apiserverRead(arg)
+        })
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+        const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        // A 403 is not absence: creating over it would hide a permission defect.
+        expect(callsFor(api.readNamespacedNetworkPolicy)).toHaveLength(1)
+        expect(callsFor(api.createNamespacedNetworkPolicy)).toHaveLength(0)
+        expect(callsFor(api.replaceNamespacedNetworkPolicy)).toHaveLength(0)
+        expect(result.workflowPhase).toBe('failed')
+        expect(result.message).toContain('HTTP-Code: 403')
+      })
+
+      it('replaces a policy whose only drift is a stale runtime HTTP egress annotation', async () => {
+        const { api, live, key } = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(makeDeps({ networkingApi: api as never }))
+        const spec = makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+        const STALE = 'clerum.io/runtime-http-egress-previous-cidrs'
+
+        const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+        expect(first.workflowPhase).not.toBe('failed')
+        const stale = live.get(key('sandbox-recipes', CONTENDED))
+        expect(stale).toBeDefined()
+        expect(stale!.metadata?.annotations?.[STALE]).toBeUndefined()
+        stale!.metadata = {
+          ...stale!.metadata,
+          annotations: { ...stale!.metadata?.annotations, [STALE]: '198.51.100.7/32' },
+        }
+        api.replaceNamespacedNetworkPolicy.mockClear()
+
+        const second = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec)
+
+        expect(second.workflowPhase).not.toBe('failed')
+        const replaces = callsFor(api.replaceNamespacedNetworkPolicy)
+        expect(replaces).toHaveLength(1)
+        expect(replaces[0]!.body.metadata?.annotations?.[STALE]).toBeUndefined()
+        expect(live.get(key('sandbox-recipes', CONTENDED))!.metadata?.annotations?.[STALE]).toBe(
+          undefined
+        )
+      })
+    })
+
+    // The recipe reconciler calls this from the running and active
+    // short-circuits, which never reach reconcile(), to retry a policy a
+    // previous pass left pending.
+    describe('retryRunLaneNetworkPolicies', () => {
+      const spec = () =>
+        makeSpec({ agent: undefined, steps: [{ id: 'prepare', run: snippetRun() }] })
+
+      async function convergedRunLane() {
+        const apiserver = makeApiserverNetworkingApi()
+        const reconciler = new WorkflowReconciler(
+          makeDeps({ networkingApi: apiserver.api as never })
+        )
+        const first = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec())
+        expect(first.workflowPhase).not.toBe('failed')
+        expect([...apiserver.live.keys()].sort()).toEqual(RUN_LANE_POLICY_NAMES)
+        // reconcile() LISTs leftover run-lane policies and still DELETEs the
+        // legacy mcp-servers-egress-internet once (B3(c)). A zero delete count
+        // below means the retry skipped those paths, not that no prune exists.
+        expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalled()
+        apiserver.api.createNamespacedNetworkPolicy.mockClear()
+        apiserver.api.readNamespacedNetworkPolicy.mockClear()
+        apiserver.api.replaceNamespacedNetworkPolicy.mockClear()
+        apiserver.api.deleteNamespacedNetworkPolicy.mockClear()
+        return { apiserver, reconciler }
+      }
+
+      it('recreates an absent run-lane policy and deletes nothing', async () => {
+        const { apiserver, reconciler } = await convergedRunLane()
+        const absentKey = apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc')
+        const convergedSpec = structuredClone(apiserver.live.get(absentKey)!.spec)
+        expect(apiserver.live.delete(absentKey)).toBe(true)
+
+        const summary = await reconciler.retryRunLaneNetworkPolicies('test-wf', 'uid-123', spec())
+
+        expect(summary).toEqual({ conflicts: [], retryPending: false })
+        expect(readPolicyNames(apiserver.api)).toEqual(
+          RUN_LANE_POLICY_NAMES.map(entry => entry.split('/')[1]!).sort()
+        )
+        expect(
+          apiserver.api.createNamespacedNetworkPolicy.mock.calls.map(
+            ([arg]) => arg.body.metadata?.name
+          )
+        ).toEqual(['test-wf-coord-to-wrc'])
+        expect(apiserver.live.get(absentKey)!.spec).toEqual(convergedSpec)
+        expect(apiserver.api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+      })
+
+      it('writes nothing when every run-lane policy is live and equal', async () => {
+        const { apiserver, reconciler } = await convergedRunLane()
+
+        const summary = await reconciler.retryRunLaneNetworkPolicies('test-wf', 'uid-123', spec())
+
+        expect(summary).toEqual({ conflicts: [], retryPending: false })
+        expect(readPolicyNames(apiserver.api)).toEqual(
+          RUN_LANE_POLICY_NAMES.map(entry => entry.split('/')[1]!).sort()
+        )
+        expect(apiserver.api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(apiserver.api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+      })
+
+      it('still reports the retry, and writes nothing, while a policy is being deleted', async () => {
+        const { apiserver, reconciler } = await convergedRunLane()
+        const terminating = apiserver.live.get(
+          apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc')
+        )!
+        terminating.spec = {
+          ...terminating.spec!,
+          podSelector: { matchLabels: { drifted: 'yes' } },
+        }
+        terminating.metadata = {
+          ...terminating.metadata,
+          deletionTimestamp: new Date('2026-09-24T10:00:00Z'),
+        }
+
+        const summary = await reconciler.retryRunLaneNetworkPolicies('test-wf', 'uid-123', spec())
+
+        expect(summary).toEqual({ conflicts: [], retryPending: true })
+        expect(readPolicyNames(apiserver.api)).toContain('test-wf-coord-to-wrc')
+        expect(apiserver.api.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(apiserver.api.replaceNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+      })
+
+      // The retry runs only from the in-progress and active short-circuits,
+      // where the run's pods are live and may still use any lane the spec
+      // wanted when they were created. It applies what the current spec wants
+      // and prunes nothing; the next reconcile() pass prunes the rest.
+      describe('when the spec no longer wants a live lane', () => {
+        const SNIPPET_LANES = [
+          'test-wf-coord-to-snippet-runner',
+          'test-wf-coord-to-snippet-runner-ingress',
+          'test-wf-snippet-runner-egress',
+        ]
+        const AGENT_LANE = 'test-wf-coord-to-mcp-host'
+
+        it('keeps it on a mid-run retry and still applies the lanes the spec wants', async () => {
+          const { apiserver, reconciler } = await convergedRunLane()
+          apiserver.api.listNamespacedNetworkPolicy.mockClear()
+
+          // An agent recipe with a run id wants the mcp-host lanes and none of
+          // the snippet lanes the converged snippet recipe created.
+          const summary = await reconciler.retryRunLaneNetworkPolicies(
+            'test-wf',
+            'uid-123',
+            makeSpec(),
+            'test-wf',
+            'run-1'
+          )
+
+          // Liveness witness: the retry built the agent lane and created it.
+          expect(
+            apiserver.api.createNamespacedNetworkPolicy.mock.calls.map(
+              ([arg]) => arg.body.metadata?.name
+            )
+          ).toContain(AGENT_LANE)
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', AGENT_LANE))).toBe(true)
+          for (const name of SNIPPET_LANES) {
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', name)), name).toBe(true)
+          }
+          expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(summary).toEqual({ conflicts: [], retryPending: false })
+        })
+
+        it('prunes it on the next reconcile() pass', async () => {
+          const { apiserver, reconciler } = await convergedRunLane()
+          await reconciler.retryRunLaneNetworkPolicies(
+            'test-wf',
+            'uid-123',
+            makeSpec(),
+            'test-wf',
+            'run-1'
+          )
+          expect(
+            apiserver.live.has(apiserver.key('sandbox-recipes', 'test-wf-snippet-runner-egress'))
+          ).toBe(true)
+
+          const result = await reconciler.reconcile(
+            'test-wf',
+            'uid-123',
+            'sandbox-recipes',
+            makeSpec(),
+            undefined,
+            undefined,
+            'test-wf',
+            'run-1'
+          )
+
+          expect(result.workflowPhase).not.toBe('failed')
+          const deleted = apiserver.api.deleteNamespacedNetworkPolicy.mock.calls.map(
+            ([arg]) => arg.name
+          )
+          for (const name of SNIPPET_LANES) {
+            expect(deleted, name).toContain(name)
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', name)), name).toBe(false)
+          }
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', AGENT_LANE))).toBe(true)
+        })
+      })
+
+      // A reconcile() prune that failed publishes PrunePending with no retry
+      // flag. The retry does not prune and carries no prune fact, so the
+      // marker stays until the next reconcile() pass prunes the leftover.
+      describe('when a prune left a leftover behind', () => {
+        // A catalog member the snippet lane does not want and that no
+        // eligibility verdict governs.
+        const LEFTOVER = 'test-wf-coord-to-mcp-host'
+        const GROK_PROXY = 'test-wf-mcp-host-to-grok-proxy'
+        const TWO_TERM_SELECTOR = 'clerum.io/recipe=test-wf,clerum.io/managed-by=wrc'
+        type Converged = Awaited<ReturnType<typeof convergedRunLane>>['apiserver']
+
+        function seedLeftover(apiserver: Converged) {
+          apiserver.live.set(apiserver.key('sandbox-recipes', LEFTOVER), {
+            apiVersion: 'networking.k8s.io/v1',
+            kind: 'NetworkPolicy',
+            metadata: {
+              name: LEFTOVER,
+              namespace: 'sandbox-recipes',
+              labels: { 'clerum.io/recipe': 'test-wf', 'clerum.io/managed-by': 'wrc' },
+            },
+            spec: { podSelector: {}, policyTypes: ['Egress'] },
+          })
+        }
+
+        // nit-3: the WRC suite stubs reconcile() with the real apply and the
+        // `reconcile` marker writer; this pins that the real reconcile()
+        // publishes exactly that writer's conditions for its own summary.
+        it('nit-3: publishes exactly the reconcile marker writer conditions for its own pass summary', async () => {
+          const { apiserver, reconciler } = await convergedRunLane()
+          seedLeftover(apiserver)
+          apiserver.api.deleteNamespacedNetworkPolicy.mockRejectedValueOnce({
+            code: 403,
+            message: 'forbidden',
+          })
+          const apply = vi.spyOn(
+            reconciler as unknown as {
+              applyWorkflowNetworkPolicies: (
+                ...args: unknown[]
+              ) => Promise<NetworkPolicyPassSummary>
+            },
+            'applyWorkflowNetworkPolicies'
+          )
+
+          const failed = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec())
+
+          // Liveness witness: the pass ran the run-lane apply once, and its
+          // prune could not delete the leftover.
+          expect(apply).toHaveBeenCalledTimes(1)
+          const summary = await apply.mock.results[0]!.value
+          expect(summary).toEqual({
+            conflicts: [],
+            retryPending: false,
+            prune: 'pending',
+            legacy: 'removed',
+          })
+          const published = failed.networkPolicyOwnershipConditions ?? []
+          expect(published).toHaveLength(1)
+          expect(published).toEqual(
+            networkPolicyMarkerConditions(
+              { kind: 'reconcile', summary },
+              undefined,
+              published[0]!.lastTransitionTime!
+            )
+          )
+          expect(failed.networkPolicyRetryPending).toBeUndefined()
+        })
+
+        it('keeps it and its PrunePending marker through the retry, and prunes it on the next reconcile()', async () => {
+          const { apiserver, reconciler } = await convergedRunLane()
+          seedLeftover(apiserver)
+          apiserver.api.deleteNamespacedNetworkPolicy.mockRejectedValueOnce({
+            code: 403,
+            message: 'forbidden',
+          })
+
+          const failed = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec())
+          expect(failed.networkPolicyRetryPending).toBeFalsy()
+          const published = failed.networkPolicyOwnershipConditions ?? []
+          expect(
+            published.filter(c => c.type === 'WorkflowNetworkPoliciesConverged')
+          ).toMatchObject([{ status: 'False', reason: 'PrunePending' }])
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', LEFTOVER))).toBe(true)
+
+          apiserver.api.listNamespacedNetworkPolicy.mockClear()
+          apiserver.api.createNamespacedNetworkPolicy.mockClear()
+          apiserver.api.deleteNamespacedNetworkPolicy.mockClear()
+          expect(
+            apiserver.live.delete(apiserver.key('sandbox-recipes', 'test-wf-coord-to-wrc'))
+          ).toBe(true)
+          const retried = await reconciler.retryRunLaneNetworkPolicies('test-wf', 'uid-123', spec())
+          // Liveness witness: the retry applied the lane the spec wants.
+          expect(
+            apiserver.api.createNamespacedNetworkPolicy.mock.calls.map(
+              ([arg]) => arg.body.metadata?.name
+            )
+          ).toEqual(['test-wf-coord-to-wrc'])
+          expect(retried).toEqual({ conflicts: [], retryPending: false })
+          expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', LEFTOVER))).toBe(true)
+
+          const pruned = await reconciler.reconcile(
+            'test-wf',
+            'uid-123',
+            'sandbox-recipes',
+            spec(),
+            {
+              conditions: published,
+            }
+          )
+          expect(pruned.networkPolicyRetryPending).toBeFalsy()
+          // The prune that landed clears the marker: the pass publishes its
+          // conditions and none of them is of that type any more.
+          expect(pruned.networkPolicyOwnershipConditions).toBeDefined()
+          expect(
+            (pruned.networkPolicyOwnershipConditions ?? []).filter(
+              c => c.type === 'WorkflowNetworkPoliciesConverged'
+            )
+          ).toEqual([])
+          expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalledWith({
+            namespace: 'sandbox-recipes',
+            labelSelector: TWO_TERM_SELECTOR,
+          })
+          expect(
+            apiserver.api.deleteNamespacedNetworkPolicy.mock.calls.map(([arg]) => arg.name)
+          ).toEqual([LEFTOVER])
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', LEFTOVER))).toBe(false)
+        })
+
+        it('R4-L6: publishes PruneUnevaluated, with no retry flag, from a reconcile() whose prune LIST failed', async () => {
+          const { apiserver, reconciler } = await convergedRunLane()
+          seedLeftover(apiserver)
+          const liveList = apiserver.api.listNamespacedNetworkPolicy.getMockImplementation()!
+          apiserver.api.listNamespacedNetworkPolicy.mockImplementation(
+            async (arg: { namespace: string; labelSelector?: string }) => {
+              if (arg.labelSelector === TWO_TERM_SELECTOR) throw { code: 500, message: 'boom' }
+              return liveList(arg)
+            }
+          )
+          apiserver.api.listNamespacedNetworkPolicy.mockClear()
+
+          const failed = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', spec())
+
+          // Liveness witness: the prune issued its LIST, and it failed.
+          expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalledWith({
+            namespace: 'sandbox-recipes',
+            labelSelector: TWO_TERM_SELECTOR,
+          })
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', LEFTOVER))).toBe(true)
+          expect(failed.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            (failed.networkPolicyOwnershipConditions ?? []).filter(
+              c => c.type === 'WorkflowNetworkPoliciesConverged'
+            )
+          ).toMatchObject([{ status: 'False', reason: 'PruneUnevaluated' }])
+
+          // Witness: once the LIST answers, a DELETE that does not land is
+          // still PrunePending, and it replaces the unevaluated marker.
+          apiserver.api.listNamespacedNetworkPolicy.mockImplementation(liveList)
+          apiserver.api.deleteNamespacedNetworkPolicy.mockClear()
+          apiserver.api.deleteNamespacedNetworkPolicy.mockRejectedValueOnce({
+            code: 403,
+            message: 'forbidden',
+          })
+          const pending = await reconciler.reconcile(
+            'test-wf',
+            'uid-123',
+            'sandbox-recipes',
+            spec(),
+            { conditions: failed.networkPolicyOwnershipConditions ?? [] }
+          )
+          expect(apiserver.api.deleteNamespacedNetworkPolicy.mock.calls[0]?.[0].name).toBe(LEFTOVER)
+          expect(apiserver.live.has(apiserver.key('sandbox-recipes', LEFTOVER))).toBe(true)
+          expect(pending.networkPolicyRetryPending).toBeFalsy()
+          expect(
+            (pending.networkPolicyOwnershipConditions ?? []).filter(
+              c => c.type === 'WorkflowNetworkPoliciesConverged'
+            )
+          ).toMatchObject([{ status: 'False', reason: 'PrunePending' }])
+        })
+
+        // The legacy mcp-servers internet policy is deleted by name, apart
+        // from the catalog prune: reconcile() deletes it, and the WRC's
+        // legacy-retry writer retries it (R4-L4). A failed delete is its own
+        // fact (R4-L3), DeletePending on its own condition, with no retry flag
+        // and the catalog prune converged, and the next reconcile() pass after
+        // the backoff window deletes it again.
+        const LEGACY = 'test-wf-mcp-servers-egress-internet'
+        const legacyDeletes = (apiserver: Converged) =>
+          apiserver.api.deleteNamespacedNetworkPolicy.mock.calls.filter(
+            ([arg]) => arg.name === LEGACY
+          )
+
+        it('reports a failed legacy internet policy delete from reconcile() as DeletePending, and deletes it on the next reconcile() after its backoff window', async () => {
+          const t0 = new Date('2026-09-23T10:00:00.000Z').getTime()
+          vi.useFakeTimers({ toFake: ['Date'] })
+          vi.setSystemTime(t0)
+          try {
+            const apiserver = makeApiserverNetworkingApi()
+            const reconciler = new WorkflowReconciler(
+              makeDeps({ networkingApi: apiserver.api as never })
+            )
+            const liveDelete = apiserver.api.deleteNamespacedNetworkPolicy.getMockImplementation()!
+            apiserver.api.deleteNamespacedNetworkPolicy.mockImplementation(
+              async (arg: { name: string; namespace: string }) => {
+                if (arg.name === LEGACY && legacyDeletes(apiserver).length === 1) {
+                  throw { code: 403, message: 'forbidden' }
+                }
+                return liveDelete(arg)
+              }
+            )
+
+            const failed = await reconciler.reconcile(
+              'test-wf',
+              'uid-123',
+              'sandbox-recipes',
+              spec()
+            )
+            expect(legacyDeletes(apiserver)).toHaveLength(1)
+            expect(failed.networkPolicyRetryPending).toBeFalsy()
+            const published = failed.networkPolicyOwnershipConditions ?? []
+            expect(published.filter(c => c.type === 'WorkflowNetworkPoliciesConverged')).toEqual([])
+            expect(
+              published.filter(c => c.type === 'WorkflowLegacyNetworkPolicyRemoved')
+            ).toMatchObject([{ status: 'False', reason: 'DeletePending' }])
+
+            vi.setSystemTime(t0 + 60_000)
+            const pruned = await reconciler.reconcile(
+              'test-wf',
+              'uid-123',
+              'sandbox-recipes',
+              spec(),
+              {
+                conditions: published,
+              }
+            )
+            expect(legacyDeletes(apiserver)).toHaveLength(2)
+            expect(pruned.networkPolicyRetryPending).toBeFalsy()
+            expect(pruned.networkPolicyOwnershipConditions).toEqual([])
+          } finally {
+            vi.useRealTimers()
+          }
+        })
+
+        it('sends no legacy internet policy DELETE from the retry, even one no pass has seen gone', async () => {
+          const apiserver = makeApiserverNetworkingApi()
+          const reconciler = new WorkflowReconciler(
+            makeDeps({ networkingApi: apiserver.api as never })
+          )
+
+          const retried = await reconciler.retryRunLaneNetworkPolicies('test-wf', 'uid-123', spec())
+
+          // Liveness witness: the retry applied the lanes the spec wants.
+          expect(
+            apiserver.api.createNamespacedNetworkPolicy.mock.calls
+              .map(([arg]) => arg.body.metadata?.name)
+              .sort()
+          ).toEqual(RUN_LANE_POLICY_NAMES.map(key => key.split('/')[1]).sort())
+          expect(retried).toEqual({ conflicts: [], retryPending: false })
+          expect(legacyDeletes(apiserver)).toEqual([])
+          expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+          expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+        })
+
+        // The retry computes its own verdict, and the verdict decides only
+        // which proxy it creates: the retry prunes nothing (see the per-path
+        // table on retryRunLaneNetworkPolicies), so a live proxy survives
+        // every verdict and one case covers them all. Both cases assert the
+        // create of a policy the spec wants as the liveness witness, so a
+        // negative assertion cannot pass because the retry never applied.
+        describe('with a fresh Codex/Grok verdict', () => {
+          const SNIPPET_SIBLING = 'test-wf-snippet-runner-egress'
+          const AGENT_LANE = 'test-wf-coord-to-mcp-host'
+          const CODEX_PROXY = 'test-wf-mcp-host-to-codex-proxy'
+          const projection = (overrides: Record<string, unknown>) => ({
+            targets: [],
+            eligibleTargets: [],
+            derivedScopes: [],
+            requiresCodexProxyEgress: false,
+            requiresGrokProxyEgress: false,
+            driftHashInput: '',
+            catalogContentHash: null,
+            catalogRevision: null,
+            connectionRevision: null,
+            eligibility: 'ineligible',
+            reason: 'static_only',
+            ...overrides,
+          })
+          const REQUIRED = { eligibility: 'eligible', reason: 'granted' }
+
+          // The proxy policies as the factory emits them for this recipe, stored
+          // the way the apiserver returns them.
+          function seedProxies(apiserver: Converged) {
+            const config = makeConfig()
+            const proxies = buildWorkflowNetworkPolicies(
+              {
+                recipeName: 'test-wf',
+                sandboxNamespace: config.sandboxNamespace,
+                controlPlaneNamespace: config.controlPlaneNamespace,
+                mcpServerNamespace: config.mcpServerNamespace,
+                wrcPort: config.wrcPort,
+                mcpHostPort: config.mcpHostPort,
+                includeMcpHost: true,
+                includeCodexProxyEgress: true,
+                includeGrokProxyEgress: true,
+              },
+              []
+            ).filter(policy => [CODEX_PROXY, GROK_PROXY].includes(policy.metadata?.name ?? ''))
+            expect(proxies.map(policy => policy.metadata?.name).sort()).toEqual([
+              CODEX_PROXY,
+              GROK_PROXY,
+            ])
+            for (const policy of proxies) {
+              apiserver.live.set(
+                apiserver.key('sandbox-recipes', policy.metadata!.name!),
+                asApiserverNetworkPolicy({
+                  ...policy,
+                  metadata: { ...policy.metadata, namespace: 'sandbox-recipes' },
+                })
+              )
+            }
+          }
+
+          async function retryWith(
+            verdict: { codex: Record<string, unknown>; grok: Record<string, unknown> },
+            seed: boolean
+          ) {
+            const { apiserver, reconciler } = await convergedRunLane()
+            apiserver.api.listNamespacedNetworkPolicy.mockClear()
+            if (seed) seedProxies(apiserver)
+            const verdictSpy = vi.spyOn(reconciler as never, 'codexVerdictFor').mockReturnValue({
+              projection: projection(verdict.codex),
+              grokProjection: projection(verdict.grok),
+            } as never)
+            try {
+              // An agent recipe with a run id needs mcp-host, the only consumer of
+              // the Codex/Grok proxy policies; the snippet spec above never wants them.
+              const summary = await reconciler.retryRunLaneNetworkPolicies(
+                'test-wf',
+                'uid-123',
+                makeSpec(),
+                'test-wf',
+                'run-1'
+              )
+              expect(verdictSpy).toHaveBeenCalledTimes(1)
+              return { apiserver, summary }
+            } finally {
+              verdictSpy.mockRestore()
+            }
+          }
+
+          const createdNames = (apiserver: Converged) =>
+            apiserver.api.createNamespacedNetworkPolicy.mock.calls.map(
+              ([arg]) => arg.body.metadata?.name
+            )
+
+          // Decision: the retry never revokes a Codex/Grok proxy. It runs only
+          // while a run is in progress or active, and a step of the running run
+          // may still be calling the proxy. The retired verdict is the one under
+          // which reconcile() deletes the proxy, so it is the case pinned here.
+          it('never revokes a live proxy mid-run, whatever the verdict', async () => {
+            const { apiserver, summary } = await retryWith({ codex: {}, grok: {} }, true)
+
+            expect(createdNames(apiserver)).toContain(AGENT_LANE)
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', SNIPPET_SIBLING))).toBe(true)
+            expect(apiserver.api.listNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+            expect(apiserver.api.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(0)
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', CODEX_PROXY))).toBe(true)
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', GROK_PROXY))).toBe(true)
+            // A kept proxy is not a pending retry, so the marker can clear.
+            expect(summary.retryPending).toBe(false)
+          })
+
+          // The verdict-dependent half: a required proxy is created (an allow)
+          // and a retired one is not, so a retry that ignores the verdict,
+          // creating both or neither, fails here.
+          it('creates only the proxy the fresh verdict requires', async () => {
+            const { apiserver, summary } = await retryWith(
+              { codex: { ...REQUIRED, requiresCodexProxyEgress: true }, grok: {} },
+              false
+            )
+
+            expect(createdNames(apiserver)).toContain(AGENT_LANE)
+            expect(createdNames(apiserver)).toContain(CODEX_PROXY)
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', CODEX_PROXY))).toBe(true)
+            expect(createdNames(apiserver)).not.toContain(GROK_PROXY)
+            expect(apiserver.live.has(apiserver.key('sandbox-recipes', GROK_PROXY))).toBe(false)
+            expect(summary.retryPending).toBe(false)
+          })
+        })
+      })
+    })
   })
 
   it('resolves snippet MCP transport workloads into the mounted runner config', async () => {
@@ -2908,6 +6122,425 @@ describe('WorkflowReconciler — reconcile loop', () => {
     expect(createdServiceNames).toContain(
       buildMcpHostRouteAliasServiceName('test-wf', 'sandbox-recipes')
     )
+  })
+
+  describe('headless Services are read before they are written', () => {
+    const namespace = 'sandbox-recipes'
+    const mcpHostName = buildMcpHostServiceName('test-wf')
+    const aliasName = buildMcpHostRouteAliasServiceName('test-wf', namespace)
+    const readerName = buildArtifactReaderServiceName('test-wf')
+    const snippetRunnerName = buildSnippetRunnerServiceName('test-wf')
+
+    const reconcileTriggeredRun = () =>
+      new WorkflowReconciler(deps).reconcile(
+        'test-wf',
+        'uid-123',
+        namespace,
+        makeSpec(),
+        undefined,
+        undefined,
+        undefined,
+        runId
+      )
+
+    it('sends neither POST nor PUT when the live mcp-host and route alias Services match', async () => {
+      serveLiveServices(deps, [
+        asLiveService(buildMcpHostHeadlessService('test-wf', namespace), 'rv-1'),
+        asLiveService(buildMcpHostRouteAliasHeadlessService('test-wf', namespace), 'rv-2'),
+      ])
+
+      const result = await reconcileTriggeredRun()
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(deps.coreApi.readNamespacedService).toHaveBeenCalledWith({
+        name: mcpHostName,
+        namespace,
+      })
+      expect(deps.coreApi.readNamespacedService).toHaveBeenCalledWith({
+        name: aliasName,
+        namespace,
+      })
+      expect(createdServiceNamesOf(deps)).not.toContain(mcpHostName)
+      expect(createdServiceNamesOf(deps)).not.toContain(aliasName)
+      expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+    })
+
+    it('reads, then creates the mcp-host and route alias Services exactly once when they are absent', async () => {
+      const result = await reconcileTriggeredRun()
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(serviceReadsOf(deps, mcpHostName)).toBe(1)
+      expect(serviceReadsOf(deps, aliasName)).toBe(1)
+      expect(createdServiceNamesOf(deps).filter(name => name === mcpHostName)).toHaveLength(1)
+      expect(createdServiceNamesOf(deps).filter(name => name === aliasName)).toHaveLength(1)
+      expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+    })
+
+    it('replaces a drifted mcp-host Service with the live resourceVersion and clusterIP', async () => {
+      const desired = buildMcpHostHeadlessService('test-wf', namespace)
+      // clusterIP differs from the desired 'None' so the assertion below can
+      // only pass if the replace carries the live (immutable) value over.
+      const drifted = asLiveService(
+        {
+          ...desired,
+          spec: {
+            ...desired.spec,
+            clusterIP: '10.96.0.42',
+            ports: desired.spec?.ports?.slice(0, 1),
+          },
+        },
+        'rv-7'
+      )
+      serveLiveServices(deps, [
+        drifted,
+        asLiveService(buildMcpHostRouteAliasHeadlessService('test-wf', namespace), 'rv-2'),
+      ])
+
+      await reconcileTriggeredRun()
+
+      expect(serviceReadsOf(deps, mcpHostName)).toBe(1)
+      expect(createdServiceNamesOf(deps)).not.toContain(mcpHostName)
+      const replaceCalls = vi.mocked(deps.coreApi.replaceNamespacedService).mock.calls
+      expect(replaceCalls).toHaveLength(1)
+      const [{ name, namespace: replacedIn, body }] = replaceCalls[0]
+      expect(name).toBe(mcpHostName)
+      expect(replacedIn).toBe(namespace)
+      expect(body.metadata?.resourceVersion).toBe('rv-7')
+      expect(body.spec?.clusterIP).toBe('10.96.0.42')
+      expect(body.spec?.ports?.map(port => port.name)).toEqual(['http', 'plugin-sdk'])
+    })
+
+    describe('when the drift replace conflicts with a concurrent write', () => {
+      const driftedMcpHost = (resourceVersion: string) => {
+        const desired = buildMcpHostHeadlessService('test-wf', namespace)
+        return asLiveService(
+          { ...desired, spec: { ...desired.spec, ports: desired.spec?.ports?.slice(0, 1) } },
+          resourceVersion
+        )
+      }
+
+      /** Answer successive mcp-host reads in order; a read past the list fails loudly. */
+      const serveMcpHostReads = (...responses: Array<LiveService | 404>) => {
+        let reads = 0
+        vi.mocked(deps.coreApi.readNamespacedService).mockImplementation(async ({ name }) => {
+          if (name !== mcpHostName) throw { code: 404 }
+          const response = responses[reads]
+          reads += 1
+          if (response === undefined) throw new Error(`unexpected read #${reads} of ${mcpHostName}`)
+          if (response === 404) throw { code: 404 }
+          return structuredClone(response)
+        })
+      }
+
+      const conflictOnFirstReplaces = (conflicts: number) => {
+        let replaces = 0
+        vi.mocked(deps.coreApi.replaceNamespacedService).mockImplementation(async ({ body }) => {
+          replaces += 1
+          if (replaces <= conflicts) throw { code: 409 }
+          return body
+        })
+      }
+
+      const replaceCalls = () => vi.mocked(deps.coreApi.replaceNamespacedService).mock.calls
+
+      it('re-reads and retries the replace once with the fresh resourceVersion', async () => {
+        serveMcpHostReads(driftedMcpHost('rv-7'), driftedMcpHost('rv-8'))
+        conflictOnFirstReplaces(1)
+
+        const result = await reconcileTriggeredRun()
+
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+        expect(replaceCalls().map(([arg]) => arg.body.metadata?.resourceVersion)).toEqual([
+          'rv-7',
+          'rv-8',
+        ])
+        expect(replaceCalls()[1][0].body.spec?.ports?.map(port => port.name)).toEqual([
+          'http',
+          'plugin-sdk',
+        ])
+      })
+
+      it('stops without a second write when the re-read Service already matches', async () => {
+        serveMcpHostReads(
+          driftedMcpHost('rv-7'),
+          asLiveService(buildMcpHostHeadlessService('test-wf', namespace), 'rv-8')
+        )
+        conflictOnFirstReplaces(1)
+
+        const result = await reconcileTriggeredRun()
+
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+        expect(replaceCalls()).toHaveLength(1)
+        expect(createdServiceNamesOf(deps)).not.toContain(mcpHostName)
+      })
+
+      it('asks for a fresh pass, without failing, when the Service vanishes after the conflict', async () => {
+        serveMcpHostReads(driftedMcpHost('rv-7'), 404)
+        conflictOnFirstReplaces(1)
+
+        const result = await reconcileTriggeredRun()
+
+        expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+        expect(replaceCalls()).toHaveLength(1)
+        expect(createdServiceNamesOf(deps)).not.toContain(mcpHostName)
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(result.phase).not.toBe('failed')
+        expect(result.skipStatusPatch).toBe(true)
+        expect(result.message).toContain(
+          `Headless Service "${mcpHostName}" disappeared after a replace conflict`
+        )
+      })
+
+      it('asks for a fresh pass, without failing, when the replace conflicts on both attempts', async () => {
+        serveMcpHostReads(driftedMcpHost('rv-7'), driftedMcpHost('rv-8'))
+        conflictOnFirstReplaces(2)
+
+        const result = await reconcileTriggeredRun()
+
+        expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+        expect(replaceCalls().map(([arg]) => arg.body.metadata?.resourceVersion)).toEqual([
+          'rv-7',
+          'rv-8',
+        ])
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(result.phase).not.toBe('failed')
+        expect(result.skipStatusPatch).toBe(true)
+        expect(result.message).toContain(
+          `Headless Service "${mcpHostName}" replace conflicted on both attempts`
+        )
+      })
+
+      it('propagates a replace error other than a conflict without retrying', async () => {
+        serveMcpHostReads(driftedMcpHost('rv-7'))
+        vi.mocked(deps.coreApi.replaceNamespacedService).mockRejectedValue(
+          Object.assign(new Error('HTTP-Code: 422 Message: Service is invalid'), { code: 422 })
+        )
+
+        const result = await reconcileTriggeredRun()
+
+        expect(serviceReadsOf(deps, mcpHostName)).toBe(1)
+        expect(replaceCalls()).toHaveLength(1)
+        expect(result.workflowPhase).toBe('failed')
+        expect(result.message).toContain('HTTP-Code: 422')
+      })
+    })
+
+    it('leaves a drifted route alias Service untouched because it is create-only', async () => {
+      const desiredAlias = buildMcpHostRouteAliasHeadlessService('test-wf', namespace)
+      serveLiveServices(deps, [
+        asLiveService(buildMcpHostHeadlessService('test-wf', namespace), 'rv-1'),
+        asLiveService(
+          {
+            ...desiredAlias,
+            spec: { ...desiredAlias.spec, ports: desiredAlias.spec?.ports?.slice(0, 1) },
+          },
+          'rv-2'
+        ),
+      ])
+
+      const result = await reconcileTriggeredRun()
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(serviceReadsOf(deps, aliasName)).toBe(1)
+      expect(createdServiceNamesOf(deps)).not.toContain(aliasName)
+      expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+    })
+
+    it('re-reads and converges when another writer creates the mcp-host Service after the read', async () => {
+      const live = asLiveService(buildMcpHostHeadlessService('test-wf', namespace), 'rv-9')
+      let mcpHostReads = 0
+      vi.mocked(deps.coreApi.readNamespacedService).mockImplementation(async ({ name }) => {
+        if (name !== mcpHostName) throw { code: 404 }
+        mcpHostReads += 1
+        if (mcpHostReads === 1) throw { code: 404 }
+        return structuredClone(live)
+      })
+      vi.mocked(deps.coreApi.createNamespacedService).mockImplementation(async ({ body }) => {
+        if (body.metadata?.name === mcpHostName) throw { code: 409 }
+        return body
+      })
+
+      const result = await reconcileTriggeredRun()
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+      expect(createdServiceNamesOf(deps).filter(name => name === mcpHostName)).toHaveLength(1)
+      expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+    })
+
+    it('repairs a drifted mcp-host Service that another writer created after the read', async () => {
+      const desired = buildMcpHostHeadlessService('test-wf', namespace)
+      const racedDrifted = asLiveService(
+        { ...desired, spec: { ...desired.spec, ports: desired.spec?.ports?.slice(0, 1) } },
+        'rv-11'
+      )
+      let mcpHostReads = 0
+      vi.mocked(deps.coreApi.readNamespacedService).mockImplementation(async ({ name }) => {
+        if (name !== mcpHostName) throw { code: 404 }
+        mcpHostReads += 1
+        if (mcpHostReads === 1) throw { code: 404 }
+        return structuredClone(racedDrifted)
+      })
+      vi.mocked(deps.coreApi.createNamespacedService).mockImplementation(async ({ body }) => {
+        if (body.metadata?.name === mcpHostName) throw { code: 409 }
+        return body
+      })
+
+      const result = await reconcileTriggeredRun()
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+      const replaceCalls = vi.mocked(deps.coreApi.replaceNamespacedService).mock.calls
+      expect(replaceCalls).toHaveLength(1)
+      const [{ name, body }] = replaceCalls[0]
+      expect(name).toBe(mcpHostName)
+      expect(body.metadata?.resourceVersion).toBe('rv-11')
+      expect(body.spec?.ports?.map(port => port.name)).toEqual(['http', 'plugin-sdk'])
+    })
+
+    it('asks for a fresh pass, without failing, when the mcp-host Service vanishes after a create conflict', async () => {
+      vi.mocked(deps.coreApi.readNamespacedService).mockRejectedValue({ code: 404 })
+      vi.mocked(deps.coreApi.createNamespacedService).mockImplementation(async ({ body }) => {
+        if (body.metadata?.name === mcpHostName) throw { code: 409 }
+        return body
+      })
+
+      const result = await reconcileTriggeredRun()
+
+      expect(serviceReadsOf(deps, mcpHostName)).toBe(2)
+      expect(createdServiceNamesOf(deps).filter(name => name === mcpHostName)).toHaveLength(1)
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(result.phase).not.toBe('failed')
+      expect(result.skipStatusPatch).toBe(true)
+      expect(result.message).toContain(
+        `Headless Service "${mcpHostName}" disappeared after create conflict`
+      )
+      expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+    })
+
+    it('propagates a non-404 read error instead of creating the mcp-host Service blind', async () => {
+      const forbidden = Object.assign(new Error('HTTP-Code: 403 Message: services is forbidden'), {
+        code: 403,
+      })
+      vi.mocked(deps.coreApi.readNamespacedService).mockImplementation(async ({ name }) => {
+        if (name === mcpHostName) throw forbidden
+        throw { code: 404 }
+      })
+
+      const result = await reconcileTriggeredRun()
+
+      expect(serviceReadsOf(deps, mcpHostName)).toBe(1)
+      expect(result.workflowPhase).toBe('failed')
+      expect(result.message).toContain('HTTP-Code: 403')
+      expect(createdServiceNamesOf(deps)).not.toContain(mcpHostName)
+    })
+
+    it('propagates a non-404 read error instead of creating a create-only Service blind', async () => {
+      const forbidden = Object.assign(new Error('HTTP-Code: 403 Message: services is forbidden'), {
+        code: 403,
+      })
+      vi.mocked(deps.coreApi.readNamespacedService).mockImplementation(async ({ name }) => {
+        if (name === aliasName) throw forbidden
+        throw { code: 404 }
+      })
+
+      const result = await reconcileTriggeredRun()
+
+      // The mcp-host Service is handled first and was created, so the pass reached the alias.
+      expect(createdServiceNamesOf(deps)).toContain(mcpHostName)
+      expect(serviceReadsOf(deps, aliasName)).toBe(1)
+      expect(result.workflowPhase).toBe('failed')
+      expect(result.message).toContain('HTTP-Code: 403')
+      expect(createdServiceNamesOf(deps)).not.toContain(aliasName)
+    })
+
+    it('converges when another writer creates a create-only Service between the read and the POST', async () => {
+      vi.mocked(deps.coreApi.createNamespacedService).mockImplementation(async ({ body }) => {
+        if (body.metadata?.name === aliasName) throw { code: 409 }
+        return body
+      })
+
+      const result = await reconcileTriggeredRun()
+
+      expect(result.workflowPhase).not.toBe('failed')
+      expect(serviceReadsOf(deps, aliasName)).toBe(1)
+      expect(createdServiceNamesOf(deps).filter(name => name === aliasName)).toHaveLength(1)
+      expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+    })
+
+    describe('snippet-runner and artifact-reader Services', () => {
+      const reconcileSnippetWorkflow = () => {
+        vi.mocked(deps.coreApi.readNamespacedSecret).mockResolvedValue({
+          metadata: { labels: { 'clerum.io/shared': 'true' } },
+          data: { key: 'dmFsdWU=' },
+        })
+        return new WorkflowReconciler(deps).reconcile(
+          'test-wf',
+          'uid-123',
+          namespace,
+          makeSpec({
+            agent: undefined,
+            workloads: [{ id: 'postgres', type: 'deployment', image: 'postgres:16', port: 5432 }],
+            steps: [
+              {
+                id: 'snippet',
+                run: {
+                  type: 'snippet',
+                  language: 'typescript',
+                  code: 'return await sdk.postgres.query({ workload: "postgres", database: "clerum" }, { sql: "select 1" })',
+                  capabilities: {
+                    secrets: [
+                      { alias: 'api_key', secretRef: { name: 'public-api-key', key: 'key' } },
+                    ],
+                    postgres: { access: 'read', workloads: ['postgres'] },
+                  },
+                },
+              },
+            ],
+          })
+        )
+      }
+
+      beforeEach(() => {
+        deps = makeDeps({
+          config: {
+            ...makeConfig(),
+            enableSnippetRuntime: true,
+            snippetRunnerImage: 'clerum/workflow-snippet-runner:test',
+          } as never,
+        })
+      })
+
+      it('sends no POST for snippet-runner and artifact-reader Services that already exist', async () => {
+        serveLiveServices(deps, [
+          asLiveService(buildArtifactReaderHeadlessService('test-wf', namespace), 'rv-3'),
+          asLiveService(buildSnippetRunnerHeadlessService('test-wf', namespace), 'rv-4'),
+        ])
+
+        const result = await reconcileSnippetWorkflow()
+
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(serviceReadsOf(deps, readerName)).toBe(1)
+        expect(serviceReadsOf(deps, snippetRunnerName)).toBe(1)
+        expect(createdServiceNamesOf(deps)).not.toContain(readerName)
+        expect(createdServiceNamesOf(deps)).not.toContain(snippetRunnerName)
+        expect(deps.coreApi.replaceNamespacedService).toHaveBeenCalledTimes(0)
+      })
+
+      it('reads, then creates snippet-runner and artifact-reader Services when they are absent', async () => {
+        const result = await reconcileSnippetWorkflow()
+
+        expect(result.workflowPhase).not.toBe('failed')
+        expect(serviceReadsOf(deps, readerName)).toBe(1)
+        expect(serviceReadsOf(deps, snippetRunnerName)).toBe(1)
+        expect(createdServiceNamesOf(deps).filter(name => name === readerName)).toHaveLength(1)
+        expect(createdServiceNamesOf(deps).filter(name => name === snippetRunnerName)).toHaveLength(
+          1
+        )
+      })
+    })
   })
 
   it('applies runtime NetworkPolicies before creating runtime Pods', async () => {
@@ -4813,6 +8446,58 @@ describe('WorkflowReconciler — reconcile loop', () => {
     expect((insertCall?.[1] as unknown[] | undefined)?.[9]).toBe(3600)
   })
 
+  it('mirrors triggers.schedule.concurrencyPolicy into workflow_schedules', async () => {
+    const { pool: pgPool, query: pgQuery } = makePgPool()
+    const reconciler = new WorkflowReconciler(makeDeps({ pgPool }))
+
+    await reconciler.reconcile(
+      'test-wf',
+      'uid-123',
+      'sandbox-recipes',
+      makeSpec({
+        triggers: {
+          schedule: { cron: '*/5 * * * *', timezone: 'UTC', concurrencyPolicy: 'Allow' },
+        },
+      }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      '11111111-1111-4111-8111-111111111111'
+    )
+
+    const insertCall = pgQuery.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO workflow_schedules')
+    )
+    expect(insertCall).toBeDefined()
+    expect(String(insertCall?.[0])).toContain('concurrency_policy')
+    expect((insertCall?.[1] as unknown[] | undefined)?.[10]).toBe('Allow')
+  })
+
+  it('defaults concurrency_policy to Forbid when triggers.schedule omits it', async () => {
+    const { pool: pgPool, query: pgQuery } = makePgPool()
+    const reconciler = new WorkflowReconciler(makeDeps({ pgPool }))
+
+    await reconciler.reconcile(
+      'test-wf',
+      'uid-123',
+      'sandbox-recipes',
+      makeSpec({ triggers: { schedule: { cron: '*/5 * * * *', suspend: true } } }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      '11111111-1111-4111-8111-111111111111'
+    )
+
+    const insertCall = pgQuery.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO workflow_schedules')
+    )
+    expect((insertCall?.[1] as unknown[] | undefined)?.[10]).toBe('Forbid')
+    // suspend still maps to enabled = false alongside the policy.
+    expect((insertCall?.[1] as unknown[] | undefined)?.[6]).toBe(false)
+  })
+
   it('calls tokenFactory to generate coordinator tokens (WRC→mcp-host tokens are now signed per-request, not on reconcile)', async () => {
     const reconciler = new WorkflowReconciler(deps)
     await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', makeSpec())
@@ -5056,7 +8741,7 @@ describe('WorkflowReconciler — reconcile loop', () => {
       expect.objectContaining({
         name: 'wf-child-run-mcp-host-runtime-tokens',
         namespace: 'sandbox-recipes',
-        body: {
+        body: expect.objectContaining({
           data: {
             'mcp-host-runtime-access-token': Buffer.from('mcp-host-runtime-access-token').toString(
               'base64'
@@ -5069,7 +8754,12 @@ describe('WorkflowReconciler — reconcile loop', () => {
             ).toString('base64'),
             'mcp-host-gfs-token': Buffer.from('gfs-runtime-value').toString('base64'),
           },
-        },
+          metadata: expect.objectContaining({
+            annotations: expect.objectContaining({
+              'clerum.io/mcp-host-runtime-token-generation': '1',
+            }),
+          }),
+        }),
       }),
       expect.any(Object)
     )
@@ -5287,13 +8977,18 @@ describe('WorkflowReconciler — reconcile loop', () => {
       expect.objectContaining({
         name: 'wf-test-wf-mcp-host-runtime-tokens',
         namespace: 'sandbox-recipes',
-        body: {
+        body: expect.objectContaining({
           data: {
             'mcp-host-workflow-control-token': Buffer.from(
               'mcp-host-workflow-control-token'
             ).toString('base64'),
           },
-        },
+          metadata: expect.objectContaining({
+            annotations: expect.objectContaining({
+              'clerum.io/mcp-host-runtime-token-generation': '1',
+            }),
+          }),
+        }),
       }),
       expect.any(Object)
     )
@@ -5582,5 +9277,805 @@ describe('WorkflowReconciler — reconcile loop', () => {
       'initializing',
     ]
     expect(validPhases).toContain(result.workflowPhase)
+  })
+})
+
+describe('cleanupPluginWorkloadSdk legacy internet policy ownership', () => {
+  const RECIPE = 'sdk-only'
+  const RECIPE_UID = 'uid-sdk-only'
+  const LEGACY = `${RECIPE}-mcp-servers-egress-internet`
+
+  function legacyDeletes(networkingApi: ReturnType<typeof makeNetworkingApi>): number {
+    return networkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+      ([arg]) => arg.name === LEGACY
+    ).length
+  }
+
+  function makeCleanupCoreApi(): ReturnType<typeof makeCoreApi> {
+    const coreApi = makeCoreApi() as ReturnType<typeof makeCoreApi>
+    coreApi.readNamespacedEndpoints = vi.fn().mockRejectedValue({ code: 404 })
+    return coreApi
+  }
+
+  it('routes a labeled legacy policy through the shared live ledger instead of the label sweep', async () => {
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    let legacyPresent = true
+    networkingApi.listNamespacedNetworkPolicy.mockImplementation(
+      async ({ namespace }: { namespace: string }) => ({
+        items:
+          namespace === 'mcp-server'
+            ? legacyPresent
+              ? [
+                  {
+                    metadata: {
+                      name: LEGACY,
+                      namespace,
+                      labels: { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' },
+                    },
+                  },
+                ]
+              : []
+            : [],
+      })
+    )
+    networkingApi.deleteNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
+      if (name === LEGACY) legacyPresent = false
+      return {}
+    })
+    const coreApi = makeCoreApi() as ReturnType<typeof makeCoreApi>
+    coreApi.readNamespacedEndpoints = vi.fn().mockRejectedValue({ code: 404 })
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        coreApi: coreApi as never,
+        networkingApi: networkingApi as never,
+        pluginWorkloadSdkRevocationClient: {
+          revoke: vi.fn().mockResolvedValue({ state: 'disabled' }),
+        } as never,
+      })
+    )
+
+    await reconciler.cleanupPluginWorkloadSdk(RECIPE, { recipeUid: RECIPE_UID })
+
+    // Liveness witness: both label-sweep namespaces were evaluated, and the
+    // shared by-name path sent the sole legacy DELETE.
+    expect(networkingApi.listNamespacedNetworkPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        namespace: 'mcp-server',
+        labelSelector: `clerum.io/recipe=${RECIPE},clerum.io/managed-by=wrc`,
+      })
+    )
+    expect(legacyDeletes(networkingApi)).toBe(1)
+
+    await reconciler.retryLegacyMcpServersInternetEgressDelete(RECIPE, RECIPE_UID)
+    expect(legacyDeletes(networkingApi)).toBe(1)
+  })
+
+  it('keeps live cleanup on the shared backoff while finalizer cleanup gets one last chance', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+      let legacyDeleteFails = true
+      networkingApi.deleteNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
+        if (name === LEGACY && legacyDeleteFails) throw { code: 403, message: 'forbidden' }
+        return {}
+      })
+      const reconciler = new WorkflowReconciler(
+        makeDeps({
+          coreApi: makeCleanupCoreApi() as never,
+          networkingApi: networkingApi as never,
+          pluginWorkloadSdkRevocationClient: {
+            revoke: vi.fn().mockResolvedValue({ state: 'disabled' }),
+          } as never,
+        })
+      )
+
+      await expect(
+        reconciler.retryLegacyMcpServersInternetEgressDelete(RECIPE, RECIPE_UID)
+      ).resolves.toBe('pending')
+      expect(legacyDeletes(networkingApi)).toBe(1)
+
+      const pending = await reconciler
+        .cleanupPluginWorkloadSdk(RECIPE, {
+          recipeUid: RECIPE_UID,
+        })
+        .catch(error => error)
+      expect(pending).toBeInstanceOf(LegacyNetworkPolicyDeletePendingError)
+      expect((pending as LegacyNetworkPolicyDeletePendingError).retryAfterMs).toBe(
+        LEGACY_NETWORK_POLICY_DELETE_BACKOFF_BASE_MS
+      )
+      expect(legacyDeletes(networkingApi)).toBe(1)
+
+      legacyDeleteFails = false
+      await reconciler.cleanupPluginWorkloadSdk(RECIPE, {
+        recipeUid: RECIPE_UID,
+        recipeDeleted: true,
+      })
+      expect(legacyDeletes(networkingApi)).toBe(2)
+
+      await reconciler.retryLegacyMcpServersInternetEgressDelete(RECIPE, RECIPE_UID)
+      expect(legacyDeletes(networkingApi)).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the legacy policy live when cleanup preserves the workflow runtime', async () => {
+    const networkingApi = makeNetworkingApi() as ReturnType<typeof makeNetworkingApi>
+    const reconciler = new WorkflowReconciler(
+      makeDeps({
+        coreApi: makeCleanupCoreApi() as never,
+        networkingApi: networkingApi as never,
+        pluginWorkloadSdkRevocationClient: {
+          revoke: vi.fn().mockResolvedValue({ state: 'disabled' }),
+        } as never,
+      })
+    )
+
+    await reconciler.cleanupPluginWorkloadSdk('hybrid', {
+      recipeUid: 'uid-hybrid',
+      preserveWorkflowRuntime: true,
+    })
+
+    expect(
+      networkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+        ([arg]) => arg.name === 'hybrid-mcp-servers-egress-internet'
+      )
+    ).toHaveLength(0)
+    expect(networkingApi.listNamespacedNetworkPolicy).not.toHaveBeenCalled()
+  })
+})
+
+describe('buildNetworkPolicyOwnershipConditions', () => {
+  it('names the conflicting policies in sorted order, whatever order the apply produced them in', () => {
+    const conditions = buildNetworkPolicyOwnershipConditions(
+      {
+        conflicts: [
+          { policy: 'test-wf-wrc-to-artifact-reader', reason: 'identity-label-mismatch' },
+          { policy: 'test-wf-coord-to-wrc', reason: 'owner-reference-mismatch' },
+        ],
+        retryPending: false,
+      },
+      '2026-09-23T10:00:00.000Z'
+    )
+
+    expect(conditions).toEqual([
+      {
+        type: 'WorkflowNetworkPolicyOwnership',
+        status: 'False',
+        reason: 'OwnershipConflict',
+        message:
+          'NetworkPolicy ownership conflict: test-wf-coord-to-wrc (owner-reference-mismatch), test-wf-wrc-to-artifact-reader (identity-label-mismatch)',
+        lastTransitionTime: '2026-09-23T10:00:00.000Z',
+      },
+    ])
+  })
+})
+
+// The one translation of a full pass summary into status fields, shared by
+// the run lane, the eager lane and the SDK-only lane (the `reconcile` writer
+// of Table A). `toStrictEqual` pins which keys are present: an absent
+// ownership key keeps the published condition, so it must not be emitted as
+// an explicit `undefined`.
+describe('translateNetworkPolicyPassSummary', () => {
+  const now = '2026-09-23T12:00:00.000Z'
+  const earlier = '2026-09-20T08:00:00.000Z'
+  const pass = (overrides: Partial<NetworkPolicyPassSummary> = {}): NetworkPolicyPassSummary => ({
+    conflicts: [],
+    retryPending: false,
+    prune: 'converged',
+    legacy: 'removed',
+    ...overrides,
+  })
+  const conflictSummary = pass({
+    conflicts: [{ policy: 'test-wf-coord-to-wrc', reason: 'owner-reference-mismatch' as const }],
+  })
+  const publishedConflict = {
+    type: 'WorkflowNetworkPolicyOwnership',
+    status: 'False' as const,
+    reason: 'OwnershipConflict',
+    message: 'NetworkPolicy ownership conflict: test-wf-coord-to-wrc (owner-reference-mismatch)',
+    lastTransitionTime: earlier,
+  }
+  const publishedRetryMarker = {
+    type: 'WorkflowNetworkPoliciesConverged',
+    status: 'False' as const,
+    reason: 'RetryPending',
+    message: 'One or more run-lane NetworkPolicies are pending a retry (terminating or contended)',
+    lastTransitionTime: earlier,
+  }
+
+  it('emits neither field when the pass produced no summary, so the published condition is kept', () => {
+    const result = translateNetworkPolicyPassSummary(undefined, [publishedConflict], now)
+
+    expect(result).toStrictEqual({})
+    // Witness: the same existing conditions with a summary do produce the
+    // field, so the empty result above is caused by the missing summary.
+    expect(
+      translateNetworkPolicyPassSummary(conflictSummary, [publishedConflict], now)
+        .networkPolicyOwnershipConditions
+    ).toEqual([publishedConflict])
+  })
+
+  it('clears the condition with [] and sets no retry flag when nothing conflicts or is pending', () => {
+    const result = translateNetworkPolicyPassSummary(pass(), [publishedConflict], now)
+
+    expect(result.networkPolicyOwnershipConditions).toEqual([])
+    expect(result).not.toHaveProperty('networkPolicyRetryPending')
+    expect(result).toStrictEqual({ networkPolicyOwnershipConditions: [] })
+  })
+
+  it('replaces the conflict with the retry marker and sets the retry flag when a retry is pending without a conflict', () => {
+    const result = translateNetworkPolicyPassSummary(
+      pass({ retryPending: true }),
+      [publishedConflict],
+      now
+    )
+
+    expect(result).toStrictEqual({
+      networkPolicyOwnershipConditions: [{ ...publishedRetryMarker, lastTransitionTime: now }],
+      networkPolicyRetryPending: true,
+    })
+  })
+
+  it('keeps the lastTransitionTime of a published retry marker while the retry stays pending', () => {
+    const result = translateNetworkPolicyPassSummary(
+      pass({ retryPending: true }),
+      [publishedRetryMarker],
+      now
+    )
+
+    expect(result).toStrictEqual({
+      networkPolicyOwnershipConditions: [publishedRetryMarker],
+      networkPolicyRetryPending: true,
+    })
+  })
+
+  it('clears a published retry marker with [] once no retry is pending', () => {
+    const result = translateNetworkPolicyPassSummary(pass(), [publishedRetryMarker], now)
+
+    expect(result).toStrictEqual({ networkPolicyOwnershipConditions: [] })
+  })
+
+  it('replaces the condition with one False condition naming every conflicting policy', () => {
+    const result = translateNetworkPolicyPassSummary(
+      pass({
+        conflicts: [
+          { policy: 'test-wf-wrc-to-artifact-reader', reason: 'identity-label-mismatch' },
+          { policy: 'test-wf-coord-to-wrc', reason: 'owner-reference-mismatch' },
+        ],
+      }),
+      undefined,
+      now
+    )
+
+    expect(result.networkPolicyOwnershipConditions).toEqual([
+      {
+        type: 'WorkflowNetworkPolicyOwnership',
+        status: 'False',
+        reason: 'OwnershipConflict',
+        message:
+          'NetworkPolicy ownership conflict: test-wf-coord-to-wrc (owner-reference-mismatch), test-wf-wrc-to-artifact-reader (identity-label-mismatch)',
+        lastTransitionTime: now,
+      },
+    ])
+    expect(result).not.toHaveProperty('networkPolicyRetryPending')
+  })
+
+  it('keeps the lastTransitionTime of an identical published condition', () => {
+    const result = translateNetworkPolicyPassSummary(conflictSummary, [publishedConflict], now)
+
+    expect(result).toStrictEqual({ networkPolicyOwnershipConditions: [publishedConflict] })
+    expect(result.networkPolicyOwnershipConditions?.[0]?.lastTransitionTime).toBe(earlier)
+  })
+
+  it('reports a conflict and a pending retry from the same pass together', () => {
+    const result = translateNetworkPolicyPassSummary(
+      { ...conflictSummary, retryPending: true },
+      undefined,
+      now
+    )
+
+    expect(result).toStrictEqual({
+      networkPolicyOwnershipConditions: [
+        { ...publishedConflict, lastTransitionTime: now },
+        { ...publishedRetryMarker, lastTransitionTime: now },
+      ],
+      networkPolicyRetryPending: true,
+    })
+  })
+
+  // R3-L3: a prune that could not delete (a non-404 DELETE) is its own fact;
+  // a failed LIST is `unevaluated` (R4-L6). It is published as PrunePending
+  // and never sets the retry flag: nothing in the run's short-circuits can
+  // prune, so a requeue would only repeat the failed DELETE.
+  describe('prune-pending', () => {
+    const publishedPruneMarker = {
+      type: 'WorkflowNetworkPoliciesConverged',
+      status: 'False' as const,
+      reason: 'PrunePending',
+      message:
+        'One or more run-lane NetworkPolicies the spec no longer wants are pending a delete; the next reconcile() pass or the finalizer removes them',
+      lastTransitionTime: earlier,
+    }
+
+    it('publishes PrunePending without the retry flag when only the prune is pending', () => {
+      const result = translateNetworkPolicyPassSummary(
+        pass({ prune: 'pending' }),
+        [publishedConflict],
+        now
+      )
+
+      expect(result).toStrictEqual({
+        networkPolicyOwnershipConditions: [{ ...publishedPruneMarker, lastTransitionTime: now }],
+      })
+    })
+
+    it('clears a published PrunePending marker once a pass pruned', () => {
+      const result = translateNetworkPolicyPassSummary(pass(), [publishedPruneMarker], now)
+
+      expect(result).toStrictEqual({ networkPolicyOwnershipConditions: [] })
+    })
+
+    it('reports a pending retry and a pending prune in one RetryAndPrunePending marker', () => {
+      const result = translateNetworkPolicyPassSummary(
+        pass({ retryPending: true, prune: 'pending' }),
+        [publishedPruneMarker],
+        now
+      )
+
+      expect(result).toStrictEqual({
+        networkPolicyOwnershipConditions: [
+          {
+            type: 'WorkflowNetworkPoliciesConverged',
+            status: 'False',
+            reason: 'RetryAndPrunePending',
+            message:
+              'One or more run-lane NetworkPolicies are pending a retry (terminating or contended), and one or more the spec no longer wants are pending a delete',
+            lastTransitionTime: earlier,
+          },
+        ],
+        networkPolicyRetryPending: true,
+      })
+    })
+  })
+
+  // R4-L6: a failed prune LIST evaluated nothing, so the prune fact is
+  // `unevaluated`, never `pending`. It has its own reasons and sets no retry
+  // flag of its own.
+  describe('prune-unevaluated', () => {
+    const convergedMarkers = (result: ReturnType<typeof translateNetworkPolicyPassSummary>) =>
+      (result.networkPolicyOwnershipConditions ?? []).filter(
+        c => c.type === 'WorkflowNetworkPoliciesConverged'
+      )
+
+    it('R4-L6: publishes PruneUnevaluated without the retry flag when the prune LIST failed', () => {
+      const result = translateNetworkPolicyPassSummary(
+        pass({ prune: 'unevaluated' }),
+        [publishedConflict],
+        now
+      )
+
+      expect(convergedMarkers(result)).toMatchObject([
+        { status: 'False', reason: 'PruneUnevaluated', lastTransitionTime: now },
+      ])
+      expect(result.networkPolicyRetryPending).toBeUndefined()
+    })
+
+    it('R4-L6: publishes RetryAndPruneUnevaluated for a pending retry and an unevaluated prune', () => {
+      const result = translateNetworkPolicyPassSummary(
+        pass({ retryPending: true, prune: 'unevaluated' }),
+        [],
+        now
+      )
+
+      expect(convergedMarkers(result)).toMatchObject([
+        { status: 'False', reason: 'RetryAndPruneUnevaluated' },
+      ])
+      expect(result.networkPolicyRetryPending).toBe(true)
+    })
+  })
+
+  // R4-L3: the legacy policy is its own fact, on its own condition.
+  describe('legacy', () => {
+    const legacyMarkers = (result: ReturnType<typeof translateNetworkPolicyPassSummary>) =>
+      (result.networkPolicyOwnershipConditions ?? []).filter(
+        c => c.type === 'WorkflowLegacyNetworkPolicyRemoved'
+      )
+
+    it('R4-L3: publishes DeletePending on its own condition, apart from the prune marker', () => {
+      const result = translateNetworkPolicyPassSummary(pass({ legacy: 'pending' }), [], now)
+
+      expect(result).toStrictEqual({
+        networkPolicyOwnershipConditions: [
+          {
+            type: 'WorkflowLegacyNetworkPolicyRemoved',
+            status: 'False',
+            reason: 'DeletePending',
+            message:
+              'The legacy mcp-servers internet egress NetworkPolicy is pending a delete; a later pass or the finalizer removes it',
+            lastTransitionTime: now,
+          },
+        ],
+      })
+    })
+
+    it('R4-L3: keeps the first transition time while the delete stays pending, and clears it once removed', () => {
+      const published = translateNetworkPolicyPassSummary(
+        pass({ legacy: 'pending' }),
+        [],
+        earlier
+      ).networkPolicyOwnershipConditions!
+      // Liveness witness: the failing pass published the marker.
+      expect(legacyMarkers({ networkPolicyOwnershipConditions: published })).toHaveLength(1)
+
+      const still = translateNetworkPolicyPassSummary(pass({ legacy: 'pending' }), published, now)
+      expect(legacyMarkers(still)).toMatchObject([{ lastTransitionTime: earlier }])
+
+      expect(translateNetworkPolicyPassSummary(pass(), published, now)).toStrictEqual({
+        networkPolicyOwnershipConditions: [],
+      })
+    })
+  })
+})
+
+// R4-L3: every writer goes through `networkPolicyMarkerConditions`, and each
+// fact is observed, carried or cleared as Table A says.
+describe('networkPolicyMarkerConditions', () => {
+  const now = '2026-09-23T12:00:00.000Z'
+  const earlier = '2026-09-20T08:00:00.000Z'
+  const pass = (overrides: Partial<NetworkPolicyPassSummary> = {}): NetworkPolicyPassSummary => ({
+    conflicts: [],
+    retryPending: false,
+    prune: 'converged',
+    legacy: 'removed',
+    ...overrides,
+  })
+  const conflict = { policy: 'test-wf-coord-to-wrc', reason: 'owner-reference-mismatch' as const }
+  const published = (overrides: Partial<NetworkPolicyPassSummary>) =>
+    networkPolicyMarkerConditions({ kind: 'reconcile', summary: pass(overrides) }, [], earlier)
+  const reasons = (conditions: { type: string; reason?: string }[]) =>
+    conditions.map(c => `${c.type}/${c.reason}`)
+
+  describe('apply-retry', () => {
+    it('R4-L3: observes the apply and carries the prune and legacy facts', () => {
+      const existing = published({ retryPending: true, prune: 'pending', legacy: 'pending' })
+      // Liveness witness: all three facts were published.
+      expect(reasons(existing)).toEqual([
+        'WorkflowNetworkPoliciesConverged/RetryAndPrunePending',
+        'WorkflowLegacyNetworkPolicyRemoved/DeletePending',
+      ])
+
+      const settled = networkPolicyMarkerConditions(
+        { kind: 'apply-retry', summary: { conflicts: [], retryPending: false } },
+        existing,
+        now
+      )
+
+      expect(reasons(settled)).toEqual([
+        'WorkflowNetworkPoliciesConverged/PrunePending',
+        'WorkflowLegacyNetworkPolicyRemoved/DeletePending',
+      ])
+      expect(settled.every(c => c.lastTransitionTime === earlier)).toBe(true)
+    })
+
+    it('R4-L3: carries an unevaluated prune through a pending retry', () => {
+      const existing = published({ prune: 'unevaluated' })
+
+      const retried = networkPolicyMarkerConditions(
+        { kind: 'apply-retry', summary: { conflicts: [], retryPending: true } },
+        existing,
+        now
+      )
+
+      expect(reasons(retried)).toEqual([
+        'WorkflowNetworkPoliciesConverged/RetryAndPruneUnevaluated',
+      ])
+    })
+
+    it('R4-L3: publishes the conflicts the retry observed', () => {
+      const retried = networkPolicyMarkerConditions(
+        { kind: 'apply-retry', summary: { conflicts: [conflict], retryPending: false } },
+        [],
+        now
+      )
+
+      expect(reasons(retried)).toEqual(['WorkflowNetworkPolicyOwnership/OwnershipConflict'])
+    })
+  })
+
+  describe('legacy-retry', () => {
+    it('R4-L4: clears the legacy fact once removed and carries the apply, the prune and the ownership condition', () => {
+      const existing = published({
+        conflicts: [conflict],
+        retryPending: true,
+        prune: 'unevaluated',
+        legacy: 'pending',
+      })
+      // Liveness witness: all three conditions were published.
+      expect(existing).toHaveLength(3)
+
+      const settled = networkPolicyMarkerConditions(
+        { kind: 'legacy-retry', legacy: 'removed' },
+        existing,
+        now
+      )
+
+      expect(reasons(settled)).toEqual([
+        'WorkflowNetworkPolicyOwnership/OwnershipConflict',
+        'WorkflowNetworkPoliciesConverged/RetryAndPruneUnevaluated',
+      ])
+      expect(settled.every(c => c.lastTransitionTime === earlier)).toBe(true)
+    })
+
+    it('R4-L4: keeps DeletePending and its transition time while the delete stays pending', () => {
+      const existing = published({ prune: 'pending', legacy: 'pending' })
+      expect(existing).toHaveLength(2)
+
+      expect(
+        networkPolicyMarkerConditions({ kind: 'legacy-retry', legacy: 'pending' }, existing, now)
+      ).toEqual(existing)
+    })
+
+    it('R4-L4: enters only for a published DeletePending', () => {
+      expect(hasLegacyNetworkPolicyDeletePendingMarker(published({ legacy: 'pending' }))).toBe(true)
+      expect(hasLegacyNetworkPolicyDeletePendingMarker(published({ prune: 'pending' }))).toBe(false)
+      expect(hasLegacyNetworkPolicyDeletePendingMarker(undefined)).toBe(false)
+      expect(
+        hasLegacyNetworkPolicyDeletePendingMarker([
+          {
+            type: 'WorkflowLegacyNetworkPolicyRemoved',
+            status: 'False',
+            reason: 'SomethingElse',
+            message: 'written by another head',
+            lastTransitionTime: earlier,
+          },
+        ])
+      ).toBe(false)
+    })
+  })
+
+  describe('terminal', () => {
+    it('R4-L3: drops a pending apply and carries the prune, the legacy fact and the ownership condition', () => {
+      const existing = published({
+        conflicts: [conflict],
+        retryPending: true,
+        prune: 'pending',
+        legacy: 'pending',
+      })
+      // Liveness witness: all three conditions were published.
+      expect(existing).toHaveLength(3)
+
+      const settled = networkPolicyMarkerConditions({ kind: 'terminal' }, existing, now)
+
+      expect(reasons(settled)).toEqual([
+        'WorkflowNetworkPolicyOwnership/OwnershipConflict',
+        'WorkflowNetworkPoliciesConverged/PrunePending',
+        'WorkflowLegacyNetworkPolicyRemoved/DeletePending',
+      ])
+    })
+
+    it('R4-L3: removes a marker that only named a pending apply', () => {
+      const existing = published({ retryPending: true })
+      expect(reasons(existing)).toEqual(['WorkflowNetworkPoliciesConverged/RetryPending'])
+
+      expect(networkPolicyMarkerConditions({ kind: 'terminal' }, existing, now)).toEqual([])
+    })
+  })
+
+  describe('unmanaged', () => {
+    it('R4-L3: clears every fact after a full SDK teardown', () => {
+      const existing = published({
+        conflicts: [conflict],
+        retryPending: true,
+        prune: 'unevaluated',
+        legacy: 'pending',
+      })
+      // Liveness witness: the group was published.
+      expect(existing).toHaveLength(3)
+
+      expect(networkPolicyMarkerConditions({ kind: 'unmanaged' }, existing, now)).toEqual([])
+    })
+  })
+
+  describe('a reason this controller did not write', () => {
+    const foreignMarker = {
+      type: 'WorkflowNetworkPoliciesConverged',
+      status: 'False' as const,
+      reason: 'SomethingElse',
+      message: 'written by another head',
+      lastTransitionTime: earlier,
+    }
+    const foreignLegacy = {
+      type: 'WorkflowLegacyNetworkPolicyRemoved',
+      status: 'False' as const,
+      reason: 'SomethingElse',
+      message: 'written by another head',
+      lastTransitionTime: earlier,
+    }
+
+    it('R4-L3: is kept as it is by a carrying writer, which warns', () => {
+      const warnLog = captureLogger('warn')
+      try {
+        const carried = networkPolicyMarkerConditions(
+          { kind: 'terminal' },
+          [foreignMarker, foreignLegacy],
+          now
+        )
+
+        expect(carried).toEqual([foreignMarker, foreignLegacy])
+        expect(warnLog).toHaveBeenCalledTimes(2)
+        expect(warnLog).toHaveBeenCalledWith(
+          'Keeping a NetworkPolicy marker with a reason this controller did not write',
+          {
+            writer: 'terminal',
+            type: 'WorkflowNetworkPoliciesConverged',
+            status: 'False',
+            reason: 'SomethingElse',
+          }
+        )
+      } finally {
+        warnLog.mockRestore()
+      }
+    })
+
+    it('R4-L3: is overwritten by reconcile()', () => {
+      const warnLog = captureLogger('warn')
+      try {
+        const overwritten = networkPolicyMarkerConditions(
+          { kind: 'reconcile', summary: pass({ prune: 'pending' }) },
+          [foreignMarker, foreignLegacy],
+          now
+        )
+
+        expect(reasons(overwritten)).toEqual(['WorkflowNetworkPoliciesConverged/PrunePending'])
+        expect(warnLog).not.toHaveBeenCalled()
+        // Liveness witness: the same input through a carrying writer warns.
+        networkPolicyMarkerConditions({ kind: 'terminal' }, [foreignMarker], now)
+        expect(warnLog).toHaveBeenCalledTimes(1)
+      } finally {
+        warnLog.mockRestore()
+      }
+    })
+  })
+})
+
+// R4-L5: each combination of facts has its own reason, and the facts are read
+// back from the reason alone. A reworded message must not change what a
+// published marker means. R4-L6: the prune fact has three values (Table A),
+// so there are five combinations with a marker.
+describe('networkPolicyMarkerFacts', () => {
+  const now = '2026-09-23T12:00:00.000Z'
+  const combinations = [
+    { apply: 'pending', prune: 'converged' },
+    { apply: 'converged', prune: 'pending' },
+    { apply: 'converged', prune: 'unevaluated' },
+    { apply: 'pending', prune: 'pending' },
+    { apply: 'pending', prune: 'unevaluated' },
+  ] as const
+
+  it('R4-L5: a pending apply and a pending prune publish their own reason', () => {
+    const marker = buildNetworkPolicyConvergedCondition({ apply: 'pending', prune: 'pending' }, now)
+    expect(marker?.reason).toBe('RetryAndPrunePending')
+  })
+
+  it('R4-L6: an unevaluated prune publishes its own reason, alone or with a pending apply', () => {
+    expect(
+      buildNetworkPolicyConvergedCondition({ apply: 'converged', prune: 'unevaluated' }, now)
+        ?.reason
+    ).toBe('PruneUnevaluated')
+    expect(
+      buildNetworkPolicyConvergedCondition({ apply: 'pending', prune: 'unevaluated' }, now)?.reason
+    ).toBe('RetryAndPruneUnevaluated')
+  })
+
+  it('R4-L6: converged facts publish no marker and read back from no marker', () => {
+    expect(
+      buildNetworkPolicyConvergedCondition({ apply: 'converged', prune: 'converged' }, now)
+    ).toBeUndefined()
+    expect(networkPolicyMarkerFacts([])).toStrictEqual({ apply: 'converged', prune: 'converged' })
+  })
+
+  it.each(combinations)(
+    'R4-L5: reads %o back from the reason alone, whatever the message says',
+    facts => {
+      const marker = buildNetworkPolicyConvergedCondition(facts, now)
+      // Liveness witness: the builder published a marker for these facts.
+      expect(marker?.type).toBe('WorkflowNetworkPoliciesConverged')
+      expect(marker?.status).toBe('False')
+      expect(networkPolicyMarkerFacts([marker!])).toStrictEqual(facts)
+      expect(networkPolicyMarkerFacts([{ ...marker!, message: 'reworded' }])).toStrictEqual(facts)
+    }
+  )
+
+  it('R4-L5: every combination has a distinct reason', () => {
+    const reasons = combinations.map(
+      facts => buildNetworkPolicyConvergedCondition(facts, now)?.reason
+    )
+    expect(new Set(reasons).size).toBe(combinations.length)
+  })
+
+  it('reads the one historical RetryPending message that encoded a pending prune', () => {
+    const historical = {
+      type: 'WorkflowNetworkPoliciesConverged',
+      status: 'False' as const,
+      reason: 'RetryPending',
+      message:
+        'One or more run-lane NetworkPolicies are pending a retry (terminating or contended), and one or more the spec no longer wants are pending a delete',
+      lastTransitionTime: now,
+    }
+
+    expect(networkPolicyMarkerFacts([historical])).toStrictEqual({
+      apply: 'pending',
+      prune: 'pending',
+    })
+    expect(
+      networkPolicyMarkerFacts([{ ...historical, message: `${historical.message} ` }])
+    ).toStrictEqual({
+      apply: 'pending',
+      prune: 'converged',
+    })
+
+    const settled = networkPolicyMarkerConditions(
+      { kind: 'apply-retry', summary: { conflicts: [], retryPending: false } },
+      [historical],
+      now
+    )
+    expect(settled).toMatchObject([
+      {
+        type: 'WorkflowNetworkPoliciesConverged',
+        status: 'False',
+        reason: 'PrunePending',
+      },
+    ])
+  })
+})
+
+describe('networkPolicyConditionsChanged', () => {
+  const conflict = {
+    type: 'WorkflowNetworkPolicyOwnership',
+    status: 'False' as const,
+    reason: 'OwnershipConflict',
+    message: 'NetworkPolicy ownership conflict: test-wf-coord-to-wrc (owner-reference-mismatch)',
+    lastTransitionTime: '2026-09-20T08:00:00.000Z',
+  }
+  const marker = {
+    type: 'WorkflowNetworkPoliciesConverged',
+    status: 'False' as const,
+    reason: 'RetryPending',
+    message: 'One or more run-lane NetworkPolicies are pending a retry (terminating or contended)',
+    lastTransitionTime: '2026-09-20T08:00:00.000Z',
+  }
+  const unrelated = {
+    type: 'Ready',
+    status: 'True' as const,
+    reason: 'Ready',
+    message: 'ready',
+    lastTransitionTime: '2026-09-20T08:00:00.000Z',
+  }
+
+  it('reports no change when the group matches, whatever lastTransitionTime or other types say', () => {
+    expect(
+      networkPolicyConditionsChanged(
+        [conflict, marker, unrelated],
+        [
+          { ...conflict, lastTransitionTime: '2026-09-24T00:00:00.000Z' },
+          { ...marker, lastTransitionTime: '2026-09-24T00:00:00.000Z' },
+        ]
+      )
+    ).toBe(false)
+  })
+
+  it('reports a change when the retry marker appears', () => {
+    expect(networkPolicyConditionsChanged([conflict], [conflict, marker])).toBe(true)
+  })
+
+  it('reports a change when the retry marker goes away', () => {
+    expect(networkPolicyConditionsChanged([marker, unrelated], [])).toBe(true)
+  })
+
+  it('reports a change when the ownership condition message changes', () => {
+    expect(networkPolicyConditionsChanged([conflict], [{ ...conflict, message: 'other' }])).toBe(
+      true
+    )
   })
 })

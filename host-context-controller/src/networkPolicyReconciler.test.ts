@@ -1,20 +1,33 @@
-import { type Mock, beforeEach, describe, expect, it, vi } from 'vitest'
+import { type Mock, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
 import type { RecordWithTtl } from 'node:dns'
 import * as dns from 'node:dns/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import {
+  asAppsApi,
+  asCoreApi,
+  asCustomApi,
+  createMockAppsApi,
+  createMockCoreApi,
+} from '../test/__fixtures__/testMocks'
+import { asApiserverNetworkPolicy } from './__tests__/asApiserverNetworkPolicy'
+import { config } from './config'
+import { MANAGED_BY_LABEL, MANAGED_BY_VALUE, MCPSERVER_LABEL, POLICY_TYPE_LABEL } from './constants'
 import { confirmAuthoritativeMcpServerAbsence } from './mcpServerSafety'
 import {
   networkPolicySafetyPassDurationSeconds,
   networkPolicySafetyPassPoliciesTotal,
 } from './metrics'
 import {
+  DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE,
   NetworkPolicyReconciler,
   PUBLIC_EGRESS_EXCEPT_CIDRS,
   sameContextDesiredRevision,
 } from './networkPolicyReconciler'
+import { McpServerReconciler } from './reconciler'
 import { ContextCRD, McpServerCRD } from './types'
+import { getErrorCode } from './utils'
 
 function deferred<T = void>(): {
   promise: Promise<T>
@@ -44,6 +57,7 @@ const resolve4Mock = vi.mocked(dns.resolve4) as unknown as Mock
 vi.mock('./config', () => ({
   config: {
     namespace: 'mcp-server',
+    k8sRequestTimeoutMs: 30_000,
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
@@ -54,6 +68,8 @@ vi.mock('./config', () => ({
     // #299 sliding-window knobs read by reconcileExternalEgress.
     externalEgressOverlapSec: 300,
     externalEgressMaxEntries: 128,
+    netPolOrphanDeleteCap: 10,
+    netPolOrphanDeleteCapPercent: 20,
   },
 }))
 
@@ -69,8 +85,15 @@ vi.mock('node:dns/promises', () => ({
 }))
 
 vi.mock('./metrics', () => ({
+  mcpserverMissingSecret: { set: vi.fn() },
+  createsTotal: { inc: vi.fn() },
+  existenceReadsTotal: { inc: vi.fn() },
   networkPolicySafetyPassDurationSeconds: { observe: vi.fn() },
   networkPolicySafetyPassPoliciesTotal: { inc: vi.fn() },
+  netPolOrphansDeletedTotal: { inc: vi.fn() },
+  netPolOrphanSweepCappedTotal: { inc: vi.fn() },
+  writesTotal: { inc: vi.fn() },
+  writeSkipsTotal: { inc: vi.fn() },
 }))
 
 function makeMockNetworkingApi() {
@@ -78,6 +101,7 @@ function makeMockNetworkingApi() {
     createNamespacedNetworkPolicy: vi.fn().mockResolvedValue({}),
     readNamespacedNetworkPolicy: vi.fn().mockImplementation(async ({ name }) => {
       if (
+        name.startsWith('ext-egress-') ||
         name === 'allow-desktop-egress-rpc-proxy' ||
         name === 'allow-rpc-proxy-to-managed-mcp-servers'
       ) {
@@ -145,8 +169,14 @@ function makeReconciler(
       return { ...response, items }
     },
     readNamespacedNetworkPolicy: async (args: { name: string; namespace: string }) => {
-      const response = await mockApi.readNamespacedNetworkPolicy(args)
       const listed = listedPolicies.get(`${args.namespace}/${args.name}`)
+      let response: k8s.V1NetworkPolicy
+      try {
+        response = await mockApi.readNamespacedNetworkPolicy(args)
+      } catch (error: unknown) {
+        if (getErrorCode(error) === 404 && listed) return listed
+        throw error
+      }
       return {
         ...listed,
         ...response,
@@ -168,6 +198,15 @@ function makeReconciler(
   return reconciler
 }
 
+describe('NetworkPolicyReconciler Codex boundary', () => {
+  it('does not derive Codex scope or proxy egress - that belongs to HostReconciler', () => {
+    const source = readFileSync(join(__dirname, 'networkPolicyReconciler.ts'), 'utf8')
+    expect(source).not.toContain('llm:codex:execute')
+    expect(source).not.toContain('codex-llm-proxy')
+    expect(source).not.toContain('codex-proxy-egress')
+  })
+})
+
 describe('NetworkPolicyReconciler', () => {
   let mockApi: ReturnType<typeof makeMockNetworkingApi>
   let mockCustomApi: ReturnType<typeof makeMockCustomApi>
@@ -175,6 +214,8 @@ describe('NetworkPolicyReconciler', () => {
 
   beforeEach(() => {
     vi.useRealTimers()
+    config.netPolOrphanDeleteCap = 10
+    config.netPolOrphanDeleteCapPercent = 20
     mockApi = makeMockNetworkingApi()
     mockCustomApi = makeMockCustomApi()
     reconciler = makeReconciler(mockApi, undefined, mockCustomApi)
@@ -211,6 +252,154 @@ describe('NetworkPolicyReconciler', () => {
       false
     )
     expect(sameContextDesiredRevision(expected, { ...reordered, generation: 8 })).toBe(false)
+  })
+
+  describe('sameContextDesiredRevision mutation table (content identity)', () => {
+    const companionServer: McpServerCRD = {
+      name: 'alpha',
+      namespace: 'mcp-server',
+      spec: {
+        image: 'clerum/alpha:test',
+        transport: { type: 'streamableHttp', port: 3000 },
+        egressBindings: [{ cidr: '1.2.3.4/32', port: 443, protocol: 'TCP' }],
+      },
+    }
+    const base: ContextCRD = {
+      name: 'default',
+      namespace: 'mcp-server',
+      uid: 'context-uid',
+      generation: 7,
+      spec: {
+        contextId: 'default',
+        mcpServers: ['alpha'],
+        sharedFileSystems: [{ name: 'workspace', mountPath: '/workspace' }],
+      },
+    }
+
+    function stableJson(value: unknown): string {
+      if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
+      if (value && typeof value === 'object') {
+        const record = value as Record<string, unknown>
+        return `{${Object.keys(record)
+          .sort()
+          .map(key => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+          .join(',')}}`
+      }
+      return JSON.stringify(value) ?? 'undefined'
+    }
+
+    function renderContextAllow(
+      context: ContextCRD,
+      server: McpServerCRD = companionServer
+    ): string {
+      return stableJson((reconciler as any).buildContextAllowPolicies(context, server))
+    }
+
+    function renderExactHostEgress(server: McpServerCRD): string {
+      const binding = server.spec.egressBindings?.[0]
+      if (!binding?.cidr) return 'none'
+      return stableJson(
+        (reconciler as any).buildExactHostEgressPolicy(server, 'exact-host-egress', binding, [
+          binding.cidr,
+        ])
+      )
+    }
+
+    it('G8: ContextCRD compared fields have no escape hatch besides status', () => {
+      type ContextCompared = 'name' | 'namespace' | 'uid' | 'generation' | 'spec'
+      type ContextEscapes = Exclude<keyof ContextCRD, ContextCompared | 'status'>
+      expectTypeOf<ContextEscapes>().toEqualTypeOf<never>()
+    })
+
+    it('C1: spec.contextId change fails the comparator and changes the rendered allow policies', () => {
+      const mutated: ContextCRD = {
+        ...base,
+        spec: { ...base.spec, contextId: 'other' },
+      }
+      expect(sameContextDesiredRevision(base, mutated)).toBe(false)
+      expect(renderContextAllow(mutated)).not.toBe(renderContextAllow(base))
+    })
+
+    it('C2: name change fails the comparator and changes the rendered allow policies', () => {
+      const mutated: ContextCRD = { ...base, name: 'other-context' }
+      expect(sameContextDesiredRevision(base, mutated)).toBe(false)
+      expect(renderContextAllow(mutated)).not.toBe(renderContextAllow(base))
+    })
+
+    it.each([
+      ['add', ['alpha', 'beta']],
+      ['remove', []],
+      ['rename', ['renamed']],
+    ] as const)('C3: spec.mcpServers %s fails the comparator', (_label, mcpServers) => {
+      const mutated: ContextCRD = {
+        ...base,
+        spec: { ...base.spec, mcpServers: [...mcpServers] },
+      }
+      expect(sameContextDesiredRevision(base, mutated)).toBe(false)
+    })
+
+    it('C4: status-only change matches and keeps the rendered allow policies identical', () => {
+      const mutated: ContextCRD = {
+        ...base,
+        status: {
+          sharedFileSystems: [{ name: 'workspace', mountPath: '/workspace', phase: 'Mounted' }],
+        },
+      }
+      expect(sameContextDesiredRevision(base, mutated)).toBe(true)
+      expect(renderContextAllow(mutated)).toBe(renderContextAllow(base))
+    })
+
+    it('C5: spec key reorder matches and keeps the rendered allow policies identical', () => {
+      const mutated: ContextCRD = {
+        name: base.name,
+        namespace: base.namespace,
+        uid: base.uid,
+        generation: base.generation,
+        spec: {
+          sharedFileSystems: [{ mountPath: '/workspace', name: 'workspace' }],
+          mcpServers: ['alpha'],
+          contextId: 'default',
+        },
+      }
+      expect(sameContextDesiredRevision(base, mutated)).toBe(true)
+      expect(renderContextAllow(mutated)).toBe(renderContextAllow(base))
+    })
+
+    it('C6: undefined-valued spec key matches and keeps the rendered allow policies identical', () => {
+      const mutated: ContextCRD = {
+        ...base,
+        spec: { ...base.spec, description: undefined },
+      }
+      expect(sameContextDesiredRevision(base, mutated)).toBe(true)
+      expect(renderContextAllow(mutated)).toBe(renderContextAllow(base))
+    })
+
+    it('S1: server name change changes the rendered allow policies', () => {
+      const mutated: McpServerCRD = { ...companionServer, name: 'beta' }
+      expect(renderContextAllow(base, mutated)).not.toBe(renderContextAllow(base))
+    })
+
+    it('S3: spec.transport.port change changes the rendered allow policies', () => {
+      const mutated: McpServerCRD = {
+        ...companionServer,
+        spec: {
+          ...companionServer.spec,
+          transport: { ...companionServer.spec.transport, port: 4000 },
+        },
+      }
+      expect(renderContextAllow(base, mutated)).not.toBe(renderContextAllow(base))
+    })
+
+    it('S4: egressBindings change changes the rendered exact-host egress policy', () => {
+      const mutated: McpServerCRD = {
+        ...companionServer,
+        spec: {
+          ...companionServer.spec,
+          egressBindings: [{ cidr: '8.8.8.8/32', port: 443, protocol: 'TCP' }],
+        },
+      }
+      expect(renderExactHostEgress(mutated)).not.toBe(renderExactHostEgress(companionServer))
+    })
   })
 
   it('records the authoritative safety-pass inventory, completed revocations, and duration', async () => {
@@ -298,6 +487,8 @@ describe('NetworkPolicyReconciler', () => {
 
   describe('L0 — ensureDefaultDeny', () => {
     it('creates deny-all policies in every runtime namespace', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const denyPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls.filter(
@@ -310,6 +501,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('includes both Ingress and Egress in policyTypes', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const denyPolicy = mockApi.createNamespacedNetworkPolicy.mock.calls.find(
@@ -324,6 +517,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('uses empty podSelector (selects all pods)', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const denyPolicy = mockApi.createNamespacedNetworkPolicy.mock.calls.find(
@@ -348,21 +543,8 @@ describe('NetworkPolicyReconciler', () => {
     ])(
       'refuses to adopt a foreign policy that collides with %s',
       async (targetName, policyType) => {
-        mockApi.createNamespacedNetworkPolicy.mockImplementation(
-          async ({ body }: { body: k8s.V1NetworkPolicy }) => {
-            if (body.metadata?.name === targetName) {
-              throw Object.assign(new Error('already exists'), { code: 409 })
-            }
-            return {}
-          }
-        )
         mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => {
-          if (
-            name === 'allow-desktop-egress-rpc-proxy' ||
-            name === 'allow-rpc-proxy-to-managed-mcp-servers'
-          ) {
-            throw Object.assign(new Error('not found'), { code: 404 })
-          }
+          if (name !== targetName) throw { code: 404 }
           return {
             metadata: {
               name,
@@ -378,13 +560,18 @@ describe('NetworkPolicyReconciler', () => {
         })
 
         await expect(reconciler.ensureDefaultPolicies()).rejects.toThrow(/ownership/i)
-        expect(mockApi.replaceNamespacedNetworkPolicy).not.toHaveBeenCalledWith(
+        expect(mockApi.readNamespacedNetworkPolicy).toHaveBeenCalledWith(
           expect.objectContaining({ name: targetName })
         )
+        expect(
+          mockApi.replaceNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+        ).not.toContainEqual(expect.objectContaining({ name: targetName }))
       }
     )
 
     it('creates DNS egress policies in every runtime namespace', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const dnsPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls.filter(
@@ -397,6 +584,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('DNS egress targets kube-system on port 53 UDP+TCP', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const dnsPolicy = mockApi.createNamespacedNetworkPolicy.mock.calls.find((call: unknown[]) => {
@@ -415,6 +604,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('creates HCC API egress policies', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const hccPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls.filter(
@@ -451,6 +642,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('creates K8s API egress policies', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const k8sPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls.filter(
@@ -463,6 +656,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('scopes HCC API egress to the platform pods that need it', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const policyByName = new Map(
@@ -486,6 +681,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('routes HCC API egress policies to the control-plane gateway', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const hccPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls
@@ -506,6 +703,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('does not grant Kubernetes API egress to runtime workload namespaces by default', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const policyByName = new Map(
@@ -529,6 +728,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('infrastructure policies have correct policy-type label', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const infraPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls.filter(
@@ -542,17 +743,25 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('removes legacy static policies now replaced by generated scoped policies', async () => {
-      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => ({
-        metadata: {
-          name,
-          namespace,
-          uid: `${name}-uid`,
-          resourceVersion: '7',
-          labels: {
-            'clerum.io/managed-by': 'host-context-controller',
+      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => {
+        if (
+          !['allow-desktop-egress-rpc-proxy', 'allow-rpc-proxy-to-managed-mcp-servers'].includes(
+            name
+          )
+        )
+          throw { code: 404 }
+        return {
+          metadata: {
+            name,
+            namespace,
+            uid: `${name}-uid`,
+            resourceVersion: '7',
+            labels: {
+              'clerum.io/managed-by': 'host-context-controller',
+            },
           },
-        },
-      }))
+        }
+      })
 
       await reconciler.ensureDefaultPolicies()
 
@@ -600,7 +809,9 @@ describe('NetworkPolicyReconciler', () => {
       })
 
       await expect(reconciler.ensureDefaultPolicies()).rejects.toThrow(/ownership/i)
-      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith(
+      expect(
+        mockApi.deleteNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+      ).not.toContainEqual(
         expect.objectContaining({ namespace: targetNamespace, name: targetName })
       )
     })
@@ -650,18 +861,21 @@ describe('NetworkPolicyReconciler', () => {
           return {}
         }
       )
-      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => ({
-        metadata: {
-          name,
-          namespace,
-          uid: 'existing-default-policy-uid',
-          resourceVersion: '7',
-          labels: {
-            'clerum.io/managed-by': 'host-context-controller',
-            'clerum.io/policy-type': 'allow-api',
+      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name, namespace }) => {
+        if (name !== 'allow-host-context-controller-api') throw { code: 404 }
+        return {
+          metadata: {
+            name,
+            namespace,
+            uid: 'existing-default-policy-uid',
+            resourceVersion: '7',
+            labels: {
+              'clerum.io/managed-by': 'host-context-controller',
+              'clerum.io/policy-type': 'allow-api',
+            },
           },
-        },
-      }))
+        }
+      })
 
       await expect(reconciler.ensureDefaultPolicies()).resolves.toBeUndefined()
       expect(mockApi.replaceNamespacedNetworkPolicy).toHaveBeenCalledWith(
@@ -681,17 +895,20 @@ describe('NetworkPolicyReconciler', () => {
           return {}
         }
       )
-      mockApi.readNamespacedNetworkPolicy.mockResolvedValue({
-        metadata: {
-          name: 'allow-host-context-controller-api',
-          namespace: 'mcp-server',
-          uid: 'foreign-default-policy-uid',
-          resourceVersion: '7',
-          labels: {
-            'clerum.io/managed-by': 'foreign-controller',
-            'clerum.io/policy-type': 'allow-api',
+      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
+        if (name !== 'allow-host-context-controller-api') throw { code: 404 }
+        return {
+          metadata: {
+            name: 'allow-host-context-controller-api',
+            namespace: 'mcp-server',
+            uid: 'foreign-default-policy-uid',
+            resourceVersion: '7',
+            labels: {
+              'clerum.io/managed-by': 'foreign-controller',
+              'clerum.io/policy-type': 'allow-api',
+            },
           },
-        },
+        }
       })
 
       await expect(reconciler.ensureDefaultPolicies()).rejects.toThrow(/ownership/i)
@@ -707,7 +924,8 @@ describe('NetworkPolicyReconciler', () => {
           return {}
         }
       )
-      mockApi.readNamespacedNetworkPolicy
+      const readAllowApi = vi
+        .fn()
         .mockResolvedValueOnce({
           metadata: {
             name: 'allow-host-context-controller-api',
@@ -732,6 +950,10 @@ describe('NetworkPolicyReconciler', () => {
             },
           },
         })
+      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
+        if (name !== 'allow-host-context-controller-api') throw { code: 404 }
+        return readAllowApi()
+      })
       mockApi.replaceNamespacedNetworkPolicy.mockRejectedValueOnce(
         Object.assign(new Error('conflict'), { code: 409 })
       )
@@ -741,6 +963,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('creates allow-api ingress policy using _from (K8s client convention)', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       await reconciler.ensureDefaultPolicies()
 
       const apiPolicy = mockApi.createNamespacedNetworkPolicy.mock.calls.find((call: unknown[]) => {
@@ -764,7 +988,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -804,7 +1027,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'b-c',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'a',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -840,12 +1062,13 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('creates context-allow ingress policy per server in mcp-server namespace', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       cache.set('mongo', {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', url: 'http://mongo:3000', port: 3000 },
         },
@@ -901,11 +1124,12 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('retains the ingress policy it just replaced when the authoritative server port changes', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const oldServer: McpServerCRD = {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -976,12 +1200,13 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('stops remaining policy mutations after its combined authority lease is retired', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       cache.set('mongo', {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -1022,6 +1247,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('does not mutate a Context policy from a mixed McpServer cache revision', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       cache.set('mongo', {
         name: 'mongo',
@@ -1029,7 +1256,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'mongo-uid',
         generation: 1,
         spec: {
-          contextRef: 'dev',
           image: 'mongo:old',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -1056,7 +1282,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'mongo-uid',
         generation: 2,
         spec: {
-          contextRef: 'dev',
           image: 'mongo:new',
           transport: { type: 'streamableHttp', port: 4000 },
         },
@@ -1070,6 +1295,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('continues a Context policy pass across a status-only McpServer replacement', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       const selected: McpServerCRD = {
         name: 'mongo',
@@ -1077,7 +1304,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'mongo-uid',
         generation: 1,
         spec: {
-          contextRef: 'dev',
           image: 'mongo:stable',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -1133,7 +1359,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'late-server-uid',
         generation: 1,
         spec: {
-          contextRef: 'dev',
           image: 'late-server:new',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -1147,12 +1372,13 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('creates L2 egress counterpart in mcp-host namespace (bidirectional)', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       cache.set('mongo', {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', url: 'http://mongo:3000', port: 3000 },
         },
@@ -1204,12 +1430,13 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('scopes L2 mcp-host egress by Context CRD name, not namespace-wide selector', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       cache.set('mongo', {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'ctx-name',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', url: 'http://mongo:3000', port: 3000 },
         },
@@ -1238,12 +1465,13 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('creates L2 rpc-proxy egress to one MCP server instead of relying on static namespace egress', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const cache = new Map<string, McpServerCRD>()
       cache.set('mongo', {
         name: 'mongo',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mongo:latest',
           transport: { type: 'streamableHttp', url: 'http://mongo:3000', port: 3000 },
         },
@@ -1301,7 +1529,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'race-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'race:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ cidr: '104.18.0.0/16', port: 443 }],
@@ -1349,7 +1576,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ cidr: '104.18.0.0/16', port: 443 }],
@@ -1383,7 +1609,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ cidr: '104.18.0.0/16', port: 443 }],
@@ -1417,7 +1642,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ cidr: '104.18.0.0/16', port: 443 }],
@@ -1440,7 +1664,6 @@ describe('NetworkPolicyReconciler', () => {
         namespace: 'mcp-server',
         generation: 7,
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1500,7 +1723,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'authority-race-uid',
         generation: 3,
         spec: {
-          contextRef: 'dev',
           image: 'authority-race:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1550,7 +1772,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'openai-mcp-uid',
         generation: 7,
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1598,7 +1819,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1645,7 +1865,6 @@ describe('NetworkPolicyReconciler', () => {
           uid: 'openai-mcp-uid',
           generation: 7,
           spec: {
-            contextRef: 'dev',
             image: 'openai:latest',
             transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
             egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1686,7 +1905,6 @@ describe('NetworkPolicyReconciler', () => {
         uid: 'openai-mcp-uid',
         generation: 7,
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1718,7 +1936,6 @@ describe('NetworkPolicyReconciler', () => {
         namespace: 'mcp-server',
         generation: 7,
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1741,7 +1958,6 @@ describe('NetworkPolicyReconciler', () => {
         namespace: 'mcp-server',
         generation: 7,
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1761,7 +1977,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'search-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'search:latest',
           transport: { type: 'streamableHttp', url: 'http://search:3000', port: 3000 },
           egressBindings: [{ egressClass: 'public-web' }],
@@ -1803,7 +2018,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'search-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'search:latest',
           transport: { type: 'streamableHttp', url: 'http://search:3000', port: 3000 },
           egressBindings: [{ egressClass: 'public-web', dns: 'api.example.com', port: 443 }],
@@ -1821,7 +2035,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'search-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'search:latest',
           transport: { type: 'streamableHttp', url: 'http://search:3000', port: 3000 },
           egressBindings: [{ egressClass: 'public-web', protocol: 'TCP' }],
@@ -1859,7 +2072,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1905,7 +2117,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -1927,7 +2138,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'ordered-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'ordered:latest',
           transport: { type: 'streamableHttp', url: 'http://ordered:3000', port: 3000 },
           egressBindings: [
@@ -1954,7 +2164,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'noop-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'noop:latest',
           transport: { type: 'streamableHttp', url: 'http://noop:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -1994,12 +2203,76 @@ describe('NetworkPolicyReconciler', () => {
       expect(mockApi.replaceNamespacedNetworkPolicy).not.toHaveBeenCalled()
     })
 
+    it.each(['success', 'transient'] as const)(
+      'uses a fresh GET before the %s DNS no-op decision and prevents a widened live policy',
+      async mode => {
+        const server: McpServerCRD = {
+          name: `fresh-${mode}-mcp`,
+          namespace: 'mcp-server',
+          spec: {
+            image: 'fresh:test',
+            transport: { type: 'streamableHttp', url: 'http://fresh:3000', port: 3000 },
+            egressBindings: [{ dns: 'api.example.com', port: 443 }],
+          },
+        }
+        await reconciler.reconcileExternalEgress(server, { isCurrent: () => true })
+        const written = (
+          mockApi.createNamespacedNetworkPolicy.mock.calls[0][0] as {
+            body: k8s.V1NetworkPolicy
+          }
+        ).body
+        const listed = structuredClone(written)
+        const freshWidened = structuredClone(written)
+        freshWidened.metadata = {
+          ...freshWidened.metadata,
+          name: written.metadata!.name!,
+          namespace: 'mcp-server',
+          uid: `fresh-${mode}-uid`,
+          resourceVersion: '22',
+        }
+        freshWidened.spec!.egress!.push({
+          to: [{ ipBlock: { cidr: '8.8.8.8/32' } }],
+          ports: [{ port: 443, protocol: 'TCP' }],
+        })
+        mockApi.listNamespacedNetworkPolicy.mockResolvedValue({ items: [listed] })
+        mockApi.readNamespacedNetworkPolicy.mockResolvedValue(freshWidened)
+        mockApi.createNamespacedNetworkPolicy.mockReset()
+        mockApi.createNamespacedNetworkPolicy.mockRejectedValue({ code: 409 })
+        mockApi.replaceNamespacedNetworkPolicy.mockClear()
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+        if (mode === 'transient') {
+          resolve4Mock.mockRejectedValueOnce(
+            Object.assign(new Error('queryA ESERVFAIL api.example.com'), { code: 'ESERVFAIL' })
+          )
+        }
+
+        if (mode === 'transient') {
+          await expect(
+            reconciler.reconcileExternalEgress(server, { isCurrent: () => true })
+          ).rejects.toThrow(/Fail-static proof failed/)
+          expect(mockApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith(
+            expect.objectContaining({ name: written.metadata!.name })
+          )
+          expect(
+            JSON.stringify(mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls)
+          ).toContain('ExternalEgressReconcileFailed')
+        } else {
+          await reconciler.reconcileExternalEgress(server, { isCurrent: () => true })
+          const replacement = mockApi.replaceNamespacedNetworkPolicy.mock.calls.at(-1)?.[0]
+            ?.body as k8s.V1NetworkPolicy
+          expect(replacement).toBeDefined()
+        }
+        expect(JSON.stringify(mockApi.replaceNamespacedNetworkPolicy.mock.calls)).not.toContain(
+          '8.8.8.8'
+        )
+      }
+    )
+
     it('WRITES on resync when the persisted window is AGING even though the IP set is unchanged (issue #299 M1 renewalDue wiring)', async () => {
       const server: McpServerCRD = {
         name: 'renew-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'renew:latest',
           transport: { type: 'streamableHttp', url: 'http://renew:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -2044,12 +2317,68 @@ describe('NetworkPolicyReconciler', () => {
       expect(wrote).toBeGreaterThan(0)
     })
 
+    it('WRITES through create-409 when renewalDue so the inner no-op gate cannot veto M1', async () => {
+      const server: McpServerCRD = {
+        name: 'renew-409-mcp',
+        namespace: 'mcp-server',
+        spec: {
+          image: 'renew:latest',
+          transport: { type: 'streamableHttp', url: 'http://renew:3000', port: 3000 },
+          egressBindings: [{ dns: 'api.example.com', port: 443 }],
+        },
+      }
+      await reconciler.reconcileExternalEgress(server, { isCurrent: () => true })
+      const written = (
+        mockApi.createNamespacedNetworkPolicy.mock.calls[0][0] as { body: k8s.V1NetworkPolicy }
+      ).body
+
+      const annotations = { ...(written.metadata?.annotations ?? {}) }
+      const state = JSON.parse(annotations['clerum.io/egress-fqdn-state']) as Array<{
+        expiresAt: number
+      }>
+      for (const e of state) e.expiresAt = Date.now() + 1000
+      annotations['clerum.io/egress-fqdn-state'] = JSON.stringify(state)
+
+      mockApi.listNamespacedNetworkPolicy.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: written.metadata?.name,
+              labels: written.metadata?.labels,
+              annotations,
+            },
+            spec: written.spec,
+          },
+        ],
+      })
+      mockApi.createNamespacedNetworkPolicy.mockRejectedValue(
+        Object.assign(new Error('already exists'), { code: 409 })
+      )
+      mockApi.readNamespacedNetworkPolicy.mockResolvedValue({
+        apiVersion: 'networking.k8s.io/v1',
+        kind: 'NetworkPolicy',
+        metadata: {
+          name: written.metadata?.name,
+          namespace: written.metadata?.namespace,
+          labels: written.metadata?.labels,
+          annotations,
+          resourceVersion: '9',
+        },
+        spec: written.spec,
+      })
+      mockApi.createNamespacedNetworkPolicy.mockClear()
+      mockApi.replaceNamespacedNetworkPolicy.mockClear()
+
+      await reconciler.reconcileExternalEgress(server, { isCurrent: () => true })
+      expect(mockApi.readNamespacedNetworkPolicy).toHaveBeenCalled()
+      expect(mockApi.replaceNamespacedNetworkPolicy).toHaveBeenCalled()
+    })
+
     it('DROPS a blocked/private IP rehydrated from a tampered annotation (issue #299 M3 defense-in-depth)', async () => {
       const server: McpServerCRD = {
         name: 'tamper-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'tamper:latest',
           transport: { type: 'streamableHttp', url: 'http://tamper:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -2127,7 +2456,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'ttl-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'ttl:latest',
           transport: { type: 'streamableHttp', url: 'http://ttl:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -2145,7 +2473,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'rot-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'rot:latest',
           transport: { type: 'streamableHttp', url: 'http://rot:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -2182,7 +2509,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'cidr-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'cidr:latest',
           transport: { type: 'streamableHttp', url: 'http://cidr:3000', port: 3000 },
           egressBindings: [{ cidr: '93.184.216.0/24', port: 443 }],
@@ -2213,7 +2539,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'keyorder-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'keyorder:latest',
           transport: { type: 'streamableHttp', url: 'http://keyorder:3000', port: 3000 },
           egressBindings: [{ cidr: '93.184.216.0/24', port: 443 }],
@@ -2246,7 +2571,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'drift-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'drift:latest',
           transport: { type: 'streamableHttp', url: 'http://drift:3000', port: 3000 },
           egressBindings: [{ cidr: '93.184.216.0/24', port: 443 }],
@@ -2285,7 +2609,6 @@ describe('NetworkPolicyReconciler', () => {
           name: 'private-mcp',
           namespace: 'mcp-server',
           spec: {
-            contextRef: 'dev',
             image: 'private:latest',
             transport: { type: 'streamableHttp', url: 'http://private:3000', port: 3000 },
             egressBindings: [{ cidr, port: 443 }],
@@ -2306,7 +2629,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'mixed-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'mixed:latest',
           transport: { type: 'streamableHttp', url: 'http://mixed:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -2341,7 +2663,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'internal-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'internal:latest',
           transport: { type: 'streamableHttp', url: 'http://internal:3000', port: 3000 },
           egressBindings: [{ dns: 'kubernetes.default.svc', port: 443 }],
@@ -2362,7 +2683,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'private-dns-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'private-dns:latest',
           transport: { type: 'streamableHttp', url: 'http://private-dns:3000', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -2379,7 +2699,16 @@ describe('NetworkPolicyReconciler', () => {
     it('deletes only orphaned external egress policies after applying the desired set', async () => {
       mockApi.listNamespacedNetworkPolicy.mockResolvedValue({
         items: [
-          { metadata: { name: 'ext-egress-openai-mcp-api.openai.com-443' } },
+          {
+            metadata: {
+              name: 'ext-egress-openai-mcp-api.openai.com-443',
+              labels: {
+                [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+                [POLICY_TYPE_LABEL]: 'external-egress',
+                [MCPSERVER_LABEL]: 'openai-mcp',
+              },
+            },
+          },
           { metadata: { name: 'ext-egress-openai-mcp-old-example-com-443' } },
         ],
       })
@@ -2388,7 +2717,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -2409,7 +2737,16 @@ describe('NetworkPolicyReconciler', () => {
     it('fails closed when an orphaned external egress policy cannot be deleted', async () => {
       mockApi.listNamespacedNetworkPolicy.mockResolvedValue({
         items: [
-          { metadata: { name: 'ext-egress-openai-mcp-api.openai.com-443' } },
+          {
+            metadata: {
+              name: 'ext-egress-openai-mcp-api.openai.com-443',
+              labels: {
+                [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+                [POLICY_TYPE_LABEL]: 'external-egress',
+                [MCPSERVER_LABEL]: 'openai-mcp',
+              },
+            },
+          },
           { metadata: { name: 'ext-egress-openai-mcp-old-example-com-443' } },
         ],
       })
@@ -2419,7 +2756,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -2432,10 +2768,27 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('deletes stale policies and fails when DNS resolution for that binding fails', async () => {
-      vi.mocked(dns.resolve4).mockRejectedValueOnce(new Error('dns timeout'))
+      // Issue #513: this used to inject a codeless `new Error('dns timeout')` and
+      // expect the prune-and-delete path. That expectation encoded the defect —
+      // classifyDnsError defaults an unknown code to 'permanent', so a codeless
+      // error (a programming fault as easily as a resolver one) pruned the window
+      // and deleted the policy. A codeless error is now rethrown, so this test
+      // injects a real no-records answer: the permanent branch it means to cover.
+      vi.mocked(dns.resolve4).mockRejectedValueOnce(
+        Object.assign(new Error('queryA ENOTFOUND api.openai.com'), { code: 'ENOTFOUND' })
+      )
       mockApi.listNamespacedNetworkPolicy.mockResolvedValue({
         items: [
-          { metadata: { name: 'ext-egress-openai-mcp-api.openai.com-443' } },
+          {
+            metadata: {
+              name: 'ext-egress-openai-mcp-api.openai.com-443',
+              labels: {
+                [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+                [POLICY_TYPE_LABEL]: 'external-egress',
+                [MCPSERVER_LABEL]: 'openai-mcp',
+              },
+            },
+          },
           { metadata: { name: 'ext-egress-openai-mcp-old-example-com-443' } },
         ],
       })
@@ -2444,7 +2797,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', url: 'http://openai:3000', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -2453,7 +2805,7 @@ describe('NetworkPolicyReconciler', () => {
 
       await expect(
         reconciler.reconcileExternalEgress(server, { isCurrent: () => true })
-      ).rejects.toThrow(/dns timeout/)
+      ).rejects.toThrow(/ENOTFOUND/)
 
       expect(mockApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(2)
       expect(mockApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith(
@@ -2491,7 +2843,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'broken-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'broken:latest',
           transport: { type: 'streamableHttp', url: 'http://broken:3000', port: 3000 },
           egressBindings: [{ port: 443 }],
@@ -2512,7 +2863,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'stuck-dns-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'stuck-dns:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -2533,7 +2883,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'basic-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'basic:latest',
           transport: { type: 'streamableHttp', url: 'http://basic:3000', port: 3000 },
         },
@@ -2656,7 +3005,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'openai-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'openai:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -2866,11 +3214,12 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('repairs one-marker live widened policies in every lane before certification', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const server: McpServerCRD = {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'live-context',
           image: 'live:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ cidr: '8.8.8.8/32', port: 443 }],
@@ -3599,7 +3948,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'live:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [],
@@ -3681,18 +4029,22 @@ describe('NetworkPolicyReconciler', () => {
       expect(error).toBeInstanceOf(AggregateError)
       expect((error as AggregateError).errors).toEqual([additiveFailure])
       expect(ordering).toEqual(['certify', 'context:aaa-poisoned', 'context:bbb-healthy'])
-      expect(errorLog).toHaveBeenCalledWith(
-        '[NetPol] Additive Context reconciliation failed for "aaa-poisoned":',
-        additiveFailure
+      expect(errorLog.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          contextId: 'aaa-poisoned',
+          err: expect.objectContaining({ name: 'Error', message: additiveFailure.message }),
+        })
       )
     })
 
     it('replaces same-name Context allow policies in every lane before certification', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const oldServer: McpServerCRD = {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'live:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -3766,11 +4118,12 @@ describe('NetworkPolicyReconciler', () => {
     ])(
       'refuses a same-name %s safety replacement owned by another server',
       async (_lane, targetNamespace) => {
+        // Create the original owned policies before replacing the listed owner.
+        mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
         const oldServer: McpServerCRD = {
           name: 'live-server',
           namespace: 'mcp-server',
           spec: {
-            contextRef: 'default',
             image: 'live:latest',
             transport: { type: 'streamableHttp', port: 3000 },
           },
@@ -3827,19 +4180,20 @@ describe('NetworkPolicyReconciler', () => {
           })
         ).rejects.toThrow(/ownership/i)
 
-        expect(mockApi.replaceNamespacedNetworkPolicy).not.toHaveBeenCalledWith(
-          expect.objectContaining({ namespace: targetNamespace })
-        )
+        expect(
+          mockApi.replaceNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+        ).not.toContainEqual(expect.objectContaining({ namespace: targetNamespace }))
         expect(onAuthoritativeRevocationComplete).not.toHaveBeenCalled()
       }
     )
 
     it('fails the safety pass without certifying when a same-name Context replacement fails', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const oldServer: McpServerCRD = {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'live:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -3900,11 +4254,12 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('retains authoritative same-name policies when only API object key order differs', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const server: McpServerCRD = {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'live:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -3956,7 +4311,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'live:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443, protocol: 'TCP' }],
@@ -4016,7 +4370,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'live-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'live:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443, protocol: 'TCP' }],
@@ -4082,7 +4435,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'renamed-dns-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'dns:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'old.example.com', port: 443 }],
@@ -4148,7 +4500,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'mixed-drift-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'mixed:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [
@@ -4214,7 +4565,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'recreated-dns-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'dns:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -4285,7 +4635,6 @@ describe('NetworkPolicyReconciler', () => {
           name: 'fresh-read-server',
           namespace: 'mcp-server',
           spec: {
-            contextRef: 'default',
             image: 'fresh:test',
             transport: { type: 'streamableHttp', port: 3000 },
             egressBindings: [{ cidr: '8.8.8.8/32', port: 443, protocol: 'TCP' }],
@@ -4339,7 +4688,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'fresh-success-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'fresh:test',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ cidr: '8.8.8.8/32', port: 443, protocol: 'TCP' }],
@@ -4407,7 +4755,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'stable-dns-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'stable:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443, protocol: 'TCP' }],
@@ -4460,7 +4807,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'undeletable-dns-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'stable:latest',
           transport: { type: 'streamableHttp', port: 3000 },
           egressBindings: [{ dns: 'api.example.com', port: 443, protocol: 'TCP' }],
@@ -4596,7 +4942,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'anchor-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'anchor:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -4630,7 +4975,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'late-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: 'late:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -4652,7 +4996,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'default-window-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default-window',
           image: 'default-window:latest',
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -4757,7 +5100,9 @@ describe('NetworkPolicyReconciler', () => {
         ],
       })
 
-      await fullPass
+      await expect(fullPass).rejects.toThrow(
+        'One or more additive Context NetworkPolicy reconciliations failed'
+      )
       expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalled()
       expect(onAuthoritativeRevocationComplete).not.toHaveBeenCalled()
     })
@@ -4772,7 +5117,6 @@ describe('NetworkPolicyReconciler', () => {
         name,
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'default',
           image: `${name}:latest`,
           transport: { type: 'streamableHttp', port: 3000 },
         },
@@ -4827,11 +5171,12 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('leaves startup external egress creation to its dedicated coordinator', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       const server: McpServerCRD = {
         name: 'airtable-mcp',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'dev',
           image: 'airtable:latest',
           transport: { type: 'streamableHttp', url: 'http://airtable:3000', port: 3000 },
           egressBindings: [{ dns: 'api.airtable.com', port: 443 }],
@@ -4851,6 +5196,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('deletes orphaned external egress policies for servers no longer present', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       mockApi.listNamespacedNetworkPolicy.mockImplementation(
         async ({ labelSelector }: { labelSelector?: string }) => {
           if (labelSelector?.includes('context-allow')) return { items: [] }
@@ -4882,6 +5229,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('fails closed by deleting HCC-managed policies with missing owner labels', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       mockApi.listNamespacedNetworkPolicy.mockImplementation(
         async ({ namespace, labelSelector }: { namespace?: string; labelSelector?: string }) => {
           const managedLabels = { 'clerum.io/managed-by': 'host-context-controller' }
@@ -4961,6 +5310,8 @@ describe('NetworkPolicyReconciler', () => {
     })
 
     it('skips external egress orphan cleanup when startup server discovery is incomplete', async () => {
+      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
+      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
       mockApi.listNamespacedNetworkPolicy.mockImplementation(
         async ({ labelSelector }: { labelSelector?: string }) => {
           if (labelSelector?.includes('context-allow')) return { items: [] }
@@ -4983,10 +5334,14 @@ describe('NetworkPolicyReconciler', () => {
 
       await reconciler.fullReconcile([], [], { serverInventoryComplete: false })
 
-      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith({
-        name: 'ext-egress-old-server-api-example-com-443',
-        namespace: 'mcp-server',
-      })
+      expect(
+        mockApi.deleteNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+      ).not.toContainEqual(
+        expect.objectContaining({
+          name: 'ext-egress-old-server-api-example-com-443',
+          namespace: 'mcp-server',
+        })
+      )
     })
 
     it('finishes desired Context reconciliation but stops Context and rpc-proxy orphan cleanup when authority is lost after inventory listing', async () => {
@@ -5030,11 +5385,17 @@ describe('NetworkPolicyReconciler', () => {
         isCurrent: expect.any(Function),
       })
       expect(contextInventoryAuthoritative).toHaveBeenCalled()
-      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith({
-        name: 'ctx-deleted-context-old-server',
-        namespace: 'mcp-server',
-      })
-      expect(mockApi.listNamespacedNetworkPolicy).not.toHaveBeenCalledWith(
+      expect(
+        mockApi.deleteNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+      ).not.toContainEqual(
+        expect.objectContaining({
+          name: 'ctx-deleted-context-old-server',
+          namespace: 'mcp-server',
+        })
+      )
+      expect(
+        mockApi.listNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+      ).not.toContainEqual(
         expect.objectContaining({
           namespace: 'rpc-proxy',
           labelSelector: expect.stringContaining('policy-type=rpc-proxy-egress'),
@@ -5047,7 +5408,6 @@ describe('NetworkPolicyReconciler', () => {
         name: 'current-server',
         namespace: 'mcp-server',
         spec: {
-          contextRef: 'current',
           image: 'current:latest',
           transport: { type: 'streamableHttp', url: 'http://current:3000', port: 3000 },
         },
@@ -5083,10 +5443,14 @@ describe('NetworkPolicyReconciler', () => {
       })
 
       expect(serverInventoryAuthoritative).toHaveBeenCalled()
-      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith({
-        name: 'ext-egress-deleted-server-api-example-com-443',
-        namespace: 'mcp-server',
-      })
+      expect(
+        mockApi.deleteNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+      ).not.toContainEqual(
+        expect.objectContaining({
+          name: 'ext-egress-deleted-server-api-example-com-443',
+          namespace: 'mcp-server',
+        })
+      )
     })
 
     it('does not delete any Context policy lane when a same-contextId CRD exists before its watch event arrives', async () => {
@@ -5559,7 +5923,7 @@ describe('NetworkPolicyReconciler', () => {
           serverInventoryAuthoritative: () => true,
           onAuthoritativeRevocationComplete,
         })
-      ).rejects.toThrow(/Desired NetworkPolicy inventory changed/)
+      ).rejects.toThrow(DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE)
 
       expect(onAuthoritativeRevocationComplete).not.toHaveBeenCalled()
     })
@@ -5589,7 +5953,6 @@ describe('NetworkPolicyReconciler', () => {
       name: 'renamed-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'renamed:latest',
         transport: { type: 'streamableHttp', port: 3000 },
         egressBindings: [{ cidr: '104.18.0.0/16', port: 443 }],
@@ -5616,6 +5979,29 @@ describe('NetworkPolicyReconciler', () => {
         }
       ).reconcileExternalEgressSafety(server, [stalePredecessor], () => true)
     }
+
+    it('BYPASS-NP-1: equivalent HCC-owned recorded policy skips replace', async () => {
+      const binding = server.spec.egressBindings![0]
+      const desired = (
+        reconciler as unknown as {
+          buildExactHostEgressPolicy: (
+            server: McpServerCRD,
+            name: string,
+            binding: { cidr?: string; port?: number; protocol?: string },
+            cidrs: string[]
+          ) => k8s.V1NetworkPolicy
+        }
+      ).buildExactHostEgressPolicy(server, desiredName, binding, ['104.18.0.0/16'])
+      mockApi.createNamespacedNetworkPolicy.mockRejectedValue(
+        Object.assign(new Error('already exists'), { code: 409 })
+      )
+      mockApi.readNamespacedNetworkPolicy.mockResolvedValue(asApiserverNetworkPolicy(desired))
+
+      expect(await reconcileExternalEgressSafety()).toBe(true)
+      expect(mockApi.createNamespacedNetworkPolicy).toHaveBeenCalled()
+      expect(mockApi.readNamespacedNetworkPolicy).toHaveBeenCalled()
+      expect(mockApi.replaceNamespacedNetworkPolicy).not.toHaveBeenCalled()
+    })
 
     it('converges an HCC-owned same-name policy instead of aborting the pass', async () => {
       mockApi.createNamespacedNetworkPolicy.mockRejectedValueOnce(
@@ -5729,6 +6115,598 @@ describe('NetworkPolicyReconciler', () => {
         expect.any(Number)
       )
       expect(networkPolicySafetyPassDurationSeconds.observe).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('defaults-only write set vs typed sweep (#488)', () => {
+    const CONTEXT_LABEL = 'clerum.io/context'
+    const TYPED_SWEEP_TYPES = new Set(['context-allow', 'rpc-proxy-egress', 'external-egress'])
+
+    function policyMatchesLabelSelector(
+      policy: k8s.V1NetworkPolicy,
+      selector: string | undefined
+    ): boolean {
+      if (!selector) return true
+      const labels = policy.metadata?.labels ?? {}
+      return selector.split(',').every(clause => {
+        const trimmed = clause.trim()
+        const eq = trimmed.indexOf('=')
+        if (eq < 0) return false
+        return labels[trimmed.slice(0, eq)] === trimmed.slice(eq + 1)
+      })
+    }
+
+    it('ensureDefaultPolicies writes a {name, policy-type} set the typed sweep does not list or delete', async () => {
+      const store = new Map<string, k8s.V1NetworkPolicy>()
+      const deleted: string[] = []
+
+      mockApi.createNamespacedNetworkPolicy.mockImplementation(
+        async (args: { namespace: string; body: k8s.V1NetworkPolicy }) => {
+          const name = args.body.metadata?.name
+          if (!name) throw new Error('create is missing metadata.name')
+          const key = `${args.namespace}/${name}`
+          const stored: k8s.V1NetworkPolicy = {
+            ...args.body,
+            metadata: {
+              ...args.body.metadata,
+              name,
+              namespace: args.namespace,
+              uid: key,
+              resourceVersion: '1',
+            },
+          }
+          store.set(key, stored)
+          return stored
+        }
+      )
+      mockApi.readNamespacedNetworkPolicy.mockImplementation(
+        async (args: { name: string; namespace: string }) => {
+          const existing = store.get(`${args.namespace}/${args.name}`)
+          if (!existing) {
+            throw Object.assign(new Error('not found'), { code: 404 })
+          }
+          return existing
+        }
+      )
+      mockApi.listNamespacedNetworkPolicy.mockImplementation(
+        async (args: { namespace: string; labelSelector?: string }) => ({
+          items: [...store.values()].filter(
+            policy =>
+              policy.metadata?.namespace === args.namespace &&
+              policyMatchesLabelSelector(policy, args.labelSelector)
+          ),
+        })
+      )
+      mockApi.deleteNamespacedNetworkPolicy.mockImplementation(
+        async (args: { name: string; namespace: string }) => {
+          const key = `${args.namespace}/${args.name}`
+          deleted.push(key)
+          store.delete(key)
+          return {}
+        }
+      )
+      mockCustomApi.listNamespacedCustomObject.mockResolvedValue({ items: [] })
+
+      await reconciler.ensureDefaultPolicies()
+      expect(store.size).toBeGreaterThan(0)
+      const written = [...store.values()].map(policy => ({
+        key: `${policy.metadata?.namespace}/${policy.metadata?.name}`,
+        name: policy.metadata?.name ?? '',
+        type: policy.metadata?.labels?.[POLICY_TYPE_LABEL] ?? '',
+      }))
+      expect(written.every(item => !TYPED_SWEEP_TYPES.has(item.type))).toBe(true)
+      expect(new Set(written.map(item => item.type))).toEqual(
+        new Set(['allow-api', 'default-deny', 'infrastructure'])
+      )
+
+      const orphanKey = `${config.namespace}/ctx-gone-allow`
+      store.set(orphanKey, {
+        apiVersion: 'networking.k8s.io/v1',
+        kind: 'NetworkPolicy',
+        metadata: {
+          name: 'ctx-gone-allow',
+          namespace: config.namespace,
+          uid: orphanKey,
+          resourceVersion: '1',
+          labels: {
+            [MANAGED_BY_LABEL]: MANAGED_BY_VALUE,
+            [POLICY_TYPE_LABEL]: 'context-allow',
+            [CONTEXT_LABEL]: 'ctx-gone',
+            [MCPSERVER_LABEL]: 'srv-gone',
+          },
+        },
+        spec: { podSelector: {}, policyTypes: ['Ingress'] },
+      })
+
+      await reconciler.fullReconcile([], [], { ensureDefaults: false })
+
+      expect(deleted).toContain(orphanKey)
+      expect(deleted.filter(key => written.some(item => item.key === key))).toEqual([])
+      for (const item of written) {
+        expect(store.has(item.key)).toBe(true)
+      }
+      expect(store.has(orphanKey)).toBe(false)
+    })
+  })
+  describe('published runtime policy lifecycle (#604)', () => {
+    function lifecycle() {
+      config.netPolOrphanDeleteCapPercent = 100
+      const store = new Map<string, k8s.V1NetworkPolicy>()
+      const events: string[] = []
+      let revision = 0
+      const missing = () => Object.assign(new Error('not found'), { code: 404 })
+      const save = (namespace: string, body: k8s.V1NetworkPolicy) => {
+        const key = `${namespace}/${body.metadata!.name}`
+        const previous = store.get(key)
+        const result = structuredClone({
+          ...body,
+          metadata: {
+            ...body.metadata,
+            namespace,
+            uid: previous?.metadata?.uid ?? `${key}-${++revision}`,
+            resourceVersion: String(++revision),
+          },
+        })
+        store.set(key, result)
+        return result
+      }
+      mockApi.createNamespacedNetworkPolicy.mockImplementation(async ({ namespace, body }) => {
+        const key = `${namespace}/${body.metadata.name}`
+        if (store.has(key)) throw Object.assign(new Error('exists'), { code: 409 })
+        events.push(`create:${key}`)
+        return save(namespace, body)
+      })
+      mockApi.replaceNamespacedNetworkPolicy.mockImplementation(async ({ namespace, body }) =>
+        save(namespace, body)
+      )
+      mockApi.readNamespacedNetworkPolicy.mockImplementation(async ({ namespace, name }) => {
+        const found = store.get(`${namespace}/${name}`)
+        if (!found) throw missing()
+        return structuredClone(found)
+      })
+      mockApi.listNamespacedNetworkPolicy.mockImplementation(
+        async ({ namespace, labelSelector }) => ({
+          items: [...store.values()]
+            .filter(
+              policy =>
+                policy.metadata?.namespace === namespace &&
+                (!labelSelector ||
+                  labelSelector.split(',').every((clause: string) => {
+                    const [key, value] = clause.split('=')
+                    return policy.metadata?.labels?.[key] === value
+                  }))
+            )
+            .map(policy => structuredClone(policy)),
+        })
+      )
+      mockApi.deleteNamespacedNetworkPolicy.mockImplementation(
+        async ({ namespace, name, body }) => {
+          const key = `${namespace}/${name}`
+          const found = store.get(key)
+          if (!found) throw missing()
+          expect(body?.preconditions).toEqual({
+            uid: found.metadata!.uid,
+            resourceVersion: found.metadata!.resourceVersion,
+          })
+          events.push(`delete:${key}`)
+          store.delete(key)
+          return {}
+        }
+      )
+      const initial: McpServerCRD = {
+        name: 'lifecycle',
+        namespace: 'mcp-server',
+        uid: 'server-lifecycle',
+        generation: 1,
+        spec: {
+          image: 'fixture:v1',
+          envSecret: { name: 'fixture-env', keys: [{ secretKey: 'required', envVar: 'VALUE' }] },
+          transport: { type: 'streamableHttp', port: 3000 },
+          egressBindings: [{ cidr: '1.2.3.4/32', port: 443 }],
+        },
+      }
+      const cache = new Map([[initial.name, initial]])
+      mockCustomApi.getNamespacedCustomObject.mockImplementation(async ({ name }) => {
+        const server = cache.get(name)
+        if (!server) throw missing()
+        return {
+          metadata: {
+            name,
+            namespace: server.namespace,
+            uid: server.uid,
+            generation: server.generation,
+            resourceVersion: '1',
+          },
+          spec: server.spec,
+          status: server.status,
+        }
+      })
+      mockCustomApi.getNamespacedCustomObjectStatus.mockImplementation(
+        mockCustomApi.getNamespacedCustomObject.getMockImplementation()!
+      )
+      const rec = makeReconciler(mockApi, cache, mockCustomApi)
+      // Use the stateful API directly: the general fixture caches LIST snapshots,
+      // which would mask a deleted resource during this lifecycle reproduction.
+      ;(rec as any).networkingApi = mockApi
+      const context: ContextCRD = {
+        name: 'ctx',
+        namespace: 'mcp-server',
+        spec: { contextId: 'ctx', mcpServers: [initial.name] },
+      }
+      const run = async () => {
+        const server = cache.get(initial.name)!
+        await rec.fullReconcile([context], [server], {
+          ensureDefaults: false,
+          resolveCurrentServer: name => cache.get(name),
+        })
+        await rec.reconcileExternalEgress(server, {
+          isCurrent: () => cache.get(server.name) === server,
+        })
+      }
+      return { rec, initial, cache, context, store, events, run }
+    }
+
+    it.each(['Disabled', 'SecretNotFound', 'SecretMissingKey', 'SecretAccessDenied'])(
+      'revokes once and restores all four families after %s',
+      async reason => {
+        const f = lifecycle()
+        await f.run()
+        expect(f.store.size).toBe(4)
+        const policyKeys = [...f.store.keys()].sort()
+        const failed = structuredClone(f.initial)
+        if (reason === 'Disabled') failed.spec.enabled = false
+        else failed.status = { conditions: [{ type: 'SecretResolved', status: 'False', reason }] }
+        f.cache.set(failed.name, failed)
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+        await f.run()
+        expect(f.store.size).toBe(0)
+        const statusPatch = mockCustomApi.patchNamespacedCustomObjectStatus.mock.lastCall?.[0]
+        expect(statusPatch).toMatchObject({ name: failed.name, namespace: failed.namespace })
+        const conditionPatch = statusPatch?.body.find(
+          (operation: { path: string }) =>
+            operation.path === '/status' || operation.path === '/status/conditions'
+        )
+        const publishedConditions =
+          conditionPatch?.path === '/status'
+            ? conditionPatch.value.conditions
+            : conditionPatch?.value
+        expect(publishedConditions).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: 'ExternalEgressReady',
+              status: 'False',
+              reason: 'RuntimeNotDesired',
+            }),
+          ])
+        )
+        expect(f.events.filter(event => event.startsWith('delete:'))).toHaveLength(4)
+        const settled = f.events.length
+        for (let cycle = 0; cycle < 3; cycle++) await f.run()
+        expect(f.events).toHaveLength(settled)
+        f.cache.set(f.initial.name, structuredClone(f.initial))
+        await f.run()
+        expect([...f.store.keys()].sort()).toEqual(policyKeys)
+        expect(f.events.filter(event => event.startsWith('create:'))).toHaveLength(8)
+      }
+    )
+
+    it.each(['SecretNotFound', 'SecretMissingKey', 'SecretAccessDenied', 'ReadError'])(
+      'keeps WRC policies stable for %s but honors disable',
+      async reason => {
+        const f = lifecycle()
+        const server = structuredClone(f.initial)
+        server.spec.managed = false
+        f.cache.set(server.name, server)
+        await f.run()
+        expect(f.store.size).toBe(4)
+        f.cache.set(server.name, {
+          ...server,
+          status: { conditions: [{ type: 'SecretResolved', status: 'False', reason }] },
+        })
+        for (let cycle = 0; cycle < 3; cycle++) await f.run()
+        expect(f.store.size).toBe(4)
+        expect(f.events.filter(event => event.startsWith('delete:'))).toHaveLength(0)
+        f.cache.set(server.name, { ...server, spec: { ...server.spec, enabled: false } })
+        await f.run()
+        expect(f.store.size).toBe(0)
+      }
+    )
+
+    it('runs the real runtime owner between policy passes without recreating a revoked allow', async () => {
+      const f = lifecycle()
+      await f.run()
+      expect(f.store.size).toBe(4)
+      const apps = createMockAppsApi()
+      const core = createMockCoreApi()
+      core.readNamespacedSecret.mockRejectedValue(
+        Object.assign(new Error('missing fixture'), { code: 404 })
+      )
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(async ({ body }) => {
+        const patch = body.find(
+          (item: { path: string }) => item.path === '/status/conditions' || item.path === '/status'
+        )
+        if (patch)
+          f.cache.set(f.initial.name, {
+            ...f.cache.get(f.initial.name)!,
+            status: { conditions: patch.path === '/status' ? patch.value.conditions : patch.value },
+          })
+        return {}
+      })
+      const runtimeConfig = new k8s.KubeConfig()
+      vi.spyOn(runtimeConfig, 'makeApiClient').mockReturnValue(mockApi)
+      const runtime = new McpServerReconciler(runtimeConfig, {
+        assumeInventoryAuthorityWhenUnconfigured: true,
+        appsApi: asAppsApi(apps),
+        coreApi: asCoreApi(core),
+        customApi: asCustomApi(mockCustomApi as any),
+      })
+      await runtime.reconcile(f.initial)
+      expect(apps.deleteNamespacedDeployment).toHaveBeenCalledWith({
+        name: f.initial.name,
+        namespace: f.initial.namespace,
+      })
+      expect(f.cache.get(f.initial.name)?.status?.conditions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'SecretResolved',
+            status: 'False',
+            reason: 'SecretNotFound',
+          }),
+        ])
+      )
+      expect(f.store.size).toBe(4) // Runtime owner has not deleted policies.
+      await f.run()
+      expect(f.store.size).toBe(0)
+      const stationary = [...f.events]
+      for (let cycle = 0; cycle < 3; cycle++) {
+        await runtime.reconcile(f.cache.get(f.initial.name)!)
+        await f.run()
+      }
+      expect(f.events).toEqual(stationary)
+    })
+
+    it('never deletes another owner policy selecting the same disabled server', async () => {
+      const f = lifecycle()
+      await f.run()
+      const ownedElsewhere: k8s.V1NetworkPolicy = {
+        metadata: {
+          name: 'recipe-owned-lifecycle',
+          namespace: 'mcp-server',
+          uid: 'wrc-policy',
+          resourceVersion: '1',
+          labels: { [MANAGED_BY_LABEL]: 'workflow-recipes', 'clerum.io/recipe': 'fixture-recipe' },
+        },
+        spec: {
+          podSelector: { matchLabels: { [MCPSERVER_LABEL]: f.initial.name } },
+          policyTypes: ['Ingress'],
+        },
+      }
+      f.store.set('mcp-server/recipe-owned-lifecycle', ownedElsewhere)
+      f.cache.set(f.initial.name, { ...f.initial, spec: { ...f.initial.spec, enabled: false } })
+      await f.run()
+      expect([...f.store.values()]).toEqual([ownedElsewhere])
+      expect(f.events.filter(event => event.startsWith('delete:'))).toHaveLength(4)
+    })
+
+    it('retries an external status publication failure without deleting healthy policies', async () => {
+      const f = lifecycle()
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockRejectedValueOnce(
+        Object.assign(new Error('temporary status failure'), { code: 503 })
+      )
+      await expect(f.run()).rejects.toThrow('temporary status failure')
+      expect(f.store.size).toBe(4)
+      await f.run()
+      expect(f.store.size).toBe(4)
+      expect(f.events.filter(event => event.startsWith('delete:'))).toHaveLength(0)
+    })
+
+    it('retires an in-flight Context effect when only the runtime verdict changes', async () => {
+      const f = lifecycle()
+      const entered = deferred()
+      const release = deferred()
+      const create = mockApi.createNamespacedNetworkPolicy.getMockImplementation()!
+      mockApi.createNamespacedNetworkPolicy.mockImplementationOnce(async args => {
+        entered.resolve()
+        await release.promise
+        return create(args)
+      })
+      const running = f.rec.reconcileContext(f.context, { isCurrent: () => true })
+      await entered.promise
+      f.cache.set(f.initial.name, {
+        ...f.initial,
+        status: {
+          conditions: [{ type: 'SecretResolved', status: 'False', reason: 'SecretNotFound' }],
+        },
+      })
+      release.resolve()
+      expect(await running).toBe(false)
+      expect(mockApi.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(1)
+      await f.run()
+      expect(f.store.size).toBe(0)
+    })
+
+    it('retires revocation when recovery arrives before delete admission', async () => {
+      const f = lifecycle()
+      await f.run()
+      expect(f.store.size).toBe(4)
+      f.cache.set(f.initial.name, {
+        ...f.initial,
+        status: {
+          conditions: [{ type: 'SecretResolved', status: 'False', reason: 'SecretNotFound' }],
+        },
+      })
+      const entered = deferred()
+      const release = deferred()
+      const list = mockApi.listNamespacedNetworkPolicy.getMockImplementation()!
+      mockApi.listNamespacedNetworkPolicy.mockImplementationOnce(async args => {
+        entered.resolve()
+        await release.promise
+        return list(args)
+      })
+      const pending = f.rec.reconcileContext(f.context, { isCurrent: () => true })
+      await entered.promise
+      f.cache.set(f.initial.name, structuredClone(f.initial))
+      release.resolve()
+      expect(await pending).toBe(false)
+      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalled()
+      expect(f.store.size).toBe(4)
+      await f.run()
+      expect(f.store.size).toBe(4)
+    })
+
+    it('preserves HCC allows on a transient ReadError', async () => {
+      const f = lifecycle()
+      await f.run()
+      expect(f.store.size).toBe(4)
+      f.cache.set(f.initial.name, {
+        ...f.initial,
+        status: { conditions: [{ type: 'SecretResolved', status: 'False', reason: 'ReadError' }] },
+      })
+      await f.run()
+      expect(f.store.size).toBe(4)
+      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalled()
+    })
+
+    it('preserves WRC allows when HCC rejects an absent optional mapping', async () => {
+      const f = lifecycle()
+      const reference = {
+        name: 'fixture-env',
+        keys: [{ secretKey: 'optional', envVar: 'OPTIONAL_VALUE', optional: true }],
+      }
+      const server = {
+        ...f.initial,
+        spec: { ...f.initial.spec, managed: false, envSecret: reference },
+      }
+      f.cache.set(server.name, server)
+      await f.run()
+      expect(f.store.size).toBe(4)
+      const apps = createMockAppsApi()
+      const core = createMockCoreApi()
+      core.readNamespacedSecret.mockResolvedValue({ data: {} })
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(async ({ body }) => {
+        const patch = body.find(
+          (item: { path: string }) => item.path === '/status/conditions' || item.path === '/status'
+        )
+        if (patch)
+          f.cache.set(server.name, {
+            ...f.cache.get(server.name)!,
+            status: { conditions: patch.path === '/status' ? patch.value.conditions : patch.value },
+          })
+        return {}
+      })
+      const runtime = new McpServerReconciler({} as k8s.KubeConfig, {
+        assumeInventoryAuthorityWhenUnconfigured: true,
+        appsApi: asAppsApi(apps),
+        coreApi: asCoreApi(core),
+        customApi: asCustomApi(mockCustomApi as any),
+      })
+      await runtime.reconcile(server)
+      expect(f.cache.get(server.name)?.status?.conditions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'SecretResolved',
+            status: 'False',
+            reason: 'SecretMissingKey',
+          }),
+        ])
+      )
+      expect(runtime.getStatus(server.name)).toMatchObject({ deployed: true, ready: false })
+      expect(apps.deleteNamespacedDeployment).not.toHaveBeenCalled()
+      expect(core.deleteNamespacedService).not.toHaveBeenCalled()
+      await f.run()
+      expect(f.store.size).toBe(4)
+      expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { limit: 'absolute', cap: 1, percent: 100, lane: 'external-egress' },
+      { limit: 'percentage', cap: 10, percent: 30, lane: 'external-egress' },
+      { limit: 'absolute', cap: 1, percent: 100, lane: 'context-allow' },
+      { limit: 'percentage', cap: 10, percent: 30, lane: 'context-allow' },
+    ])(
+      'excludes present ineligible owners from the $limit cap in $lane',
+      async ({ cap, percent, lane }) => {
+        const f = lifecycle()
+        await f.run()
+        expect(f.store.size).toBe(4)
+        config.netPolOrphanDeleteCap = cap
+        config.netPolOrphanDeleteCapPercent = percent
+        const source = [...f.store.values()].find(
+          policy =>
+            policy.metadata?.namespace === 'mcp-server' &&
+            policy.metadata.labels?.[POLICY_TYPE_LABEL] === lane
+        )!
+        const orphan = structuredClone(source)
+        orphan.metadata = {
+          ...orphan.metadata,
+          name:
+            lane === 'external-egress' ? 'ext-egress-gone-1-2-3-4-32-443' : 'ctx-gone-lifecycle',
+          uid: 'orphan-policy',
+          resourceVersion: '1',
+          labels: { ...orphan.metadata!.labels },
+        }
+        if (lane === 'external-egress') {
+          orphan.metadata.labels![MCPSERVER_LABEL] = 'gone'
+          orphan.spec!.podSelector = { matchLabels: { [MCPSERVER_LABEL]: 'gone' } }
+        } else orphan.metadata.labels!['clerum.io/context'] = 'gone'
+        const key = 'mcp-server/' + orphan.metadata.name
+        f.store.set(key, orphan)
+        f.cache.set(f.initial.name, { ...f.initial, spec: { ...f.initial.spec, enabled: false } })
+        await f.run()
+        expect(f.store.has(key)).toBe(false)
+        expect(f.store.size).toBe(0)
+      }
+    )
+
+    it('keeps the real orphan cap while revoking a present ineligible owner', async () => {
+      const f = lifecycle()
+      await f.run()
+      config.netPolOrphanDeleteCap = 1
+      config.netPolOrphanDeleteCapPercent = 100
+      const source = [...f.store.values()].find(
+        policy => policy.metadata?.labels?.[POLICY_TYPE_LABEL] === 'external-egress'
+      )!
+      for (const name of ['gone-one', 'gone-two']) {
+        const orphan = structuredClone(source)
+        orphan.metadata = {
+          ...orphan.metadata,
+          name: `ext-egress-${name}-1-2-3-4-32-443`,
+          uid: name,
+          resourceVersion: '1',
+          labels: { ...orphan.metadata!.labels, [MCPSERVER_LABEL]: name },
+        }
+        orphan.spec!.podSelector = { matchLabels: { [MCPSERVER_LABEL]: name } }
+        f.store.set('mcp-server/' + orphan.metadata.name, orphan)
+      }
+      f.cache.set(f.initial.name, { ...f.initial, spec: { ...f.initial.spec, enabled: false } })
+      await f.run()
+      expect(f.store.size).toBe(2)
+      expect(
+        [...f.store.values()].every(policy =>
+          policy.metadata?.labels?.[MCPSERVER_LABEL]?.startsWith('gone-')
+        )
+      ).toBe(true)
+    })
+
+    it('restores allows when envSecret is removed with its failure condition unchanged', async () => {
+      const f = lifecycle()
+      await f.run()
+      const failed = {
+        ...f.initial,
+        status: {
+          conditions: [
+            { type: 'SecretResolved', status: 'False' as const, reason: 'SecretNotFound' },
+          ],
+        },
+      }
+      f.cache.set(failed.name, failed)
+      await f.run()
+      expect(f.store.size).toBe(0)
+      const recovered = structuredClone(failed)
+      delete recovered.spec.envSecret
+      f.cache.set(recovered.name, recovered)
+      await f.run()
+      expect(f.store.size).toBe(4)
     })
   })
 })

@@ -6,6 +6,7 @@ import { applyNetworkPolicy } from '../src/utils'
 vi.mock('../src/config', () => ({
   config: {
     namespace: 'mcp-server',
+    k8sRequestTimeoutMs: 30_000,
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
@@ -15,10 +16,13 @@ vi.mock('../src/config', () => ({
   },
 }))
 
-vi.mock('../src/utils', () => ({
-  getErrorCode: (err: any) => err?.code,
-  applyNetworkPolicy: vi.fn().mockResolvedValue(undefined),
-}))
+vi.mock('../src/utils', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/utils')>()
+  return {
+    ...actual,
+    applyNetworkPolicy: vi.fn().mockResolvedValue(undefined),
+  }
+})
 
 const mockApply = vi.mocked(applyNetworkPolicy)
 

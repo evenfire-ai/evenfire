@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useAgentActivityContext } from '@contexts/AgentActivityContext'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
+import { useAuthContext } from '@contexts/AuthContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import {
   Button,
@@ -15,6 +16,7 @@ import { IconAgents } from '@components/SidebarNav/icons'
 import { useAgentsDataController } from '@hooks/domain/useAgentsDataController'
 import { useMcpServersDataController } from '@hooks/domain/useMcpServersDataController'
 import { useTeamsDataController } from '@hooks/domain/useTeamsDataController'
+import { agentDisplayLabels } from '@lib/agentDisplayLabels'
 import { clickableRowProps } from '../../lib/clickableRowProps'
 import {
   formatMcpServerAcronym,
@@ -37,18 +39,15 @@ const AGENT_SCOPE_FILTER_OPTIONS: Array<{ label: string; value: AgentScopeFilter
 ]
 
 export function FleetBoard() {
-  const { agentNames, userAgentNames, teamAgentNames } = useAgentsDataController()
-  const {
-    teams,
-    currentTeamId,
-    teamDirectory,
-    ensureHydrated: ensureTeamsHydrated,
-  } = useTeamsDataController()
+  const { agentNames, agentDisplayByName, userAgentNames, teamAgentNames } =
+    useAgentsDataController()
+  const { teams, teamDirectory, ensureHydrated: ensureTeamsHydrated } = useTeamsDataController()
+  const { me } = useAuthContext()
+  const currentTeamId = String(me?.teamId ?? '').trim()
   const { agentMcpServerCountByAgent, agentMcpServersByAgent, mcpServerMappingUnavailableMessage } =
     useMcpServersDataController()
   const {
     handleOpenAgentWorkspace: onOpenAgentWorkspace,
-    handleOpenTeamDetails: onOpenTeamDetails,
     handleSelectChatAgent: onSelectAgent,
     selectedAgent,
   } = useNavigationContext()
@@ -62,9 +61,6 @@ export function FleetBoard() {
   )
   const [pendingCreateChatForAgent, setPendingCreateChatForAgent] = useState<string | null>(null)
   const fleetMenuRef = useRef<HTMLDivElement | null>(null)
-
-  const agentMockDescription =
-    'Workspace assistant for operations and support tasks. (Mock description; backend profile connection pending.)'
 
   // When selectedAgent catches up to the pending agent, create a chat
   useEffect(() => {
@@ -149,6 +145,11 @@ export function FleetBoard() {
     return [...new Set(agentNames.map(agentName => agentName.trim()).filter(Boolean))]
   }, [agentNames])
 
+  const displayLabels = useMemo(
+    () => agentDisplayLabels(allFleetAgentNames, agentDisplayByName),
+    [allFleetAgentNames, agentDisplayByName]
+  )
+
   const agentFleetRows = useMemo(
     () =>
       [...allFleetAgentNames]
@@ -175,8 +176,12 @@ export function FleetBoard() {
               : status === 'idle'
                 ? 'No mapped connectors'
                 : 'Mapping unavailable'
+          // Visible name = agent `spec.host` display name; total over catalog
+          // agents at the producer, with identity added for collisions.
+          const display = displayLabels[agent]
           return {
             agent,
+            display,
             status,
             statusLabel,
             statusDescription,
@@ -189,6 +194,7 @@ export function FleetBoard() {
           }
         }),
     [
+      displayLabels,
       agentLastActiveByAgent,
       agentMcpServerCountByAgent,
       agentMcpServersByAgent,
@@ -247,11 +253,13 @@ export function FleetBoard() {
                 </thead>
                 <tbody>
                   {filteredFleetRows.map(row => (
+                    // Stable identity is independent of the catalog display label.
                     <tr
                       key={row.agent}
                       className="da-table__row--clickable agents-table-row-clickable"
-                      {...clickableRowProps(() => onOpenAgentWorkspace(row.agent, 'details'), {
-                        ariaLabel: `Open details for ${row.agent}`,
+                      data-agent-ref={row.agent}
+                      {...clickableRowProps(() => onOpenAgentWorkspace(row.agent, 'mcp-servers'), {
+                        ariaLabel: `Open agent ${row.display}`,
                       })}
                     >
                       <td className="da-table__cell">
@@ -260,29 +268,21 @@ export function FleetBoard() {
                             <IconAgents />
                           </span>
                           <div className="agent-row-main-copy">
-                            <strong>{row.agent}</strong>
-                            <span className="agent-row-description" title={agentMockDescription}>
-                              {agentMockDescription}
-                            </span>
+                            <strong>{row.display}</strong>
                           </div>
                         </div>
                       </td>
                       <td className="da-table__cell">
                         <div
                           className="agent-row-scope-tags"
-                          aria-label={`Access for ${row.agent}`}
+                          aria-label={`Access for ${row.display}`}
                         >
                           {row.userScoped && <ReferenceTag kind="user">My agents</ReferenceTag>}
                           {row.teamScopes.map(team => (
                             <ReferenceTag
                               key={`${row.agent}:${team.id}`}
                               kind="team"
-                              onClick={event => {
-                                event.stopPropagation()
-                                onOpenTeamDetails(team.id)
-                              }}
                               title={team.name}
-                              aria-label={`Open team ${team.name}`}
                             >
                               {team.name}
                             </ReferenceTag>
@@ -304,7 +304,7 @@ export function FleetBoard() {
                             onOpenAgentWorkspace(row.agent, 'mcp-servers')
                           }}
                           onKeyDown={event => event.stopPropagation()}
-                          aria-label={`Open connectors for ${row.agent}`}
+                          aria-label={`Open connectors for ${row.display}`}
                         >
                           <span className="agent-table-mcp agent-table-mcp-list">
                             {row.mcpServerCount == null && (
@@ -370,7 +370,7 @@ export function FleetBoard() {
                               setFleetMenuPosition({ top, left })
                             }}
                             onKeyDown={event => event.stopPropagation()}
-                            aria-label={`More actions for ${row.agent}`}
+                            aria-label={`More actions for ${row.display}`}
                             aria-haspopup="menu"
                             aria-expanded={fleetMenuAgent === row.agent}
                             size="xs"

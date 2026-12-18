@@ -21,6 +21,8 @@ import {
   ToolCompletionResponse,
   ToolDefinition,
 } from '../core/types'
+import type { VisualDeliveryLimits } from '../visualInput/deliveryLimits'
+import type { ImageTransportOperation } from './imageInput'
 import type { LlmProvider } from './registryCore'
 
 /**
@@ -45,15 +47,41 @@ export interface ClassifiedError {
    */
   httpStatus?: number
   providerCode?: string
+  /**
+   * Execution-phase signal. `false` means the classifier PROVED that no call
+   * left this process (the attempt died before authorize or before the proxy
+   * stream), so the physical attempt cannot have billed. `true` means a call
+   * left the process or may have. `undefined` means the classifier does not
+   * know — consumers must assume the expensive direction (dispatched).
+   *
+   * Only a classifier that can prove the negative may set `false`: marking a
+   * dispatched attempt as `false` would leave the idempotency key revivable
+   * and permit a second billable call.
+   */
+  providerDispatched?: boolean
 }
+
+/**
+ * Effort on one completion. The API accepts `none` and `xhigh`. The installed
+ * SDK union is only `low` | `medium` | `high` | null, so the OpenAI encoder
+ * casts at the wire boundary.
+ */
+export type ReasoningEffortOption = 'none' | 'low' | 'medium' | 'high' | 'xhigh'
 
 /**
  * Single-turn LLM transport. No loop, no tool execution.
  */
 export interface SingleTurnProvider {
+  /** The request contract binds distinct image sources, even when their bytes repeat. */
+  readonly requiresImageSourceIdentity?: boolean
   completeSingleTurn(
     messages: CoreChatMessage[],
-    options?: { max_tokens?: number; temperature?: number; signal?: AbortSignal }
+    options?: {
+      max_tokens?: number
+      temperature?: number
+      signal?: AbortSignal
+      reasoning_effort?: ReasoningEffortOption
+    }
   ): Promise<CompletionResponse>
 
   completeSingleTurnWithTools(
@@ -64,10 +92,13 @@ export interface SingleTurnProvider {
       temperature?: number
       tool_choice?: string
       signal?: AbortSignal
+      verifyImageInput?: boolean
     }
   ): Promise<ToolCompletionResponse>
 
   getProviderType(): LlmProvider
+  /** The current transport instance's verified visual contract, never a primary fallback profile. */
+  getVisualDeliveryLimits?(operation: ImageTransportOperation): VisualDeliveryLimits | null
 
   /**
    * Classify an error thrown by this provider's SDK into a structured
@@ -93,6 +124,7 @@ export interface SingleTurnProvider {
       temperature?: number
       tool_choice?: string
       signal?: AbortSignal
+      verifyImageInput?: boolean
     }
   ): Promise<ToolCompletionResponse>
 

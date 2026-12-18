@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import jwt from 'jsonwebtoken'
 import { config } from '../src/config.js'
 import {
-  consumeMcpHostRefreshJwt,
   getMcpHostExpiredRefreshRateLimitKey,
   getMcpHostRefreshRateLimitKey,
   issueMcpHostControlJwt,
@@ -56,7 +55,13 @@ describe('oauthBrokerJwtToken', () => {
 
   it('rejects a tampered token', () => {
     const { token } = issueOAuthBrokerJwt('sandbox-recipes', 'crm')
-    expect(verifyOAuthBrokerJwt(token.slice(0, -2) + 'XX')).toBeNull()
+    // Alter signature bytes, not base64 padding bits that may decode identically.
+    const signatureStart = token.lastIndexOf('.') + 1
+    const signature = Buffer.from(token.slice(signatureStart), 'base64url')
+    expect(signature.length).toBeGreaterThan(0)
+    signature[0] = signature[0]! ^ 1
+    const tampered = token.slice(0, signatureStart) + signature.toString('base64url')
+    expect(verifyOAuthBrokerJwt(tampered)).toBeNull()
   })
 })
 
@@ -86,10 +91,6 @@ describe('[SEC-2] reverse audience confusion — mcp-host validators reject a br
 
   it('verifyExpiredMcpHostRefreshJwt rejects an aud=oauth-broker token', async () => {
     expect(await verifyExpiredMcpHostRefreshJwt(brokerToken())).toBeNull()
-  })
-
-  it('consumeMcpHostRefreshJwt rejects an aud=oauth-broker token (and does not consume a jti)', async () => {
-    expect(await consumeMcpHostRefreshJwt(brokerToken())).toBeNull()
   })
 
   it('getMcpHostRefreshRateLimitKey returns null for an aud=oauth-broker token', () => {

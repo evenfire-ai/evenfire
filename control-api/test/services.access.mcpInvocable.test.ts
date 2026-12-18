@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { DbClient } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import {
   isK8sResourceNotFound,
@@ -7,6 +8,13 @@ import {
 } from '../src/services/access/mcpInvocable.js'
 
 type Resource = Record<string, unknown>
+
+// rpc-proxy rail caller identity + a DB that reports NO grants. These existing
+// suites use `none`/`bearer`/disabled servers, which the grant-presence gate
+// never touches, so the resolved list is unaffected — they double as a guard
+// that `none` servers are NOT grant-gated.
+const CALLER = 'user-1'
+const NO_GRANTS_DB: DbClient = { query: async () => ({ rows: [], rowCount: 0 }) }
 
 function gateway(resources: {
   contexts?: Resource[]
@@ -48,8 +56,10 @@ const okServer = (name: string, url?: string) => ({
   },
 })
 
-const ctx = (contextId: string, servers: string[]) => ({
-  spec: { contextId, mcpServers: servers },
+// Shape the apiserver returns: a Context always carries its metadata.name.
+const ctx = (name: string, servers: string[]) => ({
+  metadata: { name },
+  spec: { contextId: name, mcpServers: servers },
 })
 
 const host = (name: string, contextRef: string | null) => ({
@@ -71,7 +81,14 @@ describe('resolveInvocableMcpServersForContexts', () => {
       contexts: [ctx('trading', ['mcp-a', 'mcp-b']), ctx('business', ['mcp-c'])],
       mcpservers: [okServer('mcp-a'), okServer('mcp-b'), okServer('mcp-c')],
     })
-    const out = await resolveInvocableMcpServersForContexts(g, 'mcp-server', ['trading'])
+    const out = await resolveInvocableMcpServersForContexts(
+      g,
+      'mcp-server',
+      ['trading'],
+      CALLER,
+      NO_GRANTS_DB,
+      'mcp-server'
+    )
     expect(out.map(s => s.name)).toEqual(['mcp-a', 'mcp-b'])
     expect(out[0].url).toContain('mcp-a.mcp-server.svc')
   })
@@ -87,9 +104,9 @@ describe('resolveInvocableMcpServersForContexts', () => {
         },
       ],
     })
-    const names = (await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'])).map(
-      s => s.name
-    )
+    const names = (
+      await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'], CALLER, NO_GRANTS_DB, 'ns')
+    ).map(s => s.name)
     expect(names).toEqual(['a'])
   })
 
@@ -104,9 +121,9 @@ describe('resolveInvocableMcpServersForContexts', () => {
         },
       ],
     })
-    const names = (await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'])).map(
-      s => s.name
-    )
+    const names = (
+      await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'], CALLER, NO_GRANTS_DB, 'ns')
+    ).map(s => s.name)
     expect(names).toEqual(['a'])
   })
 
@@ -121,9 +138,9 @@ describe('resolveInvocableMcpServersForContexts', () => {
         },
       ],
     })
-    const names = (await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'])).map(
-      s => s.name
-    )
+    const names = (
+      await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'], CALLER, NO_GRANTS_DB, 'ns')
+    ).map(s => s.name)
     expect(names).toEqual(['a'])
   })
 
@@ -137,7 +154,14 @@ describe('resolveInvocableMcpServersForContexts', () => {
         },
       ],
     })
-    const out = await resolveInvocableMcpServersForContexts(g, 'mcp-server', ['trading'])
+    const out = await resolveInvocableMcpServersForContexts(
+      g,
+      'mcp-server',
+      ['trading'],
+      CALLER,
+      NO_GRANTS_DB,
+      'mcp-server'
+    )
     expect(out).toEqual([
       { name: 'mcp-fred', url: 'http://mcp-fred.mcp-server.svc.cluster.local:3000/mcp' },
     ])
@@ -148,15 +172,17 @@ describe('resolveInvocableMcpServersForContexts', () => {
       contexts: [ctx('trading', ['a']), ctx('someone-else', ['b'])],
       mcpservers: [okServer('a'), okServer('b')],
     })
-    const names = (await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'])).map(
-      s => s.name
-    )
+    const names = (
+      await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'], CALLER, NO_GRANTS_DB, 'ns')
+    ).map(s => s.name)
     expect(names).toEqual(['a'])
   })
 
   it('returns an empty array when no contexts are in scope', async () => {
     const g = gateway({ contexts: [ctx('trading', ['a'])], mcpservers: [okServer('a')] })
-    expect(await resolveInvocableMcpServersForContexts(g, 'ns', [])).toEqual([])
+    expect(
+      await resolveInvocableMcpServersForContexts(g, 'ns', [], CALLER, NO_GRANTS_DB, 'ns')
+    ).toEqual([])
   })
 
   it('results are stable-sorted by name', async () => {
@@ -164,9 +190,9 @@ describe('resolveInvocableMcpServersForContexts', () => {
       contexts: [ctx('trading', ['b', 'a', 'c'])],
       mcpservers: [okServer('a'), okServer('b'), okServer('c')],
     })
-    const names = (await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'])).map(
-      s => s.name
-    )
+    const names = (
+      await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'], CALLER, NO_GRANTS_DB, 'ns')
+    ).map(s => s.name)
     expect(names).toEqual(['a', 'b', 'c'])
   })
 })
@@ -183,6 +209,7 @@ describe('resolveMcpServersForAgents', () => {
     })
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['trader', 'ops'],
     })
@@ -212,6 +239,7 @@ describe('resolveMcpServersForAgents', () => {
     })
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['trader'],
     })
@@ -228,6 +256,7 @@ describe('resolveMcpServersForAgents', () => {
     })
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['trader', 'ghost'],
     })
@@ -248,6 +277,7 @@ describe('resolveMcpServersForAgents', () => {
       await expect(
         resolveMcpServersForAgents(g, {
           mcpServersNamespace: 'mcp-server',
+          contextsNamespace: 'mcp-server',
           hostsNamespace: 'mcp-host',
           agentNames: ['trader'],
         })
@@ -263,6 +293,7 @@ describe('resolveMcpServersForAgents', () => {
     })
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['c1', 'a1', 'b1'],
     })
@@ -275,6 +306,7 @@ describe('resolveMcpServersForAgents', () => {
     })
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['visible-a', 'visible-b'],
     })
@@ -298,6 +330,7 @@ describe('resolveMcpServersForAgents', () => {
     })
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['trader'],
     })
@@ -308,6 +341,7 @@ describe('resolveMcpServersForAgents', () => {
     const g = gateway({})
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: [],
     })
@@ -330,6 +364,7 @@ describe('resolveMcpServersForAgents', () => {
     } as unknown as K8sGateway
     const out = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'mcp-server',
+      contextsNamespace: 'mcp-server',
       hostsNamespace: 'mcp-host',
       agentNames: ['trader'],
     })
@@ -361,9 +396,17 @@ describe('parity: agent-scoped server names ⊆ RPC-flat-list for the same conte
       mcpservers: [okServer('mcp-a'), okServer('mcp-b')],
       hosts: [host('trader', 'trading')],
     })
-    const rpc = await resolveInvocableMcpServersForContexts(g, 'ns', ['trading'])
+    const rpc = await resolveInvocableMcpServersForContexts(
+      g,
+      'ns',
+      ['trading'],
+      CALLER,
+      NO_GRANTS_DB,
+      'ns'
+    )
     const agents = await resolveMcpServersForAgents(g, {
       mcpServersNamespace: 'ns',
+      contextsNamespace: 'ns',
       hostsNamespace: 'mcp-host',
       agentNames: ['trader'],
     })

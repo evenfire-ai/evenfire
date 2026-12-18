@@ -1,10 +1,17 @@
 import { EventEmitter } from 'events'
 import type { BudgetVerdict } from '../budget/types'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
+import type { TransitionEvent } from '../lifecycle/types'
+import { logger } from '../logger'
 import type { Task } from '../queue/types'
+
+/** Warn when a cancelled or failed run has not settled after this long. The warning releases nothing. */
+const SESSION_RELEASE_GRACE_MS = 10_000
 
 export interface SessionProcessorConfig {
   maxConcurrent: number
+  /** Minimum interval between task dispatches, not between tool iterations. */
+  taskDelayMs?: number
   /**
    * Execute a task. Returns true if the session should stay locked
    * (e.g., task is awaiting approval), false if the session is free.
@@ -42,10 +49,16 @@ export class SessionProcessor extends EventEmitter {
   private activeSessions = new Set<string>()
   private suspendedSessions = new Set<string>()
   private config: SessionProcessorConfig
+  private nextDispatchAt = 0
+  private dispatchTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(config: SessionProcessorConfig) {
     super()
     this.config = config
+    const delay = config.taskDelayMs ?? 0
+    if (!Number.isSafeInteger(delay) || delay < 0 || delay > 2_147_483_647) {
+      throw new Error('Invalid task dispatch delay')
+    }
   }
 
   get activeCount(): number {
@@ -91,6 +104,15 @@ export class SessionProcessor extends EventEmitter {
       return
     }
 
+    const remainingDelay = this.nextDispatchAt - Date.now()
+    if (remainingDelay > 0) {
+      if (!this.dispatchTimer)
+        this.dispatchTimer = setTimeout(() => {
+          this.dispatchTimer = undefined
+          this.tryProcessNext()
+        }, remainingDelay)
+      return
+    }
     const queue = this.sessionQueues.get(readySession)!
     const task = queue.shift()!
 
@@ -110,6 +132,7 @@ export class SessionProcessor extends EventEmitter {
       return
     }
 
+    this.nextDispatchAt = Date.now() + (this.config.taskDelayMs ?? 0)
     this.activeSessions.add(readySession)
     this.emit('task:started', { sessionKey: readySession, task })
 
@@ -117,6 +140,7 @@ export class SessionProcessor extends EventEmitter {
     // synchronously — no await happens before dispatch, so behavior matches the
     // pre-budget path exactly.
     void this.dispatchWithBudgetCheck(readySession, task)
+    this.tryProcessNext()
   }
 
   /**
@@ -133,10 +157,7 @@ export class SessionProcessor extends EventEmitter {
       } catch (err) {
         // Defense in depth — the callback is already fail-open, but a budget
         // check must never block a task on an unexpected throw (§0.2).
-        console.warn('[SessionProcessor] budget check threw; failing open', {
-          taskId: task.id,
-          error: err instanceof Error ? err.message : String(err),
-        })
+        logger.warn({ taskId: task.id, err }, 'Task budget check failed open')
         verdict = { allowed: true }
       }
       // Informational ops signal (does NOT affect allow/deny). control-api
@@ -163,11 +184,10 @@ export class SessionProcessor extends EventEmitter {
    */
   private logUnpricedUsage(task: Task, verdict: BudgetVerdict): void {
     if (!verdict.unpriced?.length) return
-    console.warn('[SessionProcessor] budget_unpriced_usage', {
-      taskId: task.id,
-      source: task.source,
-      pairs: verdict.unpriced,
-    })
+    logger.warn(
+      { taskId: task.id, source: task.source, pairs: verdict.unpriced },
+      'Unpriced task usage'
+    )
   }
 
   /**
@@ -191,9 +211,33 @@ export class SessionProcessor extends EventEmitter {
 
   /** Dispatch the executor and wire its completion/suspension/failure handling. */
   private runExecutor(sessionKey: string, task: Task): void {
+    // The grace only measures how often a cancelled or failed run keeps its
+    // conversation queue closed; the slot is released only when executor(task)
+    // settles.
+    let grace: ReturnType<typeof setTimeout> | undefined
+    const onTransition = (ev: TransitionEvent): void => {
+      if (ev.taskId !== task.id || (ev.to !== 'cancelled' && ev.to !== 'failed')) return
+      if (grace) return
+      grace = setTimeout(
+        () =>
+          logger.warn(
+            { taskId: task.id },
+            'Run did not settle after it ended; conversation queue stays closed'
+          ),
+        SESSION_RELEASE_GRACE_MS
+      )
+      grace.unref?.()
+    }
+    const stopWatching = (): void => {
+      if (grace) clearTimeout(grace)
+      this.config.lifecycle.off('transition', onTransition)
+    }
+    this.config.lifecycle.on('transition', onTransition)
+
     this.config
       .executor(task)
       .then(suspended => {
+        stopWatching()
         // TaskLifecycle is now authoritative — removed task.status === 'cancelled' band-aid (spec §4.3)
         if (suspended) {
           // Task is awaiting approval — keep session locked so no new tasks
@@ -208,9 +252,10 @@ export class SessionProcessor extends EventEmitter {
         this.tryProcessNext()
       })
       .catch(error => {
+        stopWatching()
         this.activeSessions.delete(sessionKey)
         // TaskLifecycle is now authoritative — removed task.status === 'cancelled' band-aid (spec §4.3)
-        console.error(`[SessionProcessor] Task ${task.id} failed in session ${sessionKey}:`, error)
+        logger.error({ taskId: task.id, err: error }, 'Session task failed')
         this.emit('task:failed', { sessionKey, task, error })
         this.tryProcessNext()
       })
@@ -223,6 +268,32 @@ export class SessionProcessor extends EventEmitter {
   releaseSuspendedSession(sessionKey: string): void {
     this.suspendedSessions.delete(sessionKey)
     this.tryProcessNext()
+  }
+
+  /**
+   * Synchronously remove queued tasks matching `predicate` across all session
+   * queues WITHOUT triggering dispatch (`tryProcessNext()`). Used by
+   * `AgentStateMachine.reconcileChannelIdentity` so obsolete queued User A
+   * tasks are purged BEFORE releasing `suspendedSessions` (`X11`, `R85`, `R88`).
+   */
+  purgeMatchingTasks(predicate: (task: Task, sessionKey: string) => boolean): Task[] {
+    const purged: Task[] = []
+    for (const [sessionKey, queue] of this.sessionQueues) {
+      const remaining: Task[] = []
+      for (const task of queue) {
+        if (predicate(task, sessionKey)) {
+          purged.push(task)
+        } else {
+          remaining.push(task)
+        }
+      }
+      if (remaining.length === 0) {
+        this.sessionQueues.delete(sessionKey)
+      } else if (remaining.length !== queue.length) {
+        this.sessionQueues.set(sessionKey, remaining)
+      }
+    }
+    return purged
   }
 
   /**

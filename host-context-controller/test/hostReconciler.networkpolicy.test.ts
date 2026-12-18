@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
 import { HostReconciler } from '../src/hostReconciler'
+import { HostContextLogger } from '../src/logger'
+import { registry } from '../src/metrics'
 import { HostCRD } from '../src/types'
 import {
   asAppsApi,
@@ -112,6 +114,8 @@ function createReconciler(customApi?: { getNamespacedCustomObject: ReturnType<ty
     coreApi: asCoreApi(coreApi),
     networkingApi: asNetworkingApi(networkingApi),
     rbacApi: asRbacApi(rbacApi),
+    // A fully initialized CommunicationChannel watcher, as in hostReconciler.test.ts.
+    isCommunicationChannelCacheSynced: () => true,
     ...(customApi ? { customApi: customApi as unknown as k8s.CustomObjectsApi } : {}),
   })
 
@@ -122,7 +126,10 @@ describe('HostReconciler.ensureChannelReaderEgressNetworkPolicy', () => {
   it('creates the egress NP in channels namespace with correct selectors', async () => {
     const { reconciler, mocks } = createReconciler()
 
+    // This case exercises initial creation of an absent policy.
+    mocks.networkingApi.readNamespacedNetworkPolicy.mockRejectedValueOnce({ code: 404 })
     await (reconciler as any).ensureChannelReaderEgressNetworkPolicy(HOST)
+    expect(mocks.networkingApi.readNamespacedNetworkPolicy).toHaveBeenCalledTimes(1)
 
     expect(mocks.networkingApi.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(1)
     const call = (mocks.networkingApi.createNamespacedNetworkPolicy as any).mock.calls[0][0]
@@ -163,7 +170,10 @@ describe('HostReconciler.ensureMcpHostIngressNetworkPolicy', () => {
   it('creates the ingress NP in mcp-host namespace with correct selectors', async () => {
     const { reconciler, mocks } = createReconciler()
 
+    // This case exercises initial creation of an absent policy.
+    mocks.networkingApi.readNamespacedNetworkPolicy.mockRejectedValueOnce({ code: 404 })
     await (reconciler as any).ensureMcpHostIngressNetworkPolicy(HOST)
+    expect(mocks.networkingApi.readNamespacedNetworkPolicy).toHaveBeenCalledTimes(1)
 
     expect(mocks.networkingApi.createNamespacedNetworkPolicy).toHaveBeenCalledTimes(1)
     const call = (mocks.networkingApi.createNamespacedNetworkPolicy as any).mock.calls[0][0]
@@ -208,10 +218,10 @@ describe('HostReconciler.reconcile — NP wiring', () => {
       revision: 'runtime-revision',
       scopeHash: (HostReconciler as any).runtimeTokenScopeHash(HOST, false),
     })
-    vi.spyOn(reconciler as any, 'ensurePvc').mockResolvedValue(undefined)
-    vi.spyOn(reconciler as any, 'ensureService').mockResolvedValue(undefined)
-    vi.spyOn(reconciler as any, 'ensureDeployment').mockResolvedValue(undefined)
-    vi.spyOn(reconciler as any, 'ensureDesktopNetworkPolicy').mockResolvedValue(undefined)
+    vi.spyOn(reconciler as any, 'ensurePvc').mockResolvedValue(true)
+    vi.spyOn(reconciler as any, 'ensureService').mockResolvedValue(true)
+    vi.spyOn(reconciler as any, 'ensureDeployment').mockResolvedValue(true)
+    vi.spyOn(reconciler as any, 'ensureDesktopNetworkPolicy').mockResolvedValue('up_to_date')
     vi.spyOn(reconciler as any, 'reconcileChannelReaderDeployment').mockResolvedValue(undefined)
     vi.spyOn(reconciler as any, 'checkDeploymentReady').mockResolvedValue(true)
   })
@@ -222,8 +232,8 @@ describe('HostReconciler.reconcile — NP wiring', () => {
     // than racing the deny-all default.
     const ingressSpy = vi
       .spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy')
-      .mockResolvedValue(undefined)
-    const deploySpy = vi.spyOn(reconciler as any, 'ensureDeployment').mockResolvedValue(undefined)
+      .mockResolvedValue('up_to_date')
+    const deploySpy = vi.spyOn(reconciler as any, 'ensureDeployment').mockResolvedValue(true)
     const readySpy = vi.spyOn(reconciler as any, 'checkDeploymentReady').mockResolvedValue(true)
 
     await reconciler.reconcile(HOST)
@@ -239,7 +249,7 @@ describe('HostReconciler.reconcile — NP wiring', () => {
   it('calls ensureChannelReaderEgressNetworkPolicy before reconcileChannelReaderDeployment', async () => {
     const egressSpy = vi
       .spyOn(reconciler as any, 'ensureChannelReaderEgressNetworkPolicy')
-      .mockResolvedValue(undefined)
+      .mockResolvedValue('up_to_date')
     const cReaderSpy = vi
       .spyOn(reconciler as any, 'reconcileChannelReaderDeployment')
       .mockResolvedValue(undefined)
@@ -259,7 +269,7 @@ describe('HostReconciler.reconcile — NP wiring', () => {
       new Error('rbac: networkpolicies.networking.k8s.io is forbidden')
     )
     vi.spyOn(reconciler as any, 'ensureChannelReaderEgressNetworkPolicy').mockResolvedValue(
-      undefined
+      'up_to_date'
     )
 
     await reconciler.reconcile(HOST)
@@ -271,11 +281,13 @@ describe('HostReconciler.reconcile — NP wiring', () => {
     expect(status!.deployed).toBe(true)
     expect(status!.ready).toBe(false)
     expect(status!.message).toMatch(/degraded/i)
-    expect(status!.message).toMatch(/mcp-host NP/)
+    expect(status!.message).toMatch(
+      /mcp-host ingress: rbac: networkpolicies\.networking\.k8s\.io is forbidden/
+    )
   })
 
   it('surfaces egress NP apply failure in Host status as degraded', async () => {
-    vi.spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy').mockResolvedValue(undefined)
+    vi.spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy').mockResolvedValue('up_to_date')
     vi.spyOn(reconciler as any, 'ensureChannelReaderEgressNetworkPolicy').mockRejectedValue(
       new Error('cluster connectivity failure')
     )
@@ -289,7 +301,214 @@ describe('HostReconciler.reconcile — NP wiring', () => {
     expect(status!.deployed).toBe(true)
     expect(status!.ready).toBe(false)
     expect(status!.message).toMatch(/degraded/i)
-    expect(status!.message).toMatch(/egress NP/)
+    expect(status!.message).toMatch(/channel-reader egress: cluster connectivity failure/)
+  })
+
+  async function supersededDurationCount(): Promise<number> {
+    const metric = registry.getSingleMetric('clerum_hcc_host_reconcile_duration_seconds')
+    if (!metric) throw new Error('clerum_hcc_host_reconcile_duration_seconds is not registered')
+    const snapshot = await metric.get()
+    return (
+      (
+        snapshot.values as Array<{
+          metricName?: string
+          labels: Record<string, unknown>
+          value: number
+        }>
+      ).find(
+        entry =>
+          entry.metricName === 'clerum_hcc_host_reconcile_duration_seconds_count' &&
+          entry.labels.outcome === 'superseded'
+      )?.value ?? 0
+    )
+  }
+
+  it('T6.1 #1495 a benign supersession in the first NetworkPolicy step withdraws the reconcile', async () => {
+    const host = { ...HOST, uid: 'chatllm-uid', generation: 5 }
+    let dependency: unknown = { name: 'context-a', spec: { revision: 1 } }
+    reconciler.setResolveCurrentHost(name => (name === host.name ? host : undefined))
+    reconciler.setHostMutationAuthority(() => ({
+      known: true,
+      hostRevision: 7,
+      contextRevision: 11,
+    }))
+    reconciler.setResolveHostMutationDependencies(() => [dependency])
+    const ingress = vi
+      .spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy')
+      .mockImplementation(async () => {
+        dependency = { name: 'context-a', spec: { revision: 2 } }
+        return 'up_to_date'
+      })
+    const lastPolicy = vi
+      .spyOn(reconciler as any, 'ensureWorkflowApprovalReaderHostEgressNetworkPolicy')
+      .mockResolvedValue('up_to_date')
+    const error = vi.spyOn(HostContextLogger.prototype, 'error')
+    try {
+      const supersededBefore = await supersededDurationCount()
+
+      await expect(reconciler.reconcile(host)).rejects.toThrow(/Host mutation dependency changed/)
+
+      // Witness: the first policy step ran and changed the dependencies.
+      expect(ingress).toHaveBeenCalledTimes(1)
+      expect(lastPolicy).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalledWith(
+        'Failed to ensure Host NetworkPolicy',
+        expect.anything()
+      )
+      // T6.3: the reconcile is observed as superseded.
+      expect(await supersededDurationCount()).toBe(supersededBefore + 1)
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('T6.2 (control row) a non-benign error on one policy is logged once and the others still run', async () => {
+    vi.spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy').mockRejectedValue(
+      new Error('rbac: forbidden')
+    )
+    const lastPolicy = vi
+      .spyOn(reconciler as any, 'ensureWorkflowApprovalReaderHostEgressNetworkPolicy')
+      .mockResolvedValue('up_to_date')
+    const error = vi.spyOn(HostContextLogger.prototype, 'error')
+    try {
+      await reconciler.reconcile(HOST)
+
+      expect(lastPolicy).toHaveBeenCalledTimes(1)
+      expect(
+        error.mock.calls.filter(call => call[0] === 'Failed to ensure Host NetworkPolicy')
+      ).toHaveLength(1)
+      const status = (reconciler as any).statusMap.get('chatllm') as { message?: string }
+      expect(status.message).toMatch(/^degraded/i)
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  function degradedPublications(setStatus: { mock: { calls: unknown[][] } }): unknown[][] {
+    return setStatus.mock.calls.filter(([, status]) =>
+      /degraded/i.test(String((status as { message?: string } | undefined)?.message ?? ''))
+    )
+  }
+
+  it('T6.4 #1495 a supersession that reverses itself (authority lost, then regained) withdraws the reconcile', async () => {
+    const host = { ...HOST, uid: 'chatllm-uid', generation: 5 }
+    reconciler.setResolveCurrentHost(name => (name === host.name ? host : undefined))
+    // Authority is lost for exactly one read, the first one after the first
+    // policy ran, and is back at the captured revisions afterwards.
+    let loseAuthorityOnNextRead = false
+    let authorityLostReads = 0
+    reconciler.setHostMutationAuthority(() => {
+      if (loseAuthorityOnNextRead) {
+        loseAuthorityOnNextRead = false
+        authorityLostReads += 1
+        return { known: false, hostRevision: 7, contextRevision: 11 }
+      }
+      return { known: true, hostRevision: 7, contextRevision: 11 }
+    })
+    const ingress = vi
+      .spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy')
+      .mockImplementation(async () => {
+        loseAuthorityOnNextRead = true
+        return 'up_to_date'
+      })
+    const lastPolicy = vi
+      .spyOn(reconciler as any, 'ensureWorkflowApprovalReaderHostEgressNetworkPolicy')
+      .mockResolvedValue('up_to_date')
+    const setStatus = vi.spyOn(reconciler as any, 'setStatus')
+    const error = vi.spyOn(HostContextLogger.prototype, 'error')
+    try {
+      const supersededBefore = await supersededDurationCount()
+
+      await expect(reconciler.reconcile(host)).rejects.toMatchObject({
+        name: 'HostInventoryAuthorityUnavailableError',
+      })
+
+      // Witnesses: the first policy step ran, and the one authority read that
+      // reported the loss happened after it.
+      expect(ingress).toHaveBeenCalledTimes(1)
+      expect(authorityLostReads).toBe(1)
+      expect(lastPolicy).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalledWith(
+        'Failed to ensure Host NetworkPolicy',
+        expect.anything()
+      )
+      expect(await supersededDurationCount()).toBe(supersededBefore + 1)
+      expect(degradedPublications(setStatus)).toHaveLength(0)
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('T6.5 #1495 a dependency back at its captured value before the next policy still withdraws the reconcile', async () => {
+    const host = { ...HOST, uid: 'chatllm-uid', generation: 5 }
+    reconciler.setResolveCurrentHost(name => (name === host.name ? host : undefined))
+    reconciler.setHostMutationAuthority(() => ({
+      known: true,
+      hostRevision: 7,
+      contextRevision: 11,
+    }))
+    // The dependency differs for exactly one read, the first one after the
+    // first policy ran, and is back at its captured value afterwards.
+    let changeDependencyOnNextRead = false
+    let changedDependencyReads = 0
+    reconciler.setResolveHostMutationDependencies(() => {
+      if (changeDependencyOnNextRead) {
+        changeDependencyOnNextRead = false
+        changedDependencyReads += 1
+        return [{ name: 'context-a', spec: { revision: 2 } }]
+      }
+      return [{ name: 'context-a', spec: { revision: 1 } }]
+    })
+    const ingress = vi
+      .spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy')
+      .mockImplementation(async () => {
+        changeDependencyOnNextRead = true
+        return 'up_to_date'
+      })
+    const lastPolicy = vi
+      .spyOn(reconciler as any, 'ensureWorkflowApprovalReaderHostEgressNetworkPolicy')
+      .mockResolvedValue('up_to_date')
+    const setStatus = vi.spyOn(reconciler as any, 'setStatus')
+    const error = vi.spyOn(HostContextLogger.prototype, 'error')
+    try {
+      const supersededBefore = await supersededDurationCount()
+
+      await expect(reconciler.reconcile(host)).rejects.toMatchObject({
+        name: 'HostMutationDependencyChangedError',
+      })
+
+      // Witnesses: the first policy step ran, and the one dependency read that
+      // differed happened after it.
+      expect(ingress).toHaveBeenCalledTimes(1)
+      expect(changedDependencyReads).toBe(1)
+      expect(lastPolicy).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalledWith(
+        'Failed to ensure Host NetworkPolicy',
+        expect.anything()
+      )
+      expect(await supersededDurationCount()).toBe(supersededBefore + 1)
+      expect(degradedPublications(setStatus)).toHaveLength(0)
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('surfaces a NetworkPolicy apply result of missing as degraded', async () => {
+    vi.spyOn(reconciler as any, 'ensureMcpHostIngressNetworkPolicy').mockResolvedValue('missing')
+    vi.spyOn(reconciler as any, 'ensureChannelReaderEgressNetworkPolicy').mockResolvedValue(
+      'up_to_date'
+    )
+
+    await reconciler.reconcile(HOST)
+
+    const status = (reconciler as any).statusMap.get('chatllm') as
+      | { deployed?: boolean; ready?: boolean; message?: string }
+      | undefined
+    expect(status).toMatchObject({
+      deployed: true,
+      ready: false,
+      message: expect.stringContaining('mcp-host ingress: apply did not converge (missing)'),
+    })
   })
 })
 
@@ -299,7 +518,7 @@ describe('HostReconciler.deleteHostNetworkPolicies', () => {
 
     await (reconciler as any).deleteHostNetworkPolicies('chatllm', 'mcp-host')
 
-    expect(mocks.networkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(5)
+    expect(mocks.networkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledTimes(6)
     const calls = (mocks.networkingApi.deleteNamespacedNetworkPolicy as any).mock.calls
     expect(calls).toContainEqual([
       { name: 'mcp-host-chatllm-ingress-channel-reader', namespace: 'mcp-host' },
@@ -308,7 +527,9 @@ describe('HostReconciler.deleteHostNetworkPolicies', () => {
       { name: 'mcp-host-chatllm-ingress-rpc-proxy', namespace: 'mcp-host' },
     ])
     expect(calls).toContainEqual([{ name: 'mcp-host-chatllm-egress-gfs', namespace: 'mcp-host' }])
-    expect(calls).toContainEqual([{ name: 'mcp-host-chatllm-egress-gfs', namespace: 'mcp-host' }])
+    expect(calls).toContainEqual([
+      { name: 'mcp-host-chatllm-egress-codex-proxy', namespace: 'mcp-host' },
+    ])
     expect(calls).toContainEqual([{ name: 'channel-reader-chatllm-egress', namespace: 'channels' }])
     expect(calls).toContainEqual([
       { name: 'rpc-proxy-chatllm-egress-mcp-host', namespace: 'rpc-proxy' },
@@ -459,15 +680,13 @@ describe('HostReconciler orphan NetworkPolicy authority-gated cleanup', () => {
         },
       ],
     })
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = vi.spyOn(HostContextLogger.prototype, 'warn').mockImplementation(() => undefined)
 
     await reconciler.fullReconcile([])
 
     expect(getObj).not.toHaveBeenCalled()
     expect(mocks.networkingApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalled()
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('Deferring orphan cleanup: authority_unknown')
-    )
+    expect(warn).toHaveBeenCalledWith('Deferring orphan cleanup', { reason: 'authority_unknown' })
     warn.mockRestore()
   })
 })

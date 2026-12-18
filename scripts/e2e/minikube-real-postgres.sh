@@ -7,6 +7,10 @@ set +x
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 source "$PROJECT_DIR/scripts/minikube/t2-common.sh"
+# shellcheck source=scripts/minikube/docker-cli-env.sh
+source "$PROJECT_DIR/scripts/minikube/docker-cli-env.sh"
+# shellcheck source=real-postgres-local-preflight.sh
+source "$SCRIPT_DIR/real-postgres-local-preflight.sh"
 
 PG_NAMESPACE="$T2_CONTROL_NAMESPACE"
 PG_SERVICE=control-postgres
@@ -16,16 +20,21 @@ PG_SECRET=control-postgres
 # throwaway PostgreSQL 16 that matches CI; the shared branch-profile database
 # is reserved for the non-control-api lane.
 T1_ISOLATED_PG_IMAGE="${T1_ISOLATED_PG_IMAGE:-postgres:16-alpine}"
+T1_DOCKER_RUN_TIMEOUT_SECONDS="${T1_DOCKER_RUN_TIMEOUT_SECONDS:-$MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS}"
+T1_DOCKER_EXEC_TIMEOUT_SECONDS="${T1_DOCKER_EXEC_TIMEOUT_SECONDS:-$MINIKUBE_DOCKER_START_PROBE_TIMEOUT_SECONDS}"
+T1_DOCKER_REMOVE_TIMEOUT_SECONDS="${T1_DOCKER_REMOVE_TIMEOUT_SECONDS:-$MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS}"
 T1_TIMEOUT="$T2_TIMEOUT_SECONDS"
 T1_TMP_ROOT="$T2_TMP_ROOT"
 if [ -z "$T1_TMP_ROOT" ]; then T1_TMP_ROOT=/tmp; fi
 T1_TMP_DIR=""
 PORT_FORWARD_PID=""
+PORT_FORWARD_RECORD=""
 LOCAL_PORT=""
 ADMIN_DSN=""
 ISOLATED_DSN=""
 ISOLATED_CONTAINER=""
 ISOLATED_PORT=""
+T1_DOCKER_ENV_PREPARED=false
 PG_USER=""
 PG_PASSWORD=""
 PG_DATABASE=""
@@ -35,12 +44,17 @@ T1_NEXT_COMMAND='repair the first reported Real PostgreSQL precondition, then re
 T1_TOTAL_TESTS=0
 T1_PASSED_TESTS=0
 T1_PENDING_TESTS=0
+T1_EXPECTED_FILES=0
+T1_REPORTED_FILES=0
+T1_STARTED_SECONDS="$SECONDS"
+T1_DURATION_SECONDS=0
 # Armed just before the Real PostgreSQL suites run. The exit trap must not
 # reconcile cluster credentials for a run that never reached the suites
 # (e.g. a failed precondition, or this file being sourced by a harness test).
 T1_GFS_RESTORE_REQUIRED=false
 T1_CLEANUP_DONE=false
 T1_SIGNAL_STATUS=0
+T1_PORT_FORWARD_CLEANUP_OK=true
 
 die_t1() {
   local code="$1"
@@ -55,35 +69,58 @@ die_t1() {
 
 stop_isolated_postgres() {
   [ -n "$ISOLATED_CONTAINER" ] || return 0
-  if docker rm -f "$ISOLATED_CONTAINER" >/dev/null 2>&1; then
+  [ "$T1_DOCKER_ENV_PREPARED" = true ] || return 1
+  if docker_cli_run_public t1-postgres-remove "$T1_DOCKER_REMOVE_TIMEOUT_SECONDS" \
+    docker rm -f "$ISOLATED_CONTAINER" >/dev/null 2>&1; then
     ISOLATED_CONTAINER=""
     return 0
   fi
   return 1
 }
 
-stop_control_postgres_forward() {
-  [ -n "$PORT_FORWARD_PID" ] || return 0
-  if ! kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1; then
+cleanup_t1_docker_env() {
+  [ "$T1_DOCKER_ENV_PREPARED" = true ] || return 0
+  if docker_cli_env_cleanup; then
+    T1_DOCKER_ENV_PREPARED=false
     return 0
   fi
-  local command_line
-  command_line="$(ps -p "$PORT_FORWARD_PID" -o command= 2>/dev/null || true)"
-  if [[ "$command_line" != *port-forward* || "$command_line" != *svc/control-postgres* ]]; then
-    printf '[minikube-t1] ERROR: T1 port-forward PID is not the expected control-postgres child; refusing to report cleanup success\n' >&2
+  return 1
+}
+
+prepare_t1_docker() {
+  docker_cli_env_validate_seconds T1_DOCKER_RUN_TIMEOUT_SECONDS \
+    "$T1_DOCKER_RUN_TIMEOUT_SECONDS" 3600 || return $?
+  docker_cli_env_validate_seconds T1_DOCKER_EXEC_TIMEOUT_SECONDS \
+    "$T1_DOCKER_EXEC_TIMEOUT_SECONDS" 300 || return $?
+  docker_cli_env_validate_seconds T1_DOCKER_REMOVE_TIMEOUT_SECONDS \
+    "$T1_DOCKER_REMOVE_TIMEOUT_SECONDS" 300 || return $?
+  docker_cli_env_prepare false || return $?
+  T1_DOCKER_ENV_PREPARED=true
+}
+
+stop_control_postgres_forward() {
+  [ -n "$PORT_FORWARD_PID" ] || return 0
+  [ -n "$PORT_FORWARD_RECORD" ] || {
+    printf '[minikube-t1] ERROR: T1 port-forward has no structured ownership record; refusing ambiguous cleanup\n' >&2
     return 1
-  fi
-  if ! kill "$PORT_FORWARD_PID" >/dev/null 2>&1 && kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1; then
-    return 1
-  fi
-  if kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1; then
-    if wait "$PORT_FORWARD_PID" >/dev/null 2>&1; then
-      :
+  }
+  if [ ! -e "$PORT_FORWARD_RECORD" ] && [ ! -L "$PORT_FORWARD_RECORD" ]; then
+    if [ "$(pf_owner_process_state "$PORT_FORWARD_PID")" = dead ]; then
+      PORT_FORWARD_PID=""
+      PORT_FORWARD_RECORD=""
+      return 0
     fi
-  fi
-  if kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1; then
+    printf '[minikube-t1] ERROR: T1 port-forward ownership record disappeared while its process may still be live\n' >&2
     return 1
   fi
+  if ! pf_owner_cleanup_record "$PORT_FORWARD_RECORD" "$T2_PROFILE" \
+    "$T2_CONTEXT" "$PROJECT_DIR" "$PG_NAMESPACE" "$PG_SERVICE" \
+    "$LOCAL_PORT" 5432; then
+    printf '[minikube-t1] ERROR: T1 port-forward ownership validation or cleanup failed\n' >&2
+    return 1
+  fi
+  PORT_FORWARD_PID=""
+  PORT_FORWARD_RECORD=""
   return 0
 }
 
@@ -103,8 +140,8 @@ restore_gfs_runtime_credentials() {
   fi
   # Settle a Ready reader's leftover rollout claim first so restore does not
   # rollout restart it, and let any wait reconcile still needs judge
-  # readiness via the gfs-rollout-shim instead of the template generation
-  # HCC's gfsReconciler keeps rewriting.
+  # readiness via the gfs-rollout-shim instead of a leftover template
+  # generation.
   if ! T2_SKIP_LOCK=true T2_LOCK_TOKEN="$T2_LOCK_TOKEN" \
     T2_PROJECT_DIR="$T2_PROJECT_DIR" MINIKUBE_PROFILE="$T2_PROFILE" \
     CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" T2_PROFILE_ROOT="$T2_PROFILE_ROOT" \
@@ -150,17 +187,27 @@ cleanup_t1() {
   trap '' INT TERM
   if ! stop_control_postgres_forward; then
     status=1
+    T1_PORT_FORWARD_CLEANUP_OK=false
   fi
   if ! stop_isolated_postgres; then
+    status=1
+  fi
+  if ! cleanup_t1_docker_env; then
     status=1
   fi
   if ! restore_gfs_runtime_credentials; then
     status=1
   fi
-  if [ -n "$T1_TMP_DIR" ] && [ -d "$T1_TMP_DIR" ]; then rm -rf "$T1_TMP_DIR"; fi
+  T1_DURATION_SECONDS=$((SECONDS - T1_STARTED_SECONDS))
+  if [ "$T1_PORT_FORWARD_CLEANUP_OK" = true ] &&
+    [ -n "$T1_TMP_DIR" ] && [ -d "$T1_TMP_DIR" ]; then
+    rm -rf "$T1_TMP_DIR"
+  elif [ -n "$T1_TMP_DIR" ] && [ -d "$T1_TMP_DIR" ]; then
+    printf '[minikube-t1] preserving T1 temp directory because port-forward ownership cleanup was not proven: %s\n' "$T1_TMP_DIR" >&2
+  fi
   if [ "$status" -eq 0 ] && [ "$T1_STATUS" = PASS ]; then
-    t2_evidence_write T1 PASS "Real PostgreSQL suites passed; tests=$T1_TOTAL_TESTS passed=$T1_PASSED_TESTS pending=$T1_PENDING_TESTS; cleanup=PASS"
-    t2_evidence_write complete PASS "T1=PASS tests=$T1_TOTAL_TESTS passed=$T1_PASSED_TESTS pending=$T1_PENDING_TESTS cleanup=PASS"
+    t2_evidence_write T1 PASS "Real PostgreSQL suites passed; files=$T1_REPORTED_FILES/$T1_EXPECTED_FILES tests=$T1_TOTAL_TESTS passed=$T1_PASSED_TESTS pending=$T1_PENDING_TESTS duration=${T1_DURATION_SECONDS}s; cleanup=PASS"
+    t2_evidence_write complete PASS "T1=PASS files=$T1_REPORTED_FILES/$T1_EXPECTED_FILES tests=$T1_TOTAL_TESTS passed=$T1_PASSED_TESTS pending=$T1_PENDING_TESTS duration=${T1_DURATION_SECONDS}s cleanup=PASS"
   elif [ "$T1_STATUS" = PASS ]; then
     t2_evidence_write T1 FAIL "Real PostgreSQL suites passed but cleanup failed; cleanup=FAIL"
   fi
@@ -172,16 +219,13 @@ trap 'handle_t1_signal INT' INT
 trap 'handle_t1_signal TERM' TERM
 
 require_t1_commands() {
-  local command_name
-  for command_name in npm node docker; do
-    if ! command -v "$command_name" >/dev/null 2>&1; then
-      T1_NEXT_COMMAND="install or enable $command_name, then re-run the Real PostgreSQL lane"
-      die_t1 LOCAL_DEPENDENCY_MISSING "required local dependency is unavailable: $command_name"
-    fi
-  done
-  if ! docker info >/dev/null 2>&1; then
-    T1_NEXT_COMMAND='start Docker Desktop or the Docker daemon, then re-run T1'
-    die_t1 LOCAL_DEPENDENCY_MISSING 'Docker is required to start the isolated T1 PostgreSQL'
+  if ! real_pg_local_preflight "$PROJECT_DIR" true; then
+    T1_NEXT_COMMAND='repair the reported local prerequisite, then re-run the standalone Real PostgreSQL lane'
+    die_t1 "$REAL_PG_PREFLIGHT_ERROR_CODE" "$REAL_PG_PREFLIGHT_ERROR_MESSAGE"
+  fi
+  if ! node "$SCRIPT_DIR/../ci/certification-inputs.mjs" check --root "$PROJECT_DIR" --scope t1; then
+    T1_NEXT_COMMAND='prepare the reported local inputs explicitly (pinned producers: docs/testing/minikube-t2-runbook.md "Pinned producer inputs"), then re-run the standalone Real PostgreSQL lane'
+    die_t1 LOCAL_DEPENDENCY_MISSING 'certification input preflight failed before T1'
   fi
 }
 
@@ -226,6 +270,8 @@ sanitize_file() {
   [ -f "$file" ] || return 0
   T1_REDACT_PASSWORD="${T1_REDACT_PASSWORD:-${PG_PASSWORD:-}}" python3 - "$file" <<'PY'
 from pathlib import Path
+from urllib.parse import quote
+import json
 import os
 import re
 import sys
@@ -233,15 +279,59 @@ path = Path(sys.argv[1])
 text = path.read_text(errors="replace")
 password = os.environ.get("T1_REDACT_PASSWORD", "")
 if password:
-    text = text.replace(password, "<password-redacted>")
-text = re.sub(r"postgres(?:ql)?://[^\s\"'<>]+", "<minikube-postgres-dsn-redacted>", text)
-text = re.sub(r"(?i)(authorization:\s*bearer\s+)[^\s]+", r"\1<token-redacted>", text)
+    # Every spelling the password can take in a log or in the Vitest JSON
+    # reporter: verbatim, JSON-escaped once (a reporter message) and twice (a
+    # JSON document quoted inside a message) in both ensure_ascii spellings
+    # (JavaScript's JSON.stringify keeps non-ASCII literal; Python's default
+    # writes \uXXXX), percent-encoded by Python's quote() and by JavaScript's
+    # encodeURIComponent, which keeps !~*'() literal.
+    escaped = []
+    for ensure_ascii in (True, False):
+        once = json.dumps(password, ensure_ascii=ensure_ascii)[1:-1]
+        escaped += [once, json.dumps(once, ensure_ascii=ensure_ascii)[1:-1]]
+    spellings = (
+        password,
+        *escaped,
+        quote(password, safe=""),
+        quote(password, safe="-_.!~*'()"),
+    )
+    # Longest first so a spelling that contains another is replaced whole.
+    for spelling in sorted(set(spellings), key=len, reverse=True):
+        text = text.replace(spelling, "<password-redacted>")
+# A DSN loses its scheme-to-host span, credentials included, whatever the
+# password is. The scheme is case-insensitive and the userinfo runs to the first
+# "@", including the JSON escapes (\" and \\) a reporter message adds inside a
+# password. The host part stops at a backslash: inside the JSON reporter a DSN
+# is followed by the escape that closes its string (\"), and consuming it leaves
+# invalid JSON.
+text = re.sub(
+    r"(?i)postgres(?:ql)?://(?:(?:[^\s\"\\@]|\\[\"\\])*@)?[^\s\"'<>\\]+",
+    "<minikube-postgres-dsn-redacted>",
+    text,
+)
+# libpq conninfo (password=...), quoted or bare. A bare value stops at a quote
+# or a backslash so it cannot swallow the end of a JSON string.
+text = re.sub(
+    r"(?i)(password\s*=\s*)(?:'(?:\\.|[^'\\])*'|[^\s\"'\\]+)",
+    r"\1<password-redacted>",
+    text,
+)
+text = re.sub(r"(?i)(authorization:\s*bearer\s+)[^\s\"'\\]+", r"\1<token-redacted>", text)
 path.write_text(text)
 PY
 }
 
 list_real_pg_files() {
-  local package="$1"
+  local package="$1" file
+  if [ "$package" = control-api ]; then
+    # Reuse CI's validated census. Private producer suites require a separate
+    # authorized service/database lane, documented in the private PG runbook.
+    node "$PROJECT_DIR/scripts/ci/password-recovery-suite-contract.mjs" public |
+      while IFS= read -r file; do
+        printf '%s/%s\n' "$PROJECT_DIR" "$file"
+      done
+    return
+  fi
   find "$PROJECT_DIR/$package" -type f -name '*realPostgres*.test.ts' \
     ! -name 'realPostgres.requirement.ts' -print | sort
 }
@@ -266,42 +356,51 @@ require_isolated_control_api_files() {
   local path
   for path in \
     "$PROJECT_DIR/control-api/test/db.realPostgresMigration.integration.test.ts" \
-    "$PROJECT_DIR/control-api/test/gfsReaderRole.realPostgres.integration.test.ts"; do
+    "$PROJECT_DIR/control-api/test/gfsReaderRole.realPostgres.integration.test.ts" \
+    "$PROJECT_DIR/control-api/test/services.llmProviderAttemptAuthorization.realPostgres.integration.test.ts" \
+    "$PROJECT_DIR/control-api/test/llmProviderAttemptAuthorizer.cancellation.realPostgres.integration.test.ts"; do
     [ -f "$path" ] || {
-      T1_NEXT_COMMAND='restore the role-reset Real PostgreSQL suite files, then re-run T1'
+      T1_NEXT_COMMAND='restore the required isolated Real PostgreSQL suite files, then re-run T1'
       die_t1 ZERO_TESTS_EXECUTED "required isolated control-api suite is missing: $path"
     }
   done
 }
 
 start_isolated_postgres() {
+  if ! prepare_t1_docker; then
+    T1_NEXT_COMMAND='repair the isolated Docker runtime configuration, then re-run T1'
+    die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE \
+      'isolated T1 Docker runtime could not be prepared safely'
+  fi
   ISOLATED_PORT="$(choose_local_port)"
   ISOLATED_CONTAINER="evenfire-t1-isolated-pg-$$"
-  if ! docker run -d --rm --name "$ISOLATED_CONTAINER" \
+  if ! docker_cli_run_public t1-postgres-run "$T1_DOCKER_RUN_TIMEOUT_SECONDS" \
+    docker run -d --rm --name "$ISOLATED_CONTAINER" \
     -e POSTGRES_USER=postgres \
     -e POSTGRES_DB=postgres \
     -e POSTGRES_HOST_AUTH_METHOD=trust \
     -p "127.0.0.1:${ISOLATED_PORT}:5432" \
     "$T1_ISOLATED_PG_IMAGE" >/dev/null; then
     ISOLATED_CONTAINER=""
-    T1_NEXT_COMMAND='repair Docker image postgres:16-alpine, then re-run T1'
+    T1_NEXT_COMMAND='confirm Docker Desktop can run postgres:16-alpine, then re-run make minikube-t2 or make minikube-t2-real-postgres on the owned profile; do not docker run probes or docker desktop restart'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'isolated T1 PostgreSQL container failed to start'
   fi
   if ! wait_for_tcp "$ISOLATED_PORT"; then
-    T1_NEXT_COMMAND='repair Docker networking for the isolated T1 PostgreSQL, then re-run T1'
+    T1_NEXT_COMMAND='re-run make minikube-t2 or make minikube-t2-real-postgres on the owned profile; do not docker run probes, docker desktop restart, or experiment with published ports'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'isolated T1 PostgreSQL did not become reachable'
   fi
   local deadline ready=false
   deadline=$((SECONDS + T1_TIMEOUT))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if docker exec "$ISOLATED_CONTAINER" pg_isready -U postgres >/dev/null 2>&1; then
+    if docker_cli_run_public t1-postgres-ready-probe "$T1_DOCKER_EXEC_TIMEOUT_SECONDS" \
+      docker exec "$ISOLATED_CONTAINER" pg_isready -U postgres >/dev/null 2>&1; then
       ready=true
       break
     fi
     sleep 1
   done
   if [ "$ready" != true ]; then
-    T1_NEXT_COMMAND='inspect the isolated T1 PostgreSQL container, then re-run T1'
+    T1_NEXT_COMMAND='re-run make minikube-t2 or make minikube-t2-real-postgres on the owned profile; do not docker run probes, docker desktop restart, or experiment with published ports'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'isolated T1 PostgreSQL did not become ready'
   fi
   ISOLATED_DSN="$(printf '%s' "$ISOLATED_PORT" | python3 -c '
@@ -312,11 +411,60 @@ print("postgresql://postgres@127.0.0.1:" + port + "/postgres", end="")
 ')"
 }
 
+# Print the reporter counters and every non-passing file and test. The file must
+# already have gone through sanitize_file. A suite that fails before any test
+# runs (beforeAll, import error) has no assertionResults: its only diagnosis is
+# the file-level `message`, so it is printed right after the FAILED FILE line.
+print_reporter_failure_details() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+print(
+    "T1 reporter counters:",
+    {
+        key: result.get(key)
+        for key in (
+            "success",
+            "numTotalTestSuites",
+            "numPassedTestSuites",
+            "numFailedTestSuites",
+            "numPendingTestSuites",
+            "numTotalTests",
+            "numPassedTests",
+            "numFailedTests",
+            "numPendingTests",
+        )
+    },
+)
+for test_result in result.get("testResults", []):
+    if test_result.get("status") == "passed":
+        continue
+    print(f"FAILED FILE: {test_result.get('name')}")
+    if test_result.get("message"):
+        print(test_result["message"])
+    for assertion in test_result.get("assertionResults", []):
+        if assertion.get("status") == "passed":
+            continue
+        print(f"FAILED TEST: {assertion.get('fullName') or assertion.get('title')}")
+        for message in assertion.get("failureMessages", []):
+            print(message)
+PY
+}
+
 run_suite() {
   local package="$1" lane="$2" admin_url="$3"
-  local expected_files=0 file log_file json_file stats
+  local expected_files=0 reported_files=0 file log_file json_file stats selection
+  local suite_started_seconds="$SECONDS" suite_duration_seconds=0
   local -a files=() vitest_filters=()
 
+  if ! selection="$(list_real_pg_files "$package")"; then
+    T1_NEXT_COMMAND='restore the exact PostgreSQL suite manifest and its files, then re-run T1'
+    die_t1 REAL_PG_REPORT_INCOMPLETE "PostgreSQL suite inventory could not be validated for $package"
+    return 1
+  fi
   while IFS= read -r file; do
     [ -z "$file" ] && continue
     if [ "$package" = control-api ]; then
@@ -330,7 +478,7 @@ run_suite() {
     fi
     files+=("$file")
     vitest_filters+=("${file#"$PROJECT_DIR/$package/"}")
-  done < <(list_real_pg_files "$package")
+  done <<< "$selection"
 
   expected_files="${#files[@]}"
   if ! [[ "$expected_files" =~ ^[1-9][0-9]*$ ]]; then
@@ -342,6 +490,10 @@ run_suite() {
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE "Real PostgreSQL $lane DSN is empty for $package"
   fi
 
+  if [ "$package" = control-api ]; then
+    printf '[minikube-t1] private producer PostgreSQL lanes: NOT_RUN; see docs/testing/password-recovery-private-postgres.md\n'
+    t2_evidence_write private-producer NOT_RUN 'Member Registration producer suites require the separate private PostgreSQL lane'
+  fi
   log_file="$T1_TMP_DIR/$(printf '%s' "$package-$lane" | tr / _).log"
   json_file="$T1_TMP_DIR/$(printf '%s' "$package-$lane" | tr / _).json"
   printf '[minikube-t1] running %s %s Real PostgreSQL suites (%s files)\n' \
@@ -354,8 +506,9 @@ run_suite() {
   (
     cd "$PROJECT_DIR/$package"
     CONTROL_API_REAL_PG_ADMIN_URL="$admin_url" \
-    CONTROL_API_REAL_PG_REQUIRED=1 FORCE_COLOR=0 NO_COLOR=1 \
-      npm test -- --run "${vitest_filters[@]}" --reporter=json --outputFile="$json_file"
+    CONTROL_API_REAL_PG_REQUIRED=1 FORCE_COLOR=0 NO_COLOR=1 VITEST_MAX_WORKERS=1 \
+      npm test -- --run --no-file-parallelism --maxWorkers=1 \
+        "${vitest_filters[@]}" --reporter=json --outputFile="$json_file"
   ) >"$log_file" 2>&1 || suite_status=$?
   sanitize_file "$log_file"
   sanitize_file "$json_file"
@@ -364,14 +517,37 @@ run_suite() {
     T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
     die_t1 ZERO_TESTS_EXECUTED "Real PostgreSQL reporter produced no result for $package ($lane)"
   }
-  # Vitest's suite counters include nested describe blocks, so they are not
-  # comparable to the number of physical *realPostgres*.test.ts files above.
-  # Validate the reporter's own total/passed suite counts instead; the file
-  # discovery count remains a separate zero-selection guard.
-  if ! stats="$(python3 - "$json_file" <<'PY'
+  # Vitest's suite counters include nested describe blocks, so compare the
+  # physical selection with testResults[].name instead of suite counters.
+  # This proves that every discovered file, and no unexpected file, ran.
+  if ! stats="$(python3 - "$json_file" "$PROJECT_DIR/$package" "${vitest_filters[@]}" <<'PY'
 import json
 import sys
-result = json.loads(open(sys.argv[1]).read())
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+package_root = Path(sys.argv[2]).resolve()
+expected = [(package_root / value).resolve() for value in sys.argv[3:]]
+test_results = result.get("testResults")
+if not isinstance(test_results, list) or not test_results:
+    print("reporter testResults is missing or empty", file=sys.stderr)
+    sys.exit(2)
+reported = []
+for item in test_results:
+    name = item.get("name") if isinstance(item, dict) else None
+    if not isinstance(name, str) or not name:
+        print("reporter contains a test result without a physical file name", file=sys.stderr)
+        sys.exit(2)
+    path = Path(name)
+    reported.append((path if path.is_absolute() else package_root / path).resolve())
+if len(reported) != len(set(reported)):
+    print("reporter contains duplicate physical file names", file=sys.stderr)
+    sys.exit(2)
+if set(reported) != set(expected):
+    missing = sorted(str(path) for path in set(expected) - set(reported))
+    unexpected = sorted(str(path) for path in set(reported) - set(expected))
+    print(f"reporter physical file mismatch missing={missing} unexpected={unexpected}", file=sys.stderr)
+    sys.exit(2)
 total_suites = int(result.get("numTotalTestSuites") or 0)
 passed_suites = int(result.get("numPassedTestSuites") or 0)
 failed_suites = int(result.get("numFailedTestSuites") or 0)
@@ -382,22 +558,36 @@ pending_tests = int(result.get("numPendingTests") or 0)
 total_tests = int(result.get("numTotalTests") or 0)
 success = bool(result.get("success"))
 print(total_suites, passed_suites, failed_suites, passed_tests, failed_tests,
-      pending_files, pending_tests, total_tests, int(success))
+      pending_files, pending_tests, total_tests, int(success), len(expected),
+      len(reported))
 PY
   )"; then
     cat "$log_file" >&2 || true
     cat "$json_file" >&2 || true
     T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
-    die_t1 ZERO_TESTS_EXECUTED "Real PostgreSQL reporter was unreadable for $package ($lane)"
+    die_t1 REAL_PG_REPORT_INCOMPLETE "Real PostgreSQL reporter did not prove the exact file set for $package ($lane)"
   fi
   read -r total_suites passed_suites failed_suites passed_tests failed_tests \
-    pending_files pending_tests total_tests success <<< "$stats"
+    pending_files pending_tests total_tests success expected_files reported_files <<< "$stats"
+  # Durable evidence: the structure and results of this reporter, without its
+  # free-text messages. Written before the verdict so a failing lane keeps it
+  # too; a lane whose evidence cannot be kept does not pass.
+  if [ -z "${T2_EVIDENCE_DIR:-}" ] || ! python3 "$SCRIPT_DIR/t1-reporter-projection.py" \
+    "$json_file" "$PROJECT_DIR/$package" "$package" "$lane" \
+    "$T2_EVIDENCE_DIR/logs/t1-$(printf '%s' "$package-$lane" | tr / _).results.json"; then
+    T1_NEXT_COMMAND='restore a writable evidence directory, then re-run T1'
+    die_t1 REAL_PG_REPORT_INCOMPLETE "T1 reporter evidence could not be persisted for $package ($lane)"
+  fi
+  T1_EXPECTED_FILES=$((T1_EXPECTED_FILES + expected_files))
+  T1_REPORTED_FILES=$((T1_REPORTED_FILES + reported_files))
   T1_TOTAL_TESTS=$((T1_TOTAL_TESTS + total_tests))
   T1_PASSED_TESTS=$((T1_PASSED_TESTS + passed_tests))
   T1_PENDING_TESTS=$((T1_PENDING_TESTS + pending_tests))
   if [ "$success" -ne 1 ] || [ "$total_suites" -le 0 ] || \
      [ "$passed_suites" -ne "$total_suites" ] || [ "$failed_suites" -ne 0 ] || \
      [ "$failed_tests" -ne 0 ]; then
+    cat "$log_file" >&2 || true
+    print_reporter_failure_details "$json_file" >&2 || true
     T1_NEXT_COMMAND='repair the failed or incomplete Real PostgreSQL lane, then re-run T1'
     die_t1 REAL_PG_SUITE_FAILED "Real PostgreSQL reporter did not pass every suite in $package ($lane)"
   fi
@@ -413,8 +603,9 @@ PY
     T1_NEXT_COMMAND='repair the failed or incomplete Real PostgreSQL lane, then re-run T1'
     die_t1 REAL_PG_SUITE_FAILED "Vitest process exited $suite_status for $package ($lane)"
   fi
-  printf '[minikube-t1] PASS %s %s files=%s tests=%s skipped=0\n' \
-    "$package" "$lane" "$expected_files" "$passed_tests"
+  suite_duration_seconds=$((SECONDS - suite_started_seconds))
+  printf '[minikube-t1] PASS %s %s files=%s/%s tests=%s skipped=0 duration=%ss\n' \
+    "$package" "$lane" "$reported_files" "$expected_files" "$passed_tests" "$suite_duration_seconds"
 }
 
 main() {
@@ -445,6 +636,8 @@ main() {
     T1_NEXT_COMMAND="MINIKUBE_PROFILE=$T2_PROFILE make minikube-setup-local"
     die_t1 POSTGRES_NOT_READY 'control-postgres did not become Ready'
   fi
+  # Close the phase t2_evidence_init opened before the suites start.
+  t2_evidence_write preflight PASS 'marker, process and control-postgres readiness checks passed'
 
   T1_TMP_DIR="$(mktemp -d "$T1_TMP_ROOT/evenfire-t1.XXXXXX")"
   PG_USER="$(secret_field POSTGRES_USER)"
@@ -466,13 +659,34 @@ main() {
     --address=127.0.0.1 svc/"$PG_SERVICE" "$LOCAL_PORT:5432" \
     >"$T1_TMP_DIR/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
+  PORT_FORWARD_RECORD="$T1_TMP_DIR/control-postgres-forward.pid"
+  # Give the direct child a 0.2 s head start before ownership recording. The
+  # record call (pf_owner_record_process) waits through
+  # pf_owner_await_kubectl_exec, which polls up to PF_OWNER_EXEC_ATTEMPTS
+  # times (default 100) every PF_OWNER_EXEC_DELAY seconds (default 0.05) for
+  # the PID to exec kubectl, then proves its exact argv/process-start
+  # identity. If that identity cannot be proven, signal only the still-owned
+  # shell child and fail the lane.
+  pf_owner_pause 0.2
+  if ! pf_owner_record_process "$PORT_FORWARD_RECORD" "$PORT_FORWARD_PID" \
+    "$T2_PROFILE" "$T2_CONTEXT" "$PROJECT_DIR" "$PG_NAMESPACE" \
+    "$PG_SERVICE" "$LOCAL_PORT" 5432; then
+    pf_owner_abort_child "$PORT_FORWARD_PID" "$T2_CONTEXT" "$PG_NAMESPACE" \
+      "$PG_SERVICE" "$LOCAL_PORT" 5432 || true
+    # kubectl may have started and exited (for example the port was taken):
+    # its own error is in the log.
+    sanitize_file "$T1_TMP_DIR/port-forward.log"
+    cat "$T1_TMP_DIR/port-forward.log" >&2 || true
+    T1_NEXT_COMMAND='repair the profile-owned port-forward and re-run T1'
+    die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'control-postgres port-forward ownership could not be proven'
+  fi
   if ! wait_for_tcp "$LOCAL_PORT"; then
     sanitize_file "$T1_TMP_DIR/port-forward.log"
     cat "$T1_TMP_DIR/port-forward.log" >&2 || true
     T1_NEXT_COMMAND='repair the profile-owned port-forward and re-run T1'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'control-postgres port-forward did not become reachable'
   fi
-  if ! kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1; then
+  if [ "$(pf_owner_process_state "$PORT_FORWARD_PID")" != live ]; then
     sanitize_file "$T1_TMP_DIR/port-forward.log"
     cat "$T1_TMP_DIR/port-forward.log" >&2 || true
     T1_NEXT_COMMAND='repair the profile-owned port-forward and re-run T1'
@@ -498,7 +712,16 @@ print("postgresql://" + quote(user.decode(), safe="") + ":" + quote(password.dec
   run_suite gfs-controller shared "$ADMIN_DSN"
   unset PG_USER PG_PASSWORD PG_DATABASE T1_REDACT_PASSWORD
   unset ADMIN_DSN ISOLATED_DSN
-  stop_isolated_postgres
+  if ! stop_isolated_postgres; then
+    T1_NEXT_COMMAND='remove the isolated T1 PostgreSQL container, then re-run T1'
+    die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE \
+      'isolated T1 PostgreSQL cleanup failed or exceeded its deadline'
+  fi
+  if ! cleanup_t1_docker_env; then
+    T1_NEXT_COMMAND='repair the task-local Docker configuration cleanup, then re-run T1'
+    die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE \
+      'isolated T1 Docker runtime cleanup failed'
+  fi
   T1_STATUS=PASS
   # PASS evidence is finalized by cleanup_t1 only after the profile restore and
   # lock release path has completed successfully.
@@ -506,6 +729,9 @@ print("postgresql://" + quote(user.decode(), safe="") + ":" + quote(password.dec
   printf 'T1_TESTS=%s\n' "$T1_TOTAL_TESTS"
   printf 'T1_PASSED_TESTS=%s\n' "$T1_PASSED_TESTS"
   printf 'T1_PENDING_TESTS=%s\n' "$T1_PENDING_TESTS"
+  printf 'T1_EXPECTED_FILES=%s\n' "$T1_EXPECTED_FILES"
+  printf 'T1_REPORTED_FILES=%s\n' "$T1_REPORTED_FILES"
+  printf 'T1_DURATION_SECONDS=%s\n' "$((SECONDS - T1_STARTED_SECONDS))"
   printf 'T1_EVIDENCE=%s\n' "$T2_EVIDENCE_FILE"
   printf '[minikube-t1] T1 PASS: Real PostgreSQL executed against the verified local profile\n'
 }

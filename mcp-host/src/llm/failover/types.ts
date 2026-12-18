@@ -11,7 +11,8 @@
  * The closed catalogue of error classes that may trigger a fallback (spec
  * §3-R5.2). Defined as a mapping over the real `(LlmErrorCode, retryable)`
  * tuples — `provider_unavailable` has no dedicated error code; it composes
- * `ModelOverloaded ∪ (ApiCallFailed ∧ retryable)`. See {@link classifyFailoverClass}.
+ * `ModelOverloaded ∪ ControlPlaneUnavailable ∪ (ApiCallFailed ∧ retryable)`.
+ * See {@link classifyFailoverClass}.
  */
 export type FailoverClass = 'insufficient_quota' | 'auth' | 'provider_unavailable' | 'rate_limited'
 
@@ -53,6 +54,12 @@ export interface LlmPolicy {
   triggerOn: FailoverClass[]
   /** Ordered fallback list, tried in order. Non-empty. */
   fallbacks: FallbackEntry[]
+  /**
+   * Token-budget denials (`providerCode=budget_denied`) are terminal by
+   * default. Set true only when the operator explicitly opts a Host into
+   * failing over after a Codex/control-plane budget block.
+   */
+  budgetDeniedFailover?: boolean
 }
 
 /** A target the engine attempts on a given call. */

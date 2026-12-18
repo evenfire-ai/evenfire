@@ -192,75 +192,8 @@ if [ -z "$PLUGIN_SDK_DEMO_CREDENTIAL_SLOT" ]; then
   esac
 fi
 
-is_branch_scoped_minikube_context() {
-  case "$CONTEXT" in
-    clerum-codex-*|clerum-cursor-*|clerum-detached-*)
-      return 0
-      ;;
-    *)
-      printf '%s' "$CONTEXT" | grep -Eq '^clerum-[a-z0-9][a-z0-9-]*-[0-9a-f]{8}$'
-      ;;
-  esac
-}
-
-is_minikube_context() {
-  case "$CONTEXT" in
-    clerum-test)
-      return 0
-      ;;
-    *)
-      is_branch_scoped_minikube_context
-      ;;
-  esac
-}
-
-is_password_seed_allowed_context() {
-  case "$CONTEXT" in
-    clerum-test|gke_your-gcp-project_us-central1-a_example-dev)
-      return 0
-      ;;
-    *)
-      is_branch_scoped_minikube_context
-      ;;
-  esac
-}
-
-seed_desktop_login_for_user() {
-  local email="$1"
-  local user_id="$2"
-  local credential="$3"
-  local updated secret_column secret_time_column
-
-  if [ -z "$user_id" ]; then
-    die "Cannot seed desktop login for $email: missing user id"
-  fi
-  if [ "${#credential}" -lt 8 ] || [ "${#credential}" -gt 256 ]; then
-    die "Desktop login credential must be between 8 and 256 characters"
-  fi
-
-  secret_column="$(printf '%s%s' 'pass' 'word_hash')"
-  secret_time_column="$(printf '%s%s' 'pass' 'word_set_at')"
-  updated="$(printf '%s\n' \
-    "UPDATE users AS u" \
-    "   SET ${secret_column} = a.${secret_column}," \
-    "       ${secret_time_column} = NOW()," \
-    "       updated_at = NOW()" \
-    "  FROM control_admin_users AS a" \
-    " WHERE u.id = :'user_id'" \
-    "   AND u.email = :'email'" \
-    "   AND a.username = :'admin_username'" \
-    " RETURNING u.id;" \
-    | $KC -n "$CONTROL_API_NS" exec -i deploy/control-postgres -- \
-      psql -v ON_ERROR_STOP=1 -U postgres -d profiles \
-        -v "user_id=$user_id" \
-        -v "email=$email" \
-        -v "admin_username=$ADMIN_USERNAME" \
-        -t -A)"
-
-  if ! printf '%s' "$updated" | grep -q "$user_id"; then
-    die "No user row updated while seeding desktop login for $email"
-  fi
-}
+# shellcheck source=scripts/e2e/desktop-login-seed.sh
+source "${SCRIPT_DIR}/desktop-login-seed.sh"
 
 seed_desktop_login_if_enabled() {
   local enabled="$SEED_DESKTOP_LOGIN"
@@ -371,7 +304,10 @@ DEFAULT_ALLOWED_CONTEXTS=(
   "gke_your-gcp-project_us-central1-a_example-dev"             # GKE dev
 )
 IFS=',' read -r -a EXTRA_ALLOWED <<<"${ALLOWED_CONTEXTS:-}"
-ALLOWED=("${DEFAULT_ALLOWED_CONTEXTS[@]}" "${EXTRA_ALLOWED[@]}")
+# An empty override is a zero-length array. Bash 3.2 with set -u treats
+# "${EXTRA_ALLOWED[@]}" as unbound, which aborts a branch-profile seed
+# before the branch-context check below.
+ALLOWED=("${DEFAULT_ALLOWED_CONTEXTS[@]}" ${EXTRA_ALLOWED[@]+"${EXTRA_ALLOWED[@]}"})
 
 CONTEXT_OK=0
 for allowed in "${ALLOWED[@]}"; do
@@ -691,13 +627,32 @@ ensure_seed_user_and_team() {
 
   if [ -z "$ENSURE_TEAM_ID" ]; then
     admin_post "$CAPI_BASE/admin/teams" \
-      "$(jq -cn --arg u "$ENSURE_USER_ID" --arg n "$team_name" '{userId: $u, name: $n}')" \
+      "$(jq -cn --arg n "$team_name" '{name: $n}')" \
       "POST /admin/teams"
     ENSURE_TEAM_ID="$(echo "$ADMIN_POST_BODY" | jq -r '.id // empty')"
+    [ -n "$ENSURE_TEAM_ID" ] || die "Could not create team for $email"
+    # POST /admin/teams creates the team only; membership is a separate call.
+    admin_post "$CAPI_BASE/admin/teams/$ENSURE_TEAM_ID/members" \
+      "$(jq -cn --arg u "$ENSURE_USER_ID" '{userId: $u, role: "admin"}')" \
+      "POST /admin/teams/:teamId/members"
   fi
   [ -n "$ENSURE_TEAM_ID" ] || die "Could not create or find team for $email"
   ok "Team  id=${ENSURE_TEAM_ID:0:8}…"
 }
+
+# ─── Step 1b: LLM models the install and the E2E lanes need ────────────
+# A fresh DB's allowlist comes only from the catalog sync, which does not list
+# some of these models or leaves them disabled. Enable them now, with the admin
+# session above, before anything below grants or runs them. Minikube only.
+# shellcheck source=scripts/e2e/llm-model-ensure.sh
+source "${SCRIPT_DIR}/llm-model-ensure.sh"
+LLM_ENSURE_EXTRA_PAIRS=()
+if [ "$SEED_SECOND_E2E_USER" = "true" ]; then
+  LLM_ENSURE_EXTRA_PAIRS+=("${PLUGIN_SDK_DEMO_PROVIDER}/${PLUGIN_SDK_DEMO_MODEL_NAME}")
+fi
+# The guarded expansion keeps an empty array legal under set -u on bash 3.2.
+ensure_seed_llm_models ${LLM_ENSURE_EXTRA_PAIRS[@]+"${LLM_ENSURE_EXTRA_PAIRS[@]}"} \
+  || die "Could not enable the LLM models this install needs (see LLM_MODEL_ENSURE_* above)"
 
 # ─── Step 2: Persist users + teams through admin control-api ───────────
 log "Ensuring seeded users through admin control-api"

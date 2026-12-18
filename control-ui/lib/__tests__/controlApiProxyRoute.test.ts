@@ -1,5 +1,7 @@
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { GET, POST } from '../../app/control-api/[...path]/route'
 
 describe('control-ui control-api proxy route', () => {
@@ -35,6 +37,8 @@ describe('control-ui control-api proxy route', () => {
     expect(init.method).toBe('POST')
     expect(init.headers.get('authorization')).toBe('Bearer test-token')
     expect(init.headers.get('x-trace')).toBe('abc123')
+    expect(init.headers.get('x-forwarded-host')).toBe('localhost:3000')
+    expect(init.headers.get('x-forwarded-proto')).toBe('http')
     expect(init.headers.has('host')).toBe(false)
     expect(init.headers.has('content-length')).toBe(false)
     expect(init.signal).toBeDefined()
@@ -66,6 +70,36 @@ describe('control-ui control-api proxy route', () => {
     expect(init.body).toBeUndefined()
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toEqual({ items: [] })
+  })
+
+  it('forwards 429 status, body, and Retry-After metadata unchanged', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ message: 'Slow down', retryAfterSeconds: 7 }), {
+        status: 429,
+        statusText: '',
+        headers: {
+          'content-type': 'application/json',
+          'retry-after': '7',
+          'x-ratelimit-remaining': '0',
+        },
+      })
+    )
+
+    const req = new NextRequest('http://localhost:3000/control-api/api/v1/admin/llm/providers', {
+      method: 'GET',
+    })
+    const res = await GET(req, {
+      params: { path: ['api', 'v1', 'admin', 'llm', 'providers'] },
+    })
+
+    expect(res.status).toBe(429)
+    expect(res.headers.get('retry-after')).toBe('7')
+    expect(res.headers.get('x-ratelimit-remaining')).toBe('0')
+    await expect(res.json()).resolves.toEqual({
+      message: 'Slow down',
+      retryAfterSeconds: 7,
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
   })
 
   it('preserves encoded slashes in scoped Marketplace entry names', async () => {
@@ -157,7 +191,8 @@ describe('control-ui control-api proxy route', () => {
     })
 
     it('arms the abort timeout with the env value for body-bearing methods', async () => {
-      process.env[ENV_KEY] = '300000'
+      // Differs from the default, so this case still proves the env value is read.
+      process.env[ENV_KEY] = '45000'
       const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
 
       const req = new NextRequest(
@@ -173,10 +208,34 @@ describe('control-ui control-api proxy route', () => {
         params: { path: ['api', 'v1', 'gfs', 'proxy', 'v1', 'resources', 'r1', 'children'] },
       })
 
-      expect(timeoutSpy).toHaveBeenCalledWith(300000)
+      expect(timeoutSpy).toHaveBeenCalledWith(45000)
     })
 
-    it('falls back to 30000ms when the env value is absent, NaN, non-positive, non-integer, or out-of-range', async () => {
+    it('defaults to the CONTROL_API_PROXY_TIMEOUT_MS value deploy/base sets', async () => {
+      const manifest = readFileSync(
+        resolve(__dirname, '../../../deploy/base/control-plane/control-ui.yaml'),
+        'utf8'
+      )
+      const entries = [
+        ...manifest.matchAll(/- name: CONTROL_API_PROXY_TIMEOUT_MS\n\s+value: "(\d+)"/g),
+      ]
+      expect(entries).toHaveLength(1)
+      const baseValue = Number(entries[0][1])
+
+      delete process.env[ENV_KEY]
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
+      const req = new NextRequest('http://localhost:3000/control-api/api/v1/admin/x', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ a: 1 }),
+      })
+
+      await POST(req, { params: { path: ['api', 'v1', 'admin', 'x'] } })
+
+      expect(timeoutSpy).toHaveBeenCalledWith(baseValue)
+    })
+
+    it('falls back to 300000ms when the env value is absent, NaN, non-positive, non-integer, or out-of-range', async () => {
       const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
 
       // Includes non-integer and out-of-range values: AbortSignal.timeout throws
@@ -195,12 +254,12 @@ describe('control-ui control-api proxy route', () => {
 
         await POST(req, { params: { path: ['api', 'v1', 'admin', 'x'] } })
 
-        expect(timeoutSpy).toHaveBeenCalledWith(30000)
+        expect(timeoutSpy).toHaveBeenCalledWith(300000)
       }
     })
 
     it('does not arm the proxy timeout for GET, so SSE streams are never cut', async () => {
-      process.env[ENV_KEY] = '300000'
+      process.env[ENV_KEY] = '45000'
       const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
 
       const req = new NextRequest(
@@ -212,6 +271,8 @@ describe('control-ui control-api proxy route', () => {
         params: { path: ['api', 'v1', 'admin', 'notifications', 'stream'] },
       })
 
+      // Witness: the handler proxied the GET, so the missing timeout is not a skipped path.
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1)
       expect(timeoutSpy).not.toHaveBeenCalled()
     })
   })

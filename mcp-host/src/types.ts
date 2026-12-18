@@ -11,6 +11,7 @@ import type { LlmProvider } from './llm/registryCore'
 export interface ModelConfig {
   provider: LlmProvider
   name: string
+  connectionRef?: string
 }
 
 /** Phase 7–8: Workspace memory configuration. */
@@ -44,11 +45,13 @@ export interface HeartbeatConfig {
 export interface HostSpec {
   host: string
   contextRef: string
-  secretRef: string
+  secretRef?: string
   channels?: string[]
   model?: ModelConfig
   /** Phase 6: Tool approval configuration. */
   approval?: ApprovalConfig
+  /** Helper sub-agents switch (raw; read through readSubAgentsConfig). */
+  subAgents?: unknown
   /** Phase 7–8: Workspace memory. */
   memory?: MemoryConfig
   /** Phase 7–8: Identity & personalization. */
@@ -146,9 +149,25 @@ export interface McpServerTransport {
  * McpServer authentication configuration.
  */
 export interface McpServerAuth {
-  type: 'none' | 'bearer' | 'basic' | 'apiKey'
+  type: 'none' | 'bearer' | 'basic' | 'apiKey' | 'oauth'
   secretRef?: string
   secretKey?: string
+}
+
+/**
+ * OAuth broker configuration for an mcp-server (auth.type === 'oauth').
+ *
+ * Mirrors the separate `spec.oauth` block on the CRD (projected by HCC). Only
+ * `grantScope` is strictly required for the mcp-host connection seam (dispatch
+ * of the per-connection partition); the rest is carried for the token-provider
+ * factory / diagnostics. `grantScope` defaults to 'user' when absent.
+ */
+export interface McpServerOAuth {
+  id?: string
+  provider?: string
+  grantScope?: 'user' | 'context'
+  scopes?: string[]
+  backgroundAccess?: boolean
 }
 
 /**
@@ -176,15 +195,14 @@ export interface McpServerStatus {
 export interface McpServerInfo {
   name: string
   description?: string
-  /**
-   * Present only for development/legacy in-process configuration. The HCC v2
-   * Host inventory deliberately omits Context identity: HCC derives it from
-   * the authenticated Host JWT and never returns it to the caller.
-   */
-  contextRef?: string
   transport: McpServerTransport
   /** Legacy development shape. HCC v2 returns only authRequired. */
   auth?: McpServerAuth
+  /**
+   * OAuth broker config; present iff auth.type === 'oauth'. Carries `grantScope`
+   * so the manager can dispatch the per-connection partition (user vs shared).
+   */
+  oauth?: McpServerOAuth
   /** Whether the scoped HCC credential route must return a bearer. */
   authRequired?: boolean
   /**
@@ -192,6 +210,40 @@ export interface McpServerInfo {
    * auth selector, or referenced Secret identity/resourceVersion changes.
    */
   credentialRevision?: string
+  /**
+   * Non-secret credential-mode policy emitted by the HCC v2 inventory. Drives the
+   * token-provider dispatch in the mcp-host seam (mini-spec §3.2): `static` uses
+   * the revision-locked getAuthToken route; `oauth-user`/`oauth-context` build a
+   * broker provider. Absent → treated as `static` (fail-closed). It carries NO
+   * authority (never contextRef/secretRef/token) — that is the invariant (I1)
+   * keeping it on the policy side of the decoder's forbidden-metadata guard.
+   */
+  authKind?: 'static' | 'oauth-user' | 'oauth-context'
+  /**
+   * Non-secret policy: `true` iff this is a REMOTE MCP server (an off-cluster,
+   * spec-compliant upstream reached over its published `transport.url`, e.g.
+   * Slack/Notion). It carries NO authority (like `authKind`, it stays on the
+   * policy side of the decoder's forbidden-metadata guard). Absent → local
+   * (in-cluster/own-image), the historical default. A remote oauth server is
+   * spec-compliant and 401s already at `initialize`, so mcp-host must (a) populate
+   * its catalog authenticated (never token-less), (b) connect to `transport.url`
+   * as the in-cluster HCC egress-proxy hop (http) — NOT as an external target to
+   * SSRF-guard: the external `baseUrl` is validated by control-api/HCC and never
+   * projected here — and (c) bypass the in-cluster MCP_PROXY_URL rail, because its
+   * egress goes through the HCC's own auth-passthrough proxy.
+   */
+  remote?: boolean
+  /**
+   * Non-secret transport quirk (mini-spec 19 §D-8, DEC-22/DEC-24): `true` iff the
+   * remote OAuth resource advertises `bearer_methods_supported:["body"]` (e.g.
+   * SEMrush) — the access token must ride the request BODY, not the
+   * `Authorization: Bearer` header. Sibling of `remote`: policy only, no
+   * authority, off the decoder's forbidden-metadata denylist, fail-safe to absent
+   * (= header, the historical default). The flag is wired end-to-end here; the
+   * actual body injection in client.ts is deferred pending a real wire contract
+   * (see the note at McpClient.createTransport).
+   */
+  bearerInBody?: boolean
   enabled: boolean
   status: McpServerStatus
 }
@@ -213,4 +265,18 @@ export interface ToolCallResult {
   toolName: string
   result: unknown
   isError: boolean
+  /**
+   * U5 reactive-consent marker. Present iff `manager.callTool` caught an
+   * `McpAuthError` with `status===401` on a server whose `auth.type==='oauth'`
+   * (both per-user and shared grantScope='context'): a live tool call surfaced a
+   * real 401 after the client's single forced-refresh retry, so the user must
+   * (re)connect. NEVER set for 403 (insufficient scope — terminal) nor for
+   * static/non-oauth servers. `toolRegistryAdapter` maps it to
+   * `metadata.connect_required`, which the tool-use loop turns into a durable
+   * `connect_required` suspension (spec §U5). Kept as a typed field so the marker
+   * is NOT flattened into an opaque error.
+   */
+  connectRequired?: {
+    mcpServerName: string
+  }
 }

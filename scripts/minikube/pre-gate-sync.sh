@@ -2,13 +2,20 @@
 # Enforces the "sync to minikube before every gate" rule from the platform E2E plan.
 
 set -euo pipefail
-set +u
-PRE_GATE_SYNC_CONFIG_ONLY="$PRE_GATE_SYNC_CONFIG_ONLY"
-set -u
+PRE_GATE_SYNC_CONFIG_ONLY="${PRE_GATE_SYNC_CONFIG_ONLY:-}"
+T2_SETUP_HANDOFF_EXPECTED="${T2_SETUP_HANDOFF_EXPECTED:-}"
+T2_SETUP_HANDOFF_TRANSITION="${T2_SETUP_HANDOFF_TRANSITION:-}"
+T2_SETUP_HANDOFF_ROOT="${T2_SETUP_HANDOFF_ROOT:-}"
+T2_SETUP_HANDOFF_TTL_SECONDS="${T2_SETUP_HANDOFF_TTL_SECONDS:-}"
 if [ -z "$PRE_GATE_SYNC_CONFIG_ONLY" ]; then PRE_GATE_SYNC_CONFIG_ONLY=false; fi
+if [ -z "$T2_SETUP_HANDOFF_EXPECTED" ]; then T2_SETUP_HANDOFF_EXPECTED=false; fi
+if [ -z "$T2_SETUP_HANDOFF_TTL_SECONDS" ]; then T2_SETUP_HANDOFF_TTL_SECONDS=300; fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -z "$T2_SETUP_HANDOFF_ROOT" ]; then
+  T2_SETUP_HANDOFF_ROOT="${PROJECT_DIR}/.local-notes/infra/t2-setup-handoffs"
+fi
 PROFILE="${MINIKUBE_PROFILE:-clerum-test}"
 KC="kubectl --context=${PROFILE}"
 # shellcheck source=t2-worktree-id.sh
@@ -66,6 +73,14 @@ if [ "$PRE_GATE_SYNC_CONFIG_ONLY" != true ]; then
   t2_context_check
   t2_profile_status
   t2_profile_context_identity_check
+  # Every render below (image-mode.sh's tag-override copy, the control-api
+  # migration, deploy-all) must carry THIS profile's Profile UI origin, and the
+  # copy is taken from the working tree, so the generated patch is written here,
+  # after the identity checks refused any profile this checkout does not own.
+  # Skipped with PRE_GATE_SYNC_CONFIG_ONLY: tests source this script over the
+  # real checkout and must not rewrite the developer's patch.
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context "${PROFILE}" --overlay-dir "${PROJECT_DIR}/deploy/overlays/minikube"
 fi
 
 log() {
@@ -109,6 +124,13 @@ fi
 source "${SCRIPT_DIR}/pre-gate-runtime.sh"
 # shellcheck source=scripts/minikube/pre-gate-incremental.sh
 source "${SCRIPT_DIR}/pre-gate-incremental.sh"
+# shellcheck source=scripts/minikube/t2-setup-handoff.sh
+source "${SCRIPT_DIR}/t2-setup-handoff.sh"
+
+case "${T2_SETUP_HANDOFF_EXPECTED}" in
+  true|false) ;;
+  *) log "ERROR: T2_SETUP_HANDOFF_EXPECTED must be true or false"; exit 1 ;;
+esac
 
 # A database/schema migration must not race the eager workflow reconciler. Keep
 # the existing replica count so a failed gate restores the branch-owned
@@ -350,10 +372,21 @@ persist_cluster_marker() {
 run_if_changed() {
   local dir="$1"
   local cmd="$2"
-  local fingerprint
+  local fingerprint t0_inputs_changed=false
 
   fingerprint="$(fingerprint_dir "${dir}")"
-  if has_changed "pkg:${dir}" "${fingerprint}"; then
+  if [[ "$dir" == mcp-host && "$GATE_NAME" == minikube-t2 && "$T2_SKIP_LOCK" == true &&
+        -n "${T2_MCP_UNIT_INPUTS:-}" ]]; then
+    if node "$SCRIPT_DIR/mcp-unit-inputs.mjs" match "$PROJECT_DIR" "$T2_MCP_UNIT_INPUTS"; then
+      log "Reusing T0 unit tests for ${dir}"
+      persist_state "pkg:${dir}" "${fingerprint}"
+      return 0
+    fi
+    log "T0 unit test receipt did not match for ${dir}"
+    # A previously cached source fingerprint does not cover changed test inputs.
+    t0_inputs_changed=true
+  fi
+  if [[ "$t0_inputs_changed" == true ]] || has_changed "pkg:${dir}" "${fingerprint}"; then
     log "Running targeted unit tests for ${dir}"
     (
       cd "${PROJECT_DIR}/${dir}"
@@ -471,11 +504,10 @@ converge_gfs_reader_after_restore() {
   fi
   log "Restarting gfs/${deployment} after credential restore (${ready:-0}/${desired} Ready)"
   rollout_restart_with_retry gfs "${deployment}"
-  # HCC's gfsReconciler strips the restartedAt annotation, so the restart may
-  # not replace pods and a generation-based rollout status loops until
-  # timeout. Delete live unready reader pods once so they re-read the
-  # restored Secret without waiting out CrashLoopBackOff, then judge
-  # readiness directly.
+  # HCC's gfsReconciler now preserves restartedAt. Delete live unready reader
+  # pods once so they re-read the restored Secret without waiting out
+  # CrashLoopBackOff, then judge readiness directly (leftover ReplicaSets can
+  # still make a generation-based rollout status wait the wrong revision).
   local pod_rows pod_name pod_ready pod_deleting
   if ! pod_rows="$(${KC} get pods -n gfs -l 'app=gfs-controller,clerum.io/gfsc-role=reader' -o \
     'jsonpath={range .items[*]}{.metadata.name}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.metadata.deletionTimestamp}{"\n"}{end}' \
@@ -540,8 +572,7 @@ provision_gfs_serving() {
     # Settle a Ready reader first so reconcile does not restart it and
     # race HCC's gfsReconciler during kubectl rollout status. If reconcile
     # still needs a reader rollout, the gfs-rollout-shim PATH prefix makes
-    # that wait judge readiness instead of the template generation HCC keeps
-    # rewriting.
+    # that wait judge readiness instead of a leftover ReplicaSet generation.
     if ! settle_gfs_reader_rollout; then
       log "ERROR: unable to settle the branch-owned GFS reader rollout before credential reconciliation"
       exit 1
@@ -645,11 +676,40 @@ if [[ "${FORCE_RESTART}" == "true" ]] || has_changed infra "${infra_fingerprint}
   infra_changed=true
 fi
 
+setup_handoff_result=not-expected
+if [[ "${T2_SETUP_HANDOFF_EXPECTED}" == "true" ]]; then
+  if [[ "${GATE_NAME}" != "minikube-t2" || "${T2_SKIP_LOCK}" != "true" ||
+        "${IMAGE_SOURCE}" != "local" ]]; then
+    log "ERROR: setup-complete handoff requires the inherited minikube-t2 lease and local image mode"
+    exit 1
+  fi
+  if T2_PROJECT_DIR="${T2_PROJECT_DIR}" T2_WORKTREE_ID="${T2_WORKTREE_ID}" \
+    T2_RUN_ID="${T2_RUN_ID}" T2_PROFILE="${T2_PROFILE}" T2_CONTEXT="${T2_CONTEXT}" \
+    T2_BRANCH="${T2_BRANCH}" T2_HEAD="${T2_HEAD}" T2_SKIP_LOCK="${T2_SKIP_LOCK}" \
+    T2_LOCK_KEY="${T2_LOCK_KEY}" T2_LOCK_TOKEN="${T2_LOCK_TOKEN}" \
+    T2_IMAGE_MANIFEST="${T2_IMAGE_MANIFEST}" \
+    T2_SETUP_HANDOFF_ROOT="${T2_SETUP_HANDOFF_ROOT}" \
+    T2_SETUP_HANDOFF_TTL_SECONDS="${T2_SETUP_HANDOFF_TTL_SECONDS}" \
+    T2_SETUP_HANDOFF_TRANSITION="${T2_SETUP_HANDOFF_TRANSITION}" \
+      bash "${SCRIPT_DIR}/t2-setup-handoff.sh" consume -- \
+        make --no-print-directory minikube-verify-images; then
+    setup_handoff_result=consumed
+    log "Consumed the verified one-shot setup-complete handoff"
+  else
+    setup_handoff_result=rejected
+    cluster_changed=true
+    log "Setup-complete handoff was not accepted; forcing the safe full reconcile"
+  fi
+fi
+
 run_if_changed packages/workflow-runtime-core "npm test && npm run build"
 ensure_artifact packages/workflow-runtime-core dist/index.js "npm run build"
 # @clerum/network-policy-core is a file: dependency of workflow-recipes and
 # host-context-controller (issue #299). Run its node:test suite when it changes.
 run_if_changed packages/network-policy-core "npm test"
+# @clerum/external-channel-contracts holds the External Channels contracts and
+# their canonical fixtures. Run its node:test suite when it changes.
+run_if_changed packages/external-channel-contracts "npm test"
 run_if_changed control-api "npm test"
 run_if_changed external-rest-api "npm test"
 run_if_changed rpc-proxy "npm test"
@@ -663,6 +723,15 @@ run_if_changed desktop-app "npm test"
 
 if [[ "${cluster_changed}" == "true" ]]; then
   incremental_plan
+  if [[ "${T2_SETUP_HANDOFF_EXPECTED}" == "true" ]]; then
+    if ! t2_setup_handoff_apply_plan_result "${setup_handoff_result}"; then
+      log "ERROR: setup-complete handoff reached an ambiguous plan state"
+      exit 1
+    fi
+    if [[ "${setup_handoff_result}" == consumed ]]; then
+      log "Reusing the attested images/deployment from the completed full setup"
+    fi
+  fi
   log "Cluster sync plan before ${GATE_NAME}: images=$(incremental_target_summary), full-image-build=${INCREMENTAL_FULL_IMAGE_BUILD}, full-deployment=${INCREMENTAL_FULL_DEPLOYMENT}"
 
   if [[ "${INCREMENTAL_FULL_IMAGE_BUILD}" == "true" ||
@@ -723,7 +792,7 @@ if [[ "${cluster_changed}" == "true" ]]; then
     restore_control_api
     # The base manifest no longer declares connection-string (provisioning-owned
     # key), so deploy-all cannot clobber it. Provisioning must still run AFTER
-    # control-api migrations (0048 creates the least-privilege gfs_controller
+    # control-api migrations (0048_gfs_permission_store creates the least-privilege gfs_controller
     # role) for fresh profiles and to converge any stale credential before the
     # rest of the gate observes service readiness.
     provision_gfs_serving
@@ -767,13 +836,16 @@ if [[ "${cluster_changed}" == "true" ]]; then
   ensure_evenfire_registry
   incremental_restart_targets
 
-  # Both nginx gateway configs are mounted through subPath. Kubernetes updates
-  # the ConfigMaps but not the files in existing pods, so a deployment sync
-  # must roll both before any SDK or NP-08 runtime assertion.
+  # All three nginx gateway configs are mounted through subPath. Kubernetes
+  # updates the ConfigMaps but not the files in existing pods, so a deployment
+  # sync must roll all three before any SDK or NP-08 runtime assertion. The
+  # rpc gateway carries the redeem error_page mapping (#720).
   if [[ "${INCREMENTAL_FULL_DEPLOYMENT}" == "true" ||
         "${FORCE_RESTART}" == "true" ]]; then
     rollout_restart_with_retry control-plane nginx-workflow-approval-gateway
     rollout_if_present control-plane nginx-workflow-approval-gateway
+    rollout_restart_with_retry control-plane control-api-rpc-gateway
+    rollout_if_present control-plane control-api-rpc-gateway
     rollout_restart_with_retry control-plane host-context-controller-api-gateway
     rollout_if_present control-plane host-context-controller-api-gateway
   fi
@@ -781,11 +853,24 @@ if [[ "${cluster_changed}" == "true" ]]; then
   assert_workflow_gateway_prompt_bridge_finalization_route
   assert_hcc_gateway_np08_routes
 
+  hcc_edge_protocol="$(${KC} get deployment host-context-controller -n control-plane -o json | \
+    jq -er '[.spec.template.spec.containers[]?.env[]? |
+      select(.name == "CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL") | .value] |
+      if length == 1 then .[0] else error("protocol selector must be explicit") end')"
+  if [[ "${hcc_edge_protocol}" != "signed-assertion-v1" ]]; then
+    log "ERROR: HCC Host edge protocol selector must be signed-assertion-v1; refusing rollout"
+    exit 1
+  fi
+  # Upgrade order: control-api (restored above) signs the edge assertion, the
+  # RPC Proxy cohort that forwards it must be fully Ready before HCC can
+  # converge any Host Deployment, and the Hosts roll last.
+  rollout_if_present rpc-proxy rpc-proxy
+  bash "${SCRIPT_DIR}/rpc-proxy-edge-rollout-gate.sh" wait-proxy \
+    --context "${PROFILE}" --timeout-seconds 120
   rollout_if_present control-plane host-context-controller
   rollout_if_present control-plane workflow-recipes
   rollout_if_present control-plane control-ui
   rollout_if_present profiles external-rest-api
-  rollout_if_present rpc-proxy rpc-proxy
   rollout_namespace_deployments mcp-host
   rollout_if_present channels clerum-channel-reader
   rollout_if_present channels clerum-workflow-approval-request-reader

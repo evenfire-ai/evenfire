@@ -10,6 +10,7 @@ export type WorkflowPhase =
   | 'initializing'
   | 'running'
   | 'recovering'
+  | 'authorization_paused'
   | 'completed'
   | 'failed'
   | 'cancelled'
@@ -31,6 +32,11 @@ export function isTerminalStepPhase(phase: StepPhase): boolean {
 export interface AgentSpec {
   model: string
   provider: LlmProviderId
+  /**
+   * Optional static-credential Secret. Omitted for oauth-broker providers
+   * such as `codex-subscription`; Control API remains the OAuth custodian.
+   * `llm:codex:execute` is never a recipe-declared scope.
+   */
   secretRef?: {
     name: string
     namespace?: string // default: control-plane
@@ -201,6 +207,12 @@ export interface WorkflowConfig {
   enableSnippetRuntime?: boolean
   /** Plugin Workload SDK master switch (PLUGIN_WORKLOAD_SDK_ENABLED). */
   pluginWorkloadSdkEnabled?: boolean
+  /** Grok subscription master switch (WRC_GROK_SUBSCRIPTION_ENABLED). */
+  grokSubscriptionEnabled?: boolean
+  /** profile-ui origin for EvenDrive web links (WRC_PROFILE_UI_BASE_URL). */
+  profileUiBaseUrl?: string
+  /** Lets a loopback profile-ui origin through (WRC_ALLOW_LOOPBACK_PROFILE_UI). */
+  allowLoopbackProfileUi?: boolean
   maxWorkflowSteps: number
   allowedCoordinatorImagePrefixes?: string[]
   requireCoordinatorImageDigest?: boolean

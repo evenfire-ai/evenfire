@@ -15,7 +15,7 @@ export type DesktopCommandEligibility =
   | 'searchable-content'
   | 'composer-available'
   | 'app-mounted'
-  | 'conversation-origin'
+  | 'editor-work-available'
   | 'not-busy'
 
 export type SemanticShortcutBinding = {
@@ -45,8 +45,8 @@ export type DesktopCommandRuntimeContext = {
   searchableContent: boolean
   composerAvailable: boolean
   appMounted: boolean
-  conversationOriginAvailable: boolean
   applicationBusy: boolean
+  editorWorkAvailable: boolean
 }
 
 function tabSelectCommand<const Id extends `tabs.select${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8}`>(
@@ -92,6 +92,22 @@ const definitions = [
     defaultBinding: { key: 't', modifier: 'mod' },
     sources: ['host', 'sandbox'],
     eligibility: 'always',
+    modalPolicy: 'block',
+    actionOwner: 'renderer',
+    visibleInPalette: true,
+    visibleInSettings: true,
+  },
+  {
+    id: 'chat.switcher',
+    label: 'Open chats switcher',
+    description: 'Open and focus the open-chats selector in the app chat drawer.',
+    group: 'Chat',
+    order: 15,
+    // Mod+E is free of #350's chords (Mod+T/W/1..9, Ctrl+Tab, Mod+K, Mod+F,
+    // Mod+Shift+F, Mod+Shift+L, Mod+,).
+    defaultBinding: { key: 'e', modifier: 'mod' },
+    sources: ['host', 'sandbox'],
+    eligibility: 'app-mounted',
     modalPolicy: 'block',
     actionOwner: 'renderer',
     visibleInPalette: true,
@@ -211,6 +227,20 @@ const definitions = [
     visibleInSettings: true,
   },
   {
+    id: 'editor.unsavedEdits',
+    label: 'Unsaved edits…',
+    description: 'Resolve an unsaved editor draft that is out of view.',
+    group: 'Workspace',
+    order: 105,
+    defaultBinding: null,
+    sources: ['host'],
+    eligibility: 'editor-work-available',
+    modalPolicy: 'block',
+    actionOwner: 'renderer',
+    visibleInPalette: true,
+    visibleInSettings: false,
+  },
+  {
     id: 'settings.open',
     label: 'Open Settings',
     description: 'Open Desktop settings.',
@@ -323,34 +353,6 @@ const definitions = [
     visibleInSettings: false,
   },
   {
-    id: 'navigate.contexts',
-    label: 'Go to Contexts',
-    description: 'Open the Contexts workspace.',
-    group: 'Navigation',
-    order: 190,
-    defaultBinding: null,
-    sources: ['host', 'sandbox'],
-    eligibility: 'always',
-    modalPolicy: 'block',
-    actionOwner: 'renderer',
-    visibleInPalette: true,
-    visibleInSettings: false,
-  },
-  {
-    id: 'navigate.teams',
-    label: 'Go to Teams',
-    description: 'Open the Teams workspace.',
-    group: 'Navigation',
-    order: 200,
-    defaultBinding: null,
-    sources: ['host', 'sandbox'],
-    eligibility: 'always',
-    modalPolicy: 'block',
-    actionOwner: 'renderer',
-    visibleInPalette: true,
-    visibleInSettings: false,
-  },
-  {
     id: 'navigate.connectors',
     label: 'Go to Connectors',
     description: 'Open the Connectors workspace.',
@@ -366,8 +368,8 @@ const definitions = [
   },
   {
     id: 'navigate.files',
-    label: 'Go to Global File System',
-    description: 'Open the Global File System browser.',
+    label: 'Go to EvenDrive',
+    description: 'Open the EvenDrive browser.',
     group: 'Navigation',
     order: 220,
     defaultBinding: null,
@@ -420,20 +422,6 @@ const definitions = [
     visibleInPalette: true,
     visibleInSettings: false,
   },
-  {
-    id: 'app.backToConversation',
-    label: 'Back to conversation',
-    description: 'Return to the conversation that opened the current app.',
-    group: 'Workspace',
-    order: 260,
-    defaultBinding: null,
-    sources: ['host', 'sandbox'],
-    eligibility: 'conversation-origin',
-    modalPolicy: 'block',
-    actionOwner: 'renderer',
-    visibleInPalette: true,
-    visibleInSettings: false,
-  },
 ] as const satisfies readonly DesktopCommandDefinition[]
 
 export type DesktopCommandId = (typeof definitions)[number]['id']
@@ -473,7 +461,7 @@ export function isDesktopCommandEligible(
   }
   if (command.eligibility === 'searchable-content') return context.searchableContent
   if (command.eligibility === 'app-mounted') return context.appMounted
-  if (command.eligibility === 'conversation-origin') return context.conversationOriginAvailable
+  if (command.eligibility === 'editor-work-available') return context.editorWorkAvailable
   if (command.eligibility === 'not-busy') return !context.applicationBusy
   return context.composerAvailable
 }

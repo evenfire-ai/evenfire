@@ -1,35 +1,113 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { parseSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { AuthClient } from './authClient.js'
+import {
+  type BrowserSignInAttempt,
+  BrowserSignInAttempts,
+  type BrowserSignInClock,
+  createBrowserSignInSecrets,
+  mapDesktopLoginErrorLink,
+  mapRedeemAnswer,
+  parseRedeemResult,
+} from './browserSignIn.js'
+import {
+  type DesktopLoginLink,
+  type RedeemHttpAnswer,
+  buildDesktopLoginPageUrl,
+  buildLoginMethodsModel,
+  parseDesktopLoginLink,
+  readUsableOidc,
+} from './browserSignInModel.js'
+import { sameChatDeletionIdentity } from './chatStore.js'
 import { bindChatStoreForUser, unbindChatStore } from './chatStoreBinding.js'
 import {
   clearDesktopRuntimeConfigSelection,
   config,
   deleteDesktopRuntimeConfigOption,
+  getActiveDeploymentProfileUiBaseUrl,
   getActiveEnvKey,
   getActiveLegacyEnvKeys,
+  getActiveRuntimeConfigOptionId,
   getDesktopRuntimeConfigState,
+  getKnownDesktopRestEndpoints,
   hydrateDesktopRuntimeConfig,
   isDesktopRuntimeConfigured,
   resolveEnvKey,
   saveDesktopRuntimeConfig,
   selectDesktopRuntimeConfigOption,
+  validateRpcProxyBaseUrl,
 } from './config.js'
+import {
+  canonicalizeDesktopRestEndpoint,
+  sameDesktopRestEndpoint,
+} from './desktopEnvironmentUrl.js'
+import { fetchBoundedBytes, streamBoundedBytes } from './gfs/boundedDownload.js'
 import { type DelegationAffordances, delegationAffordances } from './gfs/delegation.js'
+import {
+  type EditorCandidateInput,
+  type EditorInvocation,
+  type EditorReadInput,
+  type EditorRequestReceipt,
+  type EditorWorkspaceFence,
+  editorDeadlineAtReceipt,
+  editorRouteUrl,
+  editorServiceBinding,
+  isEditorIfMatch,
+  sameEditorService,
+} from './gfs/editorAuthority.js'
+import {
+  type EditorReadFailure,
+  type EditorSaveOutcome,
+  classifyEditorReadFailure,
+  classifyEditorSave,
+} from './gfs/editorOutcome.js'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from './gfs/editorPolicy.js'
+import {
+  type EditorTextCodec,
+  EditorTextError,
+  decodeEditorText,
+  encodeEditorText,
+} from './gfs/editorTextCodec.js'
+import {
+  EditorContentError,
+  fetchEditorContent,
+  resolveEditorResource,
+} from './gfs/editorTransport.js'
 import {
   DesktopGfsUploadJob,
   DesktopUploadCapabilityError,
   type DesktopUploadInput,
   type DesktopUploadSession,
   type DesktopUploadTransport,
+  formatGfsUploadLimit,
 } from './gfs/upload.js'
-import { GfsClient, type GfsResourceView, parseSubjectKey } from './gfs/uriHandler.js'
+import {
+  GfsClient,
+  type GfsResourceView,
+  GfsUriError,
+  type ResolvedGfsResource,
+  parseGfsUri,
+  parseSubjectKey,
+} from './gfs/uriHandler.js'
+import {
+  type GfsWatchClient,
+  type GfsWatchClientDeps,
+  createGfsWatchClient,
+} from './gfs/watchClient.js'
 import { ApiError, requestJson, withTimeout } from './httpClient.js'
 import { MemberRegistrationServiceClient } from './memberRegistrationServiceClient.js'
 import { tryGetPluginSdkRuntime } from './pluginSdkRuntime.js'
+import { type PinnedPluginSurface, resolvePluginSurface } from './pluginSurfaceRegistry.js'
+import {
+  getDiscoveredProfileUiOrigin,
+  refreshProfileOrigin,
+  retainProfileOriginsForRestUrls,
+} from './profileOriginDiscovery.js'
 import { RpcProxyClient } from './rpcProxyClient.js'
 import { RpcTokenManager } from './rpcTokenManager.js'
+import { mapHideBatchResponse, prepareHideBatch } from './sessionCatalogHideBatch.js'
 import {
   ContextSharedFilesystemSummary,
   SharedFileListResult,
@@ -40,11 +118,22 @@ import {
   AccessCatalog,
   AgentWithMcpServers,
   ApprovalDecisionResult,
+  ApprovalMode,
+  ApprovalModeResult,
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
+  CatalogHideItem,
+  CatalogHideRejectionCode,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
+  ChatAuthorityScope,
   ContextBreakdownResult,
   DependencyHealth,
   DesktopAppInfo,
   DesktopReleaseStatus,
   DesktopRuntimeConfig,
+  DesktopRuntimeConfigHandoffSelection,
   ExternalChannelsSummary,
   HostActivitySnapshot,
   HostActivityStreamEvent,
@@ -54,28 +143,31 @@ import {
   HostRuntimeStatus,
   HostStatusStreamEvent,
   LoginBackendHint,
+  LoginMethodsAnswer,
+  LoginResult,
   PasswordLoginResult,
-  PendingApprovalLite,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   RpcAllowedServersResult,
+  RpcConnectorsResult,
   RpcScope,
-  SessionLifecycleState,
   SessionMe,
   SessionMessagesQuery,
   SessionMessagesResult,
   SessionState,
-  SessionTokensLite,
   SessionsListQuery,
   SessionsListResult,
   SetHostModelResult,
+  ShellAction,
   TaskProgressStreamEvent,
   TeamDirectoryResult,
   TeamMember,
   TeamSummary,
   TokenMetadata,
+  UpdateNotificationPreferencesInput,
   UserNotificationPreferences,
+  WakeHostResult,
+  WakeUnavailableReason,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -96,6 +188,13 @@ const HOST_WAKE_SCOPE: RpcScope = 'host:wake:write'
 const PROFILE_UI_BASE_URL_ORIGIN_ERROR =
   'PROFILE_UI_BASE_URL must be an origin URL with a root pathname and no search parameters'
 
+type RuntimeConfigDiscovery = {
+  profileId: string | null
+  externalRestApiBaseUrl: string
+  rpcProxyBaseUrl: string
+  appName: string
+}
+
 function normalizeExplicitProfileUiBaseUrl(rawValue: string): string | null {
   const value = rawValue.trim()
   if (!value) return null
@@ -115,13 +214,47 @@ function normalizeExplicitProfileUiBaseUrl(rawValue: string): string | null {
 
 function requireProfileUiBaseUrlForBrowserAction(): string {
   if (!config.desktopProfileUiBaseUrlExplicit) {
-    return config.desktopProfileUiBaseUrl
+    return getDiscoveredProfileUiOrigin() ?? config.desktopProfileUiBaseUrl
   }
   const explicitBaseUrl = normalizeExplicitProfileUiBaseUrl(config.desktopProfileUiBaseUrl)
   if (!explicitBaseUrl) {
     throw new Error(PROFILE_UI_BASE_URL_ORIGIN_ERROR)
   }
   return explicitBaseUrl
+}
+
+/**
+ * Guarded wrapper around `shell.openExternal` for URLs that originate in data
+ * (server responses, config, deep-links) rather than fixed constants. Electron
+ * hands a non-web scheme (`file:`, `javascript:`, `data:`, a custom protocol
+ * such as `clerum://`) straight to the OS protocol handler, so every
+ * data-derived URL is scheme-checked before it can reach the browser.
+ *
+ * `requireHttps` pins OAuth authorize URLs to `https:` — real providers never
+ * issue a plaintext authorize endpoint. The default also permits `http:` for
+ * profile-ui links, which legitimately run on `http://localhost` in local dev
+ * (see `normalizeExplicitProfileUiBaseUrl`, which accepts both schemes).
+ *
+ * On rejection only the offending scheme is surfaced — never the full URL,
+ * whose query string may carry tokens or other secrets.
+ */
+async function openExternalDataUrl(
+  rawUrl: string,
+  options: { requireHttps?: boolean } = {}
+): Promise<void> {
+  const value = String(rawUrl ?? '')
+  let parsed: URL
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error('Refusing to open a malformed external URL')
+  }
+  const allowedProtocols = options.requireHttps ? ['https:'] : ['https:', 'http:']
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new Error(`Refusing to open external URL with unsupported scheme "${parsed.protocol}"`)
+  }
+  const { shell } = await import('electron')
+  await shell.openExternal(value)
 }
 
 /**
@@ -141,7 +274,8 @@ function requireProfileUiBaseUrlForBrowserAction(): string {
  *   - `model`: writing the per-session selection (POST /model) is gated by the
  *     dedicated write scope (the swap's blast radius is the caller's own
  *     session); wake is added so selecting a model on a suspended Host brings it
- *     up. Reading the model list (GET /models) rides the `session` family.
+ *     up. Reading the model list (GET /models) of a chat rides the `session`
+ *     family; without a chat it rides the observability `models` entry instead.
  *   - `approval`: the tool-call surface only (approveToolCall/denyToolCall).
  *     `decideWorkflowApproval` (`host:workflow-approval:decide`) is a separate
  *     surface and is intentionally NOT in this matrix.
@@ -163,9 +297,13 @@ const HOST_FINITE_OPERATION_SCOPES: Record<
  * stay suspended under polling/streaming, or observability would defeat
  * scale-to-zero. The negative scope tests assert no entry here carries wake.
  */
-const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity', RpcScope[]> = {
+const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity' | 'models', RpcScope[]> = {
   status: ['host:status:read'],
   activity: ['host:activity:read'],
+  // The model list read with no chat: the composer of an agent without a chat
+  // loads it on mount and on every window focus, neither of which is a user
+  // gesture that may wake the host. A suspended host answers it with an error.
+  models: ['host:session:read'],
 }
 
 // Named views onto the matrices so existing call sites stay byte-identical.
@@ -174,9 +312,28 @@ const HOST_STATUS_SCOPES: RpcScope[] = HOST_OBSERVABILITY_SCOPES.status
 const HOST_ACTIVITY_SCOPES: RpcScope[] = HOST_OBSERVABILITY_SCOPES.activity
 const HOST_SESSION_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.session
 const HOST_MODEL_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.model
+// Spec 15 Fase B — explicit user rename. A dedicated WRITE scope, distinct from
+// `host:session:read` (so a read/navigation token can never rename), and
+// DELIBERATELY NOT wake-eligible: it carries no HOST_WAKE_SCOPE. Rename is
+// optimistic local-first and reconciles on the next session catalog read, and
+// rpc-proxy's PATCH route is non-wake too — granting wake here would turn a
+// rename into a cheap "wake my pod" primitive. Kept OUT of
+// HOST_FINITE_OPERATION_SCOPES (whose every entry carries wake, asserted by
+// appService.wakeScopeMatrix.issue791.test.ts) for exactly that reason.
+const HOST_SESSION_TITLE_SCOPES: RpcScope[] = ['host:session:write']
+// Mode changes use the approve route's scope and copy its wake-and-hold, so
+// this call asks for host:approval:write and host:wake:write. Rename stays
+// non-wake on HOST_SESSION_TITLE_SCOPES.
+const HOST_APPROVAL_MODE_SCOPES: RpcScope[] = ['host:approval:write', 'host:wake:write']
 const HOST_ARTIFACT_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.artifact
 const HOST_APPROVAL_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.approval
 const MCP_SERVERS_LIST_SCOPES: RpcScope[] = ['mcp:servers:list']
+// U5 (mcp-oauth reactive consent): "Connect <server>" reuses the SAME capability
+// the desktop already holds to invoke mcp tools — connecting is a precondition of
+// invoking, so rpc-proxy gates the authorize-url route on this scope (no new
+// scope is minted). The token is host-bound to the suspended conversation's
+// hostRef, which the user demonstrably has access to.
+const MCP_SERVER_INVOKE_SCOPES: RpcScope[] = ['mcp:server:invoke']
 const DESKTOP_VIEW_SCOPES: RpcScope[] = ['desktop:view']
 const SANDBOX_UI_VIEW_SCOPES: RpcScope[] = ['sandbox:ui:view']
 // hostRefs is required by control-api's RPC token issuance (see
@@ -186,26 +343,100 @@ const SANDBOX_UI_VIEW_SCOPES: RpcScope[] = ['sandbox:ui:view']
 // path doesn't read hostRefs; the cookie + path pair is the per-recipe gate.
 const SANDBOX_UI_HOST_REF_SENTINEL = 'sandbox-ui'
 
-// Pre-warm cooldown: client-side hygiene so catalog refreshes or rapid app
-// reloads don't spam the wake route (control-api rate-limits anyway). Attempts —
-// including failed ones — are recorded up front so a failing wake is never
-// silently retried by the next catalog refresh inside the window.
-const PREWARM_COOLDOWN_MS = 60_000
-// Bounded map: evict the oldest attempt entry past this many distinct hosts.
-const PREWARM_COOLDOWN_MAX_HOSTS = 256
-// Bounded wake re-emission: HCC's raw watch is known to lose events, and a
-// single projected wake annotation then goes unseen until the ~300s resync.
-// The reactive message path compensates by re-triggering every 15s while
-// holding (rpc-proxy wakeAndHold); prewarm mirrors that backstop with a
-// BOUNDED loop tied to one catalog-driven invocation: while the wake route
-// answers 202 wake-requested (HCC has not acted — the CR is still suspended),
-// re-POST up to this many more times at this interval. The interval exceeds
-// control-api's 2s coalesce window, so each re-POST bumps the Postgres
-// generation and re-projects a fresh watch event. 200 active is the
-// acknowledgment that HCC acted — stop immediately, as on any other status
-// or error. Never a persistent loop, never coupled to the status stream.
-const PREWARM_REEMIT_MAX_ATTEMPTS = 2
-const PREWARM_REEMIT_INTERVAL_MS = 10_000
+// Wake cache: one wake HTTP per host per window, for answers and failures alike.
+// A failure is cached too, so a host that keeps failing is not re-asked by every
+// chat the user opens inside the window. `fresh` callers skip it.
+const WAKE_CACHE_TTL_MS = 60_000
+// Bounded map: evict the oldest entry past this many distinct hosts.
+const WAKE_CACHE_MAX_HOSTS = 256
+// Bounds the whole wake (token issuance, the POST and its token refresh). The
+// wake route answers without holding, so 10s only cuts a half-open connection
+// or a stuck token queue, which would otherwise wait out undici's 300s.
+export const WAKE_REQUEST_TIMEOUT_MS = 10_000
+// A `fresh` wake younger than this returns the answer already in hand when it
+// is a host answer (200/202/409/rate-limited), so a renderer clicking Retry in a
+// loop cannot turn into one wake POST per click. Failures are always re-asked.
+// Well under the store's 45s re-emission, which therefore always asks again.
+export const WAKE_FRESH_MIN_INTERVAL_MS = 5_000
+
+type WakeAnswer =
+  | {
+      status: 'active' | 'wake-requested' | 'not-stateless'
+      retryAfterMs?: undefined
+      reason?: undefined
+    }
+  | { status: 'rate-limited'; retryAfterMs: number; reason?: undefined }
+  | { status: 'unavailable'; reason: WakeUnavailableReason; retryAfterMs?: undefined }
+
+/** A wake answer without its age, or the 401/403 to re-throw to every caller. */
+type WakeOutcome = { kind: 'result'; result: WakeAnswer } | { kind: 'access-error'; error: unknown }
+
+type WakeCacheEntry = {
+  authEpoch: number
+  /** `wakeClock()` at the emission of the request that produced the outcome. */
+  issuedAt: number
+  expiresAt: number
+  outcome: WakeOutcome
+}
+
+type WakeInFlight = { authEpoch: number; issuedAt: number; promise: Promise<WakeOutcome> }
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Runs `operation` against a deadline that covers all of it. On expiry the
+ * operation's signal is aborted and `onTimeout` decides the outcome (return a
+ * value or throw); a late settlement of the operation is ignored.
+ */
+function raceWithDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T
+): Promise<T> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      try {
+        resolve(onTimeout())
+      } catch (error) {
+        reject(error)
+      }
+    }, timeoutMs)
+  })
+  const run = operation(controller.signal)
+  // The loser of the race must not surface as an unhandled rejection.
+  run.catch(() => undefined)
+  return Promise.race([run, deadline]).finally(() => clearTimeout(timer))
+}
+
+/** 200/202/409 or the wake handler's own 429: not a failure to reach the host. */
+function isWakeAnswerFromHost(outcome: WakeOutcome): boolean {
+  return outcome.kind === 'result' && outcome.result.status !== 'unavailable'
+}
+
+function classifyWakeFailure(hostRef: string, error: unknown): WakeOutcome {
+  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+    return { kind: 'access-error', error }
+  }
+  console.warn(`[AppService] wakeHost failed host=${hostRef}: ${errorText(error)}`)
+  if (error instanceof ApiError) {
+    const reason: WakeUnavailableReason =
+      error.status === 429 ? 'rate-limited-admission' : 'http-error'
+    return { kind: 'result', result: { status: 'unavailable', reason } }
+  }
+  return { kind: 'result', result: { status: 'unavailable', reason: 'network-error' } }
+}
+
+function retryAfterDelayMs(error: unknown): number {
+  if (!(error instanceof ApiError) || error.status !== 429 || !error.retryAfter) return 0
+  if (!/^\d+$/.test(error.retryAfter.trim())) return 0
+  const seconds = Number(error.retryAfter)
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds * 1000 : 0
+}
 
 function compareSemverLike(left: string, right: string): number {
   const parse = (value: string) =>
@@ -280,7 +511,7 @@ const RECONNECT_MAX_DELAY_MS = 2000
 const RECONNECT_ATTEMPT_TIMEOUT_MS = 8000
 // F3: after `waiting`, mcp-host blocks in `progressReporterRegistry.waitFor(taskId,
 // 180_000)` (main.ts) before it can send `open` — and sends NO keepalive until
-// after `open` (routes.ts:1043). So the legitimate pre-`open` wait can be up to
+// after `open` (same route handler). So the legitimate pre-`open` wait can be up to
 // 180s; the 8s establishment bound must NOT police it (that synthesized a false
 // stream-loss terminal while the task was alive → false reconcile → P1/P2). This
 // longer bound matches the server's reporter-wait budget plus margin: the server
@@ -326,7 +557,7 @@ async function readBoundedLegacyFile(handle: fs.promises.FileHandle): Promise<Bu
     totalBytes += bytesRead
     if (totalBytes > LEGACY_GFS_MAX_FILE_BYTES) {
       throw new Error(
-        `This writer does not advertise resumable uploads; legacy GFS is limited to ${LEGACY_GFS_MAX_FILE_BYTES} bytes.`
+        `This writer does not advertise resumable uploads; legacy GFS is limited to ${formatGfsUploadLimit(LEGACY_GFS_MAX_FILE_BYTES)}.`
       )
     }
     chunks.push(chunk.subarray(0, bytesRead))
@@ -350,7 +581,7 @@ export async function legacyEncodedFile(filePath: string): Promise<string> {
     if (!info.isFile()) throw new Error('selected upload path is not a regular file')
     if (info.size > LEGACY_GFS_MAX_FILE_BYTES) {
       throw new Error(
-        `This writer does not advertise resumable uploads; legacy GFS is limited to ${LEGACY_GFS_MAX_FILE_BYTES} bytes.`
+        `This writer does not advertise resumable uploads; legacy GFS is limited to ${formatGfsUploadLimit(LEGACY_GFS_MAX_FILE_BYTES)}.`
       )
     }
 
@@ -792,25 +1023,61 @@ export function migrateDesktopGfsUploadState(value: unknown): {
   }
 }
 
+export interface AppServiceOptions {
+  tokenStore?: TokenStore
+  onSandboxUiSessionInvalidated?: () => void
+  onSessionCleared?: () => void
+  /** Each browser sign-in snapshot change, pushed after the change (D6, D13). */
+  onBrowserSignInChanged?: (snapshot: BrowserSignInSnapshot) => void
+  /** Whether this build receives browser sign-in links. Defaults to false (decision 2). */
+  browserSignInLinksAvailable?: boolean
+  /**
+   * Test-only. Called synchronously after each generation advance, inside its own guard.
+   * main.ts never passes it.
+   */
+  onSessionGenerationAdvanced?: (value: number) => void
+  /** Test-only clock for the browser sign-in deadline. main.ts never passes it. */
+  browserSignInClock?: BrowserSignInClock
+  /** Transport, clock and logging seams of the GFS watch client; tests only. */
+  gfsWatch?: Pick<GfsWatchClientDeps, 'fetch' | 'requestJson' | 'clock' | 'random' | 'log'>
+}
+
+export type GfsNavigationResolution =
+  | { status: 'resolved'; resource: ResolvedGfsResource }
+  | { status: 'superseded' }
+  | { status: 'unavailable' }
+
+// Only thrown before the editor transport is invoked.
+class EditorPreDispatchExpiry extends Error {}
+class EditorReadStageError extends Error {
+  constructor(
+    readonly stage: 'resolve' | 'content',
+    readonly original: unknown
+  ) {
+    super('editor_read_failure')
+  }
+}
+
 export class AppService {
   private readonly authClient = new AuthClient()
   private readonly memberRegistrationServiceClient = new MemberRegistrationServiceClient()
-  private readonly rpcClient = new RpcProxyClient()
+  private readonly rpcClient = new RpcProxyClient(() => this.getEffectiveRpcProxyBaseUrl())
   private readonly sharedFilesClient = new SharedFilesClient()
   private readonly gfsClient = new GfsClient({
     get baseUrl() {
       return config.externalRestApiBaseUrl
     },
     requestJson,
-    fetchBytes: async (url, token) => {
-      const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } })
-      if (!res.ok) {
-        throw new ApiError(`gfs download failed: ${res.status}`, res.status, '')
-      }
-      return res.arrayBuffer()
-    },
+    fetchBytes: (url, token, opts) => fetchBoundedBytes(url, token, opts),
+    fetchByteStream: (url, token, opts, onChunk) => streamBoundedBytes(url, token, opts, onChunk),
   })
-  private readonly tokenStore = new TokenStore()
+  private readonly tokenStore: TokenStore
+  private readonly onSandboxUiSessionInvalidated?: () => void
+  private readonly onSessionCleared?: () => void
+  private readonly onBrowserSignInChanged?: (snapshot: BrowserSignInSnapshot) => void
+  private readonly onSessionGenerationAdvanced?: (value: number) => void
+  private readonly browserSignInLinksAvailable: boolean
+  private readonly browserSignIn: BrowserSignInAttempts
   private readonly rpcTokenManager = new RpcTokenManager(this.authClient)
   private sessionToken: string | null = null
   private me: SessionMe | null = null
@@ -819,15 +1086,35 @@ export class AppService {
   private teamDirectoryCache: TeamDirectoryResult | null = null
   private teamContextQueue: Promise<void> = Promise.resolve()
   private restoreSavedSessionInFlight: Promise<SessionState> | null = null
+  private restoreSavedSessionReservationStarted = false
+  private runtimeConfigResolutionInFlight = new Map<string, { promise: Promise<void> }>()
+  private effectiveRuntimeRpcEndpoint: RuntimeConfigDiscovery | null = null
+  private pendingRuntimeConfigDiscovery: RuntimeConfigDiscovery | null = null
   private savedSessionRestoreAttemptedEnvKey: string | null = null
   private savedSessionRestoreAttemptedAtMs = 0
-  private logoutInProgress = false
+  private interactiveLoginAttempts = 0
+  // A session that /me rejected while a login was in progress. It is ended
+  // when the last login settles, unless that login replaced it.
+  private sessionRejectedDuringLogin: string | null = null
+  private nativeAuthEnvironmentCommitQueue: Promise<void> = Promise.resolve()
   private gfsAuthEpoch = 0
   private gfsDispatchBlocked = true
   // A transient runWithTeamContext hop temporarily installs another team's
   // token in sessionToken. Existing GFS jobs keep their captured token and
   // scope, but new GFS operations must not capture that temporary token.
+  // Exempt: the click-navigation read (resolveGfsUriForNavigation) may run
+  // with the hop token and is deliberately not gated on this depth. GFS
+  // authority is per user, not per team: the server mints a user-scoped token
+  // and resolves across every active membership, so the hop token reads
+  // exactly what the home token would, and blocking would drop real clicks.
   private gfsTransientTeamHopDepth = 0
+  private gfsOwnedTeamTransitionDepth = 0
+  // While a `runWithTeamContext` hop that will restore the original team is in
+  // flight, `me.teamId` holds the borrowed team. The chat store (and the delete
+  // fence derived from it) stays on the original team: rebinding it for the hop
+  // and back would expose the deliberate team's chats to the borrowed scope for
+  // the length of an RPC.
+  private chatStoreHomeTeamId: string | null = null
   // A finite RPC may temporarily borrow another team session. Keep the
   // deliberate user-owned GFS scope stable across that hop so in-flight jobs
   // are not invalidated by the transient `me` value.
@@ -850,12 +1137,18 @@ export class AppService {
     controller: AbortController
     promise: Promise<unknown>
   }>()
-  private sessionGeneration = 0
+  // V1. Read and written only through the `sessionGeneration` accessor pair (D6).
+  private sessionGenerationValue = 0
   private sandboxUiLifecycleQueue: Promise<void> = Promise.resolve()
   private workflowApprovalTeamById = new Map<string, string>()
   private workflowTeamByKey = new Map<string, string>()
-  private readonly prewarmAttemptAtByHostRef = new Map<string, number>()
-  private readonly prewarmReemitLoopHostRefs = new Set<string>()
+  private readonly wakeCacheByHostRef = new Map<string, WakeCacheEntry>()
+  private readonly wakeInFlightByHostRef = new Map<string, WakeInFlight>()
+  private readonly wakeInvalidatedAtByHostRef = new Map<string, number>()
+  private wakeAuthEpoch = 0
+  private wakeAuthTransitionCount = 0
+  /** Monotonic clock for wake ages; injectable so tests stay deterministic. */
+  private wakeClock: () => number = () => performance.now()
   private hostStatusStreams = new Map<
     string,
     {
@@ -886,6 +1179,68 @@ export class AppService {
     string,
     { ownerId: number; stop: (opts?: { silent?: boolean }) => void }
   >()
+  // Built here rather than by the IPC layer so it sees every session token
+  // published from the first one on, whatever order startup runs in.
+  readonly gfsWatch: GfsWatchClient
+
+  constructor(options: AppServiceOptions = {}) {
+    this.tokenStore = options.tokenStore ?? new TokenStore()
+    this.onSandboxUiSessionInvalidated = options.onSandboxUiSessionInvalidated
+    this.onSessionCleared = options.onSessionCleared
+    this.onBrowserSignInChanged = options.onBrowserSignInChanged
+    this.onSessionGenerationAdvanced = options.onSessionGenerationAdvanced
+    this.browserSignInLinksAvailable = options.browserSignInLinksAvailable ?? false
+    this.browserSignIn = new BrowserSignInAttempts({
+      push: snapshot => this.onBrowserSignInChanged?.(snapshot),
+      // Read at each call, so a console spy set up after construction still sees the line. The
+      // store hands over the error's class only (D18).
+      warn: (message, errorClass) => console.warn(message, errorClass),
+      clock: options.browserSignInClock ?? {
+        now: Date.now,
+        setTimer: setTimeout,
+        clearTimer: clearTimeout,
+      },
+    })
+    this.gfsWatch = createGfsWatchClient({
+      ...options.gfsWatch,
+      baseUrl: () => config.externalRestApiBaseUrl,
+      readHopDepth: () => this.gfsTransientTeamHopDepth,
+      onSessionExpiredVerdict: () =>
+        this.confirmCommittedSessionWithMe().catch(error => {
+          console.warn(
+            '[AppService] Could not check the session after the GFS watch expired:',
+            error
+          )
+        }),
+    })
+  }
+
+  /** V1, the session generation. */
+  private get sessionGeneration(): number {
+    return this.sessionGenerationValue
+  }
+
+  /**
+   * Every generation advance comes through here, so none can skip the browser sign-in hook (D6).
+   * It writes V1, then ends a waiting attempt `replaced`, then tells the test-only observer. The
+   * hook never throws and pushes nothing before it returns; a throw from the observer is logged
+   * and never reaches the bump site, which may be the first statement of a logout.
+   */
+  private set sessionGeneration(value: number) {
+    this.sessionGenerationValue = value
+    this.browserSignIn.onGenerationAdvanced()
+    const observe = this.onSessionGenerationAdvanced
+    if (!observe) return
+    try {
+      observe(value)
+    } catch (error) {
+      // Only the error's class: a message may carry a URL (D18).
+      console.warn(
+        '[AppService] The session generation observer failed:',
+        error instanceof Error ? error.name : typeof error
+      )
+    }
+  }
 
   private static dedupe(values: string[]): string[] {
     return Array.from(new Set(values.map(value => String(value || '').trim()).filter(Boolean)))
@@ -912,7 +1267,14 @@ export class AppService {
     )
   }
 
-  private static isRejectedStoredSessionError(error: unknown): boolean {
+  /**
+   * True when `/me` answered 401, 403 or 410: the session has ended. The current
+   * edge answers `/me` 401 only with its `invalid_session` envelope; an earlier
+   * edge answers an invalid or expired session token with a bare
+   * `401 {"error":"Unauthorized"}`. Both mean the session ended, so the body is
+   * not read. Any other failure (an outage, a 5xx) is no verdict on the session.
+   */
+  private static isSessionEndedByMe(error: unknown): boolean {
     return (
       error instanceof ApiError &&
       (error.status === 401 || error.status === 403 || error.status === 410)
@@ -962,18 +1324,144 @@ export class AppService {
     }
   }
 
+  /** The team the chat store and the delete fence are scoped to (see chatStoreHomeTeamId). */
+  private chatStoreTeamId(): string | null {
+    if (this.chatStoreHomeTeamId !== null) return this.chatStoreHomeTeamId
+    return this.me?.teamId ?? null
+  }
+
   private async bindCurrentChatStore(userId: string): Promise<void> {
     await bindChatStoreForUser(userId, getActiveEnvKey(), {
       legacyEnvKeys: getActiveLegacyEnvKeys(),
+      teamId: this.me?.id === userId ? this.chatStoreTeamId() : null,
     })
+  }
+
+  /**
+   * Serialize native operations that publish runtime configuration, session,
+   * token-store, or GFS authorization state. The queue recovers after either
+   * success or failure so one rejected transition cannot strand later work.
+   */
+  private withNativeAuthEnvironmentCommit<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.nativeAuthEnvironmentCommitQueue.then(operation, operation)
+    this.nativeAuthEnvironmentCommitQueue = result.then(
+      () => undefined,
+      () => undefined
+    )
+    return result
+  }
+
+  private captureAuthEnvironmentBinding(): {
+    environmentKey: string
+    profileId: string | null
+    restBaseUrl: string
+  } {
+    return {
+      environmentKey: getActiveEnvKey(),
+      profileId: getActiveRuntimeConfigOptionId(),
+      restBaseUrl: canonicalizeDesktopRestEndpoint(config.externalRestApiBaseUrl),
+    }
+  }
+
+  /**
+   * Whether `binding` is still the active environment: the same profile id and the same REST
+   * endpoint. A throw from capturing the active binding is not caught here.
+   */
+  private authEnvironmentBindingMatches(binding: {
+    environmentKey: string
+    profileId: string | null
+    restBaseUrl: string
+  }): boolean {
+    const current = this.captureAuthEnvironmentBinding()
+    return (
+      current.profileId === binding.profileId &&
+      sameDesktopRestEndpoint(current.restBaseUrl, binding.restBaseUrl)
+    )
+  }
+
+  private assertAuthEnvironmentBinding(binding: {
+    environmentKey: string
+    profileId: string | null
+    restBaseUrl: string
+  }): void {
+    if (!this.authEnvironmentBindingMatches(binding)) throw new Error('stale_runtime_environment')
+  }
+
+  private runtimeConfigDiscoveryMatchesCurrentBinding(discovery: RuntimeConfigDiscovery): boolean {
+    const currentBinding = this.captureAuthEnvironmentBinding()
+    return (
+      currentBinding.profileId === discovery.profileId &&
+      sameDesktopRestEndpoint(currentBinding.restBaseUrl, discovery.externalRestApiBaseUrl)
+    )
+  }
+
+  private getEffectiveRpcProxyBaseUrl(): string {
+    const effectiveEndpoint = this.effectiveRuntimeRpcEndpoint
+    if (effectiveEndpoint && this.runtimeConfigDiscoveryMatchesCurrentBinding(effectiveEndpoint)) {
+      return effectiveEndpoint.rpcProxyBaseUrl
+    }
+    return config.rpcProxyBaseUrl
+  }
+
+  /** Caller must hold the native auth/environment commit owner. */
+  private setEffectiveRuntimeRpcEndpoint(discovery: RuntimeConfigDiscovery): void {
+    const previousEndpoint = this.getEffectiveRpcProxyBaseUrl()
+    this.effectiveRuntimeRpcEndpoint = discovery
+    if (previousEndpoint !== discovery.rpcProxyBaseUrl) this.rpcTokenManager.clear()
+  }
+
+  /** Caller must hold the native auth/environment commit owner. */
+  private clearEffectiveRuntimeRpcEndpoint(): void {
+    const effectiveEndpoint = this.effectiveRuntimeRpcEndpoint
+    if (!effectiveEndpoint) return
+    this.effectiveRuntimeRpcEndpoint = null
+    if (effectiveEndpoint.rpcProxyBaseUrl !== config.rpcProxyBaseUrl) this.rpcTokenManager.clear()
+  }
+
+  /** Caller must hold the native auth/environment commit owner. */
+  private discardRuntimeConfigDiscoveryOutsideCurrentBinding(): void {
+    if (
+      this.pendingRuntimeConfigDiscovery &&
+      !this.runtimeConfigDiscoveryMatchesCurrentBinding(this.pendingRuntimeConfigDiscovery)
+    ) {
+      this.pendingRuntimeConfigDiscovery = null
+    }
+    if (
+      this.effectiveRuntimeRpcEndpoint &&
+      !this.runtimeConfigDiscoveryMatchesCurrentBinding(this.effectiveRuntimeRpcEndpoint)
+    ) {
+      this.clearEffectiveRuntimeRpcEndpoint()
+    }
+    if (config.rpcProxyBaseUrl?.trim()) {
+      this.pendingRuntimeConfigDiscovery = null
+      this.clearEffectiveRuntimeRpcEndpoint()
+    }
+  }
+
+  getChatDeletionFenceAuthority(): {
+    authorityScope: ChatAuthorityScope
+    sessionGeneration: number
+  } {
+    this.requireSessionToken()
+    if (!this.me) throw new Error('Not authenticated')
+    return {
+      authorityScope: {
+        environmentKey: getActiveEnvKey(),
+        userId: this.me.id,
+        teamId: String(this.chatStoreTeamId() || '').trim() || null,
+      },
+      sessionGeneration: this.sessionGeneration,
+    }
   }
 
   private async commitSessionToken(
     token: string,
-    options: { refreshMe?: boolean } = {}
+    options: { advanceSessionGeneration?: boolean; refreshMe?: boolean } = {}
   ): Promise<void> {
     const tokenChanged = token !== this.sessionToken
-    if (tokenChanged) this.sessionGeneration += 1
+    if (tokenChanged && options.advanceSessionGeneration !== false) {
+      this.sessionGeneration += 1
+    }
     this.sessionToken = token
     if (tokenChanged) {
       this.rpcTokenManager.clear()
@@ -993,16 +1481,13 @@ export class AppService {
     }
   }
 
-  private async getCurrentSessionTeamId(token: string): Promise<string> {
-    if (this.me?.teamId) return this.me.teamId
-    this.me = await this.authClient.getMe(token)
-    await this.bindCurrentChatStore(this.me.id)
-    this.updateCachedCurrentTeam(this.me.teamId)
-    return this.me.teamId || ''
-  }
-
-  private async switchSessionToTeam(teamId: string, token = this.requireSessionToken()) {
-    const releaseTransientHop = this.enterGfsTransientTeamHop()
+  /** Caller must hold the native auth/environment commit owner. */
+  private async switchSessionToTeam(
+    teamId: string,
+    token: string,
+    options: { advanceSessionGeneration?: boolean } = {}
+  ) {
+    const releaseTransientHop = this.enterOwnedGfsTeamTransition()
     const targetTeamId = String(teamId || '').trim()
     try {
       if (!targetTeamId) throw new Error('teamId is required')
@@ -1019,7 +1504,10 @@ export class AppService {
         if (this.sessionGeneration !== switchGeneration || this.sessionToken !== token) {
           throw new Error('stale_auth_epoch: authenticated team scope changed during switch')
         }
-        await this.commitSessionToken(switched.token, { refreshMe: true })
+        await this.commitSessionToken(switched.token, {
+          advanceSessionGeneration: options.advanceSessionGeneration,
+          refreshMe: true,
+        })
         if (!this.me) throw new Error('Team switch ended without an authenticated session')
         return switched.token
       } catch (error) {
@@ -1041,17 +1529,7 @@ export class AppService {
               fenceError
             )
           }
-          this.clearAuthenticatedSessionState()
-          try {
-            await this.tokenStore.clearSessionToken(getActiveEnvKey(), {
-              legacyEnvKeys: getActiveLegacyEnvKeys(),
-            })
-          } catch (clearError) {
-            console.warn(
-              '[AppService] Failed to clear a partially switched team session:',
-              clearError
-            )
-          }
+          await this.endCommittedSession()
         }
         throw error
       }
@@ -1062,11 +1540,35 @@ export class AppService {
 
   private enterGfsTransientTeamHop(): () => void {
     this.gfsTransientTeamHopDepth += 1
+    this.gfsWatch.onHopEnter()
     let released = false
     return () => {
       if (released) return
       released = true
       this.gfsTransientTeamHopDepth = Math.max(0, this.gfsTransientTeamHopDepth - 1)
+      // A hop that does not restore the original team commits its token without
+      // publishing it; the watch learns it here, once the last hop is released.
+      this.gfsWatch.onHopRelease(this.sessionToken)
+    }
+  }
+
+  /** Distinguish an active owner-held transition from a switch merely queued behind the owner. */
+  private markOwnedGfsTeamTransition(): () => void {
+    this.gfsOwnedTeamTransitionDepth += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.gfsOwnedTeamTransitionDepth -= 1
+    }
+  }
+
+  private enterOwnedGfsTeamTransition(): () => void {
+    const releaseHop = this.enterGfsTransientTeamHop()
+    const releaseOwned = this.markOwnedGfsTeamTransition()
+    return () => {
+      releaseOwned()
+      releaseHop()
     }
   }
 
@@ -1076,13 +1578,26 @@ export class AppService {
     }
   }
 
-  private async runWithTeamContext<T>(
+  private runWithTeamContext<T>(
     teamId: string | null | undefined,
-    operation: (sessionToken: string) => Promise<T>
+    operation: (sessionToken: string) => Promise<T>,
+    options: { mutation?: boolean } = {}
   ): Promise<T> {
     const targetTeamId = String(teamId || '').trim()
+    const run = () => this.runWithTeamContextInTeamQueue(targetTeamId, operation, options)
+    return run()
+  }
+
+  private async runWithTeamContextInTeamQueue<T>(
+    targetTeamId: string,
+    operation: (sessionToken: string) => Promise<T>,
+    options: { mutation?: boolean } = {}
+  ): Promise<T> {
     if (!targetTeamId) {
       await this.teamContextQueue.catch(() => undefined)
+      if (options.mutation) {
+        return this.withNativeAuthEnvironmentCommit(() => operation(this.requireSessionToken()))
+      }
       return operation(this.requireSessionToken())
     }
 
@@ -1099,41 +1614,154 @@ export class AppService {
 
     await previousQueue.catch(() => undefined)
 
-    let operationError: unknown
     try {
-      const originalToken = this.requireSessionToken()
-      const originalTeamId = await this.getCurrentSessionTeamId(originalToken)
-      let activeToken = originalToken
-      const shouldSwitch = originalTeamId !== targetTeamId
-      const shouldRestore = Boolean(originalTeamId && shouldSwitch)
-      const releaseTransientHop = shouldSwitch ? this.enterGfsTransientTeamHop() : undefined
-
-      try {
-        if (shouldSwitch) {
-          activeToken = await this.switchSessionToTeam(targetTeamId, originalToken)
+      const session = await this.withNativeAuthEnvironmentCommit(async () => {
+        const sessionToken = this.requireSessionToken()
+        return {
+          sessionToken,
+          teamId: String(this.me?.teamId || '').trim(),
+          sessionGeneration: this.sessionGeneration,
+          environmentBinding: this.captureAuthEnvironmentBinding(),
         }
+      })
+
+      let context = session
+      if (!context.teamId) {
+        let me: SessionMe
+        try {
+          me = await this.authClient.getMe(session.sessionToken)
+        } catch (error) {
+          if (AppService.isSessionEndedByMe(error)) {
+            await this.withNativeAuthEnvironmentCommit(() =>
+              this.endSessionRejectedByMe(session.sessionToken)
+            )
+          }
+          throw error
+        }
+        context = await this.withNativeAuthEnvironmentCommit(async () => {
+          this.assertSessionGeneration(session.sessionGeneration)
+          if (this.sessionToken !== session.sessionToken) {
+            throw new Error('stale_auth_epoch: authenticated team scope changed during discovery')
+          }
+          this.assertAuthEnvironmentBinding(session.environmentBinding)
+          this.me = me
+          await this.bindCurrentChatStore(me.id)
+          this.updateCachedCurrentTeam(me.teamId)
+          return { ...session, teamId: String(me.teamId || '').trim() }
+        })
+      }
+
+      const assertContextIsCurrent = () => {
+        this.assertSessionGeneration(context.sessionGeneration)
+        const currentTeamId = String(this.me?.teamId || '').trim()
+        if (this.sessionToken !== context.sessionToken || currentTeamId !== context.teamId) {
+          throw new Error('stale_auth_epoch: authenticated team scope changed during operation')
+        }
+        this.assertAuthEnvironmentBinding(context.environmentBinding)
+      }
+
+      if (context.teamId === targetTeamId) {
+        if (options.mutation) {
+          return this.withNativeAuthEnvironmentCommit(async () => {
+            assertContextIsCurrent()
+            const result = await operation(context.sessionToken)
+            return result
+          })
+        }
+        const { request } = await this.withNativeAuthEnvironmentCommit(async () => {
+          assertContextIsCurrent()
+          return { request: operation(context.sessionToken) }
+        })
+        const result = await request
+        return this.withNativeAuthEnvironmentCommit(async () => {
+          assertContextIsCurrent()
+          return result
+        })
+      }
+
+      return await this.withNativeAuthEnvironmentCommit(async () => {
+        assertContextIsCurrent()
+        const originalToken = context.sessionToken
+        const originalTeamId = context.teamId
+        const shouldRestore = Boolean(originalTeamId)
+        let restoredOriginalTeam = false
+        let operationFailed = false
+        let restoreFailed = false
+        let restoreFailure: unknown
+        let hopSessionToken: string | null = null
+        const releaseTransientHop = this.enterOwnedGfsTeamTransition()
+        if (shouldRestore) this.chatStoreHomeTeamId = originalTeamId
 
         try {
-          return await operation(activeToken)
-        } catch (error) {
-          operationError = error
-          throw error
+          const activeToken = await this.switchSessionToTeam(targetTeamId, originalToken, {
+            advanceSessionGeneration: false,
+          })
+          hopSessionToken = activeToken
+
+          try {
+            return await operation(activeToken)
+          } catch (error) {
+            operationFailed = true
+            throw error
+          } finally {
+            if (shouldRestore) {
+              try {
+                await this.switchSessionToTeam(originalTeamId, this.requireSessionToken(), {
+                  advanceSessionGeneration: false,
+                })
+                restoredOriginalTeam = true
+              } catch (restoreError) {
+                restoreFailed = true
+                restoreFailure = restoreError
+                if (operationFailed) {
+                  console.warn(
+                    '[AppService] Failed to restore team context after operation:',
+                    restoreError
+                  )
+                }
+              }
+            }
+            if (restoredOriginalTeam && this.sessionToken) {
+              this.gfsWatch.onSessionToken(this.sessionToken)
+            } else if (
+              shouldRestore &&
+              hopSessionToken &&
+              this.sessionToken === hopSessionToken &&
+              this.me &&
+              String(this.me.teamId || '').trim() !== originalTeamId
+            ) {
+              // A failed restore leaves the hop team as the actual committed
+              // session. Publish it as a new session before releasing the owner,
+              // then rebind session-scoped consumers to the token that remains.
+              this.sessionGeneration += 1
+              // The wake cache belongs to the outgoing team's session.
+              this.resetWakeCache()
+              this.gfsWatch.onSessionToken(this.sessionToken)
+            }
+            if (restoreFailed && !operationFailed) throw restoreFailure
+          }
         } finally {
           if (shouldRestore) {
-            try {
-              await this.switchSessionToTeam(originalTeamId, this.requireSessionToken())
-            } catch (restoreError) {
-              if (!operationError) throw restoreError
-              console.warn(
-                '[AppService] Failed to restore team context after operation:',
-                restoreError
-              )
+            this.chatStoreHomeTeamId = null
+            // A failed switch back leaves the session on the hop team while the
+            // store is still bound to the pinned home team. Rebind so the store
+            // scope and delete-fence authority agree again. A rebind failure is
+            // logged and never replaces the operation or restore error.
+            const sessionUserId = this.me?.id
+            if (sessionUserId && this.me?.teamId !== originalTeamId) {
+              try {
+                await this.bindCurrentChatStore(sessionUserId)
+              } catch (rebindError) {
+                console.error(
+                  '[AppService] Failed to rebind the chat store after a failed team restore:',
+                  rebindError
+                )
+              }
             }
           }
+          releaseTransientHop()
         }
-      } finally {
-        releaseTransientHop?.()
-      }
+      })
     } finally {
       releaseQueue()
     }
@@ -1173,9 +1801,479 @@ export class AppService {
   /**
    * Monotonic per sandbox-ui mount. Carried into the SDK surface pin so a
    * request from a superseded embed can be told apart from the live one
-   * (spec §8.1), mirroring the driver's own `mountGeneration` guard.
+   *, mirroring the driver's own `mountGeneration` guard.
    */
   private sandboxUiGeneration = 0
+
+  /**
+   * Advanced only when the signed-in user goes away: the session is cleared, or
+   * a login replaces it without a logout. Sandbox-ui work
+   * that awaits the network (open mint, OAuth authorize-url fetch) captures it
+   * first and drops its effects if it moved. `sessionGeneration` cannot serve:
+   * every token commit bumps it, including the two of each transient team hop
+   * that unrelated concurrent work performs while a mint is in flight.
+   * `listWorkflows` captures it too, so a listing never mixes two sessions.
+   */
+  private sandboxUiSessionEpoch = 0
+
+  private editorSessionFields() {
+    return {
+      sandboxUiSessionEpoch: this.sandboxUiSessionEpoch,
+      editorService: editorServiceBinding(
+        getActiveEnvKey(),
+        config.externalRestApiBaseUrl,
+        config.rpcProxyBaseUrl
+      ),
+    }
+  }
+
+  /** Capture Main authority at trusted IPC receipt without borrowing a transient team token. */
+  captureEditorReceipt(
+    workspace: EditorWorkspaceFence,
+    isDocumentCurrent: () => boolean,
+    allowQueuedPreviewMarker = false
+  ): EditorRequestReceipt | null {
+    if (!isDocumentCurrent() || !this.sessionToken || !this.me) return null
+    if (
+      !workspace ||
+      typeof workspace !== 'object' ||
+      typeof workspace.rendererDocumentId !== 'string' ||
+      !workspace.rendererDocumentId ||
+      typeof workspace.workspaceIncarnation !== 'string' ||
+      !workspace.workspaceIncarnation ||
+      typeof workspace.accountId !== 'string' ||
+      workspace.accountId !== this.me.id ||
+      !Number.isSafeInteger(workspace.sandboxUiSessionEpoch) ||
+      workspace.sandboxUiSessionEpoch !== this.sandboxUiSessionEpoch ||
+      !Number.isSafeInteger(workspace.birthSessionGeneration) ||
+      workspace.birthSessionGeneration < 0 ||
+      !workspace.editorService ||
+      typeof workspace.editorService !== 'object'
+    )
+      return null
+    const currentService = this.editorSessionFields().editorService
+    if (!currentService || !sameEditorService(currentService, workspace.editorService)) return null
+    // Ordinary preview dispatches independently; only its evidence projection may
+    // identify a queued marker before any owner-held team transition has begun.
+    if (
+      this.gfsTransientTeamHopDepth > 0 &&
+      this.chatStoreHomeTeamId === null &&
+      !(allowQueuedPreviewMarker && this.gfsOwnedTeamTransitionDepth === 0)
+    )
+      return null
+    return {
+      workspace: { ...workspace, editorService: { ...workspace.editorService } },
+      profileId: getActiveRuntimeConfigOptionId(),
+      committedTeamId:
+        this.gfsTransientTeamHopDepth > 0 && this.chatStoreHomeTeamId !== null
+          ? this.chatStoreHomeTeamId
+          : (this.me.teamId ?? null),
+      sessionGeneration: this.sessionGeneration,
+      isDocumentCurrent,
+    }
+  }
+
+  /** Stable lifetime/service fence used to attribute an already-dispatched Save. */
+  private editorReceiptLifetimeMatches(receipt: EditorRequestReceipt): boolean {
+    if (!receipt.isDocumentCurrent() || !this.sessionToken || !this.me) return false
+    const currentService = this.editorSessionFields().editorService
+    return Boolean(
+      currentService &&
+      sameEditorService(currentService, receipt.workspace.editorService) &&
+      this.me.id === receipt.workspace.accountId &&
+      this.sandboxUiSessionEpoch === receipt.workspace.sandboxUiSessionEpoch
+    )
+  }
+
+  /** Called only on an auth/environment owner turn, including read classification. */
+  private editorReceiptMatches(receipt: EditorRequestReceipt): boolean {
+    return (
+      this.editorReceiptLifetimeMatches(receipt) &&
+      getActiveRuntimeConfigOptionId() === receipt.profileId &&
+      (this.me?.teamId ?? null) === receipt.committedTeamId &&
+      this.sessionGeneration === receipt.sessionGeneration
+    )
+  }
+
+  private runEditorRead<T>(
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ) {
+    return this.runEditorOperation('read', receipt, deadline, operation)
+  }
+
+  private runEditorSave<T>(
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ) {
+    return this.runEditorOperation('save', receipt, deadline, operation)
+  }
+
+  /** Start once under the owner; never retain the owner while the transport settles. */
+  private async runEditorOperation<T>(
+    kind: 'read' | 'save',
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'unknown' | 'stale' }
+    | { kind: 'settled'; outcome: PromiseSettledResult<T>; authorityTupleCurrent?: boolean }
+  > {
+    let abandoned = false
+    const waitWithinDeadline = async <U>(work: Promise<U>): Promise<{ value: U } | null> => {
+      if (!Number.isFinite(deadline) || performance.now() >= deadline) return null
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          work.then(value => ({ value })),
+          new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()))
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    const startWait = await waitWithinDeadline(
+      this.withNativeAuthEnvironmentCommit(async () => {
+        if (
+          abandoned ||
+          !this.editorReceiptMatches(receipt) ||
+          !Number.isFinite(deadline) ||
+          performance.now() >= deadline
+        )
+          return null
+        const controller = new AbortController()
+        let work: Promise<T>
+        try {
+          work = Promise.resolve(operation(this.requireSessionToken(), controller.signal))
+        } catch (error) {
+          if (error instanceof EditorPreDispatchExpiry) return null
+          work = Promise.reject(error)
+        }
+        // The wrapper prevents thenable assimilation from holding the owner across the transport.
+        const settled: Promise<PromiseSettledResult<T>> = work.then(
+          value => ({ status: 'fulfilled', value }),
+          reason => ({ status: 'rejected', reason })
+        )
+        return { controller, settled }
+      })
+    )
+    if (!startWait) {
+      abandoned = true
+      return { kind: 'no_launch' }
+    }
+    const started = startWait.value
+    if (!started) return { kind: 'no_launch' }
+    const remaining = Math.max(0, deadline - performance.now())
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<{ kind: 'expired' | 'unknown' }>(resolve => {
+      timer = setTimeout(() => {
+        started.controller.abort()
+        resolve({ kind: kind === 'save' ? 'unknown' : 'expired' })
+      }, remaining)
+    })
+    const result = await Promise.race([
+      started.settled.then(outcome => ({ kind: 'settled' as const, outcome })),
+      expired,
+    ])
+    if (timer) clearTimeout(timer)
+    if (result.kind !== 'settled') return result
+    const classified = await waitWithinDeadline(
+      this.withNativeAuthEnvironmentCommit(async () => {
+        if (performance.now() >= deadline)
+          return { kind: kind === 'save' ? ('unknown' as const) : ('expired' as const) }
+        const matches =
+          kind === 'save'
+            ? this.editorReceiptLifetimeMatches(receipt)
+            : this.editorReceiptMatches(receipt)
+        if (!matches) return { kind: 'stale' as const }
+        return kind === 'save'
+          ? { ...result, authorityTupleCurrent: this.editorReceiptMatches(receipt) }
+          : result
+      })
+    )
+    return classified?.value ?? { kind: kind === 'save' ? 'unknown' : 'expired' }
+  }
+
+  /** One conditional editor write. Receipt is captured synchronously before any queue wait. */
+  saveEditorFile(
+    input: EditorInvocation & { text: string; codec: EditorTextCodec; ifMatch: unknown },
+    isDocumentCurrent: () => boolean
+  ): Promise<EditorSaveOutcome | { kind: 'no_launch'; reason?: string } | { kind: 'stale' }> {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.entryIncarnation !== 'string' ||
+      !input.entryIncarnation ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.drive !== 'string' ||
+      !input.drive ||
+      input.drive !== input.drive.trim() ||
+      input.drive.includes('/') ||
+      typeof input.resourceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.resourceId) ||
+      !isEditorIfMatch(input.ifMatch)
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      config.gfsUploadTimeoutMs
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    let bytes: Uint8Array
+    try {
+      bytes = encodeEditorText(input.text, input.codec)
+      const query = new URLSearchParams({ drive: input.drive })
+      editorRouteUrl(
+        receipt.workspace.editorService.restRouteBase,
+        `/api/v1/me/gfs/resources/${encodeURIComponent(input.resourceId)}/content?${query}`
+      )
+    } catch (error) {
+      // Validation and route construction happen before transport, so this invocation cannot launch.
+      if (error instanceof EditorTextError)
+        return Promise.resolve({ kind: 'no_launch', reason: error.code })
+      if (error instanceof Error && error.message === 'invalid_editor_route')
+        return Promise.resolve({ kind: 'no_launch', reason: 'invalid_editor_route' })
+      throw error
+    }
+    const condition = input.ifMatch
+    const target = {
+      resourceId: input.resourceId,
+      drive: input.drive,
+      ifMatch: condition,
+      bytes: bytes.byteLength,
+    }
+    let responseRouteVerified = false
+    let responseStatus: number | null = null
+    const client = new GfsClient({
+      baseUrl: receipt.workspace.editorService.restRouteBase,
+      requestJson,
+      fetchBytes: (url, token, opts) => fetchBoundedBytes(url, token, opts),
+    })
+    return this.runEditorSave(receipt, deadline, (token, signal) => {
+      const remaining = Math.floor(deadline - performance.now())
+      if (remaining <= 0) throw new EditorPreDispatchExpiry()
+      return client.replaceEditorFile(
+        {
+          resourceId: target.resourceId,
+          drive: target.drive,
+          encodedData: Buffer.from(bytes).toString('base64'),
+          ifMatch: condition,
+        },
+        token,
+        signal,
+        remaining,
+        (originalRoute, status) => {
+          responseRouteVerified = originalRoute
+          responseStatus = status
+        }
+      )
+    }).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled' && responseStatus !== 200)
+          return { kind: 'unknown' as const }
+        const classified = classifyEditorSave(result.outcome, target, responseRouteVerified)
+        return classified.kind === 'saved'
+          ? { ...classified, authorityTupleCurrent: result.authorityTupleCurrent === true }
+          : classified
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'stale') return { kind: 'stale' as const }
+      return { kind: 'unknown' as const }
+    })
+  }
+
+  /** A candidate resolve precedes entry admission and has its own existing JSON budget. */
+  resolveEditorCandidate(
+    input: EditorCandidateInput,
+    isDocumentCurrent: () => boolean
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'stale' }
+    | { kind: 'failure'; reason: EditorReadFailure }
+    | { kind: 'resolved'; resource: ResolvedGfsResource }
+  > {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.uri !== 'string'
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      config.requestTimeoutMs
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    const base = receipt.workspace.editorService.restRouteBase
+    try {
+      parseGfsUri(input.uri)
+      editorRouteUrl(base, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(input.uri)}`)
+    } catch (error) {
+      if (
+        error instanceof GfsUriError ||
+        (error instanceof Error && error.message === 'invalid_editor_route')
+      )
+        return Promise.resolve({ kind: 'no_launch' })
+      throw error
+    }
+    return this.runEditorRead(receipt, deadline, (token, signal) =>
+      resolveEditorResource(base, input.uri, token, signal)
+    ).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled')
+          return { kind: 'resolved' as const, resource: result.outcome.value }
+        return {
+          kind: 'failure' as const,
+          reason: classifyEditorReadFailure(result.outcome.reason, 'resolve'),
+        }
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'expired') return { kind: 'expired' as const }
+      return { kind: 'stale' as const }
+    })
+  }
+
+  /** Resolve again, then start at most one version-bound GET under the same receipt. */
+  readEditorFile(
+    input: EditorReadInput,
+    isDocumentCurrent: () => boolean
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'stale' }
+    | { kind: 'failure'; reason: EditorReadFailure }
+    | {
+        kind: 'content'
+        resource: ResolvedGfsResource
+        version: number
+        bytes: Uint8Array
+        text: string
+        codec: EditorTextCodec
+      }
+  > {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.entryIncarnation !== 'string' ||
+      !input.entryIncarnation ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.drive !== 'string' ||
+      !input.drive ||
+      input.drive !== input.drive.trim() ||
+      input.drive.includes('/') ||
+      typeof input.resourceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.resourceId) ||
+      input.uri !== `gfs://${input.drive}/${input.resourceId.replace(/-/g, '').toLowerCase()}`
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      300_000
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    const base = receipt.workspace.editorService.restRouteBase
+    try {
+      editorRouteUrl(base, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(input.uri)}`)
+      editorRouteUrl(
+        base,
+        `/api/v1/me/gfs/proxy/${encodeURIComponent(input.resourceId)}?${new URLSearchParams({ drive: input.drive })}`
+      )
+    } catch (error) {
+      if (error instanceof Error && error.message === 'invalid_editor_route')
+        return Promise.resolve({ kind: 'no_launch' })
+      throw error
+    }
+    return this.runEditorRead(receipt, deadline, async (token, signal) => {
+      let resource: ResolvedGfsResource
+      try {
+        resource = await resolveEditorResource(
+          base,
+          input.uri,
+          token,
+          withTimeout(signal, config.requestTimeoutMs)
+        )
+      } catch (error) {
+        throw new EditorReadStageError('resolve', error)
+      }
+      if (
+        resource.drive !== input.drive ||
+        resource.resourceId.replace(/-/g, '').toLowerCase() !==
+          input.resourceId.replace(/-/g, '').toLowerCase()
+      ) {
+        throw new EditorReadStageError('resolve', new Error('invalid_editor_resolve'))
+      }
+      if (resource.kind !== 'file' || !isEditorSupportedName(resource.name))
+        throw new EditorReadStageError('content', new Error('unsupported_editor_type'))
+      if (typeof resource.bytes === 'number' && resource.bytes > MAX_EDITOR_BYTES)
+        throw new EditorReadStageError('content', new EditorContentError('content_too_large'))
+      const start = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (!this.editorReceiptMatches(receipt) || signal.aborted || performance.now() >= deadline)
+          return null
+        const route = `/api/v1/me/gfs/proxy/${encodeURIComponent(resource.resourceId)}?${new URLSearchParams({ drive: resource.drive })}`
+        return {
+          request: fetchEditorContent(
+            editorRouteUrl(base, route),
+            this.requireSessionToken(),
+            signal
+          ),
+        }
+      })
+      if (!start) throw new EditorReadStageError('content', new Error('stale_editor_authority'))
+      try {
+        const content = await start.request
+        const decoded = decodeEditorText(content.bytes)
+        return { resource, ...content, ...decoded }
+      } catch (error) {
+        throw new EditorReadStageError('content', error)
+      }
+    }).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled')
+          return { kind: 'content' as const, ...result.outcome.value }
+        const error = result.outcome.reason
+        if (error instanceof EditorReadStageError) {
+          if (
+            error.original instanceof Error &&
+            error.original.message === 'unsupported_editor_type'
+          )
+            return { kind: 'failure' as const, reason: 'unsupported_type' as const }
+          return {
+            kind: 'failure' as const,
+            reason: classifyEditorReadFailure(error.original, error.stage),
+          }
+        }
+        return { kind: 'failure' as const, reason: 'inconclusive' as const }
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'expired') return { kind: 'expired' as const }
+      return { kind: 'stale' as const }
+    })
+  }
+
+  private assertSandboxUiSessionEpoch(epoch: number): void {
+    if (this.sandboxUiSessionEpoch !== epoch) {
+      throw new Error('The session changed while this app request was in flight')
+    }
+  }
 
   private enqueueSandboxUiLifecycle<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.sandboxUiLifecycleQueue.then(operation)
@@ -1200,12 +2298,15 @@ export class AppService {
 
   private clearAuthenticatedSessionState(): void {
     this.sessionGeneration += 1
+    this.gfsWatch.onSessionToken(null)
     this.gfsAuthEpoch += 1
     this.gfsDispatchBlocked = true
     this.gfsScopeIdentity = null
+    this.resetWakeCache()
     this.stopAllStreams()
     this.sessionToken = null
     this.me = null
+    this.clearEffectiveRuntimeRpcEndpoint()
     this.profileUiBaseUrlCache = null
     this.accessCatalog = null
     this.teamDirectoryCache = null
@@ -1213,12 +2314,118 @@ export class AppService {
     this.workflowTeamByKey.clear()
     this.rpcTokenManager.clear()
     unbindChatStore()
+    this.invalidateSandboxUiSession()
+  }
+
+  /**
+   * Ends the committed session: clears in-memory state, removes the saved token
+   * and tells the window so it returns to sign-in. The window is told even when
+   * the saved token could not be removed, because the in-memory session is gone.
+   */
+  private async endCommittedSession(): Promise<void> {
+    this.clearAuthenticatedSessionState()
+    try {
+      await this.tokenStore.clearSessionToken(getActiveEnvKey(), {
+        legacyEnvKeys: getActiveLegacyEnvKeys(),
+      })
+    } catch (clearError) {
+      console.warn('[AppService] Failed to clear the saved session token:', clearError)
+    } finally {
+      this.onSessionCleared?.()
+    }
+  }
+
+  /**
+   * Ends a session that `/me` declared ended (`isSessionEndedByMe`).
+   * A token that is no longer the committed one belongs to a session that was
+   * already replaced, so it is left alone.
+   */
+  private async endSessionRejectedByMe(rejectedToken: string): Promise<void> {
+    if (this.sessionToken !== rejectedToken) return
+    // A login in progress has reserved the next session generation and replaces
+    // this session itself (installAuthenticatedLogin fences its GFS uploads).
+    // Ending it here would advance the generation and cancel that login, so the
+    // rejection is kept until the last login settles.
+    if (this.interactiveLoginAttempts > 0) {
+      this.sessionRejectedDuringLogin = rejectedToken
+      return
+    }
+    const identity =
+      this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
+    try {
+      await this.suspendDesktopGfsUploadsForAuthBoundary(identity)
+    } catch (fenceError) {
+      console.warn('[AppService] Failed to fence GFS uploads for a rejected session:', fenceError)
+    }
+    await this.endCommittedSession()
+  }
+
+  /**
+   * Called inside the commit owner when the last interactive login settles.
+   * Ends a session that `/me` rejected during the login if it is still the
+   * committed one; a login that installed a new session leaves nothing to end.
+   */
+  private async endSessionRejectedDuringLogin(): Promise<void> {
+    const rejectedToken = this.sessionRejectedDuringLogin
+    this.sessionRejectedDuringLogin = null
+    if (rejectedToken) await this.endSessionRejectedByMe(rejectedToken)
+  }
+
+  /**
+   * Asks `/me` whether the committed session is still valid after another call
+   * answered 401. A 401, 403 or 410 from `/me` ends the session (any 401 body:
+   * see `isSessionEndedByMe`); any other failure gives no verdict and leaves it
+   * in place.
+   */
+  private async confirmCommittedSessionWithMe(): Promise<void> {
+    const token = this.sessionToken
+    if (!token) return
+    try {
+      await this.authClient.getMe(token)
+    } catch (error) {
+      if (!AppService.isSessionEndedByMe(error)) {
+        console.warn('[AppService] Session check returned no verdict:', error)
+        return
+      }
+      await this.withNativeAuthEnvironmentCommit(() => this.endSessionRejectedByMe(token))
+    }
+  }
+
+  /** Retires the sandbox-ui work of a session that is being cleared or replaced. */
+  private invalidateSandboxUiSession(): void {
+    this.sandboxUiSessionEpoch += 1
+    this.onSandboxUiSessionInvalidated?.()
+    // The embed and its refresh loop run on the outgoing session. Queued rather
+    // than awaited: callers must not wait on a pending open's mint; the serial
+    // queue still tears down whatever that open mounts.
+    void this.closeSandboxUi({ reason: 'session' }).catch(error => {
+      console.error('[SandboxUI] Could not close the embed on session change:', error)
+    })
   }
 
   private activateGfsAuthScope(identityOverride?: DesktopGfsUploadIdentity): void {
     this.gfsAuthEpoch += 1
     this.gfsDispatchBlocked = false
     this.gfsScopeIdentity = identityOverride ?? (this.me ? desktopGfsUploadIdentity(this.me) : null)
+  }
+
+  private resetWakeCache(): void {
+    this.wakeAuthEpoch += 1
+    this.wakeCacheByHostRef.clear()
+    this.wakeInFlightByHostRef.clear()
+    this.wakeInvalidatedAtByHostRef.clear()
+  }
+
+  private beginWakeAuthTransition(): () => void {
+    this.wakeAuthTransitionCount += 1
+    this.resetWakeCache()
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.resetWakeCache()
+      this.wakeAuthTransitionCount -= 1
+    }
   }
 
   private currentDesktopGfsUploadScope(
@@ -1304,7 +2511,11 @@ export class AppService {
     if (this.restoreSavedSessionInFlight) {
       return await this.restoreSavedSessionInFlight
     }
-    const restore = this.restoreSavedSessionOnce(options)
+    const restore = (async () => {
+      this.restoreSavedSessionReservationStarted = false
+      await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
+      return this.restoreSavedSessionOnce(options)
+    })()
     this.restoreSavedSessionInFlight = restore
     try {
       return await restore
@@ -1312,85 +2523,187 @@ export class AppService {
       // No newer restore can start while this promise is installed, so the
       // single-flight slot can be cleared unconditionally after it settles.
       this.restoreSavedSessionInFlight = null
+      this.restoreSavedSessionReservationStarted = false
+      if (this.interactiveLoginAttempts === 0) {
+        await this.withNativeAuthEnvironmentCommit(async () => {
+          await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
+        })
+      }
     }
   }
 
   private async restoreSavedSessionOnce(options: { runLaunchMaintenance?: boolean } = {}) {
-    if (this.logoutInProgress) return { authenticated: false, me: null }
-    const restoreGeneration = this.sessionGeneration
-    hydrateDesktopRuntimeConfig()
-    const envKey = getActiveEnvKey()
-    const legacyEnvKeys = getActiveLegacyEnvKeys()
-    this.savedSessionRestoreAttemptedEnvKey = envKey
-    this.savedSessionRestoreAttemptedAtMs = Date.now()
-    let token: string | null
-    try {
-      token = await this.tokenStore.getSessionToken(envKey, { legacyEnvKeys })
-    } catch (error) {
-      console.warn('[AppService] Failed to read the saved session token:', error)
-      if (this.sessionGeneration === restoreGeneration) {
-        this.clearAuthenticatedSessionState()
+    const reservation = await this.withNativeAuthEnvironmentCommit(async () => {
+      this.restoreSavedSessionReservationStarted = true
+      if (this.interactiveLoginAttempts > 0) return null
+      hydrateDesktopRuntimeConfig()
+      const environment = this.captureAuthEnvironmentBinding()
+      const legacyEnvKeys = getActiveLegacyEnvKeys()
+      this.savedSessionRestoreAttemptedEnvKey = environment.environmentKey
+      this.savedSessionRestoreAttemptedAtMs = Date.now()
+      let token: string | null = null
+      let tokenReadFailed = false
+      try {
+        // getSessionToken can migrate a legacy token into a new durable slot,
+        // so keep the native owner until its read/migration has settled.
+        token = await this.tokenStore.getSessionToken(environment.environmentKey, {
+          legacyEnvKeys,
+        })
+      } catch {
+        tokenReadFailed = true
       }
-      return { authenticated: false, me: null }
-    }
-    if (this.logoutInProgress) return { authenticated: false, me: null }
-    if (!token) {
-      if (this.sessionGeneration === restoreGeneration) {
-        this.clearAuthenticatedSessionState()
+      return {
+        sessionGeneration: this.sessionGeneration,
+        environment,
+        legacyEnvKeys,
+        token,
+        tokenReadFailed,
       }
-      return { authenticated: false, me: null }
+    })
+    if (!reservation) {
+      return this.withNativeAuthEnvironmentCommit(async () => ({
+        authenticated: Boolean(this.sessionToken && this.me),
+        me: this.me,
+        sessionGeneration: this.sessionGeneration,
+        ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
+      }))
     }
 
-    if (this.sessionGeneration !== restoreGeneration) {
-      return { authenticated: Boolean(this.sessionToken && this.me), me: this.me }
-    }
-    this.sessionToken = token
-    try {
-      const restoredMe = await this.authClient.getMe(token)
-      if (this.sessionGeneration !== restoreGeneration || this.sessionToken !== token) {
-        return { authenticated: Boolean(this.sessionToken && this.me), me: this.me }
-      }
-      await bindChatStoreForUser(restoredMe.id, envKey, { legacyEnvKeys })
-      if (this.sessionGeneration !== restoreGeneration || this.sessionToken !== token) {
-        if (this.me) {
-          await this.bindCurrentChatStore(this.me.id)
-        } else {
-          unbindChatStore()
+    const ownsRestore = () =>
+      this.sessionGeneration === reservation.sessionGeneration &&
+      this.interactiveLoginAttempts === 0 &&
+      (() => {
+        try {
+          this.assertAuthEnvironmentBinding(reservation.environment)
+          return true
+        } catch {
+          return false
         }
-        return { authenticated: Boolean(this.sessionToken && this.me), me: this.me }
-      }
-      this.me = restoredMe
-      this.accessCatalog = null
-      this.teamDirectoryCache = null
-      this.workflowApprovalTeamById.clear()
-      this.workflowTeamByKey.clear()
-      // Persisted uploads are never auto-resumed. The active owner/team/env can
-      // list only its own scoped records and must explicitly resume one, at
-      // which point the record is rebound to this newly activated auth epoch.
-      this.activateGfsAuthScope()
-      // Launch-time sandbox-ui partition GC. Fire-and-forget: a failure
-      // here must not block the user from logging in. Any network or fs
-      // error is logged inside the module.
-      if (options.runLaunchMaintenance) {
+      })()
+    const currentSession = () => ({
+      authenticated: Boolean(this.sessionToken && this.me),
+      me: this.me,
+      sessionGeneration: this.sessionGeneration,
+      ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
+    })
+
+    if (reservation.tokenReadFailed) {
+      return this.withNativeAuthEnvironmentCommit(async () => {
+        if (!ownsRestore()) return currentSession()
+        if (this.sessionToken !== null || this.me !== null) this.clearAuthenticatedSessionState()
+        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
+      })
+    }
+
+    const token = reservation.token
+    if (!token) {
+      return this.withNativeAuthEnvironmentCommit(async () => {
+        if (!ownsRestore()) return currentSession()
+        if (this.sessionToken !== null || this.me !== null) this.clearAuthenticatedSessionState()
+        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
+      })
+    }
+
+    let getMeRequest: ReturnType<AuthClient['getMe']> | undefined
+    const requestStarted = await this.withNativeAuthEnvironmentCommit(async () => {
+      if (!ownsRestore()) return false
+      getMeRequest = this.authClient.getMe(token)
+      return true
+    })
+    if (!requestStarted || !getMeRequest) {
+      return this.withNativeAuthEnvironmentCommit(async () => currentSession())
+    }
+
+    try {
+      const restoredMe = await getMeRequest
+      const session = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (!ownsRestore()) return currentSession()
+        this.sessionToken = token
+        const environmentKey = reservation.environment.environmentKey
+        await bindChatStoreForUser(restoredMe.id, environmentKey, {
+          legacyEnvKeys: reservation.legacyEnvKeys,
+          teamId: restoredMe.teamId,
+        })
+        this.me = restoredMe
+        this.savedSessionRestoreAttemptedEnvKey = environmentKey
+        this.gfsWatch.onSessionToken(token)
+        this.accessCatalog = null
+        this.teamDirectoryCache = null
+        this.workflowApprovalTeamById.clear()
+        this.workflowTeamByKey.clear()
+        // Persisted uploads are never auto-resumed. The active owner/team/env can
+        // list only its own scoped records and must explicitly resume one, at
+        // which point the record is rebound to this newly activated auth epoch.
+        const restoredGfsIdentity: DesktopGfsUploadIdentity = {
+          ownerId: restoredMe.id,
+          teamId: restoredMe.teamId ? String(restoredMe.teamId).trim() : null,
+          environmentKey,
+          baseUrl: normalizeDesktopUploadBaseUrl(reservation.environment.restBaseUrl),
+        }
+        this.activateGfsAuthScope(restoredGfsIdentity)
+        await this.migrateLegacyDesktopGfsUploadScopes(
+          restoredGfsIdentity,
+          reservation.legacyEnvKeys
+        ).catch(() => undefined)
+        // A successful restore publishes a new auth owner. Invalidate pending
+        // setup and other work prepared against the signed-out generation only
+        // after the restored session and its GFS scope are coherent.
+        this.sessionGeneration += 1
+        return {
+          authenticated: true,
+          me: restoredMe,
+          sessionGeneration: this.sessionGeneration,
+          ...this.editorSessionFields(),
+        }
+      })
+      if (session.authenticated && options.runLaunchMaintenance) {
+        // Launch-time sandbox-ui partition GC is best-effort and must not delay
+        // publishing the saved session.
         void this.runSandboxUiPartitionGcSafely()
       }
-      return { authenticated: true, me: this.me }
+      return session
     } catch (error) {
-      if (this.sessionGeneration !== restoreGeneration || this.sessionToken !== token) {
-        return { authenticated: Boolean(this.sessionToken && this.me), me: this.me }
-      }
-      this.clearAuthenticatedSessionState()
-      if (AppService.isRejectedStoredSessionError(error)) {
-        await this.tokenStore.clearSessionToken(envKey, { legacyEnvKeys })
-      } else {
-        console.warn('[AppService] Saved session restore failed; keeping token for retry:', error)
-      }
-      return { authenticated: false, me: null }
+      return this.withNativeAuthEnvironmentCommit(async () => {
+        if (!ownsRestore()) return currentSession()
+        if (this.sessionToken !== null || this.me !== null) this.clearAuthenticatedSessionState()
+        // A 401, 403 or 410 from `/me` ended the session and removes the saved token;
+        // any other restore failure signs this process out and keeps the token for
+        // the next start.
+        if (AppService.isSessionEndedByMe(error)) {
+          await this.tokenStore.clearSessionToken(getActiveEnvKey(), {
+            legacyEnvKeys: getActiveLegacyEnvKeys(),
+          })
+        }
+        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
+      })
     }
   }
 
   async initialize(): Promise<SessionState> {
+    hydrateDesktopRuntimeConfig()
+    this.refreshActiveProfileOrigin({ retain: true })
     return this.restoreSavedSession({ runLaunchMaintenance: true })
+  }
+
+  /**
+   * Asks the active REST, as it stands after the caller's commit, for its Profile UI origin. Not
+   * awaited: login and restore must not wait for it, and it never throws.
+   */
+  private refreshActiveProfileOrigin(options: { retain?: boolean } = {}): void {
+    try {
+      if (options.retain) {
+        // A partial read lists fewer environments than exist, and retain would delete the
+        // origins of the ones it missed.
+        const known = getKnownDesktopRestEndpoints()
+        if (known.complete) retainProfileOriginsForRestUrls(known.restUrls)
+        else console.debug('[profile-origin] saved profiles were not fully read; retain skipped')
+      }
+    } catch (error) {
+      console.warn('[profile-origin] could not list known environments', {
+        reason: error instanceof Error ? error.name : 'unknown',
+      })
+    }
+    void refreshProfileOrigin(config.externalRestApiBaseUrl, { client: this.authClient })
   }
 
   private async runSandboxUiPartitionGcSafely(): Promise<void> {
@@ -1413,53 +2726,92 @@ export class AppService {
     }
   }
 
-  private async installAuthenticatedLogin(result: {
-    token: string
-    me: SessionMe
-  }): Promise<SessionState> {
-    const previousToken = this.sessionToken
-    const previousMe = this.me
-    const previousGeneration = this.sessionGeneration
-    const hadAuthenticatedScope = Boolean(previousToken && previousMe)
-    if (hadAuthenticatedScope) {
-      try {
-        await this.suspendDesktopGfsUploadsForAuthBoundary()
-      } catch (error) {
-        if (
-          this.sessionGeneration === previousGeneration &&
-          this.sessionToken === previousToken &&
-          this.me === previousMe
-        ) {
-          this.activateGfsAuthScope()
+  private async installAuthenticatedLogin(
+    result: { token: string; me: SessionMe },
+    expectedSessionGeneration: number
+  ): Promise<SessionState> {
+    this.assertSessionGeneration(expectedSessionGeneration)
+    const releaseWake = this.beginWakeAuthTransition()
+    try {
+      const previousToken = this.sessionToken
+      const previousMe = this.me
+      const previousGeneration = this.sessionGeneration
+      const hadAuthenticatedScope = Boolean(previousToken && previousMe)
+      if (hadAuthenticatedScope) {
+        try {
+          await this.suspendDesktopGfsUploadsForAuthBoundary()
+        } catch (error) {
+          if (
+            this.sessionGeneration === previousGeneration &&
+            this.sessionToken === previousToken &&
+            this.me === previousMe
+          ) {
+            this.activateGfsAuthScope()
+          }
+          throw error
         }
-        throw error
+        this.assertSessionGeneration(expectedSessionGeneration)
+        if (
+          this.sessionGeneration !== previousGeneration ||
+          this.sessionToken !== previousToken ||
+          this.me !== previousMe
+        ) {
+          throw new Error('stale_auth_epoch: authenticated scope changed during login replacement')
+        }
       }
-      if (
-        this.sessionGeneration !== previousGeneration ||
-        this.sessionToken !== previousToken ||
-        this.me !== previousMe
-      ) {
-        throw new Error('stale_auth_epoch: authenticated scope changed during login replacement')
+      this.sessionGeneration += 1
+      // A login over a live session replaces it without a logout, so nothing
+      // else retires the outgoing user's embed, refresh loop or in-flight open.
+      if (hadAuthenticatedScope) this.invalidateSandboxUiSession()
+      this.sessionToken = result.token
+      this.me = result.me
+      this.gfsWatch.onSessionToken(result.token)
+      await this.bindCurrentChatStore(result.me.id)
+      this.accessCatalog = null
+      this.teamDirectoryCache = null
+      this.workflowApprovalTeamById.clear()
+      this.workflowTeamByKey.clear()
+      this.rpcTokenManager.clear()
+      await this.tokenStore.setSessionToken(result.token, getActiveEnvKey())
+      this.activateGfsAuthScope()
+      if (this.gfsScopeIdentity) {
+        await this.migrateLegacyDesktopGfsUploadScopes(
+          this.gfsScopeIdentity,
+          getActiveLegacyEnvKeys()
+        ).catch(() => undefined)
       }
+      return {
+        authenticated: true,
+        me: result.me,
+        sessionGeneration: this.sessionGeneration,
+        ...this.editorSessionFields(),
+      }
+    } finally {
+      releaseWake()
     }
-    this.logoutInProgress = false
-    this.sessionGeneration += 1
-    this.sessionToken = result.token
-    this.me = result.me
-    await this.bindCurrentChatStore(result.me.id)
-    this.accessCatalog = null
-    this.teamDirectoryCache = null
-    this.workflowApprovalTeamById.clear()
-    this.workflowTeamByKey.clear()
-    this.rpcTokenManager.clear()
-    await this.tokenStore.setSessionToken(result.token, getActiveEnvKey())
-    this.activateGfsAuthScope()
-    return { authenticated: true, me: result.me }
   }
 
-  private async completePasswordLogin(email: string, password: string): Promise<SessionState> {
-    const result = await this.authClient.passwordLogin(email, password)
-    return this.installAuthenticatedLogin(result)
+  private async completePasswordLogin(
+    email: string,
+    password: string,
+    expectedSessionGeneration: number
+  ): Promise<SessionState> {
+    let loginRequest: ReturnType<AuthClient['passwordLogin']> | undefined
+    const binding = await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertSessionGeneration(expectedSessionGeneration)
+      const currentBinding = this.captureAuthEnvironmentBinding()
+      loginRequest = this.authClient.passwordLogin(email, password)
+      return currentBinding
+    })
+    if (!loginRequest) throw new Error('password login request was not dispatched')
+    const result = await loginRequest
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertSessionGeneration(expectedSessionGeneration)
+      this.assertAuthEnvironmentBinding(binding)
+      const session = await this.installAuthenticatedLogin(result, expectedSessionGeneration)
+      this.refreshActiveProfileOrigin()
+      return session
+    })
   }
 
   async getDependenciesHealth(): Promise<DependencyHealth> {
@@ -1496,76 +2848,268 @@ export class AppService {
     return getDesktopRuntimeConfigState()
   }
 
-  private async applyRuntimeEnvironmentChange(operation: () => Promise<void>): Promise<void> {
+  getSessionGeneration(): number {
+    return this.sessionGeneration
+  }
+
+  /**
+   * Test seam (state model §7.3, seam 2); not exposed over IPC. Whether a session token and a
+   * principal are set, read with no side effect. Unlike `getSessionState`, it never runs a
+   * restore, and unlike `getCachedUserId`, it shows a half-written session.
+   */
+  getSessionPresence(): { hasToken: boolean; hasMe: boolean } {
+    return { hasToken: this.sessionToken !== null, hasMe: this.me !== null }
+  }
+
+  /**
+   * Test seam; not exposed over IPC. Resolves once the auth owner queue is idle: it awaits the
+   * queue's tail again while ops were queued during the wait. The tail never rejects
+   * (`withNativeAuthEnvironmentCommit`).
+   */
+  async whenAuthCommitsSettled(): Promise<void> {
+    for (;;) {
+      const tail = this.nativeAuthEnvironmentCommitQueue
+      await tail
+      if (this.nativeAuthEnvironmentCommitQueue === tail) return
+    }
+  }
+
+  private assertSessionGeneration(expectedSessionGeneration: number): void {
+    if (this.sessionGeneration !== expectedSessionGeneration) {
+      throw new Error('stale_session_generation')
+    }
+  }
+
+  private assertProfileHandoffSessionIsSignedOut(): void {
+    if (this.interactiveLoginAttempts > 0) {
+      throw new Error('auth_transition_in_progress')
+    }
+    if (this.sessionToken || this.me) {
+      throw new Error('desktop_setup_requires_signout')
+    }
+  }
+
+  private async applyRuntimeEnvironmentChange(
+    operation: () => Promise<void>,
+    expectedSessionGeneration?: number
+  ): Promise<number> {
+    if (expectedSessionGeneration !== undefined) {
+      this.assertSessionGeneration(expectedSessionGeneration)
+    }
     const oldEnvKey = getActiveEnvKey()
     const oldBaseUrl = normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
     const oldLegacyEnvKeys = getActiveLegacyEnvKeys()
-    const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
-    // Invalidate a restore that may still be awaiting keychain/getMe before it
-    // can bind an old-environment token to the newly selected runtime.
-    this.sessionGeneration += 1
-    if (hadAuthenticatedScope) await this.suspendDesktopGfsUploadsForAuthBoundary()
+    const oldSessionToken = this.sessionToken
+    const oldMe = this.me
+    const releaseWake = this.beginWakeAuthTransition()
     try {
-      await operation()
-    } catch (error) {
-      if (hadAuthenticatedScope && this.sessionToken && this.me) this.activateGfsAuthScope()
-      throw error
-    }
-    const boundaryChanged =
-      getActiveEnvKey() !== oldEnvKey ||
-      normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl) !== oldBaseUrl
-    if (boundaryChanged) {
-      this.clearAuthenticatedSessionState()
-      await this.tokenStore.clearSessionToken(oldEnvKey, { legacyEnvKeys: oldLegacyEnvKeys })
-    } else if (hadAuthenticatedScope && this.sessionToken && this.me) {
-      this.activateGfsAuthScope()
+      const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
+      this.gfsWatch.onEnvSwitchStart()
+      // Invalidate a restore that may still be awaiting keychain/getMe before it
+      // can bind an old-environment token to the newly selected runtime.
+      this.sessionGeneration += 1
+      const transitionGeneration = this.sessionGeneration
+      if (hadAuthenticatedScope) await this.suspendDesktopGfsUploadsForAuthBoundary()
+      this.assertSessionGeneration(transitionGeneration)
+      try {
+        await operation()
+        this.assertSessionGeneration(transitionGeneration)
+        this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
+      } catch (error) {
+        const environmentUnchanged =
+          getActiveEnvKey() === oldEnvKey &&
+          normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl) === oldBaseUrl
+        if (!environmentUnchanged) {
+          this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
+          this.clearAuthenticatedSessionState()
+          await this.tokenStore
+            .clearSessionToken(oldEnvKey, { legacyEnvKeys: oldLegacyEnvKeys })
+            .catch(() => undefined)
+        } else if (
+          hadAuthenticatedScope &&
+          this.sessionToken === oldSessionToken &&
+          this.me === oldMe &&
+          this.sessionToken &&
+          this.me
+        ) {
+          this.activateGfsAuthScope()
+        }
+        throw error
+      }
+      const boundaryChanged =
+        getActiveEnvKey() !== oldEnvKey ||
+        normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl) !== oldBaseUrl
+      if (boundaryChanged) {
+        this.clearAuthenticatedSessionState()
+        await this.tokenStore.clearSessionToken(oldEnvKey, { legacyEnvKeys: oldLegacyEnvKeys })
+      } else if (hadAuthenticatedScope && this.sessionToken && this.me) {
+        this.activateGfsAuthScope()
+        this.sessionGeneration += 1
+      } else {
+        this.sessionGeneration += 1
+      }
+      return this.sessionGeneration
+    } finally {
+      const environmentUnchanged =
+        getActiveEnvKey() === oldEnvKey &&
+        normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl) === oldBaseUrl
+      // Same predicate as the session clearing above: reporting a change here
+      // that did not clear the session would drop a session that is still valid.
+      // First, so that nothing thrown below leaves the watch switching for good.
+      this.gfsWatch.onEnvSwitchEnd(!environmentUnchanged)
+      releaseWake()
     }
   }
 
   async selectRuntimeConfig(optionId: string) {
-    const state = getDesktopRuntimeConfigState()
-    const selected = state.options.find(option => option.id === String(optionId || '').trim())
-    const nextEnvKey = selected
-      ? resolveEnvKey(selected.externalRestApiBaseUrl, selected.rpcProxyBaseUrl)
-      : null
-    const sameUploadBoundary =
-      nextEnvKey === state.envKey &&
-      selected !== undefined &&
-      normalizeDesktopUploadBaseUrl(selected.externalRestApiBaseUrl) ===
-        normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
-    if (sameUploadBoundary) await selectDesktopRuntimeConfigOption(optionId)
-    else await this.applyRuntimeEnvironmentChange(() => selectDesktopRuntimeConfigOption(optionId))
-    return getDesktopRuntimeConfigState()
+    return (await this.selectRuntimeConfigWithGeneration(optionId)).runtimeConfigState
+  }
+
+  async selectRuntimeConfigForHandoff(
+    optionId: string,
+    expectedSessionGeneration: number
+  ): Promise<DesktopRuntimeConfigHandoffSelection> {
+    if (!Number.isSafeInteger(expectedSessionGeneration) || expectedSessionGeneration < 0) {
+      throw new Error('invalid_session_generation')
+    }
+    return this.selectRuntimeConfigWithGeneration(optionId, expectedSessionGeneration)
+  }
+
+  private async selectRuntimeConfigWithGeneration(
+    optionId: string,
+    expectedSessionGeneration?: number
+  ): Promise<DesktopRuntimeConfigHandoffSelection> {
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      if (expectedSessionGeneration !== undefined) {
+        this.assertSessionGeneration(expectedSessionGeneration)
+        this.assertProfileHandoffSessionIsSignedOut()
+      }
+      const state = getDesktopRuntimeConfigState()
+      const selected = state.options.find(option => option.id === String(optionId || '').trim())
+      const nextEnvKey = selected
+        ? resolveEnvKey(selected.externalRestApiBaseUrl, selected.rpcProxyBaseUrl)
+        : null
+      const sameUploadBoundary =
+        nextEnvKey === state.envKey &&
+        selected !== undefined &&
+        normalizeDesktopUploadBaseUrl(selected.externalRestApiBaseUrl) ===
+          normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
+      if (sameUploadBoundary) {
+        this.sessionGeneration += 1
+        const transitionGeneration = this.sessionGeneration
+        await selectDesktopRuntimeConfigOption(optionId)
+        this.assertSessionGeneration(transitionGeneration)
+        this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
+        this.sessionGeneration += 1
+      } else {
+        await this.applyRuntimeEnvironmentChange(
+          () => selectDesktopRuntimeConfigOption(optionId),
+          expectedSessionGeneration
+        )
+      }
+      this.refreshActiveProfileOrigin()
+      return {
+        runtimeConfigState: getDesktopRuntimeConfigState(),
+        sessionGeneration: this.sessionGeneration,
+      }
+    })
   }
 
   async clearRuntimeConfigSelection() {
-    await this.applyRuntimeEnvironmentChange(clearDesktopRuntimeConfigSelection)
-    return getDesktopRuntimeConfigState()
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      await this.applyRuntimeEnvironmentChange(clearDesktopRuntimeConfigSelection)
+      return getDesktopRuntimeConfigState()
+    })
   }
 
-  async saveRuntimeConfig(next: DesktopRuntimeConfig) {
-    const nextEnvKey = resolveEnvKey(next.externalRestApiBaseUrl, next.rpcProxyBaseUrl || '')
-    const sameUploadBoundary =
-      nextEnvKey === getActiveEnvKey() &&
-      normalizeDesktopUploadBaseUrl(next.externalRestApiBaseUrl) ===
-        normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
-    if (sameUploadBoundary) await saveDesktopRuntimeConfig(next)
-    else await this.applyRuntimeEnvironmentChange(() => saveDesktopRuntimeConfig(next))
+  async saveRuntimeConfig(next: DesktopRuntimeConfig, expectedSessionGeneration?: number) {
+    await this.withNativeAuthEnvironmentCommit(async () => {
+      if (expectedSessionGeneration !== undefined) {
+        if (!Number.isSafeInteger(expectedSessionGeneration) || expectedSessionGeneration < 0) {
+          throw new Error('invalid_session_generation')
+        }
+        this.assertSessionGeneration(expectedSessionGeneration)
+        this.assertProfileHandoffSessionIsSignedOut()
+      }
+      const nextEnvKey = resolveEnvKey(next.externalRestApiBaseUrl, next.rpcProxyBaseUrl || '')
+      const sameUploadBoundary =
+        nextEnvKey === getActiveEnvKey() &&
+        normalizeDesktopUploadBaseUrl(next.externalRestApiBaseUrl) ===
+          normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
+      if (sameUploadBoundary) {
+        await saveDesktopRuntimeConfig(next)
+        this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
+      } else await this.applyRuntimeEnvironmentChange(() => saveDesktopRuntimeConfig(next))
+      this.refreshActiveProfileOrigin()
+    })
     await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
     return getDesktopRuntimeConfigState()
   }
 
   async deleteRuntimeConfig(optionId: string) {
-    const state = getDesktopRuntimeConfigState()
-    if (state.activeOptionId === String(optionId || '').trim())
-      await this.applyRuntimeEnvironmentChange(() => deleteDesktopRuntimeConfigOption(optionId))
-    else await deleteDesktopRuntimeConfigOption(optionId)
-    return getDesktopRuntimeConfigState()
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      const state = getDesktopRuntimeConfigState()
+      if (state.activeOptionId === String(optionId || '').trim())
+        await this.applyRuntimeEnvironmentChange(() => deleteDesktopRuntimeConfigOption(optionId))
+      else await deleteDesktopRuntimeConfigOption(optionId)
+      this.refreshActiveProfileOrigin({ retain: true })
+      return getDesktopRuntimeConfigState()
+    })
   }
 
   async googleLogin(idToken: string): Promise<SessionState> {
-    const result = await this.authClient.googleLogin(idToken)
-    return this.installAuthenticatedLogin(result)
+    let loginRequest: ReturnType<AuthClient['googleLogin']> | undefined
+    let registered = false
+    try {
+      const sessionGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
+        const sessionGeneration = ++this.sessionGeneration
+        this.interactiveLoginAttempts += 1
+        registered = true
+        return sessionGeneration
+      })
+
+      await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
+      const binding = await this.withNativeAuthEnvironmentCommit(async () => {
+        this.assertSessionGeneration(sessionGeneration)
+        return this.captureAuthEnvironmentBinding()
+      })
+      const dispatch = await this.withNativeAuthEnvironmentCommit(async () => {
+        this.assertSessionGeneration(sessionGeneration)
+        this.assertAuthEnvironmentBinding(binding)
+        return { request: this.authClient.googleLogin(idToken) }
+      })
+      loginRequest = dispatch.request
+      if (!loginRequest) throw new Error('Google login request was not dispatched')
+      const result = await loginRequest
+      return await this.withNativeAuthEnvironmentCommit(async () => {
+        this.assertSessionGeneration(sessionGeneration)
+        this.assertAuthEnvironmentBinding(binding)
+        const session = await this.installAuthenticatedLogin(result, sessionGeneration)
+        this.refreshActiveProfileOrigin()
+        return session
+      })
+    } finally {
+      if (registered) {
+        await this.withNativeAuthEnvironmentCommit(() => this.settleInteractiveLoginAttempt())
+      }
+    }
+  }
+
+  /**
+   * The settle step of an interactive login (D11). Its caller runs it inside an owner op, once
+   * per registered attempt. The last attempt to settle while signed out commits a pending
+   * discovery, and the last to settle ends a session that `/me` rejected while logins ran.
+   */
+  private async settleInteractiveLoginAttempt(): Promise<void> {
+    this.interactiveLoginAttempts = Math.max(0, this.interactiveLoginAttempts - 1)
+    if (this.interactiveLoginAttempts === 0 && !this.sessionToken && !this.me) {
+      // Dropping this error is correct: a discovery whose save fails stays pending
+      // (`applyRuntimeConfigDiscovery` clears it only after the save), so the next signed-out
+      // commit site retries it. Rethrowing from the login's `finally` would replace the
+      // login's own result or error.
+      await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
+    }
+    if (this.interactiveLoginAttempts === 0) await this.endSessionRejectedDuringLogin()
   }
 
   private async openProfileDesktopSetup(email: string): Promise<{
@@ -1583,8 +3127,7 @@ export class AppService {
         `${activation.profileUiBaseUrl.replace(/\/+$/, '')}/`
       )
       profileUiUrl.searchParams.set('email', activation.email)
-      const { shell } = await import('electron')
-      await shell.openExternal(profileUiUrl.toString())
+      await openExternalDataUrl(profileUiUrl.toString())
       return {
         profileUiUrl: profileUiUrl.toString(),
         appName: activation.appName,
@@ -1613,8 +3156,7 @@ export class AppService {
     const profileUiBaseUrl = requireProfileUiBaseUrlForBrowserAction()
     const profileUiUrl = new URL('/forgot-password', `${profileUiBaseUrl.replace(/\/+$/, '')}/`)
     if (normalizedEmail) profileUiUrl.searchParams.set('email', normalizedEmail)
-    const { shell } = await import('electron')
-    await shell.openExternal(profileUiUrl.toString())
+    await openExternalDataUrl(profileUiUrl.toString())
     return { profileUiUrl: profileUiUrl.toString() }
   }
 
@@ -1630,12 +3172,11 @@ export class AppService {
       .toLowerCase()
     const socialPath =
       options.section === 'social' && /^[a-z0-9-]+$/.test(network)
-        ? `/settings/social/${network}`
+        ? `/channels/${network}`
         : '/settings/profile'
     const profileUiUrl = new URL(socialPath, `${profileUiBaseUrl.replace(/\/+$/, '')}/`)
     if (options.action === 'password') profileUiUrl.searchParams.set('action', 'password')
-    const { shell } = await import('electron')
-    await shell.openExternal(profileUiUrl.toString())
+    await openExternalDataUrl(profileUiUrl.toString())
     return { profileUiUrl: profileUiUrl.toString() }
   }
 
@@ -1651,6 +3192,10 @@ export class AppService {
       }
       return explicitBaseUrl
     }
+    // The active server is the authority for its own Profile UI, so its answer goes before the
+    // invitation hub, and before the no-email exit so that no hub request is made at all.
+    const discoveredBaseUrl = getDiscoveredProfileUiOrigin()
+    if (discoveredBaseUrl) return discoveredBaseUrl
     const normalizedEmail = String(email || this.me?.email || '')
       .trim()
       .toLowerCase()
@@ -1686,21 +3231,45 @@ export class AppService {
     if (!normalizedEmail || !authorizationToken.trim()) {
       throw new Error('email and authorization token are required')
     }
-    try {
-      const activation = await this.memberRegistrationServiceClient.completeDesktopSetup(
+    const setupGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertProfileHandoffSessionIsSignedOut()
+      return ++this.sessionGeneration
+    })
+    let setupRequest:
+      | ReturnType<MemberRegistrationServiceClient['completeDesktopSetup']>
+      | undefined
+    await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertSessionGeneration(setupGeneration)
+      setupRequest = this.memberRegistrationServiceClient.completeDesktopSetup(
         normalizedEmail,
         authorizationToken
       )
+    })
+    if (!setupRequest) throw new Error('desktop setup request was not dispatched')
+
+    try {
+      const activation = await setupRequest
       if (activation.email.trim().toLowerCase() !== normalizedEmail) {
         throw new Error('desktop setup configuration mismatch')
       }
 
-      await saveDesktopRuntimeConfig({
-        externalRestApiBaseUrl: activation.externalRestApiBaseUrl,
-        rpcProxyBaseUrl: '',
-        appName: activation.appName,
+      const committedGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
+        this.assertSessionGeneration(setupGeneration)
+        await saveDesktopRuntimeConfig({
+          externalRestApiBaseUrl: activation.externalRestApiBaseUrl,
+          rpcProxyBaseUrl: '',
+          appName: activation.appName,
+        })
+        this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
+        this.assertSessionGeneration(setupGeneration)
+        this.sessionGeneration += 1
+        this.refreshActiveProfileOrigin()
+        return this.sessionGeneration
       })
-      await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
+      const shouldResolve = await this.withNativeAuthEnvironmentCommit(
+        async () => this.sessionGeneration === committedGeneration
+      )
+      if (shouldResolve) await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
       return getDesktopRuntimeConfigState()
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -1711,14 +3280,348 @@ export class AppService {
   }
 
   async passwordLogin(email: string, password: string): Promise<PasswordLoginResult> {
-    hydrateDesktopRuntimeConfig()
-    const normalizedEmail = email.trim().toLowerCase()
-    if (!isDesktopRuntimeConfigured()) {
-      throw new Error('desktop_setup_required')
+    let registered = false
+    try {
+      const loginGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
+        const generation = ++this.sessionGeneration
+        hydrateDesktopRuntimeConfig()
+        if (!isDesktopRuntimeConfigured()) {
+          throw new Error('desktop_setup_required')
+        }
+        this.interactiveLoginAttempts += 1
+        registered = true
+        return generation
+      })
+      await this.withNativeAuthEnvironmentCommit(async () => {
+        this.assertSessionGeneration(loginGeneration)
+      })
+      await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
+      this.assertSessionGeneration(loginGeneration)
+      const normalizedEmail = email.trim().toLowerCase()
+      return await this.completePasswordLogin(normalizedEmail, password, loginGeneration)
+    } finally {
+      if (registered) {
+        await this.withNativeAuthEnvironmentCommit(() => this.settleInteractiveLoginAttempt())
+      }
     }
-    await this.resolveRuntimeConfigIfNeeded()
+  }
 
-    return this.completePasswordLogin(normalizedEmail, password)
+  /**
+   * The login screen's model for the active environment (E12; design §10.1). One owner op
+   * captures the generation and the binding and dispatches the methods read to the binding's REST
+   * URL; the read is awaited outside the owner. The answer carries the generation captured at
+   * dispatch, so the renderer drops a model read for an older binding. With no environment
+   * configured it refuses `desktop_setup_required` without fetching, so it never reads the
+   * fallback REST URL.
+   */
+  async getLoginMethods(): Promise<LoginMethodsAnswer> {
+    const dispatch = await this.withNativeAuthEnvironmentCommit(async () => {
+      hydrateDesktopRuntimeConfig()
+      if (!isDesktopRuntimeConfigured()) throw new Error('desktop_setup_required')
+      const binding = this.captureAuthEnvironmentBinding()
+      return {
+        generation: this.sessionGeneration,
+        read: this.authClient.getLoginMethodsAt(binding.restBaseUrl),
+      }
+    })
+    const answer = await dispatch.read
+    return {
+      model: buildLoginMethodsModel(answer, { linksAvailable: this.browserSignInLinksAvailable }),
+      generation: dispatch.generation,
+    }
+  }
+
+  /**
+   * Starts a browser sign-in (D3, D4, D5, D16). Refusals are thrown as `Error('<code>')`.
+   * - Op 1, in the owner: refuses `desktop_setup_required` with no environment configured,
+   *   `browser_sign_in_requires_signout` while signed in, `browser_sign_in_unavailable_here`
+   *   where links cannot arrive, and `browser_sign_in_finishing` while an attempt redeems. Then
+   *   it advances the generation, which ends a waiting predecessor `replaced` (D3, D6), captures
+   *   the binding and dispatches its own methods read to the binding's REST URL. It never takes
+   *   `signInUrl` from the renderer or from an earlier read.
+   * - The read is awaited outside the owner.
+   * - Op 2, in the owner: refuses `stale_session_generation` or `stale_runtime_environment` when
+   *   the read crossed a generation advance or a binding change, `methods_unavailable` when the
+   *   environment could not be read, and `browser_sign_in_not_offered` when its answer has no
+   *   usable `oidc`. Desktop checks the `signInUrl` shape (PR 2's parser), never its origin: the
+   *   page is served on another origin than the REST URL. Then it records the attempt.
+   * - The browser opens outside the owner, once. If it cannot, that attempt, by its id, ends
+   *   `failed` if it still waits (A3-66), and start refuses `browser_open_failed`.
+   */
+  async startBrowserSignIn(): Promise<BrowserSignInStartResult> {
+    const dispatch = await this.withNativeAuthEnvironmentCommit(async () => {
+      hydrateDesktopRuntimeConfig()
+      if (!isDesktopRuntimeConfigured()) throw new Error('desktop_setup_required')
+      if (this.sessionToken !== null || this.me !== null) {
+        throw new Error('browser_sign_in_requires_signout')
+      }
+      if (!this.browserSignInLinksAvailable) throw new Error('browser_sign_in_unavailable_here')
+      if (this.browserSignIn.current()?.phase === 'redeeming') {
+        throw new Error('browser_sign_in_finishing')
+      }
+      const generation = ++this.sessionGeneration
+      const binding = this.captureAuthEnvironmentBinding()
+      return { generation, binding, read: this.authClient.getLoginMethodsAt(binding.restBaseUrl) }
+    })
+    const answer = await dispatch.read
+    const opening = await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertSessionGeneration(dispatch.generation)
+      this.assertAuthEnvironmentBinding(dispatch.binding)
+      // `readUsableOidc` is null for `unreachable` too, so this test comes first.
+      if (answer.status === 'unreachable') throw new Error('methods_unavailable')
+      const oidc = readUsableOidc(answer, { linksAvailable: this.browserSignInLinksAvailable })
+      if (oidc === null) throw new Error('browser_sign_in_not_offered')
+      const { verifier, state, challenge } = createBrowserSignInSecrets()
+      // Built before the record: PR 2's builder throws on a value of a bad shape, and a throw
+      // here must leave no attempt waiting for a page that never opens.
+      const pageUrl = buildDesktopLoginPageUrl(oidc.signInUrl, { challenge, state })
+      const attemptId = this.browserSignIn.record({
+        state,
+        verifier,
+        binding: dispatch.binding,
+        generation: dispatch.generation,
+      })
+      return { attemptId, pageUrl }
+    })
+    try {
+      await openExternalDataUrl(opening.pageUrl, { requireHttps: true })
+    } catch {
+      // The error is neither logged nor passed on: Electron's rejection may echo the page URL,
+      // whose fragment carries the state (D18). The fixed code tells the renderer what happened.
+      this.browserSignIn.endIfWaiting(opening.attemptId, { outcome: 'failed' })
+      console.warn('[AppService] Browser sign-in could not open the browser')
+      throw new Error('browser_open_failed')
+    }
+    return { attemptId: opening.attemptId }
+  }
+
+  /**
+   * Cancel (D10): a waiting attempt ends `cancelled`; a redeeming one is left to finish. Returns
+   * the snapshot.
+   */
+  cancelBrowserSignIn(): BrowserSignInSnapshot {
+    return this.browserSignIn.cancel()
+  }
+
+  /**
+   * The snapshot (V14), once the deadline is applied (D12, A3-67): a waiting attempt past its
+   * wall-clock deadline ends `timed_out` here, and that end is pushed as any other is (D6). An
+   * `ended` outcome stays until the renderer acknowledges it, however often it is read (D13). The
+   * snapshot carries the attempt id, the phase and the closed outcome and reason, nothing else
+   * (D18).
+   */
+  getBrowserSignInState(): BrowserSignInSnapshot {
+    return this.browserSignIn.snapshot()
+  }
+
+  /**
+   * The renderer's acknowledgement of an outcome it has shown (D13): `ended` for `attemptId`
+   * becomes `idle` for it, which is pushed. An acknowledgement for any other id, such as an older
+   * attempt's, is ignored (A3-54). It does not apply the deadline (A3-67). Returns the snapshot.
+   */
+  acknowledgeBrowserSignInResult(attemptId: number): BrowserSignInSnapshot {
+    return this.browserSignIn.acknowledge(attemptId)
+  }
+
+  /**
+   * The deadline check for a resume or an unlock-screen (D12), where a sleep may have kept the
+   * deadline timer from firing: a waiting attempt past its wall-clock deadline ends `timed_out`,
+   * and that end is pushed (deferred, D6), so a renderer that reads nothing still learns of it
+   * (A3-26). `main.ts`'s power monitor calls it on `resume` and `unlock-screen`.
+   */
+  checkBrowserSignInDeadline(): void {
+    this.browserSignIn.checkDeadline()
+  }
+
+  /**
+   * A `desktop-login` link from main's handler (D8, D9). The sync pre-match parses it with PR 2's
+   * parser and matches its state against the waiting attempt, with the deadline applied; any
+   * other link is dropped with no log, push or window. A match queues the acceptance op in the
+   * auth owner before this returns `true`, so the op runs ahead of any restore that a new
+   * window's boot starts (A3-33). `true` raises the window.
+   *
+   * It never throws to the router: an unexpected error is logged with fixed text and the error's
+   * class, never the link, and the link is dropped.
+   */
+  acceptDesktopLoginLink(rawUrl: string): boolean {
+    try {
+      const link = parseDesktopLoginLink(rawUrl)
+      if (link === null) return false
+      const attempt = this.browserSignIn.matchWaiting(link.state)
+      if (attempt === null) return false
+      const attemptId = attempt.id
+      void this.completeDesktopLogin(attemptId, link).catch((error: unknown) => {
+        // R-4, R-25: the window is raised. An attempt left `redeeming` would never end (L1), and
+        // one still `waiting`, because the acceptance op threw before the redeem, would wait for
+        // its deadline. One more owner op ends it `failed`; `end` does nothing to an attempt that
+        // has ended or been replaced. A counted redeem has already settled its count in
+        // `completeDesktopLogin`'s `finally` (D11). The op cannot reject: `end` only writes memory
+        // and defers its push (D6). Only the error's class is logged: a message can carry a URL
+        // or a server body (D18).
+        void this.withNativeAuthEnvironmentCommit(async () => {
+          this.browserSignIn.end(attemptId, { outcome: 'failed' })
+        })
+        console.warn(
+          '[AppService] Browser sign-in link handling failed:',
+          error instanceof Error ? error.name : typeof error
+        )
+      })
+      return true
+    } catch (error) {
+      // The router must not see a throw (D8); the link is dropped and the attempt, if one waits,
+      // keeps waiting. Only the error's class is logged, never the link (D18).
+      console.warn(
+        '[AppService] Browser sign-in link acceptance failed:',
+        error instanceof Error ? error.name : typeof error
+      )
+      return false
+    }
+  }
+
+  /**
+   * D9 for attempt `attemptId` after its pre-match: the acceptance op, the redeem awaited outside
+   * the owner, then the install op. The code lives only in `link` and the request body (D18).
+   * The first owner op is queued before the first `await`, so the caller's `true` follows it.
+   *
+   * D11: the acceptance op counts the redeem as an interactive login when it begins it, so setup,
+   * the handoff and a restore wait for it as they wait for a password login. Once the install op
+   * has run, or the redeem has failed, the `finally` settles the count in its own owner op, as
+   * Google and password login do. A link that redeems nothing is never counted or settled.
+   */
+  private async completeDesktopLogin(attemptId: number, link: DesktopLoginLink): Promise<void> {
+    const login = { counted: false }
+    try {
+      const dispatch = await this.withNativeAuthEnvironmentCommit(async () =>
+        this.acceptDesktopLogin(attemptId, link, login)
+      )
+      if (dispatch === null) return
+      const answer = await dispatch.redeem
+      // The redeem 200 is the one arm with a body; its status alone overlaps the other HTTP arm.
+      const session = 'body' in answer ? AppService.readRedeemedSession(answer.body) : null
+      await this.withNativeAuthEnvironmentCommit(async () => {
+        const attempt = this.browserSignIn.current()
+        if (attempt === null || attempt.id !== attemptId || attempt.phase !== 'redeeming') return
+        // A generation advance during the redeem (D2), or a binding change (D7): the answer is
+        // discarded, whatever it was.
+        const found = this.isBrowserSignInAttemptCurrent(attempt)
+        if (found !== 'current') {
+          this.endStaleBrowserSignIn(attemptId, found)
+          return
+        }
+        if (!('body' in answer)) {
+          this.browserSignIn.end(attemptId, mapRedeemAnswer(answer))
+          return
+        }
+        if (session === null) {
+          this.browserSignIn.end(attemptId, { outcome: 'failed' })
+          return
+        }
+        try {
+          // `installAuthenticatedLogin` asserts the attempt's generation again first.
+          await this.installAuthenticatedLogin(session, attempt.generation)
+        } catch (error) {
+          // X1: the attempt ends `failed` whatever the install left behind. The error goes on,
+          // after the settle step below, to the chain's last catch, which logs its class.
+          this.browserSignIn.end(attemptId, { outcome: 'failed' })
+          throw error
+        }
+        this.browserSignIn.end(attemptId, { outcome: 'signed_in' })
+      })
+    } finally {
+      if (login.counted) {
+        await this.withNativeAuthEnvironmentCommit(() => this.settleInteractiveLoginAttempt())
+      }
+    }
+  }
+
+  /**
+   * The acceptance op (D9), run inside the owner. It re-checks the attempt (waiting, its state
+   * and the deadline, through `matchWaiting`) and that it is current (D7). An `error` link ends
+   * it (D17); a code for another environment ends it `failed(different_environment)` with
+   * nothing redeemed. Otherwise the attempt moves to `redeeming`, the redeem is counted as an
+   * interactive login and marked in `login` for the caller to settle (D11), and the one redeem
+   * goes to its bound REST URL, never retried. Returns that request, wrapped so the owner does
+   * not await it, or null when nothing was sent.
+   */
+  private acceptDesktopLogin(
+    attemptId: number,
+    link: DesktopLoginLink,
+    login: { counted: boolean }
+  ): { redeem: Promise<RedeemHttpAnswer> } | null {
+    const attempt = this.browserSignIn.matchWaiting(link.state)
+    if (attempt === null || attempt.id !== attemptId) return null
+    const found = this.isBrowserSignInAttemptCurrent(attempt)
+    if (found !== 'current') {
+      this.endStaleBrowserSignIn(attemptId, found)
+      return null
+    }
+    switch (link.kind) {
+      case 'error':
+        this.browserSignIn.end(attemptId, mapDesktopLoginErrorLink(link))
+        return null
+      case 'code':
+        // C1, A3-30: the same endpoint as the attempt's, compared as discovery compares it (host
+        // case, one root dot and trailing slashes aside), never by prefix. This stops another
+        // environment from relaying a code (design §13).
+        if (!sameDesktopRestEndpoint(link.environment, attempt.binding.restBaseUrl)) {
+          this.browserSignIn.end(attemptId, { outcome: 'failed', reason: 'different_environment' })
+          return null
+        }
+        if (!this.browserSignIn.beginRedeem(attemptId)) return null
+        // D11, in the op that began the redeem. The mark comes before the dispatch, so whatever
+        // happens from here, the caller's `finally` settles this count once.
+        this.interactiveLoginAttempts += 1
+        login.counted = true
+        return {
+          redeem: this.authClient.redeemDesktopSignInAt(attempt.binding.restBaseUrl, {
+            code: link.code,
+            codeVerifier: attempt.verifier,
+          }),
+        }
+      default: {
+        // R-7: a new link kind in PR 2's type fails to compile here. At run time the parser
+        // returns only the two kinds above; anything else would still end the attempt once.
+        const unhandled: never = link
+        void unhandled
+        this.browserSignIn.end(attemptId, { outcome: 'failed' })
+        return null
+      }
+    }
+  }
+
+  /**
+   * D7: whether `attempt` still belongs to this session and environment. A moved generation is
+   * `replaced` (D2); the same generation with another binding (profile id or REST endpoint) is
+   * `environment_changed`. A throw from capturing the active binding goes on to the link
+   * chain's last catch.
+   */
+  private isBrowserSignInAttemptCurrent(
+    attempt: BrowserSignInAttempt
+  ): 'current' | 'replaced' | 'environment_changed' {
+    if (attempt.generation !== this.sessionGeneration) return 'replaced'
+    return this.authEnvironmentBindingMatches(attempt.binding) ? 'current' : 'environment_changed'
+  }
+
+  /** Ends attempt `attemptId` as D7 found it: `replaced`, or `failed(environment_changed)`. */
+  private endStaleBrowserSignIn(attemptId: number, found: 'replaced' | 'environment_changed') {
+    this.browserSignIn.end(
+      attemptId,
+      found === 'replaced'
+        ? { outcome: 'replaced' }
+        : { outcome: 'failed', reason: 'environment_changed' }
+    )
+  }
+
+  /** A redeem 200's session, or null when Desktop cannot install it (R-4, Review Focus 4). */
+  private static readRedeemedSession(body: unknown): LoginResult | null {
+    try {
+      return parseRedeemResult(body)
+    } catch {
+      // Not rethrown: an unusable 200 is an end state, `failed`, which the install op writes
+      // after its current checks (R-4). The body is the server's and is not logged (D18).
+      console.warn('[AppService] Browser sign-in answer is not a usable session')
+      return null
+    }
   }
 
   /**
@@ -1760,6 +3663,44 @@ export class AppService {
     }
   }
 
+  /**
+   * Onboarding's local-cluster hint: is a local Evenfire answering?
+   *
+   * Takes **no argument** on purpose. The renderer cannot name a URL for the
+   * main process to fetch — it can only ask about the built-in Localhost
+   * option, whose address is a constant in config. Best-effort and
+   * time-bounded, like every other use of `probeBackendHealthy`; a negative
+   * result means "show no hint", never an error.
+   */
+  async probeLocalhostReachable(): Promise<boolean> {
+    hydrateDesktopRuntimeConfig()
+    const state = getDesktopRuntimeConfigState()
+    const localhostOption = state.options.find(option => option.source === 'localhost')
+    if (!localhostOption?.externalRestApiBaseUrl) return false
+    return this.probeBackendHealthy(localhostOption.externalRestApiBaseUrl)
+  }
+
+  /**
+   * Open the deployment documentation for onboarding's self-hosted answer
+   *. The URL is a build-time constant, not a renderer argument.
+   */
+  async openDeploymentDocs(): Promise<{ opened: true }> {
+    const { shell } = await import('electron')
+    await shell.openExternal(config.deploymentDocsUrl)
+    return { opened: true }
+  }
+
+  /**
+   * Open the hosted Evenfire site for onboarding's hosted answer.
+   * Also a build-time constant. No credentials, no tenant name and no nonce
+   * cross this boundary — the app only opens a page.
+   */
+  async openHostedSignup(): Promise<{ opened: true }> {
+    const { shell } = await import('electron')
+    await shell.openExternal(config.hostedSignupUrl)
+    return { opened: true }
+  }
+
   /** True iff `<baseUrl>/health` returns `{ status: 'ok' }` within the probe bound. */
   private async probeBackendHealthy(baseUrl: string): Promise<boolean> {
     if (!baseUrl?.trim()) return false
@@ -1775,15 +3716,127 @@ export class AppService {
   }
 
   private async resolveRuntimeConfigIfNeeded(): Promise<void> {
-    hydrateDesktopRuntimeConfig()
-    if (!isDesktopRuntimeConfigured()) return
-    if (config.rpcProxyBaseUrl?.trim()) return
-    const discovered = await this.authClient.getDesktopEnvironment()
-    await saveDesktopRuntimeConfig({
-      externalRestApiBaseUrl: discovered.externalRestApiBaseUrl || config.externalRestApiBaseUrl,
-      rpcProxyBaseUrl: discovered.rpcProxyBaseUrl,
-      appName: discovered.appName || config.appName,
+    const request = await this.withNativeAuthEnvironmentCommit(async () => {
+      hydrateDesktopRuntimeConfig()
+      if (!isDesktopRuntimeConfigured() || config.rpcProxyBaseUrl?.trim()) return null
+      if (
+        this.pendingRuntimeConfigDiscovery &&
+        this.interactiveLoginAttempts > 0 &&
+        !this.sessionToken &&
+        !this.me
+      ) {
+        await this.applyRuntimeConfigDiscovery(this.pendingRuntimeConfigDiscovery)
+      }
+      if (config.rpcProxyBaseUrl?.trim()) return null
+      if (
+        this.effectiveRuntimeRpcEndpoint &&
+        this.runtimeConfigDiscoveryMatchesCurrentBinding(this.effectiveRuntimeRpcEndpoint)
+      ) {
+        return null
+      }
+      return {
+        externalRestApiBaseUrl: canonicalizeDesktopRestEndpoint(config.externalRestApiBaseUrl),
+        appName: config.appName,
+        environmentBinding: this.captureAuthEnvironmentBinding(),
+      }
     })
+    if (!request) return
+
+    const resolutionKey = JSON.stringify([
+      request.environmentBinding.profileId,
+      request.externalRestApiBaseUrl,
+    ])
+    const inFlight = this.runtimeConfigResolutionInFlight.get(resolutionKey)
+    if (inFlight) {
+      await inFlight.promise
+      return
+    }
+
+    const resolution = { promise: this.resolveRuntimeConfigRequest(request) }
+    this.runtimeConfigResolutionInFlight.set(resolutionKey, resolution)
+    try {
+      await resolution.promise
+    } finally {
+      if (this.runtimeConfigResolutionInFlight.get(resolutionKey) === resolution) {
+        this.runtimeConfigResolutionInFlight.delete(resolutionKey)
+      }
+    }
+  }
+
+  private async resolveRuntimeConfigRequest(request: {
+    externalRestApiBaseUrl: string
+    appName: string
+    environmentBinding: {
+      environmentKey: string
+      profileId: string | null
+      restBaseUrl: string
+    }
+  }): Promise<void> {
+    const discovered = await this.authClient.getDesktopEnvironment()
+    const rpcProxyBaseUrl = validateRpcProxyBaseUrl(discovered.rpcProxyBaseUrl)
+    if (
+      !sameDesktopRestEndpoint(discovered.externalRestApiBaseUrl, request.externalRestApiBaseUrl)
+    ) {
+      throw new Error('Desktop environment discovery returned a different REST endpoint')
+    }
+    await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertAuthEnvironmentBinding(request.environmentBinding)
+      await this.applyRuntimeConfigDiscovery({
+        profileId: request.environmentBinding.profileId,
+        externalRestApiBaseUrl: request.externalRestApiBaseUrl,
+        rpcProxyBaseUrl,
+        appName: discovered.appName || request.appName,
+      })
+    })
+  }
+
+  /** Caller must hold the native auth/environment commit owner. */
+  private async applyRuntimeConfigDiscovery(discovery: RuntimeConfigDiscovery): Promise<void> {
+    this.pendingRuntimeConfigDiscovery = discovery
+    hydrateDesktopRuntimeConfig()
+    if (!this.runtimeConfigDiscoveryMatchesCurrentBinding(discovery)) {
+      if (this.pendingRuntimeConfigDiscovery === discovery) {
+        this.pendingRuntimeConfigDiscovery = null
+      }
+      return
+    }
+    if (!isDesktopRuntimeConfigured() || config.rpcProxyBaseUrl?.trim()) {
+      if (this.pendingRuntimeConfigDiscovery === discovery) {
+        this.pendingRuntimeConfigDiscovery = null
+      }
+      this.clearEffectiveRuntimeRpcEndpoint()
+      return
+    }
+
+    const restoreHasReservedEnvironment =
+      this.restoreSavedSessionInFlight !== null && this.restoreSavedSessionReservationStarted
+    if (this.sessionToken || this.me) {
+      this.setEffectiveRuntimeRpcEndpoint(discovery)
+      return
+    }
+    if (restoreHasReservedEnvironment && this.interactiveLoginAttempts === 0) {
+      return
+    }
+
+    const previousEnvKey = getActiveEnvKey()
+    await saveDesktopRuntimeConfig({
+      // Discovery only enriches the selected profile. Commit it while signed
+      // out so the next auth boundary owns token and chat migration.
+      externalRestApiBaseUrl: discovery.externalRestApiBaseUrl,
+      rpcProxyBaseUrl: discovery.rpcProxyBaseUrl,
+      appName: discovery.appName,
+    })
+    if (getActiveEnvKey() !== previousEnvKey) this.rpcTokenManager.clear()
+    if (this.pendingRuntimeConfigDiscovery === discovery) {
+      this.pendingRuntimeConfigDiscovery = null
+    }
+    this.clearEffectiveRuntimeRpcEndpoint()
+  }
+
+  /** Caller must hold the native auth/environment commit owner. */
+  private async commitPendingRuntimeConfigDiscoveryIfSafe(): Promise<void> {
+    const pending = this.pendingRuntimeConfigDiscovery
+    if (pending) await this.applyRuntimeConfigDiscovery(pending)
   }
 
   async getDesktopReleaseStatus(): Promise<DesktopReleaseStatus> {
@@ -1823,20 +3876,35 @@ export class AppService {
     return { opened: true }
   }
 
-  async logout(): Promise<void> {
-    this.logoutInProgress = true
-    try {
-      const envKey = getActiveEnvKey()
-      const legacyEnvKeys = getActiveLegacyEnvKeys()
-      await this.suspendDesktopGfsUploadsForAuthBoundary()
-      this.clearAuthenticatedSessionState()
-      await this.tokenStore.clearSessionToken(envKey, { legacyEnvKeys })
-      // Grants survive logout (they are keyed by userId), but every cached SDK
-      // result must not: the next user of this machine gets nothing of this one's.
-      tryGetPluginSdkRuntime()?.notifySessionChanged(false)
-    } finally {
-      this.logoutInProgress = false
-    }
+  async logout(): Promise<number> {
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      this.sessionGeneration += 1
+      const logoutGeneration = this.sessionGeneration
+      const logoutToken = this.sessionToken
+      const logoutMe = this.me
+      const releaseWake = this.beginWakeAuthTransition()
+      try {
+        const envKey = getActiveEnvKey()
+        const legacyEnvKeys = getActiveLegacyEnvKeys()
+        await this.suspendDesktopGfsUploadsForAuthBoundary()
+        this.assertSessionGeneration(logoutGeneration)
+        try {
+          await this.tokenStore.clearSessionToken(envKey, { legacyEnvKeys })
+          this.assertSessionGeneration(logoutGeneration)
+        } catch (error) {
+          if (logoutToken && logoutMe) this.activateGfsAuthScope()
+          throw error
+        }
+        this.clearAuthenticatedSessionState()
+        await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
+        // Grants survive logout (they are keyed by userId), but every cached SDK
+        // result must not: the next user of this machine gets nothing of this one's.
+        tryGetPluginSdkRuntime()?.notifySessionChanged(false)
+        return this.sessionGeneration
+      } finally {
+        releaseWake()
+      }
+    })
   }
 
   /** Resolve a gfs:// URI to its current resource via the API (no local mirror). */
@@ -1844,14 +3912,140 @@ export class AppService {
     return this.gfsClient.resolveUri(uri, this.requireSessionToken())
   }
 
-  /** Resolve then download a gfs:// resource's bytes through the brokered proxy. */
-  async downloadGfsUri(uri: string) {
-    return this.gfsClient.download(uri, this.requireSessionToken())
+  /** Preserve the legacy resolve result while independently projecting trusted editor evidence. */
+  async resolveGfsUriWithEditorEvidence(
+    uri: string,
+    workspace: EditorWorkspaceFence,
+    isDocumentCurrent: () => boolean
+  ): Promise<{
+    legacy: { kind: 'resolved'; resource: ResolvedGfsResource } | { kind: 'error'; message: string }
+    editorEvidence: 'session_expired' | null
+  }> {
+    const receipt = this.captureEditorReceipt(workspace, isDocumentCurrent, true)
+    // The legacy request starts immediately; it cannot borrow a transient team's token as editor authority.
+    const committedAtStart = Boolean(
+      receipt && this.gfsOwnedTeamTransitionDepth === 0 && this.editorReceiptMatches(receipt)
+    )
+    let routeValid = false
+    if (receipt) {
+      try {
+        editorRouteUrl(
+          receipt.workspace.editorService.restRouteBase,
+          `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`
+        )
+        routeValid = true
+      } catch {
+        // An invalid route only withholds editor evidence; the legacy request remains unchanged.
+      }
+    }
+    let originalRoute = false
+    try {
+      const resource = await this.gfsClient.resolveUri(
+        uri,
+        this.requireSessionToken(),
+        undefined,
+        value => {
+          originalRoute = value
+        }
+      )
+      return { legacy: { kind: 'resolved', resource }, editorEvidence: null }
+    } catch (error) {
+      const original =
+        error instanceof Error && error.cause instanceof ApiError ? error.cause : error
+      const editorEvidence =
+        receipt &&
+        committedAtStart &&
+        routeValid &&
+        originalRoute &&
+        this.gfsOwnedTeamTransitionDepth === 0 &&
+        this.editorReceiptMatches(receipt) &&
+        classifyEditorReadFailure(original, 'resolve') === 'session_expired'
+          ? 'session_expired'
+          : null
+      return {
+        legacy: { kind: 'error', message: error instanceof Error ? error.message : String(error) },
+        editorEvidence,
+      }
+    }
+  }
+
+  /**
+   * Resolve for a user click that will route the UI. Unlike `resolveGfsUri`
+   * this never throws: the caller needs to tell "the session this click
+   * belonged to is gone" (drop silently) from "nothing to open" (tell the user).
+   *
+   * Authority is `(gfsAuthEpoch, me.id)`, not the token: transient team hops
+   * swap the token without changing GFS authority, which the server scopes to
+   * the user, so comparing tokens would drop legitimate clicks.
+   */
+  async resolveGfsUriForNavigation(uri: string): Promise<GfsNavigationResolution> {
+    const token = this.sessionToken
+    const userId = this.me?.id
+    const epoch = this.gfsAuthEpoch
+    if (!token || !userId || this.gfsDispatchBlocked) return { status: 'superseded' }
+    const stillCurrent = () =>
+      Boolean(this.sessionToken) && this.me?.id === userId && this.gfsAuthEpoch === epoch
+    let resource: ResolvedGfsResource
+    try {
+      resource = await this.gfsClient.resolveUri(uri, token)
+    } catch (error) {
+      if (!stillCurrent()) return { status: 'superseded' }
+      // The renderer shows one generic message for every failure cause. Only
+      // the error class is logged: GfsUriError messages embed the URI the
+      // renderer sent, and a CR/LF in it would forge log lines.
+      console.warn(
+        '[AppService] GFS navigation resolve failed:',
+        error instanceof Error ? error.name : typeof error
+      )
+      return { status: 'unavailable' }
+    }
+    if (!stillCurrent()) return { status: 'superseded' }
+    return { status: 'resolved', resource }
+  }
+
+  /**
+   * Resolve then download a gfs:// resource's bytes through the brokered proxy.
+   * `maxBytes` bounds the download for the preview path (rejected before an
+   * oversized payload materializes); omitting it (save-to-disk, plugin SDK)
+   * reads the full body.
+   */
+  async downloadGfsUri(uri: string, maxBytes?: number, signal?: AbortSignal) {
+    return this.gfsClient.download(
+      uri,
+      this.requireSessionToken(),
+      maxBytes !== undefined || signal !== undefined ? { maxBytes, signal } : undefined
+    )
+  }
+
+  /**
+   * Resolve then STREAM a gfs:// resource's bytes into `onChunk` (R1-H2).
+   *
+   * The folder-zip walk uses this instead of `downloadGfsUri`: the payload is
+   * written straight into the ZIP temp file chunk by chunk, so neither the
+   * main process nor the renderer ever holds a whole file in memory. The
+   * ceiling is enforced producer-side, mid-stream.
+   */
+  async downloadGfsUriInto(
+    uri: string,
+    maxBytes: number,
+    signal: AbortSignal | undefined,
+    onChunk: (chunk: Uint8Array) => Promise<void>
+  ) {
+    return this.gfsClient.downloadInto(
+      uri,
+      this.requireSessionToken(),
+      signal ? { maxBytes, signal } : { maxBytes },
+      onChunk
+    )
   }
 
   /** List a gfs directory's children (deny-by-default: only what the user is granted). */
-  async listGfsChildren(resourceId: string, drive?: string, cursor?: string) {
-    return this.gfsClient.listChildren(resourceId, this.requireSessionToken(), { drive, cursor })
+  async listGfsChildren(resourceId: string, drive?: string, cursor?: string, signal?: AbortSignal) {
+    return this.gfsClient.listChildren(resourceId, this.requireSessionToken(), {
+      drive,
+      cursor,
+      signal,
+    })
   }
 
   /** List explicit gfs resources the current user can read through grants or shares. */
@@ -1877,8 +4071,9 @@ export class AppService {
   /**
    * Delegate a grant to one or more subjects (each subjectKey → structured
    * subject) in a single atomic bulk PUT. No-escalation is server-side.
-   * `inherit` is renderer-driven (agent grants on directories default it ON so
-   * contained files are covered); omitted means the client's historical `false`.
+   * `inherit` is renderer-driven; omitting it defaults the wire body to
+   * `true` so a folder grant always covers the folder's contents (the
+   * historical `false` default is what produced unreadable children).
    */
   async grantGfs(
     resourceId: string,
@@ -1929,6 +4124,52 @@ export class AppService {
   async listMyAgents(): Promise<AgentWithMcpServers[]> {
     const result = await this.authClient.getMyAgents(this.requireSessionToken())
     return Array.isArray(result.agents) ? result.agents : []
+  }
+
+  /**
+   * One page of the cross-agent session catalog, read with the session token so
+   * listing never wakes a Host. Items the contract rejects (an agent that is not
+   * a valid Host reference included) are dropped from the page, not the page.
+   */
+  async listCatalogSessions(query: CatalogSessionsQuery): Promise<CatalogSessionsPage> {
+    // The read waits for the team hops already queued: during a hop the session
+    // token is another team's, and control-api filters the page by the token's
+    // team, so the page would list that team's sessions without any change the
+    // renderer could see. No team is named: a deliberate team switch that lands
+    // while the read waits must not turn it into a hop back to the old team.
+    const raw = await this.runWithTeamContext(null, token =>
+      this.authClient.listMySessions(token, query)
+    )
+    const parsed = parseSessionCatalogPage(raw)
+    if (!parsed.ok) throw new Error(`Invalid session catalog page (${parsed.reason})`)
+    return parsed.nextCursor === undefined
+      ? { items: parsed.items }
+      : { items: parsed.items, nextCursor: parsed.nextCursor }
+  }
+
+  /**
+   * Hides one batch of deleted chats in the session catalog. The POST runs with
+   * the current session token, so the batch is refused without a request unless
+   * it was built for the bound env + user: otherwise a batch queued before a
+   * logout would write the previous user's keys into the next user's catalog.
+   * Items the contract rejects are returned as `invalid_item` without being sent.
+   */
+  async hideCatalogSessions(
+    scope: ChatAuthorityScope,
+    items: readonly unknown[]
+  ): Promise<CatalogHideResult> {
+    const prepared = prepareHideBatch(items)
+    let current: ChatAuthorityScope
+    try {
+      current = this.getChatDeletionFenceAuthority().authorityScope
+    } catch {
+      return { status: 'scope_changed' }
+    }
+    if (!sameChatDeletionIdentity(scope, current)) return { status: 'scope_changed' }
+    if (prepared.sent.length === 0) return { status: 'ok', hidden: 0, rejected: prepared.rejected }
+
+    const raw = await this.authClient.hideMySessions(this.requireSessionToken(), prepared.sent)
+    return mapHideBatchResponse(raw, prepared)
   }
 
   /**
@@ -2062,6 +4303,49 @@ export class AppService {
     await this.enqueueDesktopGfsUploadState(async () => {
       const loaded = await this.loadDesktopGfsUploadState()
       await this.writeDesktopGfsUploadState(update(loaded.state))
+    })
+  }
+
+  private async migrateLegacyDesktopGfsUploadScopes(
+    identity: DesktopGfsUploadIdentity,
+    legacyEnvKeys: readonly string[]
+  ): Promise<void> {
+    const sourceEnvKeys = new Set(
+      legacyEnvKeys
+        .map(key => String(key || '').trim())
+        .filter(key => key && key !== identity.environmentKey)
+    )
+    if (!sourceEnvKeys.size) return
+
+    await this.enqueueDesktopGfsUploadState(async () => {
+      const loaded = await this.loadDesktopGfsUploadState()
+      const updatedAt = new Date().toISOString()
+      let changed = false
+      const records = loaded.state.records.map(record => {
+        if (
+          !sourceEnvKeys.has(record.scope.environmentKey) ||
+          record.scope.ownerId !== identity.ownerId ||
+          record.scope.teamId !== identity.teamId ||
+          record.scope.baseUrl !== identity.baseUrl ||
+          this.hasLiveDesktopGfsUpload(record)
+        ) {
+          return record
+        }
+        changed = true
+        return {
+          ...record,
+          scope: {
+            ...record.scope,
+            environmentKey: identity.environmentKey,
+            authEpoch: this.gfsAuthEpoch,
+          },
+          status: record.status === 'active' ? ('suspended_auth' as const) : record.status,
+          updatedAt,
+        }
+      })
+      if (changed || loaded.migrated) {
+        await this.writeDesktopGfsUploadState({ ...loaded.state, records })
+      }
     })
   }
 
@@ -2224,7 +4508,12 @@ export class AppService {
       // A legacy fallback is valid only for a fresh upload. An explicit resume
       // must remain a v2 operation so a missing capability cannot silently turn
       // a persisted session into a second non-resumable resource.
-      if (!(error instanceof DesktopUploadCapabilityError) || resumeUploadId) throw error
+      if (
+        !(error instanceof DesktopUploadCapabilityError) ||
+        !error.allowLegacyFallback ||
+        resumeUploadId
+      )
+        throw error
       const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
@@ -2258,7 +4547,12 @@ export class AppService {
         resumeUploadId,
       })
     } catch (error) {
-      if (!(error instanceof DesktopUploadCapabilityError) || resumeUploadId) throw error
+      if (
+        !(error instanceof DesktopUploadCapabilityError) ||
+        !error.allowLegacyFallback ||
+        resumeUploadId
+      )
+        throw error
       const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
@@ -2422,7 +4716,8 @@ export class AppService {
       }
       return await entry.promise
     } catch (error) {
-      if (!(error instanceof DesktopUploadCapabilityError)) throw error
+      if (!(error instanceof DesktopUploadCapabilityError) || !error.allowLegacyFallback)
+        throw error
       const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
@@ -2467,7 +4762,8 @@ export class AppService {
       }
       return await entry.promise
     } catch (error) {
-      if (!(error instanceof DesktopUploadCapabilityError)) throw error
+      if (!(error instanceof DesktopUploadCapabilityError) || !error.allowLegacyFallback)
+        throw error
       const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
@@ -2488,6 +4784,43 @@ export class AppService {
     )
   }
 
+  /**
+   * Move a resource into a destination folder (PATCH newParentId). Move
+   * authority is parent-relative (write+delete on the old parent, write on the
+   * destination) and is enforced server-side; ifMatch pins the resource version.
+   * An optional newName performs a combined rename+move in the same PATCH.
+   */
+  async moveGfsResource(
+    resourceId: string,
+    destinationId: string,
+    expectedSessionGeneration: number,
+    drive?: string,
+    ifMatch?: number,
+    newName?: string
+  ) {
+    if (!Number.isSafeInteger(expectedSessionGeneration) || expectedSessionGeneration < 0) {
+      throw new Error('invalid_session_generation')
+    }
+    this.assertSessionGeneration(expectedSessionGeneration)
+    try {
+      const receipt = await this.gfsClient.moveResource(
+        {
+          resourceId,
+          drive,
+          destinationId,
+          ifMatch,
+          ...(newName !== undefined ? { newName } : {}),
+        },
+        this.requireSessionToken()
+      )
+      this.assertSessionGeneration(expectedSessionGeneration)
+      return receipt
+    } catch (error) {
+      this.assertSessionGeneration(expectedSessionGeneration)
+      throw error
+    }
+  }
+
   async deleteGfsResource(resourceId: string, drive?: string, ifMatch?: number) {
     return this.gfsClient.deleteResource({ resourceId, drive, ifMatch }, this.requireSessionToken())
   }
@@ -2501,7 +4834,10 @@ export class AppService {
 
   async getSessionState(): Promise<SessionState> {
     if (!this.sessionToken || !this.me) {
-      if (this.restoreSavedSessionInFlight) return this.restoreSavedSession()
+      if (this.restoreSavedSessionInFlight) {
+        const restored = await this.restoreSavedSession()
+        return restored
+      }
       // createWindow() already performs the saved-token restore before showing
       // the renderer. Do not immediately repeat a failed 60-second network
       // attempt from the renderer bootstrap; a new app launch or environment
@@ -2510,11 +4846,17 @@ export class AppService {
         this.savedSessionRestoreAttemptedEnvKey === getActiveEnvKey() &&
         Date.now() - this.savedSessionRestoreAttemptedAtMs < SAVED_SESSION_RESTORE_RETRY_DELAY_MS
       ) {
-        return { authenticated: false, me: null }
+        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
       }
-      return this.restoreSavedSession()
+      const restored = await this.restoreSavedSession()
+      return restored
     }
-    return { authenticated: true, me: this.me }
+    return {
+      authenticated: true,
+      me: this.me,
+      sessionGeneration: this.sessionGeneration,
+      ...this.editorSessionFields(),
+    }
   }
 
   /**
@@ -2609,10 +4951,9 @@ export class AppService {
     }
   }
 
-  async updateNotificationPreferences(body: {
-    preferredMedium: 'telegram' | 'slack' | null
-    channelFallbackEnabled: boolean
-  }): Promise<UserNotificationPreferences> {
+  async updateNotificationPreferences(
+    body: UpdateNotificationPreferencesInput
+  ): Promise<UserNotificationPreferences> {
     const token = this.requireSessionToken()
     return this.authClient.updateNotificationPreferences(token, body)
   }
@@ -2625,8 +4966,10 @@ export class AppService {
   ): Promise<WorkflowApprovalDecisionResult> {
     const targetTeamId =
       String(options.teamId || '').trim() || this.workflowApprovalTeamById.get(approvalId) || null
-    const result = await this.runWithTeamContext(targetTeamId, token =>
-      this.authClient.decideWorkflowApproval(token, approvalId, decision, note)
+    const result = await this.runWithTeamContext(
+      targetTeamId,
+      token => this.authClient.decideWorkflowApproval(token, approvalId, decision, note),
+      { mutation: true }
     )
     this.workflowApprovalTeamById.delete(approvalId)
     return result
@@ -2780,6 +5123,7 @@ export class AppService {
     for (const entry of Array.from(this.hostActivityStreams.values())) entry.stop({ silent: true })
     for (const entry of Array.from(this.hostStatusStreams.values())) entry.stop({ silent: true })
     for (const entry of Array.from(this.notificationStreams.values())) entry.stop({ silent: true })
+    this.gfsWatch.onStopAllStreams()
   }
 
   getWorkflowNotificationStreamStatus(): {
@@ -2822,54 +5166,84 @@ export class AppService {
 
   async listWorkflows(): Promise<WorkflowRecipeListResult> {
     const token = this.requireSessionToken()
-    try {
-      const listed = await this.authClient.listTeams(token)
-      const teams = Array.isArray(listed.items) ? listed.items : []
-      if (!teams.length) {
-        this.workflowTeamByKey.clear()
-        return this.authClient.listWorkflows(token)
-      }
-
-      const orderedTeams = [
-        ...teams.filter(team => team.id === listed.currentTeamId),
-        ...teams.filter(team => team.id !== listed.currentTeamId),
-      ]
-      const items: WorkflowRecipeListResult['items'] = []
-      const seen = new Set<string>()
-      const nextWorkflowTeamByKey = new Map<string, string>()
-
-      for (const team of orderedTeams) {
-        const teamId = String(team.id || '').trim()
-        if (!teamId) continue
-        try {
-          const result = await this.runWithTeamContext(teamId, teamToken =>
-            this.authClient.listWorkflows(teamToken)
-          )
-          const teamItems = Array.isArray(result.items) ? result.items : []
-          for (const item of teamItems) {
-            const namespace = String(item.metadata?.namespace || '').trim()
-            const name = String(item.metadata?.name || '').trim()
-            if (!namespace || !name) continue
-            const key = this.workflowKey(namespace, name)
-            if (seen.has(key)) continue
-            seen.add(key)
-            nextWorkflowTeamByKey.set(key, teamId)
-            items.push(item)
-          }
-        } catch (error) {
-          console.warn(`[AppService] Failed loading workflows for team ${teamId}:`, error)
-        }
-      }
-
-      this.workflowTeamByKey.clear()
-      for (const [key, teamId] of nextWorkflowTeamByKey) {
-        this.workflowTeamByKey.set(key, teamId)
-      }
-      return { items, count: items.length }
-    } catch {
-      this.workflowTeamByKey.clear()
-      return this.authClient.listWorkflows(token)
+    // The listing belongs to the signed-in session that started it. If that
+    // session ends (or a login replaces it) while teams are being listed, no
+    // list is returned and no team map is published.
+    const sessionEpoch = this.sandboxUiSessionEpoch
+    const sessionChanged = () => this.sandboxUiSessionEpoch !== sessionEpoch
+    const assertSameSession = () => {
+      if (sessionChanged())
+        throw new Error('stale_auth_epoch: the session changed during the workflow listing')
     }
+    // A rejected workflow call (401) leaves the listing incomplete. If the session
+    // that started the listing is still the current one, /me decides whether it
+    // ended. The error is rethrown either way, so no list is returned. Callers keep
+    // their own handling of every other error.
+    const rethrowAfterSessionCheck = async (error: unknown): Promise<never> => {
+      if (!sessionChanged() && error instanceof ApiError && error.status === 401) {
+        await this.confirmCommittedSessionWithMe()
+      }
+      throw error
+    }
+    // Without a team list, only the session's current team is listed.
+    const listWithoutTeams = async () => {
+      assertSameSession()
+      this.workflowTeamByKey.clear()
+      const result = await this.authClient.listWorkflows(token).catch(rethrowAfterSessionCheck)
+      assertSameSession()
+      return result
+    }
+    let listed: { currentTeamId: string; items: TeamSummary[] }
+    try {
+      listed = await this.authClient.listTeams(token)
+    } catch {
+      return listWithoutTeams()
+    }
+    const teams = Array.isArray(listed.items) ? listed.items : []
+    if (!teams.length) return listWithoutTeams()
+
+    const orderedTeams = [
+      ...teams.filter(team => team.id === listed.currentTeamId),
+      ...teams.filter(team => team.id !== listed.currentTeamId),
+    ]
+    const items: WorkflowRecipeListResult['items'] = []
+    const seen = new Set<string>()
+    const nextWorkflowTeamByKey = new Map<string, string>()
+
+    for (const team of orderedTeams) {
+      const teamId = String(team.id || '').trim()
+      if (!teamId) continue
+      try {
+        const result = await this.runWithTeamContext(teamId, teamToken =>
+          this.authClient.listWorkflows(teamToken)
+        )
+        const teamItems = Array.isArray(result.items) ? result.items : []
+        for (const item of teamItems) {
+          const namespace = String(item.metadata?.namespace || '').trim()
+          const name = String(item.metadata?.name || '').trim()
+          if (!namespace || !name) continue
+          const key = this.workflowKey(namespace, name)
+          if (seen.has(key)) continue
+          seen.add(key)
+          nextWorkflowTeamByKey.set(key, teamId)
+          items.push(item)
+        }
+      } catch (error) {
+        // The session ended while this listing ran, or a team call was rejected:
+        // no list is returned. Any other team failure skips that team.
+        if (sessionChanged() || (error instanceof ApiError && error.status === 401)) {
+          await rethrowAfterSessionCheck(error)
+        }
+        console.warn(`[AppService] Failed loading workflows for team ${teamId}:`, error)
+      }
+    }
+    assertSameSession()
+
+    this.workflowTeamByKey.clear()
+    for (const [key, teamId] of nextWorkflowTeamByKey) {
+      this.workflowTeamByKey.set(key, teamId)
+    }
+    return { items, count: items.length }
   }
 
   async readWorkflow(ns: string, name: string): Promise<unknown> {
@@ -2893,8 +5267,10 @@ export class AppService {
     const body: Record<string, unknown> = {}
     if (inputs) body.inputs = inputs
     const teamId = this.workflowTeamByKey.get(this.workflowKey(ns, name)) || null
-    return this.runWithTeamContext(teamId, token =>
-      this.authClient.triggerWorkflow(token, ns, name, body, idempotencyKey)
+    return this.runWithTeamContext(
+      teamId,
+      token => this.authClient.triggerWorkflow(token, ns, name, body, idempotencyKey),
+      { mutation: true }
     )
   }
 
@@ -2942,67 +5318,118 @@ export class AppService {
   async switchTeam(teamId: string): Promise<SessionState> {
     const targetTeamId = String(teamId || '').trim()
     if (!targetTeamId) throw new Error('teamId is required')
-    const previousIdentity =
-      this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
+    // Explicit team changes fence opportunistic wake immediately. A failed
+    // switch can safely leave the wake cache cleared; the message path remains live.
+    const releaseWake = this.beginWakeAuthTransition()
     // Keep the new team token fenced until the old GFS jobs have been
-    // suspended. `switchSessionToTeam` has its own nested gate, but releases
-    // it when the token exchange returns; this outer gate closes that small
-    // interval before the auth-boundary persistence completes.
+    // suspended. The native owner spans the entire deliberate transition so
+    // another team-context operation cannot commit between token installation
+    // and GFS activation.
     const releaseTransientHop = this.enterGfsTransientTeamHop()
     try {
-      // §4.5-3 (GAP-N4 main half): a deliberate team switch tears down every live
-      // stream — the old team's progress/activity/status/notification sockets must
-      // not survive it. Done AFTER the switch SUCCEEDS (silently), mirroring the
-      // renderer, which only calls `resetChat()`/`releaseAll()` once the `team.switch`
-      // IPC resolves (so a FAILED switch leaves both the streams and the trackers
-      // intact rather than a frozen half-torn-down state). Tasks stay alive
-      // server-side and reconverge via reconcile when the user returns to that team.
-      // NOTE: only the user-initiated `switchTeam` closes streams — the transient
-      // per-operation team hops in `runWithTeamContext`/`switchSessionToTeam` (e.g.
-      // minting a cross-team RPC token to decide an approval) must NOT.
-      await this.switchSessionToTeam(targetTeamId)
-      if (!this.me) throw new Error('Team switch ended without an authenticated session')
-      // A deliberate user switch is the only team-context boundary that fences
-      // in-flight uploads. Transient runWithTeamContext hops intentionally use
-      // switchSessionToTeam directly and must leave those jobs untouched.
-      try {
-        await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
-      } catch (error) {
-        // The replacement session is already installed at this point. If the
-        // auth-boundary state write fails, do not leave that token/me paired
-        // with a blocked or stale GFS scope. Cleanup remains inside the outer
-        // transient-hop gate, and the original persistence error is preserved.
-        this.clearAuthenticatedSessionState()
+      return await this.withNativeAuthEnvironmentCommit(async () => {
+        const releaseOwnedTransition = this.markOwnedGfsTeamTransition()
         try {
-          await this.tokenStore.clearSessionToken(getActiveEnvKey(), {
-            legacyEnvKeys: getActiveLegacyEnvKeys(),
-          })
-        } catch (clearError) {
-          console.warn(
-            '[AppService] Failed to clear a partially switched team session:',
-            clearError
+          const previousIdentity =
+            this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
+          // §4.5-3 (GAP-N4 main half): a deliberate team switch tears down every
+          // live stream — the old team's progress/activity/status/notification
+          // sockets must not survive it. The transition owns the commit slot until
+          // GFS activation and stream/cache publication complete. Transient
+          // runWithTeamContext hops continue to reuse their existing owner and do
+          // not suspend uploads or stop streams.
+          const switchedToken = await this.switchSessionToTeam(
+            targetTeamId,
+            this.requireSessionToken()
           )
+          const switchedMe = this.me
+          if (this.sessionToken !== switchedToken || !switchedMe) {
+            throw new Error('stale_auth_epoch: authenticated team scope changed before activation')
+          }
+          // A deliberate user switch is the only team-context boundary that fences
+          // in-flight uploads. Transient runWithTeamContext hops intentionally use
+          // switchSessionToTeam directly and must leave those jobs untouched.
+          try {
+            await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
+          } catch (error) {
+            // The replacement session is already installed at this point. If the
+            // auth-boundary state write fails, do not leave that token/me paired
+            // with a blocked or stale GFS scope. Cleanup remains inside the outer
+            // transient-hop gate, and the original persistence error is preserved.
+            // The window is told the session ended so it does not keep showing it.
+            await this.endCommittedSession()
+            throw error
+          }
+          this.activateGfsAuthScope()
+          this.gfsWatch.onSessionToken(this.sessionToken)
+          this.stopAllStreams()
+          // Grants are keyed by userId, not by team, so they carry over — but every
+          // cached org/agents/contexts answer is now about the wrong team. Drop the
+          // cache and tell mounted plugins to refetch.
+          tryGetPluginSdkRuntime()?.notifySessionChanged(true)
+          return {
+            authenticated: true,
+            me: this.me,
+            sessionGeneration: this.sessionGeneration,
+            ...this.editorSessionFields(),
+          }
+        } finally {
+          releaseOwnedTransition()
         }
-        throw error
-      }
-      this.activateGfsAuthScope()
-      this.stopAllStreams()
-      // Grants are keyed by userId, not by team, so they carry over — but every
-      // cached org/agents/contexts answer is now about the wrong team. Drop the
-      // cache and tell mounted plugins to refetch (spec §6.2).
-      tryGetPluginSdkRuntime()?.notifySessionChanged(true)
-      return { authenticated: true, me: this.me }
+      })
     } finally {
+      releaseWake()
       releaseTransientHop()
     }
   }
 
   async refreshAccessCatalog(): Promise<AccessCatalog> {
     this.rpcTokenManager.clear()
-    const token = this.requireSessionToken()
-    const me = this.me ?? (await this.authClient.getMe(token))
-    this.me = me
-    await this.bindCurrentChatStore(me.id)
+    // The catalog belongs to one committed session and is stamped with that
+    // session's team. A transient team hop and a deliberate team switch replace
+    // the committed token and principal in steps while they hold the native
+    // commit owner, so the session is read under that owner and the catalog is
+    // published under it. The requests in between run outside the owner:
+    // nothing else waits for a catalog build.
+    for (let build = 1; build <= 2; build += 1) {
+      const session = await this.withNativeAuthEnvironmentCommit(async () => {
+        const token = this.requireSessionToken()
+        const me = this.me ?? (await this.authClient.getMe(token))
+        this.me = me
+        await this.bindCurrentChatStore(me.id)
+        return { token, me, sessionGeneration: this.sessionGeneration }
+      })
+      const catalog = await this.buildAccessCatalogForSession(session.token, session.me)
+      const published = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (this.me?.id !== session.me.id) {
+          throw new Error(
+            'stale_auth_epoch: the session ended while the access catalog was being built'
+          )
+        }
+        // A transient team hop gives the session a new token and restores the
+        // same principal without advancing the generation, so the token is not
+        // compared: a catalog built across a hop still belongs to this session.
+        if (
+          this.sessionGeneration !== session.sessionGeneration ||
+          this.me.teamId !== session.me.teamId
+        ) {
+          return false
+        }
+        this.accessCatalog = catalog
+        return true
+      })
+      if (published) return catalog
+      // The same user's session was replaced during the build, for example by
+      // a team switch. The catalog is discarded and the request is answered
+      // once from the session that replaced it.
+    }
+    throw new Error(
+      'stale_auth_epoch: the session changed again while the access catalog was being rebuilt'
+    )
+  }
+
+  /** Reads no session state: the caller passes the session the catalog is for. */
+  private async buildAccessCatalogForSession(token: string, me: SessionMe): Promise<AccessCatalog> {
     const currentTeamId = String(me.teamId || '').trim()
 
     const [userContexts, userAgents, teamContexts, teamAgents] = await Promise.all([
@@ -3040,7 +5467,7 @@ export class AppService {
     // boundary for the desktop catalog: the `|| name` guard lives here only
     // (mirroring control-api's accessReconciliation `configuredDisplayName ||
     // name`), so renderer consumers read `agentDisplayByName[name]` directly
-    // without sprinkling `|| name` (spec Decision #6). Filled total over
+    // without sprinkling `|| name`. Filled total over
     // `agentNames` below so a lookup is never undefined.
     const agentDisplayByName: Record<string, string> = {}
     const upsertScopedServers = (
@@ -3146,7 +5573,7 @@ export class AppService {
     const hasAgentScopedMcp = Object.keys(agentMcpServers).length > 0
     const hasContextScopedMcp = Object.keys(contextMcpServers).length > 0
 
-    this.accessCatalog = {
+    return {
       userId: me.id,
       teamId: currentTeamId || null,
       userContextIds,
@@ -3162,7 +5589,6 @@ export class AppService {
       agentProviderByName,
       agentDisplayByName,
     }
-    return this.accessCatalog
   }
 
   async listAccessibleMcpServers(hostRefs?: string[]): Promise<RpcAllowedServersResult> {
@@ -3206,11 +5632,28 @@ export class AppService {
     if (!targetHostRef) {
       throw new Error('hostRef is required')
     }
+    // A malformed request is rejected before any token is issued for it.
+    if (request.attachments != null && !Array.isArray(request.attachments)) {
+      throw new Error('Attachments must be a list.')
+    }
+    if (request.fileReferences !== undefined && !Array.isArray(request.fileReferences)) {
+      throw new Error('File references must be a list.')
+    }
+    if (request.locationReferences !== undefined && !Array.isArray(request.locationReferences)) {
+      throw new Error('Location references must be a list.')
+    }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(
-      HOST_WAKEABLE_OPERATION_SCOPES,
-      effectiveHostRefs
-    )
+    // A non-manual hold is stored on the first message, which rpc-proxy accepts
+    // only when the token also has host:approval:write. manual stays on the
+    // usual three message scopes and the field is not forwarded.
+    const heldApprovalMode =
+      request.approvalMode === 'auto' || request.approvalMode === 'allow_all'
+        ? request.approvalMode
+        : undefined
+    const messageScopes: RpcScope[] = heldApprovalMode
+      ? [...HOST_WAKEABLE_OPERATION_SCOPES, 'host:approval:write']
+      : HOST_WAKEABLE_OPERATION_SCOPES
+    const rpc = await this.issueRpcTokenForHostRefs(messageScopes, effectiveHostRefs)
     const outgoingAttachmentCount = Array.isArray(request.attachments)
       ? request.attachments.length
       : 0
@@ -3234,29 +5677,41 @@ export class AppService {
       // as its own allow-list (routes/rpc.ts `forwardedBody`), so `model` must be
       // forwarded there too — it does not pass the body through unchanged.
       ...(typeof request.model === 'string' && request.model ? { model: request.model } : {}),
+      ...(request.modelSelectionRevision === undefined
+        ? {}
+        : { modelSelectionRevision: request.modelSelectionRevision }),
+      ...(heldApprovalMode ? { approvalMode: heldApprovalMode } : {}),
+      // Structured references (#666): parsed at the IPC boundary; rpc-proxy
+      // forwards them and mcp-host resolves each one.
+      ...(request.fileReferences === undefined ? {} : { fileReferences: request.fileReferences }),
+      ...(request.locationReferences === undefined
+        ? {}
+        : { locationReferences: request.locationReferences }),
     }
+    // One Idempotency-Key per send, shared by the first POST and the refresh
+    // retry below: rpc-proxy uses it as the Host messageId, so a retry of a
+    // message the Host already admitted replays instead of running the turn
+    // twice.
+    const sendOptions = { ...options, idempotencyKey: randomUUID() }
     try {
       return await this.rpcClient.invokeHostMessage(
         rpc.token,
         targetHostRef,
         contextualRequest,
-        options
+        sendOptions
       )
     } catch (error) {
       const availabilityError = AppService.toHostAvailabilityError(targetHostRef, error)
       if (availabilityError) throw availabilityError
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
-        const retried = await this.issueRpcTokenForHostRefs(
-          HOST_WAKEABLE_OPERATION_SCOPES,
-          effectiveHostRefs
-        )
+        const retried = await this.issueRpcTokenForHostRefs(messageScopes, effectiveHostRefs)
         try {
           return await this.rpcClient.invokeHostMessage(
             retried.token,
             targetHostRef,
             contextualRequest,
-            options
+            sendOptions
           )
         } catch (retryError) {
           const retryAvailabilityError = AppService.toHostAvailabilityError(
@@ -3304,125 +5759,229 @@ export class AppService {
     }
   }
 
-  async getHostStatus(hostRef: string, hostRefs?: string[]): Promise<HostRuntimeStatus> {
+  /**
+   * `timeoutMs` bounds the whole read, token issuance and refresh included, not
+   * only the HTTP request: the wake-free probes use it to keep their deadline.
+   */
+  async getHostStatus(
+    hostRef: string,
+    hostRefs?: string[],
+    options: { timeoutMs?: number } = {}
+  ): Promise<HostRuntimeStatus> {
     const targetHostRef = String(hostRef || '').trim()
     if (!targetHostRef) {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
-    try {
-      return await this.rpcClient.getHostStatus(rpc.token, targetHostRef)
-    } catch (error) {
-      if (AppService.shouldRefreshRpcToken(error)) {
-        this.rpcTokenManager.clear()
-        const retried = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
-        return this.rpcClient.getHostStatus(retried.token, targetHostRef)
-      }
-      throw error
-    }
-  }
-
-  /**
-   * Fire-and-forget pre-warm of a (possibly suspended) stateless host.
-   *
-   * POSTs the rpc-proxy wake route with the same RPC token the app already
-   * uses for messages so the pod is Ready by the time the user types. Every
-   * response on the wake contract is terminal (200 active / 202
-   * wake-requested / 409 not-stateless) — no polling. A 202 means HCC has NOT
-   * acted yet and its raw watch can lose the single projected event, so a
-   * bounded background re-emission ({@link runPrewarmReemissionLoop}) re-POSTs
-   * while 202 persists — up to PREWARM_REEMIT_MAX_ATTEMPTS times, then gives
-   * up to the reactive message path. Failures are
-   * warn-logged here (hostRef + reason, never the token) and returned as a
-   * structured result instead of thrown, so the renderer's login/catalog path
-   * can never be blocked or broken by prewarm.
-   *
-   * MUST only be invoked from authenticated access-catalog paths — never from
-   * the host status stream lifecycle, whose ~300s token-TTL reconnects would
-   * resurrect a suspended host forever.
-   */
-  async prewarmHost(hostRef: string, hostRefs?: string[]): Promise<PrewarmHostResult> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) {
-      throw new Error('hostRef is required')
-    }
-    const now = Date.now()
-    const lastAttemptAt = this.prewarmAttemptAtByHostRef.get(targetHostRef)
-    if (lastAttemptAt !== undefined && now - lastAttemptAt < PREWARM_COOLDOWN_MS) {
-      return { requested: false, skipped: 'cooldown' }
-    }
-    if (this.prewarmReemitLoopHostRefs.has(targetHostRef)) {
-      // Structural backstop behind the cooldown gate: even if this host's
-      // cooldown entry was evicted from the bounded map, never run two
-      // re-emission loops for the same host at once.
-      return { requested: false, skipped: 'in-flight' }
-    }
-    this.prewarmAttemptAtByHostRef.delete(targetHostRef)
-    if (this.prewarmAttemptAtByHostRef.size >= PREWARM_COOLDOWN_MAX_HOSTS) {
-      const oldestHostRef = this.prewarmAttemptAtByHostRef.keys().next().value
-      if (oldestHostRef !== undefined) {
-        this.prewarmAttemptAtByHostRef.delete(oldestHostRef)
-      }
-    }
-    this.prewarmAttemptAtByHostRef.set(targetHostRef, now)
-    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    try {
-      const rpc = await this.issueRpcTokenForHostRefs(
-        HOST_WAKEABLE_OPERATION_SCOPES,
-        effectiveHostRefs
-      )
-      const result = await this.rpcClient.prewarmHost(rpc.token, targetHostRef)
-      if (result.status === 'wake-requested') {
-        // HCC has not acted yet and its watch may have lost the event. Run
-        // the bounded background re-emission tied to THIS catalog-driven
-        // invocation — the renderer never awaits it, and the cooldown gate
-        // (checked above, not refreshed by re-emits) keeps it single-flight.
-        this.prewarmReemitLoopHostRefs.add(targetHostRef)
-        void this.runPrewarmReemissionLoop(targetHostRef, rpc.token)
-      }
-      return { requested: true, status: result.status }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[AppService] prewarmHost failed host=${targetHostRef}: ${message}`)
-      return { requested: false, error: message }
-    }
-  }
-
-  /** Injectable so tests stay deterministic; fake timers advance it. */
-  private prewarmReemitDelay = (ms: number): Promise<void> =>
-    new Promise(resolve => setTimeout(resolve, ms))
-
-  /**
-   * Bounded background wake re-emission (see PREWARM_REEMIT_* constants).
-   * Re-POSTs the wake while the route keeps answering 202 wake-requested;
-   * stops immediately on 200 active (HCC acted), on any other status, on any
-   * error, or after the bounded attempts — then the reactive message path is
-   * the backstop. Runs at most once per hostRef (prewarmReemitLoopHostRefs)
-   * and never touches the cooldown map, so re-emits cannot extend or refresh
-   * the cooldown window. Deliberately NOT reachable from the host status
-   * stream lifecycle — the anti-flap invariant is unchanged.
-   */
-  private async runPrewarmReemissionLoop(hostRef: string, rpcToken: string): Promise<void> {
-    try {
-      for (let attempt = 1; attempt <= PREWARM_REEMIT_MAX_ATTEMPTS; attempt++) {
-        await this.prewarmReemitDelay(PREWARM_REEMIT_INTERVAL_MS)
-        const result = await this.rpcClient.prewarmHost(rpcToken, hostRef)
-        console.info(
-          `[AppService] prewarmHost re-emit host=${hostRef} attempt=${attempt} status=${result.status}`
-        )
-        if (result.status !== 'wake-requested') {
-          return
+    // The renderer may shorten a probe's deadline, never extend it past the app default.
+    const timeoutMs =
+      options.timeoutMs === undefined
+        ? undefined
+        : Math.min(options.timeoutMs, config.requestTimeoutMs)
+    const read = async (signal?: AbortSignal): Promise<HostRuntimeStatus> => {
+      const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
+      try {
+        return await this.rpcClient.getHostStatus(rpc.token, targetHostRef, { timeoutMs, signal })
+      } catch (error) {
+        if (AppService.shouldRefreshRpcToken(error)) {
+          this.rpcTokenManager.clear()
+          const retried = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
+          return this.rpcClient.getHostStatus(retried.token, targetHostRef, { timeoutMs, signal })
         }
+        throw error
       }
-      console.warn(
-        `[AppService] prewarmHost re-emission gave up host=${hostRef} after ${PREWARM_REEMIT_MAX_ATTEMPTS} re-emits: wake still unacknowledged; the reactive message path will cover the user's message`
-      )
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[AppService] prewarmHost re-emit failed host=${hostRef}: ${message}`)
+    }
+    if (timeoutMs === undefined) return read()
+    return raceWithDeadline(read, timeoutMs, () => {
+      throw new Error(`Host status timeout after ${timeoutMs}ms for host=${targetHostRef}`)
+    })
+  }
+
+  /**
+   * Wakes a (possibly suspended) stateless host, at most once per host per
+   * window. Concurrent callers share one request; a cached answer or failure
+   * of the same auth epoch is returned without HTTP for WAKE_CACHE_TTL_MS
+   * (a rate-limited answer for at least its Retry-After). `fresh` skips the
+   * cache and shares only a request issued after the host's last
+   * {@link invalidateWake}, so a hold is never released by an answer from
+   * before it. 401/403 are thrown (and cached as a failure); every other
+   * failure is an `unavailable` result.
+   *
+   * MUST NOT be called from the host status stream lifecycle: its ~300s
+   * token-TTL reconnects would resurrect a suspended host forever.
+   */
+  async wakeHost(
+    hostRef: string,
+    options: { fresh?: boolean; hostRefs?: string[] } = {}
+  ): Promise<WakeHostResult> {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) {
+      throw new Error('hostRef is required')
+    }
+    if (this.wakeAuthTransitionCount > 0) {
+      return { status: 'unavailable', reason: 'auth-transition', ageMs: 0 }
+    }
+    const authEpoch = this.wakeAuthEpoch
+    const fresh = options.fresh === true
+    const invalidatedAt = this.wakeInvalidatedAtByHostRef.get(targetHostRef)
+
+    const inFlight = this.wakeInFlightByHostRef.get(targetHostRef)
+    if (
+      inFlight &&
+      inFlight.authEpoch === authEpoch &&
+      (!fresh || invalidatedAt === undefined || inFlight.issuedAt > invalidatedAt)
+    ) {
+      return this.settleWakeOutcome(await inFlight.promise, inFlight.issuedAt)
+    }
+
+    // A cached entry is never older than the host's last invalidation: the
+    // invalidation deletes it and a pre-invalidation answer is never written.
+    // A fresh caller only takes a recent answer from the host; a cached failure
+    // is what Retry and the hold re-verify are asking past, so it is re-asked.
+    const cached = this.wakeCacheByHostRef.get(targetHostRef)
+    const now = this.wakeClock()
+    if (
+      cached &&
+      cached.authEpoch === authEpoch &&
+      now < cached.expiresAt &&
+      (!fresh ||
+        (isWakeAnswerFromHost(cached.outcome) &&
+          now - cached.issuedAt < WAKE_FRESH_MIN_INTERVAL_MS))
+    ) {
+      return this.settleWakeOutcome(cached.outcome, cached.issuedAt)
+    }
+
+    const effectiveHostRefs =
+      options.hostRefs && options.hostRefs.length > 0 ? options.hostRefs : [targetHostRef]
+    const issuedAt = this.wakeClock()
+    const promise = raceWithDeadline(
+      signal => this.performWake(targetHostRef, effectiveHostRefs, authEpoch, signal),
+      WAKE_REQUEST_TIMEOUT_MS,
+      (): WakeOutcome => {
+        console.warn(
+          `[AppService] wakeHost timeout host=${targetHostRef} after ${WAKE_REQUEST_TIMEOUT_MS}ms`
+        )
+        return { kind: 'result', result: { status: 'unavailable', reason: 'timeout' } }
+      }
+    ).then(outcome => {
+      this.recordWakeOutcome(targetHostRef, authEpoch, issuedAt, outcome)
+      return outcome
+    })
+    const record: WakeInFlight = { authEpoch, issuedAt, promise }
+    this.wakeInFlightByHostRef.set(targetHostRef, record)
+    try {
+      return this.settleWakeOutcome(await promise, issuedAt)
     } finally {
-      this.prewarmReemitLoopHostRefs.delete(hostRef)
+      if (this.wakeInFlightByHostRef.get(targetHostRef) === record) {
+        this.wakeInFlightByHostRef.delete(targetHostRef)
+      }
+    }
+  }
+
+  /**
+   * Drops the host's cached wake answer and marks the instant, so the next
+   * `fresh` wake neither reads it nor joins a request issued before it. Called
+   * when the renderer puts the host on hold.
+   */
+  invalidateWake(hostRef: string): void {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) return
+    this.wakeCacheByHostRef.delete(targetHostRef)
+    this.wakeInvalidatedAtByHostRef.delete(targetHostRef)
+    // Accepted: past 256 held hosts the oldest mark is lost, and a fresh wake of
+    // that host may then join a request issued before its hold.
+    if (this.wakeInvalidatedAtByHostRef.size >= WAKE_CACHE_MAX_HOSTS) {
+      const oldestHostRef = this.wakeInvalidatedAtByHostRef.keys().next().value
+      if (oldestHostRef !== undefined) this.wakeInvalidatedAtByHostRef.delete(oldestHostRef)
+    }
+    this.wakeInvalidatedAtByHostRef.set(targetHostRef, this.wakeClock())
+  }
+
+  private settleWakeOutcome(outcome: WakeOutcome, issuedAt: number): WakeHostResult {
+    if (outcome.kind === 'access-error') throw outcome.error
+    return { ...outcome.result, ageMs: Math.max(0, this.wakeClock() - issuedAt) } as WakeHostResult
+  }
+
+  private recordWakeOutcome(
+    hostRef: string,
+    authEpoch: number,
+    issuedAt: number,
+    outcome: WakeOutcome
+  ): void {
+    // Also excludes every `auth-transition` result: one is only produced after
+    // the epoch moved.
+    if (authEpoch !== this.wakeAuthEpoch || this.wakeAuthTransitionCount > 0) return
+    // An answer to a request issued before the host's hold must not outlive it.
+    const invalidatedAt = this.wakeInvalidatedAtByHostRef.get(hostRef)
+    if (invalidatedAt !== undefined && issuedAt <= invalidatedAt) return
+    const ttlMs =
+      outcome.kind === 'result' && outcome.result.status === 'rate-limited'
+        ? Math.max(outcome.result.retryAfterMs ?? 0, WAKE_CACHE_TTL_MS)
+        : WAKE_CACHE_TTL_MS
+    this.wakeCacheByHostRef.delete(hostRef)
+    if (this.wakeCacheByHostRef.size >= WAKE_CACHE_MAX_HOSTS) {
+      const oldestHostRef = this.wakeCacheByHostRef.keys().next().value
+      if (oldestHostRef !== undefined) this.wakeCacheByHostRef.delete(oldestHostRef)
+    }
+    this.wakeCacheByHostRef.set(hostRef, {
+      authEpoch,
+      issuedAt,
+      // From the emission, so a cached answer is never served older than its TTL.
+      expiresAt: issuedAt + ttlMs,
+      outcome,
+    })
+  }
+
+  private async performWake(
+    hostRef: string,
+    hostRefs: string[],
+    authEpoch: number,
+    signal: AbortSignal
+  ): Promise<WakeOutcome> {
+    const issueToken = async (): Promise<string | WakeOutcome> => {
+      try {
+        const rpc = await this.issueRpcTokenForHostRefs(HOST_WAKEABLE_OPERATION_SCOPES, hostRefs)
+        return rpc.token
+      } catch (error) {
+        const reason: WakeUnavailableReason =
+          error instanceof ApiError && error.status === 429 ? 'token-rate-limited' : 'token-failed'
+        console.warn(`[AppService] wakeHost token failed host=${hostRef}: ${errorText(error)}`)
+        return { kind: 'result', result: { status: 'unavailable', reason } }
+      }
+    }
+    const authChanged = (): boolean =>
+      this.wakeAuthEpoch !== authEpoch || this.wakeAuthTransitionCount > 0
+    const transition: WakeOutcome = {
+      kind: 'result',
+      result: { status: 'unavailable', reason: 'auth-transition' },
+    }
+    const timedOut: WakeOutcome = {
+      kind: 'result',
+      result: { status: 'unavailable', reason: 'timeout' },
+    }
+
+    const token = await issueToken()
+    if (typeof token !== 'string') return token
+    if (authChanged()) return transition
+    try {
+      return { kind: 'result', result: await this.rpcClient.wakeHost(token, hostRef, { signal }) }
+    } catch (error) {
+      // Aborted by the deadline, whose own outcome (and warning) already won.
+      if (signal.aborted) return timedOut
+      if (!AppService.shouldRefreshRpcToken(error)) return classifyWakeFailure(hostRef, error)
+    }
+    this.rpcTokenManager.clear()
+    const retriedToken = await issueToken()
+    if (typeof retriedToken !== 'string') return retriedToken
+    if (authChanged()) return transition
+    try {
+      return {
+        kind: 'result',
+        result: await this.rpcClient.wakeHost(retriedToken, hostRef, { signal }),
+      }
+    } catch (error) {
+      if (signal.aborted) return timedOut
+      return classifyWakeFailure(hostRef, error)
     }
   }
 
@@ -3496,6 +6055,7 @@ export class AppService {
     const connect = async () => {
       if (closed) return
       abortController = new AbortController()
+      let serverRetryAfterMs = 0
       try {
         const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
         await this.rpcClient.openHostStatusStream(
@@ -3504,7 +6064,9 @@ export class AppService {
           ({ event, data }) => {
             if (closed) return
             if (event === 'open') {
-              backoffMs = 1000
+              // No backoff reset here: rpc-proxy writes `open` before its first
+              // Host poll, so `open` proves only that the stream was accepted.
+              // The reset waits for a `status` event, the proof the Host answers.
               const payload = data as { hostRef?: string; observedAt?: string }
               onEvent({
                 type: 'open',
@@ -3520,8 +6082,9 @@ export class AppService {
               return
             }
             if (event === 'auth-expired') {
-              // Upstream rejected the captured RPC token (TTL is 300s; this
-              // is normal on long-lived sessions). Drop the cached token so
+              // rpc-proxy ends the stream before the held edge assertion
+              // (bounded by the RPC token, TTL 300s) expires, or after the
+              // Host refused three polls in a row. Drop the cached token so
               // the upcoming retry calls authClient.issueRpcToken with the
               // long-lived session and gets a fresh one — no relogin needed.
               this.rpcTokenManager.clear()
@@ -3545,6 +6108,7 @@ export class AppService {
         }
       } catch (error) {
         if (closed) return
+        serverRetryAfterMs = retryAfterDelayMs(error)
         if (error instanceof ApiError && error.status === 401) {
           this.rpcTokenManager.clear()
         }
@@ -3552,10 +6116,13 @@ export class AppService {
       } finally {
         if (closed) return
         clearRetry()
-        retryTimer = setTimeout(() => {
-          backoffMs = Math.min(backoffMs * 2, 15000)
-          void connect()
-        }, backoffMs)
+        retryTimer = setTimeout(
+          () => {
+            backoffMs = Math.min(backoffMs * 2, 15000)
+            void connect()
+          },
+          Math.max(backoffMs, serverRetryAfterMs)
+        )
       }
     }
 
@@ -3622,6 +6189,7 @@ export class AppService {
     const connect = async () => {
       if (closed) return
       abortController = new AbortController()
+      let serverRetryAfterMs = 0
       try {
         const rpc = await this.issueRpcTokenForHostRefs(HOST_ACTIVITY_SCOPES, effectiveHostRefs)
         await this.rpcClient.openHostActivityStream(
@@ -3670,6 +6238,7 @@ export class AppService {
         if (!closed) onEvent({ type: 'error', message: 'Activity stream disconnected' })
       } catch (error) {
         if (closed) return
+        serverRetryAfterMs = retryAfterDelayMs(error)
         if (error instanceof ApiError && error.status === 401) {
           this.rpcTokenManager.clear()
         }
@@ -3677,10 +6246,13 @@ export class AppService {
       } finally {
         if (closed) return
         clearRetry()
-        retryTimer = setTimeout(() => {
-          backoffMs = Math.min(backoffMs * 2, 15000)
-          void connect()
-        }, backoffMs)
+        retryTimer = setTimeout(
+          () => {
+            backoffMs = Math.min(backoffMs * 2, 15000)
+            void connect()
+          },
+          Math.max(backoffMs, serverRetryAfterMs)
+        )
       }
     }
 
@@ -3917,6 +6489,7 @@ export class AppService {
       try {
         while (!closed && !giveUp) {
           abortController = new AbortController()
+          let serverRetryAfterMs = 0
           // F3: this 8s bound guards CONNECTION ESTABLISHMENT only (open request →
           // first server bytes). It's cleared on `waiting` (connection established),
           // which then arms the longer waiting-for-open bound. A server that never
@@ -3932,6 +6505,7 @@ export class AppService {
               abortController.signal
             )
           } catch (error) {
+            serverRetryAfterMs = retryAfterDelayMs(error)
             // F4: a 401 on token re-issue (the 300s RPC token expired mid-stream)
             // clears the cache so the NEXT attempt re-mints a fresh token, then
             // falls through to retry. A single transient 401 must NOT collapse a
@@ -3953,7 +6527,7 @@ export class AppService {
             RECONNECT_BASE_DELAY_MS * 2 ** (attempt - 1),
             RECONNECT_MAX_DELAY_MS
           )
-          await new Promise(resolve => setTimeout(resolve, delayMs))
+          await new Promise(resolve => setTimeout(resolve, Math.max(delayMs, serverRetryAfterMs)))
         }
         // Exhausted/gave up without a clean terminal → surface the loss as a
         // structured `gone` (§4.5-2), NOT the generic `error`. The renderer's
@@ -3994,7 +6568,7 @@ export class AppService {
     taskId: string,
     toolCallId: string,
     hostRefs?: string[],
-    options: { teamId?: string | null } = {}
+    options: { teamId?: string | null; alwaysApprove?: boolean; shellAction?: ShellAction } = {}
   ): Promise<ApprovalDecisionResult> {
     const targetHostRef = String(hostRef || '').trim()
     const targetTaskId = String(taskId || '').trim()
@@ -4013,23 +6587,31 @@ export class AppService {
         rpc.token,
         targetHostRef,
         targetTaskId,
-        targetToolCallId
+        targetToolCallId,
+        options.alwaysApprove === true,
+        options.shellAction
       )
     } catch (error) {
       // §4.5-7: align with invoke/getTaskResult — a 401/expired-scope means the
       // 300s RPC token lapsed; clear the cache, re-mint (same `options`/team so a
       // cross-team decision still acquires the right team's token) and retry once.
       // Retry-safety (verified): `shouldRefreshRpcToken` fires ONLY on 401 or
-      // 403-"missing scope". Every 401/403 reachable on this route is emitted
-      // BEFORE the approval mutation runs — by rpc-proxy's auth middleware
-      // (`requireRpcAuth`/`requireScope`, rpc-proxy/src/middleware/auth.ts:18-48,
-      // ahead of the forward at rpc-proxy/src/routes/rpc.ts:215-250) AND by
-      // mcp-host's pre-dispatch checks (`runtimeEdgeGuard`
-      // mcp-host/src/server/edgeRuntimeAuth.ts:78-97 + the guards in
-      // `handleApprovalRoute` mcp-host/src/server/routes.ts:401, all before
-      // `approvalHandler` at :443). The only POST-mutation responses are 200 or
-      // 500, neither of which triggers a refresh-retry — so a retried error is
-      // always a pre-mutation rejection and the approval is never double-applied.
+      // 403-"missing scope". With one exception, every 401/403 reachable on this
+      // route is emitted BEFORE the approval mutation runs — by rpc-proxy ahead
+      // of its first forward
+      // (`requireRpcAuth` and `requireHostRpcPreflightScope` in
+      // rpc-proxy/src/middleware/auth.ts, then the Host resolution in the approve
+      // and deny handlers of rpc-proxy/src/routes/rpc.ts) AND by mcp-host's
+      // pre-dispatch checks (`runtimeEdgeGuard` in
+      // mcp-host/src/server/edgeRuntimeAuth.ts + the guards in
+      // `handleApprovalRoute` of mcp-host/src/server/routes.ts, all before it
+      // calls `approvalHandler`). After the mutation the Host answers 200 or
+      // 500, and rpc-proxy can answer 502, 503 or 504 when that reply is lost:
+      // none of them triggers a refresh-retry. The exception is the authority
+      // re-check of rpc-proxy/src/services/wakeAndHold.ts, which runs after the
+      // connection to the Host failed. If the Host had already applied the
+      // decision, it answers the retry `approval_not_pending`, so the approval is
+      // never double-applied.
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
         const retried = await this.issueRpcTokenForHostRefs(
@@ -4041,7 +6623,9 @@ export class AppService {
           retried.token,
           targetHostRef,
           targetTaskId,
-          targetToolCallId
+          targetToolCallId,
+          options.alwaysApprove === true,
+          options.shellAction
         )
       }
       throw error
@@ -4153,12 +6737,10 @@ export class AppService {
     try {
       return await this.rpcClient.listSessions(rpc.token, targetHostRef, query)
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (message.includes('401') && message.toLowerCase().includes('missing token')) {
-        console.warn(
-          '[AppService] Session catalog unavailable because the runtime rejected the session token.'
-        )
-        return { items: [] }
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        const retried = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
+        return this.rpcClient.listSessions(retried.token, targetHostRef, query)
       }
       throw error
     }
@@ -4186,18 +6768,23 @@ export class AppService {
         query
       )
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (message.includes('401') && message.toLowerCase().includes('missing token')) {
-        console.warn(
-          '[AppService] Session messages unavailable because the runtime rejected the session token.'
-        )
-        return {
-          agent,
-          chatId,
-          turns: [],
-          totalTurns: 0,
-          hasMoreBefore: false,
-          hasMoreAfter: false,
+      // rpc-proxy's 503 after the wake hold says the host is still waking: the
+      // renderer's reconcile keys its wake handling off this projection.
+      const availabilityError = AppService.toHostAvailabilityError(targetHostRef, error)
+      if (availabilityError) throw availabilityError
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        const retried = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
+        try {
+          return await this.rpcClient.loadSessionMessages(
+            retried.token,
+            targetHostRef,
+            agent,
+            chatId,
+            query
+          )
+        } catch (retryError) {
+          throw AppService.toHostAvailabilityError(targetHostRef, retryError) ?? retryError
         }
       }
       throw error
@@ -4238,8 +6825,9 @@ export class AppService {
 
   /**
    * Lists the models selectable for a host's active provider plus the current
-   * per-session selection (R2). Uses the same `host:session:read` scope and
-   * token issuance as {@link getContextBreakdown}. Returns `null` when the host
+   * per-session selection (R2). With a chat it uses the same wake-capable
+   * session scope as {@link getContextBreakdown}; without one it only reads, so
+   * a suspended host stays down. Returns `null` when the host
    * predates the endpoint (404/501) so the UI hides the selector (R2.6 compat).
    */
   async getHostModels(
@@ -4257,7 +6845,8 @@ export class AppService {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
+    const scopes = targetChatId ? HOST_SESSION_SCOPES : HOST_OBSERVABILITY_SCOPES.models
+    const rpc = await this.issueRpcTokenForHostRefs(scopes, effectiveHostRefs)
     try {
       return await this.rpcClient.getHostModels(rpc.token, targetHostRef, targetChatId)
     } catch (error) {
@@ -4282,7 +6871,8 @@ export class AppService {
     hostRef: string,
     chatId: string,
     model: string,
-    hostRefs?: string[]
+    hostRefs?: string[],
+    expectedRevision?: number
   ): Promise<SetHostModelResult> {
     const targetHostRef = String(hostRef || '').trim()
     const targetModel = String(model || '').trim()
@@ -4291,7 +6881,117 @@ export class AppService {
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
     const rpc = await this.issueRpcTokenForHostRefs(HOST_MODEL_SCOPES, effectiveHostRefs)
-    return this.rpcClient.setHostModel(rpc.token, targetHostRef, chatId, targetModel)
+    return this.rpcClient.setHostModel(
+      rpc.token,
+      targetHostRef,
+      chatId,
+      targetModel,
+      expectedRevision
+    )
+  }
+
+  /**
+   * Spec 15 Fase B — propagates an explicit user rename to the server. Mints a
+   * token carrying the dedicated, NON-wake `host:session:write` scope (see
+   * {@link HOST_SESSION_TITLE_SCOPES}). The raw title is never logged. Errors
+   * (404 missing/foreign/channel, 400 invalid, 403 access) throw so the renderer
+   * can drive the pending-rename queue (§2.5); a bounded refresh-retry mirrors
+   * {@link getDesktopStatus} for the 401/403-missing-scope token-lapse case.
+   */
+  async renameSession(
+    hostRef: string,
+    agent: string,
+    chatId: string,
+    title: string
+  ): Promise<{ title: string }> {
+    const targetHostRef = String(hostRef || '').trim()
+    const targetAgent = String(agent || '').trim()
+    const targetChatId = String(chatId || '').trim()
+    if (!targetHostRef || !targetAgent || !targetChatId) {
+      throw new Error('hostRef, agent, and chatId are required')
+    }
+    // A rename always targets exactly one host, so the write-scope token is minted
+    // for that single hostRef only — never a caller-supplied fleet list, which would
+    // widen an intentionally narrow token. (Unlike setHostModel, which is multi-host.)
+    const effectiveHostRefs = [targetHostRef]
+    const rpc = await this.issueRpcTokenForHostRefs(HOST_SESSION_TITLE_SCOPES, effectiveHostRefs)
+    try {
+      return await this.rpcClient.renameSession(
+        rpc.token,
+        targetHostRef,
+        targetAgent,
+        targetChatId,
+        title
+      )
+    } catch (error) {
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        const retried = await this.issueRpcTokenForHostRefs(
+          HOST_SESSION_TITLE_SCOPES,
+          effectiveHostRefs
+        )
+        return this.rpcClient.renameSession(
+          retried.token,
+          targetHostRef,
+          targetAgent,
+          targetChatId,
+          title
+        )
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Stores the session approval mode. The token is scoped to this one host and
+   * carries approve's scopes, approval-write plus wake, because the route
+   * wakes like approve. A 400, 401 or 404 leaves the stored mode unchanged.
+   * The renderer keeps the old label, except that a 404 for a chat whose
+   * session row it has not seen holds the pick for the first send. Any other
+   * failure is reconciled from the next session read.
+   */
+  async setApprovalMode(
+    hostRef: string,
+    agent: string,
+    chatId: string,
+    mode: ApprovalMode
+  ): Promise<ApprovalModeResult> {
+    const targetHostRef = String(hostRef || '').trim()
+    const targetAgent = String(agent || '').trim()
+    const targetChatId = String(chatId || '').trim()
+    if (!targetHostRef || !targetAgent || !targetChatId) {
+      throw new Error('hostRef, agent, and chatId are required')
+    }
+    if (mode !== 'manual' && mode !== 'auto' && mode !== 'allow_all') {
+      throw new Error('mode must be manual, auto, or allow_all')
+    }
+    const effectiveHostRefs = [targetHostRef]
+    const rpc = await this.issueRpcTokenForHostRefs(HOST_APPROVAL_MODE_SCOPES, effectiveHostRefs)
+    try {
+      return await this.rpcClient.setApprovalMode(
+        rpc.token,
+        targetHostRef,
+        targetAgent,
+        targetChatId,
+        mode
+      )
+    } catch (error) {
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        const retried = await this.issueRpcTokenForHostRefs(
+          HOST_APPROVAL_MODE_SCOPES,
+          effectiveHostRefs
+        )
+        return this.rpcClient.setApprovalMode(
+          retried.token,
+          targetHostRef,
+          targetAgent,
+          targetChatId,
+          mode
+        )
+      }
+      throw error
+    }
   }
 
   getTokenMetadata(): TokenMetadata {
@@ -4333,7 +7033,7 @@ export class AppService {
     await openDesktopWindow({
       hostRef: targetHostRef,
       jwt: rpc.token,
-      rpcProxyUrl: config.rpcProxyBaseUrl,
+      rpcProxyUrl: this.getEffectiveRpcProxyBaseUrl(),
       onClose: onWindowClosed,
     })
   }
@@ -4416,6 +7116,7 @@ export class AppService {
     const clientId = String(oauthClientId || '').trim()
     if (!ns || !name) throw new Error('recipeNs and recipeName are required')
     if (!clientId) throw new Error('oauthClientId is required')
+    const sessionEpoch = this.sandboxUiSessionEpoch
     const token = this.requireSessionToken()
     const issueRpc = () =>
       this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [SANDBOX_UI_HOST_REF_SENTINEL])
@@ -4444,6 +7145,9 @@ export class AppService {
         throw error
       }
     }
+    // The authorize URL binds the grant to the session that fetched it; never
+    // hand it to the browser once that session is gone.
+    this.assertSandboxUiSessionEpoch(sessionEpoch)
     if (background) {
       const { dialog, BrowserWindow } = await import('electron')
       const win = BrowserWindow.getFocusedWindow() ?? undefined
@@ -4460,9 +7164,183 @@ export class AppService {
         ? await dialog.showMessageBox(win, opts)
         : await dialog.showMessageBox(opts)
       if (result.response !== 1) return
+      this.assertSandboxUiSessionEpoch(sessionEpoch)
     }
-    const { shell } = await import('electron')
-    await shell.openExternal(result.authorizeUrl)
+    await openExternalDataUrl(result.authorizeUrl, { requireHttps: true })
+  }
+
+  /**
+   * U5 (mcp-oauth reactive consent) — the renderer's "Connect <server>" button.
+   * A tool-call against an OAuth mcp-server suspended the task with
+   * `connect_required`; this fetches a fresh provider authorize URL via rpc-proxy
+   * and `shell.openExternal`s it. The rest of the flow runs in the OS browser;
+   * control-api's callback stores the grant and bounces back to
+   * `clerum://oauth-completed?…&source=mcp`, which `main.ts` routes to the
+   * renderer to resume the suspended task (NOT the sandbox-ui embed).
+   *
+   * Analogous to `requestSandboxUiOauthAuthorize`, but keyed by `mcpServerName`
+   * (never a recipe) and host-bound to the suspended conversation's `hostRef`
+   * (RPC tokens require ≥1 hostRef; the user has access to the host they are
+   * chatting in). `userId` is derived by rpc-proxy from `auth.sub`, never sent.
+   */
+  async requestMcpOauthAuthorize(
+    mcpServerName: string,
+    hostRef: string,
+    contextId?: string,
+    // Proactive panel (spec 11 U3/D-4): when the connector is `oauth-context`
+    // ("shared by the team"), authorizing affects the WHOLE Context, so the
+    // panel asks main to show an explicit confirm dialog first. The reactive
+    // U5 path never sets this, so its behavior is byte-identical.
+    options?: { confirmShared?: boolean }
+  ): Promise<void> {
+    const server = String(mcpServerName || '').trim()
+    const targetHostRef = String(hostRef || '').trim()
+    if (!server) throw new Error('mcpServerName is required')
+    if (!targetHostRef) throw new Error('hostRef is required')
+    const ctx = contextId ? String(contextId).trim() || undefined : undefined
+    if (options?.confirmShared) {
+      const confirmed = await this.confirmSharedConnectorAction('connect', server)
+      if (!confirmed) return
+    }
+    let rpc = await this.issueRpcTokenForHostRefs(MCP_SERVER_INVOKE_SCOPES, [targetHostRef])
+    let result: { authorizeUrl: string }
+    try {
+      result = await this.rpcClient.requestMcpOauthAuthorizeUrl(rpc.token, server, ctx)
+    } catch (error) {
+      // §4.5-7: a 401/expired-scope means the 300s RPC token lapsed; clear the
+      // cache, re-mint (same hostRef) and retry once. Every 401/403-missing-scope
+      // on this route is emitted by rpc-proxy's auth middleware BEFORE any grant
+      // mutation, so a retried error is always a pre-effect rejection — the
+      // authorize-url mint is idempotent regardless.
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        rpc = await this.issueRpcTokenForHostRefs(MCP_SERVER_INVOKE_SCOPES, [targetHostRef])
+        result = await this.rpcClient.requestMcpOauthAuthorizeUrl(rpc.token, server, ctx)
+      } else {
+        throw error
+      }
+    }
+    await openExternalDataUrl(result.authorizeUrl, { requireHttps: true })
+  }
+
+  /**
+   * Proactive connectors read-model (spec 11 U2). Returns the user's agent fleet
+   * with each connector classified tri-state (`authorized`/`requires_setup`/
+   * `no_oauth`). Host refs come from the access catalog purely to mint the
+   * `mcp:servers:list` RPC token (rpc-proxy derives the userId from `auth.sub`
+   * and enumerates agents server-side). Retry-after-refresh mirrors
+   * {@link listAccessibleMcpServers}.
+   */
+  async getConnectors(): Promise<RpcConnectorsResult> {
+    const token = this.requireSessionToken()
+    const catalog = await this.getAccessCatalog()
+    const hostRefs = AppService.dedupe(
+      (catalog.agentNames || []).map(name => String(name || '').trim()).filter(Boolean)
+    )
+    if (!hostRefs.length) {
+      const me = this.me ?? (await this.authClient.getMe(token))
+      this.me = me
+      return { userId: me.id, agents: [] }
+    }
+    const rpc = await this.issueRpcTokenForHostRefs(MCP_SERVERS_LIST_SCOPES, hostRefs)
+    try {
+      return await this.rpcClient.getConnectors(rpc.token)
+    } catch (error) {
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        const retried = await this.issueRpcTokenForHostRefs(MCP_SERVERS_LIST_SCOPES, hostRefs)
+        return this.rpcClient.getConnectors(retried.token)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Disconnect (revoke) an mcp-server's OAuth grant from the proactive panel
+   * (spec 11 U4). Host-bound to the agent whose row triggered it (RPC tokens
+   * require ≥1 hostRef; `mcp:server:invoke`, same as connect). Disconnect is
+   * destructive, so it ALWAYS asks for explicit confirmation via a native
+   * dialog (D-4); for an `oauth-context` connector the copy names the team-wide
+   * blast radius. `userId` is derived by rpc-proxy from `auth.sub`, never sent.
+   * Resolves `{ confirmed:false }` when the user cancels (nothing was revoked).
+   */
+  async disconnectMcpServer(
+    mcpServerName: string,
+    hostRef: string,
+    contextId?: string,
+    options?: { shared?: boolean }
+  ): Promise<{ confirmed: boolean }> {
+    const server = String(mcpServerName || '').trim()
+    const targetHostRef = String(hostRef || '').trim()
+    if (!server) throw new Error('mcpServerName is required')
+    if (!targetHostRef) throw new Error('hostRef is required')
+    const ctx = contextId ? String(contextId).trim() || undefined : undefined
+    const confirmed = await this.confirmSharedConnectorAction(
+      'disconnect',
+      server,
+      Boolean(options?.shared)
+    )
+    if (!confirmed) return { confirmed: false }
+    let rpc = await this.issueRpcTokenForHostRefs(MCP_SERVER_INVOKE_SCOPES, [targetHostRef])
+    try {
+      await this.rpcClient.deleteMcpOauthGrant(rpc.token, server, ctx)
+    } catch (error) {
+      // The DELETE is idempotent and rpc-proxy emits every 401/403-missing-scope
+      // from its auth middleware BEFORE the upstream call, so a retried error is
+      // always a pre-effect rejection — safe to re-mint (same hostRef) and retry.
+      if (AppService.shouldRefreshRpcToken(error)) {
+        this.rpcTokenManager.clear()
+        rpc = await this.issueRpcTokenForHostRefs(MCP_SERVER_INVOKE_SCOPES, [targetHostRef])
+        await this.rpcClient.deleteMcpOauthGrant(rpc.token, server, ctx)
+      } else {
+        throw error
+      }
+    }
+    return { confirmed: true }
+  }
+
+  /**
+   * Native confirmation dialog for a connector action whose effect is either
+   * destructive (any disconnect) or team-wide (`oauth-context`). Mirrors the
+   * background-consent dialog of {@link requestSandboxUiOauthAuthorize}. The
+   * `shared` copy names the Context blast radius; every disconnect carries the
+   * revocation-latency note (D-5 — no immediate push; eviction is by idle
+   * timeout). Returns true iff the user confirmed.
+   */
+  private async confirmSharedConnectorAction(
+    action: 'connect' | 'disconnect',
+    server: string,
+    shared = true
+  ): Promise<boolean> {
+    const { dialog, BrowserWindow } = await import('electron')
+    const win = BrowserWindow.getFocusedWindow() ?? undefined
+    const verb = action === 'connect' ? 'Connect' : 'Disconnect'
+    // Revocation is NOT immediate and — critically — has no fixed upper bound for
+    // the shared (oauth-context) flavor: SHARED partitions are exempt from the
+    // 15-min idle eviction (mcp-host), so a live session ends only on the next
+    // grant-revocation sweep, which is fail-open. Don't promise "a few minutes".
+    const latencyNote =
+      action === 'disconnect'
+        ? ' It is not immediate — active sessions end on the next revocation sweep.'
+        : ''
+    const message = shared ? `${verb} "${server}" for the whole team?` : `${verb} "${server}"?`
+    const detail = shared
+      ? action === 'connect'
+        ? `This connector is shared by the team. Authorizing it connects every agent in this context on your behalf.${latencyNote}`
+        : `This connector is shared by the team. Disconnecting removes access for every agent in this context.${latencyNote}`
+      : `This removes your authorization for this connector.${latencyNote}`
+    const opts = {
+      type: (action === 'disconnect' ? 'warning' : 'question') as 'warning' | 'question',
+      buttons: ['Cancel', verb],
+      // Disconnect is destructive: default to Cancel (0) so a stray Enter does
+      // NOT revoke. Connect is additive, so its default stays on the action (1).
+      defaultId: action === 'disconnect' ? 0 : 1,
+      cancelId: 0,
+      message,
+      detail,
+    }
+    const result = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+    return result.response === 1
   }
 
   /**
@@ -4471,11 +7349,14 @@ export class AppService {
    * view at the bounds the renderer reserved.
    *
    * Only one sandbox-ui view exists at a time across the desktop app —
-   * re-opening recipe B while A is up tears down A first (the driver enforces
-   * this). This keeps memory + GPU usage bounded and avoids accidental
-   * cross-recipe focus / cookie-jar mixups.
+   * re-opening recipe B while A is up tears down A first, before B's session
+   * is minted, so a failed open leaves no view at all. This keeps memory + GPU
+   * usage bounded and avoids accidental cross-recipe focus / cookie-jar
+   * mixups.
    */
   openSandboxUi(args: {
+    /** Names the view this open mounts in every event about it. */
+    launchId: string
     recipeNs: string
     recipeName: string
     title?: string
@@ -4483,41 +7364,76 @@ export class AppService {
     routePath?: string
     bounds: import('./sandboxUiDriver.js').SandboxUiBounds
     parentWindow: import('electron').BrowserWindow
-    onClosed?: () => void
+    /** Exactly once per view this open mounts, even if the open then rejects. */
+    onReleased?: (event: import('./sandboxUiDriver.js').SandboxUiReleasedEvent) => void
     onRefreshError?: (message: string) => void
+    /** A refresh succeeded after `onRefreshError` reported that it had given up. */
+    onRefreshRecovered?: () => void
     onOauthError?: (message: string) => void
+    onTitleChanged?: (title: string) => void
   }): Promise<void> {
-    return this.enqueueSandboxUiLifecycle(() => this.openSandboxUiNow(args))
+    // Captured at request time, not when the queue reaches it: an open asked for
+    // under one session must not run under the next one. Enqueued synchronously:
+    // a close for this launch sent right after it must find it ahead in the queue.
+    const sessionEpoch = this.sandboxUiSessionEpoch
+    return this.enqueueSandboxUiLifecycle(() => this.openSandboxUiNow(args, sessionEpoch))
   }
 
-  private async openSandboxUiNow(args: {
-    recipeNs: string
-    recipeName: string
-    title?: string
-    defaultPath?: string
-    routePath?: string
-    bounds: import('./sandboxUiDriver.js').SandboxUiBounds
-    parentWindow: import('electron').BrowserWindow
-    onClosed?: () => void
-    onRefreshError?: (message: string) => void
-    onOauthError?: (message: string) => void
-  }): Promise<void> {
+  private async openSandboxUiNow(
+    args: Parameters<AppService['openSandboxUi']>[0],
+    sessionEpoch: number
+  ): Promise<void> {
     const recipeNs = String(args.recipeNs || '').trim()
     const recipeName = String(args.recipeName || '').trim()
     if (!recipeNs || !recipeName) throw new Error('recipeNs and recipeName are required')
     this.sandboxUiGeneration += 1
+    // An open replaces the current view whatever its outcome, so the outgoing
+    // view goes BEFORE the network mint: a failed mint must not leave it
+    // painted (with its refresh loop still minting) after the renderer has been
+    // told the open failed. Failure is reported only by the rejection.
+    await this.teardownSandboxUiView('replaced')
+    try {
+      await this.mintAndMountSandboxUiView(args, recipeNs, recipeName, sessionEpoch)
+    } catch (error) {
+      // Only this open's own view, never one another launch owns; its release
+      // goes out before the rejection. `open_failed` tells the renderer that
+      // rejection is on its way, so it reports the failure instead of an
+      // abandoned launch; a session that ended meanwhile is the real cause.
+      const reason = this.sandboxUiSessionEpoch === sessionEpoch ? 'open_failed' : 'session'
+      await this.teardownSandboxUiView(reason, args.launchId)
+      throw error
+    }
+  }
+
+  private async mintAndMountSandboxUiView(
+    args: Parameters<AppService['openSandboxUi']>[0],
+    recipeNs: string,
+    recipeName: string,
+    sessionEpoch: number
+  ): Promise<void> {
+    // The close queued by a session clear only runs after this open settles, so
+    // the open itself must refuse to install the cleared session's cookie or
+    // attach a view for it.
+    this.assertSandboxUiSessionEpoch(sessionEpoch)
+    const mintedAt = Date.now()
     const { setCookie } = await this.mintSandboxUiSession(recipeNs, recipeName)
+    this.assertSandboxUiSessionEpoch(sessionEpoch)
     const driver = await import('./sandboxUiDriver.js')
     const refreshModule = await import('./sandboxUiSessionRefresh.js')
+    this.assertSandboxUiSessionEpoch(sessionEpoch)
     await driver.mountSandboxUiView({
       recipeNs,
       recipeName,
       setCookie,
-      rpcProxyUrl: config.rpcProxyBaseUrl,
+      rpcProxyUrl: this.getEffectiveRpcProxyBaseUrl(),
       defaultPath: args.defaultPath,
       routePath: args.routePath,
       parentWindow: args.parentWindow,
       bounds: args.bounds,
+      launchId: args.launchId,
+      onReleased: args.onReleased,
+      // A teardown main did not ask for (crash, parent window closed) skips
+      // `teardownSandboxUiView`, so its cleanup runs here.
       onClosed: () => {
         // Cancel refresh first so the timer doesn't keep firing against a
         // partition we're about to evict on the next mount.
@@ -4526,13 +7442,16 @@ export class AppService {
         // per-mount SDK state (session denials, prompt budget, rate budget)
         // dies with the mount.
         tryGetPluginSdkRuntime()?.unpinAllSandboxUiSurfaces()
-        args.onClosed?.()
       },
       onGfsOpen: uri => {
         const active = tryGetPluginSdkRuntime()
         const surface = driver.getActiveSandboxUi()
         if (!active || !surface) return
         void active.openGfsResourceFromNavigation(surface.webContentsId, uri)
+      },
+      onTitleChanged: args.onTitleChanged,
+      onUnauthorizedNavigation: webContentsId => {
+        refreshModule.handleSandboxUiUnauthorizedNavigation(webContentsId)
       },
       onOauthAuthorize: (oauthClientId, background) => {
         void this.requestSandboxUiOauthAuthorize(
@@ -4546,16 +7465,18 @@ export class AppService {
           args.onOauthError?.(message)
         })
       },
+      isCurrent: () => this.sandboxUiSessionEpoch === sessionEpoch,
     })
+    this.assertSandboxUiSessionEpoch(sessionEpoch)
     const activeView = driver.getActiveSandboxUi()
-    if (!activeView || activeView.appRef !== `${recipeNs}/${recipeName}`) {
-      // A queued close or newer mount can invalidate this operation while an
-      // async cookie write is in flight. Do not cross-wire its refresh loop
-      // to whichever recipe is active now.
-      return
+    if (!activeView || activeView.launchId !== args.launchId) {
+      // The view died before the open finished (its renderer crashed, its
+      // window closed). An open resolves only when it leaves its view mounted,
+      // and its refresh loop must not attach to whatever is active now.
+      throw new Error('The app view closed before it finished opening')
     }
     // Pin the surface so the SDK broker can derive this plugin's identity from
-    // `webContents.id` — the plugin never asserts who it is (spec §8.1).
+    // `webContents.id` — the plugin never asserts who it is.
     tryGetPluginSdkRuntime()?.pinSandboxUiSurface({
       pluginId: activeView.appRef,
       pluginTitle: String(args.title || '').trim() || recipeName,
@@ -4567,47 +7488,124 @@ export class AppService {
       recipeName,
       webContentsId: activeView.webContentsId,
       parentWindow: args.parentWindow,
-      refresh: (ns, name) => this.mintSandboxUiSession(ns, name),
-      installCookie: setCookieValue => driver.installSandboxUiCookie(setCookieValue),
+      mintedAt,
+      // A refresh minted before a session clear can land before the queued
+      // close cancels this loop. Rejecting fails the attempt without writing
+      // the cleared session's cookie, and any retry before the close runs is
+      // refused before it reaches rpc-proxy, so the next session's token never
+      // mints for this view. The user has nothing to act on, so it is not
+      // reported.
+      refresh: async (ns, name) => {
+        this.assertSandboxUiSessionEpoch(sessionEpoch)
+        return this.mintSandboxUiSession(ns, name)
+      },
+      installCookie: async setCookieValue => {
+        this.assertSandboxUiSessionEpoch(sessionEpoch)
+        await driver.installSandboxUiCookie(setCookieValue)
+      },
+      reload: () => {
+        if (driver.getActiveSandboxUi()?.webContentsId !== activeView.webContentsId) return
+        driver.reloadActiveSandboxUiView()
+      },
       onError: err => {
+        if (this.sandboxUiSessionEpoch !== sessionEpoch) return
         args.onRefreshError?.(err instanceof Error ? err.message : String(err))
+      },
+      onRecovered: () => {
+        if (this.sandboxUiSessionEpoch !== sessionEpoch) return
+        args.onRefreshRecovered?.()
       },
     })
   }
 
-  closeSandboxUi(): Promise<void> {
+  /**
+   * With a `launchId`, closes the view only if that launch still owns it: a
+   * close that arrives after its view was replaced must not take down the
+   * replacement. Without one, closes whatever is live; only main's own callers
+   * (session change, renderer replaced) do that, the renderer must always name
+   * its launch. Enqueued synchronously, like `openSandboxUi`.
+   */
+  closeSandboxUi(
+    options: {
+      launchId?: string
+      reason?: import('./sandboxUiDriver.js').SandboxUiReleaseReason
+    } = {}
+  ): Promise<void> {
+    return this.enqueueSandboxUiLifecycle(() =>
+      this.teardownSandboxUiView(options.reason ?? 'closed', options.launchId)
+    )
+  }
+
+  /**
+   * Reloads the document of the view `launchId` owns, in place: same view, same
+   * session cookie, same refresh loop, so nothing is minted. Enqueued
+   * synchronously like `openSandboxUi`, so it acts on the view the queue holds
+   * when it gets there; a launch that no longer owns the view reloads nothing.
+   */
+  reloadSandboxUi(options: { launchId: string }): Promise<void> {
     return this.enqueueSandboxUiLifecycle(async () => {
       const driver = await import('./sandboxUiDriver.js')
-      const refreshModule = await import('./sandboxUiSessionRefresh.js')
-      refreshModule.cancelSandboxUiRefresh()
-      tryGetPluginSdkRuntime()?.unpinAllSandboxUiSurfaces()
-      await driver.unmountSandboxUiView()
+      if (driver.getActiveSandboxUi()?.launchId !== options.launchId) return
+      driver.reloadActiveSandboxUiView()
     })
+  }
+
+  private async teardownSandboxUiView(
+    reason: import('./sandboxUiDriver.js').SandboxUiReleaseReason,
+    onlyLaunchId?: string
+  ): Promise<void> {
+    const driver = await import('./sandboxUiDriver.js')
+    const refreshModule = await import('./sandboxUiSessionRefresh.js')
+    if (onlyLaunchId !== undefined && driver.getActiveSandboxUi()?.launchId !== onlyLaunchId) {
+      return
+    }
+    // Neither must keep the view from being unmounted and released.
+    try {
+      refreshModule.cancelSandboxUiRefresh()
+    } catch (error) {
+      console.error('[SandboxUI] Could not cancel the session refresh of a closing view:', error)
+    }
+    try {
+      tryGetPluginSdkRuntime()?.unpinAllSandboxUiSurfaces()
+    } catch (error) {
+      console.error('[SandboxUI] Could not unpin the surfaces of a closing view:', error)
+    }
+    await driver.unmountSandboxUiView(reason)
   }
 
   async createSandboxUiDeepLink(teamId?: string): Promise<{ url: string }> {
-    const driver = await import('./sandboxUiDriver.js')
-    const { buildSandboxUiWebLink } = await import('./sandboxUiDeepLinks.js')
-    const location = driver.getActiveSandboxUiLocation()
-    if (!location) throw new Error('No app is currently open')
-    const profileUiBaseUrl = await this.resolveProfileUiBaseUrl(undefined, {
-      fallbackOnLookupError: false,
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      this.requireSessionToken()
+      if (!this.me) throw new Error('Not authenticated')
+      const environmentBinding = this.captureAuthEnvironmentBinding()
+      const driver = await import('./sandboxUiDriver.js')
+      const { buildSandboxUiWebLink } = await import('./sandboxUiDeepLinks.js')
+      const location = driver.getActiveSandboxUiLocation()
+      if (!location) throw new Error('No app is currently open')
+      const profileUiBaseUrl = getActiveDeploymentProfileUiBaseUrl(getDiscoveredProfileUiOrigin())
+      this.assertAuthEnvironmentBinding(environmentBinding)
+      return {
+        url: buildSandboxUiWebLink(profileUiBaseUrl, {
+          ...location,
+          teamId: String(teamId || '').trim() || undefined,
+        }),
+      }
     })
-    return {
-      url: buildSandboxUiWebLink(profileUiBaseUrl, {
-        ...location,
-        teamId: String(teamId || '').trim() || undefined,
-      }),
-    }
   }
 
-  // In-place hard-reload of the active embed (user-initiated "Refresh"). The
-  // session cookie is still valid, so this only reloads page content — it does
-  // NOT re-mint the session or cancel the refresh timer. No-op when nothing is
-  // mounted.
-  async reloadSandboxUi(): Promise<void> {
-    const driver = await import('./sandboxUiDriver.js')
-    driver.reloadActiveSandboxUiView()
+  async createGfsResourceDeepLink(uri: string): Promise<{ url: string }> {
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      this.requireSessionToken()
+      if (!this.me) throw new Error('Not authenticated')
+      const environmentBinding = this.captureAuthEnvironmentBinding()
+      const { buildGfsResourceWebLink, normalizeGfsResourceUri } =
+        await import('@clerum/desktop-app-links')
+      const canonicalUri = normalizeGfsResourceUri(uri)
+      if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
+      const profileUiBaseUrl = getActiveDeploymentProfileUiBaseUrl(getDiscoveredProfileUiOrigin())
+      this.assertAuthEnvironmentBinding(environmentBinding)
+      return { url: buildGfsResourceWebLink(profileUiBaseUrl, canonicalUri) }
+    })
   }
 
   async setSandboxUiBounds(bounds: import('./sandboxUiDriver.js').SandboxUiBounds): Promise<void> {
@@ -4618,6 +7616,14 @@ export class AppService {
   async setSandboxUiVisible(visible: boolean): Promise<void> {
     const { setSandboxUiVisible } = await import('./sandboxUiDriver.js')
     setSandboxUiVisible(visible)
+  }
+
+  /** Hide only the sandbox view that still belongs to the requesting plugin mount. */
+  async hideSandboxUiForPluginMount(mount: PinnedPluginSurface): Promise<boolean> {
+    if (mount.surface !== 'sandbox-ui-embed') return false
+    const { setSandboxUiVisibleForWebContents } = await import('./sandboxUiDriver.js')
+    if (resolvePluginSurface(mount.webContentsId) !== mount) return false
+    return setSandboxUiVisibleForWebContents(mount.webContentsId, false)
   }
 
   async captureSandboxUiPreview(): Promise<string | null> {

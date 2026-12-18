@@ -11,26 +11,33 @@ data:
   CLERUM_CONTEXT_MAPPER_URL: 'http://host-context-controller-api-gateway.control-plane.svc.cluster.local:8081'
   CLERUM_CONTEXT_MAPPER_POLL_INTERVAL: '30000'
   MCP_PROXY_ENABLED: 'false'
-  # e2e lane pin: 60s keeps the revoke-on-staleness scenario fast and
-  # deterministic. Production defaults to 180s (bounded 600s) in
-  # mcp-host/src/config.ts so a normal HCC rollout (~77s in clerum-dev) does not
-  # tear down the MCP fleet. See issue #425.
-  HCC_AUTHORITY_MAX_STALENESS_MS: '60000'
+  MCP_HOST_CODEX_SUBSCRIPTION_ENABLED: 'true'
+  # Explicit pin equal to the production default (mcp-host/src/config.ts, capped
+  # at 600s). No lane needs a short bound, so lanes run with production timing.
+  # The pair (CLERUM_CONTEXT_MAPPER_POLL_INTERVAL, HCC_AUTHORITY_MAX_STALENESS_MS)
+  # must satisfy validateHccAuthorityTiming: staleness >= interval
+  # + 2 x max(interval, 10s request timeout) + 10s + 1s, which is 101000 at a 30s
+  # interval. Otherwise every Host runtime refuses to start. 180000 absorbs four
+  # missed HCC polls and allows a poll interval of at most 56333 (196333 at the
+  # 600000 cap). See issues #425 and #1350.
+  HCC_AUTHORITY_MAX_STALENESS_MS: '180000'
   MCP_PROXY_URL: 'http://mcp-proxy.mcp-server.svc.cluster.local:8083'
   CLERUM_AGENT_TASK_DELAY: '3'
-  CLERUM_AGENT_MAX_TASK_DURATION: '1800000'
-  CLERUM_SHELL_TIMEOUT: '600000'
-  CLERUM_TOOL_TIMEOUT: '660000'
-  CLERUM_MCP_TOOL_TIMEOUT_MS: '3600000'
-  CLERUM_MCP_TOOL_MAX_TOTAL_TIMEOUT_MS: '3600000'
+  CLERUM_AGENT_MAX_TASK_DURATION: '86400000'
+  CLERUM_SHELL_TIMEOUT: '1500000'
+  CLERUM_TOOL_TIMEOUT: '1500000'
+  MCP_HOST_GFS_MAX_FILE_BYTES: '16777216'
+  MCP_HOST_GFS_DOWNLOAD_STORAGE_PERCENT: '70'
+  MCP_HOST_GFS_CALLER_DOWNLOAD_CONCURRENCY: '1'
+  MCP_HOST_GFS_DOWNLOAD_TTL_HOURS: '168'
+  CLERUM_MCP_TOOL_TIMEOUT_MS: '1500000'
+  CLERUM_MCP_TOOL_MAX_TOTAL_TIMEOUT_MS: '1500000'
   CLERUM_TOOL_PROGRESS_INTERVAL_MS: '5000'
-  CLERUM_AGENT_MAX_TOOL_CALLS: '100'
+  CLERUM_AGENT_MAX_TOOL_CALLS: '1000'
   CLERUM_AGENT_MAX_QUEUE_SIZE: '100'
   CLERUM_BUDGETS_ENABLED: 'true'
   TRACING_APPROVAL_PROMPT_HISTORY_ENABLED: 'false'
   TRACING_APPROVAL_PROMPT_HISTORY_MAX_BYTES: '16384'
-  TRACING_APPROVAL_PROMPT_HISTORY_RETENTION_DAYS: '30'
-  TRACING_APPROVAL_PROMPT_HISTORY_KEY_VERSION: 'v1'
   CLERUM_APPROVAL_CONFIG: '{"defaultPolicy":"channel_users","channels":{"telegram":{"enabled":true}}}'
   CLERUM_APPROVAL_TIMEOUT: '0'
   CLERUM_MEMORY_ENABLED: 'true'

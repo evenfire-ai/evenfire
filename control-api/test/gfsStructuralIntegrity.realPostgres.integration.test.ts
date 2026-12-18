@@ -11,6 +11,7 @@ import {
 import { initDb } from '../src/db.js'
 import type { GfsCaller } from '../src/routes/gfs/grants.js'
 import { applyResourcePatch } from '../src/routes/gfs/resources.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -153,15 +154,18 @@ describeRealPostgres('GFS Phase 0 real PostgreSQL integrity', () => {
   }, 60_000)
 
   afterAll(async () => {
-    await pool?.end()
-    if (!adminPool) return
-    await adminPool.query(
-      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    try {
+      await endPoolAndWaitForClients(pool)
+      if (!adminPool) return
+      await adminPool.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
         WHERE datname = $1 AND pid <> pg_backend_pid()`,
-      [database]
-    )
-    await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
-    await adminPool.end()
+        [database]
+      )
+      await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   it('serializes create/delete and makes delete observe the committed child', async () => {
@@ -380,5 +384,69 @@ describeRealPostgres('GFS Phase 0 real PostgreSQL integrity', () => {
       await cleanup.query('ROLLBACK').catch(() => undefined)
       for (const client of [publisher, cleanup]) client.release()
     }
+  }, 20_000)
+
+  it('advances updatedAt after replace and move without changing an untouched parent', async () => {
+    const tree = await seedTree(pool, 'updated-at')
+    const seed = '2000-01-01T00:00:00.000Z'
+    await pool.query(
+      `UPDATE gfs_resources SET created_at = $2::timestamptz, updated_at = $2::timestamptz WHERE drive = $1`,
+      [tree.drive, seed]
+    )
+
+    const replaceClient = await pool.connect()
+    try {
+      const published = await writer(replaceClient).replace({
+        drive: tree.drive,
+        resourceId: tree.child,
+        ifMatch: 0,
+        content: Buffer.from('replacement'),
+      })
+      expect(published.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/)
+      expect(new Date(published.updatedAt).getTime()).toBeGreaterThan(new Date(seed).getTime())
+    } finally {
+      replaceClient.release()
+    }
+
+    const afterReplace = await pool.query<{
+      id: string
+      updated_at: Date
+      updated_at_text: string
+    }>(
+      `SELECT resource_id::text AS id, updated_at, updated_at::text AS updated_at_text
+       FROM gfs_resources WHERE drive = $1`,
+      [tree.drive]
+    )
+    const byId = Object.fromEntries(
+      afterReplace.rows.map(row => [row.id, row.updated_at.toISOString()])
+    )
+    expect(new Date(byId[tree.child] ?? 0).getTime()).toBeGreaterThan(new Date(seed).getTime())
+    expect(byId[tree.source]).toBe(new Date(seed).toISOString())
+    const beforeMoveTimestamp = afterReplace.rows.find(
+      row => row.id === tree.child
+    )?.updated_at_text
+    expect(beforeMoveTimestamp).toBeDefined()
+
+    const moveClient = await pool.connect()
+    try {
+      await begin(moveClient)
+      await move(moveClient, tree, tree.destinationA)
+      await moveClient.query('COMMIT')
+    } finally {
+      moveClient.release()
+    }
+
+    const afterMove = await pool.query<{ child_advanced: boolean; parent_at: Date }>(
+      `SELECT
+         (SELECT updated_at > $3::timestamptz FROM gfs_resources WHERE resource_id = $1)
+           AS child_advanced,
+         (SELECT updated_at FROM gfs_resources WHERE resource_id = $2) AS parent_at`,
+      [tree.child, tree.source, beforeMoveTimestamp]
+    )
+    // PostgreSQL keeps microseconds; JS Date/ISO output keeps only milliseconds.
+    // Compare at storage precision so two real updates in one millisecond still
+    // prove advancement, while an unchanged timestamp continues to fail.
+    expect(afterMove.rows[0]?.child_advanced).toBe(true)
+    expect(afterMove.rows[0]?.parent_at.toISOString()).toBe(new Date(seed).toISOString())
   }, 20_000)
 })

@@ -1,4 +1,5 @@
 import { Client } from "pg";
+import { holdClientErrorListener, type ErrorEventSource } from "../db/pool";
 
 /**
  * Readiness probe for the permission store (issue #775).
@@ -15,7 +16,10 @@ import { Client } from "pg";
  * 2. Amortized fresh-connection probe (at most once per `intervalMs`) — opens
  *    a brand-new client (NEVER the pool) so a rotated credential fails to
  *    authenticate, and verifies real coherence with `has_table_privilege`, so
- *    "password correct but migration 0048 grants missing" also fails loud.
+ *    "password correct but role grants missing" also fails loud. The writer's
+ *    grants come from migration 0048_gfs_permission_store, the reader's from
+ *    0072_gfs_reader_database_role, and 0074_gfs_runtime_role_exact_contract
+ *    rebuilds both envelopes.
  *
  * FAIL CLOSED: only SUCCESS is cached. While failing, every readiness call
  * retries the fresh connection (~1 new connection per probe period during an
@@ -24,14 +28,14 @@ import { Client } from "pg";
 
 /** Minimal pool surface (structurally satisfied by pg.Pool; injectable in tests). */
 export interface PingPool {
-  connect(): Promise<{
+  connect(): Promise<ErrorEventSource & {
     query(sql: string): Promise<unknown>;
     /** Passing an error DESTROYS the client instead of returning it to the pool. */
     release(err?: Error): void;
   }>;
 }
 /** Minimal ephemeral-client surface (structurally satisfied by pg.Client). */
-export interface ProbeClient {
+export interface ProbeClient extends ErrorEventSource {
   connect(): Promise<void>;
   query(sql: string): Promise<{ rows: Array<Record<string, unknown>> }>;
   end(): Promise<void>;
@@ -191,6 +195,13 @@ const WRITER_COHERENCE_SQL =
 export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promise<void> {
   const now = opts.now ?? Date.now;
   const connectTimeoutMs = opts.connectTimeoutMs ?? 5_000;
+  // Each role gets its base grants from its own migration; 0074 later revokes
+  // every table and column privilege and rebuilds both envelopes exactly.
+  const roleGrantsMigration =
+    opts.storageRole === "writer" ? "0048_gfs_permission_store" : "0072_gfs_reader_database_role";
+  const roleGrantsHint =
+    `control-api migration ${roleGrantsMigration} not applied, ` +
+    "or 0074_gfs_runtime_role_exact_contract grants drifted?";
   // @types/pg resolves Client.connect() to Promise<Client>; the probe contract
   // wants Promise<void> — awaited and discarded (same adaptation as the LISTEN
   // client in index.ts). connectionTimeoutMillis is belt-and-suspenders under
@@ -205,6 +216,8 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
         },
         query: (sql: string) => client.query(sql),
         end: () => client.end(),
+        on: (event, listener) => client.on(event, listener),
+        removeListener: (event, listener) => client.removeListener(event, listener),
       };
     });
   let lastFreshOkAt: number | null = null;
@@ -233,6 +246,9 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       acquireTimedOut = true;
       throw err;
     }
+    // A connection error during the ping rejects the ping query (pg) and
+    // destroys the client on release instead of crashing the process.
+    const checkoutError = holdClientErrorListener(pooled);
     let pingFailure: Error | undefined;
     try {
       await withTimeout(pooled.query("SELECT 1"), connectTimeoutMs, "permission store pool ping");
@@ -243,8 +259,10 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       pingFailure = err instanceof Error ? err : new Error(String(err));
       throw err;
     } finally {
-      if (pingFailure) {
-        pooled.release(pingFailure);
+      checkoutError.detach();
+      const releaseError = pingFailure ?? checkoutError.error;
+      if (releaseError) {
+        pooled.release(releaseError);
       } else {
         pooled.release();
       }
@@ -255,6 +273,10 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       return;
     }
     const client = clientFactory(opts.connectionString);
+    // Held for the client's whole life and never removed: the client is
+    // discarded after end(), and pg can still emit while it tears down.
+    const clientError = holdClientErrorListener(client);
+    let passed = false;
     try {
       // A rotated credential fails HERE with the real auth error — the pool
       // would have masked it by reusing a pre-rotation connection. Both steps
@@ -266,17 +288,20 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
         connectTimeoutMs,
         "permission store coherence query"
       );
+      // pg rejects a pending connect or query itself. An error emitted outside
+      // those calls only reached the listener, so it fails the probe here.
+      if (clientError.error) throw clientError.error;
       const row = result.rows[0];
       if (row?.can_read !== true) {
         throw new Error(
           "permission store coherence check failed: role lacks SELECT on gfs_resources " +
-            "(control-api migration 0048 not applied?)"
+            `(${roleGrantsHint})`
         );
       }
       if (row?.can_audit !== true) {
         throw new Error(
           "permission store coherence check failed: role lacks INSERT on gfs_audit " +
-            "(audit-write failures would 503 every request; control-api migration 0048 not applied?)"
+            `(audit-write failures would 503 every request; ${roleGrantsHint})`
         );
       }
       if (
@@ -286,7 +311,8 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       ) {
         throw new Error(
           "permission store coherence check failed: immutable GFS blob schema/reader privileges " +
-            "are missing (control-api migration 0068 not applied?)"
+            "are missing (control-api migration 0071_gfs_immutable_blob_generations not applied, " +
+            "or 0074_gfs_runtime_role_exact_contract grants drifted?)"
         );
       }
       if (
@@ -295,7 +321,7 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       ) {
         throw new Error(
           "permission store coherence check failed: GFS audit decision-evidence schema is missing " +
-            "(control-api migration 0073 not applied?)"
+            "(control-api migration 0073_gfs_audit_decision_evidence not applied?)"
         );
       }
       if (
@@ -304,7 +330,7 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       ) {
         throw new Error(
           "permission store coherence check failed: GFS audit actor-correlation schema is missing " +
-            "(control-api migration 0092 not applied?)"
+            "(control-api migration 0092_gfs_audit_actor_correlation not applied?)"
         );
       }
       if (
@@ -318,7 +344,7 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       ) {
         throw new Error(
           "permission store coherence check failed: GFS lifecycle authority projection is missing " +
-            "(control-api migration 0095/0096 not applied?)"
+            "(control-api migrations 0095_gfs_lifecycle_authority_projection/0096_control_admin_session_version_default not applied?)"
         );
       }
       if (
@@ -332,7 +358,7 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       ) {
         throw new Error(
           "permission store coherence check failed: reader has forbidden GFS mutation privileges " +
-            "(control-api migration 0069 grants drifted?)"
+            "(control-api migration 0074_gfs_runtime_role_exact_contract grants drifted?)"
         );
       }
       if (
@@ -347,9 +373,11 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       ) {
         throw new Error(
           "permission store coherence check failed: writer lacks GFS manifest/resource mutation " +
-            "privileges (control-api migration 0068 not applied?)"
+            "privileges (control-api migration 0071_gfs_immutable_blob_generations not applied, " +
+            "or 0074_gfs_runtime_role_exact_contract grants drifted?)"
         );
       }
+      passed = true;
       lastFreshOkAt = now(); // cache SUCCESS only — failures always retry
     } finally {
       // Best-effort close of the ephemeral client; a close error must not mask
@@ -357,6 +385,11 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
       await client.end().catch((err) => {
         console.error(`[gfsc] store-probe client close error: ${errMsg(err)}`);
       });
+      // A connection error emitted after the verdict (while closing) is a close
+      // error too: logged, not turned into a failure of a passed probe.
+      if (passed && clientError.error) {
+        console.error(`[gfsc] store-probe client error while closing: ${errMsg(clientError.error)}`);
+      }
     }
   };
 }

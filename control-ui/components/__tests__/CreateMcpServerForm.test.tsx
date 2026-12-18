@@ -6,30 +6,34 @@ import { CreateMcpServerForm } from '../CreateMcpServerForm'
 import { ToastProvider } from '../Toast'
 
 // vi.mock is hoisted before imports; factory runs lazily so references to `api` are safe.
-vi.mock('../../lib/api', async () => {
-  const { buildContextList, buildContextResource } =
-    await import('../../test/fixtures/contextResource')
-  const context1 = buildContextResource({
-    metadata: { name: 'context1', resourceVersion: 'rv-context1' },
-  })
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn() }),
+}))
+vi.mock('../../lib/api', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../lib/api')>()
   return {
+    // Spread the real module so helpers the form imports directly (e.g.
+    // getMcpSecretRollbackRepairIdentity) keep their real behaviour; every
+    // network-touching export below is then overridden explicitly.
+    ...actual,
+    apiSend: vi.fn().mockResolvedValue({}),
     createMcpServer: vi.fn().mockResolvedValue({ metadata: { name: 'test-server' } }),
-    createMcpSecret: vi.fn().mockResolvedValue({ name: 'test-credentials' }),
+    listMcpSecrets: vi.fn().mockResolvedValue({
+      items: [{ name: 'shared-credentials', uid: 'shared-uid', keys: ['api-key'] }],
+    }),
+    createMcpSecret: vi.fn().mockResolvedValue({
+      name: 'test-credentials',
+      namespace: 'mcp-server',
+      uid: 'uid-test-credentials',
+      resourceVersion: '1',
+    }),
     deleteMcpSecret: vi.fn().mockResolvedValue({ name: 'test-credentials' }),
-    getContexts: vi.fn().mockResolvedValue(
-      buildContextList([
-        context1,
-        buildContextResource({
-          metadata: { name: 'research', resourceVersion: 'rv-research' },
-        }),
-      ])
-    ),
-    getContext: vi.fn().mockResolvedValue(context1),
-    getContextTeams: vi.fn().mockResolvedValue({ items: [] }),
-    getContextUsers: vi.fn().mockResolvedValue({ items: [] }),
     listOrgImages: vi.fn().mockResolvedValue({ org: 'evenfire-dev', images: [] }),
-    getHosts: vi.fn().mockResolvedValue({ items: [] }),
-    updateContext: vi.fn().mockResolvedValue({}),
+    // Creating a connector touches no Context or agent: kept as spies to lock that contract.
+    getContexts: vi.fn(),
+    getContext: vi.fn(),
+    getHosts: vi.fn(),
+    updateContext: vi.fn(),
   }
 })
 
@@ -43,8 +47,7 @@ function render(children: ReactNode) {
 }
 
 async function fillIdentity(name = 'brave-search') {
-  await waitFor(() => expect(api.getContexts).toHaveBeenCalledTimes(1))
-  fireEvent.change(screen.getByPlaceholderText('my-mcp-server'), {
+  fireEvent.change(await screen.findByPlaceholderText('my-mcp-server'), {
     target: { value: name },
   })
   fireEvent.change(
@@ -59,7 +62,6 @@ function openAdvanced() {
 
 function continueToSecrets() {
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 }
 
 function chooseNoCredentials() {
@@ -68,6 +70,21 @@ function chooseNoCredentials() {
 
 function chooseNewSecret() {
   fireEvent.click(screen.getByRole('radio', { name: /Create Kubernetes Secret/ }))
+}
+
+function mcpSecretRollbackRepairError(created: Record<string, unknown>) {
+  return Object.assign(
+    new Error('503 Service Unavailable - mcp_secret_rollback_permit_unavailable'),
+    {
+      status: 503,
+      code: 'mcp_secret_rollback_permit_unavailable',
+      body: {
+        error: 'mcp_secret_rollback_permit_unavailable',
+        outcome: 'repair_required',
+        created,
+      },
+    }
+  )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,21 +104,6 @@ describe('CreateMcpServerForm — render', () => {
     await fillIdentity()
 
     expect(continueButton).not.toBeDisabled()
-  })
-
-  it('loads available contexts into the dedicated Context step', async () => {
-    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
-
-    await fillIdentity()
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Context access' })).toBeInTheDocument()
-    )
-    const contextSelector = screen.getByRole('button', { name: 'context1' })
-    fireEvent.click(contextSelector)
-
-    expect(screen.getByRole('option', { name: 'context1' })).toBeInTheDocument()
-    expect(screen.getByRole('option', { name: 'research' })).toBeInTheDocument()
   })
 
   it('selects an organization image and fills its full registry coordinate', async () => {
@@ -129,31 +131,15 @@ describe('CreateMcpServerForm — render', () => {
     ).toBeInTheDocument()
   })
 
-  it('uses connector, context, and secrets steps', () => {
+  it('uses connector and secrets steps, with no access step', () => {
     const { container } = render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
-    expect(container.querySelectorAll('.cu-agent-step-rail__item')).toHaveLength(3)
+    expect(container.querySelectorAll('.cu-agent-step-rail__item')).toHaveLength(2)
+    const stepTitles = Array.from(container.querySelectorAll('.cu-agent-step-rail__title')).map(
+      element => element.textContent
+    )
+    expect(stepTitles).toEqual(['Connector', 'Secrets'])
     expect(screen.queryByText('Step 1 of 3')).not.toBeInTheDocument()
     expect(screen.queryByText('Step 1 of 4')).not.toBeInTheDocument()
-  })
-
-  it('previews the selected context access before continuing to secrets', async () => {
-    vi.mocked(api.getContextUsers).mockResolvedValueOnce({
-      items: [{ id: 'user-1', displayName: 'Josue', email: 'josue@example.com', name: 'josue' }],
-    })
-    vi.mocked(api.getContextTeams).mockResolvedValueOnce({
-      items: [{ id: 'team-1', name: 'Development Team' }],
-    })
-    vi.mocked(api.getHosts).mockResolvedValueOnce({
-      items: [{ metadata: { name: 'agents/product' }, spec: { contextRef: 'context1' } }],
-    })
-    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
-
-    await fillIdentity()
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-
-    expect(await screen.findByText('Josue')).toBeInTheDocument()
-    expect(screen.getByText('Development Team')).toBeInTheDocument()
-    expect(screen.getByText('product')).toBeInTheDocument()
   })
 
   it('hides the advanced options by default and reveals them on toggle', async () => {
@@ -277,7 +263,7 @@ describe('CreateMcpServerForm — submit', () => {
     chooseNoCredentials()
   }
 
-  it('calls createMcpServer and adds the server to the Context allowlist on submit', async () => {
+  it('creates the connector without a Context and leaves agent access for later', async () => {
     const onCreated = vi.fn()
     render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={onCreated} />)
     await fillRequired()
@@ -289,13 +275,12 @@ describe('CreateMcpServerForm — submit', () => {
     await waitFor(() => {
       expect(api.createMcpServer).toHaveBeenCalledTimes(1)
     })
-    // Spec shape: streamableHttp default, managed: true default, in-cluster URL from the name
+    // Spec shape: streamableHttp default, managed: true default, in-cluster URL from the name.
     const createCall = (api.createMcpServer as ReturnType<typeof vi.fn>).mock.calls[0][0]
     expect(createCall).toMatchObject({
       metadata: { name: 'brave-search' },
       spec: {
         image: 'ghcr.io/example/mcp:1.0',
-        contextRef: 'context1',
         enabled: true,
         managed: true,
         transport: {
@@ -305,22 +290,37 @@ describe('CreateMcpServerForm — submit', () => {
         },
       },
     })
+    expect(createCall.spec).not.toHaveProperty('contextRef')
+    expect(api.apiSend).not.toHaveBeenCalled()
+    expect(api.getHosts).not.toHaveBeenCalled()
+    expect(api.getContext).not.toHaveBeenCalled()
+    expect(api.updateContext).not.toHaveBeenCalled()
 
-    // Context allowlist update
-    await waitFor(() => {
-      expect(api.getContext).toHaveBeenCalledWith('context1')
-      expect(api.updateContext).toHaveBeenCalledTimes(1)
-    })
-    const updateCall = (api.updateContext as ReturnType<typeof vi.fn>).mock.calls[0]
-    expect(updateCall[0]).toBe('context1')
-    expect(updateCall[1]).toMatchObject({
-      metadata: { resourceVersion: 'rv-context1' },
-      spec: { contextId: 'context1', mcpServers: ['brave-search'] },
-    })
-
-    // Success toast + delayed onCreated callback
-    expect(screen.getByText('Connector created successfully.')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Connector created. Give agents access from the Installed Connectors list whenever you’re ready.'
+      )
+    ).toBeInTheDocument()
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1), { timeout: 1500 })
+  })
+
+  it('sends managed: false when the operator deploys the pod themselves', async () => {
+    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
+    await fillIdentity()
+    openAdvanced()
+    fireEvent.change(screen.getByDisplayValue(/^Yes — Evenfire creates/), {
+      target: { value: 'false' },
+    })
+    continueToSecrets()
+    chooseNoCredentials()
+
+    const submit = screen.getByRole('button', { name: 'Create connector' })
+    await waitFor(() => expect(submit).not.toBeDisabled())
+    fireEvent.click(submit)
+
+    await waitFor(() => expect(api.createMcpServer).toHaveBeenCalledTimes(1))
+    const createCall = (api.createMcpServer as ReturnType<typeof vi.fn>).mock.calls[0][0]
+    expect(createCall.spec.managed).toBe(false)
   })
 
   it('submits exact-host egress bindings when configured', async () => {
@@ -523,12 +523,152 @@ describe('CreateMcpServerForm — envSecret guardrails', () => {
     await waitFor(() => {
       expect(api.deleteMcpSecret).toHaveBeenCalledTimes(1)
     })
-    expect(api.deleteMcpSecret).toHaveBeenCalledWith('brave-credentials')
+    expect(api.deleteMcpSecret).toHaveBeenCalledWith('brave-credentials', {
+      uid: 'uid-test-credentials',
+      resourceVersion: '1',
+    })
 
     // JSON API errors surface their server message after rollback.
     await waitFor(() => {
       expect(screen.getByText('Connector create failed')).toBeInTheDocument()
     })
+  })
+
+  it('rolls back a repaired Secret with CAS when createMcpSecret rejects', async () => {
+    ;(api.createMcpSecret as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      mcpSecretRollbackRepairError({
+        name: 'requested-credentials',
+        namespace: 'mcp-server',
+        uid: 'uid-requested-credentials',
+        resourceVersion: '17',
+      })
+    )
+
+    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
+    await fillRequiredBasics()
+    enableEnvSecret('requested-credentials')
+    fireEvent.click(screen.getByRole('button', { name: 'Add Key Mapping' }))
+    fireEvent.change(screen.getByPlaceholderText('api-key'), {
+      target: { value: 'api-key' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('BRAVE_API_KEY'), {
+      target: { value: 'BRAVE_API_KEY' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('sk-...'), {
+      target: { value: 'sk-test-abc' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+
+    await waitFor(() => {
+      expect(api.deleteMcpSecret).toHaveBeenCalledWith('requested-credentials', {
+        uid: 'uid-requested-credentials',
+        resourceVersion: '17',
+      })
+    })
+    expect(api.createMcpServer).not.toHaveBeenCalled()
+  })
+
+  it('does not use a bodyless rollback when a repair response has incomplete identity', async () => {
+    ;(api.createMcpSecret as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      mcpSecretRollbackRepairError({
+        name: 'repaired-credentials',
+        namespace: 'mcp-server',
+        uid: 'uid-repaired-credentials',
+      })
+    )
+
+    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
+    await fillRequiredBasics()
+    enableEnvSecret('requested-credentials')
+    fireEvent.click(screen.getByRole('button', { name: 'Add Key Mapping' }))
+    fireEvent.change(screen.getByPlaceholderText('api-key'), {
+      target: { value: 'api-key' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('BRAVE_API_KEY'), {
+      target: { value: 'BRAVE_API_KEY' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('sk-...'), {
+      target: { value: 'sk-test-abc' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/mcp_secret_rollback_permit_unavailable/)).toBeInTheDocument()
+    })
+    expect(api.deleteMcpSecret).not.toHaveBeenCalled()
+    expect(api.createMcpServer).not.toHaveBeenCalled()
+  })
+
+  it('uses the legacy bodyless rollback when the create API omits identity fields', async () => {
+    ;(api.createMcpSecret as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      name: 'legacy-credentials',
+      namespace: 'mcp-server',
+    })
+    ;(api.createMcpServer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('Connector create failed')
+    )
+
+    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
+    await fillRequiredBasics()
+    enableEnvSecret('legacy-credentials')
+    fireEvent.click(screen.getByRole('button', { name: 'Add Key Mapping' }))
+    fireEvent.change(screen.getByPlaceholderText('api-key'), {
+      target: { value: 'api-key' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('BRAVE_API_KEY'), {
+      target: { value: 'BRAVE_API_KEY' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('sk-...'), {
+      target: { value: 'test-value' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+
+    await waitFor(() => {
+      expect(api.deleteMcpSecret).toHaveBeenCalledWith('legacy-credentials', undefined)
+    })
+    expect(screen.getByText('Connector create failed')).toBeInTheDocument()
+  })
+
+  it('preserves the primary error when legacy rollback fails against a newer delete API', async () => {
+    ;(api.createMcpSecret as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      name: 'mixed-version-credentials',
+      namespace: 'mcp-server',
+    })
+    ;(api.createMcpServer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('Connector create failed')
+    )
+    ;(api.deleteMcpSecret as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('428 Precondition Required - current identity required')
+    )
+
+    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
+    await fillRequiredBasics()
+    enableEnvSecret('mixed-version-credentials')
+    fireEvent.click(screen.getByRole('button', { name: 'Add Key Mapping' }))
+    fireEvent.change(screen.getByPlaceholderText('api-key'), {
+      target: { value: 'api-key' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('BRAVE_API_KEY'), {
+      target: { value: 'BRAVE_API_KEY' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('sk-...'), {
+      target: { value: 'test-value' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+
+    await waitFor(() => {
+      expect(api.deleteMcpSecret).toHaveBeenCalledWith('mixed-version-credentials', undefined)
+    })
+    expect(screen.getByText(/Connector create failed/)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Cleanup of the created Secret "mixed-version-credentials" also failed: 428 Precondition Required - current identity required\. Refresh the page and review the Secret before taking further action\./
+      )
+    ).toBeInTheDocument()
   })
 
   it('happy path: creates Secret then CRD, no rollback', async () => {
@@ -557,6 +697,71 @@ describe('CreateMcpServerForm — envSecret guardrails', () => {
     })
     // Rollback must NOT fire on success
     expect(api.deleteMcpSecret).not.toHaveBeenCalled()
-    expect(screen.getByText('Connector created successfully.')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Connector created. Give agents access from the Installed Connectors list whenever you’re ready.'
+      )
+    ).toBeInTheDocument()
+  })
+})
+
+describe('CreateMcpServerForm — reusable Secrets', () => {
+  async function prepareExisting() {
+    render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
+    await fillIdentity()
+    continueToSecrets()
+    fireEvent.click(screen.getByRole('radio', { name: /Use an existing Secret/ }))
+    await waitFor(() => expect(screen.getByLabelText(/^Existing Secret/)).toBeEnabled())
+    fireEvent.click(screen.getByLabelText(/^Existing Secret/))
+    fireEvent.click(await screen.findByRole('option', { name: 'shared-credentials' }))
+  }
+  it('creates a connector referencing stored keys without requesting or writing values', async () => {
+    await prepareExisting()
+    expect(screen.queryByPlaceholderText('sk-...')).not.toBeInTheDocument()
+    expect(screen.getByLabelText(/^Environment variable 1/)).toHaveValue('API_KEY')
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+    await waitFor(() => expect(api.createMcpServer).toHaveBeenCalledOnce())
+    expect(api.createMcpServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spec: expect.objectContaining({
+          envSecret: {
+            name: 'shared-credentials',
+            keys: [{ secretKey: 'api-key', envVar: 'API_KEY' }],
+          },
+        }),
+      })
+    )
+    expect(api.listMcpSecrets).toHaveBeenCalledTimes(2)
+    expect(api.createMcpSecret).not.toHaveBeenCalled()
+    expect(api.deleteMcpSecret).not.toHaveBeenCalled()
+  })
+  it('keeps a shared Secret when connector creation fails', async () => {
+    vi.mocked(api.createMcpServer).mockRejectedValueOnce(new Error('connector rejected'))
+    await prepareExisting()
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('connector rejected')
+    expect(api.createMcpSecret).not.toHaveBeenCalled()
+    expect(api.deleteMcpSecret).not.toHaveBeenCalled()
+  })
+  it('checks the selected Secret identity before creating an access scope or connector', async () => {
+    await prepareExisting()
+    vi.mocked(api.listMcpSecrets).mockResolvedValueOnce({
+      items: [{ name: 'shared-credentials', uid: 'replaced-uid', keys: ['api-key'] }],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Create connector' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be verified')
+    expect(api.apiSend).not.toHaveBeenCalled()
+    expect(api.createMcpServer).not.toHaveBeenCalled()
+    expect(api.createMcpSecret).not.toHaveBeenCalled()
+    expect(api.deleteMcpSecret).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Create connector' })).toBeDisabled()
+  })
+  it('blocks invalid and colliding environment destinations', async () => {
+    await prepareExisting()
+    fireEvent.change(screen.getByLabelText(/^Environment variable 1/), {
+      target: { value: 'NODE_OPTIONS' },
+    })
+    expect(screen.getByRole('button', { name: 'Create connector' })).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent('runtime')
   })
 })

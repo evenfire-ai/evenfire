@@ -11,8 +11,8 @@ caveats over absolute language.
 | Do not write                                            | Prefer                                                                                                         |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | Per-domain egress allowlisting for SaaS connectors      | Port/CIDR egress with documented FQDN limits                                                                   |
-| “Any model” / every provider under the sun              | The 22 canonical providers (README table); OpenAI-compatible entries are config                                |
-| A provider outside the shared package as shipped        | Only the 22 ids in `packages/llm-providers/index.cjs` ([overview](../llm-providers/README.md))                 |
+| “Any model” / every provider under the sun              | The 24 canonical providers (README table); OpenAI-compatible entries are config                                |
+| A provider outside the shared package as shipped        | Only the 24 ids in `packages/llm-providers/index.cjs` ([overview](../llm-providers/README.md))                 |
 | Context memory always-on                                | Built-in pre-pruning + tiered compaction; **configurable**                                                     |
 | Usage/cost in Grafana / `monitoring/`                   | control-api + control-ui (token dashboards, prices, budgets)                                                   |
 | Token budgets as a security boundary                    | Cost control; fail-open                                                                                        |
@@ -24,6 +24,7 @@ caveats over absolute language.
 | First-party Airtable/Mongo MCP images                   | Upstream images + platform packaging                                                                           |
 | Audit-logging for external-rest-api if still future     | Only what the code ships today                                                                                 |
 | “Source-available” / “not open source” / Apache-2.0     | MPL-2.0 since 2026-07-13 — OSI-approved, file-level copyleft                                                   |
+| A contributor grant that relicenses this repository as proprietary | Files in this repository stay MPL-2.0. No CLA is in force. See [CLA.md](../../CLA.md)              |
 | Stale test counts from service READMEs                  | Recount or use conservative aggregates                                                                         |
 
 ## Always state (when relevant)
@@ -32,7 +33,7 @@ caveats over absolute language.
 - Public name **evenfire** / code name **clerum** (`clerum.io`, `CLERUM_*`)
 - Single-service dev mode (`CLERUM_DEV_MODE`) is **not** full platform security
 - Budgets are cost control, not security
-- Approvals default-on for **MCP** tools (always) and for the five risky **native** tools (`shell_exec`, `http_request`, `cron_manage`, `browser_open`, `browser_navigate`); per-tool overrides on `Host.spec.approval` apply to native tools only
+- Approvals default-on for **MCP** tools (in `manual` and `auto` sessions; at `allow_all`, the mode Telegram, Slack and Teams sessions run at unless the Host ceiling or channel cap is lower, they run with no card unless a guardrail `ask` applies) and for the six gated **native** tools (`shell_exec`, `http_request`, `cron_manage`, `git_read`, `browser_open`, `browser_navigate`); per-tool overrides on `Host.spec.approval` apply to native tools only
 
 ## Review checklist
 

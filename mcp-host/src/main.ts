@@ -12,13 +12,24 @@
  *
  * Phase 6: Added approval handler wiring and approval config propagation.
  */
+import { createHash } from 'node:crypto'
 import * as path from 'node:path'
 import { HostActivityHub } from './activityHub'
 import { AgentStateMachine, CronScheduler, wireCronDispatch } from './agent'
 import type { ResolvedTaskModel } from './agent'
 import { agentToolEnvProvider } from './agent/agentToolEnv'
 import type { PendingCronResult } from './agent/cronDispatch'
-import { applySessionModelSelection as applySessionModelSelectionCore } from './agent/sessionModelSelection'
+import { createFileReferenceGfsGate } from './agent/fileReferenceGfsGate'
+import { createIncomingAdmission, replayedIncomingMessage } from './agent/incomingAdmission'
+import { INCOMING_ATTACHMENT_MAX_COUNT } from './agent/incomingAttachments'
+import { IncomingDelivery } from './agent/incomingDelivery'
+import { workflowAccessDeniedResponseForMessage } from './agent/providerWorkflowAccessGate'
+import { applySessionApprovalMode } from './agent/sessionApprovalMode'
+import {
+  type SessionModelSelectionOptions,
+  applySessionModelSelection as applySessionModelSelectionCore,
+} from './agent/sessionModelSelection'
+import { applySessionTitle as applySessionTitleCore } from './agent/sessionTitle'
 import { BudgetClient } from './budget/budgetClient'
 // Structured JSON logging — must be first import
 import { config } from './config'
@@ -28,48 +39,82 @@ import { ConfigStore } from './config/configStore'
 import {
   contextWindowForModel,
   hostSubsetAllowlistView,
-  isModelAllowed,
   projectModels,
   resolveSessionModel,
 } from './config/modelResolution'
 import { ContextMapperClient, getContextMapperClient } from './contextMapperClient'
+import { applyHostChange } from './core/approval/hostChange'
+import { createHostEventGate } from './core/approval/hostEventGate'
+import {
+  type ShellClassifierCaller,
+  configuredShellClassifierModel,
+} from './core/approval/shellClassifier'
 import {
   type ConversationStoreHandle,
   SqliteColdStartLoader,
   createConversationStore,
 } from './core/conversation/persistence'
+import {
+  exitOnPersistFailure,
+  storeShutdownExitCode,
+} from './core/conversation/persistence/persistFailureExit'
 import { validateApprovalConfig } from './core/extensions'
 import type { ApprovalDecision } from './core/extensions/approvalTypes'
 import { BasicSafety } from './core/safety/safety'
+import { createSessionTitleRedactor } from './core/safety/sessionTitleRedaction'
 import { SessionSearchService } from './core/sessionSearch'
 import { SpilloverStorage } from './core/spillover'
 import { FsSpilloverResolver } from './core/spillover/fsResolver'
 import { isInternalGeneratedArtifactAttachment } from './core/tools/generatedArtifactAttachments'
-import { NativeToolRegistry } from './core/tools/nativeToolRegistry'
+import { probeGitRead } from './core/tools/gitRead/probe'
+import { knownNativeToolNames as knownNativeToolNamesFor } from './core/tools/nativeToolRegistry'
 import { WorkflowResultTool } from './core/tools/workflow'
-import { WorkflowBrokerRequestError } from './core/tools/workflowBrokerClient.js'
 import type { Attachment } from './core/types'
 import { ConversationState } from './core/types'
 import { wireActivityEvents } from './eventWiring'
+import { bootstrapGfsRuntime } from './gfsRuntime'
 import {
   resolveGuardrailHookDescriptors,
   withResolvedHookDescriptors,
 } from './guardrailHookResolver'
+import {
+  ChannelAttachmentStore,
+  ChannelAttachmentStoreError,
+  prepareChannelAttachmentStoreAtBoot,
+} from './internalTools/channelAttachmentStore'
+import { createGfscClient, inspectGfsToolScopes } from './internalTools/gfsClient'
+import { GfsDownloadStore } from './internalTools/gfsDownloadStore'
 import { HostWatcher, LlmHookWatcher, getHost, getLlmHook } from './k8sClient'
 import { StatelessHeartbeat } from './lifecycle/statelessHeartbeat'
 import { TaskLifecycle } from './lifecycle/taskLifecycle'
 import { isTerminal } from './lifecycle/types'
 import type { TransitionEvent } from './lifecycle/types'
 import { SingleTurnProvider, apiKeysFromEnv, createLLMProvider } from './llm'
+import { setCodexPlatformJwtReader, setCodexPlatformJwtRefresh } from './llm/codexPlatformJwt'
+import { setCodexPolicyBindingReader } from './llm/codexPolicyBinding'
 import { FailoverEngine } from './llm/failover/engine'
 import { llmFallbackTotal } from './llm/failover/metrics'
 import { parseLlmPolicy } from './llm/failover/policy'
 import type { FailoverSwitchEvent, FallbackEntry, LlmPolicy } from './llm/failover/types'
+import { setGrokPolicyBindingReader } from './llm/grokPolicyBinding'
+import { hostPrimaryLlmBindingChanged } from './llm/hostLlmBinding'
+import { type ImageInputResolver } from './llm/imageInput'
 import { PromptCache } from './llm/promptCache'
 import { clerumPromptCacheInvalidationsTotal } from './llm/promptCacheMetrics'
+import {
+  type ProviderEnvLookup,
+  createProviderEnvChangeDetector,
+  providerEnvLookup,
+} from './llm/providerEnv'
 import { ALL_PROVIDERS, type LlmProvider, descriptorFor, isLlmProvider } from './llm/registryCore'
-import './logger'
-import { McpManager } from './mcp'
+import { logger } from './logger'
+import {
+  McpManager,
+  type McpPrincipal,
+  type McpTokenProvider,
+  type McpTokenProviderFactory,
+  staticTokenProvider,
+} from './mcp'
 import {
   AuthoritativeMcpFleetCoordinator,
   DEFAULT_MCP_FLEET_RECONCILE_MAX_CONCURRENCY,
@@ -85,45 +130,73 @@ import {
   revokeMcpAuthorityState,
 } from './mcp/authorityLifecycle'
 import type { HandleMcpAuthorityPollFailureOptions } from './mcp/authorityLifecycle'
+import { type BrokerTokenProviderDeps, createBrokerTokenProvider } from './mcp/brokerTokenProvider'
+import {
+  buildGrantExistenceQueries,
+  checkGrantExistence,
+  selectRevokedPartitionKeys,
+} from './mcp/grantExistenceClient'
 import { McpStatusHeartbeat } from './mcp/statusHeartbeat'
 import { startMcpInitializationInBackground } from './mcpBackgroundInit'
-import { IncomingMessageHandler, PendingTaskEntry } from './messageHandler'
+import {
+  IncomingMessageHandler,
+  PendingTaskEntry,
+  projectTaskResultApproval,
+} from './messageHandler'
 import {
   configurePluginWorkloadSdkBootstrapIdentity,
   resolvePluginWorkloadSdkBootstrapCapabilityFamily,
 } from './pluginWorkloadSdk/bootstrapIdentity'
 import { PluginWorkloadSdkBootstrapServer } from './pluginWorkloadSdk/bootstrapServer'
+import { sdkOnlyBindingAsPolicy } from './pluginWorkloadSdk/sdkOnlyCodexBinding'
+import { sdkOnlyGrokBindingAsPolicy } from './pluginWorkloadSdk/sdkOnlyGrokBinding'
 import { maybeCreatePluginWorkloadSdkServer } from './pluginWorkloadSdk/server'
 import type { PluginWorkloadSdkServer } from './pluginWorkloadSdk/server/sdkServer'
-import { getDisplayName, sanitizeError } from './progress/intentExtraction'
+import { sanitizeError } from './progress/intentExtraction'
 import { progressReporterRegistry } from './progress/sseProgressReporter'
-import { MessageQueue, Task, TaskResponsePayload } from './queue'
+import { MessageQueue, Task } from './queue'
 import { ResultStore } from './resultStore'
-import { markFileAttachmentsDelivered } from './runtime/fileAttachmentDelivery'
-import { isUndeliveredResult, markResultDelivered } from './runtime/resultDelivery'
+import {
+  checkpointMcpHostActionAuthority,
+  checkpointMcpHostActivityStreamAuthority,
+  runtimeActionCheckpointDecision,
+} from './runtime/actionAuthorityCheckpointClient'
+import { startPr2ReadinessReporter } from './runtime/pr2ReadinessReporter'
+import { isUndeliveredResult, markResultDelivered, readCronResults } from './runtime/resultDelivery'
 import { dispatchMcpHostRuntime } from './runtimeDispatch'
 import {
+  ActivitySnapshotVisibility,
   HostActivityEvent,
   HostActivitySnapshotResponse,
   IncomingMessage,
   MessageResponse,
   ProviderMessageAuthorization,
+  ProviderMessageAuthorizationResult,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalResolve,
   ProviderWorkflowResultRequest,
   RPCServer,
   RuntimeCallerContext,
   SetModelResult,
+  SetTitleResult,
   StatusResponse,
   TelegramWorkflowApprovalVerification,
   WorkflowApprovalMediumEnrollment,
   WorkflowApprovalNotificationClaim,
   WorkflowApprovalNotificationTerminal,
 } from './server'
+import {
+  ChannelAttachmentIngestTracker,
+  createChannelAttachmentIngestHandler,
+} from './server/channelAttachmentIngest'
 import { createSessionRouteHandlers } from './server/sessionRouteHandlers'
+import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
 import { SessionProcessor } from './session'
 import { serializeSessionKey } from './session/types.js'
+import { catalogSyncHold } from './sessionCatalog/drainGate'
+import { SessionCatalogPublisher } from './sessionCatalog/publisher'
+import { SessionCatalogRebuilder } from './sessionCatalog/rebuilder'
 import { approxDecodedBytes } from './shared/encoding'
 import {
   StatelessBootError,
@@ -131,6 +204,7 @@ import {
   resolveSessionDbPathFrom,
 } from './statelessBootGuard'
 import { StatelessCronPolicyError, assertStatelessCronPolicyConfig } from './statelessCronPolicy'
+import { publishHostPolicies } from './subAgents/hostConfig'
 import { ApiKeys, HostCRD, McpServerInfo, ProviderCredentials } from './types'
 import { ApprovalPromptHistoryClient } from './usage/approvalPromptHistoryClient'
 import {
@@ -138,7 +212,16 @@ import {
   UsageReporter,
   createGovernedRunReporter,
 } from './usage/usageReporter'
-import { setOutputDirHostAccessor } from './workflow/internalTools'
+import { VISUAL_INPUT_LIMITS } from './visualInput/policy'
+import {
+  classifyAuthorizationFailureDetailed,
+  communicationChannelRefForIdentity,
+  isExternalChannelType,
+  logResolveFailure,
+  workspaceOrTargetKeyForIdentity,
+} from './workflow/channelIdentity'
+import { getOutputDir, setOutputDirHostAccessor } from './workflow/internalTools'
+import { loadPersistedWorkflowControlToken } from './workflow/mcpHostJwtState'
 import { submitProviderWorkflowApprovalDecision } from './workflow/providerWorkflowApprovalDecisionClient'
 import { confirmProviderWorkflowApprovalMediumEnrollment } from './workflow/providerWorkflowApprovalMediumEnrollmentClient'
 import {
@@ -149,12 +232,17 @@ import { resolvePendingProviderWorkflowApproval } from './workflow/providerWorkf
 import { confirmProviderWorkflowApprovalTelegramVerification } from './workflow/providerWorkflowApprovalTelegramVerificationClient'
 import { resolveProviderWorkflowCallerContext } from './workflow/providerWorkflowCallerContextClient'
 import { wireWorkflowApprovalRuntimeRoutes } from './workflow/runtimeApprovalRouteWiring'
-import { createMcpHostRuntimeAuth } from './workflow/runtimeAuthFactory'
+import {
+  createMcpHostRuntimeAuth,
+  workflowControlTokenFromConfig,
+} from './workflow/runtimeAuthFactory'
 import {
   startRuntimeAuthProactiveRefresh,
   stopRuntimeAuthProactiveRefresh,
 } from './workflow/runtimeAuthRefreshScheduler'
 import { type McpHostRuntimeAuth, refreshWithRecovery } from './workflow/userApprovalRequester'
+import { countSharedOutputs, resolveRpcCallerOutputDir } from './workspace/callerOutputs'
+import { resolveCallerRootBinding } from './workspace/callerRootBinding'
 import { ScopedWorkspaceProvider } from './workspace/scopedWorkspace'
 
 // Global state
@@ -166,6 +254,14 @@ setOutputDirHostAccessor(() => currentHost)
 let currentKeys: ApiKeys = {}
 let currentProvider: SingleTurnProvider | null = null
 let configStore: ConfigStore | null = null
+// The failover credential slots the installed `configStore` was opened with.
+// A Host event decides whether to rebuild by comparing its own slots with
+// these, never with `currentPolicy`: an earlier event that is still opening its
+// store has already refreshed `currentPolicy`, and that store is dropped when a
+// newer event commits first.
+let configStoreFallbackSlots: string[] = []
+setCodexPolicyBindingReader(() => configStore?.codexPolicyBinding() ?? null)
+setGrokPolicyBindingReader(() => configStore?.grokPolicyBinding() ?? null)
 // R5 — provider-fallback. `currentPolicy` is the normalized `spec.llmPolicy`
 // (null = no failover); `failoverEngine` holds the Host-wide sticky state
 // (cooldown + served pair) and is (re)built only when the policy changes.
@@ -182,9 +278,15 @@ let contextMapperPollTimer: ReturnType<typeof setInterval> | null = null
 // events (the LlmHookWatcher is the primary, immediate path). Host edits also
 // apply immediately via onHostChange.
 let guardrailResolveTimer: ReturnType<typeof setInterval> | null = null
+const hostEventGate = createHostEventGate()
 const GUARDRAIL_RESOLVE_INTERVAL_MS = 300_000
 let contextMapperPollRunner: { trigger(): void; stop(): void } | null = null
 let mcpStatusHeartbeat: McpStatusHeartbeat | null = null
+// Sibling cadence to the status heartbeat: evicts idle oauth grantScope='user'
+// partitions (LRU + TTL, mini-spec §6). McpStatusHeartbeat owns one bounded probe
+// round and exposes no pre-tick hook, so eviction runs on its own timer rather
+// than being folded into a probe round.
+let mcpPartitionEvictionTimer: ReturnType<typeof setInterval> | null = null
 let lastServerState: Map<string, string> = new Map()
 let rpcServer: RPCServer | null = null
 let mcpManager: McpManager | null = null
@@ -192,6 +294,13 @@ let contextMapperClient: ContextMapperClient | null = null
 let mcpAuthorityLastSuccessAt = 0
 let activityHub: HostActivityHub | null = null
 let workspaceProvider: ScopedWorkspaceProvider | null = null
+let gfsWorkspaceProvider: ScopedWorkspaceProvider | null = null
+let gfsDownloadStore: GfsDownloadStore | null = null
+let gfsRuntimeStop: (() => Promise<void>) | null = null
+let channelAttachmentStore: ChannelAttachmentStore | null = null
+const inFlightChannelAttachmentIngests = new ChannelAttachmentIngestTracker()
+let channelAttachmentSweepTimer: ReturnType<typeof setInterval> | null = null
+const CHANNEL_ATTACHMENT_SWEEP_INTERVAL_MS = 15 * 60 * 1000
 let spilloverStorage: SpilloverStorage | null = null
 let conversationStoreHandle: ConversationStoreHandle | null = null
 let promptCache: PromptCache | null = null
@@ -204,15 +313,32 @@ let agent: AgentStateMachine | null = null
 let cronScheduler: CronScheduler | null = null
 let sessionProcessor: SessionProcessor | null = null
 let isShuttingDown = false
+/** Bound on the reporter flush that precedes a persist-failure exit 1. */
+const PERSIST_FAILURE_FLUSH_TIMEOUT_MS = 5_000
 let mcpInitializationGeneration = 0
 // Stage 3 (stateless-agents) — heartbeat emitter + DRAINING fence holder.
 let statelessHeartbeat: StatelessHeartbeat | null = null
+// Publishes this host's rpc sessions to the cross-agent catalog. Null in
+// memory mode and without runtime credentials (dev mode without HCC).
+let sessionCatalogPublisher: SessionCatalogPublisher | null = null
+// Runs the catalog rebuilds control-api hands out for this host. Same
+// prerequisites as the publisher.
+let sessionCatalogRebuilder: SessionCatalogRebuilder | null = null
 
 // Shared mcp-host → control-api auth credential. Built once at startup
 // from MCP_HOST_RUNTIME_* env (HCC- or WRC-injected) and passed to every
 // consumer (UsageReporter, WorkflowService) so refresh-on-401 propagates.
 // Null when env is absent (dev mode without HCC/WRC).
 let runtimeAuth: McpHostRuntimeAuth | null = null
+let stopPr2ReadinessReporter: (() => void) | null = null
+setCodexPlatformJwtReader(() =>
+  (runtimeAuth?.accessToken || config.mcpHostRuntimeAccessToken || '').trim()
+)
+setCodexPlatformJwtRefresh(async () => {
+  if (!runtimeAuth) runtimeAuth = createMcpHostRuntimeAuth()
+  if (!runtimeAuth) return
+  await refreshWithRecovery(runtimeAuth)
+})
 let pluginWorkloadSdkServer: PluginWorkloadSdkServer | null = null
 let pluginWorkloadSdkBootstrapServer: PluginWorkloadSdkBootstrapServer | null = null
 let usageReporter: UsageReporter | null = null
@@ -227,9 +353,10 @@ let governedRunReporter: GovernedRunReporter | null = null
 // "unknown" by validateApprovalConfig if an operator overrides them here. v1
 // scope (http_request and the other always-on tools) is unaffected. Widen this
 // snapshot if/when overrides are extended past the always-registered set.
-const knownNativeToolNames: Set<string> = new Set(
-  new NativeToolRegistry(config.nativeTool, '').listDefinitions().map(d => d.name)
-)
+// git_read: one synchronous git probe at startup (at most 3 s), memoised, so
+// the tool list never changes between tasks.
+config.nativeTool.gitRead = probeGitRead()
+const knownNativeToolNames: Set<string> = knownNativeToolNamesFor(config.nativeTool)
 
 /**
  * Stores final responses or intermediate approval notifications for tasks
@@ -285,6 +412,7 @@ function publishActivity(input: {
     title: input.title,
     severity: input.severity || 'info',
     meta: input.meta,
+    authorityV2: input.task?.sourceMessage?.authorityV2,
   })
 }
 
@@ -332,53 +460,23 @@ function sanitizeAttachments(raw: Attachment[] | undefined): Attachment[] | unde
       isAllowedWorkflowFileAttachment(attachment) ||
       (config.enableResponseAttachments && isInternalGeneratedArtifactAttachment(attachment))
     if (!supportedImage && !supportedFile) {
-      console.warn(`[Main] Dropping unsupported attachment type: ${attachment.mimeType}`)
+      logger.warn({ mimeType: attachment.mimeType }, '[Main] Dropping unsupported attachment type:')
       continue
     }
     if (attachment.encoding !== 'base64' || typeof attachment.dataBase64 !== 'string') {
-      console.warn('[Main] Dropping attachment with unsupported encoding')
+      logger.warn({}, '[Main] Dropping attachment with unsupported encoding')
       continue
     }
 
     const decodedBytes = approxDecodedBytes(attachment.dataBase64)
     if (decodedBytes > config.attachmentMaxBytes) {
-      console.warn(
-        `[Main] Dropping oversized attachment (${decodedBytes} bytes > ${config.attachmentMaxBytes})`
+      logger.warn(
+        { decodedBytes: decodedBytes, attachmentMaxBytes: config.attachmentMaxBytes },
+        '[Main] Dropping oversized attachment ( bytes > )'
       )
       continue
     }
 
-    sanitized.push(attachment)
-  }
-
-  return sanitized.length > 0 ? sanitized : undefined
-}
-
-function sanitizeIncomingAttachments(raw: Attachment[] | undefined): Attachment[] | undefined {
-  if (!raw || raw.length === 0) {
-    return undefined
-  }
-
-  const sanitized: Attachment[] = []
-  for (const attachment of raw) {
-    if (sanitized.length >= config.attachmentMaxCount) {
-      break
-    }
-    const isSupportedImageMime =
-      attachment.mimeType === 'image/jpeg' || attachment.mimeType === 'image/png'
-    if (
-      attachment.kind !== 'image' ||
-      !isSupportedImageMime ||
-      attachment.encoding !== 'base64' ||
-      typeof attachment.dataBase64 !== 'string' ||
-      !attachment.dataBase64.trim()
-    ) {
-      continue
-    }
-    const decodedBytes = approxDecodedBytes(attachment.dataBase64)
-    if (decodedBytes > config.attachmentMaxBytes) {
-      continue
-    }
     sanitized.push(attachment)
   }
 
@@ -398,12 +496,26 @@ function apiKeysFromConfigStore(store: ConfigStore): ApiKeys {
   return { [llm.provider]: llm.credentials }
 }
 
+/**
+ * The non-secret provider env for `provider` (AWS_REGION, Vertex project/
+ * location, Azure endpoint/api-version), resolved from the live ConfigStore —
+ * per-Host `host-<ref>-env` / `-env-secret` first, then process.env. Restricted
+ * to the provider's declared non-secret names and kept in-process (never
+ * written to process.env, so it cannot reach a tool subprocess). Undefined
+ * without a ConfigStore (dev mode) → drivers read process.env.
+ */
+function hostProviderEnv(provider: string | undefined): ProviderEnvLookup | undefined {
+  const store = configStore
+  if (!store || !provider || !isLlmProvider(provider)) return undefined
+  return providerEnvLookup(provider, name => store.get(name))
+}
+
 // ─── R5 — provider fallback ────────────────────────────────────────────────
 
 /** Structured WARN on every failover switch (no secrets). */
 function warnOnFailoverSwitch(event: FailoverSwitchEvent): void {
-  console.warn(
-    JSON.stringify({
+  logger.warn(
+    {
       level: 'warn',
       event: 'llm_fallback_switch',
       fromProvider: event.from.provider,
@@ -411,7 +523,8 @@ function warnOnFailoverSwitch(event: FailoverSwitchEvent): void {
       toProvider: event.to.provider,
       toModel: event.to.model,
       reason: event.reason,
-    })
+    },
+    'Host runtime event'
   )
 }
 
@@ -493,7 +606,8 @@ function buildFallbackProvider(entry: FallbackEntry): SingleTurnProvider | null 
   if (!creds) return null
   return createLLMProvider(
     { [entry.provider]: creds },
-    { provider: entry.provider as LlmProvider, name: entry.model }
+    { provider: entry.provider as LlmProvider, name: entry.model },
+    { env: hostProviderEnv(entry.provider) }
   )
 }
 
@@ -511,9 +625,16 @@ function currentFailoverSupport(): {
   engine: FailoverEngine
   policy: LlmPolicy
   buildProvider: (entry: FallbackEntry) => SingleTurnProvider | null
+  contextWindowForPair: (provider: string, model: string) => number | undefined
 } | null {
   if (!failoverEngine || !currentPolicy) return null
-  return { engine: failoverEngine, policy: currentPolicy, buildProvider: buildFallbackProvider }
+  return {
+    engine: failoverEngine,
+    policy: currentPolicy,
+    buildProvider: buildFallbackProvider,
+    contextWindowForPair: (provider, model) =>
+      contextWindowForModel(allowlistView(), provider, model),
+  }
 }
 
 /**
@@ -527,6 +648,18 @@ const UNAVAILABLE_ALLOWLIST: AllowlistView = {
 }
 function allowlistView(): AllowlistView {
   return configStore ?? UNAVAILABLE_ALLOWLIST
+}
+
+// Read the live global catalog for physical attempts. The selectable subset
+// remains enforced at selection admission, not expanded into a failover policy.
+const resolveImageInput: ImageInputResolver = (provider, model) => {
+  const view = allowlistView()
+  const entry = view
+    .allowedModels()
+    .get(provider)
+    ?.find(candidate => candidate.model === model)
+  if (!entry) return undefined
+  return { capability: entry.imageInput }
 }
 
 /**
@@ -550,6 +683,53 @@ function hostAllowlistView(): AllowlistView {
   return hostSubsetAllowlistView(allowlistView(), currentHost?.spec.allowedModels)
 }
 
+let shellClassifierCache: {
+  fingerprint: string
+  model: string
+  caller: ShellClassifierCaller
+} | null = null
+
+/**
+ * Dedicated shell classifier for a Host whose model provider is OpenAI. The
+ * ConfigStore holds only the Host provider's credentials
+ * (`apiKeysFromConfigStore`), so any other provider has no OpenAI key here.
+ * Dev mode reads every provider's key from the env, so an OPENAI_API_KEY
+ * there is used whatever the Host model. The chat model is not the judge. No
+ * OpenAI key, or a provider that cannot be built, returns null and admission
+ * keeps the chat or failover pair. The credential is hashed only as a cache
+ * key and is never logged.
+ */
+function shellClassifierCaller(): ShellClassifierCaller | null {
+  const keys = configStore ? apiKeysFromConfigStore(configStore) : currentKeys
+  const credential = keys.openai?.['openai-api-key']
+  if (typeof credential !== 'string' || credential.length === 0) {
+    shellClassifierCache = null
+    return null
+  }
+  const model = configuredShellClassifierModel(currentHost?.spec.approval?.shellClassifierModel)
+  const fingerprint = createHash('sha256').update(credential).digest('hex')
+  if (shellClassifierCache?.fingerprint === fingerprint && shellClassifierCache.model === model) {
+    return shellClassifierCache.caller
+  }
+  const provider = createLLMProvider(
+    keys,
+    { provider: 'openai', name: model },
+    { env: hostProviderEnv('openai') }
+  )
+  if (!provider) {
+    // createLLMProvider already logged the construction failure.
+    shellClassifierCache = null
+    return null
+  }
+  const caller: ShellClassifierCaller = {
+    provider,
+    providerType: provider.getProviderType(),
+    modelName: model,
+  }
+  shellClassifierCache = { fingerprint, model, caller }
+  return caller
+}
+
 /**
  * R2.9(a) — build a provider instance for a specific model within the Host's
  * configured provider, reading the LIVE ConfigStore keys. Called per task by
@@ -561,7 +741,38 @@ function buildProviderForModel(model: string): SingleTurnProvider | null {
   const modelCfg = currentHost?.spec.model
   if (!modelCfg?.provider) return null
   const keys = configStore ? apiKeysFromConfigStore(configStore) : currentKeys
-  return createLLMProvider(keys, { provider: modelCfg.provider, name: model })
+  return createLLMProvider(
+    keys,
+    { provider: modelCfg.provider, name: model },
+    { env: hostProviderEnv(modelCfg.provider) }
+  )
+}
+
+/**
+ * The `(provider, model)` pair a task for these selections runs with, without
+ * building a provider. The task model resolver and the session read both use
+ * it, so a session view reports the pair admission judges.
+ *
+ * R5.10 — boot fallback: the primary is inconstructible, so the boot fallback
+ * pair serves (cross-provider → ignore the session selection, R5.4). Otherwise
+ * the session's model on the Host provider, resolved against the global
+ * allowlist view like every task.
+ */
+function taskModelPair(
+  selections: Record<string, string> | undefined
+): { provider: string; model: string } | null {
+  const modelCfg = currentHost?.spec.model
+  if (!modelCfg?.provider || !modelCfg.name) return null
+  if (bootFallbackEntry && currentProvider) {
+    return { provider: bootFallbackEntry.provider, model: bootFallbackEntry.model }
+  }
+  const { model } = resolveSessionModel(
+    allowlistView(),
+    modelCfg.provider,
+    modelCfg.name,
+    selections
+  )
+  return { provider: modelCfg.provider, model }
 }
 
 /**
@@ -574,24 +785,15 @@ function resolveTaskModel(
   selections: Record<string, string> | undefined
 ): ResolvedTaskModel | null {
   const modelCfg = currentHost?.spec.model
-  if (!modelCfg?.provider || !modelCfg.name) return null
-  const view = allowlistView()
-  // R5.10 — boot fallback: the primary is inconstructible, so serve the boot
-  // fallback pair (cross-provider → ignore the session selection, R5.4). The
-  // runtime failover engine (currentFailoverSupport) still advances from here.
+  const pair = taskModelPair(selections)
+  if (!modelCfg || !pair) return null
+  const { model } = pair
+  const contextWindowTokens = contextWindowForModel(allowlistView(), pair.provider, model)
+  // R5.10 — the boot fallback pair serves on the boot provider. The runtime
+  // failover engine (currentFailoverSupport) still advances from here.
   if (bootFallbackEntry && currentProvider) {
-    return {
-      provider: currentProvider,
-      model: bootFallbackEntry.model,
-      contextWindowTokens: contextWindowForModel(
-        view,
-        bootFallbackEntry.provider,
-        bootFallbackEntry.model
-      ),
-    }
+    return { provider: currentProvider, model, contextWindowTokens }
   }
-  const { model } = resolveSessionModel(view, modelCfg.provider, modelCfg.name, selections)
-  const contextWindowTokens = contextWindowForModel(view, modelCfg.provider, model)
   // Hot-path short-circuit (review nit): when the resolution lands on the Host
   // default, reuse the process provider instead of constructing a fresh
   // instance per task. Rotation-safe: onChange rebuilds currentProvider too.
@@ -603,48 +805,79 @@ function resolveTaskModel(
   return { provider, model, contextWindowTokens }
 }
 
+interface OpenedConfigStore {
+  store: ConfigStore
+  /** The failover credential slots this store loads. */
+  fallbackSlots: string[]
+}
+
 /**
  * (Re)create the ConfigStore for the current Host. Used at boot and on
  * Host CRD changes that flip `spec.secretRef` (which would also have
  * triggered a Deployment rollout in HCC, but we re-create here anyway
  * so a soft secretRef change without HCC also picks up correctly).
  */
-async function ensureConfigStore(host: HostCRD): Promise<ConfigStore> {
+async function openConfigStore(host: HostCRD): Promise<OpenedConfigStore> {
   const provider = host.spec.model?.provider ?? null
-  if (configStore) {
-    configStore.stop()
-    configStore = null
-  }
+  const fallbackSlots = fallbackCredentialSlotsFor(currentPolicy)
   const store = new ConfigStore({
     namespace: config.namespace,
     hostRef: host.name,
-    llmSecretRef: host.spec.secretRef,
+    llmSecretRef: host.spec.secretRef ?? null,
     provider,
+    connectionRef: host.spec.model?.connectionRef ?? null,
     allowlistConfigMapName: config.llmAllowlistConfigMapName,
     // R5 — load the failover policy's referenced credential slots from the same
     // LLM Secret (kept out of the effective env; read via fallbackSlotValue).
-    fallbackCredentialSlots: fallbackCredentialSlotsFor(currentPolicy),
+    fallbackCredentialSlots: fallbackSlots,
   })
   await store.start()
+  return { store, fallbackSlots }
+}
+
+function installConfigStore(opened: OpenedConfigStore, host: HostCRD): void {
+  const { store } = opened
+  if (configStore && configStore !== store) configStore.stop()
   configStore = store
+  configStoreFallbackSlots = opened.fallbackSlots
+  currentKeys = apiKeysFromConfigStore(store)
+  const provider = host.spec.model?.provider ?? null
 
   // R3.7 — non-disruptive signal: warn (+ metric) if this Host's configured
   // model is not in the operator allowlist. No enforcement here; the hard gate
   // lives in control-api/WRC. Re-checked on every allowlist reload below.
   signalHostModelAllowlist(store, host.spec.model)
 
+  // Host → Environment edits (host-<ref>-env CM / -env-secret) fire only
+  // `envChanged`. Rebuild the provider when one of ITS declared non-secret env
+  // values (AWS_REGION, VERTEX_*, AZURE_OPENAI_*) actually changed; unrelated
+  // env edits keep the live provider. The store is rebuilt on a provider change,
+  // so the detector is per (store, provider).
+  const providerEnvChanged =
+    provider && isLlmProvider(provider)
+      ? createProviderEnvChangeDetector(provider, name => store.get(name))
+      : () => false
+
   // Hot reload: rebuild the LLM provider on key rotation. The agent receives
   // a swapped provider via setLLMProvider; in-flight requests finish on the
   // old client (already dispatched), the next task uses the new one.
-  store.onChange(({ llmKeyChanged, allowlistChanged }) => {
+  store.onChange(({ llmKeyChanged, envChanged, allowlistChanged }) => {
     // R3.7 — re-evaluate the Host model against the freshly-loaded allowlist.
     if (allowlistChanged && currentHost) signalHostModelAllowlist(store, currentHost.spec.model)
-    if (!llmKeyChanged || !currentHost) return
+    // Always consult the detector on envChanged so its baseline tracks the
+    // latest values even when a key rotation triggers the rebuild instead.
+    const providerConfigChanged = envChanged && providerEnvChanged()
+    if ((!llmKeyChanged && !providerConfigChanged) || !currentHost) return
     const keys = apiKeysFromConfigStore(store)
     currentKeys = keys
-    const next = createLLMProvider(keys, currentHost.spec.model)
+    const next = createLLMProvider(keys, currentHost.spec.model, {
+      env: hostProviderEnv(currentHost.spec.model?.provider),
+    })
     if (!next) {
-      console.error('[Main] LLM provider rebuild failed after key rotation — Host may be degraded')
+      logger.error(
+        {},
+        '[Main] LLM provider rebuild failed after LLM config change — Host may be degraded'
+      )
       return
     }
     currentProvider = next
@@ -657,13 +890,20 @@ async function ensureConfigStore(host: HostCRD): Promise<ConfigStore> {
     failoverEngine?.clearCooldown()
     if (agent) {
       agent.setLLMProvider(next, currentHost.spec.model?.name)
-      console.log('[Main] LLM provider rebuilt and re-attached to agent (key rotated)')
+      logger.info(
+        { llmKeyChanged, providerConfigChanged },
+        '[Main] LLM provider rebuilt and re-attached to agent (LLM config changed)'
+      )
     } else {
-      console.log('[Main] LLM provider rebuilt (agent not ready yet, will use on init)')
+      logger.info({}, '[Main] LLM provider rebuilt (agent not ready yet, will use on init)')
     }
   })
+}
 
-  return store
+async function ensureConfigStore(host: HostCRD): Promise<ConfigStore> {
+  const opened = await openConfigStore(host)
+  installConfigStore(opened, host)
+  return opened.store
 }
 
 /**
@@ -682,14 +922,15 @@ async function initializeProvider(
   keys: ApiKeys,
   opts?: { llmConfigChanged?: boolean }
 ): Promise<void> {
-  currentHost = host
   currentKeys = keys
 
-  console.log(`[Main] Initializing provider for host: ${host.spec.host}`)
-  console.log(`[Main] Model config:`, host.spec.model)
-  console.log(`[Main] Context ref: ${host.spec.contextRef}`)
+  logger.info({ host: host.spec.host }, '[Main] Initializing provider for host:')
+  logger.info({ model: host.spec.model }, '[Main] Model config:')
+  logger.info({ contextRef: host.spec.contextRef }, '[Main] Context ref:')
 
-  currentProvider = createLLMProvider(keys, host.spec.model)
+  currentProvider = createLLMProvider(keys, host.spec.model, {
+    env: hostProviderEnv(host.spec.model?.provider),
+  })
   bootFallbackEntry = null
 
   // R5.10 — boot with fallback (Q8 ratified): if the PRIMARY is inconstructible
@@ -714,25 +955,29 @@ async function initializeProvider(
         to: `${entry.provider}/${entry.model}`,
         reason: 'boot',
       })
-      console.warn(
-        JSON.stringify({
+      logger.warn(
+        {
           level: 'warn',
           event: 'llm_fallback_boot',
           fromProvider: host.spec.model?.provider ?? null,
           fromModel: host.spec.model?.name ?? null,
           toProvider: entry.provider,
           toModel: entry.model,
-        })
+        },
+        'Host runtime event'
       )
       break
     }
   }
 
   if (currentProvider) {
-    console.log(
-      bootFallbackEntry
-        ? '[Main] LLM primary inconstructible — serving via boot fallback'
-        : '[Main] LLM provider initialized successfully'
+    logger.info(
+      {
+        detail: bootFallbackEntry
+          ? '[Main] LLM primary inconstructible — serving via boot fallback'
+          : '[Main] LLM provider initialized successfully',
+      },
+      'Host runtime status'
     )
 
     // R5.10 — the primary's credentials just changed (secretRef/provider) and it
@@ -754,19 +999,27 @@ async function initializeProvider(
       agent.setLLMProvider(currentProvider, effectiveModel)
     }
   } else {
-    console.error('[Main] Failed to initialize LLM provider')
+    logger.error({}, '[Main] Failed to initialize LLM provider')
   }
+}
 
-  // Phase 6: Propagate approval config to agent
-  if (agent) {
-    const effectiveApprovalCfg = host.spec.approval || config.approvalConfig
-    agent.setApprovalConfig(effectiveApprovalCfg)
-    validateApprovalConfig(
-      effectiveApprovalCfg,
-      knownNativeToolNames,
-      config.nativeTool.httpAllowlist
-    )
-  }
+/**
+ * Publish this host's approval policy and sub-agents switch (see
+ * publishHostPolicies). Effective tools stay
+ * `spec.approval || CLERUM_APPROVAL_CONFIG`. The ceiling and the channel switch
+ * read `spec.approval` alone, except dev mode, which passes the env config. The
+ * approver policy in the channel cap reads the effective policy.
+ * Runs before credential reconciliation so a later event cannot be overwritten
+ * by an older completion.
+ */
+function publishApproval(host: HostCRD): void {
+  if (!agent) return
+  publishHostPolicies(agent, host, {
+    approvalConfig: config.approvalConfig,
+    devMode: config.devMode,
+    knownNativeToolNames,
+    httpAllowlist: config.nativeTool.httpAllowlist,
+  })
 }
 
 const mcpFleetCoordinator = new AuthoritativeMcpFleetCoordinator(
@@ -791,8 +1044,107 @@ export async function admitDevelopmentMcpServers(
     try {
       await manager.addServer(server)
     } catch (error) {
-      console.error(`[Main] Dev MCP server admission failed; continuing: ${server.name}`, error)
+      logger.error(
+        { name: server.name, err: error },
+        '[Main] Dev MCP server admission failed; continuing:'
+      )
     }
+  }
+}
+
+/**
+ * Idle timeout (ms) for oauth grantScope='user' partitions. Bounds revocation
+ * latency for a revoked grant (mini-spec §6): an idle per-user connection is
+ * evicted after this window; a live one keeps its short-lived access token.
+ */
+const OAUTH_USER_PARTITION_IDLE_MS = 15 * 60 * 1000
+/** Hard cap on live oauth-user partitions per manager (LRU eviction beyond it). */
+const OAUTH_USER_PARTITION_MAX = 500
+
+/**
+ * Build the per-connection token-provider factory used by the McpManager for
+ * oauth servers. Static servers do NOT use this (the manager builds their static
+ * provider from the revision-locked getAuthToken route). The sabor is read from
+ * the HCC v2 inventory field `server.authKind` (mini-spec §3.2) — never from
+ * `auth.type`/`oauth.grantScope`, which the v2 contract no longer emits:
+ *
+ *  - authKind='oauth-user', principal=userId  → broker (server, {userId})
+ *  - authKind='oauth-user', principal=SHARED   → token-less representative
+ *  - authKind='oauth-context', principal=any    → broker (server, {}); control-api
+ *    resolves the shared grant from the authenticated Host's context (its
+ *    `spec.contextRef`, bound server-side), so mcp-host transports NO context
+ *    identity (invariant I1).
+ *  - anything else (static/none/absent)         → token-less; manager owns static.
+ *
+ * The broker is reached via the workflow-approval gateway (decision #6/B): a
+ * POST-only L7 allowlisted location, NOT a new direct egress to control-api.
+ */
+function createMcpTokenProviderFactory(): McpTokenProviderFactory {
+  return (server: McpServerInfo, principal: McpPrincipal): McpTokenProvider => {
+    if (server.authKind === 'oauth-context') {
+      // Shared identity — one broker grant per (server, context). control-api
+      // takes the context from the authenticated Host's binding (authoritative),
+      // so mcp-host omits the contextId entirely.
+      return createBrokerTokenProvider(server, {}, brokerTokenProviderDeps())
+    }
+    if (server.authKind === 'oauth-user') {
+      if (principal.kind === 'user') {
+        return createBrokerTokenProvider(
+          server,
+          { userId: principal.userId },
+          brokerTokenProviderDeps()
+        )
+      }
+      // SHARED principal on a per-user oauth server = catalog representative.
+      return staticTokenProvider(undefined)
+    }
+    // static / none / absent authKind: static providers are built by the manager.
+    return staticTokenProvider(undefined)
+  }
+}
+
+/**
+ * Broker deps shared by every per-connection token provider: reads the gateway
+ * URL and mcp-host control JWT at call time (so token rotation is picked up).
+ * See mcp/brokerTokenProvider.ts for the fail-closed contract.
+ *
+ * The control JWT has a ~10 min TTL and is rotated in-pod by the workflow-auth
+ * self-refresh, which persists the rotated value to the runtime state file. The
+ * config value (env / mounted Secret file) is only the boot seed and is NOT
+ * rotated at that cadence, so reading it alone yields a 401 from the broker once
+ * the first token expires. Read the live persisted source on every call, exactly
+ * like core/tools/workflowTokenProvider.ts does for the workflow broker tools;
+ * loadPersistedWorkflowControlToken falls back to the config seed when the state
+ * file does not exist yet (early boot, dev mode) or fails its runtime-binding /
+ * freshness checks. An empty result normalizes to undefined so the broker keeps
+ * failing closed instead of sending `Bearer `.
+ */
+export function brokerTokenProviderDeps(): BrokerTokenProviderDeps {
+  return {
+    gatewayUrl: () => config.mcpHostGatewayUrl,
+    controlToken: () => {
+      // No seed at all => fail closed. Calling loadPersistedWorkflowControlToken
+      // with '' reaches its "no fallback binding to compare against" branch,
+      // where ANY persisted token with well-formed binding claims is accepted
+      // without being cross-checked against the pod's mounted identity. The seed
+      // is what makes that cross-check possible, so without it there is nothing
+      // to validate the state file against and the broker must send nothing.
+      const seed = workflowControlTokenFromConfig()?.trim()
+      if (!seed) return undefined
+      return loadPersistedWorkflowControlToken(seed) || undefined
+    },
+    // Reactive recovery on a control-api 401, same as every sibling consumer
+    // (setupUsageReporting wires `refreshOnUnauthorized: () => refreshWithRecovery(auth)`
+    // into UsageReporter / GovernedRunReporter / ApprovalPromptHistoryClient).
+    // Reading `runtimeAuth` at call time — not capturing it — matters: the broker
+    // factory is built during MCP init, which can run before setupUsageReporting
+    // assigns it. Without the shared auth there is nothing to refresh, and the
+    // broker keeps its previous behaviour of throwing on 401.
+    refreshControlToken: async () => {
+      const auth = runtimeAuth
+      if (!auth) return
+      await refreshWithRecovery(auth)
+    },
   }
 }
 
@@ -883,15 +1235,16 @@ function revokeMcpAuthority(reason: string, restartPolling: boolean): void {
       mcpAuthorityLastSuccessAt = 0
     },
     coordinator: mcpFleetCoordinator,
-    onCleanupFailure: () => console.error(`[Main] MCP authority cleanup failed (reason=${reason})`),
-    onRevoked: () => console.warn(`[Main] MCP authority revoked (reason=${reason})`),
+    onCleanupFailure: () =>
+      logger.error({ reason: reason }, '[Main] MCP authority cleanup failed (reason=)'),
+    onRevoked: () => logger.warn({ reason: reason }, '[Main] MCP authority revoked (reason=)'),
     shouldRestartPolling: () => !isShuttingDown && !config.devMode,
     startPolling: startContextMapperPolling,
   })
 }
 
 async function initializeMcpServers(): Promise<void> {
-  console.log('[Main] Initializing authenticated MCP server inventory')
+  logger.info({}, '[Main] Initializing authenticated MCP server inventory')
   const initializationGeneration = ++mcpInitializationGeneration
   const isInitializationCurrent = (): boolean =>
     !isShuttingDown && mcpInitializationGeneration === initializationGeneration
@@ -901,7 +1254,18 @@ async function initializeMcpServers(): Promise<void> {
     await replaceAuthoritativeMcpFleet({
       servers,
       previousManager,
-      createManager: () => new McpManager(config.mcpProxyEnabled ? config.mcpProxyUrl : undefined),
+      createManager: () =>
+        new McpManager(
+          config.mcpProxyEnabled ? config.mcpProxyUrl : undefined,
+          undefined,
+          createMcpTokenProviderFactory(),
+          {
+            grantExistence: (queries, { timeoutMs }) =>
+              checkGrantExistence({ ...brokerTokenProviderDeps(), timeoutMs }, queries),
+            userPartitionMax: OAUTH_USER_PARTITION_MAX,
+            catalogBootstrap: config.mcpCatalogBootstrap,
+          }
+        ),
       getAuthToken: async (serverName, expectedRevision) => {
         return ensureAuthenticatedContextMapperClient().getAuthToken(serverName, expectedRevision)
       },
@@ -938,15 +1302,18 @@ async function initializeMcpServers(): Promise<void> {
     throw new Error('MCP manager was not installed after authoritative discovery')
   }
   const connectedServers = mcpManager.getConnectedServers()
-  console.log(
-    config.devMode
-      ? `[Main] Connected to ${connectedServers.length} MCP server(s)`
-      : `[Main] Published the initial MCP fleet manager with ${connectedServers.length} currently connected server(s); background reconciliation may still be in progress`
+  logger.info(
+    {
+      detail: config.devMode
+        ? `[Main] Connected to ${connectedServers.length} MCP server(s)`
+        : `[Main] Published the initial MCP fleet manager with ${connectedServers.length} currently connected server(s); background reconciliation may still be in progress`,
+    },
+    'Host runtime status'
   )
 
   if (connectedServers.length > 0) {
     const tools = mcpManager.getAllTools()
-    console.log(`[Main] Total tools available: ${tools.length}`)
+    logger.info({ length: tools.length }, '[Main] Total tools available:')
   }
 
   // Update agent with MCP manager
@@ -956,55 +1323,135 @@ async function initializeMcpServers(): Promise<void> {
 }
 
 /**
- * Poll context-mapper for McpServer changes.
+ * The body of one context-mapper poll, with the module state it reads passed
+ * in, so tests run the real order of checks (#1491): a cold start retries the
+ * authoritative initialization; otherwise the snapshot is fetched, published
+ * only into the manager that was current when the poll started, and success
+ * is recorded only while that manager is still current. Any failure goes to
+ * `onFailure`.
  */
-async function pollContextMapper(): Promise<void> {
-  if (!contextMapperClient) return
-
+export async function runContextMapperPoll<M>(deps: {
+  getManager: () => M | null
+  isShuttingDown: () => boolean
+  initialize: () => Promise<void>
+  pollServers: () => Promise<{ servers: McpServerInfo[] }>
+  reconcile: (servers: McpServerInfo[], manager: M) => Promise<void>
+  recordSuccess: () => void
+  onFailure: (error: unknown) => void
+}): Promise<void> {
   try {
     // Cold-start discovery failures intentionally leave the manager unset.
     // Retry the authoritative initialization instead of declaring an empty
     // fleet or permanently no-oping every reconciliation tick.
-    if (!mcpManager) {
-      await initializeMcpServers()
+    const manager = deps.getManager()
+    if (!manager) {
+      await deps.initialize()
       return
     }
 
-    const manager = mcpManager
     await pollAuthoritativeMcpSnapshotIfCurrent({
-      poll: () => contextMapperClient!.pollServers(),
+      poll: deps.pollServers,
       // A delayed fetch may resolve after shutdown or after a manager swap.
       // Never publish that stale snapshot into a closed/retired manager.
-      isCurrent: () => !isShuttingDown && mcpManager === manager,
-      reconcile: servers =>
+      isCurrent: () => !deps.isShuttingDown() && deps.getManager() === manager,
+      reconcile: servers => deps.reconcile(servers, manager),
+    })
+    if (!deps.isShuttingDown() && deps.getManager() === manager) {
+      deps.recordSuccess()
+    }
+  } catch (error) {
+    deps.onFailure(error)
+  }
+}
+
+type ContextMapperPollManager = Parameters<typeof reconcileAuthoritativeMcpSnapshot>[0]['manager']
+
+/**
+ * The module state one context-mapper poll reads and writes. This module
+ * binds the poll to its live state when it loads; a test passes its own, so
+ * the adapter below is the code both run.
+ */
+export type ContextMapperPollState<M extends ContextMapperPollManager> = {
+  getClient: () => Pick<ContextMapperClient, 'pollServers' | 'getAuthToken'> | null
+  getManager: () => M | null
+  isShuttingDown: () => boolean
+  initialize: () => Promise<void>
+  getServerState: () => Map<string, string>
+  coordinator: AuthoritativeMcpFleetCoordinator
+  recordSuccess: () => void
+  lastSuccessAt: () => number
+  revoke: (reason: string, restartPolling: boolean) => void
+}
+
+/**
+ * Bind the poll body (runContextMapperPoll) to the state of one process:
+ * which client is polled, which manager and server state the snapshot is
+ * reconciled into, what records a success, and what a failure revokes.
+ */
+export function createContextMapperPoll<M extends ContextMapperPollManager>(
+  state: ContextMapperPollState<M>
+): () => Promise<void> {
+  return async () => {
+    if (!state.getClient()) return
+
+    await runContextMapperPoll<M>({
+      getManager: () => state.getManager(),
+      isShuttingDown: () => state.isShuttingDown(),
+      initialize: () => state.initialize(),
+      pollServers: () => state.getClient()!.pollServers(),
+      reconcile: (servers, manager) =>
         reconcileAuthoritativeMcpSnapshot({
           servers,
           manager,
-          serverState: lastServerState,
+          serverState: state.getServerState(),
           getAuthToken: (serverName, expectedRevision) =>
-            contextMapperClient!.getAuthToken(serverName, expectedRevision),
-          coordinator: mcpFleetCoordinator,
+            state.getClient()!.getAuthToken(serverName, expectedRevision),
+          coordinator: state.coordinator,
         }),
+      recordSuccess: () => state.recordSuccess(),
+      onFailure: error =>
+        handleMcpAuthorityPollFailure(
+          error,
+          createMcpAuthorityPollFailureOptions({
+            getManager: () => state.getManager(),
+            lastSuccessAt: () => state.lastSuccessAt(),
+            revoke: (reason, restartPolling) => state.revoke(reason, restartPolling),
+            onCallerAuthorizationRejected: () =>
+              logger.warn({}, '[Main] HCC poll rejected caller authority'),
+            onInventoryAuthorityRevoked: () =>
+              logger.warn({}, '[Main] HCC inventory no longer resolves live Host authority'),
+            onUnavailable: () =>
+              logger.error({}, '[Main] HCC authority poll failed (reason=unavailable)'),
+          })
+        ),
     })
-    if (!isShuttingDown && mcpManager === manager) {
-      recordMcpAuthoritySuccess()
-    }
-  } catch (error) {
-    handleMcpAuthorityPollFailure(
-      error,
-      createMcpAuthorityPollFailureOptions({
-        getManager: () => mcpManager,
-        lastSuccessAt: () => mcpAuthorityLastSuccessAt,
-        revoke: revokeMcpAuthority,
-        onCallerAuthorizationRejected: () =>
-          console.warn('[Main] HCC poll rejected caller authority'),
-        onInventoryAuthorityRevoked: () =>
-          console.warn('[Main] HCC inventory no longer resolves live Host authority'),
-        onUnavailable: () => console.error('[Main] HCC authority poll failed (reason=unavailable)'),
-      })
-    )
   }
 }
+
+/**
+ * The live module state the context-mapper poll is bound to when this module
+ * loads. Documented limit (#1491): these bindings read module-private
+ * variables that no test can set, and their types accept null or an empty
+ * value, so neither the tests nor the type checker detect a binding to the
+ * wrong variable. Only recordSuccess, lastSuccessAt and revoke are checked
+ * through this object (main.contextMapperPollAdapter.test.ts, A7).
+ */
+export const contextMapperPollState: ContextMapperPollState<McpManager> = {
+  getClient: () => contextMapperClient,
+  getManager: () => mcpManager,
+  isShuttingDown: () => isShuttingDown,
+  initialize: () => initializeMcpServers(),
+  getServerState: () => lastServerState,
+  coordinator: mcpFleetCoordinator,
+  recordSuccess: () => recordMcpAuthoritySuccess(),
+  lastSuccessAt: () => mcpAuthorityLastSuccessAt,
+  revoke: (reason, restartPolling) => revokeMcpAuthority(reason, restartPolling),
+}
+
+/**
+ * Poll context-mapper for McpServer changes.
+ */
+const pollContextMapper = createContextMapperPoll(contextMapperPollState)
 
 /**
  * Serialize periodic polling while coalescing any number of overlapping ticks
@@ -1029,7 +1476,7 @@ export function createCoalescedPollRunner(poll: () => Promise<void>): {
     inFlight = true
     void poll()
       .catch(error => {
-        console.error('[Main] Context Mapper poll runner failed:', error)
+        logger.error({ err: error }, '[Main] Context Mapper poll runner failed:')
       })
       .finally(() => {
         inFlight = false
@@ -1058,8 +1505,9 @@ export function startContextMapperPolling(): void {
   // runner would leave the previous interval dispatching into the new runner.
   stopContextMapperPolling()
 
-  console.log(
-    `[Main] Starting context-mapper polling (interval: ${config.contextMapperPollInterval}ms)`
+  logger.info(
+    { contextMapperPollInterval: config.contextMapperPollInterval },
+    '[Main] Starting context-mapper polling (interval: ms)'
   )
 
   contextMapperPollRunner = createCoalescedPollRunner(() => pollContextMapper())
@@ -1078,12 +1526,61 @@ export function ensureContextMapperPolling(): void {
  */
 export function stopContextMapperPolling(): void {
   if (contextMapperPollTimer) {
-    console.log('[Main] Stopping context-mapper polling')
+    logger.info({}, '[Main] Stopping context-mapper polling')
     clearInterval(contextMapperPollTimer)
     contextMapperPollTimer = null
   }
   contextMapperPollRunner?.stop()
   contextMapperPollRunner = null
+}
+
+// Guards against a slow grant-existence batch overlapping the next tick: a
+// sweep in flight makes the following tick a no-op rather than stacking a
+// second concurrent batch (the tick cadence < the fetch timeout in the worst
+// case).
+let grantRevocationSweepInFlight = false
+
+/**
+ * Hot-revocation grant-sweep (mini-spec 13 §4.1/§4.2). On the eviction timer's
+ * cadence, ask control-api whether the manager's live OAuth partitions still
+ * have a grant, and evict the ones that no longer do. control-api is the sole
+ * authority (D4): mcp-host asks, never recomputes "connected".
+ *
+ * Fail-OPEN on any transient error (unconfigured gateway/token, 5xx/timeout/403,
+ * network): `checkGrantExistence` throws, we conserve EVERY partition, and the
+ * 15-min idle-evict remains the backstop. Only a definitive `exists:false`
+ * evicts. In-flight is respected inside `evictRevokedPartitions` exactly as in
+ * the idle sweep — a partition with a live tool call is skipped this tick and
+ * re-evaluated next tick, never queued for deferred eviction.
+ */
+async function runGrantRevocationSweep(manager: McpManager): Promise<void> {
+  if (grantRevocationSweepInFlight) return
+  const partitions = manager.listLiveOAuthPartitions()
+  if (partitions.length === 0) return
+  grantRevocationSweepInFlight = true
+  try {
+    const results = await checkGrantExistence(
+      brokerTokenProviderDeps(),
+      buildGrantExistenceQueries(partitions)
+    )
+    // A lifecycle swap (context change / revocation) may have replaced the
+    // manager while the batch was in flight; the successor sweeps its own
+    // partitions next tick. Never mutate a superseded manager.
+    if (mcpManager !== manager) return
+    const evicted = manager.evictRevokedPartitions(selectRevokedPartitionKeys(partitions, results))
+    if (evicted > 0) {
+      logger.info({ evicted: evicted }, '[Main] Grant-sweep evicted revoked oauth MCP partition(s)')
+    }
+  } catch (err: unknown) {
+    // Fail-OPEN: a control-api/gateway blip must not tear down live sessions.
+    // The thrown error never carries a token (see grantExistenceClient).
+    logger.warn(
+      { err: err },
+      '[Main] MCP grant-revocation sweep failed; conserving partitions (fail-open):'
+    )
+  } finally {
+    grantRevocationSweepInFlight = false
+  }
 }
 
 /**
@@ -1095,25 +1592,50 @@ function startMcpStatusHeartbeat(): void {
   if (mcpStatusHeartbeat) return
   const interval = config.mcpStatusHeartbeatInterval
   const timeoutMs = config.mcpStatusHeartbeatTimeoutMs
-  console.log(
-    `[Main] Starting MCP status heartbeat (interval: ${interval}ms, timeout: ${timeoutMs}ms)`
+  logger.info(
+    { interval: interval, timeoutMs: timeoutMs },
+    '[Main] Starting MCP status heartbeat (interval: ms, timeout: ms)'
   )
   mcpStatusHeartbeat = new McpStatusHeartbeat({
     intervalMs: interval,
     timeoutMs,
     getRefresher: () => mcpManager,
     onError: (err: unknown) => {
-      console.error('[Main] MCP status heartbeat failed:', err)
+      logger.error({ err: err }, '[Main] MCP status heartbeat failed:')
     },
   })
   mcpStatusHeartbeat.start()
+  // Evict idle oauth grantScope='user' partitions on the heartbeat's cadence.
+  // SHARED/static/representative partitions are exempt (manager.evictIdleUserPartitions).
+  mcpPartitionEvictionTimer = setInterval(() => {
+    if (!mcpManager) return
+    try {
+      const evicted = mcpManager.evictIdleUserPartitions(
+        OAUTH_USER_PARTITION_IDLE_MS,
+        OAUTH_USER_PARTITION_MAX
+      )
+      if (evicted > 0) {
+        logger.info({ evicted: evicted }, '[Main] Evicted idle oauth per-user MCP partition(s)')
+      }
+    } catch (err: unknown) {
+      logger.error({ err: err }, '[Main] MCP per-user partition eviction failed:')
+    }
+    // Then the hot-revocation grant-sweep (mini-spec 13): ask control-api whether
+    // the live OAuth partitions still have a grant and evict the revoked ones.
+    // Async + self-guarded; fails open on any error (see runGrantRevocationSweep).
+    void runGrantRevocationSweep(mcpManager)
+  }, interval)
 }
 
 function stopMcpStatusHeartbeat(): void {
   if (mcpStatusHeartbeat) {
-    console.log('[Main] Stopping MCP status heartbeat')
+    logger.info({}, '[Main] Stopping MCP status heartbeat')
     mcpStatusHeartbeat.stop()
     mcpStatusHeartbeat = null
+  }
+  if (mcpPartitionEvictionTimer) {
+    clearInterval(mcpPartitionEvictionTimer)
+    mcpPartitionEvictionTimer = null
   }
 }
 
@@ -1134,20 +1656,40 @@ async function applyResolvedGuardrails(): Promise<void> {
     getLlmHook,
     llmHooksNamespace: config.llmHooksNamespace,
   }).catch(err => {
-    console.error('[Main] Guardrail hook resolution failed; running without installed hooks:', err)
+    logger.error(
+      { err: err },
+      '[Main] Guardrail hook resolution failed; running without installed hooks:'
+    )
     return []
   })
   agent.setGuardrailsConfig(withResolvedHookDescriptors(hostGuardrails, resolved))
 }
 
-async function onHostChange(host: HostCRD): Promise<void> {
-  console.log(`[Main] Host configuration changed: ${host.name}`)
+/**
+ * Host watch handler. Exported so tests drive this handler, not a copy of it.
+ */
+export async function onHostChange(host: HostCRD): Promise<void> {
+  logger.info({ name: host.name }, '[Main] Host configuration changed:')
 
   const contextChanged =
     currentHost !== null && currentHost.spec.contextRef !== host.spec.contextRef
-  const providerChanged = currentHost?.spec.model?.provider !== host.spec.model?.provider
-  const secretRefChanged = currentHost?.spec.secretRef !== host.spec.secretRef
-  const modelChanged = currentHost?.spec.model?.name !== host.spec.model?.name
+  const { providerChanged, secretRefChanged, modelChanged, connectionRefChanged } =
+    hostPrimaryLlmBindingChanged(
+      currentHost
+        ? {
+            provider: currentHost.spec.model?.provider,
+            name: currentHost.spec.model?.name,
+            connectionRef: currentHost.spec.model?.connectionRef,
+            secretRef: currentHost.spec.secretRef,
+          }
+        : null,
+      {
+        provider: host.spec.model?.provider,
+        name: host.spec.model?.name,
+        connectionRef: host.spec.model?.connectionRef,
+        secretRef: host.spec.secretRef,
+      }
+    )
 
   if (contextChanged) {
     // The old Context's authority must disappear before any asynchronous Host
@@ -1161,64 +1703,90 @@ async function onHostChange(host: HostCRD): Promise<void> {
   }
 
   // R5 — refresh the failover policy BEFORE (re)building the ConfigStore so the
-  // fallback credential slots are loaded. A policy change that alters which
-  // Secret slots are needed forces a ConfigStore rebuild even if provider/
-  // secretRef are unchanged.
-  const prevFallbackSlots = fallbackCredentialSlotsFor(currentPolicy)
-  refreshFailoverPolicy(host)
-  const fallbackSlotsChanged =
-    JSON.stringify(prevFallbackSlots) !== JSON.stringify(fallbackCredentialSlotsFor(currentPolicy))
-  if (!configStore || providerChanged || secretRefChanged || fallbackSlotsChanged) {
-    console.log('[Main] Rebuilding ConfigStore (provider/secretRef/failover slots changed)')
-    await ensureConfigStore(host)
-  }
-  currentKeys = apiKeysFromConfigStore(configStore!)
-  // R5.10 — only a primary credential-surface change (secretRef/provider) may
-  // clear a sticky runtime cooldown; unrelated CR edits must not (see
-  // initializeProvider). A `secretRefChanged` rebuilds the ConfigStore fresh, so
-  // the store.onChange clearCooldown path never fires for it — this covers it.
-  await initializeProvider(host, currentKeys, {
-    llmConfigChanged: secretRefChanged || providerChanged,
-  })
-
-  // PMC-2 — the cached `stable` tier embeds the model+provider runtime line
-  // (see DefaultPromptBuilder). A model/provider/secretRef swap must invalidate
-  // the prompt cache REGARDLESS of personalization, otherwise the next turn
-  // keeps serving the OLD model:/provider: line until eviction (generation is
-  // correct — it uses the live provider — but the system prompt mislabels the
-  // model). This is deliberately OUTSIDE the personalization branch below.
-  if (providerChanged || secretRefChanged || modelChanged) {
-    promptCache?.invalidateAll('model_change')
-  }
-
-  // Reconcile admin-managed identity files. This is intentionally keyed off the
-  // Host watch so CRD edits propagate without a pod restart.
-  if (workspaceProvider && host.spec.personalization?.enabled) {
-    try {
-      await workspaceProvider.collectiveWorkspace.applyAdminIdentityFiles(host.spec.personalization)
-      // T2.2 §5.7 — identity files just got rewritten; drop every cached
-      // `parts` so the next turn rebuilds the `stable` tier from the new
-      // identity content. The cache is constructed during initializeAgent()
-      // so by the time onHostChange runs at runtime it is non-null; the `?.`
-      // is defensive for early-boot reconcile paths.
-      promptCache?.invalidateAll('identity_reconciled')
-      console.log('[Main] Identity files reconciled from CRD')
-    } catch (err) {
-      console.error('[Main] Failed to apply identity files:', err)
+  // fallback credential slots are loaded. The slots are compared with the ones
+  // the installed store holds, and provider/secretRef/connectionRef with the
+  // committed Host, so an event that overlaps an uncommitted rebuild still
+  // rebuilds when the installed store does not match it.
+  const stagedStores = new Map<HostCRD, OpenedConfigStore>()
+  await applyHostChange(host, {
+    gate: hostEventGate,
+    publishApproval,
+    ensureConfigStore: async eventHost => {
+      refreshFailoverPolicy(eventHost)
+      const fallbackSlotsChanged =
+        JSON.stringify(configStoreFallbackSlots) !==
+        JSON.stringify(fallbackCredentialSlotsFor(currentPolicy))
+      if (
+        !configStore ||
+        providerChanged ||
+        secretRefChanged ||
+        connectionRefChanged ||
+        fallbackSlotsChanged
+      ) {
+        logger.info(
+          {},
+          '[Main] Rebuilding ConfigStore (provider/secretRef/connectionRef/failover slots changed)'
+        )
+        stagedStores.set(eventHost, await openConfigStore(eventHost))
+      }
+    },
+    commitHost: eventHost => {
+      const staged = stagedStores.get(eventHost)
+      if (staged) {
+        installConfigStore(staged, eventHost)
+        // Only an installed store leaves the map; one whose install threw is
+        // stopped by the cleanup below.
+        stagedStores.delete(eventHost)
+      } else if (configStore) currentKeys = apiKeysFromConfigStore(configStore)
+      currentHost = eventHost
+      // R5.10 — only a primary credential-surface change may clear a sticky
+      // runtime cooldown. A stale completion does not reach this assignment.
+      return initializeProvider(eventHost, currentKeys, {
+        llmConfigChanged: secretRefChanged || providerChanged || connectionRefChanged,
+      }).then(async () => {
+        // PMC-2 — the cached `stable` tier embeds the model+provider runtime line
+        // (see DefaultPromptBuilder). A model/provider/secretRef swap must invalidate
+        // the prompt cache REGARDLESS of personalization, otherwise the next turn
+        // keeps serving the OLD model:/provider: line until eviction.
+        if (providerChanged || secretRefChanged || modelChanged || connectionRefChanged) {
+          promptCache?.invalidateAll('model_change')
+        }
+        if (workspaceProvider && eventHost.spec.personalization?.enabled) {
+          try {
+            await workspaceProvider.collectiveWorkspace.applyAdminIdentityFiles(
+              eventHost.spec.personalization
+            )
+            // T2.2 §5.7 — identity files just got rewritten; drop every cached
+            // `parts` so the next turn rebuilds the `stable` tier from the new
+            // identity content.
+            promptCache?.invalidateAll('identity_reconciled')
+            logger.info({}, '[Main] Identity files reconciled from CRD')
+          } catch (err) {
+            logger.error({ err: err }, '[Main] Failed to apply identity files:')
+          }
+        }
+        // Re-resolve guardrails so a Host.spec.guardrails edit takes effect
+        // without a restart (§8.2 "resolution is live").
+        await applyResolvedGuardrails()
+      })
+    },
+  }).finally(() => {
+    // Runs on success and on a throw. A store this event opened but never
+    // installed is stopped so its watches do not stay live: a newer event
+    // committed first, or the commit threw before the install finished. The
+    // store in use is never stopped here. The rejection still propagates.
+    for (const abandoned of stagedStores.values()) {
+      if (abandoned.store !== configStore) abandoned.store.stop()
     }
-  }
-
-  // Re-resolve guardrails so a Host.spec.guardrails edit (added/removed hook,
-  // changed digest, capability/failMode change) takes effect without a restart
-  // (§8.2 "resolution is live").
-  await applyResolvedGuardrails()
+    stagedStores.clear()
+  })
 }
 
 /**
  * Handle host deletion.
  */
 function onHostDelete(): void {
-  console.log('[Main] Host CRD deleted, shutting down')
+  logger.info({}, '[Main] Host CRD deleted, shutting down')
   revokeMcpAuthority('host_deleted', false)
   currentHost = null
   currentProvider = null
@@ -1236,7 +1804,7 @@ function setupUsageReporting(): void {
 
   if (!runtimeAuth) runtimeAuth = createMcpHostRuntimeAuth()
   if (!runtimeAuth) {
-    console.log('[Main] LLM usage reporting disabled — MCP_HOST_RUNTIME_* env not set')
+    logger.info({}, '[Main] LLM usage reporting disabled — MCP_HOST_RUNTIME_* env not set')
     return
   }
 
@@ -1274,8 +1842,9 @@ function setupUsageReporting(): void {
       maxBytes: config.approvalPromptHistoryMaxBytes,
     })
   )
-  console.log(
-    `[Main] LLM usage reporting wired (host=${currentHost.name}, gateway=${auth.baseUrl})`
+  logger.info(
+    { name: currentHost.name, baseUrl: auth.baseUrl },
+    '[Main] LLM usage reporting wired (host=, gateway=)'
   )
 
   // P1 token budgets (§5.1) — reuse the SAME shared McpHostRuntimeAuth (bearer +
@@ -1301,13 +1870,13 @@ function setupUsageReporting(): void {
           }
         : null
     )
-    console.log('[Main] Token budget enforcement wired (CLERUM_BUDGETS_ENABLED=true)')
+    logger.info({}, '[Main] Token budget enforcement wired (CLERUM_BUDGETS_ENABLED=true)')
   }
 }
 
 /**
  * Resolve the absolute path where `state.db` should live. D3 §1.2 precedence:
- * `CLERUM_SESSION_DB_DIR` (dedicated PVC mount injected by HCC) → explicit
+ * `CLERUM_SESSION_DB_DIR` (the workspace PVC root, injected by HCC) → explicit
  * `CLERUM_SESSION_DB_PATH` → the workspace PVC → tmpdir fallback (dev/test
  * only; forbidden — throws — under the stateless lifecycle).
  */
@@ -1333,15 +1902,16 @@ function resolveSessionDbPath(): string {
 async function initializeConversationStore(): Promise<ConversationStoreHandle | null> {
   if (!agent) return null
   if (config.sessionStoreMode === 'memory') {
-    console.log('[Main] Conversation store: memory (legacy fallback)')
+    logger.info({}, '[Main] Conversation store: memory (legacy fallback)')
     return null
   }
 
   const dbPath = resolveSessionDbPath()
   const memoryCfg = currentHost?.spec.memory || config.memory
   if (!memoryCfg?.enabled) {
-    console.warn(
-      `[Main] SQLite state will be ephemeral — workspace memory is disabled. dbPath=${dbPath}`
+    logger.warn(
+      { dbPath: dbPath },
+      '[Main] SQLite state will be ephemeral — workspace memory is disabled. dbPath='
     )
   }
 
@@ -1354,16 +1924,35 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
     cacheSize: config.conversationCacheSize,
     syncTimeoutMs: config.dbPersistSyncTimeoutMs,
     asyncTimeoutMs: config.dbPersistAsyncTimeoutMs,
+    stallTimeoutMs: config.dbWorkerStallTimeoutMs,
     checkpointEveryWrites: config.dbCheckpointEveryWrites,
     heartbeatMs: config.dbWorkerHeartbeatMs,
     pendingApprovalTtlMs: config.pendingApprovalTtlMs,
     barrierMode,
+    onWriteAcked: () => sessionCatalogPublisher?.nudge(),
+    onPersistFailure: exitOnPersistFailure(() => isShuttingDown, {
+      // Flush buffered usage and governed-run events before the exit 1.
+      // Marking the Host as shutting down keeps a SIGTERM during the flush
+      // from starting the graceful shutdown path as a second, concurrent
+      // shutdown.
+      beforeExit: async () => {
+        isShuttingDown = true
+        usageReporter?.stop()
+        governedRunReporter?.stop()
+        await Promise.all([usageReporter?.drain(), governedRunReporter?.drain()])
+      },
+      beforeExitTimeoutMs: PERSIST_FAILURE_FLUSH_TIMEOUT_MS,
+    }),
   })
 
   agent.setConversationStore(handle.store)
-  console.log(
-    `[Main] Conversation store mode=${handle.mode} dbPath=${dbPath} ` +
-      `cacheSize=${config.conversationCacheSize} barrierMode=${barrierMode ? 'full' : 'normal'}`
+  logger.info(
+    {
+      detail:
+        `[Main] Conversation store mode=${handle.mode} dbPath=${dbPath} ` +
+        `cacheSize=${config.conversationCacheSize} barrierMode=${barrierMode ? 'full' : 'normal'}`,
+    },
+    'Host runtime status'
   )
 
   // Wire the cold-start loader so `agent.bootstrap()` (called below) can
@@ -1374,8 +1963,9 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
   const loader = new SqliteColdStartLoader(handle.store, {
     spilloverResolver,
     onExpired: entry => {
-      console.warn(
-        `[Main] Cold-start: dropping approval ${entry.request_id} — spillover ref expired`
+      logger.warn(
+        { request_id: entry.request_id },
+        '[Main] Cold-start: dropping approval {request_id} — spillover ref expired'
       )
     },
   })
@@ -1385,10 +1975,39 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
 }
 
 /**
+ * The agent state machine, with the per-task sources it reads from this
+ * module.
+ */
+function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateMachine {
+  const created = new AgentStateMachine(queue, lifecycle, {
+    maxTaskDuration: config.agentMaxTaskDuration,
+    maxToolCallsPerTask: config.agentMaxToolCallsPerTask,
+    autoStart: true,
+    taskDelay: config.agentTaskDelay,
+    approvalTimeout: config.agentApprovalTimeout,
+  })
+
+  // R2 — inject the per-task model resolver. Closes over the module globals
+  // (currentHost + configStore) so it always reads the live keys/allowlist; a
+  // key rotation or allowlist reload is picked up on the next task with no
+  // re-wiring.
+  created.setTaskModelResolver(resolveTaskModel)
+  created.setImageInputResolver(resolveImageInput)
+
+  // R5 — inject the provider-fallback support. Closes over the module globals
+  // (currentPolicy/failoverEngine/bootFallbackEntry + configStore) so each task
+  // reads the live policy + sticky failover state. Null when no policy.
+  created.setFailoverSupport(currentFailoverSupport)
+  created.setShellClassifierProvider(shellClassifierCaller)
+  created.setPendingTaskResults(pendingTaskResults)
+  return created
+}
+
+/**
  * Initialize the message queue and agent.
  */
 async function initializeAgent(): Promise<void> {
-  console.log('[Main] Initializing message queue and agent')
+  logger.info({}, '[Main] Initializing message queue and agent')
 
   // Create message queue
   messageQueue = new MessageQueue(config.agentMaxQueueSize)
@@ -1398,33 +2017,36 @@ async function initializeAgent(): Promise<void> {
   taskLifecycle = new TaskLifecycle()
   messageQueue.setLifecycle(taskLifecycle)
 
-  // Create agent state machine
-  agent = new AgentStateMachine(messageQueue, taskLifecycle, {
-    maxTaskDuration: config.agentMaxTaskDuration,
-    maxToolCallsPerTask: config.agentMaxToolCallsPerTask,
-    autoStart: true,
-    taskDelay: config.agentTaskDelay,
-    approvalTimeout: config.agentApprovalTimeout,
-  })
+  // Create agent state machine. Set once here (the agent is created once).
+  agent = createAgent(messageQueue, taskLifecycle)
 
-  console.log(
-    `[Main] Agent config: taskDelay=${config.agentTaskDelay}ms, maxTaskDuration=${config.agentMaxTaskDuration}ms, maxToolCalls=${config.agentMaxToolCallsPerTask}, maxQueueSize=${config.agentMaxQueueSize}, approvalTimeout=${config.agentApprovalTimeout}ms`
+  logger.info(
+    {
+      agentTaskDelay: config.agentTaskDelay,
+      agentMaxTaskDuration: config.agentMaxTaskDuration,
+      agentMaxToolCallsPerTask: config.agentMaxToolCallsPerTask,
+      agentMaxQueueSize: config.agentMaxQueueSize,
+      agentApprovalTimeout: config.agentApprovalTimeout,
+    },
+    '[Main] Agent config: taskDelay=ms, maxTaskDuration=ms, maxToolCalls=, maxQueueSize=, approvalTimeout=ms'
   )
 
-  // R2 — inject the per-task model resolver. Closes over the module globals
-  // (currentHost + configStore) so it always reads the live keys/allowlist; a
-  // key rotation or allowlist reload is picked up on the next task with no
-  // re-wiring. Set once here (the agent is created once).
-  agent.setTaskModelResolver(resolveTaskModel)
-
-  // R5 — inject the provider-fallback support. Closes over the module globals
-  // (currentPolicy/failoverEngine/bootFallbackEntry + configStore) so each task
-  // reads the live policy + sticky failover state. Null when no policy.
-  agent.setFailoverSupport(currentFailoverSupport)
-
-  // Phase 6: Set approval config
+  // Phase 6: publish approval once. Host changes publish again from onHostChange,
+  // before credential reconciliation. initializeProvider does not.
   const approvalCfg = currentHost?.spec.approval || config.approvalConfig
-  agent.setApprovalConfig(approvalCfg)
+  if (currentHost) publishApproval(currentHost)
+  else {
+    // Defensive default with no production producer: both boot paths
+    // (startDevMode, startProductionMode) set `currentHost` before
+    // `initializeAgent()`. Outside dev mode `hostLoaded` is false here, so the
+    // ceiling would read manual until the first Host event.
+    agent.setApprovalConfig(
+      approvalCfg,
+      config.devMode ? config.approvalConfig : undefined,
+      config.devMode
+    )
+    validateApprovalConfig(approvalCfg, knownNativeToolNames, config.nativeTool.httpAllowlist)
+  }
 
   // Guardrails (spec §5/§6) — resolve installed-hook references (§8.2) into
   // runtime descriptors so the LLM lane actually calls the hook pods.
@@ -1435,9 +2057,12 @@ async function initializeAgent(): Promise<void> {
       GUARDRAIL_RESOLVE_INTERVAL_MS
     )
   }
-  validateApprovalConfig(approvalCfg, knownNativeToolNames, config.nativeTool.httpAllowlist)
-  console.log(
-    `[Main] Approval system: ${config.enableApproval ? 'ENABLED' : 'DISABLED'} (policy: ${approvalCfg?.defaultPolicy || 'none/cli_only'})`
+  logger.info(
+    {
+      detail: config.enableApproval ? 'ENABLED' : 'DISABLED',
+      detail1: approvalCfg?.defaultPolicy || 'none/cli_only',
+    },
+    '[Main] Approval system: (policy: )'
   )
 
   // Shell-tool subprocesses see the ConfigStore user-env snapshot at spawn
@@ -1448,6 +2073,19 @@ async function initializeAgent(): Promise<void> {
   // print the value gets it redacted before it leaves mcp-host.
   agent.setDynamicEnvProvider(() => agentToolEnvProvider(configStore))
   agent.setSecretEntriesProvider(() => configStore?.listSecretEntries() ?? [])
+  agent.setActionAuthorityCheckpoint(async binding => {
+    const auth = runtimeAuth
+    if (!auth) return 'unavailable'
+    const result = await checkpointMcpHostActionAuthority(binding, auth)
+    return runtimeActionCheckpointDecision(result)
+  })
+
+  const gfsRuntime = await bootstrapGfsRuntime(config.nativeTool.workspacePath)
+  gfsWorkspaceProvider = gfsRuntime.workspaceProvider
+  gfsDownloadStore = gfsRuntime.store
+  gfsRuntimeStop = () => gfsRuntime.stop()
+  agent.setGfsWorkspaceProvider(gfsWorkspaceProvider)
+  agent.setGfsDownloadStore(gfsDownloadStore)
 
   // Phase 7–8: Create WorkspaceService when memory is enabled
   const memoryCfg = currentHost?.spec.memory || config.memory
@@ -1455,7 +2093,7 @@ async function initializeAgent(): Promise<void> {
     const workspacePath = memoryCfg.workspacePath ?? config.memory.workspacePath ?? './workspace'
     workspaceProvider = new ScopedWorkspaceProvider(workspacePath)
     agent.setWorkspaceProvider(workspaceProvider)
-    console.log(`[Main] Workspace memory enabled at: ${workspacePath}`)
+    logger.info({ workspacePath: workspacePath }, '[Main] Workspace memory enabled at:')
 
     // Dev mode has no Host CRD watch, so apply env-sourced personalization here.
     // In production, the Host watch also applies this path on every CRD update.
@@ -1471,7 +2109,7 @@ async function initializeAgent(): Promise<void> {
           promptCache?.invalidateAll('identity_reconciled')
         })
         .catch(err => {
-          console.error('[Main] Failed to apply identity files at startup:', err)
+          logger.error({ err: err }, '[Main] Failed to apply identity files at startup:')
         })
     }
 
@@ -1489,12 +2127,16 @@ async function initializeAgent(): Promise<void> {
       })
       // Lazy boot sweep (best-effort; failures are logged inside).
       spilloverStorage.sweep().catch(err => {
-        console.error('[Main] Spillover boot sweep failed (non-fatal):', err)
+        logger.error({ err: err }, '[Main] Spillover boot sweep failed (non-fatal):')
       })
       spilloverStorage.startGc()
       agent.setSpilloverStorage(spilloverStorage)
-      console.log(
-        `[Main] Spillover storage enabled (threshold=${config.toolSpilloverThresholdBytes}B, ttl=${config.spilloverTtlMs}ms)`
+      logger.info(
+        {
+          toolSpilloverThresholdBytes: config.toolSpilloverThresholdBytes,
+          spilloverTtlMs: config.spilloverTtlMs,
+        },
+        '[Main] Spillover storage enabled (threshold=B, ttl=ms)'
       )
     }
   }
@@ -1526,6 +2168,7 @@ async function initializeAgent(): Promise<void> {
   const maxConcurrent = parseInt(process.env.CLERUM_MAX_CONCURRENT_SESSIONS || '3', 10)
   sessionProcessor = new SessionProcessor({
     maxConcurrent,
+    taskDelayMs: config.agentTaskDelay,
     executor: async (task: Task) => {
       return agent!.executeTask(task)
     },
@@ -1567,6 +2210,47 @@ async function initializeAgent(): Promise<void> {
   // happen before agent.bootstrap() so pending_approvals can rehydrate.
   conversationStoreHandle = await initializeConversationStore()
 
+  // Issue #1640 (X3/X4) — Construct Host-owned PVC channel attachment store,
+  // initialize it from the attachment inventory (X704: quota totals and blob
+  // owners, orphan `.bin` removal), clean up orphan `.partial` files from any
+  // previous crash, and schedule periodic expiry sweeps. Fails closed in
+  // `memory` sessionStoreMode.
+  const attachmentWorkspaceRoot =
+    memoryCfg?.workspacePath ?? config.memory.workspacePath ?? config.nativeTool.workspacePath
+  channelAttachmentStore = new ChannelAttachmentStore({
+    hostWorkspaceRoot: attachmentWorkspaceRoot,
+    sessionStoreMode: config.sessionStoreMode,
+    maxFileBytes: config.channelAttachmentMaxBytes,
+  })
+  agent.setChannelAttachmentStore(channelAttachmentStore)
+  if (channelAttachmentStore.isAvailable() && conversationStoreHandle) {
+    const activeAttachmentStore = channelAttachmentStore
+    const activeConversationStore = conversationStoreHandle.store
+    if (activeConversationStore.listChannelAttachmentInventory) {
+      await prepareChannelAttachmentStoreAtBoot(activeAttachmentStore, {
+        listChannelAttachmentInventory:
+          activeConversationStore.listChannelAttachmentInventory.bind(activeConversationStore),
+      })
+    }
+    if (activeConversationStore.sweepExpiredChannelAttachments) {
+      const sweeper = {
+        sweepExpiredChannelAttachments:
+          activeConversationStore.sweepExpiredChannelAttachments.bind(activeConversationStore),
+      }
+      channelAttachmentSweepTimer = setInterval(() => {
+        void activeAttachmentStore
+          .sweepExpired(sweeper, { partialGraceWindowMs: 5 * 60 * 1000 })
+          .catch(err => {
+            logger.warn(
+              { err },
+              '[Main] Channel attachment periodic expiry sweep failed (non-fatal):'
+            )
+          })
+      }, CHANNEL_ATTACHMENT_SWEEP_INTERVAL_MS)
+      channelAttachmentSweepTimer.unref()
+    }
+  }
+
   // T3.1 — Session search. Requires SQLite persistence (the FTS5 index lives
   // there) AND the feature flag. In `memory` mode there is no `persistQueue`
   // so the tool/endpoint simply stay unregistered.
@@ -1577,21 +2261,26 @@ async function initializeAgent(): Promise<void> {
 
     // Boot-only retention sweep (T3.1 §8). Failures are non-fatal so a
     // corrupt DB does not block traffic — the metric / log surfaces the issue.
-    sessionSearchService.sweepRetention(config.searchRetentionDays).then(
-      deleted => {
-        console.log(
-          JSON.stringify({
-            event: 'search_retention_sweep',
-            deleted_sessions: deleted,
-            retention_days: config.searchRetentionDays,
-          })
-        )
-      },
-      err => {
-        console.error('[Main] Session search retention sweep failed (non-fatal):', err)
-      }
+    // Awaited before bootstrap: the sweep runs in batches that delete an
+    // expired session's messages before the session row, so no load may run
+    // between them. It therefore counts against the Host startup window.
+    try {
+      const deleted = await sessionSearchService.sweepRetention(config.searchRetentionDays)
+      logger.info(
+        {
+          event: 'search_retention_sweep',
+          deleted_sessions: deleted,
+          retention_days: config.searchRetentionDays,
+        },
+        'Host runtime event'
+      )
+    } catch (err) {
+      logger.error({ err: err }, '[Main] Session search retention sweep failed (non-fatal):')
+    }
+    logger.info(
+      { searchRetentionDays: config.searchRetentionDays },
+      '[Main] Session search enabled (retentionDays=)'
     )
-    console.log(`[Main] Session search enabled (retentionDays=${config.searchRetentionDays})`)
   }
 
   // T2.2 — Process-wide system-prompt cache. Built unconditionally so the
@@ -1603,13 +2292,16 @@ async function initializeAgent(): Promise<void> {
     const cache = new PromptCache({
       onInvalidate: (key, reason) => {
         clerumPromptCacheInvalidationsTotal.inc({ reason })
-        console.log(`[PromptCache] invalidate sessionKey=${key} reason=${reason}`)
+        logger.info({ key: key, reason: reason }, '[PromptCache] invalidate sessionKey= reason=')
       },
     })
     promptCache = cache
     conversationStoreHandle?.store?.onEvict?.(sessionKey => cache.drop(sessionKey))
     agent.setPromptCache(cache)
-    console.log(`[Main] Prompt cache wired (flag=${config.promptCacheEnabled ? 'on' : 'off'})`)
+    logger.info(
+      { detail: config.promptCacheEnabled ? 'on' : 'off' },
+      '[Main] Prompt cache wired (flag=)'
+    )
   }
 
   // P.3 invariant #3: rehydrate pending_approvals from durable storage
@@ -1624,7 +2316,7 @@ async function initializeAgent(): Promise<void> {
   agent.start()
   cronScheduler.start()
 
-  console.log('[Main] Agent and cron scheduler started')
+  logger.info({}, '[Main] Agent and cron scheduler started')
 }
 
 // R2 — thin wrapper that injects live process state (current Host model config,
@@ -1636,7 +2328,9 @@ function applySessionModelSelection(
   userSub: string,
   hostRef: string,
   chatId: string | undefined,
-  model: string
+  model: string,
+  expectedRevision?: number,
+  options?: SessionModelSelectionOptions
 ): Promise<SetModelResult> {
   return applySessionModelSelectionCore(
     {
@@ -1650,7 +2344,28 @@ function applySessionModelSelection(
     userSub,
     hostRef,
     chatId,
-    model
+    model,
+    expectedRevision,
+    options
+  )
+}
+
+// Spec 15 Fase B — thin wrapper that injects the conversation manager into the
+// shared `applySessionTitleCore` (sanitize/validate title, resolve by exact key
+// scoped to the user, overwrite `sessions.title`). `agentName` is the rpc
+// channelId slot (matches the session-read routes), not the Agent instance.
+function applySessionTitle(
+  userSub: string,
+  agentName: string,
+  chatId: string,
+  title: string
+): Promise<SetTitleResult> {
+  return applySessionTitleCore(
+    { convManager: agent!.getConversationManager() },
+    userSub,
+    agentName,
+    chatId,
+    title
   )
 }
 
@@ -1663,127 +2378,213 @@ function applySessionModelSelection(
  * - Phase 2: After approval/denial, the final response is stored in pendingTaskResults
  *   for channel-reader to poll via GET /task/:id/result.
  */
-function handleIncomingMessage(
+const incomingDelivery = new IncomingDelivery()
+
+function dispatchIncomingMessage(
   message: IncomingMessage,
   options?: { async?: boolean }
 ): MessageResponse | Promise<MessageResponse> {
-  const sanitizedIncomingAttachments = sanitizeIncomingAttachments(message.attachments)
-  const normalizedMessage: IncomingMessage = {
-    ...message,
-    attachments: sanitizedIncomingAttachments,
+  const handler = new IncomingMessageHandler(message, {
+    messageQueue: messageQueue!,
+    agent,
+    pendingTaskResults,
+    getModel: () => currentHost?.spec.model?.name || 'unknown',
+    sanitizeAttachments,
+    sessionProcessor: sessionProcessor ?? undefined,
+    taskLifecycle: taskLifecycle!,
+  })
+
+  if (options?.async) {
+    return handler.executeAsync()
   }
 
-  console.log('\n' + '='.repeat(50))
-  console.log('[Main] Received message')
-  console.log(`[Main]   Channel: ${normalizedMessage.channelType}`)
-  console.log(`[Main]   Channel ID: ${normalizedMessage.channelId}`)
-  console.log(`[Main]   Sender: ${normalizedMessage.sender}`)
-  console.log(`[Main]   Time: ${normalizedMessage.timestamp}`)
-  console.log(`[Main]   Message ID: ${normalizedMessage.messageId}`)
-  console.log(
-    `[Main]   Content: ${normalizedMessage.content.substring(0, 100)}${normalizedMessage.content.length > 100 ? '...' : ''}`
-  )
-  if (normalizedMessage.attachments?.length) {
-    console.log(`[Main]   Attachments: ${normalizedMessage.attachments.length}`)
-  }
-  console.log('='.repeat(50))
-
-  if (!messageQueue) {
-    return {
-      success: false,
-      error: {
-        code: 'LLM_API_CALL_FAILED',
-        message: 'Message queue not initialized',
-        retryable: false,
-        provider: 'unknown',
-      },
-    }
-  }
-
-  // Refuse new tasks while the Host is degraded. Operator fixes the LLM
-  // Secret and the Host returns to ready within ~1 s — no restart.
-  const degraded = computeDegradedReason()
-  if (degraded) {
-    console.warn(`[Main] Refusing message — Host is degraded: ${degraded.reason}`)
-    return {
-      success: false,
-      error: {
-        code: 'LLM_KEY_MISSING',
-        message: degraded.message,
-        retryable: true,
-        provider: currentHost?.spec.model?.provider ?? 'unknown',
-      },
-    }
-  }
-
-  const runHandler = (): MessageResponse | Promise<MessageResponse> => {
-    const handler = new IncomingMessageHandler(normalizedMessage, {
-      messageQueue: messageQueue!,
-      agent,
-      pendingTaskResults,
-      getModel: () => currentHost?.spec.model?.name || 'unknown',
-      sanitizeAttachments,
-      sessionProcessor: sessionProcessor ?? undefined,
-      taskLifecycle: taskLifecycle!,
-    })
-
-    if (options?.async) {
-      return handler.executeAsync()
-    }
-
-    return handler.execute()
-  }
-
-  // R2 — piggybacked per-session model. Because a suspended Host can't serve
-  // `POST /v1/runtime/model`, the desktop rides the user's pick on the message
-  // that wakes us. Apply it to THIS session and AWAIT the write BEFORE the task
-  // is created, so the per-task resolver (`stateMachine` taskModelResolver over
-  // `conv.modelSelections`) reads the row we just wrote. Fail-OPEN on the
-  // message: a rejected/degraded selection is logged and ignored, never dropping
-  // the user's turn (fail-closed only on the selection, inside the helper).
-  const piggybackModel = typeof message.model === 'string' ? message.model.trim() : ''
-  if (piggybackModel && normalizedMessage.channelType === 'rpc') {
-    return (async () => {
-      try {
-        const applied = await applySessionModelSelection(
-          normalizedMessage.sender,
-          normalizedMessage.channelId,
-          normalizedMessage.threadId,
-          piggybackModel
-        )
-        if (!applied.ok) {
-          console.warn(
-            JSON.stringify({
-              level: 'warn',
-              event: 'message_model_ignored',
-              userId: normalizedMessage.sender,
-              chatId: normalizedMessage.threadId ?? null,
-              provider: applied.provider,
-              model: piggybackModel,
-              reason: applied.reason,
-            })
-          )
-        }
-      } catch (error) {
-        console.warn(
-          JSON.stringify({
-            level: 'warn',
-            event: 'message_model_ignored',
-            userId: normalizedMessage.sender,
-            chatId: normalizedMessage.threadId ?? null,
-            provider: currentHost?.spec.model?.provider ?? 'unknown',
-            model: piggybackModel,
-            reason: 'apply_failed',
-            error: error instanceof Error ? error.message : String(error),
-          })
-        )
-      }
-      return runHandler()
-    })()
-  }
-
-  return runHandler()
+  return handler.execute()
 }
+
+async function handleIncomingMessage(
+  message: IncomingMessage,
+  options?: { async?: boolean }
+): Promise<MessageResponse> {
+  // Issue #1640 (X11, R82/R88): resolve live `linkedUserId` BEFORE
+  // `incomingDelivery.run` / `messageQueue.admit` for external channel messages
+  // carrying `providerIdentity` or `channelAttachmentIds`, and stamp
+  // `admittedLinkedUserId` so `deliveryKeyOf`, `TaskRecord`, and `TaskExecutor`
+  // all bind to the verified caller identity.
+  let effectiveMessage = message
+  if (
+    isExternalChannelType(message.channelType) &&
+    (message.providerIdentity || (message.channelAttachmentIds?.length ?? 0) > 0)
+  ) {
+    const model = currentHost?.spec.model?.name || 'unknown'
+    const provider = currentHost?.spec.model?.provider ?? 'unknown'
+    const deniedText =
+      workflowAccessDeniedResponseForMessage(message) ??
+      'Could not verify this channel conversation for your Clerum account.'
+    if (!message.providerIdentity) {
+      return {
+        success: false,
+        status: 'completed',
+        response: deniedText,
+        error: {
+          code: 'CHANNEL_IDENTITY_UNRESOLVED',
+          message: deniedText,
+          retryable: false,
+          provider,
+        },
+        model,
+      }
+    }
+    const identity = message.providerIdentity
+    try {
+      const callerContext = await resolveProviderWorkflowCallerContext(
+        message,
+        key => process.env[key],
+        message.traceContext
+      )
+      const liveLinkedUserId = callerContext?.targetUserId?.trim() ?? ''
+      if (!liveLinkedUserId) {
+        await agent?.reconcileChannelIdentity({
+          medium: identity.medium,
+          workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+          providerUserId: identity.providerUserId,
+          channelScope: null,
+          liveLinkedUserId: null,
+        })
+        return {
+          success: false,
+          status: 'completed',
+          response: deniedText,
+          error: {
+            code: 'CHANNEL_IDENTITY_UNRESOLVED',
+            message: deniedText,
+            retryable: false,
+            provider,
+          },
+          model,
+        }
+      }
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId,
+      })
+      effectiveMessage = { ...message, admittedLinkedUserId: liveLinkedUserId }
+    } catch (error) {
+      const kind = classifyAuthorizationFailureDetailed(error)
+      if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
+        await agent?.reconcileChannelIdentity({
+          medium: identity.medium,
+          workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+          providerUserId: identity.providerUserId,
+          channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
+          liveLinkedUserId: null,
+          communicationChannelRef:
+            kind === 'channel_access_denied' ? communicationChannelRefForIdentity(identity) : null,
+        })
+        return {
+          success: false,
+          status: 'completed',
+          response: deniedText,
+          error: {
+            code: 'CHANNEL_IDENTITY_UNRESOLVED',
+            message: deniedText,
+            retryable: false,
+            provider,
+          },
+          model,
+        }
+      }
+      logResolveFailure(kind, identity, {
+        fields: { channelType: message.channelType, err: error },
+        message:
+          '[Main] Transient error resolving external-channel sender identity before admission:',
+      })
+      return {
+        success: false,
+        error: {
+          code: 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE',
+          message: 'Unable to verify sender identity right now. Please try again.',
+          retryable: true,
+          provider,
+        },
+        model,
+      }
+    }
+  }
+
+  if (!messageQueue) return prepareIncomingMessage(effectiveMessage, options)
+  return incomingDelivery.run(
+    effectiveMessage,
+    messageQueue,
+    () => prepareIncomingMessage(effectiveMessage, options),
+    () => dispatchIncomingMessage(replayedIncomingMessage(effectiveMessage), options)
+  )
+}
+
+// Issue #666 — file references are re-authorized with the Host's own GFS
+// token. The scope is read per message, as the tool registry reads it per
+// registration; the retry budget is the admission deadline, not a tool timeout.
+const fileReferenceGfsEnv = { get: (key: string): string | undefined => process.env[key] }
+const fileReferenceGfsGate = createFileReferenceGfsGate({
+  inspectScopes: () => inspectGfsToolScopes(fileReferenceGfsEnv),
+  approvalTools: () => (currentHost?.spec.approval || config.approvalConfig)?.tools,
+  client: createGfscClient(fileReferenceGfsEnv, {
+    maxRetryWaitMs: VISUAL_INPUT_LIMITS.validationTimeoutMs,
+  }),
+  logger,
+})
+
+const prepareIncomingMessage = createIncomingAdmission({
+  limits: {
+    maxCount: INCOMING_ATTACHMENT_MAX_COUNT,
+    maxBytes: config.attachmentMaxBytes,
+    maxFileBytes: config.attachmentFileMaxBytes,
+  },
+  queueReady: () => Boolean(messageQueue),
+  degradedReason: computeDegradedReason,
+  hostProvider: () => currentHost?.spec.model?.provider,
+  getConversationByKey: (key, userId) =>
+    agent!.getConversationManager().getSessionByKeyForUserAsync(key, userId),
+  resolveTaskModel,
+  resolveImageInput,
+  applySessionModelSelection,
+  dispatch: dispatchIncomingMessage,
+  getConversationManager: () => agent!.getConversationManager(),
+  approvalSnapshot: () => agent!.approvalSnapshot(),
+  fileReferenceGfs: fileReferenceGfsGate,
+  gfsSurfaceRuntimeCapability: message => {
+    const callerRootBinding = resolveCallerRootBinding(gfsWorkspaceProvider, message)
+    if (callerRootBinding.failureCode) {
+      logger.warn(
+        {
+          component: 'gfs-runtime',
+          event: 'gfs_caller_root_unavailable',
+          code: callerRootBinding.failureCode,
+        },
+        'GFS caller workspace unavailable; managed delivery and shell stay disabled'
+      )
+    }
+    const callerWorkspacePath = callerRootBinding.root
+    const shellApprovalEnabled =
+      (currentHost?.spec.approval || config.approvalConfig)?.tools?.shell_exec !== false
+    const workspaceFile = Boolean(
+      config.enableApproval &&
+      message.sender &&
+      gfsDownloadStore?.isAvailable() &&
+      callerWorkspacePath &&
+      shellApprovalEnabled
+    )
+    return {
+      workspaceFile,
+      localExecutor: workspaceFile,
+      // Visual support is decided per physical provider attempt, never here.
+      visual: false,
+    }
+  },
+  logger,
+})
 
 function sourceMatchesRuntimeCaller(
   source: { channelType?: string | null; channelId?: string | null; sender?: string | null },
@@ -1808,8 +2609,8 @@ function logRuntimeOwnershipMismatch(
   caller: RuntimeCallerContext,
   source: { channelType?: string | null; channelId?: string | null; sender?: string | null }
 ): void {
-  console.warn(
-    JSON.stringify({
+  logger.warn(
+    {
       event: 'runtime_task_ownership_mismatch',
       route,
       taskId,
@@ -1821,7 +2622,8 @@ function logRuntimeOwnershipMismatch(
       taskChannelType: source.channelType ?? null,
       taskChannelId: source.channelId ?? null,
       taskSender: source.sender ?? null,
-    })
+    },
+    'Host runtime event'
   )
 }
 
@@ -1863,17 +2665,132 @@ async function handleTaskResult(
 
   const result = pendingTaskResults.get(taskId)
   if (result) {
+    // Issue #1640 (X11/R79): re-verify live linked identity on ALL external
+    // channel pendingTaskResults statuses (waiting_approval, completed, failed)
+    // before returning any response, attachments, or approval payload.
+    if (
+      isExternalChannelType(result.source.channelType) &&
+      (result.linkedUserId || result.providerIdentity)
+    ) {
+      const provider = currentHost?.spec.model?.provider ?? 'unknown'
+      if (!result.linkedUserId || !result.providerIdentity) {
+        pendingTaskResults.delete(taskId)
+        return {
+          success: false,
+          status: 'completed',
+          error: {
+            code: 'approval_identity_revoked',
+            message: 'Your channel account link is no longer active.',
+            retryable: false,
+            provider,
+          },
+          model: result.model,
+        }
+      }
+      const identity = result.providerIdentity
+      try {
+        const liveContext = await resolveProviderWorkflowCallerContext(
+          {
+            content: '',
+            channelType: identity.medium,
+            channelId: result.source.channelId,
+            sender: result.source.sender,
+            timestamp: new Date().toISOString(),
+            messageId: `task-result-verify-${taskId}`,
+            hostRef: identity.providerTarget?.hostRef || currentHost?.name || config.hostName,
+            providerIdentity: identity,
+          },
+          key => process.env[key]
+        )
+        const liveLinkedUserId = liveContext?.targetUserId?.trim() ?? ''
+        if (!liveLinkedUserId) {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: null,
+            liveLinkedUserId: null,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_revoked',
+              message: 'Your channel account link is no longer active.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+        if (liveLinkedUserId !== result.linkedUserId) {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: null,
+            liveLinkedUserId,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_mismatch',
+              message: 'Your channel account link changed.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+      } catch (error) {
+        const kind = classifyAuthorizationFailureDetailed(error)
+        if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
+            liveLinkedUserId: null,
+            communicationChannelRef:
+              kind === 'channel_access_denied'
+                ? communicationChannelRefForIdentity(identity)
+                : null,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_revoked',
+              message: 'Your channel account link is no longer active.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+        // Transient broker error or a missing Slack scope: keep entry intact and
+        // do not disclose body.
+        logResolveFailure(kind, identity, {
+          fields: { taskId, channelType: result.source.channelType, err: error },
+          message: '[Main] Transient error verifying identity for task result poll:',
+        })
+        return {
+          success: true,
+          status: 'pending',
+        }
+      }
+    }
+
     if (result.status === 'waiting_approval' && result.approval) {
       // Another tool needs approval — return notification for channel-reader
       return {
         success: true,
         status: 'waiting_approval',
-        approval: {
-          taskId,
-          requestId: result.approval.requestId,
-          userId: result.approval.userId,
-          notification: result.approval.notification,
-        },
+        approval: projectTaskResultApproval(taskId, result.approval),
         model: result.model,
       }
     }
@@ -1904,6 +2821,13 @@ async function handleTaskResult(
     return response
   }
 
+  if (taskLifecycle?.getStatus(taskId) === 'cancelled') {
+    return {
+      success: false,
+      status: 'cancelled',
+    }
+  }
+
   // Task still processing or not found
   return {
     success: true,
@@ -1914,16 +2838,19 @@ async function handleTaskResult(
 /**
  * Phase 6: Handle approval/denial decisions from /approve and /deny endpoints.
  */
-async function handleApprovalDecision(
-  decision: ApprovalDecision
-): Promise<{ success: boolean; error?: string }> {
+async function handleApprovalDecision(decision: ApprovalDecision): Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}> {
   if (!agent) {
     return { success: false, error: 'Agent not initialized' }
   }
 
   const action = decision.approved ? 'approve' : 'deny'
-  console.log(
-    `[Main] Processing ${action} from userId=${decision.userId} requestId=${decision.requestId}`
+  logger.info(
+    { action: action, userId: decision.userId, requestId: decision.requestId },
+    '[Main] Processing from userId= requestId='
   )
 
   const result = decision.approved
@@ -1932,7 +2859,8 @@ async function handleApprovalDecision(
         decision.requestId,
         decision.alwaysApprove,
         decision.channelType,
-        decision.channelId
+        decision.channelId,
+        decision.shellAction
       )
     : await agent.handleDenial(
         decision.userId,
@@ -1942,9 +2870,12 @@ async function handleApprovalDecision(
       )
 
   if (!result.success) {
-    console.error(`[Main] ${action} failed: ${result.error}`)
+    logger.error({ action: action, err: new Error(result.error) }, '[Main] failed:')
   } else {
-    console.log(`[Main] ${action} succeeded for requestId=${decision.requestId}`)
+    logger.info(
+      { action: action, requestId: decision.requestId },
+      '[Main] succeeded for requestId='
+    )
   }
   return result
 }
@@ -1958,47 +2889,34 @@ async function handleProviderWorkflowApprovalDecision(
   run?: Record<string, unknown> | null
   error?: string
 }> {
-  console.log(
-    `[Main] Processing provider workflow approval decision ${decision.decision} ` +
-      `requestId=${decision.approvalRequestId} medium=${decision.providerIdentity.medium}`
+  logger.info(
+    {
+      detail:
+        `[Main] Processing provider workflow approval decision ${decision.decision} ` +
+        `requestId=${decision.approvalRequestId} medium=${decision.providerIdentity.medium}`,
+    },
+    'Host runtime status'
   )
   return submitProviderWorkflowApprovalDecision(decision, runtimeAuth)
 }
 
 /**
- * Each code is bound to the ONE status control-api emits it with. A pair that
- * does not match exactly (403 medium_account_not_found, 404
- * communication_channel_access_denied) is 'error', so a code reused later under a
- * different status with a different meaning cannot silently widen this whitelist.
- */
-const UNRESOLVED_BROKER_CODE_STATUS = new Map<string, number>([
-  ['medium_account_not_found', 404],
-  ['communication_channel_access_denied', 403],
-])
-
-/**
  * An unlinked or access-denied identity reaches us as a THROWN 404/403 from the
  * broker, not as a null context. Only these map to 'unresolved'; everything else
- * (5xx, timeouts, network failures, unrecognized codes) is 'error', which keeps
- * channel-reader silent so a control-api outage never tells linked users they are
+ * (5xx, timeouts, network failures, unrecognized codes, and a Slack app without
+ * the users:read.email scope, class 'configuration') is 'error'. channel-reader
+ * then does not process the message and tries to tell the sender so, without saying
+ * they are unlinked, so a control-api outage never tells linked users they are
  * unlinked.
  */
 export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'error' {
-  if (error instanceof WorkflowBrokerRequestError && error.code) {
-    const expectedStatus = UNRESOLVED_BROKER_CODE_STATUS.get(error.code)
-    // `expectedStatus !== undefined` first: an unrecognized code lookup and a
-    // missing status would otherwise compare undefined === undefined and classify
-    // 'unresolved'.
-    if (expectedStatus !== undefined && expectedStatus === error.status) {
-      return 'unresolved'
-    }
-  }
-  return 'error'
+  const kind = classifyAuthorizationFailureDetailed(error)
+  return kind === 'account_unresolved' || kind === 'channel_access_denied' ? 'unresolved' : 'error'
 }
 
 export async function handleProviderMessageAuthorization(
   input: ProviderMessageAuthorization
-): Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }> {
+): Promise<ProviderMessageAuthorizationResult> {
   const identity = input.providerIdentity
   try {
     const context = await resolveProviderWorkflowCallerContext(
@@ -2014,21 +2932,56 @@ export async function handleProviderMessageAuthorization(
       },
       key => process.env[key]
     )
-    if (context?.targetUserId) {
+    const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
+    if (liveLinkedUserId) {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId,
+      })
       return { authorized: true }
     }
     // A null context is unreachable for validated Slack traffic: channel-reader's
     // handoff validation already rejects malformed provider identities before this
-    // runs. Treat it as 'error' (fail closed, stay silent) rather than invent a
+    // runs. Treat it as 'error' (fail closed, never reported as unlinked) rather than invent a
     // reason we cannot substantiate.
     return { authorized: false, reason: 'error' }
   } catch (error) {
-    const reason = classifyAuthorizationFailure(error)
-    console.warn(
-      `[Main] Provider message authorization failed closed (${reason}): ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    )
+    const detailed = classifyAuthorizationFailureDetailed(error)
+    const reason =
+      detailed === 'account_unresolved' || detailed === 'channel_access_denied'
+        ? 'unresolved'
+        : 'error'
+    if (detailed === 'account_unresolved') {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId: null,
+      })
+    } else if (detailed === 'channel_access_denied') {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: identity.providerChannelId,
+        liveLinkedUserId: null,
+        communicationChannelRef: communicationChannelRefForIdentity(identity),
+      })
+    }
+    logResolveFailure(detailed, identity, {
+      fields: { reason: reason, err: error },
+      message: '[Main] Provider message authorization failed closed ():',
+    })
+    if (detailed === 'account_unresolved') {
+      return { authorized: false, reason, noticeReason: 'no_match' }
+    }
+    if (detailed === 'channel_access_denied') {
+      return { authorized: false, reason, noticeReason: 'missing_channel_grant' }
+    }
     return { authorized: false, reason }
   }
 }
@@ -2041,9 +2994,13 @@ async function handleProviderWorkflowApprovalResolve(
   | { status: 'ambiguous' }
   | { status: 'error'; error: string }
 > {
-  console.log(
-    `[Main] Resolving provider workflow approval recipe=${input.recipeName} ` +
-      `medium=${input.providerIdentity.medium}`
+  logger.info(
+    {
+      detail:
+        `[Main] Resolving provider workflow approval recipe=${input.recipeName} ` +
+        `medium=${input.providerIdentity.medium}`,
+    },
+    'Host runtime status'
   )
   return resolvePendingProviderWorkflowApproval(input, runtimeAuth)
 }
@@ -2068,11 +3025,10 @@ async function handleProviderWorkflowResultRequest(
   try {
     context = await resolveProviderWorkflowCallerContext(message, key => process.env[key])
   } catch (error) {
-    console.warn(
-      `[Main] Provider workflow result access failed closed: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    )
+    logResolveFailure(classifyAuthorizationFailureDetailed(error), input.providerIdentity, {
+      fields: { err: error },
+      message: '[Main] Provider workflow result access failed closed:',
+    })
     context = null
   }
   if (!context?.targetUserId && !context?.targetTeamId) {
@@ -2150,21 +3106,7 @@ function getCronResults(caller?: RuntimeCallerContext): Array<PendingCronResult 
       ? entries.filter(([, entry]) => sourceMatchesRuntimeCaller(entry.origin, caller))
       : entries
 
-  const results = filteredEntries.map(([id, entry]) => ({
-    id,
-    ...entry,
-  }))
-  for (const [id, entry] of filteredEntries) {
-    // D8 delivered-on-read: the caller fetched this cron result. Stamp it
-    // BEFORE markFileAttachmentsDelivered (which re-sets a spread copy) so
-    // the stamp survives. A read is delivery — the explicit ACK delete below
-    // remains the strong consumption signal; the stamp only unpins the
-    // stateless pendingResults idle gauge.
-    markResultDelivered(entry)
-    markFileAttachmentsDelivered(pendingCronResults, id, entry)
-  }
-
-  return results
+  return readCronResults(filteredEntries)
 }
 
 /**
@@ -2207,8 +3149,8 @@ async function getStatus(): Promise<StatusResponse> {
 
   const cronJobs = cronScheduler?.getAllJobs().length || 0
 
-  // Phase 6: Include pending approvals
-  const pendingApprovals = agent?.getPendingApprovals() || []
+  // Phase 6: Include pending approvals, projected to their start time only
+  const pendingApprovals = pendingApprovalsForStatus(agent)
 
   const mcpServers = mcpManager ? mcpManager.status.snapshot() : []
   const degraded = computeDegradedReason()
@@ -2291,13 +3233,14 @@ function computeDegradedReason(): StatusResponse['degraded'] {
 
 async function getActivitySnapshot(
   limit: number,
-  sinceEventId?: string
+  sinceEventId?: string,
+  visibility?: ActivitySnapshotVisibility
 ): Promise<HostActivitySnapshotResponse> {
   const hostRef = resolveHostRef()
   if (!activityHub) {
     return { hostRef, version: '1.0', items: [], nextCursor: null }
   }
-  return activityHub.snapshot(hostRef, limit, sinceEventId)
+  return activityHub.snapshot(hostRef, limit, sinceEventId, visibility)
 }
 
 function subscribeActivity(onEvent: (event: HostActivityEvent) => void): {
@@ -2314,6 +3257,34 @@ function subscribeActivity(onEvent: (event: HostActivityEvent) => void): {
 /**
  * Start the RPC server.
  */
+/**
+ * Chat files generated before they became per user stay where they were,
+ * unserved and untouched; one line says how many there are.
+ */
+function logSharedOutputs(): void {
+  if (process.env.CLERUM_OUTPUT_DIR) {
+    logger.warn(
+      { component: 'GeneratedOutputs' },
+      'CLERUM_OUTPUT_DIR is not used in chat; generated files go to each caller folder'
+    )
+  }
+  countSharedOutputs(getOutputDir()).then(
+    found => {
+      if (found?.files) {
+        logger.info(
+          { component: 'GeneratedOutputs', files: found.files, bytes: found.bytes },
+          'Files from the former shared output folder are no longer listed or served'
+        )
+      }
+    },
+    (err: unknown) =>
+      logger.warn(
+        { component: 'GeneratedOutputs', code: (err as NodeJS.ErrnoException)?.code },
+        'Could not count the former shared output folder'
+      )
+  )
+}
+
 async function startRPCServer(): Promise<void> {
   const port = config.serverPort
   rpcServer = new RPCServer(port)
@@ -2337,10 +3308,25 @@ async function startRPCServer(): Promise<void> {
   const toolErrorSafety = new BasicSafety(() => configStore?.listSecretEntries() ?? [])
   const redactToolError = (toolName: string, rawError: string): string =>
     sanitizeError(toolErrorSafety.sanitizeOutput(toolName, rawError).content)
+  const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
 
   const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
     getConversationManager: () => agent!.getConversationManager(),
     redactToolError,
+    redactTitle,
+    approvalSnapshot: () => agent!.approvalSnapshot(),
+    sessionModel: selections => {
+      const pair = taskModelPair(selections)
+      // No Host model means no task can run; 'unknown' reads as "no classifier".
+      return pair
+        ? { providerType: pair.provider, modelName: pair.model }
+        : { providerType: 'unknown', modelName: 'unknown' }
+    },
+    servedModel: () => failoverEngine?.servedBy() ?? null,
+    shellClassifierPair: () => {
+      const caller = shellClassifierCaller()
+      return caller ? { providerType: caller.providerType, modelName: caller.modelName } : null
+    },
   })
 
   const handleContextBreakdown = async (userSub: string, agentName: string, chatId: string) => {
@@ -2376,6 +3362,7 @@ async function startRPCServer(): Promise<void> {
     const view = hostAllowlistView()
     const { degraded, models } = projectModels(view, provider, hostDefault)
     let sessionModel: string | null = null
+    let modelSelectionRevision = 0
     let sessionModelBlocked: string | undefined
     if (chatId && modelCfg?.provider && modelCfg.name) {
       const key = serializeSessionKey({
@@ -2388,6 +3375,7 @@ async function startRPCServer(): Promise<void> {
         .getConversationManager()
         .getSessionByKeyForUserAsync(key, userSub)
       const saved = conversation?.modelSelections?.[provider]
+      modelSelectionRevision = conversation?.modelSelectionRevision ?? 0
       if (saved) {
         const resolution = resolveSessionModel(
           view,
@@ -2401,7 +3389,15 @@ async function startRPCServer(): Promise<void> {
         else sessionModel = saved
       }
     }
-    return { provider, hostDefault, sessionModel, sessionModelBlocked, degraded, models }
+    return {
+      provider,
+      hostDefault,
+      sessionModel,
+      sessionModelBlocked,
+      modelSelectionRevision,
+      degraded,
+      models,
+    }
   }
 
   // R2 — POST /v1/runtime/model. Thin route adapter over the shared
@@ -2409,14 +3405,92 @@ async function startRPCServer(): Promise<void> {
   // degraded → only the Host default; persist the per-session selection; report
   // next-task effectivity). The same core also runs for a piggybacked
   // `message.model` in `handleIncomingMessage`, so the two paths cannot diverge.
-  const handleSetModel = (userSub: string, hostRef: string, chatId: string, model: string) =>
-    applySessionModelSelection(userSub, hostRef, chatId, model)
+  const handleSetModel = (
+    userSub: string,
+    hostRef: string,
+    chatId: string,
+    model: string,
+    expectedRevision?: number
+  ) => applySessionModelSelection(userSub, hostRef, chatId, model, expectedRevision)
+
+  // Spec 15 Fase B — PATCH /v1/runtime/sessions/:agent/:chatId/name rename adapter.
+  const handleSetTitle = (userSub: string, agentName: string, chatId: string, title: string) =>
+    applySessionTitle(userSub, agentName, chatId, title)
+
+  const handleSetApprovalMode = (
+    userSub: string,
+    agentName: string,
+    chatId: string,
+    mode: string
+  ) =>
+    applySessionApprovalMode(
+      {
+        convManager: agent!.getConversationManager(),
+        approvalSnapshot: () => agent!.approvalSnapshot(),
+      },
+      userSub,
+      agentName,
+      chatId,
+      mode
+    )
 
   rpcServer.onMessage(handleIncomingMessage)
+  // Issue #1640 (X4) — streaming inbound channel attachment ingest route.
+  rpcServer.onChannelAttachmentIngest(
+    createChannelAttachmentIngestHandler({
+      store:
+        channelAttachmentStore ??
+        new ChannelAttachmentStore({ hostWorkspaceRoot: null, sessionStoreMode: 'memory' }),
+      insertAttachment: async row => {
+        const store = conversationStoreHandle?.store
+        if (!store?.insertChannelAttachment) {
+          throw new ChannelAttachmentStoreError(
+            'channel_attachment_store_unavailable',
+            'Durable conversation store is unavailable for channel attachments'
+          )
+        }
+        return store.insertChannelAttachment(row)
+      },
+      resolveCallerContext: msg =>
+        resolveProviderWorkflowCallerContext(msg, key => process.env[key], msg.traceContext),
+      lifecycleGate: {
+        isIntakeFenced: () => statelessHeartbeat?.isIntakeFenced() ?? false,
+        noteIntakeActivity: () => {
+          statelessHeartbeat?.noteIntakeActivity()
+        },
+        noteFencedIntake: () => {
+          statelessHeartbeat?.noteFencedIntake()
+        },
+      },
+      tracker: inFlightChannelAttachmentIngests,
+      maxBytes: config.channelAttachmentMaxBytes,
+      ttlHours: config.channelAttachmentTtlHours,
+      sessionStoreMode: config.sessionStoreMode,
+    })
+  )
   rpcServer.setArtifactSecretEntriesProvider(() => configStore?.listSecretEntries() ?? [])
+  // Generated files are per user: each Desktop user lists and downloads only
+  // their own folder under the Host's caller roots.
+  rpcServer.setChatArtifactDirResolver(userId =>
+    gfsWorkspaceProvider
+      ? resolveRpcCallerOutputDir(gfsWorkspaceProvider.baseRootPath, userId)
+      : { failureCode: 'ENOENT' }
+  )
+  if (process.env.CLERUM_WORKFLOW_ENABLED !== 'true') logSharedOutputs()
   rpcServer.onStatus(getStatus)
   rpcServer.onActivitySnapshot(getActivitySnapshot)
   rpcServer.onActivityStream(subscribeActivity)
+  rpcServer.onActivityStreamCheckpoint(async binding => {
+    const auth = runtimeAuth
+    if (!auth) return 'unavailable'
+    try {
+      return runtimeActionCheckpointDecision(
+        await checkpointMcpHostActivityStreamAuthority(binding, auth)
+      )
+    } catch {
+      return 'unavailable'
+    }
+  })
   rpcServer.onApproval(handleApprovalDecision)
   wireWorkflowApprovalRuntimeRoutes(rpcServer, {
     providerMessageAuthorization: handleProviderMessageAuthorization,
@@ -2436,9 +3510,13 @@ async function startRPCServer(): Promise<void> {
   rpcServer.onContextBreakdown(handleContextBreakdown)
   rpcServer.onModelsList(handleModelsList)
   rpcServer.onSetModel(handleSetModel)
+  rpcServer.onSetTitle(handleSetTitle)
+  rpcServer.onSetApprovalMode(handleSetApprovalMode)
   // T3.1 — session search REST endpoint. Only wired when the feature is
   // enabled and the SQLite backend is live; otherwise the route returns 501
-  // through `handleSessionSearchRoute`.
+  // through `handleSessionSearchRoute`; in this release the edge guard answers
+  // 401 before the handler runs, so the route returns neither 200 nor 501
+  // until V2 edge assertions are accepted.
   if (sessionSearchService) {
     const service = sessionSearchService
     rpcServer.onSessionSearch(async req => {
@@ -2474,13 +3552,14 @@ async function startRPCServer(): Promise<void> {
     return { unsubscribe }
   })
   rpcServer.onCancel((taskId, requesterUserId) => {
-    console.log(
-      JSON.stringify({
+    logger.info(
+      {
         event: 'cancel_requested',
         taskId,
         requesterUserId: requesterUserId ?? null,
         origin: 'user', // HTTP-initiated cancels are always user-originated. Shutdown drain logs 'system' from stateMachine.stop().
-      })
+      },
+      'Host runtime event'
     )
 
     // Ownership check: if the record carries a submittedBy identity AND the
@@ -2495,13 +3574,14 @@ async function startRPCServer(): Promise<void> {
       requesterUserId &&
       existing.submittedBy !== requesterUserId
     ) {
-      console.warn(
-        JSON.stringify({
+      logger.warn(
+        {
           event: 'cancel_ownership_mismatch',
           taskId,
           submittedBy: existing.submittedBy,
           requester: requesterUserId,
-        })
+        },
+        'Host runtime event'
       )
       // Do NOT leak task existence to unauthorized requesters
       return 'not_found'
@@ -2510,24 +3590,26 @@ async function startRPCServer(): Promise<void> {
     const outcome = taskLifecycle!.transition(taskId, 'cancelled', 'user_requested')
 
     if (outcome.kind === 'applied') {
-      console.log(
-        JSON.stringify({
+      logger.info(
+        {
           event: 'cancel_applied',
           taskId,
           from_state: outcome.from,
           reason: outcome.reason,
-        })
+        },
+        'Host runtime event'
       )
       return 'cancelled'
     }
     if (outcome.kind === 'already_terminal') {
-      console.log(
-        JSON.stringify({
+      logger.info(
+        {
           event: 'already_terminal',
           taskId,
           current_state: outcome.state,
           requested_transition: 'cancelled',
-        })
+        },
+        'Host runtime event'
       )
       return 'already_terminal'
     }
@@ -2535,10 +3617,86 @@ async function startRPCServer(): Promise<void> {
       return 'not_found'
     }
     // kind === 'illegal' — should never happen for cancel
-    console.error('[cancel] illegal transition', outcome)
+    logger.error({ outcome: outcome }, '[cancel] illegal transition')
     return 'not_found'
   })
   await rpcServer.start()
+}
+
+function operatorSecretEntries(): Array<{ name: string; value: string }> {
+  return configStore?.listSecretEntries() ?? []
+}
+
+/** Bound on the catalog cycle the drain runs after its final checkpoint. */
+const SESSION_CATALOG_FLUSH_TIMEOUT_MS = 10_000
+/** Bound on waiting for a catalog cycle in flight at shutdown. */
+const SESSION_CATALOG_STOP_TIMEOUT_MS = 2_000
+
+/**
+ * Start publishing this host's rpc sessions to the cross-agent catalog. Needs
+ * the durable store (the outbox lives in state.db) and the runtime
+ * credentials; without them the host simply stays out of the catalog. Must run
+ * before the stateless heartbeat, whose drain gate reads it.
+ */
+function startSessionCatalogPublisher(): void {
+  const persistQueue = conversationStoreHandle?.persistQueue
+  if (!persistQueue) return
+  const gatewayBaseUrl = config.mcpHostGatewayUrl
+  if (!gatewayBaseUrl || !config.hostName) {
+    logger.info({}, '[Main] Session catalog publisher disabled: no gateway URL or host name')
+    return
+  }
+  let auth: McpHostRuntimeAuth | null
+  try {
+    if (!runtimeAuth) runtimeAuth = createMcpHostRuntimeAuth()
+    auth = runtimeAuth
+  } catch (err) {
+    logger.error({ err }, '[Main] Session catalog publisher disabled: invalid runtime credentials')
+    return
+  }
+  if (!auth) {
+    logger.info({}, '[Main] Session catalog publisher disabled: no runtime credentials')
+    return
+  }
+  const publisherAuth = auth
+  startRuntimeAuthProactiveRefresh(publisherAuth)
+  sessionCatalogPublisher = new SessionCatalogPublisher({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    drainHoldMs: config.sessionCatalogDrainHoldMs,
+    // Read on each answer: the rebuilder is created below.
+    getSnapshotPageWatermarks: () => sessionCatalogRebuilder,
+  })
+  sessionCatalogPublisher.start()
+  logger.info({ hostRef: config.hostName }, '[Main] Session catalog publisher started')
+
+  // After the publisher: its first poll may start a rebuild right away.
+  sessionCatalogRebuilder = new SessionCatalogRebuilder({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    // Created right after this; a host that is not stateless has none and is
+    // always active.
+    getLifecycleState: () => statelessHeartbeat?.getState() ?? 'active',
+    holdMs: config.sessionCatalogRebuildHoldMs,
+    pollIntervalMs: config.sessionCatalogRebuildPollMs,
+  })
+  sessionCatalogRebuilder.start()
 }
 
 /**
@@ -2615,7 +3773,7 @@ function startStatelessHeartbeat(): void {
     // the store's RAM cache (reconcilePinning), so the in-RAM scan cannot
     // miss an active or awaiting session.
     getConditions: () => {
-      let activeTask = false
+      let activeTask = inFlightChannelAttachmentIngests.count > 0
       let awaitingApproval = false
       for (const { conversation } of handle.store.listByPrefix('')) {
         if (
@@ -2655,16 +3813,29 @@ function startStatelessHeartbeat(): void {
         // scheduler store per tick (in-RAM jobs-map scan); no scheduler wired
         // means no schedules exist on this host.
         activeCronSchedules: cronScheduler !== null && cronScheduler.hasEnabledJobs(),
+        catalogSync: catalogSyncHold(sessionCatalogPublisher, sessionCatalogRebuilder, Date.now()),
       }
     },
-    flushFinalCheckpoint: () => persistQueue.drain(),
+    flushFinalCheckpoint: async () => {
+      await inFlightChannelAttachmentIngests.waitForAll()
+      await persistQueue.drain()
+    },
+    // The final checkpoint may have left catalog rows the last cycle has not
+    // counted; one more cycle, bounded, refreshes the gate before the re-check.
+    flushCatalog: () =>
+      sessionCatalogPublisher?.flushNow({ timeoutMs: SESSION_CATALOG_FLUSH_TIMEOUT_MS }) ??
+      Promise.resolve(),
   })
   rpcServer.setLifecycleGate(heartbeat)
   heartbeat.start()
   statelessHeartbeat = heartbeat
-  console.log(
-    `[Main] Stateless heartbeat started (interval=${config.statelessHeartbeatIntervalMs}ms, ` +
-      `target=${config.mcpHostGatewayUrl})`
+  logger.info(
+    {
+      detail:
+        `[Main] Stateless heartbeat started (interval=${config.statelessHeartbeatIntervalMs}ms, ` +
+        `target=${config.mcpHostGatewayUrl})`,
+    },
+    'Host runtime status'
   )
 }
 
@@ -2673,13 +3844,13 @@ function startStatelessHeartbeat(): void {
  */
 async function shutdown(signal: string): Promise<void> {
   if (isShuttingDown) {
-    console.log('[Main] Shutdown already in progress...')
+    logger.info({}, '[Main] Shutdown already in progress...')
     return
   }
   isShuttingDown = true
   mcpInitializationGeneration += 1
 
-  console.log(`[Main] Received ${signal}, shutting down`)
+  logger.info({ signal: signal }, '[Main] Received , shutting down')
 
   // Fence MCP authority and detach live tools before any awaited shutdown
   // phase. Delayed polls and in-flight connects cannot reopen a closed manager.
@@ -2693,6 +3864,7 @@ async function shutdown(signal: string): Promise<void> {
 
   // Stop components in order
   stopRuntimeAuthProactiveRefresh()
+  stopPr2ReadinessReporter?.()
   hostWatcher?.stop()
   llmHookWatcher?.stop()
   configStore?.stop()
@@ -2700,9 +3872,21 @@ async function shutdown(signal: string): Promise<void> {
   mcpAuthorityStalenessDeadline.clear()
   stopMcpStatusHeartbeat()
   statelessHeartbeat?.stop()
+  // The outbox is durable: whatever is unsent goes out after the next start.
+  // Stop scheduling now; the bounded wait for a cycle in flight runs alongside
+  // the rest of the shutdown and is awaited only before the store closes, so a
+  // hung control-api cannot eat into the grace period the store drain needs.
+  const catalogPublisherStopped = Promise.all([
+    sessionCatalogPublisher?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+    sessionCatalogRebuilder?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+  ])
   if (guardrailResolveTimer) {
     clearInterval(guardrailResolveTimer)
     guardrailResolveTimer = null
+  }
+  if (channelAttachmentSweepTimer) {
+    clearInterval(channelAttachmentSweepTimer)
+    channelAttachmentSweepTimer = null
   }
 
   if (agent) {
@@ -2717,10 +3901,7 @@ async function shutdown(signal: string): Promise<void> {
       usageReporter.stop()
       await usageReporter.drain()
     } catch (err) {
-      console.warn(
-        '[Main] UsageReporter drain failed during shutdown:',
-        err instanceof Error ? err.message : String(err)
-      )
+      logger.warn({ err: err }, '[Main] UsageReporter drain failed during shutdown:')
     }
   }
   if (governedRunReporter) {
@@ -2728,10 +3909,7 @@ async function shutdown(signal: string): Promise<void> {
       governedRunReporter.stop()
       await governedRunReporter.drain()
     } catch (err) {
-      console.warn(
-        '[Main] GovernedRunReporter drain failed during shutdown:',
-        err instanceof Error ? err.message : String(err)
-      )
+      logger.warn({ err: err }, '[Main] GovernedRunReporter drain failed during shutdown:')
     }
   }
 
@@ -2742,24 +3920,35 @@ async function shutdown(signal: string): Promise<void> {
   await pluginWorkloadSdkBootstrapServer?.stop()
   await pluginWorkloadSdkServer?.stop()
   await rpcServer?.stop()
+  await inFlightChannelAttachmentIngests.waitForAll()
 
-  // T2.1 — drain pending DB writes, then terminate the SQLite worker.
+  // T2.1 — drain pending DB writes, then terminate the SQLite worker. A
+  // write that could not be persisted makes the process exit 1.
+  let exitCode = 0
+  await catalogPublisherStopped
   if (conversationStoreHandle) {
+    const handle = conversationStoreHandle
+    exitCode = await storeShutdownExitCode(() => handle.shutdown())
+  }
+
+  if (gfsRuntimeStop) {
     try {
-      await conversationStoreHandle.shutdown()
+      await gfsRuntimeStop()
     } catch (err) {
-      console.warn('[Main] ConversationStore shutdown raised:', err)
+      logger.warn({ err: err }, '[Main] GFS download store shutdown raised:')
+    } finally {
+      gfsRuntimeStop = null
     }
   }
 
-  process.exit(0)
+  process.exit(exitCode)
 }
 
 /**
  * Start the MCP Host service in dev mode.
  */
 async function startDevMode(): Promise<void> {
-  console.log('[Main] Starting in DEV MODE')
+  logger.info({}, '[Main] Starting in DEV MODE')
 
   // Use API keys from environment variables. Registry-driven: read each
   // provider's credential slots by env var (ALL_PROVIDERS order = dev priority).
@@ -2785,11 +3974,18 @@ async function startDevMode(): Promise<void> {
     // Safe `!`: the `ALL_PROVIDERS.every(p => !keys[p])` throw-guard above
     // already proved at least one key is present.
     const provider = ALL_PROVIDERS.find(p => keys[p])!
+    const defaultModel = descriptorFor(provider).defaultModel
+    if (!defaultModel) {
+      throw new Error(`[Main] auto-detected provider '${provider}' requires an explicit model`)
+    }
     hostSpec = {
       ...hostSpec,
-      model: { provider, name: descriptorFor(provider).defaultModel },
+      model: { provider, name: defaultModel },
     }
-    console.log(`[Main] Auto-detected provider: ${provider} (based on available API key)`)
+    logger.info(
+      { provider: provider },
+      '[Main] Auto-detected provider: (based on available API key)'
+    )
   }
 
   // Phase 6: Attach approval config to host spec if provided via env var
@@ -2809,19 +4005,30 @@ async function startDevMode(): Promise<void> {
   // R5 — parse `spec.llmPolicy` (dev mode has no ConfigStore, so fallback
   // providers won't build — failover stays inert, byte-identical to today).
   refreshFailoverPolicy(host)
+  currentHost = host
   await initializeProvider(host, keys)
 
   // Initialize MCP manager
-  mcpManager = new McpManager(config.mcpProxyEnabled ? config.mcpProxyUrl : undefined)
+  mcpManager = new McpManager(
+    config.mcpProxyEnabled ? config.mcpProxyUrl : undefined,
+    undefined,
+    createMcpTokenProviderFactory(),
+    {
+      grantExistence: (queries, { timeoutMs }) =>
+        checkGrantExistence({ ...brokerTokenProviderDeps(), timeoutMs }, queries),
+      userPartitionMax: OAUTH_USER_PARTITION_MAX,
+      catalogBootstrap: config.mcpCatalogBootstrap,
+    }
+  )
 
   if (config.devMcpServers && config.devMcpServers.length > 0) {
-    console.log(`[Main] Adding ${config.devMcpServers.length} dev MCP server(s)`)
+    logger.info({ length: config.devMcpServers.length }, '[Main] Adding dev MCP server(s)')
     await admitDevelopmentMcpServers(config.devMcpServers, mcpManager)
 
     const tools = mcpManager.getAllTools()
-    console.log(`[Main] Total tools available: ${tools.length}`)
+    logger.info({ length: tools.length }, '[Main] Total tools available:')
   } else {
-    console.log('[Main] No MCP servers configured in dev mode')
+    logger.info({}, '[Main] No MCP servers configured in dev mode')
   }
 
   // Initialize agent (after provider and MCP manager are ready)
@@ -2833,12 +4040,15 @@ async function startDevMode(): Promise<void> {
   // Start RPC server
   await startRPCServer()
 
+  // Before the heartbeat: its drain gate reads the publisher.
+  startSessionCatalogPublisher()
+
   // Stage 3 — stateless lifecycle heartbeat + reversible DRAINING fence.
   startStatelessHeartbeat()
 
-  console.log(`[Main] Approval system: ${config.enableApproval ? 'ENABLED' : 'DISABLED'}`)
-  console.log('\n[Main] MCP Host running in dev mode. Press Ctrl+C to exit.')
-  console.log('[Main] Waiting for messages from channel-reader...\n')
+  logger.info({ detail: config.enableApproval ? 'ENABLED' : 'DISABLED' }, '[Main] Approval system:')
+  logger.info({}, '[Main] MCP Host running in dev mode. Press Ctrl+C to exit.')
+  logger.info({}, '[Main] Waiting for messages from channel-reader...')
 
   // Handle graceful shutdown
   process.once('SIGTERM', () => shutdown('SIGTERM'))
@@ -2849,15 +4059,15 @@ async function startDevMode(): Promise<void> {
  * Start the MCP Host service in production mode.
  */
 async function startProductionMode(): Promise<void> {
-  console.log('[Main] Starting in PRODUCTION MODE')
-  console.log(`[Main] Host name: ${config.hostName}`)
-  console.log(`[Main] Namespace: ${config.namespace}`)
-  console.log(`[Main] Context Mapper URL: ${config.contextMapperUrl}`)
+  logger.info({}, '[Main] Starting in PRODUCTION MODE')
+  logger.info({ hostName: config.hostName }, '[Main] Host name:')
+  logger.info({ namespace: config.namespace }, '[Main] Namespace:')
+  logger.info({}, 'Context mapper configured')
 
   const host = await getHost(config.hostName)
 
   if (!host) {
-    console.error(`[Main] Host CRD not found: ${config.hostName}`)
+    logger.error({ hostName: config.hostName }, '[Main] Host CRD not found:')
     process.exit(1)
   }
 
@@ -2867,6 +4077,7 @@ async function startProductionMode(): Promise<void> {
   await ensureConfigStore(host)
   const keys = apiKeysFromConfigStore(configStore!)
 
+  currentHost = host
   await initializeProvider(host, keys)
 
   // §3.14 (stateless agents) — Ready never waits for MCP. The agent and the
@@ -2892,7 +4103,7 @@ async function startProductionMode(): Promise<void> {
       !!hooks &&
       Object.values(hooks).some(refs => Array.isArray(refs) && refs.some(r => r?.id === name))
     if (referenced) {
-      console.log(`[Main] Referenced LlmHook ${name} changed — re-resolving guardrails`)
+      logger.info({ name: name }, '[Main] Referenced LlmHook changed — re-resolving guardrails')
       void applyResolvedGuardrails()
     }
   })
@@ -2903,6 +4114,9 @@ async function startProductionMode(): Promise<void> {
 
   // Start RPC server — readiness answers from here on
   await startRPCServer()
+
+  // Before the heartbeat: its drain gate reads the publisher.
+  startSessionCatalogPublisher()
 
   // Stage 3 — stateless lifecycle heartbeat + reversible DRAINING fence.
   startStatelessHeartbeat()
@@ -2915,9 +4129,9 @@ async function startProductionMode(): Promise<void> {
     afterInitialAttempt: () => ensureContextMapperPolling(),
   })
 
-  console.log(`[Main] Approval system: ${config.enableApproval ? 'ENABLED' : 'DISABLED'}`)
-  console.log('[Main] MCP Host running. Press Ctrl+C to exit.')
-  console.log('[Main] Waiting for messages from channel-reader...\n')
+  logger.info({ detail: config.enableApproval ? 'ENABLED' : 'DISABLED' }, '[Main] Approval system:')
+  logger.info({}, '[Main] MCP Host running. Press Ctrl+C to exit.')
+  logger.info({}, '[Main] Waiting for messages from channel-reader...')
 
   // Handle graceful shutdown
   process.once('SIGTERM', () => shutdown('SIGTERM'))
@@ -2937,7 +4151,12 @@ async function startPluginWorkloadSdkOnlyMode(): Promise<void> {
     )
   }
 
-  console.log(`[Main] Starting in SDK-ONLY MODE (recipe: ${config.workflowRecipeName})`)
+  logger.info(
+    { workflowRecipeName: config.workflowRecipeName },
+    '[Main] Starting in SDK-ONLY MODE (recipe: )'
+  )
+  setCodexPolicyBindingReader(() => sdkOnlyBindingAsPolicy())
+  setGrokPolicyBindingReader(() => sdkOnlyGrokBindingAsPolicy())
 
   if (!runtimeAuth) runtimeAuth = createMcpHostRuntimeAuth()
   if (!runtimeAuth) {
@@ -3004,7 +4223,7 @@ async function startPluginWorkloadSdkOnlyMode(): Promise<void> {
     throw err
   }
 
-  console.log('[Main] SDK-only mcp-host ready — waiting for WRC identity bootstrap')
+  logger.info({}, '[Main] SDK-only mcp-host ready — waiting for WRC identity bootstrap')
   process.once('SIGTERM', () => shutdown('SIGTERM'))
   process.once('SIGINT', () => shutdown('SIGINT'))
 }
@@ -3013,15 +4232,16 @@ async function startPluginWorkloadSdkOnlyMode(): Promise<void> {
  * Main entry point.
  */
 async function main(): Promise<void> {
-  console.log('='.repeat(50))
-  console.log('MCP Host - Starting')
-  console.log('='.repeat(50))
+  logger.info({ detail: '='.repeat(50) }, 'Host runtime status')
+  logger.info({}, 'MCP Host - Starting')
+  logger.info({ detail: '='.repeat(50) }, 'Host runtime status')
 
   // M-18: Startup validation — crash-fail if auth is enabled but keys are missing.
   // Silently disabling auth leaves workflow endpoints unauthenticated with no indication
   // in metrics or logs that auth is off. In workflow mode this is always a misconfiguration.
   if (config.enableAuth && !config.authJwtPublicKey) {
-    console.error(
+    logger.error(
+      {},
       '[Main] FATAL: enableAuth=true but CLERUM_AUTH_JWT_PUBLIC_KEY is not set — refusing to start'
     )
     process.exit(1)
@@ -3031,8 +4251,9 @@ async function main(): Promise<void> {
     (config.runtimeKind === 'workflow' || config.runtimeKind === 'sdk-only') &&
     !config.wrcPublicKey
   ) {
-    console.error(
-      `[Main] FATAL: enableAuth=true in ${config.runtimeKind} mode but WRC_PUBLIC_KEY_PEM is not set — refusing to start`
+    logger.error(
+      { runtimeKind: config.runtimeKind },
+      '[Main] FATAL: enableAuth=true in mode but WRC_PUBLIC_KEY_PEM is not set — refusing to start'
     )
     process.exit(1)
   }
@@ -3051,7 +4272,7 @@ async function main(): Promise<void> {
     })
   } catch (err) {
     if (err instanceof StatelessBootError) {
-      console.error(`[Main] FATAL: ${err.message}`)
+      logger.error({ err: err }, '[Main] FATAL:')
       process.exit(1)
     }
     throw err
@@ -3064,7 +4285,7 @@ async function main(): Promise<void> {
     })
   } catch (err) {
     if (err instanceof StatelessCronPolicyError) {
-      console.error(`[Main] FATAL: ${err.message}`)
+      logger.error({ err: err }, '[Main] FATAL:')
       process.exit(1)
     }
     throw err
@@ -3076,7 +4297,8 @@ async function main(): Promise<void> {
   // stateless Host could never report activity and would poison HCC's
   // suspend decisions.
   if (config.statelessLifecycle && !config.mcpHostGatewayUrl) {
-    console.error(
+    logger.error(
+      {},
       '[Main] FATAL: CLERUM_STATELESS_LIFECYCLE=true but MCP_HOST_GATEWAY_URL is not set — refusing to start'
     )
     process.exit(1)
@@ -3094,8 +4316,9 @@ async function main(): Promise<void> {
       missingApprovalVars.push('MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE')
     }
     if (missingApprovalVars.length > 0) {
-      console.error(
-        `[Main] FATAL: Workflow mode enabled but runtime token vars missing: ${missingApprovalVars.join(', ')} — refusing to start`
+      logger.error(
+        { detail: missingApprovalVars.join(', ') },
+        '[Main] FATAL: Workflow mode enabled but runtime token vars missing: — refusing to start'
       )
       process.exit(1)
     }
@@ -3106,10 +4329,13 @@ async function main(): Promise<void> {
   await dispatchMcpHostRuntime(config.runtimeKind, {
     sdkOnly: startPluginWorkloadSdkOnlyMode,
     workflow: async () => {
-      console.log(`[Main] Starting in WORKFLOW MODE (recipe: ${config.workflowRecipeName})`)
+      logger.info(
+        { workflowRecipeName: config.workflowRecipeName },
+        '[Main] Starting in WORKFLOW MODE (recipe: )'
+      )
 
       const { WorkflowService } = await import('./workflow/workflowService')
-      const { McpClient } = await import('./mcp/client')
+      const { McpClient, staticTokenProvider } = await import('./mcp/client')
 
       rpcServer = new RPCServer(config.serverPort)
 
@@ -3119,12 +4345,11 @@ async function main(): Promise<void> {
       const mcpClientFactory = (server: { name: string; url: string; authToken?: string }) => {
         const info = {
           name: server.name,
-          contextRef: '',
           transport: { type: 'streamableHttp' as const, url: server.url },
           enabled: true,
           status: { deployed: true, ready: true },
         } as McpServerInfo
-        const client = new McpClient(info, server.authToken)
+        const client = new McpClient(info, staticTokenProvider(server.authToken))
         return {
           connect: (options?: { timeoutMs?: number; signal?: AbortSignal }) =>
             client.connect(options),
@@ -3223,7 +4448,7 @@ async function main(): Promise<void> {
         await pluginWorkloadSdkServer.start()
       }
 
-      console.log('[Main] Workflow mcp-host ready — waiting for /configure from WRC')
+      logger.info({}, '[Main] Workflow mcp-host ready — waiting for /configure from WRC')
       process.once('SIGTERM', () => shutdown('SIGTERM'))
       process.once('SIGINT', () => shutdown('SIGINT'))
     },
@@ -3235,11 +4460,40 @@ async function main(): Promise<void> {
       }
     },
   })
+  if (runtimeAuth) stopPr2ReadinessReporter = startPr2ReadinessReporter(runtimeAuth)
 }
 
 // Run main only when this module is the executable entry point. Keeping imports
 // side-effect free allows the authoritative initialization contract to be
 // regression-tested without starting the service.
+/**
+ * Test seams for main's own RPC wiring. A suite installs the agent and starts
+ * the RPC server main wires, so it exercises main's handlers instead of copies
+ * of them. Production never calls these.
+ */
+export const mainRpcTestSeams = {
+  setAgent(next: AgentStateMachine | null): void {
+    agent = next
+  },
+  /** The agent initializeAgent builds, without the rest of the boot. */
+  createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateMachine {
+    return createAgent(queue, lifecycle)
+  },
+  setMessageQueue(next: MessageQueue | null): void {
+    messageQueue = next
+  },
+  setTaskLifecycle(next: TaskLifecycle | null): void {
+    taskLifecycle = next
+  },
+  failoverEngine(): FailoverEngine | null {
+    return failoverEngine
+  },
+  async startRPCServer(): Promise<RPCServer> {
+    await startRPCServer()
+    return rpcServer!
+  },
+}
+
 if (require.main === module) {
   // Global crash guards (defense-in-depth): a throw that escapes a stray event
   // listener (e.g. a transport listener) must be LOGGED, not a silent process
@@ -3247,14 +4501,17 @@ if (require.main === module) {
   // and exit non-zero for a clean k8s restart; an unhandledRejection is logged
   // for triage but is not treated as fatal on its own.
   process.on('uncaughtException', (err, origin) => {
-    console.error(`[Main] FATAL uncaughtException (${origin}):`, err)
+    logger.error({ origin: origin, err: err }, '[Main] FATAL uncaughtException ():')
     process.exit(1)
   })
   process.on('unhandledRejection', reason => {
-    console.error('[Main] unhandledRejection:', reason)
+    logger.error(
+      { err: reason instanceof Error ? reason : new Error('Unhandled rejection') },
+      '[Main] unhandledRejection:'
+    )
   })
   main().catch(error => {
-    console.error('[Main] Fatal error:', error)
+    logger.error({ err: error }, '[Main] Fatal error:')
     process.exit(1)
   })
 }

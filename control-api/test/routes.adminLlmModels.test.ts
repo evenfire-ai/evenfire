@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
+import { AllowlistPublishRetry } from '../src/services/llmAllowlistPublishRetry.js'
+import { makeFakeDb } from './helpers/llmCatalogSyncFakeDb.js'
+import { loadStub, trimSnapshot } from './helpers/modelsDevFixtures.js'
 import { MockGateway } from './mockGateway.js'
 
 const mockPoolQuery = vi.fn()
@@ -21,6 +25,9 @@ vi.mock('../src/db.js', () => ({
   advisoryLockModelName: async () => {},
   advisoryLockModelNames: async () => {},
   boundCarrierTransactionIdleTimeout: async () => {},
+  assertCarrierTransactionAlive: async (db: { query: (...a: unknown[]) => unknown }) => {
+    await db.query('SELECT 1')
+  },
 }))
 
 vi.mock('../src/utils/auth/adminAuthToken.js', () => ({
@@ -35,7 +42,10 @@ vi.mock('../src/services/adminAuthService.js', () => ({
 const mockSyncDiscoveredModels = vi.fn()
 const mockGetLastCatalogSyncRun = vi.fn()
 
-vi.mock('../src/services/llmCatalogSync.js', () => ({
+vi.mock('../src/services/llmCatalogSync.js', async importOriginal => ({
+  CatalogPublishAfterCommitError: (
+    await importOriginal<typeof import('../src/services/llmCatalogSync.js')>()
+  ).CatalogPublishAfterCommitError,
   syncDiscoveredModels: (...args: unknown[]) => mockSyncDiscoveredModels(...args),
   getLastCatalogSyncRun: (...args: unknown[]) => mockGetLastCatalogSyncRun(...args),
 }))
@@ -106,7 +116,7 @@ describe('admin llm-models routes', () => {
     await request(app()).get('/api/v1/admin/llm-models').expect(401)
   })
 
-  it('POST /admin/llm-models/discovery/sync runs the sync and does NOT materialize the ConfigMap', async () => {
+  it('POST /admin/llm-models/discovery/sync passes the gateway materializer to the sync', async () => {
     const summary = {
       source: 'vendored' as const,
       fetchedAt: '2026-07-13T00:00:00.000Z',
@@ -114,6 +124,8 @@ describe('admin llm-models routes', () => {
       added: 3,
       updated: 5,
       staled: 1,
+      enabledImageInputChanged: 0,
+      materialized: false,
     }
     mockSyncDiscoveredModels.mockResolvedValueOnce(summary)
     const gateway = new MockGateway('mcp-server')
@@ -123,9 +135,83 @@ describe('admin llm-models routes', () => {
     const res = await authed('post', '/api/v1/admin/llm-models/discovery/sync', gateway).expect(200)
     expect(res.body).toEqual(summary)
     expect(mockSyncDiscoveredModels).toHaveBeenCalledTimes(1)
-    // Discovery writes enabled=false rows → the allowlist ConfigMap must NOT be
-    // re-materialized (it would be a no-op, but the invariant is asserted here).
+
+    // The route no longer decides whether to publish: it hands the sync the
+    // cluster-backed materializer and the SERVICE decides (it alone knows
+    // whether an enabled row's evidence changed). Assert the handed object is
+    // the gateway's, by exercising it — `llmAllowedModelsConfigMap()` returns a
+    // fresh wrapper each call, so identity would prove nothing.
+    const passed = mockSyncDiscoveredModels.mock.calls[0]?.[0] as {
+      materializer?: { materialize: () => Promise<void> }
+    }
+    expect(passed.materializer).toBeDefined()
     expect(materialize).not.toHaveBeenCalled()
+    await passed.materializer!.materialize()
+    expect(materialize).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [409, 409],
+    [503, 500],
+  ])(
+    'POST /admin/llm-models/discovery/sync answers a committed run whose publish failed with %i like the publish error itself (%i)',
+    async (causeStatus, expected) => {
+      const { CatalogPublishAfterCommitError } = await import('../src/services/llmCatalogSync.js')
+      const cause = Object.assign(new Error('publish failed'), { statusCode: causeStatus })
+      mockSyncDiscoveredModels.mockRejectedValueOnce(
+        new CatalogPublishAfterCommitError(cause, true)
+      )
+      const res = await authed(
+        'post',
+        '/api/v1/admin/llm-models/discovery/sync',
+        new MockGateway('mcp-server')
+      )
+      expect(res.status).toBe(expected)
+    }
+  )
+
+  it('POST /admin/llm-models/discovery/sync forwards a K8s 4xx from the post-commit publish as the apiserver status', async () => {
+    // What the real sync throws when the real writer's replace is refused by
+    // the apiserver: the error the route receives, not a hand-built one.
+    const statusMessage = 'configmaps "clerum-llm-allowed-models" is forbidden'
+    const headerSecret = 'audit-id-5e1f-secret'
+    const actual = await vi.importActual<typeof import('../src/services/llmCatalogSync.js')>(
+      '../src/services/llmCatalogSync.js'
+    )
+    const db = makeFakeDb()
+    db.cluster.failNextWrites(
+      3,
+      new ApiException(
+        403,
+        'Forbidden',
+        JSON.stringify({ kind: 'Status', status: 'Failure', message: statusMessage, code: 403 }),
+        { 'audit-id': headerSecret }
+      )
+    )
+    const retry = new AllowlistPublishRetry()
+    const thrown = await actual
+      .syncDiscoveredModels(
+        {
+          materializer: db.materializer,
+          publishRetry: retry,
+          loadCatalog: loadStub(trimSnapshot({ anthropic: 1 }), 'live'),
+          minPlausibleLiveTotal: 1,
+        },
+        db.connector
+      )
+      .catch(err => err)
+    retry.stop()
+    expect(thrown).toBeInstanceOf(actual.CatalogPublishAfterCommitError)
+    mockSyncDiscoveredModels.mockRejectedValueOnce(thrown)
+
+    const res = await authed(
+      'post',
+      '/api/v1/admin/llm-models/discovery/sync',
+      new MockGateway('mcp-server')
+    )
+    expect(res.status).toBe(403)
+    expect(res.body.error).toBe(statusMessage)
+    expect(JSON.stringify(res.body)).not.toContain(headerSecret)
   })
 
   it('POST /admin/llm-models/discovery/sync requires admin auth (401 unauthenticated)', async () => {
@@ -219,6 +305,94 @@ describe('admin llm-models routes', () => {
     expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 
+  it('POST /admin/llm-models accepts curated evidence and stores it (#654)', async () => {
+    const capability = {
+      state: 'supported',
+      evidence: {
+        source: 'curated',
+        reference: 'https://docs.z.ai/guides/vlm/glm-5.3-flash',
+        checkedAt: '2026-09-16T00:00:00.000Z',
+      },
+    }
+    mockPoolQuery
+      .mockResolvedValueOnce({
+        rows: [{ ...MODEL_ROW, provider: 'zai', model: 'glm-5.3-flash', image_input: capability }],
+        rowCount: 1,
+      })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // audit
+    const res = await authed('post', '/api/v1/admin/llm-models')
+      .send({ provider: 'zai', model: 'glm-5.3-flash', image_input: capability })
+      .expect(201)
+    expect(res.body.image_input).toEqual(capability)
+    const insert = mockPoolQuery.mock.calls[0]
+    expect(String(insert[0])).toMatch(/image_input/)
+    expect((insert[1] as unknown[])[5]).toBe(JSON.stringify(capability))
+  })
+
+  it('POST /admin/llm-models rejects a known claim without evidence with 400 (#654)', async () => {
+    const res = await authed('post', '/api/v1/admin/llm-models')
+      .send({ provider: 'zai', model: 'glm-5.3', image_input: { state: 'supported' } })
+      .expect(400)
+    expect(res.body.error).toBe('invalid_request')
+    expect(res.body.details[0].field).toBe('image_input')
+    expect(mockPoolQuery).not.toHaveBeenCalled()
+  })
+
+  it('POST /admin/llm-models rejects a state-less payload without touching the database (#654)', async () => {
+    // `{}` and `{"state": null}` are exactly the payloads a total CHECK has to
+    // catch, so the writer must refuse them before the INSERT is attempted.
+    for (const image_input of [{}, { state: null }]) {
+      const res = await authed('post', '/api/v1/admin/llm-models')
+        .send({ provider: 'zai', model: 'glm-5.3', image_input })
+        .expect(400)
+      expect(res.body.error).toBe('invalid_request')
+      expect(res.body.details[0].field).toBe('image_input')
+    }
+    expect(mockPoolQuery).not.toHaveBeenCalled()
+  })
+
+  it('PUT /admin/llm-models/:id rejects discovery-sourced known support without validUntil', async () => {
+    const res = await authed('put', `/api/v1/admin/llm-models/${MODEL_ROW.id}`)
+      .send({
+        image_input: {
+          state: 'supported',
+          evidence: {
+            source: 'discovery',
+            reference: 'https://models.dev/api.json',
+            checkedAt: '2026-09-16T00:00:00.000Z',
+          },
+        },
+      })
+      .expect(400)
+    expect(res.body.details[0].field).toBe('image_input')
+    expect(mockPoolQuery).not.toHaveBeenCalled()
+  })
+
+  it('PUT /admin/llm-models/:id clears evidence on an explicit null (#654)', async () => {
+    // A metadata edit that keeps the pair enabled takes no gate/lock: route read,
+    // service locked read, UPDATE, audit.
+    mockPoolQuery
+      .mockResolvedValueOnce({
+        rows: [{ ...MODEL_ROW, image_input: { state: 'unknown' } }],
+        rowCount: 1,
+      })
+      .mockResolvedValueOnce({
+        rows: [{ ...MODEL_ROW, image_input: { state: 'unknown' } }],
+        rowCount: 1,
+      })
+      .mockResolvedValueOnce({ rows: [{ ...MODEL_ROW, image_input: null }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+    const res = await authed('put', `/api/v1/admin/llm-models/${MODEL_ROW.id}`)
+      .send({ image_input: null })
+      .expect(200)
+    expect(res.body.image_input).toEqual({ state: 'unknown' })
+    const update = mockPoolQuery.mock.calls.find(c =>
+      /^UPDATE llm_allowed_models/.test(String(c[0]))
+    )
+    expect(update).toBeDefined()
+    expect((update![1] as unknown[])[0]).toBeNull()
+  })
+
   it('POST /admin/llm-models maps a unique violation to 409', async () => {
     mockPoolQuery.mockRejectedValueOnce(Object.assign(new Error('dup'), { code: '23505' }))
     const res = await authed('post', '/api/v1/admin/llm-models')
@@ -249,7 +423,7 @@ describe('admin llm-models routes', () => {
     mockPoolQuery
       .mockResolvedValueOnce({ rows: [MODEL_ROW], rowCount: 1 }) // gate getAllowedModel
       .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // grant-impact query → none
-      .mockResolvedValueOnce({ rows: [MODEL_ROW], rowCount: 1 }) // updateAllowedModel read
+      .mockResolvedValueOnce({ rows: [MODEL_ROW], rowCount: 1 }) // updateAllowedModel locked read
       .mockResolvedValueOnce({ rows: [{ ...MODEL_ROW, enabled: false }], rowCount: 1 }) // UPDATE
       .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // audit
     const res = await authed('put', `/api/v1/admin/llm-models/${MODEL_ROW.id}`)
@@ -276,14 +450,20 @@ describe('admin llm-models routes', () => {
 
   it('DELETE /admin/llm-models/:id returns 204 on success', async () => {
     // A DELETE always runs the impact gate first: gate read + grant-impact query,
-    // then the delete's own read/DELETE/audit. Empty MockGateway → no impact.
+    // then DELETE … RETURNING, the catalog tombstone and the audit. Empty
+    // MockGateway → no impact.
+    const removed = { provider: MODEL_ROW.provider, model: MODEL_ROW.model }
     mockPoolQuery
       .mockResolvedValueOnce({ rows: [MODEL_ROW], rowCount: 1 }) // gate getAllowedModel
       .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // grant-impact query → none
-      .mockResolvedValueOnce({ rows: [MODEL_ROW], rowCount: 1 }) // deleteAllowedModel read
-      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // DELETE
+      .mockResolvedValueOnce({ rows: [removed], rowCount: 1 }) // DELETE … RETURNING
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // tombstone
       .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // audit
     await authed('delete', `/api/v1/admin/llm-models/${MODEL_ROW.id}`).expect(204)
+    const tombstone = mockPoolQuery.mock.calls.find(c =>
+      /INSERT INTO llm_catalog_dismissed/.test(String(c[0]))
+    )
+    expect(tombstone![1]).toEqual([removed.provider, removed.model])
   })
 
   it('DELETE /admin/llm-models/:id returns 404 when the row is missing', async () => {

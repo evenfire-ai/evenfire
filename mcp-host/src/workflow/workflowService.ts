@@ -11,11 +11,18 @@ import { BudgetClient } from '../budget/budgetClient'
 import type { BudgetVerdict } from '../budget/types'
 import { createGetCapabilitiesTool } from '../capabilities/getCapabilitiesTool'
 import { config } from '../config'
-import { FinishReason, type ToolDefinition } from '../core/types'
+import {
+  logToolCallsTruncated,
+  truncatedToolCallMessages,
+  truncationBudgetSpent,
+  truncationOutputTokens,
+} from '../core/orchestration/truncatedToolCalls'
+import { FinishReason, type ToolCall, type ToolDefinition } from '../core/types'
 import { buildGfsReadTools, buildGfsWriteTools } from '../internalTools/gfs'
 import { createGfscClient, hasGfsRuntimeAccess } from '../internalTools/gfsClient'
 import { SingleTurnProvider, createLLMProvider } from '../llm'
-import { type LlmProvider, descriptorFor, isLlmProvider, primarySlot } from '../llm/registryCore'
+import { type LlmProvider, descriptorFor, isLlmProvider } from '../llm/registryCore'
+import { logger } from '../logger'
 import {
   configurePluginWorkloadSdkBootstrapIdentity,
   resolvePluginWorkloadSdkBootstrapCapabilityFamily,
@@ -56,20 +63,90 @@ import { type McpHostRuntimeAuth, gateStep, refreshWithRecovery } from './userAp
  * later phase. `provider` is validated by the caller via `isLlmProvider`.
  */
 function monoCredentialBag(provider: LlmProvider, apiKey: string): ApiKeys {
-  return { [provider]: { [primarySlot(descriptorFor(provider)).dataKey]: apiKey } }
+  // Literal keys only. A computed `[provider]` / `[dataKey]` pair is
+  // `js/remote-property-injection` even after `isLlmProvider` — CodeQL does
+  // not treat that guard as a sanitizer. oauth-broker is keyless.
+  switch (provider) {
+    case 'openai':
+      return { openai: { 'openai-api-key': apiKey } }
+    case 'claude':
+      return { claude: { 'claude-api-key': apiKey } }
+    case 'zai':
+      return { zai: { 'zai-api-key': apiKey } }
+    case 'bailian':
+      return { bailian: { 'bailian-api-key': apiKey } }
+    case 'vertex':
+      return { vertex: { 'vertex-service-account-json': apiKey } }
+    case 'bedrock':
+      return { bedrock: { 'aws-access-key-id': apiKey } }
+    case 'openrouter':
+      return { openrouter: { 'openrouter-api-key': apiKey } }
+    case 'gemini':
+      return { gemini: { 'gemini-api-key': apiKey } }
+    case 'deepseek':
+      return { deepseek: { 'deepseek-api-key': apiKey } }
+    case 'groq':
+      return { groq: { 'groq-api-key': apiKey } }
+    case 'together':
+      return { together: { 'together-api-key': apiKey } }
+    case 'fireworks':
+      return { fireworks: { 'fireworks-api-key': apiKey } }
+    case 'mistral':
+      return { mistral: { 'mistral-api-key': apiKey } }
+    case 'xai':
+      return { xai: { 'xai-api-key': apiKey } }
+    case 'cerebras':
+      return { cerebras: { 'cerebras-api-key': apiKey } }
+    case 'deepinfra':
+      return { deepinfra: { 'deepinfra-api-key': apiKey } }
+    case 'perplexity':
+      return { perplexity: { 'perplexity-api-key': apiKey } }
+    case 'moonshot':
+      return { moonshot: { 'moonshot-api-key': apiKey } }
+    case 'nebius':
+      return { nebius: { 'nebius-api-key': apiKey } }
+    case 'novita':
+      return { novita: { 'novita-api-key': apiKey } }
+    case 'minimax':
+      return { minimax: { 'minimax-api-key': apiKey } }
+    case 'azure':
+      return { azure: { 'azure-openai-api-key': apiKey } }
+    case 'codex-subscription':
+      return {}
+    case 'grok-subscription':
+      return {}
+    default: {
+      const _exhaustive: never = provider
+      void _exhaustive
+      return {}
+    }
+  }
+}
+
+function credentialBagForProvider(provider: LlmProvider, apiKey: string): ApiKeys {
+  // oauth-broker has no static slot. primarySlot → requireStaticCredentialSlot
+  // throws; a keyless Codex configure must not take that path.
+  if (descriptorFor(provider).authMode === 'oauth-broker') return {}
+  return monoCredentialBag(provider, apiKey)
 }
 
 const MAX_SOUL_BYTES = 64 * 1024 // 64KB
 const DEFAULT_TIMEOUT_SECONDS = 300
 const MAX_WORKFLOW_OUTPUT_TOKENS_CEILING = 65_536
+/** Structured-log component label (preserves the former `[WorkflowService]` prefix). */
+const LOG_COMPONENT = 'WorkflowService'
 const PROVIDER_LENGTH_ERROR =
   'provider_output_length_exceeded: provider stopped because the configured output token limit was reached; write full reports to /output artifacts'
+// Must not contain PROVIDER_LENGTH_ERROR's code: the workflow runtime matches it
+// by substring and never retries a step that carries it.
+const REQUIRED_TOOL_CALL_CUT_AT_LIMIT_ERROR =
+  "required-tool-call-not-made: step required a structured tool call but the last response's tool call was cut at the model's output limit"
 const PROVIDER_LENGTH_CONTINUATION_PROMPT =
   '[SYSTEM] The provider stopped because the output reached the configured token limit. Continue exactly once, preserving continuity. If the complete report is already available as an explicit /output artifact, briefly point to that artifact instead of restating the full content.'
 
 /**
  * Resolve per-step timeout ceiling from CLERUM_MAX_STEP_TIMEOUT_SECONDS.
- * Invalid env values fall back to `fallback` (with console.warn). The
+ * Invalid env values fall back to `fallback` (with a structured warning). The
  * `hardCeiling` clamps egregious env typos so a misconfig cannot pin a step
  * effectively forever. Exported as a pure function for unit-testability.
  */
@@ -82,10 +159,16 @@ export function resolveMaxStepTimeoutSeconds(
   if (env === undefined || env.trim() === '') return fallback
   const n = Number(env)
   if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > hardCeiling) {
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[WorkflowService] Ignoring CLERUM_MAX_STEP_TIMEOUT_SECONDS="${env}" ` +
-        `(must be an integer between ${min} and ${hardCeiling}); falling back to ${fallback}.`
+    logger.warn(
+      {
+        component: LOG_COMPONENT,
+        envVar: 'CLERUM_MAX_STEP_TIMEOUT_SECONDS',
+        value: env,
+        min,
+        max: hardCeiling,
+        fallback,
+      },
+      'Ignoring invalid CLERUM_MAX_STEP_TIMEOUT_SECONDS (must be an integer within bounds); using fallback'
     )
     return fallback
   }
@@ -167,7 +250,7 @@ function defaultLlmFactory(
 ): SingleTurnProvider | null {
   // The provider id IS the ApiKeys record key; validate before indexing.
   if (!isLlmProvider(provider)) return null
-  const keys = monoCredentialBag(provider, apiKey)
+  const keys = credentialBagForProvider(provider, apiKey)
   const modelConfig: import('../types').ModelConfig = {
     provider: provider as import('../types').ModelConfig['provider'],
     name: model,
@@ -178,6 +261,28 @@ function defaultLlmFactory(
 function isLengthFinishReason(reason: unknown): boolean {
   return reason === FinishReason.Length
 }
+
+const TRUNCATED_TOOL_CALLS_HEADER =
+  "[SYSTEM] output_truncated — the previous response was cut off at the model's output limit; none of its tool calls ran."
+
+/**
+ * A step's messages carry no tool-call ids, so the per-call outcome of a
+ * truncated response travels as one user message that names each call.
+ */
+function truncatedToolCallsPrompt(
+  calls: ReadonlyArray<Pick<ToolCall, 'name' | 'arguments'>>,
+  texts: string[]
+): string {
+  const lines = calls.map((call, index) => `- ${call.name}: ${texts[index]}`)
+  return [TRUNCATED_TOOL_CALLS_HEADER, ...lines].join('\n')
+}
+
+// The next iteration goes without tools, so asking to re-issue the cut call
+// in parts would contradict it; the step's answer is its result.
+const TRUNCATED_BEFORE_FINAL_ANSWER_PROMPT = [
+  TRUNCATED_TOOL_CALLS_HEADER,
+  'No more tool calls are available in this step: answer with the results you already have.',
+].join('\n')
 
 function hasSuccessfulArtifact(toolsCalled: ToolCallRecord[]): boolean {
   return toolsCalled.some(record => {
@@ -364,7 +469,7 @@ export class WorkflowService {
     // The provider id IS the ApiKeys record key; validate before indexing.
     if (!isLlmProvider(provider)) return
     this.onLlmConfigured({
-      keys: monoCredentialBag(provider, apiKey),
+      keys: credentialBagForProvider(provider, apiKey),
       provider: provider as import('../types').ModelConfig['provider'],
       defaultModel: model,
     })
@@ -562,6 +667,9 @@ export class WorkflowService {
       input_tokens: usage?.input_tokens ?? 0,
       output_tokens: usage?.output_tokens ?? 0,
     }
+    if (served.provider === 'codex-subscription' || served.provider === 'grok-subscription') {
+      return
+    }
     this.usageReporter.enqueue(event)
   }
 
@@ -602,24 +710,32 @@ export class WorkflowService {
     if (!req.provider) {
       return { configured: false, message: 'provider is required' }
     }
-    if (!req.apiKey) {
-      return { configured: false, message: 'apiKey is required' }
-    }
 
     if (!isLlmProvider(req.provider)) {
       return { configured: false, message: `Unknown provider: ${req.provider}` }
     }
 
-    // SOUL override
+    // oauth-broker (Codex) binds provider/model only. Control API remains the
+    // OAuth custodian; a keyless configure must still swap the in-memory
+    // provider so the next step does not inherit the previous credential.
+    const brokerBacked = descriptorFor(req.provider).authMode === 'oauth-broker'
+    if (!brokerBacked && !req.apiKey) {
+      return { configured: false, message: 'apiKey is required' }
+    }
+    if (brokerBacked && !req.model?.trim()) {
+      return { configured: false, message: 'model is required' }
+    }
+
+    let pendingSoul: string | undefined
     if (req.soulContent !== undefined) {
       if (Buffer.byteLength(req.soulContent, 'utf-8') > MAX_SOUL_BYTES) {
         return { configured: false, message: 'soulContent exceeds 64KB limit' }
       }
-      this.stepSoulContent = req.soulContent
-      this.soulOverrideActive = true
+      pendingSoul = req.soulContent
     }
 
-    const model = req.model ?? 'default'
+    const model = brokerBacked ? (req.model ?? '').trim() : (req.model ?? 'default')
+    const apiKey = brokerBacked ? '' : (req.apiKey ?? '')
     const llmSecretName = WorkflowService.normalizeLlmSecretName(req.llmSecretName)
     if (req.llmSecretName !== undefined && llmSecretName === null) {
       return { configured: false, message: 'llmSecretName must be a valid Kubernetes Secret name' }
@@ -631,15 +747,31 @@ export class WorkflowService {
     if (
       this.currentProviderName === req.provider &&
       this.currentModel === model &&
-      this.currentApiKey === req.apiKey &&
+      this.currentApiKey === apiKey &&
       this.configured
     ) {
       this.currentLlmSecretName = llmSecretName
-      return { configured: true, provider: req.provider, model }
+      if (pendingSoul !== undefined) {
+        this.stepSoulContent = pendingSoul
+        this.soulOverrideActive = true
+      }
+      return {
+        configured: true,
+        provider: req.provider,
+        model,
+        ...oauthIdentityReadiness(req.provider),
+      }
     }
 
-    const provider = this.llmFactory(req.provider, model, req.apiKey)
+    let provider: SingleTurnProvider | null
+    try {
+      provider = this.llmFactory(req.provider, model, apiKey)
+    } catch {
+      this.clearConfiguredProvider()
+      return { configured: false, message: `Failed to create provider: ${req.provider}` }
+    }
     if (!provider) {
+      this.clearConfiguredProvider()
       return { configured: false, message: `Failed to create provider: ${req.provider}` }
     }
 
@@ -652,12 +784,30 @@ export class WorkflowService {
     this.currentProvider = effectiveProvider
     this.currentProviderName = req.provider
     this.currentModel = model
-    this.currentApiKey = req.apiKey
+    this.currentApiKey = apiKey
     this.currentLlmSecretName = llmSecretName
     this.configured = true
-    this.notifyLlmConfigured(req.provider, model, req.apiKey)
+    if (pendingSoul !== undefined) {
+      this.stepSoulContent = pendingSoul
+      this.soulOverrideActive = true
+    }
+    this.notifyLlmConfigured(req.provider, model, apiKey)
 
-    return { configured: true, provider: req.provider, model }
+    return {
+      configured: true,
+      provider: req.provider,
+      model,
+      ...oauthIdentityReadiness(req.provider),
+    }
+  }
+
+  private clearConfiguredProvider(): void {
+    this.currentProvider = null
+    this.currentProviderName = null
+    this.currentModel = null
+    this.currentApiKey = ''
+    this.currentLlmSecretName = null
+    this.configured = false
   }
 
   /**
@@ -683,9 +833,16 @@ export class WorkflowService {
       buildFallback: (entry: ResolvedFallbackEntry) =>
         this.llmFactory(entry.provider, entry.model, entry.apiKey),
       onSwitch: event => {
-        console.warn(
-          `[WorkflowService] LLM failover: ${event.from.provider}/${event.from.model} → ` +
-            `${event.to.provider}/${event.to.model} (reason=${event.reason})`
+        logger.warn(
+          {
+            component: LOG_COMPONENT,
+            fromProvider: event.from.provider,
+            fromModel: event.from.model,
+            toProvider: event.to.provider,
+            toModel: event.to.model,
+            reason: event.reason,
+          },
+          'LLM failover'
         )
       },
     })
@@ -775,6 +932,14 @@ export class WorkflowService {
     }
 
     const router = new StepMcpRouter(this.mcpClientFactory)
+
+    // Spec §3.1.2: a non-empty allowedTools.include is the step's complete
+    // toolset. Absent/empty keeps today's behaviour: every registered tool is
+    // offered when the step declares MCP servers, and none for a text-only step.
+    const allowedToolNames =
+      Array.isArray(req.allowedTools?.include) && req.allowedTools.include.length > 0
+        ? new Set(req.allowedTools.include)
+        : null
     // Register internal output tools (clerum__*) — available to all
     // workflow steps. Also register clerum__get_capabilities so workflow
     // steps can branch on which integrations the operator has set up.
@@ -806,21 +971,16 @@ export class WorkflowService {
     ])
     const validGfsScopes = rawGfsScopes.every(scope => knownGfsScopes.has(scope))
     const gfsScopes = new Set(validGfsScopes ? rawGfsScopes : [])
-    if (requestedGfsToolNames.size > 0 && gfsScopes.size > 0 && hasGfsRuntimeAccess(gfsEnv)) {
-      const gfsClient = createGfscClient(gfsEnv)
-      const scopedGfsTools = [
-        ...(gfsScopes.has('gfs.read') ? buildGfsReadTools(gfsClient) : []),
-        ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient) : []),
-      ].filter(tool => requestedGfsToolNames.has(tool.name))
-      internalTools.push(...scopedGfsTools)
-    }
-    router.registerInternalTools(internalTools, getOutputDir())
     const toolsCalled: ToolCallRecord[] = []
     let totalInputTokens = 0
     let totalOutputTokens = 0
     let lengthContinuationAttempted = false
     let lengthPartialOutput = ''
     let providerOutputLengthExceeded = false
+    // Separate from lengthContinuationAttempted, which is single-use and only
+    // covers text responses.
+    let consecutiveTruncations = 0
+    let truncationsThisStep = 0
     const workflowExecutionId = WorkflowService.getWorkflowExecutionId(req.contextVars)
     const workflowTeamId = WorkflowService.getWorkflowTeamId(req.contextVars)
     const workflowUserId = WorkflowService.getWorkflowUserId(req.contextVars)
@@ -849,7 +1009,11 @@ export class WorkflowService {
         durationMs: Date.now() - startTime,
       }
     }
-    if (usageReportingEnabled && !this.currentLlmSecretName) {
+    const brokerUsage =
+      Boolean(this.currentProviderName) &&
+      isLlmProvider(this.currentProviderName) &&
+      descriptorFor(this.currentProviderName).authMode === 'oauth-broker'
+    if (usageReportingEnabled && !this.currentLlmSecretName && !brokerUsage) {
       clearTimeout(timeout)
       return {
         stepId: req.stepId,
@@ -879,15 +1043,24 @@ export class WorkflowService {
       // Logged regardless of the verdict so a missing price row is caught before
       // the drift grows.
       if (budgetVerdict.unpriced?.length) {
-        console.warn('[WorkflowService] budget_unpriced_usage', {
-          stepId: req.stepId,
-          recipe_name: budgetRecipeName,
-          pairs: budgetVerdict.unpriced,
-        })
+        logger.warn(
+          {
+            component: LOG_COMPONENT,
+            stepId: req.stepId,
+            recipe_name: budgetRecipeName,
+            pairs: budgetVerdict.unpriced,
+          },
+          'budget_unpriced_usage'
+        )
       }
       if (!budgetVerdict.allowed) {
-        console.warn(
-          `[WorkflowService] Step "${req.stepId}" denied by budget: ${budgetVerdict.reason ?? 'budget_exceeded'}`
+        logger.warn(
+          {
+            component: LOG_COMPONENT,
+            stepId: req.stepId,
+            reason: budgetVerdict.reason ?? 'budget_exceeded',
+          },
+          'Step denied by budget'
         )
         return {
           stepId: req.stepId,
@@ -913,8 +1086,9 @@ export class WorkflowService {
       // 0. Gate on human approval if the step requires it
       const runtimeAuth = this.getRuntimeAuth()
       if (req.requiresApproval && !runtimeAuth) {
-        console.error(
-          `[WorkflowService] Step "${req.stepId}" requires approval but runtime auth is not configured`
+        logger.error(
+          { component: LOG_COMPONENT, stepId: req.stepId },
+          'Step requires approval but runtime auth is not configured'
         )
         this.revertSoulToGlobal()
         return {
@@ -926,7 +1100,10 @@ export class WorkflowService {
         }
       }
       if (req.requiresApproval && runtimeAuth) {
-        console.log(`[WorkflowService] Step "${req.stepId}" requires approval — gating`)
+        logger.info(
+          { component: LOG_COMPONENT, stepId: req.stepId },
+          'Step requires approval; gating'
+        )
         try {
           await gateStep(
             {
@@ -938,11 +1115,21 @@ export class WorkflowService {
             },
             runtimeAuth
           )
-          console.log(`[WorkflowService] Step "${req.stepId}" approval granted — proceeding`)
+          logger.info(
+            { component: LOG_COMPONENT, stepId: req.stepId },
+            'Step approval granted; proceeding'
+          )
         } catch (approvalErr) {
           const approvalMsg =
             approvalErr instanceof Error ? approvalErr.message : String(approvalErr)
-          console.error(`[WorkflowService] Step "${req.stepId}" approval denied: ${approvalMsg}`)
+          logger.error(
+            {
+              component: LOG_COMPONENT,
+              stepId: req.stepId,
+              reason: sanitizeErrorMessage(approvalMsg),
+            },
+            'Step approval denied'
+          )
           this.revertSoulToGlobal()
           return {
             stepId: req.stepId,
@@ -952,6 +1139,35 @@ export class WorkflowService {
           }
         }
       }
+
+      // Built inside the try so a client that cannot be created fails this step
+      // through the catch below instead of escaping executeStep. Each GFS call
+      // is bounded by the time left in the step (stepRouter passes the
+      // remaining timeout and the step's signal to the tool); maxRetryWaitMs
+      // only caps a single Retry-After.
+      if (requestedGfsToolNames.size > 0 && gfsScopes.size > 0 && hasGfsRuntimeAccess(gfsEnv)) {
+        const gfsClient = createGfscClient(gfsEnv, { maxRetryWaitMs: timeoutMs })
+        const webLinks = { webLinkBase: config.profileUiBaseUrl }
+        const scopedGfsTools = [
+          // A workflow step has no incoming message, so no file reference pins a version.
+          ...(gfsScopes.has('gfs.read')
+            ? buildGfsReadTools(gfsClient, { referencedFiles: new Map(), ...webLinks })
+            : []),
+          ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient, webLinks) : []),
+        ].filter(tool => requestedGfsToolNames.has(tool.name))
+        internalTools.push(...scopedGfsTools)
+      }
+      // Register an internal tool only when the allowlist names it (extends the
+      // GFS opt-in above to every clerum__* tool), and reject calls to anything
+      // outside the offered set at dispatch time. Both are no-ops without an
+      // allowlist.
+      router.registerInternalTools(
+        allowedToolNames
+          ? internalTools.filter(tool => allowedToolNames.has(tool.name))
+          : internalTools,
+        getOutputDir()
+      )
+      router.setAllowedTools(req.allowedTools)
 
       // 1. Connect to step-declared MCP servers
       await router.connect(req.mcpServers ?? [], {
@@ -963,8 +1179,7 @@ export class WorkflowService {
       // unless the recipe explicitly allows them; otherwise analysis steps can
       // loop on premature file-generation calls.
       const hasDeclaredMcpServers = (req.mcpServers ?? []).length > 0
-      const hasExplicitAllowedTools =
-        Array.isArray(req.allowedTools?.include) && req.allowedTools.include.length > 0
+      const hasExplicitAllowedTools = allowedToolNames !== null
       const tools =
         hasDeclaredMcpServers || hasExplicitAllowedTools
           ? router.getFilteredTools(req.allowedTools)
@@ -1059,8 +1274,20 @@ export class WorkflowService {
           }
 
           const promptTokenEstimate = messages.reduce((a, m) => a + m.content.length, 0)
-          console.log(
-            `[WorkflowService] LLM call #${i + 1}/${MAX_ITERATIONS} for step "${req.stepId}" (${messages.length} msgs, ~${Math.round(promptTokenEstimate / 4)} tokens, timeout: ${timeoutMs}ms)`
+          // Field names avoid the logger's sensitive-key pattern (/token/i), which
+          // would otherwise redact these non-secret size/usage counters.
+          logger.info(
+            {
+              component: LOG_COMPONENT,
+              stepId: req.stepId,
+              iteration: i + 1,
+              maxIterations: MAX_ITERATIONS,
+              messageCount: messages.length,
+              promptChars: promptTokenEstimate,
+              promptSizeEstimate: Math.round(promptTokenEstimate / 4),
+              timeoutMs,
+            },
+            'LLM call started'
           )
           const shouldForceFinalText =
             remainingIterations <= 1 && (!requiresToolCall || toolsCalled.length > 0)
@@ -1080,8 +1307,20 @@ export class WorkflowService {
             timeoutMs,
             abortController.signal
           )
-          console.log(
-            `[WorkflowService] LLM response #${i + 1}: tool_calls=${response.tool_calls?.length ?? 0}, content_len=${response.content?.length ?? 0}, tokens=${JSON.stringify(response.usage ?? {})}`
+          logger.info(
+            {
+              component: LOG_COMPONENT,
+              stepId: req.stepId,
+              iteration: i + 1,
+              toolCallCount: response.tool_calls?.length ?? 0,
+              contentLength: response.content?.length ?? 0,
+              inputUsage: response.usage?.input_tokens,
+              outputUsage: response.usage?.output_tokens,
+              totalUsage: response.usage?.total_tokens,
+              cacheReadUsage: response.usage?.cache_read_tokens,
+              cacheWriteUsage: response.usage?.cache_write_tokens,
+            },
+            'LLM response received'
           )
 
           totalInputTokens += response.usage?.input_tokens ?? 0
@@ -1093,6 +1332,92 @@ export class WorkflowService {
             workflowTeamId,
             workflowUserId
           )
+
+          if (
+            isLengthFinishReason(response.finish_reason) &&
+            response.tool_calls &&
+            response.tool_calls.length > 0
+          ) {
+            consecutiveTruncations++
+            truncationsThisStep++
+            const budgetSpent = truncationBudgetSpent({
+              consecutive: consecutiveTruncations,
+              thisTurn: truncationsThisStep,
+            })
+            // On the last iteration there is no next response to recover in.
+            // When the next iteration withholds tools to force a final text
+            // answer (the shouldForceFinalText rule one iteration ahead), the
+            // cut call can never be re-issued: a step that has called no tool
+            // yet has nothing to answer with and ends here, while a step that
+            // already did gets that final answer, which is its result.
+            const lastIteration = i >= MAX_ITERATIONS - 1
+            const nextWithholdsTools =
+              !lastIteration &&
+              MAX_ITERATIONS - (i + 1) <= 1 &&
+              (!requiresToolCall || toolsCalled.length > 0)
+            const nothingToAnswerWith = nextWithholdsTools && toolsCalled.length === 0
+            const terminal = budgetSpent || lastIteration || nothingToAnswerWith
+            const served = this.currentServedPair()
+            logToolCallsTruncated({
+              component: LOG_COMPONENT,
+              provider: served.provider || undefined,
+              model: served.model || undefined,
+              stepId: req.stepId,
+              toolNames: response.tool_calls.map(call => call.name),
+              iteration: i + 1,
+              consecutive: consecutiveTruncations,
+              thisTurn: truncationsThisStep,
+              outcome: terminal ? 'terminal' : 'recovered',
+            })
+            if (terminal) {
+              // Same precedence as the text path: an artifact the step already
+              // produced is the step's result.
+              if (hasSuccessfulArtifact(toolsCalled)) {
+                finalOutput = artifactSourceOfTruthOutput(toolsCalled)
+                break
+              }
+              if (budgetSpent || nothingToAnswerWith) {
+                providerOutputLengthExceeded = true
+                break
+              }
+              // Iterations ran out before the recovery budget did. The runtime
+              // never retries provider_output_length_exceeded, while a retried
+              // step starts with a fresh budget, so a required step reports
+              // the retryable missing-call failure instead.
+              if (requiresToolCall && toolsCalled.length === 0) {
+                this.revertSoulToGlobal()
+                return {
+                  stepId: req.stepId,
+                  status: 'failed',
+                  error: REQUIRED_TOOL_CALL_CUT_AT_LIMIT_ERROR,
+                  toolsCalled,
+                  durationMs: Date.now() - startTime,
+                }
+              }
+              break
+            }
+            const offered = new Set(toolDefs.map(def => def.name))
+            const prompt = nextWithholdsTools
+              ? TRUNCATED_BEFORE_FINAL_ANSWER_PROMPT
+              : truncatedToolCallsPrompt(
+                  response.tool_calls,
+                  truncatedToolCallMessages(response.tool_calls, {
+                    isAvailable: name => offered.has(name),
+                    outputTokens: truncationOutputTokens(response.usage, response.usage_reported),
+                  })
+                )
+            // An assistant/user pair, like every other path here: Bedrock
+            // Converse rejects two consecutive user messages.
+            messages.push({
+              role: 'assistant',
+              content: response.tool_calls
+                .map(call => `Tool call: ${call.name} (truncated, not executed)`)
+                .join('\n'),
+            })
+            messages.push({ role: 'user', content: prompt })
+            continue
+          }
+          consecutiveTruncations = 0
 
           if (response.tool_calls && response.tool_calls.length > 0) {
             // Process tool calls
@@ -1124,8 +1449,9 @@ export class WorkflowService {
           const candidateOutput = response.content ?? ''
           if (requiresToolCall && toolsCalled.length === 0) {
             if (i < MAX_ITERATIONS - 1) {
-              console.warn(
-                `[WorkflowService] Step "${req.stepId}" required a tool call but response #${i + 1} returned none; retrying with tool requirement`
+              logger.warn(
+                { component: LOG_COMPONENT, stepId: req.stepId, iteration: i + 1 },
+                'Step required a tool call but the response returned none; retrying with tool requirement'
               )
               messages.push({
                 role: 'assistant',
@@ -1139,8 +1465,9 @@ export class WorkflowService {
               })
               continue
             }
-            console.error(
-              `[WorkflowService] Step "${req.stepId}" required a tool call but the provider returned no structured tool_calls`
+            logger.error(
+              { component: LOG_COMPONENT, stepId: req.stepId },
+              'Step required a tool call but the provider returned no structured tool_calls'
             )
             this.revertSoulToGlobal()
             return {
@@ -1158,8 +1485,9 @@ export class WorkflowService {
               lengthPartialOutput = candidateOutput
               messages.push({ role: 'assistant', content: candidateOutput })
               messages.push({ role: 'user', content: PROVIDER_LENGTH_CONTINUATION_PROMPT })
-              console.warn(
-                `[WorkflowService] Step "${req.stepId}" hit provider output token limit; requesting one bounded continuation`
+              logger.warn(
+                { component: LOG_COMPONENT, stepId: req.stepId, iteration: i + 1 },
+                'Step hit provider output token limit; requesting one bounded continuation'
               )
               continue
             }
@@ -1176,8 +1504,14 @@ export class WorkflowService {
           )
 
           if (isSuspicious && i < MAX_ITERATIONS - 1) {
-            console.log(
-              `[WorkflowService] Step "${req.stepId}" response #${i + 1} looks suspicious (${candidateOutput.length} chars), requesting proper summary`
+            logger.info(
+              {
+                component: LOG_COMPONENT,
+                stepId: req.stepId,
+                iteration: i + 1,
+                outputLength: candidateOutput.length,
+              },
+              'Step response looks suspicious; requesting proper summary'
             )
             messages.push({ role: 'assistant', content: candidateOutput })
             messages.push({
@@ -1222,8 +1556,9 @@ export class WorkflowService {
               lengthPartialOutput = candidateOutput
               messages.push({ role: 'assistant', content: candidateOutput })
               messages.push({ role: 'user', content: PROVIDER_LENGTH_CONTINUATION_PROMPT })
-              console.warn(
-                `[WorkflowService] Step "${req.stepId}" hit provider output token limit; requesting one bounded continuation`
+              logger.warn(
+                { component: LOG_COMPONENT, stepId: req.stepId, iteration: i + 1 },
+                'Step hit provider output token limit; requesting one bounded continuation'
               )
               continue
             }
@@ -1272,8 +1607,14 @@ export class WorkflowService {
         finalOutput =
           `[Note: Research reached the iteration limit (${MAX_ITERATIONS} iterations, ${toolsCalled.length} tool calls: ${toolSummary}). ` +
           `The information gathered above represents partial results. A follow-up step can synthesize these findings.]`
-        console.log(
-          `[WorkflowService] Step "${req.stepId}" reached max iterations (${MAX_ITERATIONS}), returning partial results with ${toolsCalled.length} tool calls`
+        logger.info(
+          {
+            component: LOG_COMPONENT,
+            stepId: req.stepId,
+            maxIterations: MAX_ITERATIONS,
+            toolCallCount: toolsCalled.length,
+          },
+          'Step reached max iterations; returning partial results'
         )
       }
 
@@ -1295,9 +1636,17 @@ export class WorkflowService {
       const errStatus = extractHttpStatus(err)
       const cause =
         err instanceof Error && err.cause instanceof Error ? err.cause.message : undefined
-      console.error(
-        `[WorkflowService] Step "${req.stepId}" caught error: ${rawError}${cause ? ` (cause: ${cause})` : ''}`,
-        { stack: err instanceof Error ? err.stack?.split('\n').slice(0, 3).join(' ') : undefined }
+      const stackHead =
+        err instanceof Error ? err.stack?.split('\n').slice(0, 3).join(' ') : undefined
+      logger.error(
+        {
+          component: LOG_COMPONENT,
+          stepId: req.stepId,
+          error: sanitizeErrorMessage(rawError),
+          cause: cause === undefined ? undefined : sanitizeErrorMessage(cause),
+          stack: stackHead === undefined ? undefined : sanitizeErrorMessage(stackHead),
+        },
+        'Step caught error'
       )
       // F-9 fix: surface timeout errors with canonical error code (matches abort-check at loop top)
       if (rawError === 'step-timeout') {
@@ -1326,7 +1675,17 @@ export class WorkflowService {
           : `LLM authentication failed (${errStatus}): ${providerLabel}/${modelLabel} rejected the API key. ` +
             `The key may be expired, invalid, or lack permission for model "${modelLabel}". ` +
             `Fix: verify the API key in the Kubernetes Secret is correct and active.`
-        console.error(`[WorkflowService] AUTH ERROR: ${diagnostic}`)
+        logger.error(
+          {
+            component: LOG_COMPONENT,
+            stepId: req.stepId,
+            status: errStatus,
+            provider: providerLabel,
+            model: modelLabel,
+            diagnostic: sanitizeErrorMessage(diagnostic),
+          },
+          'LLM authentication error'
+        )
         return {
           stepId: req.stepId,
           status: 'failed',
@@ -1434,4 +1793,10 @@ function extractHttpStatus(err: unknown): number | undefined {
   const msg = err instanceof Error ? err.message : String(err)
   const match = msg.match(/\b(4\d{2}|5\d{2})\b/)
   return match ? parseInt(match[1], 10) : undefined
+}
+
+function oauthIdentityReadiness(provider: string): { identityBound: true } | Record<string, never> {
+  return isLlmProvider(provider) && descriptorFor(provider).authMode === 'oauth-broker'
+    ? { identityBound: true }
+    : {}
 }

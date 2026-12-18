@@ -17,12 +17,22 @@
  * provider is a single entry here; a divergent provider (e.g. Claude) is one
  * entry here plus its own class wired in `./registry`.
  */
+// The attempt contracts require only `node:crypto`, so reading their LIMITS
+// keeps this module a data-only leaf.
+import { LIMITS as GROK_CONTRACT_LIMITS } from '@clerum/grok-provider-attempt-contract'
+import { LIMITS as CODEX_CONTRACT_LIMITS } from '@clerum/llm-provider-attempt-contract'
 import {
   type CredentialSlot,
   type LlmProviderId,
+  PROVIDER_AUTH_MODE,
   PROVIDER_CREDENTIAL_SLOTS,
   PROVIDER_IDS,
+  PROVIDER_MODEL_CATALOG_MODE,
+  PROVIDER_NON_SECRET_ENV,
+  type ProviderAuthMode,
+  type ProviderModelCatalogMode,
   isLlmProviderId,
+  requireStaticCredentialSlot,
 } from '@clerum/llm-providers'
 
 /**
@@ -46,16 +56,22 @@ import {
 export type { CredentialSlot }
 
 export interface CoreProviderDescriptor {
+  /** Requests bind distinct visual source identities, even for repeated bytes. */
+  requiresImageSourceIdentity?: boolean
   /** Canonical id, == getProviderType(). */
   id: string
+  authMode: ProviderAuthMode
+  modelCatalogMode: ProviderModelCatalogMode
   /**
    * Credentials this provider loads from the LLM Secret, in priority order
-   * (the first is the "primary" slot — see {@link primarySlot}). Every
-   * provider has at least one slot.
+   * (the first is the "primary" slot — see {@link primarySlot}). Static
+   * providers have at least one slot; oauth-broker providers have none.
    */
   credentialSlots: CredentialSlot[]
-  /** Default model when the Host does not specify one. */
-  defaultModel: string
+  /** Non-secret per-Host env vars. Empty for brokers and single-key providers. */
+  nonSecretEnv: readonly { envName: string; required: boolean }[]
+  /** Default model when the Host does not specify one. Absent for brokers. */
+  defaultModel?: string
   /**
    * Base URL for OpenAI-compatible providers (zai, bailian). Absent for
    * providers that bring their own SDK/client (openai, claude, vertex, bedrock).
@@ -68,7 +84,25 @@ export interface CoreProviderDescriptor {
    * does not use this hint (Claude).
    */
   tokenizer: 'openai' | 'fallback' | 'native'
+  /**
+   * The attempt contract's bound on request messages (`LIMITS.maxMessages`),
+   * which the context manager counts as pressure (#731). Absent for providers
+   * without an attempt contract.
+   */
+  maxMessages?: number
+  /**
+   * The context window used when the provider's model catalog names none
+   * (#731). Absent for providers whose window comes from
+   * `CLERUM_CONTEXT_MAX_TOKENS`.
+   */
+  defaultContextWindowTokens?: number
 }
+
+/**
+ * The window a subscription model gets when its upstream catalog reports none.
+ * Every Codex and Grok model listed in September 2026 has at least 256k.
+ */
+export const SUBSCRIPTION_DEFAULT_CONTEXT_WINDOW_TOKENS = 256_000
 
 /** The `LlmProvider` union is the shared canonical set (data-only leaf). */
 export type LlmProvider = LlmProviderId
@@ -80,10 +114,13 @@ export type LlmProvider = LlmProviderId
  * `@clerum/llm-providers`.
  */
 interface RuntimeProviderFields {
-  defaultModel: string
+  requiresImageSourceIdentity?: boolean
+  defaultModel?: string
   /** Base URL for OpenAI-compatible providers (zai, bailian). */
   baseURL?: string
   tokenizer: CoreProviderDescriptor['tokenizer']
+  maxMessages?: number
+  defaultContextWindowTokens?: number
 }
 
 const RUNTIME_FIELDS: Record<LlmProvider, RuntimeProviderFields> = {
@@ -189,6 +226,20 @@ const RUNTIME_FIELDS: Record<LlmProvider, RuntimeProviderFields> = {
   // data-driven baseURL arm. Tokenizer 'openai' (it serves OpenAI models) and
   // defaultModel is the Azure DEPLOYMENT name the operator expects by default.
   azure: { defaultModel: 'gpt-4.1', tokenizer: 'openai' },
+  // Broker: explicit model required later; no Secret slot and no default. The
+  // message bound is read from each contract, never written as a literal.
+  'codex-subscription': {
+    tokenizer: 'fallback',
+    requiresImageSourceIdentity: true,
+    maxMessages: CODEX_CONTRACT_LIMITS.maxMessages,
+    defaultContextWindowTokens: SUBSCRIPTION_DEFAULT_CONTEXT_WINDOW_TOKENS,
+  },
+  'grok-subscription': {
+    tokenizer: 'fallback',
+    requiresImageSourceIdentity: true,
+    maxMessages: GROK_CONTRACT_LIMITS.maxMessages,
+    defaultContextWindowTokens: SUBSCRIPTION_DEFAULT_CONTEXT_WINDOW_TOKENS,
+  },
 }
 
 // Order = dev auto-detection priority (first present key wins), inherited from
@@ -198,9 +249,16 @@ const RUNTIME_FIELDS: Record<LlmProvider, RuntimeProviderFields> = {
 export const PROVIDERS: Record<LlmProvider, CoreProviderDescriptor> = Object.fromEntries(
   PROVIDER_IDS.map(id => [
     id,
-    { id, credentialSlots: [...PROVIDER_CREDENTIAL_SLOTS[id]], ...RUNTIME_FIELDS[id] },
+    {
+      id,
+      authMode: PROVIDER_AUTH_MODE[id],
+      modelCatalogMode: PROVIDER_MODEL_CATALOG_MODE[id],
+      credentialSlots: [...PROVIDER_CREDENTIAL_SLOTS[id]],
+      nonSecretEnv: [...PROVIDER_NON_SECRET_ENV[id]],
+      ...RUNTIME_FIELDS[id],
+    },
   ])
-) as Record<LlmProvider, CoreProviderDescriptor>
+) as unknown as Record<LlmProvider, CoreProviderDescriptor>
 
 export const ALL_PROVIDERS = [...PROVIDER_IDS] as LlmProvider[]
 
@@ -216,7 +274,7 @@ export const ALL_PROVIDERS = [...PROVIDER_IDS] as LlmProvider[]
  * fallback slots (R5) are never leaked to a subprocess.
  */
 export function primarySlot(d: CoreProviderDescriptor): CredentialSlot {
-  return d.credentialSlots[0]
+  return requireStaticCredentialSlot(d)
 }
 
 /**
@@ -241,3 +299,25 @@ export const ALL_PROVIDER_SLOT_ENV_NAMES: ReadonlySet<string> = new Set(
 export const isLlmProvider = isLlmProviderId
 
 export const descriptorFor = (p: LlmProvider): CoreProviderDescriptor => PROVIDERS[p]
+
+export type ContextWindowSource = 'catalog' | 'default' | 'env'
+
+/**
+ * The context window a task runs with: the model catalog's value, else the
+ * provider's default, else `envDefault` (`CLERUM_CONTEXT_MAX_TOKENS`, passed in
+ * because this module cannot import the config).
+ */
+export function resolveContextWindow(
+  providerType: string,
+  catalogWindow: number | null | undefined,
+  envDefault: number
+): { contextWindowTokens: number; source: ContextWindowSource } {
+  if (catalogWindow != null) return { contextWindowTokens: catalogWindow, source: 'catalog' }
+  const providerDefault = isLlmProvider(providerType)
+    ? PROVIDERS[providerType].defaultContextWindowTokens
+    : undefined
+  if (providerDefault !== undefined) {
+    return { contextWindowTokens: providerDefault, source: 'default' }
+  }
+  return { contextWindowTokens: envDefault, source: 'env' }
+}

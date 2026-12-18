@@ -3,6 +3,7 @@
  */
 import type { BudgetVerdict } from '../budget/types'
 import type { Attachment, TraceContextV1 } from '../core/types'
+import type { TaskRecord } from '../lifecycle/types'
 import { IncomingMessage } from '../server'
 
 /**
@@ -10,7 +11,9 @@ import { IncomingMessage } from '../server'
  *
  * Flows unchanged through all four user-delivery channels:
  * task.responseCallback, sync POST /messages response, async pendingTaskResults
- * polling, and the SSE progress stream's "error" event.
+ * polling, and the SSE progress stream's "error" event. A scheduled task's
+ * responseCallback stores a fixed text for the conversation and logs `message`
+ * (agent/cronDispatch.ts).
  */
 export interface TaskError {
   code: string // LlmErrorCode string, e.g. "LLM_INSUFFICIENT_QUOTA"
@@ -95,6 +98,13 @@ export interface Task {
 
   // Response callback for channel messages
   responseCallback?: (payload: TaskResponsePayload) => Promise<void>
+
+  /**
+   * Issue #1640 — live verified linked user ID resolved on external channel
+   * admission BEFORE `MessageQueue.admit`. Checked against live identity in
+   * `TaskExecutor.run()` so a queued User A task never executes as User B.
+   */
+  admittedLinkedUserId?: string
 
   /**
    * P1 token budgets — the verdict from the pre-task budget check, persisted
@@ -183,8 +193,11 @@ export interface QueueEvent {
  * - `duplicate_task_id`: this exact task id already has a lifecycle record —
  *   a re-admission of an already-admitted task. Never re-executed.
  * - `duplicate_delivery`: a different task id was already admitted for the
- *   same delivery identity (channelType:channelId:sender:messageId) and its
- *   lifecycle record is still live. Never re-executed.
+ *   same delivery identity and its lifecycle record is still live. Never
+ *   re-executed. The identity is `MessageQueue.deliveryKeyOf`: the base key
+ *   (channelType:channelId:sender:messageId, with the admitted linked user
+ *   before the messageId for an External channel), prefixed with
+ *   `<namespace>/<name>|` when the message names its receiving channel.
  */
 export type AdmissionOutcome =
   | { admitted: true }
@@ -193,5 +206,11 @@ export type AdmissionOutcome =
       admitted: false
       reason: 'duplicate_task_id' | 'duplicate_delivery'
       priorTaskId: string
-      priorStatus: TaskStatus
+      /**
+       * The prior task's live lifecycle record, read once by admission. The
+       * duplicate's answer is built from it, status included, so a TTL eviction
+       * after admission cannot leave that answer without the ids the first
+       * delivery accepted.
+       */
+      prior: TaskRecord
     }

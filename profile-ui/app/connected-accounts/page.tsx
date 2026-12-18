@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { RecordList, RecordListRow, RowActionMenu } from '@clerum/frontend-components'
 import { AuthGate } from '@components/AuthGate'
 import { Button } from '@components/Button'
 import { ProfileBodySkeleton } from '@components/ProfileBodySkeleton'
@@ -9,6 +10,9 @@ import { useToast } from '@components/Toast'
 import { isSilentApiError } from '@lib/api'
 import {
   type ConnectedAccount,
+  connectedAccountKey,
+  connectedAccountName,
+  describeGrantSource,
   listConnectedAccounts,
   revokeConnectedAccount,
 } from '@lib/connectedAccounts'
@@ -36,7 +40,7 @@ function ConnectedAccountsContent() {
   }, [])
 
   async function revoke(a: ConnectedAccount) {
-    const key = `${a.recipeName}/${a.oauthClientId}`
+    const key = connectedAccountKey(a)
     setBusy(key)
     try {
       await revokeConnectedAccount(a)
@@ -73,41 +77,44 @@ function ConnectedAccountsContent() {
 
         {state === 'ready' && (
           <section className="section">
-            <h2 className="section-title">Connected accounts</h2>
-            <p className="small muted">
-              Apps you have connected a third-party account to. Background access lets the app act
-              on your behalf even when you are not using it; revoke any time.
-            </p>
             {accounts.length === 0 ? (
               <div className="muted">No connected accounts.</div>
             ) : (
-              <div className="stack">
+              <RecordList className="stack">
                 {accounts.map(a => {
-                  const key = `${a.recipeName}/${a.oauthClientId}`
+                  const key = connectedAccountKey(a)
+                  const name = connectedAccountName(a)
+                  const { typeLabel, detail } = describeGrantSource(a)
                   return (
-                    <div key={key} className="member-row">
+                    <RecordListRow key={key} className="member-row">
                       <div className="member-summary">
                         <div>
                           <div>
-                            <strong>{a.recipeName}</strong>
+                            <strong>{name}</strong>
                           </div>
                           <div className="small muted">
-                            {a.provider}
+                            {typeLabel}
+                            {detail ? ` · ${detail}` : ''}
                             {a.background ? ' · background access' : ''}
                           </div>
                         </div>
-                        <Button
-                          variant="danger"
-                          disabled={busy === key}
-                          onClick={() => void revoke(a)}
-                        >
-                          {busy === key ? 'Revoking…' : 'Revoke'}
-                        </Button>
+                        <RowActionMenu
+                          ariaLabel={`Actions for ${name}`}
+                          actions={[
+                            {
+                              key: 'revoke',
+                              label: busy === key ? 'Revoking…' : 'Revoke',
+                              danger: true,
+                              disabled: busy === key,
+                              onSelect: () => void revoke(a),
+                            },
+                          ]}
+                        />
                       </div>
-                    </div>
+                    </RecordListRow>
                   )
                 })}
-              </div>
+              </RecordList>
             )}
           </section>
         )}

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import desktopEnvironmentFixture from '../../profile-ui/test/fixtures/desktop-environment-response.json'
 
 const authTokenMock = vi.hoisted(() => ({ verifyToken: vi.fn() }))
 vi.mock('../src/authToken.js', () => authTokenMock)
@@ -10,6 +11,7 @@ const originalEnv = {
   rpcProxyBaseUrl: process.env.EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL,
   desktopAppName: process.env.EXTERNAL_REST_API_DESKTOP_APP_NAME,
   desktopReleaseBaseUrl: process.env.EXTERNAL_REST_API_DESKTOP_RELEASE_BASE_URL,
+  desktopProfileUiBaseUrl: process.env.EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL,
 }
 
 async function buildApp() {
@@ -28,6 +30,7 @@ describe('routes/desktop', () => {
     process.env.EXTERNAL_REST_API_DESKTOP_APP_NAME = 'Example Tenant'
     process.env.EXTERNAL_REST_API_DESKTOP_RELEASE_BASE_URL =
       'https://github.com/example/evenfire/releases/'
+    delete process.env.EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL
   })
 
   afterEach(() => {
@@ -47,6 +50,12 @@ describe('routes/desktop', () => {
     } else {
       process.env.EXTERNAL_REST_API_DESKTOP_RELEASE_BASE_URL = originalEnv.desktopReleaseBaseUrl
     }
+    if (originalEnv.desktopProfileUiBaseUrl === undefined) {
+      delete process.env.EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL
+    } else {
+      process.env.EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL =
+        originalEnv.desktopProfileUiBaseUrl
+    }
   })
 
   it('returns public desktop environment discovery data', async () => {
@@ -54,10 +63,20 @@ describe('routes/desktop', () => {
       .get('/api/v1/desktop/environment')
       .expect(200)
 
+    expect(res.body).toEqual({ ...desktopEnvironmentFixture, profileUiBaseUrl: null })
+  })
+
+  it('defaults the desktop discovery app name when it is not configured', async () => {
+    delete process.env.EXTERNAL_REST_API_DESKTOP_APP_NAME
+
+    const res = await request(await buildApp())
+      .get('/api/v1/desktop/environment')
+      .expect(200)
+
     expect(res.body).toEqual({
-      appName: 'Example Tenant',
-      externalRestApiBaseUrl: 'https://api.example.com',
-      rpcProxyBaseUrl: 'https://rpc.example.com',
+      ...desktopEnvironmentFixture,
+      appName: 'Evenfire',
+      profileUiBaseUrl: null,
     })
   })
 

@@ -1,9 +1,88 @@
 import { describe, expect, it, vi } from 'vitest'
 import { type ChatMessage, FinishReason } from '../../core/types'
+import { TOOL_RESULT_IMAGE_TEXT } from '../../visualInput/messageProjection'
 import { ClaudeProvider } from '../claude'
+import { PNG_2X2_BASE64 } from './codexImageFixtures'
+
+describe('Claude visual request limits', () => {
+  it.each([false, true])('bounds the final serialized request with cache=%s', async cache => {
+    const client = createMockClaudeClient()
+    const provider = new ClaudeProvider(client as never, 'claude-sonnet-4-6')
+    // Only serialization size is under test; decoding occurs upstream.
+    const messages: ChatMessage[] = [
+      {
+        role: 'user',
+        content: '',
+        contentParts: [
+          { type: 'image', mimeType: 'image/png', data: PNG_2X2_BASE64, width: 2, height: 2 },
+        ],
+      },
+    ]
+    const profile = provider.getVisualDeliveryLimits(
+      cache ? 'completeWithToolsAndCache' : 'completeWithTools'
+    )!
+    const large = 'x'.repeat(profile.maxVisualRequestBytes)
+    const operation = cache
+      ? provider.completeSingleTurnWithToolsAndCache(
+          { stable: large, context: '', stableHash: 'fixture', contextHash: 'fixture' },
+          messages,
+          [],
+          { verifyImageInput: true }
+        )
+      : provider.completeSingleTurnWithTools(
+          messages,
+          [{ name: 'large_schema', description: large, parameters: {} }],
+          { verifyImageInput: true }
+        )
+    await expect(operation).rejects.toMatchObject({ code: 'limit_exceeded' })
+    expect(client.messages.create).not.toHaveBeenCalled()
+  })
+
+  it('includes cached system blocks in the tool-less GFS wire bound', async () => {
+    const client = createMockClaudeClient()
+    const provider = new ClaudeProvider(client as never, 'claude-sonnet-4-6')
+    const messages: ChatMessage[] = [
+      {
+        role: 'user',
+        content: '',
+        contentParts: [
+          {
+            type: 'image',
+            mimeType: 'image/png',
+            data: PNG_2X2_BASE64,
+            width: 2,
+            height: 2,
+            source: {
+              kind: 'gfs',
+              drive: 'main',
+              resourceId: 'a'.repeat(32),
+              gfsUri: `gfs://main/${'a'.repeat(32)}`,
+              version: 1,
+              name: 'unit.png',
+            },
+          },
+        ],
+      },
+    ]
+    const maxWireBytes = provider.getVisualDeliveryLimits('completeAndCache')!.maxVisualRequestBytes
+    await expect(
+      provider.completeSingleTurnAndCache(
+        {
+          stable: 'x'.repeat(maxWireBytes),
+          context: '',
+          stableHash: 'fixture',
+          contextHash: 'fixture',
+        },
+        messages
+      )
+    ).rejects.toMatchObject({ code: 'limit_exceeded' })
+    expect(client.messages.create).not.toHaveBeenCalled()
+  })
+})
 
 function createMockClaudeClient() {
   return {
+    baseURL: 'https://api.anthropic.com',
     messages: {
       create: vi.fn(),
     },
@@ -257,9 +336,9 @@ describe('Claude contentParts in user messages (post-tool screenshots)', () => {
       },
       {
         role: 'user',
-        content: 'Here are the screenshots from the tool results above.',
+        content: TOOL_RESULT_IMAGE_TEXT,
         contentParts: [
-          { type: 'text', text: 'Here are the screenshots from the tool results above.' },
+          { type: 'text', text: TOOL_RESULT_IMAGE_TEXT },
           { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
         ],
       },
@@ -279,7 +358,7 @@ describe('Claude contentParts in user messages (post-tool screenshots)', () => {
     expect(userImgMsg.content).toHaveLength(2)
     expect(userImgMsg.content[0]).toEqual({
       type: 'text',
-      text: 'Here are the screenshots from the tool results above.',
+      text: TOOL_RESULT_IMAGE_TEXT,
     })
     expect(userImgMsg.content[1]).toEqual({
       type: 'image',
@@ -350,5 +429,48 @@ describe('Claude token usage mapping', () => {
       output_tokens: 12,
       total_tokens: 49,
     })
+  })
+})
+
+describe('Claude max_tokens default', () => {
+  const parts = { stable: 'stable', context: 'ctx', stableHash: 'h1', contextHash: 'h2' }
+  const messages: ChatMessage[] = [{ role: 'user', content: 'Write the file.' }]
+  const tools = [{ name: 'write', description: 'write a file', parameters: { type: 'object' } }]
+
+  type EntryPoint = (
+    provider: ClaudeProvider,
+    options?: { max_tokens?: number }
+  ) => Promise<unknown>
+  const entryPoints: Array<[string, EntryPoint]> = [
+    ['completeSingleTurn', (p, o) => p.completeSingleTurn(messages, o)],
+    ['completeSingleTurnAndCache', (p, o) => p.completeSingleTurnAndCache(parts, messages, o)],
+    ['completeSingleTurnWithTools', (p, o) => p.completeSingleTurnWithTools(messages, tools, o)],
+    [
+      'completeSingleTurnWithToolsAndCache',
+      (p, o) => p.completeSingleTurnWithToolsAndCache(parts, messages, tools, o),
+    ],
+  ]
+
+  function setup() {
+    const mockClient = createMockClaudeClient()
+    mockClient.messages.create.mockResolvedValue({
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    return { mockClient, provider: new ClaudeProvider(mockClient as never, 'claude-sonnet-4-6') }
+  }
+
+  it.each(entryPoints)('%s sends 16384 when the caller passes no max_tokens', async (_, call) => {
+    const { mockClient, provider } = setup()
+    await call(provider)
+    expect(mockClient.messages.create).toHaveBeenCalledTimes(1)
+    expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(16384)
+  })
+
+  it.each(entryPoints)('%s honours an explicit max_tokens', async (_, call) => {
+    const { mockClient, provider } = setup()
+    await call(provider, { max_tokens: 777 })
+    expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(777)
   })
 })

@@ -2,7 +2,8 @@ import type {
   ConnectorAccessPrincipal,
   ConnectorAccessSummary,
 } from '../components/McpServerTable.types'
-import type { ContextResource } from './api'
+import type { ContextResource, HostResource } from './api'
+import { contextWireId } from './contextIdentity'
 
 function comparePrincipals(
   left: ConnectorAccessPrincipal,
@@ -44,8 +45,36 @@ export function contextNamesForConnector(
     new Set(
       contexts
         .filter(context => context.spec?.mcpServers?.includes(connectorName))
-        .map(context => String(context.metadata?.name || context.spec?.contextId || '').trim())
+        .map(contextWireId)
         .filter(Boolean)
+    )
+  ).sort((left, right) => left.localeCompare(right))
+}
+
+/**
+ * Returns only connector scopes owned by at least one Host. Per-install,
+ * workflow-recipe, and other private scopes are intentionally excluded from
+ * operator-facing agent access views.
+ */
+export function hostOwnedContextNamesForConnector(
+  contexts: readonly ContextResource[],
+  hosts: readonly HostResource[],
+  connectorName: string
+): string[] {
+  // A Host reaches the Context whose name equals its contextRef exactly, as the token broker
+  // resolves it; an alias or padded ref would credit another Context's agents.
+  const hostContextRefs = new Set(
+    hosts
+      .filter(host => String(host.metadata?.name ?? '').trim())
+      .map(host => host.spec?.contextRef)
+      .filter((contextRef): contextRef is string => typeof contextRef === 'string' && !!contextRef)
+  )
+  return Array.from(
+    new Set(
+      contexts
+        .filter(context => context.spec?.mcpServers?.includes(connectorName))
+        .map(context => context.metadata?.name ?? '')
+        .filter(name => hostContextRefs.has(name))
     )
   ).sort((left, right) => left.localeCompare(right))
 }

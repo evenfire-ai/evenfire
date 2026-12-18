@@ -29,6 +29,9 @@ export type AcceptInvitationResponse = {
   userId: string | null
   passwordPending: boolean
   email: string
+  // Set by the edge when the invitation was already accepted: the answer is a
+  // success without a session, so no session cookie was set.
+  replay?: true
 }
 
 export type DesktopAuthorizationResponse = {
@@ -42,6 +45,16 @@ export type DesktopEnvironmentResponse = {
   rpcProxyBaseUrl: string
 }
 
+export type DesktopReleaseResponse = {
+  releaseId: string
+  externalRestApiVersion: string
+  rpcProxyVersion: string
+  desktopVersion: string
+  minimumDesktopVersion: string
+  releaseTag: string
+  releaseUrl: string
+}
+
 export type PasswordLoginResponse = {
   me: {
     id: string
@@ -52,4 +65,13 @@ export type PasswordLoginResponse = {
     teamName: string | null
     role: Role | null
   }
+}
+
+export interface OidcSignInMethod {
+  label: string
+}
+
+export interface OidcProfileFlowConfigurationResponse {
+  memberAuthenticationActivated?: boolean
+  displayLabel?: string
 }

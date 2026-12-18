@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as http from 'http'
 import { externalEgressResyncDelayMs } from './externalEgressConvergenceCoordinator'
 import { HostFleetReconcileError } from './hostReconciler'
-import { HostK8sRequestTimeoutError } from './k8s/hostK8sApiClient'
+import { K8sRequestTimeoutError } from './k8s/k8sRequestDeadline'
 import {
   McpServerWatcher,
   createMcpAuthorizationStore,
@@ -13,8 +13,17 @@ import {
   listAllHosts,
   listAllSharedFileSystems,
 } from './k8sClient'
+import { hccLogger } from './logger'
 import { registry } from './metrics'
+import {
+  DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE,
+  type NetworkPolicyReconciler,
+} from './networkPolicyReconciler'
 import { ContextMapperServer } from './server'
+import {
+  SESSION_CATALOG_REBUILDS_PATH,
+  SessionCatalogRebuildRegistrar,
+} from './sessionCatalogRebuildRegistrar'
 import type { HostCRD, McpServerCRD } from './types'
 
 function deferred<T = void>(): {
@@ -31,10 +40,39 @@ function deferred<T = void>(): {
   return { promise, resolve, reject }
 }
 
+type LoggedLine = {
+  level?: string
+  svc?: string
+  msg?: string
+  err?: { name?: string; message?: string }
+  [field: string]: unknown
+}
+
+/** Parse the structured hccLogger lines a console spy received (one JSON object per call). */
+function loggedLines(spy: { mock: { calls: unknown[][] } }): LoggedLine[] {
+  return spy.mock.calls
+    .map(call => call[0])
+    .filter((line): line is string => typeof line === 'string' && line.startsWith('{'))
+    .map(line => JSON.parse(line) as LoggedLine)
+}
+
 async function flushMicrotasks(turns = 8): Promise<void> {
   for (let turn = 0; turn < turns; turn += 1) {
     await Promise.resolve()
   }
+}
+
+/**
+ * How many Context MODIFIED events HCC has absorbed as metadata-only. Read from
+ * the real registry rather than a spy, because this is also the signal an
+ * operator watches for the #460 storm returning — a test that asserted on a mock
+ * would not tell us the metric is actually registered and named.
+ */
+async function metadataOnlyEventCount(): Promise<number> {
+  const metric = registry.getSingleMetric('clerum_hcc_context_metadata_only_events_total')
+  if (!metric) throw new Error('clerum_hcc_context_metadata_only_events_total is not registered')
+  const snapshot = await metric.get()
+  return snapshot.values[0]?.value ?? 0
 }
 
 async function readInitialConvergenceMetric(
@@ -49,7 +87,31 @@ async function readInitialConvergenceMetric(
   return snapshot.values.find(entry => entry.labels.lane === lane)?.value ?? 0
 }
 
-async function requestReadyOverHttp(server: ContextMapperServer): Promise<{
+async function readLabeledConvergenceMetric(
+  name:
+    | 'clerum_hcc_initial_convergence_swallowed_total'
+    | 'clerum_hcc_initial_convergence_effects_dropped_total'
+    | 'clerum_hcc_initial_convergence_pass_results_total'
+    | 'clerum_hcc_netpol_resync_ticks_skipped_total'
+    | 'clerum_hcc_netpol_defaults_only_ticks_total'
+    | 'clerum_hcc_host_fleet_lifecycle_catch_total'
+    | 'clerum_hcc_host_fleet_requests_total',
+  labels: Record<string, string>
+): Promise<number> {
+  const metric = registry.getSingleMetric(name)
+  if (!metric) throw new Error(`${name} is not registered`)
+  const snapshot = await metric.get()
+  return (
+    snapshot.values.find(entry =>
+      Object.entries(labels).every(([key, value]) => entry.labels[key] === value)
+    )?.value ?? 0
+  )
+}
+
+async function requestHccHttpPath(
+  server: ContextMapperServer,
+  path: '/ready' | '/metrics'
+): Promise<{
   statusCode: number | undefined
   body: string
 }> {
@@ -60,20 +122,81 @@ async function requestReadyOverHttp(server: ContextMapperServer): Promise<{
   }
 
   return new Promise((resolve, reject) => {
-    const request = http.get(
-      { host: '127.0.0.1', port: address.port, path: '/ready' },
-      response => {
-        let body = ''
-        response.setEncoding('utf8')
-        response.on('data', chunk => {
-          body += chunk
-        })
-        response.on('end', () => resolve({ statusCode: response.statusCode, body }))
-      }
-    )
+    const request = http.get({ host: '127.0.0.1', port: address.port, path }, response => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => {
+        body += chunk
+      })
+      response.on('end', () => resolve({ statusCode: response.statusCode, body }))
+    })
     request.once('error', reject)
   })
 }
+
+async function requestReadyOverHttp(server: ContextMapperServer): Promise<{
+  statusCode: number | undefined
+  body: string
+}> {
+  return requestHccHttpPath(server, '/ready')
+}
+
+async function requestMetricsOverHttp(server: ContextMapperServer): Promise<{
+  statusCode: number | undefined
+  body: string
+}> {
+  return requestHccHttpPath(server, '/metrics')
+}
+
+// Label order is not part of the Prometheus contract. Match each label
+// independently so a scrape-path pin cannot pass on registry.get() and fail
+// on the text GKE actually keys. Require the pair to end at ',' or '}' so a
+// value cannot match as a prefix of a longer sibling (result="certified"
+// must not hit result="certified-extra").
+function promLabelPairPresent(labelPart: string, key: string, value: string): boolean {
+  const needle = `${key}="${value}"`
+  let from = 0
+  while (from < labelPart.length) {
+    const at = labelPart.indexOf(needle, from)
+    if (at < 0) return false
+    const after = labelPart[at + needle.length]
+    if (after === ',' || after === '}' || after === undefined) return true
+    from = at + 1
+  }
+  return false
+}
+
+function readPromTextMetric(text: string, name: string, labels: Record<string, string>): number {
+  for (const line of text.split('\n')) {
+    if (!line.startsWith(`${name}{`)) continue
+    const close = line.indexOf('}')
+    if (close < 0) continue
+    const labelPart = line.slice(name.length, close + 1)
+    if (
+      !Object.entries(labels).every(([key, value]) => promLabelPairPresent(labelPart, key, value))
+    ) {
+      continue
+    }
+    const value = Number(line.slice(close + 1).trim())
+    return Number.isFinite(value) ? value : 0
+  }
+  return 0
+}
+
+describe('readPromTextMetric', () => {
+  it('does not treat a label value as a prefix of another', () => {
+    const text = [
+      'clerum_hcc_initial_convergence_pass_results_total{lane="NetworkPolicy",result="certified-extra"} 9',
+      'clerum_hcc_initial_convergence_pass_results_total{lane="NetworkPolicy",result="certified"} 3',
+    ].join('\n')
+    expect(
+      readPromTextMetric(text, 'clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'certified',
+      })
+    ).toBe(3)
+  })
+})
 
 function stubAuthoritativeInventoryWatch(
   watcher: McpServerWatcher,
@@ -106,6 +229,26 @@ function markNetworkPolicyRevocationAuthoritative(watcher: McpServerWatcher): vo
   ;(watcher as any).networkPolicyRevocationServerRevision = (
     watcher as any
   ).mcpServerDesiredRevision
+}
+
+function seedNetworkPolicyPassInventory(watcher: McpServerWatcher): void {
+  ;(watcher as any).contextCacheSynced = true
+  ;(watcher as any).mcpServerCacheSynced = true
+  ;(watcher as any).contextWatchGeneration = 11
+  ;(watcher as any).mcpWatchGeneration = 13
+  ;(watcher as any).contexts.set('stale-context', {
+    name: 'stale-context',
+    namespace: 'mcp-server',
+    spec: { contextId: 'stale-context', mcpServers: ['stale-server'] },
+  })
+  ;(watcher as any).servers.set('stale-server', {
+    name: 'stale-server',
+    namespace: 'mcp-server',
+    spec: {
+      image: 'clerum/stale-server:v1',
+      transport: { type: 'streamableHttp' as const, port: 3000 },
+    },
+  })
 }
 
 function newContextAuthoritativeWatcher(): McpServerWatcher {
@@ -165,7 +308,11 @@ const mockConfig = vi.hoisted(() => ({
   port: 8081,
   runtimeNamespaces: ['mcp-server', 'mcp-host', 'sandbox-recipes', 'rpc-proxy'],
   hostK8sRequestTimeoutMs: 30_000,
+  k8sRequestTimeoutMs: 30_000,
+  netPolPassHardLimitMs: 1_800_000,
   hostResyncIntervalSec: 0,
+  netPolResyncIntervalSec: 0,
+  netPolDefaultsResyncIntervalSec: 0,
   externalEgressResyncIntervalSec: 0,
   externalEgressRefreshFloorSec: 5,
   controlApiBaseUrl: 'http://control-api.test:8090',
@@ -245,12 +392,30 @@ vi.mock('@kubernetes/client-node', () => {
 
 vi.mock('./reconciler', () => ({
   McpServerReconciler: class {
+    hasPendingReconciliation() {
+      return false
+    }
+    hasIncompleteReconciliation() {
+      return false
+    }
+    hasSecretChangeEvidence() {
+      return false
+    }
+    namesAwaitingExternalChange() {
+      return []
+    }
+    rolloutObservationRequiresReconcile() {
+      return false
+    }
+    probeSecretAccess = vi.fn()
+    recordSecretChangeEvidence = vi.fn()
     fullReconcile = mocks.serverFullReconcile
     reconcile = vi.fn()
     reconcileDelete = vi.fn()
     getStatus = vi.fn()
     setInventoryAuthority = vi.fn()
     setResolveCurrentServer = vi.fn()
+    setIncompleteReconciliationListener = vi.fn()
   },
 }))
 
@@ -264,11 +429,17 @@ vi.mock('./hostReconciler', () => ({
     }
   },
   HostReconciler: class {
+    // The deps McpServerWatcher builds for the reconciler, for wiring tests.
+    readonly constructedDeps: unknown
+    constructor(_kc: unknown, deps?: unknown) {
+      this.constructedDeps = deps
+    }
     fullReconcile = mocks.hostFullReconcile
     reconcileHosts = mocks.hostReconcileHosts
     reconcile = vi.fn()
     reconcileDelete = vi.fn()
     setResolveContextMounts = vi.fn()
+    setHostFrontsOAuthServer = vi.fn()
     // §10.4/§10.5 wiring: McpServerWatcher injects the live Host-cache resolver
     // and the watch-authority snapshot into HostReconciler at construction.
     setResolveCurrentHost = vi.fn()
@@ -327,6 +498,8 @@ vi.mock('./networkPolicyReconciler', async () => {
   )
   return {
     sameContextDesiredRevision: actual.sameContextDesiredRevision,
+    DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE:
+      actual.DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE,
     NetworkPolicyReconciler: class {
       ensureDefaultPolicies = mocks.ensureDefaultPolicies
       fullReconcile = mocks.netPolFullReconcile
@@ -492,9 +665,79 @@ describe('MCP authorization store Kubernetes 404 normalization', () => {
       description: 'Server A',
       transport: { type: 'streamableHttp', url: 'http://server-a/mcp', port: 8080 },
       auth: { type: 'bearer', secretRef: 'server-a-auth', secretKey: 'token' },
+      // Non-remote fixture → remote-ness projects as false (mirrors reconciler isRemote).
+      remote: false,
+      // No spec.oauth → bearer-in-body quirk projects as false (mini-spec 19 §D-8).
+      bearerInBody: false,
       enabled: true,
       status: { deployed: true, ready: true, authoritative: true },
     })
+  })
+
+  it('projects remote:true against the real producer when spec.remote.baseUrl is set', async () => {
+    const objects: Record<string, unknown> = {
+      'mcpservers/server-remote': {
+        metadata: {
+          name: 'server-remote',
+          namespace: 'mcp-server',
+          uid: 'server-uid-remote',
+          resourceVersion: '20',
+        },
+        spec: {
+          description: 'Remote Server',
+          transport: {
+            type: 'streamableHttp',
+            url: 'http://server-remote.mcp-server.svc.cluster.local:8080/mcp',
+            port: 8080,
+          },
+          auth: { type: 'oauth' },
+          remote: { baseUrl: 'https://mcp.example.com/mcp' },
+          enabled: true,
+        },
+      },
+    }
+    mocks.getNamespacedCustomObject.mockImplementation(
+      async ({ plural, name }: { plural: string; name: string }) => objects[`${plural}/${name}`]
+    )
+
+    const store = createMcpAuthorizationStore(provider)
+    const server = await store.readMcpServer('server-remote')
+    expect(server).not.toBeNull()
+    expect(server!.remote).toBe(true)
+  })
+
+  it('projects bearerInBody:true against the real producer when spec.oauth.bearerInBody is set', async () => {
+    const objects: Record<string, unknown> = {
+      'mcpservers/server-body': {
+        metadata: {
+          name: 'server-body',
+          namespace: 'mcp-server',
+          uid: 'server-uid-body',
+          resourceVersion: '21',
+        },
+        spec: {
+          description: 'Body-bearer Server',
+          transport: {
+            type: 'streamableHttp',
+            url: 'http://server-body.mcp-server.svc.cluster.local:8080/mcp',
+            port: 8080,
+          },
+          auth: { type: 'oauth' },
+          oauth: { source: 'remote', grantScope: 'user', bearerInBody: true },
+          remote: { baseUrl: 'https://mcp.semrush.example/mcp' },
+          enabled: true,
+        },
+      },
+    }
+    mocks.getNamespacedCustomObject.mockImplementation(
+      async ({ plural, name }: { plural: string; name: string }) => objects[`${plural}/${name}`]
+    )
+
+    const store = createMcpAuthorizationStore(provider)
+    const server = await store.readMcpServer('server-body')
+    expect(server).not.toBeNull()
+    expect(server!.bearerInBody).toBe(true)
+    expect(server!.remote).toBe(true)
   })
 })
 
@@ -523,6 +766,8 @@ describe('McpServerWatcher startup', () => {
     // per-test discipline.
     mocks.hasCertifiedSafetyInventory.mockReset().mockReturnValue(true)
     mockConfig.externalEgressResyncIntervalSec = 0 // keep periodic resync off by default
+    mockConfig.netPolResyncIntervalSec = 0
+    mockConfig.netPolDefaultsResyncIntervalSec = 0
     mocks.ensureDefaultPolicies.mockReset().mockResolvedValue(undefined)
     mocks.netPolFullReconcile.mockReset().mockImplementation(async (...args: unknown[]) => {
       const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
@@ -885,7 +1130,10 @@ describe('McpServerWatcher startup', () => {
             if (failureBoundary === 'LIST' && contextListAttempts === 1) {
               throw new Error('context discovery temporarily unavailable')
             }
-            return { metadata: { resourceVersion: 'context-recovery-rv' }, items: [] }
+            return {
+              metadata: { resourceVersion: 'context-recovery-rv', allowWatchBookmarks: true },
+              items: [],
+            }
           }
           if (plural === 'hosts') {
             return { metadata: { resourceVersion: 'host-rv' }, items: [] }
@@ -1050,8 +1298,11 @@ describe('McpServerWatcher startup', () => {
       expect(hostReconciler.reconcile).not.toHaveBeenCalled()
       expect(hostReconciler.patchChannelReaderRevisionAnnotation).not.toHaveBeenCalled()
       expect(hostReconciler.reconcileChannelReaderRevision).not.toHaveBeenCalled()
-      expect(warnSpy).toHaveBeenCalledWith(
-        '[K8s] Deferring CommunicationChannel Secret "channels/bootstrap-channel-secret" Host convergence; CommunicationChannel cache is not authoritative'
+      expect(loggedLines(warnSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'warn',
+          msg: '[K8s] Deferring CommunicationChannel Secret "channels/bootstrap-channel-secret" Host convergence; CommunicationChannel cache is not authoritative',
+        })
       )
       expect((watcher as any).hostCacheRecoveryTimer).not.toBeNull()
     } finally {
@@ -1116,14 +1367,14 @@ describe('McpServerWatcher startup', () => {
     expect(mocks.watch).toHaveBeenNthCalledWith(
       1,
       expect.stringContaining('/mcpservers'),
-      { resourceVersion: 'mcp-inventory-rv' },
+      { resourceVersion: 'mcp-inventory-rv', allowWatchBookmarks: true },
       expect.any(Function),
       expect.any(Function)
     )
     expect(mocks.watch).toHaveBeenNthCalledWith(
       2,
       expect.stringContaining('/contexts'),
-      { resourceVersion: 'context-inventory-rv' },
+      { resourceVersion: 'context-inventory-rv', allowWatchBookmarks: true },
       expect.any(Function),
       expect.any(Function)
     )
@@ -1205,9 +1456,15 @@ describe('McpServerWatcher startup', () => {
       try {
         await expect(watcher.start()).resolves.toBeUndefined()
 
-        expect(errorSpy).toHaveBeenCalledWith(
-          `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
-          expect.objectContaining({ message: `${failingPlural} inventory unavailable` })
+        expect(loggedLines(errorSpy)).toContainEqual(
+          expect.objectContaining({
+            level: 'error',
+            msg: `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
+            err: expect.objectContaining({
+              name: 'Error',
+              message: `${failingPlural} inventory unavailable`,
+            }),
+          })
         )
         expect(watcher.isReadinessInventoryAuthoritative()).toBe(false)
         expect((watcher as any)[recoveryTimerField]).not.toBeNull()
@@ -1243,9 +1500,15 @@ describe('McpServerWatcher startup', () => {
       try {
         await expect(watcher.start()).resolves.toBeUndefined()
 
-        expect(errorSpy).toHaveBeenCalledWith(
-          `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
-          expect.objectContaining({ message: `${kind} snapshot missing resourceVersion` })
+        expect(loggedLines(errorSpy)).toContainEqual(
+          expect.objectContaining({
+            level: 'error',
+            msg: `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
+            err: expect.objectContaining({
+              name: 'Error',
+              message: `${kind} snapshot missing resourceVersion`,
+            }),
+          })
         )
         expect(watcher.isReadinessInventoryAuthoritative()).toBe(false)
         expect((watcher as any)[recoveryTimerField]).not.toBeNull()
@@ -1268,7 +1531,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/gap-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -1283,10 +1545,16 @@ describe('McpServerWatcher startup', () => {
     }
     mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
       if (plural === 'mcpservers') {
-        return { metadata: { resourceVersion: 'opaque/mcp:101' }, items: [staleServer] }
+        return {
+          metadata: { resourceVersion: 'opaque/mcp:101', allowWatchBookmarks: true },
+          items: [staleServer],
+        }
       }
       if (plural === 'contexts') {
-        return { metadata: { resourceVersion: 'opaque/context:202' }, items: [staleContext] }
+        return {
+          metadata: { resourceVersion: 'opaque/context:202', allowWatchBookmarks: true },
+          items: [staleContext],
+        }
       }
       if (plural === 'communicationchannels') {
         return { metadata: { resourceVersion: 'cc-rv' }, items: [] }
@@ -1295,11 +1563,14 @@ describe('McpServerWatcher startup', () => {
     })
     mocks.watch.mockImplementation(async (path, options, callback) => {
       if (path.endsWith('/mcpservers')) {
-        expect(options).toEqual({ resourceVersion: 'opaque/mcp:101' })
+        expect(options).toEqual({ resourceVersion: 'opaque/mcp:101', allowWatchBookmarks: true })
         await callback('DELETED', staleServer)
       }
       if (path.endsWith('/contexts')) {
-        expect(options).toEqual({ resourceVersion: 'opaque/context:202' })
+        expect(options).toEqual({
+          resourceVersion: 'opaque/context:202',
+          allowWatchBookmarks: true,
+        })
         await callback('MODIFIED', currentContext)
       }
       return { abort: vi.fn() }
@@ -1345,7 +1616,7 @@ describe('McpServerWatcher startup', () => {
     mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
       if (plural === 'mcpservers') {
         return {
-          metadata: { resourceVersion: 'mcp-recovery-rv' },
+          metadata: { resourceVersion: 'mcp-recovery-rv', allowWatchBookmarks: true },
           items: [
             {
               metadata: {
@@ -1355,7 +1626,6 @@ describe('McpServerWatcher startup', () => {
                 generation: 1,
               },
               spec: {
-                contextRef: 'default',
                 image: 'clerum/recovered:test',
                 transport: { type: 'streamableHttp' as const, port: 3000 },
               },
@@ -1381,8 +1651,8 @@ describe('McpServerWatcher startup', () => {
     await vi.waitFor(() => expect(watchQueries).toHaveLength(2))
 
     expect(watchQueries).toEqual([
-      { resourceVersion: 'mcp-start-rv' },
-      { resourceVersion: 'mcp-recovery-rv' },
+      { resourceVersion: 'mcp-start-rv', allowWatchBookmarks: true },
+      { resourceVersion: 'mcp-recovery-rv', allowWatchBookmarks: true },
     ])
     expect(watcher.getAllServers()).toEqual([expect.objectContaining({ name: 'recovered-server' })])
     expect(callbacks).toHaveLength(2)
@@ -1439,6 +1709,62 @@ describe('McpServerWatcher startup', () => {
     }
   })
 
+  it('keeps getReadinessInventoryDetail aligned with isReadinessInventoryAuthoritative one gate at a time', () => {
+    const watcher = newContextAuthoritativeWatcher()
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).hostCacheSynced = true
+    markNetworkPolicyRevocationAuthoritative(watcher)
+
+    const expectAligned = (authoritative: boolean) => {
+      const detail = watcher.getReadinessInventoryDetail()
+      const fromDetail =
+        !detail.stopped &&
+        detail.mcpServerCacheSynced &&
+        detail.contextCacheSynced &&
+        detail.hostCacheSynced &&
+        detail.safetyInventoryCertified &&
+        detail.contextRevisionAligned &&
+        detail.serverRevisionAligned
+      expect(fromDetail).toBe(authoritative)
+      expect(watcher.isReadinessInventoryAuthoritative()).toBe(authoritative)
+    }
+
+    expectAligned(true)
+    ;(watcher as any).stopped = true
+    expectAligned(false)
+    expect(watcher.getReadinessInventoryDetail().stopped).toBe(true)
+    ;(watcher as any).stopped = false
+    expectAligned(true)
+    ;(watcher as any).mcpServerCacheSynced = false
+    expectAligned(false)
+    expect(watcher.getReadinessInventoryDetail().mcpServerCacheSynced).toBe(false)
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).contextCacheSynced = false
+    expectAligned(false)
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).hostCacheSynced = false
+    expectAligned(false)
+    ;(watcher as any).hostCacheSynced = true
+    try {
+      mocks.hasCertifiedSafetyInventory.mockReturnValue(false)
+      expectAligned(false)
+      expect(watcher.getReadinessInventoryDetail().safetyInventoryCertified).toBe(false)
+    } finally {
+      mocks.hasCertifiedSafetyInventory.mockReturnValue(true)
+    }
+    ;(watcher as any).networkPolicyRevocationContextRevision =
+      (watcher as any).contextDesiredRevision + 1
+    expectAligned(false)
+    expect(watcher.getReadinessInventoryDetail().contextRevisionAligned).toBe(false)
+    markNetworkPolicyRevocationAuthoritative(watcher)
+    ;(watcher as any).networkPolicyRevocationServerRevision =
+      (watcher as any).mcpServerDesiredRevision + 1
+    expectAligned(false)
+    expect(watcher.getReadinessInventoryDetail().serverRevisionAligned).toBe(false)
+    markNetworkPolicyRevocationAuthoritative(watcher)
+    expectAligned(true)
+  })
+
   it('ignores a late McpServer callback from a retired watch generation', async () => {
     const callbacks: Array<(type: string, apiObj: any) => Promise<void>> = []
     mocks.watch.mockImplementation(async (path, _options, callback) => {
@@ -1459,7 +1785,6 @@ describe('McpServerWatcher startup', () => {
           uid: 'current-uid',
           generation: 1,
           spec: {
-            contextRef: 'default',
             image: 'clerum/current:test',
             transport: { type: 'streamableHttp' as const, port: 3000 },
           },
@@ -1475,7 +1800,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -1499,7 +1823,7 @@ describe('McpServerWatcher startup', () => {
     mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
       if (plural === 'contexts') {
         return {
-          metadata: { resourceVersion: 'context-recovery-rv' },
+          metadata: { resourceVersion: 'context-recovery-rv', allowWatchBookmarks: true },
           items: [
             {
               metadata: { name: 'recovered-context', namespace: 'mcp-server' },
@@ -1522,8 +1846,8 @@ describe('McpServerWatcher startup', () => {
     await vi.waitFor(() => expect(watchQueries).toHaveLength(2))
 
     expect(watchQueries).toEqual([
-      { resourceVersion: 'context-start-rv' },
-      { resourceVersion: 'context-recovery-rv' },
+      { resourceVersion: 'context-start-rv', allowWatchBookmarks: true },
+      { resourceVersion: 'context-recovery-rv', allowWatchBookmarks: true },
     ])
     expect((watcher as any).contexts.get('recovered-context')).toEqual(
       expect.objectContaining({ name: 'recovered-context' })
@@ -1662,7 +1986,9 @@ describe('McpServerWatcher startup', () => {
     )
     await server.start()
     server.setReady(true)
-    const initialPass = (watcher as any).runInitialNetworkPolicyConvergence() as Promise<void>
+    const initialPass = (watcher as any).runInitialNetworkPolicyConvergence({
+      cause: 'startup',
+    }) as Promise<void>
     ;(watcher as any).netPolReconciler.reconcileContext.mockImplementationOnce(
       () => currentDeltaSafety.promise
     )
@@ -1739,7 +2065,9 @@ describe('McpServerWatcher startup', () => {
     )
     await server.start()
     server.setReady(true)
-    const initialPass = (watcher as any).runInitialNetworkPolicyConvergence() as Promise<void>
+    const initialPass = (watcher as any).runInitialNetworkPolicyConvergence({
+      cause: 'startup',
+    }) as Promise<void>
     // `reconcileContext` reports that its authority fence broke, so the scoped
     // revocation never finished deleting this Context's stale allows.
     ;(watcher as any).netPolReconciler.reconcileContext.mockImplementationOnce(
@@ -1819,7 +2147,9 @@ describe('McpServerWatcher startup', () => {
     )
     await server.start()
     server.setReady(true)
-    const initialPass = (watcher as any).runInitialNetworkPolicyConvergence() as Promise<void>
+    const initialPass = (watcher as any).runInitialNetworkPolicyConvergence({
+      cause: 'startup',
+    }) as Promise<void>
     ;(watcher as any).netPolReconciler.reconcileContext.mockImplementationOnce(
       () => uncertifiedDelta.promise
     )
@@ -1861,12 +2191,9 @@ describe('McpServerWatcher startup', () => {
     }
   })
 
-  it('recovers when a Context delta loses the delete fence with no certificate to withhold', async () => {
-    // A MODIFIED that does not move the desired revision — a status or label
-    // write by another controller — still runs a scoped revocation, but builds
-    // no delta certificate. Nothing reads the returned boolean there, so a lost
-    // delete fence must stay loud and reach the convergence retry instead of
-    // leaving a stale allow live with no NetworkPolicy resync to recover it.
+  it('does not fan out Host/SFS on a Context MODIFIED that does not move desired revision (#460 Phase 2)', async () => {
+    // Metadata-only MODIFIED still runs scoped NP revoke (lost-fence can
+    // throw). Host/SFS fan-out is the Loop A storm and stays skipped.
     let contextWatchCallback:
       | ((
           type: string,
@@ -1894,11 +2221,78 @@ describe('McpServerWatcher startup', () => {
       generation: 4,
       spec: { contextId: 'steady-context', mcpServers: [] },
     })
+    ;(watcher as any).hosts.set('bound-host', {
+      name: 'bound-host',
+      namespace: 'mcp-host',
+      spec: { host: 'bound-host', contextRef: 'steady-context', secretRef: 'host-secret' },
+    })
     markNetworkPolicyRevocationAuthoritative(watcher)
     const passesBefore = mocks.netPolFullReconcile.mock.calls.length
-    // With honorsLostFence false the real reconciler throws the 409 rather than
-    // reporting it, which is the whole point: the throw is what reaches the
-    // convergence retry below.
+    const hostReconcile = vi.spyOn(watcher.getHostReconciler(), 'reconcile')
+    const sfsPropagate = vi.spyOn(watcher as any, 'reconcileSharedFileSystemsReferencedByContext')
+    const cachedBefore = (watcher as any).contexts.get('steady-context')
+
+    try {
+      await contextWatchCallback!('MODIFIED', {
+        metadata: {
+          name: 'steady-context',
+          namespace: 'mcp-server',
+          uid: 'steady-context-uid',
+          generation: 4,
+        },
+        spec: { contextId: 'steady-context', mcpServers: [] },
+      })
+
+      expect((watcher as any).contexts.get('steady-context')).toBe(cachedBefore)
+      expect((watcher as any).netPolReconciler.reconcileContext).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'steady-context', generation: 4 }),
+        expect.objectContaining({ honorsLostFence: false })
+      )
+      expect(hostReconcile).not.toHaveBeenCalled()
+      expect(sfsPropagate).not.toHaveBeenCalled()
+      expect(mocks.netPolFullReconcile.mock.calls.length).toBe(passesBefore)
+    } finally {
+      await watcher.stop()
+    }
+  })
+
+  it('retries convergence when a metadata-only Context MODIFIED loses the delete fence', async () => {
+    let contextWatchCallback:
+      | ((
+          type: string,
+          apiObj: {
+            metadata: { name: string; namespace: string; uid: string; generation?: number }
+            spec: { contextId: string; mcpServers: string[] }
+          }
+        ) => Promise<void>)
+      | undefined
+    mocks.watch.mockImplementationOnce(async (path, _options, callback) => {
+      if (path.endsWith('/contexts')) contextWatchCallback = callback
+      return { abort: vi.fn() }
+    })
+
+    const watcher = new McpServerWatcher()
+    await (watcher as any).startContextWatch('lost-fence-metadata-only-rv')
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).hostCacheSynced = true
+    ;(watcher as any).mcpWatchGeneration = 1
+    ;(watcher as any).contexts.set('steady-context', {
+      name: 'steady-context',
+      namespace: 'mcp-server',
+      uid: 'steady-context-uid',
+      generation: 4,
+      spec: { contextId: 'steady-context', mcpServers: [] },
+    })
+    ;(watcher as any).hosts.set('bound-host', {
+      name: 'bound-host',
+      namespace: 'mcp-host',
+      spec: { host: 'bound-host', contextRef: 'steady-context', secretRef: 'host-secret' },
+    })
+    markNetworkPolicyRevocationAuthoritative(watcher)
+    const passesBefore = mocks.netPolFullReconcile.mock.calls.length
+    const hostReconcile = vi.spyOn(watcher.getHostReconciler(), 'reconcile')
+    const sfsPropagate = vi.spyOn(watcher as any, 'reconcileSharedFileSystemsReferencedByContext')
     ;(watcher as any).netPolReconciler.reconcileContext.mockRejectedValueOnce(
       Object.assign(new Error('the UID in the precondition does not match'), { code: 409 })
     )
@@ -1914,10 +2308,82 @@ describe('McpServerWatcher startup', () => {
         spec: { contextId: 'steady-context', mcpServers: [] },
       })
 
-      // This lane cannot act on the boolean, so it must not have opted into the
-      // reported outcome.
       expect((watcher as any).netPolReconciler.reconcileContext).toHaveBeenCalledWith(
         expect.objectContaining({ name: 'steady-context' }),
+        expect.objectContaining({ honorsLostFence: false })
+      )
+      // Which of the two negative assertions below actually pins the gate, by
+      // mutation rather than by reading (#568 review, jozer-rami #3):
+      //
+      //   remove ONLY the `if (metadataOnlyModified) return`  -> this test STAYS GREEN
+      //   remove ONLY the `if (!metadataOnlyModified)` SFS skip -> this test DIES
+      //
+      // So `sfsPropagate` is the load-bearing one, and it is load-bearing because
+      // the SFS skip happens earlier, outside the try. `hostReconcile` is NOT
+      // pinning the gate on this input: the 409 is caught, the catch calls
+      // runInitialNetworkPolicyConvergence and RETURNS, and both the gate's early
+      // return and reconcileHostsReferencingContext are downstream of that return.
+      // The two are redundant here and no assertion in this test can tell them
+      // apart. Kept as a cheap regression guard on the catch's ordering — if the
+      // catch stopped returning, the gate would still have to hold the line — but
+      // the Host-skip itself is pinned by the two non-rejecting tests (T4 and the
+      // #460 Phase 2 test), which are the ones the first mutation kills.
+      expect(hostReconcile).not.toHaveBeenCalled()
+      expect(sfsPropagate).not.toHaveBeenCalled()
+      await vi.waitFor(() =>
+        expect(mocks.netPolFullReconcile.mock.calls.length).toBeGreaterThan(passesBefore)
+      )
+    } finally {
+      await watcher.stop()
+    }
+  })
+
+  it('still retries convergence when a desired-state Context MODIFIED loses the delete fence', async () => {
+    let contextWatchCallback:
+      | ((
+          type: string,
+          apiObj: {
+            metadata: { name: string; namespace: string; uid: string; generation?: number }
+            spec: { contextId: string; mcpServers: string[] }
+          }
+        ) => Promise<void>)
+      | undefined
+    mocks.watch.mockImplementationOnce(async (path, _options, callback) => {
+      if (path.endsWith('/contexts')) contextWatchCallback = callback
+      return { abort: vi.fn() }
+    })
+
+    const watcher = new McpServerWatcher()
+    await (watcher as any).startContextWatch('lost-fence-desired-state-rv')
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).hostCacheSynced = true
+    ;(watcher as any).mcpWatchGeneration = 1
+    ;(watcher as any).contexts.set('steady-context', {
+      name: 'steady-context',
+      namespace: 'mcp-server',
+      uid: 'steady-context-uid',
+      generation: 4,
+      spec: { contextId: 'steady-context', mcpServers: [] },
+    })
+    const passesBefore = mocks.netPolFullReconcile.mock.calls.length
+    ;(watcher as any).netPolReconciler.reconcileContext.mockRejectedValueOnce(
+      Object.assign(new Error('the UID in the precondition does not match'), { code: 409 })
+    )
+
+    try {
+      await contextWatchCallback!('MODIFIED', {
+        metadata: {
+          name: 'steady-context',
+          namespace: 'mcp-server',
+          uid: 'steady-context-uid',
+          generation: 5,
+        },
+        spec: { contextId: 'steady-context', mcpServers: ['new-server'] },
+      })
+
+      expect((watcher as any).netPolReconciler.reconcileContext).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'steady-context', generation: 5 }),
         expect.objectContaining({ honorsLostFence: false })
       )
       await vi.waitFor(() =>
@@ -2203,7 +2669,6 @@ describe('McpServerWatcher startup', () => {
     const staleServer = {
       metadata: { name: 'stale-server', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2212,7 +2677,6 @@ describe('McpServerWatcher startup', () => {
       name: 'current-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/current-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2291,7 +2755,6 @@ describe('McpServerWatcher startup', () => {
       annotations: { 'clerum.io/recipe': 'status-recipe' },
       labels: { 'clerum.io/workload': 'status-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/status-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2351,7 +2814,6 @@ describe('McpServerWatcher startup', () => {
       annotations: { 'clerum.io/pre-deploy': 'true' },
       labels: { 'clerum.io/workload': 'network-ready-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/network-ready-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2389,7 +2851,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/revision-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2449,6 +2910,161 @@ describe('McpServerWatcher startup', () => {
     await watcher.stop()
   })
 
+  it('T4 — skips Host/SFS fan-out on metadata-only MODIFIED (same uid/generation/spec)', async () => {
+    const watcher = new McpServerWatcher()
+    let contextWatchCallback:
+      | ((
+          type: string,
+          apiObj: {
+            metadata: { name: string; namespace: string; uid?: string; generation?: number }
+            spec: { contextId: string; mcpServers: string[] }
+          }
+        ) => Promise<void>)
+      | undefined
+    mocks.watch.mockImplementationOnce(async (_path, _options, callback) => {
+      contextWatchCallback = callback
+      return { abort: vi.fn() }
+    })
+    await (watcher as any).startContextWatch('context-t4-rv')
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).hostCacheSynced = true
+    ;(watcher as any).hosts.set('bound-host', {
+      name: 'bound-host',
+      namespace: 'mcp-host',
+      spec: { host: 'bound-host', contextRef: 'shared-context', secretRef: 'host-secret' },
+    })
+
+    const added = {
+      metadata: {
+        name: 'shared-context',
+        namespace: 'mcp-server',
+        uid: 'ctx-uid-1',
+        generation: 1011,
+      },
+      spec: { contextId: 'shared-context', mcpServers: ['server-a'] },
+    }
+    await contextWatchCallback!('ADDED', added)
+    await flushMicrotasks()
+
+    const netPol = (watcher as any).netPolReconciler
+    const hostReconcile = vi.spyOn(watcher.getHostReconciler(), 'reconcile')
+    const sfsPropagate = vi.spyOn(watcher as any, 'reconcileSharedFileSystemsReferencedByContext')
+    netPol.reconcileContext.mockClear()
+    hostReconcile.mockClear()
+    sfsPropagate.mockClear()
+
+    const changeSpy = vi.fn()
+    watcher.onChange(changeSpy)
+    const metadataOnlyBefore = await metadataOnlyEventCount()
+
+    const revisionBefore = (watcher as any).contextDesiredRevision
+    const cachedBefore = (watcher as any).contexts.get('shared-context')
+    await contextWatchCallback!('MODIFIED', added)
+    await flushMicrotasks()
+
+    expect((watcher as any).contexts.get('shared-context')).toBe(cachedBefore)
+    expect((watcher as any).contexts.get('shared-context')).toEqual(
+      expect.objectContaining({
+        name: 'shared-context',
+        generation: 1011,
+        spec: added.spec,
+      })
+    )
+    expect((watcher as any).contextDesiredRevision).toBe(revisionBefore)
+    expect(netPol.reconcileContext).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'shared-context', generation: 1011 }),
+      expect.objectContaining({ honorsLostFence: false })
+    )
+    expect(hostReconcile).not.toHaveBeenCalled()
+    expect(sfsPropagate).not.toHaveBeenCalled()
+
+    // The quiet path notifies nobody. An earlier revision called changeCallback
+    // here — the one event where nothing changed, and where this same commit
+    // deliberately does not even replace the cache entry — while a real
+    // desired-state change on this watch still did not call it. The only
+    // subscriber is a console.log in main.ts reporting the MCPSERVER cache, so
+    // for a Context event the line was wrong, and the getAllServers() behind it
+    // is an O(n) rebuild on the hot path this PR removes work from
+    // (#568 review: jozer-rami #2 / zach88 R1-M1, both independently).
+    expect(changeSpy).not.toHaveBeenCalled()
+
+    // …but the absorption is not invisible. The counter is the witness that this
+    // branch ran, which is also what makes the negative assertions above mean
+    // "correctly skipped" rather than "never executed", and it is what an
+    // operator watches to see the Loop A storm return.
+    expect(await metadataOnlyEventCount()).toBe(metadataOnlyBefore + 1)
+
+    await watcher.stop()
+  })
+
+  it('T5 — still fans out on Context MODIFIED when spec or generation changes', async () => {
+    const watcher = new McpServerWatcher()
+    let contextWatchCallback:
+      | ((
+          type: string,
+          apiObj: {
+            metadata: { name: string; namespace: string; uid?: string; generation?: number }
+            spec: { contextId: string; mcpServers: string[] }
+          }
+        ) => Promise<void>)
+      | undefined
+    mocks.watch.mockImplementationOnce(async (_path, _options, callback) => {
+      contextWatchCallback = callback
+      return { abort: vi.fn() }
+    })
+    await (watcher as any).startContextWatch('context-t5-rv')
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).hostCacheSynced = true
+    ;(watcher as any).hosts.set('bound-host', {
+      name: 'bound-host',
+      namespace: 'mcp-host',
+      spec: { host: 'bound-host', contextRef: 'shared-context', secretRef: 'host-secret' },
+    })
+
+    const added = {
+      metadata: {
+        name: 'shared-context',
+        namespace: 'mcp-server',
+        uid: 'ctx-uid-1',
+        generation: 1011,
+      },
+      spec: { contextId: 'shared-context', mcpServers: ['server-a'] },
+    }
+    await contextWatchCallback!('ADDED', added)
+    await flushMicrotasks()
+
+    const netPol = (watcher as any).netPolReconciler
+    const hostReconcile = vi.spyOn(watcher.getHostReconciler(), 'reconcile')
+    const sfsPropagate = vi.spyOn(watcher as any, 'reconcileSharedFileSystemsReferencedByContext')
+    netPol.reconcileContext.mockClear()
+    hostReconcile.mockClear()
+    sfsPropagate.mockClear()
+
+    const revisionBefore = (watcher as any).contextDesiredRevision
+    await contextWatchCallback!('MODIFIED', {
+      ...added,
+      metadata: { ...added.metadata, generation: 1012 },
+      spec: { ...added.spec, mcpServers: ['server-a', 'server-b'] },
+    })
+    await flushMicrotasks()
+
+    expect((watcher as any).contextDesiredRevision).toBe(revisionBefore + 1)
+    expect(sfsPropagate).toHaveBeenCalled()
+    expect(hostReconcile).toHaveBeenCalledWith(expect.objectContaining({ name: 'bound-host' }))
+    expect(netPol.reconcileContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'shared-context',
+        generation: 1012,
+        spec: expect.objectContaining({ mcpServers: ['server-a', 'server-b'] }),
+      }),
+      expect.objectContaining({ isCurrent: expect.any(Function) })
+    )
+
+    await watcher.stop()
+  })
+
   it('uses only the bounded fleet pass for the cold-start Host snapshot', async () => {
     const initialHosts = Array.from({ length: 50 }, (_, index) => ({
       metadata: {
@@ -2501,7 +3117,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stale-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'stale.example', port: 443 }],
@@ -2510,7 +3125,6 @@ describe('McpServerWatcher startup', () => {
     const currentServer = {
       metadata: { name: 'current-server', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/current-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2594,7 +3208,6 @@ describe('McpServerWatcher startup', () => {
       name: 'current-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/current-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -2604,7 +3217,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stale-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -2614,7 +3226,6 @@ describe('McpServerWatcher startup', () => {
       name: 'unrelated-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/unrelated-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'other-env' },
@@ -2635,7 +3246,7 @@ describe('McpServerWatcher startup', () => {
     })
     await blockerStarted.promise
 
-    const convergence = watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    const convergence = watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
     ;(watcher as any).servers.set(staleServer.name, {
       ...staleServer,
       spec: { ...staleServer.spec, envSecret: { name: 'replacement-env' } },
@@ -2649,6 +3260,11 @@ describe('McpServerWatcher startup', () => {
     releaseBlocker.resolve(undefined)
     await Promise.all([blocker, convergence])
 
+    // MODIFIED is Secret-change evidence for every server that referenced
+    // the Secret when the event arrived (#1338).
+    expect(
+      reconciler.recordSecretChangeEvidence.mock.calls.map(([name]: [string]) => name).sort()
+    ).toEqual([currentServer.name, staleServer.name].sort())
     expect(reconciler.reconcile).toHaveBeenCalledTimes(1)
     expect(
       reconciler.reconcile.mock.calls.some(
@@ -2668,7 +3284,6 @@ describe('McpServerWatcher startup', () => {
       name: 'authority-fenced-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/authority-fenced-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -2679,18 +3294,22 @@ describe('McpServerWatcher startup', () => {
     ;(watcher as any).servers.set(selected.name, selected)
     ;(watcher as any).mcpServerCacheSynced = false
 
-    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
 
     expect(reconciler.reconcile).not.toHaveBeenCalled()
+    // Deferred, not dropped: the change waits for the next authority gain.
+    expect(reconciler.recordSecretChangeEvidence).not.toHaveBeenCalled()
+    expect([...(watcher as any).unroutedSecretChanges]).toEqual(['mcp-server/shared-env'])
 
     markMcpServerInventoryAuthoritative(watcher)
-    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
 
     expect(reconciler.reconcile).toHaveBeenCalledOnce()
     expect(reconciler.reconcile).toHaveBeenCalledWith(
       expect.objectContaining({ name: selected.name }),
       { isCurrent: expect.any(Function) }
     )
+    expect(reconciler.recordSecretChangeEvidence).toHaveBeenCalledExactlyOnceWith(selected.name)
     await watcher.stop()
   })
 
@@ -2765,7 +3384,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stopped-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/stopped-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -2776,7 +3394,7 @@ describe('McpServerWatcher startup', () => {
     ;(watcher as any).servers.set(selected.name, selected)
 
     await watcher.stop()
-    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
 
     expect(reconciler.reconcile).not.toHaveBeenCalled()
   })
@@ -2788,7 +3406,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'dns-blocked-server-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/dns-blocked-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'blocked.example', port: 443 }],
@@ -2800,7 +3417,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'independent-server-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/independent-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2945,7 +3561,7 @@ describe('McpServerWatcher startup', () => {
     })
     await (watcher as any).startContextWatch('recreated-context-rv')
 
-    const convergence = (watcher as any).runInitialNetworkPolicyConvergence()
+    const convergence = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
     await orphanCleanupStarted.promise
     const recreation = contextWatchCallback!('ADDED', recreatedContext)
     await flushMicrotasks()
@@ -3065,7 +3681,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'context-policy',
         image: 'clerum/context-policy-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3113,6 +3728,7 @@ describe('McpServerWatcher startup', () => {
       }
     )
     await (watcher as any).startContextWatch('context-policy-rv')
+    ;(watcher as any).contextCacheSynced = true
 
     const serverEvent = (watcher as any).getMcpServerWatchCallback()('MODIFIED', server)
     await oldStarted.promise
@@ -3193,7 +3809,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'periodic-egress-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/periodic-egress:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'periodic.example', port: 443 }],
@@ -3248,7 +3863,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'same-stream-egress-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/same-stream-egress:old',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'old.example', port: 443 }],
@@ -3303,7 +3917,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'periodic-egress-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/periodic-egress:old',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'old.example', port: 443 }],
@@ -3530,7 +4143,6 @@ describe('McpServerWatcher startup', () => {
       name: 'initial-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/initial-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'initial.example', port: 443 }],
@@ -3539,7 +4151,6 @@ describe('McpServerWatcher startup', () => {
     const queuedServer = {
       metadata: { name: 'queued-server', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/queued-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3589,7 +4200,6 @@ describe('McpServerWatcher startup', () => {
       name: 'first-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/first-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3610,7 +4220,6 @@ describe('McpServerWatcher startup', () => {
       name: 'second-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/second-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3649,15 +4258,15 @@ describe('McpServerWatcher startup', () => {
         snapshots.push(contexts.map(context => context.name))
       })
 
-    const first = (watcher as any).runInitialNetworkPolicyConvergence()
+    const first = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
     await firstPassStarted.promise
     ;(watcher as any).contexts.set('second-context', {
       name: 'second-context',
       namespace: 'mcp-server',
       spec: { contextId: 'second-context', mcpServers: [] },
     })
-    const second = (watcher as any).runInitialNetworkPolicyConvergence()
-    const third = (watcher as any).runInitialNetworkPolicyConvergence()
+    const second = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    const third = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
 
     expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
     releaseFirstPass.resolve(undefined)
@@ -3770,7 +4379,6 @@ describe('McpServerWatcher startup', () => {
       namespace: 'mcp-server',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'stale.example', port: 443 }],
@@ -3799,13 +4407,12 @@ describe('McpServerWatcher startup', () => {
     await Promise.all([stalePass, trailing])
 
     expect(reconciler.reconcile).not.toHaveBeenCalled()
-    expect((watcher as any).initialConvergenceRetryAttempts.get('McpServer')).toBe(3)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('McpServer')).toBe(4)
     ;(watcher as any).servers.set('stale-server', {
       name: 'stale-server',
       namespace: 'mcp-server',
       generation: 2,
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:v2',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'current.example', port: 443 }],
@@ -3824,6 +4431,75 @@ describe('McpServerWatcher startup', () => {
     )
     expect((watcher as any).initialConvergenceRetryAttempts.has('McpServer')).toBe(false)
     await watcher.stop()
+  })
+
+  // G5: the Context half of the lease fence. The retired-lease test below drops
+  // BOTH cacheSynced flags, so the still-false McpServer side masks the Context
+  // conjunct: context effects require `!contextInventoryAuthoritative() ||
+  // !serverInventoryAuthoritative()`, while server effects check the server side
+  // alone. Deleting `this.contextCacheSynced &&` from the pass fence therefore
+  // left the whole suite green. Retire ONLY the Context lease here, and keep the
+  // McpServer side fully authoritative, so nothing can mask it.
+  //
+  // This matters because the pass fence is content identity now: retireContextWatch
+  // clears contextCacheSynced WITHOUT moving contextDesiredRevision and without a
+  // re-LIST, so cacheSynced is the only remaining fail-closed signal on that path.
+  it('G5: aborts a NetworkPolicy pass when only the Context lease is retired', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const appliedContexts: string[] = []
+    let pass = 0
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    ;(watcher as any).contextWatchGeneration = 11
+    ;(watcher as any).mcpWatchGeneration = 13
+    ;(watcher as any).contexts.set('ctx-a', {
+      name: 'ctx-a',
+      namespace: 'mcp-server',
+      spec: { contextId: 'ctx-a', mcpServers: ['srv-a'] },
+    })
+    ;(watcher as any).servers.set('srv-a', {
+      name: 'srv-a',
+      namespace: 'mcp-server',
+      spec: {
+        image: 'clerum/srv-a:v1',
+        transport: { type: 'streamableHttp' as const, port: 3000 },
+      },
+    })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    mocks.netPolFullReconcile.mockImplementation(async (contexts, servers, options) => {
+      pass += 1
+      if (pass === 1) {
+        firstPassStarted.resolve(undefined)
+        await releaseFirstPass.promise
+      }
+      await Promise.all(
+        contexts.map((context: { spec: { contextId: string } }) =>
+          options.runContextEffect(context.spec.contextId, async () => {
+            appliedContexts.push(context.spec.contextId)
+          })
+        )
+      )
+    })
+
+    const stalePass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    const revisionBefore = (watcher as any).contextDesiredRevision
+    ;(watcher as any).retireContextWatch()
+    // The lease is gone but the desired state never moved: only cacheSynced
+    // can fail this pass closed.
+    expect((watcher as any).contextDesiredRevision).toBe(revisionBefore)
+    expect((watcher as any).mcpServerCacheSynced).toBe(true)
+    releaseFirstPass.resolve(undefined)
+    await stalePass
+
+    expect(appliedContexts).toEqual([])
+    expect(
+      warnSpy.mock.calls.some(call =>
+        String(call[0]).includes('pass ended without certifying: inventory authority lost')
+      )
+    ).toBe(true)
   })
 
   it('fences NetworkPolicy positive effects when their inventory leases are retired', async () => {
@@ -3847,12 +4523,29 @@ describe('McpServerWatcher startup', () => {
       name: 'stale-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'stale-context',
         image: 'clerum/stale-server:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
     })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    const swallowedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_swallowed_total',
+      { lane: 'NetworkPolicy', sink: 'authority-lost' }
+    )
+    const abortedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'aborted-authority' }
+    )
+    const droppedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_effects_dropped_total',
+      { lane: 'NetworkPolicy', kind: 'context' }
+    )
     mocks.netPolFullReconcile.mockImplementation(async (contexts, servers, options) => {
+      options.onAuthoritativeRevocationComplete?.()
       pass += 1
       if (pass === 1) {
         firstPassStarted.resolve(undefined)
@@ -3874,19 +4567,80 @@ describe('McpServerWatcher startup', () => {
       )
     })
 
-    const stalePass = (watcher as any).runInitialNetworkPolicyConvergence()
+    const stalePass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
     await firstPassStarted.promise
     ;(watcher as any).contextCacheSynced = false
     ;(watcher as any).mcpServerCacheSynced = false
     ;(watcher as any).contextWatchGeneration = 12
     ;(watcher as any).mcpWatchGeneration = 14
-    const trailing = (watcher as any).runInitialNetworkPolicyConvergence()
+    const trailing = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
     releaseFirstPass.resolve(undefined)
     await Promise.all([stalePass, trailing])
 
     expect(appliedContexts).toEqual([])
     expect(appliedServers).toEqual([])
-    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(4)
+    expect(
+      warnSpy.mock.calls.some(call =>
+        String(call[0]).includes('pass ended without certifying: inventory authority lost')
+      )
+    ).toBe(true)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(5)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBe(successTimestampBefore)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
+        lane: 'NetworkPolicy',
+        sink: 'authority-lost',
+      })
+    ).toBe(swallowedBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'aborted-authority',
+      })
+    ).toBe(abortedBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_effects_dropped_total', {
+        lane: 'NetworkPolicy',
+        kind: 'context',
+      })
+    ).toBe(droppedBefore + 1)
+    const authorityServer = new ContextMapperServer(watcher, 0, undefined, undefined, () =>
+      watcher.isReadinessInventoryAuthoritative()
+    )
+    await authorityServer.start()
+    authorityServer.setReady(true)
+    try {
+      const scraped = await requestMetricsOverHttp(authorityServer)
+      expect(scraped.statusCode).toBe(200)
+      expect(
+        readPromTextMetric(scraped.body, 'clerum_hcc_initial_convergence_swallowed_total', {
+          lane: 'NetworkPolicy',
+          sink: 'authority-lost',
+        })
+      ).toBe(swallowedBefore + 1)
+      expect(
+        readPromTextMetric(scraped.body, 'clerum_hcc_initial_convergence_pass_results_total', {
+          lane: 'NetworkPolicy',
+          result: 'aborted-authority',
+        })
+      ).toBe(abortedBefore + 1)
+      expect(
+        readPromTextMetric(
+          scraped.body,
+          'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+          { lane: 'NetworkPolicy' }
+        )
+      ).toBe(successTimestampBefore)
+      expect((await requestReadyOverHttp(authorityServer)).statusCode).toBe(503)
+    } finally {
+      await authorityServer.stop()
+    }
     ;(watcher as any).contexts.clear()
     ;(watcher as any).servers.clear()
     ;(watcher as any).contexts.set('current-context', {
@@ -3898,18 +4652,402 @@ describe('McpServerWatcher startup', () => {
       name: 'current-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'current-context',
         image: 'clerum/current-server:v2',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
     })
     ;(watcher as any).contextCacheSynced = true
     ;(watcher as any).mcpServerCacheSynced = true
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
 
     expect(appliedContexts).toEqual(['current-context'])
     expect(appliedServers).toEqual(['current-server'])
     expect((watcher as any).initialConvergenceRetryAttempts.has('NetworkPolicy')).toBe(false)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBeGreaterThan(successTimestampBefore)
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('G1: certifies a NetworkPolicy pass when only watch generations recycle mid-flight', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const appliedContexts: string[] = []
+    const appliedServers: string[] = []
+    let offeredContextEffects = 0
+    let offeredServerEffects = 0
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    ;(watcher as any).initialConvergenceRetryAttempts.set('NetworkPolicy', 4)
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    const swallowedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_swallowed_total',
+      { lane: 'NetworkPolicy', sink: 'authority-lost' }
+    )
+    const abortedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'aborted-authority' }
+    )
+    const certifiedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'certified' }
+    )
+    mocks.netPolFullReconcile.mockImplementation(async (contexts, servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+      await Promise.all([
+        ...contexts.map((context: { spec: { contextId: string } }) => {
+          offeredContextEffects += 1
+          return options.runContextEffect(context.spec.contextId, async () => {
+            appliedContexts.push(context.spec.contextId)
+          })
+        }),
+        ...servers.map((server: { name: string }) => {
+          offeredServerEffects += 1
+          return options.runServerEffect(server.name, async () => {
+            appliedServers.push(server.name)
+          })
+        }),
+      ])
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    const contextRevision = (watcher as any).contextDesiredRevision
+    const serverRevision = (watcher as any).mcpServerDesiredRevision
+    ;(watcher as any).contextWatchGeneration += 2
+    ;(watcher as any).mcpWatchGeneration += 2
+    expect((watcher as any).contextCacheSynced).toBe(true)
+    expect((watcher as any).mcpServerCacheSynced).toBe(true)
+    expect((watcher as any).contextDesiredRevision).toBe(contextRevision)
+    expect((watcher as any).mcpServerDesiredRevision).toBe(serverRevision)
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    expect(offeredContextEffects).toBeGreaterThanOrEqual(1)
+    expect(offeredServerEffects).toBeGreaterThanOrEqual(1)
+    expect(appliedContexts).toEqual(['stale-context'])
+    expect(appliedServers).toEqual(['stale-server'])
+    expect(
+      warnSpy.mock.calls.some(call =>
+        String(call[0]).includes('pass ended without certifying: inventory authority lost')
+      )
+    ).toBe(false)
+    expect((watcher as any).initialConvergenceRetryAttempts.has('NetworkPolicy')).toBe(false)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(false)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
+        lane: 'NetworkPolicy',
+        sink: 'authority-lost',
+      })
+    ).toBe(swallowedBefore)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'aborted-authority',
+      })
+    ).toBe(abortedBefore)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'certified',
+      })
+    ).toBe(certifiedBefore + 1)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBeGreaterThan(successTimestampBefore)
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  /** The four series a non-exception pass end can move (#1494). */
+  async function passEndCounts() {
+    const swallowed = (sink: string) =>
+      readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
+        lane: 'NetworkPolicy',
+        sink,
+      })
+    const result = (name: string) =>
+      readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: name,
+      })
+    return {
+      authorityLost: await swallowed('authority-lost'),
+      inventoryChanged: await swallowed('inventory-changed'),
+      abortedAuthority: await result('aborted-authority'),
+      abortedBump: await result('aborted-bump'),
+    }
+  }
+
+  it('T5.4 #1494 a pass with an unsynced cache and a moved revision is aborted-bump', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const counts = await passEndCounts()
+    mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    ;(watcher as any).mcpServerCacheSynced = false
+    ;(watcher as any).contextDesiredRevision += 1
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: desired inventory changed',
+      expect.objectContaining({ contextMoved: true, mcpServerCacheSynced: false })
+    )
+    expect(await passEndCounts()).toEqual({
+      ...counts,
+      inventoryChanged: counts.inventoryChanged + 1,
+      abortedBump: counts.abortedBump + 1,
+    })
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('T5.5 #1494 the pass-result log line of a moved pass carries aborted-bump', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const infoSpy = vi.spyOn(hccLogger, 'info').mockImplementation(() => {})
+    mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    ;(watcher as any).mcpServerDesiredRevision += 1
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    const results = [...infoSpy.mock.calls, ...warnSpy.mock.calls]
+      .map(call => call[1] as { event?: string; result?: string } | undefined)
+      .filter(fields => fields?.event === 'networkpolicy-pass-result')
+    expect(results).toHaveLength(1)
+    expect(results[0]?.result).toBe('aborted-bump')
+    warnSpy.mockRestore()
+    infoSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('G2: aborts a NetworkPolicy pass when contextDesiredRevision advances mid-flight', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    ;(watcher as any).initialConvergenceRetryAttempts.set('NetworkPolicy', 4)
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    const counts = await passEndCounts()
+    mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    const generationBefore = (watcher as any).contextWatchGeneration
+    ;(watcher as any).contextDesiredRevision += 1
+    expect((watcher as any).contextWatchGeneration).toBe(generationBefore)
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    // #1494: a moved desired inventory is aborted-bump, not a lost authority.
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: desired inventory changed',
+      expect.objectContaining({
+        contextMoved: true,
+        serverMoved: false,
+        contextCacheSynced: true,
+        mcpServerCacheSynced: true,
+      })
+    )
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: inventory authority lost',
+      expect.anything()
+    )
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(5)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBe(successTimestampBefore)
+    expect(await passEndCounts()).toEqual({
+      ...counts,
+      inventoryChanged: counts.inventoryChanged + 1,
+      abortedBump: counts.abortedBump + 1,
+    })
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('G3: aborts a NetworkPolicy pass when mcpServerDesiredRevision advances mid-flight', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    ;(watcher as any).initialConvergenceRetryAttempts.set('NetworkPolicy', 4)
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    const counts = await passEndCounts()
+    mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    const generationBefore = (watcher as any).mcpWatchGeneration
+    ;(watcher as any).mcpServerDesiredRevision += 1
+    expect((watcher as any).mcpWatchGeneration).toBe(generationBefore)
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    // #1494: a moved desired inventory is aborted-bump, not a lost authority.
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: desired inventory changed',
+      expect.objectContaining({
+        contextMoved: false,
+        serverMoved: true,
+        contextCacheSynced: true,
+        mcpServerCacheSynced: true,
+      })
+    )
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: inventory authority lost',
+      expect.anything()
+    )
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(5)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBe(successTimestampBefore)
+    expect(await passEndCounts()).toEqual({
+      ...counts,
+      inventoryChanged: counts.inventoryChanged + 1,
+      abortedBump: counts.abortedBump + 1,
+    })
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('G4: drops queued NetworkPolicy effects when a desired revision advances before they run', async () => {
+    const contextBlockerStarted = deferred()
+    const releaseContextBlocker = deferred()
+    const serverBlockerStarted = deferred()
+    const releaseServerBlocker = deferred()
+    const effectsOffered = deferred()
+    const contextWork = vi.fn()
+    const serverWork = vi.fn()
+    let passes = 0
+    let offeredContextEffects = 0
+    let offeredServerEffects = 0
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    const droppedContextBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_effects_dropped_total',
+      { lane: 'NetworkPolicy', kind: 'context' }
+    )
+    const droppedServerBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_effects_dropped_total',
+      { lane: 'NetworkPolicy', kind: 'server' }
+    )
+    const contextBlocker = (watcher as any).enqueueContextReconciliation(
+      'stale-context',
+      async () => {
+        contextBlockerStarted.resolve(undefined)
+        await releaseContextBlocker.promise
+      }
+    )
+    const serverBlocker = (watcher as any).enqueueMcpServerReconciliation(
+      { name: 'stale-server', namespace: 'mcp-server' },
+      async () => {
+        serverBlockerStarted.resolve(undefined)
+        await releaseServerBlocker.promise
+      }
+    )
+    await Promise.all([contextBlockerStarted.promise, serverBlockerStarted.promise])
+    mocks.netPolFullReconcile.mockImplementation(async (contexts, servers, options) => {
+      passes += 1
+      options.onAuthoritativeRevocationComplete?.()
+      const pending = [
+        ...contexts.map((context: { spec: { contextId: string } }) => {
+          offeredContextEffects += 1
+          return options.runContextEffect(context.spec.contextId, contextWork)
+        }),
+        ...servers.map((server: { name: string }) => {
+          offeredServerEffects += 1
+          return options.runServerEffect(server.name, serverWork)
+        }),
+      ]
+      effectsOffered.resolve(undefined)
+      await Promise.all(pending)
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await effectsOffered.promise
+    expect(passes).toBeGreaterThan(0)
+    expect(offeredContextEffects).toBeGreaterThanOrEqual(1)
+    expect(offeredServerEffects).toBeGreaterThanOrEqual(1)
+    expect(contextWork).not.toHaveBeenCalled()
+    expect(serverWork).not.toHaveBeenCalled()
+    ;(watcher as any).contextDesiredRevision += 1
+    ;(watcher as any).mcpServerDesiredRevision += 1
+    releaseContextBlocker.resolve(undefined)
+    releaseServerBlocker.resolve(undefined)
+    await Promise.all([contextBlocker, serverBlocker, pass])
+
+    expect(contextWork).not.toHaveBeenCalled()
+    expect(serverWork).not.toHaveBeenCalled()
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_effects_dropped_total', {
+        lane: 'NetworkPolicy',
+        kind: 'context',
+      })
+    ).toBe(droppedContextBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_effects_dropped_total', {
+        lane: 'NetworkPolicy',
+        kind: 'server',
+      })
+    ).toBe(droppedServerBefore + 1)
     await watcher.stop()
   })
 
@@ -3924,7 +5062,7 @@ describe('McpServerWatcher startup', () => {
       options.onAuthoritativeRevocationComplete()
     })
 
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
 
     // Authority lost at the callback boundary (contextCacheSynced=false) → record
     // refuses, so the content-identity revocation counters stay at the "never
@@ -3944,7 +5082,6 @@ describe('McpServerWatcher startup', () => {
       name: 'openai-mcp',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'dev',
         image: 'openai:latest',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -3960,7 +5097,7 @@ describe('McpServerWatcher startup', () => {
       }
     )
 
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
 
     expect(captured?.onExternalEgressRevoked).toBeTypeOf('function')
     captured!.onExternalEgressRevoked!(server)
@@ -3978,7 +5115,7 @@ describe('McpServerWatcher startup', () => {
     await (watcher as any).runInitialMcpServerConvergence()
     expect(mocks.serverFullReconcile).not.toHaveBeenCalled()
 
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
     await vi.waitFor(() => expect(mocks.serverFullReconcile).toHaveBeenCalledOnce())
 
     await watcher.stop()
@@ -4039,7 +5176,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/restrictive-change:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'api.example.com', port: 443, protocol: 'TCP' as const }],
@@ -4088,7 +5224,6 @@ describe('McpServerWatcher startup', () => {
       name: 'certificate-fenced-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/certificate-fenced:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'certificate-fenced.example', port: 443 }],
@@ -4242,17 +5377,54 @@ describe('McpServerWatcher startup', () => {
   })
 
   it('defers NetworkPolicy full convergence until both inventories are authoritative', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const watcher = new McpServerWatcher()
     ;(watcher as any).contextCacheSynced = true
     ;(watcher as any).mcpServerCacheSynced = false
     ;(watcher as any).initialConvergenceRetryAttempts.set('NetworkPolicy', 2)
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    const swallowedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_swallowed_total',
+      { lane: 'NetworkPolicy', sink: 'unsynced' }
+    )
+    const deferredBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'deferred-unsynced' }
+    )
 
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({
+      ensureDefaults: true,
+      cause: 'periodic-resync',
+    })
 
+    expect((watcher as any).netPolConvergenceEnsureDefaults).toBe(false)
     expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
-    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(2)
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('caches unsynced'))).toBe(true)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(3)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
+        lane: 'NetworkPolicy',
+        sink: 'unsynced',
+      })
+    ).toBe(swallowedBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'deferred-unsynced',
+      })
+    ).toBe(deferredBefore + 1)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBe(successTimestampBefore)
     ;(watcher as any).mcpServerCacheSynced = true
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
 
     expect(mocks.netPolFullReconcile).toHaveBeenCalledOnce()
     expect(mocks.netPolFullReconcile).toHaveBeenLastCalledWith(
@@ -4266,10 +5438,384 @@ describe('McpServerWatcher startup', () => {
       })
     )
     expect((watcher as any).initialConvergenceRetryAttempts.has('NetworkPolicy')).toBe(false)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBeGreaterThan(successTimestampBefore)
+    warnSpy.mockRestore()
     await watcher.stop()
   })
 
-  it('fences NetworkPolicy orphan cleanup to the inventory generations captured by the pass', async () => {
+  it('re-runs NetworkPolicy convergence from the retry ladder after a silent-sink miss without later watch events', async () => {
+    vi.useFakeTimers()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = false
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    const certifiedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'certified' }
+    )
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+
+    expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(1)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBe(successTimestampBefore)
+    ;(watcher as any).mcpServerCacheSynced = true
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledOnce()
+    expect((watcher as any).initialConvergenceRetryAttempts.has('NetworkPolicy')).toBe(false)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'certified',
+      })
+    ).toBe(certifiedBefore + 1)
+    expect(
+      await readInitialConvergenceMetric(
+        'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+        'NetworkPolicy'
+      )
+    ).toBeGreaterThan(successTimestampBefore)
+
+    mocks.netPolFullReconcile.mockClear()
+    ;(watcher as any).mcpServerCacheSynced = false
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(1)
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushMicrotasks()
+    expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(2)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    await vi.advanceTimersByTimeAsync(14_999)
+    await flushMicrotasks()
+    expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
+    ;(watcher as any).mcpServerCacheSynced = true
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledOnce()
+    expect((watcher as any).initialConvergenceRetryAttempts.has('NetworkPolicy')).toBe(false)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'certified',
+      })
+    ).toBe(certifiedBefore + 2)
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('recovers HTTP /ready after a NetworkPolicy unsynced swallow without later watch events', async () => {
+    vi.useFakeTimers()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    mocks.hasCertifiedSafetyInventory.mockReturnValue(false)
+    mocks.netPolFullReconcile.mockImplementation(async (...args: unknown[]) => {
+      const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+      options?.onAuthoritativeRevocationComplete?.()
+      mocks.hasCertifiedSafetyInventory.mockReturnValue(true)
+    })
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = false
+    ;(watcher as any).hostCacheSynced = true
+    const certifiedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'certified' }
+    )
+    const deferredBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'deferred-unsynced' }
+    )
+    const swallowedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_swallowed_total',
+      { lane: 'NetworkPolicy', sink: 'unsynced' }
+    )
+    const retriesBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_retries_total',
+      'NetworkPolicy'
+    )
+    const successTimestampBefore = await readInitialConvergenceMetric(
+      'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+      'NetworkPolicy'
+    )
+    // Prior tests in this file leave a process-global last-success sample that
+    // can sit ahead of a freshly installed fake clock. Pin time past that
+    // sample so "timestamp moved" cannot pass by comparing against a rewind.
+    vi.setSystemTime(Math.max(Date.now(), Math.round(successTimestampBefore * 1000) + 1000))
+    const server = new ContextMapperServer(watcher, 0, undefined, undefined, () =>
+      watcher.isReadinessInventoryAuthoritative()
+    )
+    await server.start()
+    server.setReady(true)
+
+    try {
+      await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+      expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
+      expect((await requestReadyOverHttp(server)).statusCode).toBe(503)
+      const deferredScrape = await requestMetricsOverHttp(server)
+      expect(deferredScrape.statusCode).toBe(200)
+      expect(
+        readPromTextMetric(deferredScrape.body, 'clerum_hcc_initial_convergence_swallowed_total', {
+          lane: 'NetworkPolicy',
+          sink: 'unsynced',
+        })
+      ).toBe(swallowedBefore + 1)
+      expect(
+        readPromTextMetric(
+          deferredScrape.body,
+          'clerum_hcc_initial_convergence_pass_results_total',
+          {
+            lane: 'NetworkPolicy',
+            result: 'deferred-unsynced',
+          }
+        )
+      ).toBe(deferredBefore + 1)
+      expect(
+        readPromTextMetric(deferredScrape.body, 'clerum_hcc_initial_convergence_retries_total', {
+          lane: 'NetworkPolicy',
+        })
+      ).toBe(retriesBefore + 1)
+      expect(
+        readPromTextMetric(
+          deferredScrape.body,
+          'clerum_hcc_initial_convergence_pass_results_total',
+          {
+            lane: 'NetworkPolicy',
+            result: 'certified',
+          }
+        )
+      ).toBe(certifiedBefore)
+      ;(watcher as any).mcpServerCacheSynced = true
+      expect((await requestReadyOverHttp(server)).statusCode).toBe(503)
+      await vi.advanceTimersByTimeAsync(5000)
+      await flushMicrotasks()
+
+      expect(mocks.netPolFullReconcile).toHaveBeenCalledOnce()
+      expect(
+        await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+          lane: 'NetworkPolicy',
+          result: 'certified',
+        })
+      ).toBe(certifiedBefore + 1)
+      expect(
+        await readInitialConvergenceMetric(
+          'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+          'NetworkPolicy'
+        )
+      ).toBeGreaterThan(successTimestampBefore)
+      expect((await requestReadyOverHttp(server)).statusCode).toBe(200)
+      const certifiedScrape = await requestMetricsOverHttp(server)
+      expect(certifiedScrape.statusCode).toBe(200)
+      expect(
+        readPromTextMetric(certifiedScrape.body, 'clerum_hcc_initial_convergence_swallowed_total', {
+          lane: 'NetworkPolicy',
+          sink: 'unsynced',
+        })
+      ).toBe(swallowedBefore + 1)
+      expect(
+        readPromTextMetric(
+          certifiedScrape.body,
+          'clerum_hcc_initial_convergence_pass_results_total',
+          {
+            lane: 'NetworkPolicy',
+            result: 'deferred-unsynced',
+          }
+        )
+      ).toBe(deferredBefore + 1)
+      expect(
+        readPromTextMetric(
+          certifiedScrape.body,
+          'clerum_hcc_initial_convergence_pass_results_total',
+          {
+            lane: 'NetworkPolicy',
+            result: 'certified',
+          }
+        )
+      ).toBe(certifiedBefore + 1)
+      expect(
+        readPromTextMetric(
+          certifiedScrape.body,
+          'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
+          { lane: 'NetworkPolicy' }
+        )
+      ).toBeGreaterThan(successTimestampBefore)
+    } finally {
+      mocks.hasCertifiedSafetyInventory.mockReturnValue(true)
+      mocks.netPolFullReconcile.mockImplementation(async (...args: unknown[]) => {
+        const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+        options?.onAuthoritativeRevocationComplete?.()
+      })
+      warnSpy.mockRestore()
+      await server.stop()
+      await watcher.stop()
+    }
+  })
+
+  it('names a generic NetworkPolicy catch failure failed instead of aborted-bump', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    mocks.netPolFullReconcile.mockRejectedValueOnce(new Error('apiserver 5xx'))
+    const failedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'failed' }
+    )
+    const bumpBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'aborted-bump' }
+    )
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'failed',
+      })
+    ).toBe(failedBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'aborted-bump',
+      })
+    ).toBe(bumpBefore)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(1)
+    errorSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('names the inventory-changed throw aborted-bump', async () => {
+    const errorSpy = vi.spyOn(hccLogger, 'error').mockImplementation(() => {})
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    mocks.netPolFullReconcile.mockImplementationOnce(async () => {
+      ;(watcher as any).contextDesiredRevision += 1
+      throw new Error(DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE)
+    })
+    const bumpBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'aborted-bump' }
+    )
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'aborted-bump',
+      })
+    ).toBe(bumpBefore + 1)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(1)
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: desired inventory changed',
+      expect.objectContaining({
+        contextMoved: true,
+        serverMoved: false,
+        contextCacheSynced: true,
+        mcpServerCacheSynced: true,
+      })
+    )
+    errorSpy.mockRestore()
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('names a nested all-inventory-changed AggregateError aborted-bump', async () => {
+    const errorSpy = vi.spyOn(hccLogger, 'error').mockImplementation(() => {})
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    mocks.netPolFullReconcile.mockImplementationOnce(async () => {
+      ;(watcher as any).mcpServerDesiredRevision += 1
+      throw new AggregateError(
+        [
+          new Error(DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE),
+          new AggregateError([new Error(DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE)]),
+        ],
+        'nested inventory interruption'
+      )
+    })
+    const bumpBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'aborted-bump' }
+    )
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'aborted-bump',
+      })
+    ).toBe(bumpBefore + 1)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(1)
+    errorSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it.each([
+    [
+      'a mixed AggregateError',
+      () =>
+        new AggregateError([
+          new Error(DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE),
+          new Error('apiserver 5xx'),
+        ]),
+    ],
+    ['an empty AggregateError', () => new AggregateError([])],
+  ])('names %s failed instead of aborted-bump', async (_name, createError) => {
+    const errorSpy = vi.spyOn(hccLogger, 'error').mockImplementation(() => {})
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).contextCacheSynced = true
+    ;(watcher as any).mcpServerCacheSynced = true
+    mocks.netPolFullReconcile.mockRejectedValueOnce(createError())
+    const failedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'failed' }
+    )
+    const bumpBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_initial_convergence_pass_results_total',
+      { lane: 'NetworkPolicy', result: 'aborted-bump' }
+    )
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'failed',
+      })
+    ).toBe(failedBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: 'aborted-bump',
+      })
+    ).toBe(bumpBefore)
+    expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(1)
+    errorSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('fences NetworkPolicy orphan cleanup to the desired revisions captured by the pass', async () => {
     const watcher = new McpServerWatcher()
     ;(watcher as any).contextCacheSynced = true
     ;(watcher as any).mcpServerCacheSynced = true
@@ -4294,15 +5840,24 @@ describe('McpServerWatcher startup', () => {
       }
     )
 
-    await (watcher as any).runInitialNetworkPolicyConvergence()
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
 
     expect(options?.contextInventoryAuthoritative()).toBe(true)
     expect(options?.serverInventoryAuthoritative()).toBe(true)
 
-    // A recovered watch may already be authoritative again, but it is a
-    // different snapshot generation and cannot authorize cleanup by this pass.
+    // A recovered watch that re-LISTs identical content advances generation
+    // (channel identity) but not the desired revision. That reconnect must
+    // not retire this pass's orphan-cleanup authority.
     ;(watcher as any).contextWatchGeneration = 18
     ;(watcher as any).mcpWatchGeneration = 24
+
+    expect(options?.contextInventoryAuthoritative()).toBe(true)
+    expect(options?.serverInventoryAuthoritative()).toBe(true)
+
+    // A real desired-state change advances the revision and must fence this
+    // in-flight pass immediately.
+    ;(watcher as any).contextDesiredRevision += 1
+    ;(watcher as any).mcpServerDesiredRevision += 1
 
     expect(options?.contextInventoryAuthoritative()).toBe(false)
     expect(options?.serverInventoryAuthoritative()).toBe(false)
@@ -4314,7 +5869,6 @@ describe('McpServerWatcher startup', () => {
     const server = {
       metadata: { name: 'initial-runtime', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/initial-runtime:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4455,7 +6009,7 @@ describe('McpServerWatcher startup', () => {
     errorSpy.mockRestore()
   })
 
-  it('does not report a post-certification additive failure as a readiness safety failure', async () => {
+  it('retains pending repair and schedules retry after a post-revocation additive failure', async () => {
     vi.useFakeTimers()
     const additiveFailure = new AggregateError(
       [new Error('Context policy API unavailable')],
@@ -4471,7 +6025,7 @@ describe('McpServerWatcher startup', () => {
         throw additiveFailure
       }
     )
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const errorSpy = vi.spyOn(hccLogger, 'error').mockImplementation(() => {})
     const watcher = new McpServerWatcher()
     stubAuthoritativeInventoryWatch(watcher, 'McpServer')
     stubAuthoritativeInventoryWatch(watcher, 'Context')
@@ -4479,19 +6033,24 @@ describe('McpServerWatcher startup', () => {
     vi.spyOn(watcher as any, 'startGlobalFileSystemWatch').mockResolvedValue(undefined)
     vi.spyOn(watcher as any, 'startCommunicationChannelWatch').mockResolvedValue(undefined)
 
+    expect((watcher as any).networkPolicyRepairPending).toBe(false)
     await watcher.start()
     await vi.advanceTimersByTimeAsync(0)
 
-    expect(watcher.isReadinessInventoryAuthoritative()).toBe(true)
+    expect((watcher as any).networkPolicyRepairPending).toBe(true)
     expect(errorSpy).toHaveBeenCalledWith(
       '[K8s] Initial NetworkPolicy post-certification additive reconciliation failed:',
-      additiveFailure
+      { err: additiveFailure }
     )
     expect(errorSpy).not.toHaveBeenCalledWith(
       '[K8s] Initial NetworkPolicy background reconciliation failed:',
-      additiveFailure
+      { err: additiveFailure }
     )
     expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(2)
+    expect((watcher as any).networkPolicyRepairPending).toBe(false)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(false)
 
     await watcher.stop()
     errorSpy.mockRestore()
@@ -4561,9 +6120,12 @@ describe('McpServerWatcher startup', () => {
       await expect(watcher.start()).resolves.toBeUndefined()
       await vi.advanceTimersByTimeAsync(0)
 
-      expect(errorSpy).toHaveBeenCalledWith(
-        `[K8s] ${kind} background watch failed to start:`,
-        failure
+      expect(loggedLines(errorSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          msg: `[K8s] ${kind} background watch failed to start:`,
+          err: expect.objectContaining({ name: 'Error', message: failure.message }),
+        })
       )
       expect(rejectedWatch).toHaveBeenCalledOnce()
       expect(mocks.netPolFullReconcile).toHaveBeenCalledOnce()
@@ -4655,7 +6217,6 @@ describe('McpServerWatcher startup', () => {
     const server = {
       metadata: { name: 'web-search', namespace: 'mcp-server', generation: 4 },
       spec: {
-        contextRef: 'wf-research',
         image: 'clerum/web-search:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'duckduckgo.com', port: 443 }],
@@ -4715,7 +6276,6 @@ describe('McpServerWatcher startup', () => {
     const server = {
       metadata: { name: 'web-search', namespace: 'mcp-server', generation: 4 },
       spec: {
-        contextRef: 'wf-research',
         image: 'clerum/web-search:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'duckduckgo.com', port: 443 }],
@@ -4776,6 +6336,53 @@ describe('McpServerWatcher startup', () => {
   })
 })
 
+describe('k8sClient.ts logs through the service logger (repository logging standard)', () => {
+  it('prints the Host inventory LIST and its failure as structured JSON lines', async () => {
+    const failure = Object.assign(new Error('hosts LIST rejected by the apiserver'), {
+      name: 'HostListRejected',
+    })
+    mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
+      if (plural === 'hosts') throw failure
+      return { items: [] }
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    try {
+      await expect(listAllHosts()).rejects.toBe(failure)
+
+      // Every line the call printed is one JSON object.
+      const printed = [...logSpy.mock.calls, ...errorSpy.mock.calls].map(call => call[0])
+      expect(printed.length).toBeGreaterThan(0)
+      for (const line of printed) {
+        expect(typeof line).toBe('string')
+        expect(() => JSON.parse(line as string)).not.toThrow()
+      }
+      expect(loggedLines(logSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'info',
+          svc: 'host-context-controller',
+          msg: '[K8s] Listing all Hosts in namespace mcp-host',
+        })
+      )
+      const failureLines = loggedLines(errorSpy).filter(
+        line => line.msg === '[K8s] Failed to list Hosts:'
+      )
+      expect(failureLines).toHaveLength(1)
+      expect(failureLines[0]).toMatchObject({ level: 'error', svc: 'host-context-controller' })
+      expect(failureLines[0].err).toEqual(
+        expect.objectContaining({
+          name: 'HostListRejected',
+          message: 'hosts LIST rejected by the apiserver',
+        })
+      )
+    } finally {
+      logSpy.mockRestore()
+      errorSpy.mockRestore()
+    }
+  })
+})
+
 describe('getContext error semantics', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -4817,7 +6424,6 @@ describe('McpServerWatcher external egress retries', () => {
   const serverObject = {
     metadata: { name: 'redis-tools', namespace: 'mcp-server' },
     spec: {
-      contextRef: 'context1',
       image: 'redis-tools:test',
       transport: { type: 'streamableHttp' as const, port: 3000 },
       egressBindings: [{ dns: 'example.com', port: 443 }],
@@ -4836,7 +6442,11 @@ describe('McpServerWatcher external egress retries', () => {
 
   it('retries failed external egress reconciliation from an ADDED event', async () => {
     const watcher = new McpServerWatcher()
+    // This test isolates the per-server retry; fleet convergence is covered
+    // separately and would independently retry the same failed egress.
+    vi.spyOn(watcher as any, 'runInitialNetworkPolicyConvergence').mockResolvedValue(undefined)
     markMcpServerInventoryAuthoritative(watcher)
+    ;(watcher as any).contextCacheSynced = true
     const netPol = (watcher as any).netPolReconciler
     const reconciler = (watcher as any).reconciler
     const bindingReconciler = (watcher as any).bindingReconciler
@@ -5774,6 +7384,47 @@ describe('McpServerWatcher wires CC counter into HostReconciler', () => {
   })
 })
 
+describe('McpServerWatcher wires the session catalog rebuild registrar', () => {
+  type RegistrarInternals = {
+    url: string
+    getCachedHost: (name: string) => HostCRD | undefined
+  }
+  const observerOf = (watcher: McpServerWatcher) =>
+    (
+      watcher.getHostReconciler() as unknown as {
+        constructedDeps: { sessionCatalogRebuildObserver?: unknown }
+      }
+    ).constructedDeps.sessionCatalogRebuildObserver
+
+  it('hands HostReconciler a registrar that posts to control-api and reads the live Host cache', () => {
+    const watcher = new McpServerWatcher()
+    const observer = observerOf(watcher)
+    expect(observer).toBeInstanceOf(SessionCatalogRebuildRegistrar)
+    const internals = observer as unknown as RegistrarInternals
+    expect(internals.url).toBe(`${mockConfig.controlApiBaseUrl}${SESSION_CATALOG_REBUILDS_PATH}`)
+    // The closure reads the cache as it is at call time: a terminal rebuild
+    // stops being read only once the cached Host carries its result.
+    expect(internals.getCachedHost('rebuild-host')).toBeUndefined()
+    const entry = {
+      name: 'rebuild-host',
+      namespace: 'mcp-host',
+      spec: { host: 'rebuild-host', contextRef: 'c', secretRef: 's' },
+    } as unknown as HostCRD
+    ;(watcher as unknown as { hosts: Map<string, HostCRD> }).hosts.set('rebuild-host', entry)
+    expect(internals.getCachedHost('rebuild-host')).toBe(entry)
+  })
+
+  it('wires no registrar without a control-api URL', () => {
+    const baseUrl = mockConfig.controlApiBaseUrl
+    mockConfig.controlApiBaseUrl = ''
+    try {
+      expect(observerOf(new McpServerWatcher())).toBeUndefined()
+    } finally {
+      mockConfig.controlApiBaseUrl = baseUrl
+    }
+  })
+})
+
 describe('McpServerWatcher Host mutation dependency wiring', () => {
   it('H2: wires a uid-guarded cache reflector into HostReconciler', () => {
     const watcher = new McpServerWatcher()
@@ -6076,10 +7727,14 @@ describe('McpServerWatcher.start ordering (#281 R6-bis)', () => {
     await expect(watcher.start()).resolves.toBeUndefined()
     expect(ccWatchSpy).toHaveBeenCalledTimes(1)
     expect(watcher.isCommunicationChannelCacheSynced()).toBe(false)
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[K8s] CommunicationChannel initial load failed; ccCacheSynced remains false ' +
-        '(B2 preserves channel-reader replicas and holds stateless lifecycle active):',
-      expect.any(Error)
+    expect(loggedLines(errorSpy)).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        msg:
+          '[K8s] CommunicationChannel initial load failed; ccCacheSynced remains false ' +
+          '(B2 preserves channel-reader replicas, preserving durable Host lifecycle state):',
+        err: expect.objectContaining({ name: 'Error', message: 'CC list failed' }),
+      })
     )
 
     errorSpy.mockRestore()
@@ -6160,6 +7815,105 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
     )
 
     watcher.stop()
+  })
+
+  /** Capture the structured lines hccLogger prints through console.log, parsed. */
+  function captureInfoLines(): {
+    lines: Array<Record<string, unknown>>
+    restore: () => void
+  } {
+    const lines: Array<Record<string, unknown>> = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      if (typeof line === 'string' && line.startsWith('{')) lines.push(JSON.parse(line))
+    })
+    return { lines, restore: () => spy.mockRestore() }
+  }
+
+  function seedSyncedHost(watcher: McpServerWatcher): void {
+    ;(watcher as any).hostCacheSynced = true
+    ;(watcher as any).hosts.set('stateless-host', {
+      name: 'stateless-host',
+      namespace: 'mcp-host',
+      spec: { host: 'stateless-host', contextRef: 'context1', secretRef: 'agent-secret' },
+    })
+  }
+
+  it('G-K1 the Context-recovery pass that applies the recovered channel lifecycle logs its generation and mode', async () => {
+    resetMocks()
+    mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
+      if (plural === 'communicationchannels') {
+        return {
+          metadata: { resourceVersion: '201' },
+          items: [
+            {
+              metadata: { name: 'current-channel', namespace: 'channels' },
+              spec: { hostRef: 'stateless-host' },
+            },
+          ],
+        }
+      }
+      if (plural === 'contexts') return { metadata: { resourceVersion: '301' }, items: [] }
+      return { items: [] }
+    })
+    const watcher = new McpServerWatcher()
+    seedSyncedHost(watcher)
+    ;(watcher as any).contextCacheSynced = false
+    const capture = captureInfoLines()
+    try {
+      // The channel cache recovers while the Context cache is not synced: its
+      // lifecycle pass returns without a line, and the Context recovery applies
+      // the pending generation under its own label.
+      await expect((watcher as any).recoverCommunicationChannelCache()).resolves.toBe(true)
+      await (watcher as any).recoverContextInventoryAndWatch()
+      await vi.waitFor(() =>
+        expect(
+          capture.lines.some(
+            line => line.msg === '[K8s] Completed Host reconciliation after Context cache recovery'
+          )
+        ).toBe(true)
+      )
+
+      const recovered = capture.lines.find(line =>
+        String(line.msg).startsWith('[K8s] Recovered 1 CommunicationChannel(s) into cache')
+      )
+      const completed = capture.lines.find(
+        line => line.msg === '[K8s] Completed Host reconciliation after Context cache recovery'
+      )
+      expect(recovered?.ccLifecycleGeneration).toEqual(expect.any(Number))
+      expect(recovered?.ccLifecycleGeneration).toBe((watcher as any).ccLifecycleGeneration)
+      expect(completed).toMatchObject({
+        mode: 'full',
+        ccLifecycleGeneration: recovered?.ccLifecycleGeneration,
+      })
+      // Witness: that pass is the one that applied the recovered generation.
+      expect((watcher as any).ccAppliedLifecycleGeneration).toBe(recovered?.ccLifecycleGeneration)
+      expect(mocks.hostReconcileHosts).not.toHaveBeenCalled()
+      expect(mocks.hostFullReconcile).toHaveBeenCalledOnce()
+    } finally {
+      capture.restore()
+      await watcher.stop()
+    }
+  })
+
+  it('G-K2 a Periodic resync completion carries its mode and no channel lifecycle generation', async () => {
+    resetMocks()
+    const watcher = newContextAuthoritativeWatcher()
+    seedSyncedHost(watcher)
+    const capture = captureInfoLines()
+    try {
+      await (watcher as any).requestHostFleetReconcile('Periodic resync', undefined, 'full')
+
+      const completed = capture.lines.find(
+        line => line.msg === '[K8s] Completed Host reconciliation after Periodic resync'
+      )
+      // Witness: the pass ran and printed its completion line.
+      expect(mocks.hostFullReconcile).toHaveBeenCalledOnce()
+      expect(completed).toMatchObject({ mode: 'full' })
+      expect(completed).not.toHaveProperty('ccLifecycleGeneration')
+    } finally {
+      capture.restore()
+      await watcher.stop()
+    }
   })
 
   it('keeps a partial cache fail-closed when the recovery list fails', async () => {
@@ -6308,9 +8062,12 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
       await vi.advanceTimersByTimeAsync(1)
       expect(mocks.hostReconcileHosts).toHaveBeenCalledTimes(2)
 
-      expect(errorSpy).toHaveBeenCalledWith(
-        '[K8s] Host reconciliation after CommunicationChannel watch interruption failed:',
-        fleetFailure
+      expect(loggedLines(errorSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          msg: '[K8s] Host reconciliation after CommunicationChannel watch interruption failed:',
+          err: expect.objectContaining({ name: 'Error', message: fleetFailure.message }),
+        })
       )
       await vi.advanceTimersByTimeAsync(300000)
       expect(mocks.hostReconcileHosts).toHaveBeenCalledTimes(2)
@@ -6366,6 +8123,10 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
     const watcher = newContextAuthoritativeWatcher()
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const lifecycleGeneration = (watcher as any).beginCommunicationChannelLifecycleTransition()
+    const appliedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_host_fleet_lifecycle_catch_total',
+      { decision: 'applied' }
+    )
 
     try {
       await (watcher as any).requestHostFleetReconcile(
@@ -6375,6 +8136,11 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
       )
 
       expect((watcher as any).ccAppliedLifecycleGeneration).toBe(lifecycleGeneration)
+      expect(
+        await readLabeledConvergenceMetric('clerum_hcc_host_fleet_lifecycle_catch_total', {
+          decision: 'applied',
+        })
+      ).toBe(appliedBefore + 1)
       await vi.advanceTimersByTimeAsync(300000)
       expect(mocks.hostFullReconcile).toHaveBeenCalledOnce()
     } finally {
@@ -6399,6 +8165,10 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
     ;(watcher as any).ccCacheSynced = true
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const lifecycleGeneration = (watcher as any).beginCommunicationChannelLifecycleTransition()
+    const retryBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_host_fleet_lifecycle_catch_total',
+      { decision: 'retry' }
+    )
 
     try {
       await (watcher as any).requestHostFleetReconcile(
@@ -6408,6 +8178,11 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
       )
       expect(mocks.hostFullReconcile).toHaveBeenCalledOnce()
       expect(mocks.hostReconcileHosts).not.toHaveBeenCalled()
+      expect(
+        await readLabeledConvergenceMetric('clerum_hcc_host_fleet_lifecycle_catch_total', {
+          decision: 'retry',
+        })
+      ).toBe(retryBefore + 1)
 
       await vi.advanceTimersByTimeAsync(5000)
       await vi.waitFor(() => expect(mocks.hostReconcileHosts).toHaveBeenCalledOnce())
@@ -7755,7 +9530,7 @@ describe('McpServerWatcher Host periodic resync serialization', () => {
     )
     const watcher = newContextAuthoritativeWatcher()
     const order: string[] = []
-    const timeout = new HostK8sRequestTimeoutError('AppsV1Api.readNamespacedDeployment', 30_000)
+    const timeout = new K8sRequestTimeoutError('AppsV1Api.readNamespacedDeployment', 30_000)
     const reconcile = vi
       .spyOn(watcher.getHostReconciler(), 'reconcile')
       .mockImplementation(async host => {
@@ -8237,9 +10012,15 @@ describe('McpServerWatcher Host watch generation', () => {
     expect(mocks.watch).not.toHaveBeenCalled()
     expect((watcher as any).hostCacheSynced).toBe(false)
     expect((watcher as any).hostCacheRecoveryTimer).not.toBeNull()
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[K8s] Host reconciliation after Periodic resync failed:',
-      expect.objectContaining({ message: 'Host snapshot missing resourceVersion' })
+    expect(loggedLines(errorSpy)).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        msg: '[K8s] Host reconciliation after Periodic resync failed:',
+        err: expect.objectContaining({
+          name: 'Error',
+          message: 'Host snapshot missing resourceVersion',
+        }),
+      })
     )
 
     errorSpy.mockRestore()
@@ -9128,6 +10909,157 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
     expect(names).toEqual(['new-host', 'old-host'])
   })
 
+  describe('MODIFIED events that change no cached field', () => {
+    const skipLine =
+      '[K8s] CommunicationChannel cc-1 MODIFIED without a hostRef or credentials Secret change; no Host reconcile'
+
+    function ccWatcher({ realFleetRetry = false } = {}) {
+      const watcher = new McpServerWatcher()
+      markHostInventoryAuthoritative(watcher)
+      const cache = (watcher as any).communicationChannels as Map<string, any>
+      cache.set('cc-1', {
+        name: 'cc-1',
+        namespace: 'channels',
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+      ;((watcher as any).hosts as Map<string, any>).set('h1', {
+        name: 'h1',
+        namespace: 'mcp-host',
+        spec: { host: 'h1', contextRef: 'c', secretRef: 's' },
+      })
+      const reconciler = watcher.getHostReconciler()
+      const p1 = vi.spyOn(reconciler, 'reconcile').mockResolvedValue(undefined)
+      const p2 = vi
+        .spyOn(reconciler, 'patchChannelReaderRevisionAnnotation')
+        .mockResolvedValue(undefined)
+      const fleetRetry = vi.spyOn(watcher as any, 'requestHostFleetReconcile')
+      if (!realFleetRetry) fleetRetry.mockResolvedValue(undefined)
+      const info = vi.spyOn(hccLogger, 'info')
+      info.mockClear()
+      const callback = (watcher as any).getCommunicationChannelWatchCallback()
+      return { cache, p1, p2, fleetRetry, info, callback, reconciler }
+    }
+
+    it.each([
+      ['True', 'SecretFound'],
+      ['False', 'ReaderAccessNotGranted'],
+    ])('a status-only event (%s, %s) runs no turn', async (status, reason) => {
+      const { cache, p1, p2, fleetRetry, info, callback } = ccWatcher()
+      expect(cache.has('cc-1')).toBe(true)
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+        status: { conditions: [{ type: 'SecretResolved', status, reason }] },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).not.toHaveBeenCalled()
+      expect(p2).not.toHaveBeenCalled()
+      expect(fleetRetry).not.toHaveBeenCalled()
+    })
+
+    it('a re-save that changes no cached field runs no turn', async () => {
+      const { cache, p1, p2, info, callback } = ccWatcher()
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: {
+          hostRef: 'h1',
+          credentialsSecretRef: { name: 'cred-a' },
+          userIds: ['u-2'],
+        },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(cache.get('cc-1')).toEqual({
+        name: 'cc-1',
+        namespace: 'channels',
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+      expect(p1).not.toHaveBeenCalled()
+      expect(p2).not.toHaveBeenCalled()
+    })
+
+    it('a MODIFIED event for a CC the cache does not hold runs a turn', async () => {
+      const { cache, p1, p2, info, callback } = ccWatcher()
+      cache.delete('cc-1')
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+
+      expect(cache.has('cc-1')).toBe(true)
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledWith('h1')
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toEqual([])
+    })
+
+    it('a skipped re-save leaves an earlier fleet retry request in place', async () => {
+      const { p1, p2, fleetRetry, info, callback } = ccWatcher()
+      p1.mockRejectedValueOnce(new Error('fixture reconcile failure'))
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      })
+      expect(p1).toHaveBeenCalledOnce()
+      expect(fleetRetry).toHaveBeenCalledOnce()
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' }, userIds: ['u-2'] },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledOnce()
+      expect(fleetRetry).toHaveBeenCalledOnce()
+    })
+
+    it('the fleet retry a failed turn requested still runs after a skipped re-save', async () => {
+      const { p1, fleetRetry, info, callback, reconciler } = ccWatcher({ realFleetRetry: true })
+      const fleetPass = vi.spyOn(reconciler, 'reconcileHosts').mockResolvedValue(undefined)
+      p1.mockRejectedValueOnce(new Error('fixture reconcile failure'))
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      })
+      expect(fleetRetry).toHaveBeenCalledOnce()
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' }, userIds: ['u-2'] },
+      })
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).toHaveBeenCalledOnce()
+
+      await fleetRetry.mock.results[0].value
+
+      expect(fleetPass).toHaveBeenCalledOnce()
+      expect(fleetPass.mock.calls[0][0].map(host => host.name)).toEqual(['h1'])
+    })
+
+    it.each([
+      [
+        'MODIFIED with a new credentials Secret name',
+        'MODIFIED',
+        { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      ],
+      ['ADDED', 'ADDED', { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } }],
+      ['DELETED', 'DELETED', { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } }],
+    ] as const)('control: %s runs a Host reconcile and a revision patch', async (_, type, spec) => {
+      const { p1, p2, info, callback } = ccWatcher()
+
+      await callback(type, { metadata: { name: 'cc-1', namespace: 'channels' }, spec })
+
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledWith('h1')
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toEqual([])
+    })
+  })
+
   it('ignores unknown event types (e.g. BOOKMARK) without mutating cache or reconciling', async () => {
     const watcher = new McpServerWatcher()
     const cache = (watcher as any).communicationChannels as Map<string, any>
@@ -9326,6 +11258,144 @@ describe('externalEgressResyncDelayMs (issue #299 H2)', () => {
   })
 })
 
+describe('McpServerWatcher.hostFrontsOAuthServer (oauth:user-token scope probe)', () => {
+  const hostFor = (contextRef: string): HostCRD =>
+    ({
+      name: 'h',
+      namespace: 'mcp-host',
+      spec: { host: 'h', contextRef, secretRef: 's' },
+    }) as HostCRD
+
+  // Build a REAL McpServerCRD (the shape held in the watcher's server cache),
+  // so the fixture flows through the REAL getServerInfosByContext filter +
+  // toServerInfo projection — not a hand-written McpServerInfo (R1-L6, T1).
+  const serverCRD = (over: { name?: string; auth?: { type: string }; enabled?: boolean }): any => ({
+    name: over.name ?? 'notion',
+    namespace: 'mcp-server',
+    spec: {
+      contextRef: 'ctx',
+      transport: { type: 'streamableHttp', url: 'http://notion/mcp', port: 8080 },
+      auth: over.auth ?? { type: 'oauth' },
+      enabled: over.enabled ?? true,
+    },
+  })
+
+  /** Drive the REAL getServerInfosByContext: populate the server cache and answer
+   *  the Context read the producer makes with an allow-list of those servers.
+   *  The cache is an observation only while its LIST -> WATCH pair is live. */
+  const withServers = (watcher: McpServerWatcher, servers: any[]): void => {
+    markMcpServerInventoryAuthoritative(watcher)
+    for (const s of servers) (watcher as any).servers.set(s.name, s)
+    mocks.getNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) =>
+      plural === 'contexts'
+        ? {
+            metadata: { name: 'ctx', namespace: 'mcp-server' },
+            spec: { contextId: 'ctx', mcpServers: servers.map(s => s.name) },
+          }
+        : undefined
+    )
+  }
+
+  it('returns true when the Context fronts an enabled auth.type=oauth mcp-server', async () => {
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'notion', auth: { type: 'oauth' }, enabled: true })])
+    await expect((watcher as any).hostFrontsOAuthServer(hostFor('ctx'))).resolves.toBe(true)
+    watcher.stop()
+  })
+
+  it('returns false for a non-oauth mcp-server', async () => {
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'redis', auth: { type: 'bearer' }, enabled: true })])
+    await expect((watcher as any).hostFrontsOAuthServer(hostFor('ctx'))).resolves.toBe(false)
+    watcher.stop()
+  })
+
+  it('returns false for a disabled oauth mcp-server (filtered by the real producer)', async () => {
+    // The disabled server is dropped by getServerInfosByContext's own
+    // `enabled !== false` filter BEFORE it reaches hostFrontsOAuthServer — so the
+    // producer never emits it. The prior test hand-built an enabled:false
+    // McpServerInfo the producer cannot emit, exercising a dead guard instead of
+    // the real filter (R1-L6).
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'notion', auth: { type: 'oauth' }, enabled: false })])
+    await expect((watcher as any).getServerInfosByContext('ctx')).resolves.toEqual([])
+    await expect((watcher as any).hostFrontsOAuthServer(hostFor('ctx'))).resolves.toBe(false)
+    watcher.stop()
+  })
+
+  it('does not project a legacy server-level contextRef into the curated server info', async () => {
+    // serverCRD still carries spec.contextRef, as CRs persisted before the field
+    // left the CRD do; the allowlist is the only server-context relation.
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'notion', auth: { type: 'oauth' }, enabled: true })])
+    const infos = await (watcher as any).getServerInfosByContext('ctx')
+    expect(infos.map((info: { name: string }) => info.name)).toEqual(['notion'])
+    expect(infos[0]).not.toHaveProperty('contextRef')
+    expect(watcher.getAllServerInfos()[0]).not.toHaveProperty('contextRef')
+    watcher.stop()
+  })
+
+  it('returns false when the Context fronts no servers', async () => {
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [])
+    await expect((watcher as any).hostFrontsOAuthServer(hostFor('ctx'))).resolves.toBe(false)
+    watcher.stop()
+  })
+
+  /** The resolver McpServerWatcher wires into HostReconciler at construction. */
+  const wiredResolver = (watcher: McpServerWatcher): ((host: HostCRD) => Promise<boolean>) => {
+    const calls = (watcher.getHostReconciler() as any).setHostFrontsOAuthServer.mock.calls
+    expect(calls).toHaveLength(1)
+    return calls[0][0]
+  }
+
+  it('does not serve a retired McpServer cache that would grant the OAuth scope', async () => {
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'notion', auth: { type: 'oauth' }, enabled: true })])
+    const resolve = wiredResolver(watcher)
+    // Liveness witness: while the inventory is authoritative, this same cache
+    // and wired resolver grant the scope.
+    await expect(resolve(hostFor('ctx'))).resolves.toBe(true)
+
+    // A McpServer watch outage retires the inventory but keeps its last cache,
+    // which still holds the enabled OAuth server an admin may have disabled.
+    expect((watcher as any).retireMcpServerWatch()).toBe(true)
+    expect((watcher as any).servers.get('notion')?.spec.enabled).toBe(true)
+
+    await expect(resolve(hostFor('ctx'))).rejects.toThrow(
+      'McpServer inventory is not authoritative; OAuth scope is unobserved'
+    )
+    watcher.stop()
+  })
+
+  it('does not serve a McpServer cache that lost authority during the Context read', async () => {
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'notion', auth: { type: 'oauth' }, enabled: true })])
+    const contextRead = deferred<unknown>()
+    const contextReads: string[] = []
+    mocks.getNamespacedCustomObject.mockImplementation(
+      async ({ plural, name }: { plural: string; name: string }) => {
+        contextReads.push(`${plural}/${name}`)
+        return contextRead.promise
+      }
+    )
+
+    const pending = wiredResolver(watcher)(hostFor('ctx'))
+    await flushMicrotasks()
+    // Liveness witness: the observation reached the live Context read.
+    expect(contextReads).toEqual(['contexts/ctx'])
+    expect((watcher as any).retireMcpServerWatch()).toBe(true)
+    contextRead.resolve({
+      metadata: { name: 'ctx', namespace: 'mcp-server' },
+      spec: { contextId: 'ctx', mcpServers: ['notion'] },
+    })
+
+    await expect(pending).rejects.toThrow(
+      'McpServer inventory lost authority during the OAuth scope read'
+    )
+    watcher.stop()
+  })
+})
 describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-close regime)', () => {
   // Regression for the clerum-dev livelock. PR #205 coupled /ready to a safety
   // certificate whose validity was pinned to the watch GENERATION. On GKE the
@@ -9414,7 +11484,7 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
       // unmistakable, and the fix must hold readiness through all of it.
       const CHURN_PASSES = 5
       for (let i = 0; i < CHURN_PASSES; i += 1) {
-        await (watcher as any).runInitialNetworkPolicyConvergence()
+        await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
         await flushMicrotasks()
       }
 
@@ -9488,7 +11558,7 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
       server.setReady(true)
       const CHURN_PASSES = 5
       for (let i = 0; i < CHURN_PASSES; i += 1) {
-        await (watcher as any).runInitialNetworkPolicyConvergence()
+        await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
         await flushMicrotasks()
       }
       expect(passes).toBeGreaterThanOrEqual(CHURN_PASSES)
@@ -9543,7 +11613,6 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
       uid: 'ua',
       generation: 1,
       spec: {
-        contextRef: 'ctx',
         image: 'clerum/a:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -9563,6 +11632,172 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
     ;(watcher as any).installMcpServerSnapshot({ servers: [], resourceVersion: 'rv4' })
     expect((watcher as any).mcpServerDesiredRevision).toBe(base + 2)
   })
+
+  it('recovers policy verdict edges from re-LIST without invalidating on unrelated status (#604)', () => {
+    const watcher = new McpServerWatcher()
+    const state = watcher as any
+    const server = {
+      name: 'policy-server',
+      namespace: 'mcp-server',
+      uid: 'uid-policy',
+      generation: 1,
+      spec: {
+        image: 'fixture:v1',
+        transport: { type: 'streamableHttp', port: 3000 },
+        envSecret: { name: 'fixture-env', keys: [] },
+      },
+      status: {
+        conditions: [{ type: 'SecretResolved', status: 'False', reason: 'SecretNotFound' }],
+      },
+    }
+    state.installMcpServerSnapshot({ servers: [server], resourceVersion: '1' })
+    const initialRevision = state.mcpServerDesiredRevision
+    const recovered = {
+      ...server,
+      status: { conditions: [{ type: 'SecretResolved', status: 'True', reason: 'SecretFound' }] },
+    }
+    state.installMcpServerSnapshot({ servers: [recovered], resourceVersion: '2' })
+    expect(state.mcpServerDesiredRevision).toBe(initialRevision + 1)
+    state.installMcpServerSnapshot({ servers: [recovered], resourceVersion: '3' })
+    expect(state.mcpServerDesiredRevision).toBe(initialRevision + 1)
+    state.installMcpServerSnapshot({ servers: [server], resourceVersion: '4' })
+    expect(state.mcpServerDesiredRevision).toBe(initialRevision + 2)
+  })
+
+  it('propagates only an effective WATCH verdict edge into policy work (#604)', async () => {
+    const watcher = new McpServerWatcher()
+    const state = watcher as any
+    state.mcpServerCacheSynced = true
+    state.contextCacheSynced = true
+    const server = {
+      name: 'policy-server',
+      namespace: 'mcp-server',
+      uid: 'uid-policy',
+      generation: 1,
+      spec: {
+        image: 'fixture:v1',
+        transport: { type: 'streamableHttp', port: 3000 },
+        envSecret: { name: 'fixture-env', keys: [] },
+      },
+      status: {
+        conditions: [{ type: 'SecretResolved', status: 'False', reason: 'SecretNotFound' }],
+      },
+    }
+    state.servers.set(server.name, server)
+    const full = vi.spyOn(state, 'runInitialNetworkPolicyConvergence').mockResolvedValue(undefined)
+    const retry = vi
+      .spyOn(state.externalEgressCoordinator, 'scheduleRetry')
+      .mockImplementation(() => {})
+    const scoped = vi.spyOn(state, 'reconcileContextsForMcpServer').mockResolvedValue(undefined)
+    const callback = state.getMcpServerWatchCallback()
+    const event = (status: typeof server.status) => ({
+      metadata: {
+        name: server.name,
+        namespace: server.namespace,
+        uid: server.uid,
+        generation: server.generation,
+      },
+      spec: server.spec,
+      status,
+    })
+    await callback(
+      'MODIFIED',
+      event({ conditions: [{ type: 'SecretResolved', status: 'True', reason: 'SecretFound' }] })
+    )
+    expect(full).toHaveBeenCalledTimes(1)
+    expect(scoped).toHaveBeenCalledTimes(1)
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(scoped).toHaveBeenLastCalledWith(
+      state.servers.get(server.name),
+      state.mcpWatchGeneration
+    )
+    expect(retry).toHaveBeenLastCalledWith('MODIFIED', state.servers.get(server.name))
+    for (let repeat = 0; repeat < 3; repeat++) {
+      await callback(
+        'MODIFIED',
+        event({ conditions: [{ type: 'SecretResolved', status: 'True', reason: 'SecretFound' }] })
+      )
+    }
+    expect(scoped).toHaveBeenCalledTimes(1)
+    expect(retry).toHaveBeenCalledTimes(1)
+    await callback('MODIFIED', event(server.status))
+    expect(full).toHaveBeenCalledTimes(2)
+    expect(scoped).toHaveBeenCalledTimes(2)
+    expect(retry).toHaveBeenCalledTimes(2)
+    expect(scoped).toHaveBeenLastCalledWith(
+      state.servers.get(server.name),
+      state.mcpWatchGeneration
+    )
+    expect(retry).toHaveBeenLastCalledWith('MODIFIED', state.servers.get(server.name))
+    await watcher.stop()
+  })
+
+  it.each(['current', 'verdict changed', 'watch retired'])(
+    'retries incomplete Context work only while its server effect remains %s (#604)',
+    async disposition => {
+      const watcher = new McpServerWatcher()
+      const state = watcher as any
+      markMcpServerInventoryAuthoritative(watcher)
+      state.contextCacheSynced = true
+      const server: McpServerCRD = {
+        name: 'incomplete-policy-server',
+        namespace: 'mcp-server',
+        uid: 'incomplete-policy-uid',
+        generation: 1,
+        spec: {
+          image: 'fixture:v1',
+          transport: { type: 'streamableHttp', port: 3000 },
+          envSecret: { name: 'fixture-env', keys: [] },
+        },
+      }
+      const context = {
+        name: 'linked-context',
+        namespace: 'mcp-server',
+        spec: { contextId: 'ctx', mcpServers: [server.name] },
+      }
+      state.servers.set(server.name, server)
+      state.contexts.set(context.name, context)
+      const entered = deferred()
+      const release = deferred<boolean>()
+      let admittedIsCurrent: (() => boolean) | undefined
+      const reconcile = vi
+        .spyOn(state.netPolReconciler as NetworkPolicyReconciler, 'reconcileContext')
+        .mockImplementation(async (_context, options) => {
+          admittedIsCurrent = options?.isCurrent
+          entered.resolve()
+          return release.promise
+        })
+      const retry = vi.spyOn(state, 'scheduleExternalEgressRetry').mockImplementation(() => {})
+      try {
+        // Keep the actual Context queue and helper; pause only at the policy API.
+        const pending = state.reconcileContextsForMcpServer(server, state.mcpWatchGeneration)
+        await entered.promise
+        expect(reconcile).toHaveBeenCalledWith(context, { isCurrent: expect.any(Function) })
+        expect(admittedIsCurrent?.()).toBe(true)
+        if (disposition === 'verdict changed') {
+          state.servers.set(server.name, {
+            ...server,
+            status: {
+              conditions: [{ type: 'SecretResolved', status: 'False', reason: 'SecretNotFound' }],
+            },
+          })
+        } else if (disposition === 'watch retired') {
+          state.mcpWatchGeneration += 1
+        }
+        expect(admittedIsCurrent?.()).toBe(disposition === 'current')
+        release.resolve(false)
+        await pending
+        if (disposition === 'current') {
+          expect(retry).toHaveBeenCalledExactlyOnceWith('MODIFIED', server)
+        } else {
+          expect(retry).not.toHaveBeenCalled()
+        }
+      } finally {
+        release.resolve(false)
+        await watcher.stop()
+      }
+    }
+  )
 
   it('installHostSnapshot bumps the desired revision only when re-listed content changed', () => {
     const watcher = new McpServerWatcher()
@@ -9703,7 +11938,7 @@ describe('McpServerWatcher watch-close recovery latency (immediate first attempt
       const watcher = new McpServerWatcher()
       ;(watcher as any)[lane.peerSyncedField] = true
       await (watcher as any)[lane.restartMethod](lane.startSnapshot)
-      expect(watchQueries).toEqual([{ resourceVersion: lane.startRv }])
+      expect(watchQueries).toEqual([{ resourceVersion: lane.startRv, allowWatchBookmarks: true }])
 
       doneCallbacks[0](Object.assign(new Error('Premature close'), { statusCode: 500 }))
       await flushMicrotasks(20)
@@ -9712,8 +11947,8 @@ describe('McpServerWatcher watch-close recovery latency (immediate first attempt
       // any timer. Under the old contract this stayed at 0 until +5000ms.
       expect(listCalls).toBe(1)
       expect(watchQueries).toEqual([
-        { resourceVersion: lane.startRv },
-        { resourceVersion: `${lane.recoveryRvPrefix}-1` },
+        { resourceVersion: lane.startRv, allowWatchBookmarks: true },
+        { resourceVersion: `${lane.recoveryRvPrefix}-1`, allowWatchBookmarks: true },
       ])
       expect((watcher as any)[lane.syncedField]).toBe(true)
       expect((watcher as any)[lane.timerField]).toBeNull()
@@ -10323,4 +12558,475 @@ describe('McpServerWatcher watch-recovery retry backoff (exponential, jittered, 
       await watcher.stop()
     }
   )
+})
+
+describe('McpServerWatcher NetworkPolicy periodic resync (#478)', () => {
+  async function startWatcherForNetPolResync(): Promise<McpServerWatcher> {
+    mocks.netPolFullReconcile
+      .mockClear()
+      .mockImplementation(async (_contexts, _servers, options) => {
+        options?.onAuthoritativeRevocationComplete?.()
+      })
+    mocks.watch.mockReset().mockResolvedValue({ abort: vi.fn() })
+    mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
+      if (plural === 'communicationchannels') {
+        return { metadata: { resourceVersion: 'netpol-resync-cc-rv' }, items: [] }
+      }
+      return { items: [] }
+    })
+    const watcher = new McpServerWatcher()
+    stubAuthoritativeInventoryWatch(watcher, 'McpServer')
+    stubAuthoritativeInventoryWatch(watcher, 'Context')
+    vi.spyOn(watcher as any, 'startSharedFileSystemWatch').mockResolvedValue(undefined)
+    vi.spyOn(watcher as any, 'startGlobalFileSystemWatch').mockResolvedValue(undefined)
+    vi.spyOn(watcher as any, 'startCommunicationChannelWatch').mockResolvedValue(undefined)
+    vi.spyOn(watcher as any, 'startLlmHookWatch').mockResolvedValue(undefined)
+    await watcher.start()
+    await vi.advanceTimersByTimeAsync(0)
+    return watcher
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+    mockConfig.netPolResyncIntervalSec = 0
+    mockConfig.netPolDefaultsResyncIntervalSec = 0
+    mocks.netPolFullReconcile.mockReset().mockImplementation(async (...args: unknown[]) => {
+      const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+      options?.onAuthoritativeRevocationComplete?.()
+    })
+  })
+
+  it('M1: timer tick enters coordinated fullReconcile with the single-writer options bag', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 300
+    const watcher = await startWatcherForNetPolResync()
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+
+    expect(mocks.netPolFullReconcile.mock.calls[0]?.[2]).toEqual(
+      expect.objectContaining({ ensureDefaults: false })
+    )
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(2)
+    expect(mocks.netPolFullReconcile).toHaveBeenLastCalledWith(
+      expect.any(Array),
+      expect.any(Array),
+      expect.objectContaining({
+        ensureDefaults: true,
+        onAuthoritativeRevocationComplete: expect.any(Function),
+        runContextEffect: expect.any(Function),
+        contextInventoryAuthoritative: expect.any(Function),
+      })
+    )
+    await watcher.stop()
+  })
+
+  it('M1 sibling: event-driven pass after a tick does not inherit ensureDefaults', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 300
+    const watcher = await startWatcherForNetPolResync()
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(2)
+    expect(mocks.netPolFullReconcile.mock.calls[1]?.[2]).toEqual(
+      expect.objectContaining({ ensureDefaults: true })
+    )
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(3)
+    expect(mocks.netPolFullReconcile).toHaveBeenLastCalledWith(
+      expect.any(Array),
+      expect.any(Array),
+      expect.objectContaining({ ensureDefaults: false })
+    )
+    await watcher.stop()
+  })
+
+  it('M2: a tick while a pass is in flight is skipped and does not trail', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 300
+    const activePass = deferred()
+    mocks.netPolFullReconcile
+      .mockReset()
+      .mockImplementationOnce(async (...args: unknown[]) => {
+        const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+        options?.onAuthoritativeRevocationComplete?.()
+        await activePass.promise
+      })
+      .mockImplementation(async (...args: unknown[]) => {
+        const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+        options?.onAuthoritativeRevocationComplete?.()
+      })
+    const watcher = await startWatcherForNetPolResync()
+    await vi.waitFor(() => expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1))
+    const skippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'pass-in-flight' }
+    )
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect((watcher as any).initialConvergenceRuns.get('NetworkPolicy')?.trailingRequested).toBe(
+      false
+    )
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'pass-in-flight',
+      })
+    ).toBe(skippedBefore + 1)
+
+    activePass.resolve()
+    await flushMicrotasks()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    await watcher.stop()
+  })
+
+  it('M5: unset/0 interval warns, registers no timer, and still runs startup once', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 0
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const watcher = await startWatcherForNetPolResync()
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    expect(
+      warnSpy.mock.calls.some(call =>
+        String(call[0]).includes('NetworkPolicy periodic resync disabled')
+      )
+    ).toBe(true)
+    expect((watcher as any).netPolResyncTimer).toBeNull()
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('M6: stop() clears the resync interval so later ticks do not reconcile', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 300
+    const watcher = await startWatcherForNetPolResync()
+    const callsAfterStart = mocks.netPolFullReconcile.mock.calls.length
+    expect((watcher as any).netPolResyncTimer).not.toBeNull()
+
+    await watcher.stop()
+    expect((watcher as any).netPolResyncTimer).toBeNull()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(callsAfterStart)
+  })
+
+  it('S1: a timer tick while caches are unsynced defers and does not call fullReconcile', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 300
+    const watcher = await startWatcherForNetPolResync()
+    await vi.waitFor(() => expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1))
+    mocks.netPolFullReconcile.mockClear()
+    ;(watcher as any).contextCacheSynced = false
+    ;(watcher as any).mcpServerCacheSynced = false
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(mocks.netPolFullReconcile).not.toHaveBeenCalled()
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('caches unsynced'))).toBe(true)
+    expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
+    // Tick requested defaults; the unsynced path never reached fullReconcile.
+    expect((watcher as any).netPolConvergenceEnsureDefaults).toBe(false)
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+})
+
+describe('McpServerWatcher NetworkPolicy defaults-only tick (#488)', () => {
+  async function startWatcherForDefaultsOnlyTick(): Promise<McpServerWatcher> {
+    mocks.netPolFullReconcile.mockClear()
+    mocks.ensureDefaultPolicies.mockClear()
+    mocks.watch.mockReset().mockResolvedValue({ abort: vi.fn() })
+    mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
+      if (plural === 'communicationchannels') {
+        return { metadata: { resourceVersion: 'netpol-defaults-cc-rv' }, items: [] }
+      }
+      return { items: [] }
+    })
+    const watcher = new McpServerWatcher()
+    stubAuthoritativeInventoryWatch(watcher, 'McpServer')
+    stubAuthoritativeInventoryWatch(watcher, 'Context')
+    vi.spyOn(watcher as any, 'startSharedFileSystemWatch').mockResolvedValue(undefined)
+    vi.spyOn(watcher as any, 'startGlobalFileSystemWatch').mockResolvedValue(undefined)
+    vi.spyOn(watcher as any, 'startCommunicationChannelWatch').mockResolvedValue(undefined)
+    vi.spyOn(watcher as any, 'startLlmHookWatch').mockResolvedValue(undefined)
+    await watcher.start()
+    await vi.advanceTimersByTimeAsync(0)
+    return watcher
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+    mockConfig.netPolResyncIntervalSec = 0
+    mockConfig.netPolDefaultsResyncIntervalSec = 0
+    mocks.ensureDefaultPolicies.mockReset().mockResolvedValue(undefined)
+    mocks.netPolFullReconcile.mockReset().mockImplementation(async (...args: unknown[]) => {
+      const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+      options?.onAuthoritativeRevocationComplete?.()
+    })
+  })
+
+  it('default 0: registers no defaults-only timer and does not re-apply L0/L1', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 0
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(1)
+    expect((watcher as any).netPolDefaultsResyncTimer).toBeNull()
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(1)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    await watcher.stop()
+  })
+
+  it('interval > 0: tick calls ensureDefaultPolicies and never starts a fleet pass', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(1)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    expect((watcher as any).netPolDefaultsResyncTimer).not.toBeNull()
+    expect(
+      logSpy.mock.calls.some(call =>
+        String(call[0]).includes('NetworkPolicy defaults-only resync enabled')
+      )
+    ).toBe(true)
+
+    const successBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_defaults_only_ticks_total',
+      { result: 'success' }
+    )
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(2)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_defaults_only_ticks_total', {
+        result: 'success',
+      })
+    ).toBe(successBefore + 1)
+    logSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('full pass in flight: defaults-only still runs and does not increment pass-in-flight', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const activePass = deferred()
+    mocks.netPolFullReconcile
+      .mockReset()
+      .mockImplementationOnce(async (...args: unknown[]) => {
+        const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+        options?.onAuthoritativeRevocationComplete?.()
+        await activePass.promise
+      })
+      .mockImplementation(async (...args: unknown[]) => {
+        const options = args[2] as { onAuthoritativeRevocationComplete?: () => void } | undefined
+        options?.onAuthoritativeRevocationComplete?.()
+      })
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    await vi.waitFor(() => expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1))
+    expect((watcher as any).initialConvergenceRuns.has('NetworkPolicy')).toBe(true)
+    const defaultsAfterStart = mocks.ensureDefaultPolicies.mock.calls.length
+    const passSkippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'pass-in-flight' }
+    )
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(defaultsAfterStart + 1)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'pass-in-flight',
+      })
+    ).toBe(passSkippedBefore)
+
+    activePass.resolve()
+    await flushMicrotasks()
+    await watcher.stop()
+  })
+
+  it('overlapping defaults-only ticks serialize with defaults-only-in-flight', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(1)
+    const held = deferred()
+    mocks.ensureDefaultPolicies.mockImplementation(() => held.promise)
+    const skippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'defaults-only-in-flight' }
+    )
+    const passSkippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'pass-in-flight' }
+    )
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await flushMicrotasks()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await flushMicrotasks()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(2)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'defaults-only-in-flight',
+      })
+    ).toBe(skippedBefore + 1)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'pass-in-flight',
+      })
+    ).toBe(passSkippedBefore)
+
+    held.resolve()
+    await flushMicrotasks()
+    await watcher.stop()
+  })
+
+  it('a defaults-only tick that throws logs the error, releases the in-flight lock, and the next tick re-applies L0/L1', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    mocks.ensureDefaultPolicies.mockRejectedValueOnce(new Error('boom'))
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const defaultsSkippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'defaults-only-in-flight' }
+    )
+    const passSkippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'pass-in-flight' }
+    )
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await flushMicrotasks()
+    expect(
+      errorSpy.mock.calls.some(call =>
+        String(call[0]).includes('NetworkPolicy defaults-only tick failed')
+      )
+    ).toBe(true)
+    expect((watcher as any).netPolDefaultsOnlyRun).toBeNull()
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_defaults_only_ticks_total', {
+        result: 'error',
+      })
+    ).toBeGreaterThan(0)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'defaults-only-in-flight',
+      })
+    ).toBe(defaultsSkippedBefore)
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'pass-in-flight',
+      })
+    ).toBe(passSkippedBefore)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await flushMicrotasks()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(3)
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1)
+    errorSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('a held defaults-only run does not skip or starve the full-pass timer tick', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolResyncIntervalSec = 300
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    await vi.waitFor(() => expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(1))
+    expect((watcher as any).initialConvergenceRuns.has('NetworkPolicy')).toBe(false)
+    const held = deferred()
+    mocks.ensureDefaultPolicies.mockImplementation(() => held.promise)
+    void (watcher as any).runNetworkPolicyDefaultsOnly()
+    const passSkippedBefore = await readLabeledConvergenceMetric(
+      'clerum_hcc_netpol_resync_ticks_skipped_total',
+      { reason: 'pass-in-flight' }
+    )
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    await flushMicrotasks()
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(2)
+    expect(mocks.netPolFullReconcile).toHaveBeenLastCalledWith(
+      expect.any(Array),
+      expect.any(Array),
+      expect.objectContaining({ ensureDefaults: true })
+    )
+    expect(
+      await readLabeledConvergenceMetric('clerum_hcc_netpol_resync_ticks_skipped_total', {
+        reason: 'pass-in-flight',
+      })
+    ).toBe(passSkippedBefore)
+
+    held.resolve()
+    await flushMicrotasks()
+    await watcher.stop()
+  })
+
+  it('event-driven full pass after a defaults-only tick still leaves ensureDefaults false', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    expect(mocks.netPolFullReconcile.mock.calls[0]?.[2]).toEqual(
+      expect.objectContaining({ ensureDefaults: false })
+    )
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(2)
+    expect((watcher as any).netPolConvergenceEnsureDefaults).toBe(false)
+
+    await (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    expect(mocks.netPolFullReconcile).toHaveBeenCalledTimes(2)
+    expect(mocks.netPolFullReconcile).toHaveBeenLastCalledWith(
+      expect.any(Array),
+      expect.any(Array),
+      expect.objectContaining({ ensureDefaults: false })
+    )
+    await watcher.stop()
+  })
+
+  it('stop() clears the defaults-only interval so later ticks do not re-apply L0/L1', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    const defaultsAfterStart = mocks.ensureDefaultPolicies.mock.calls.length
+    expect((watcher as any).netPolDefaultsResyncTimer).not.toBeNull()
+
+    await watcher.stop()
+    expect((watcher as any).netPolDefaultsResyncTimer).toBeNull()
+    expect((watcher as any).netPolDefaultsOnlyRun).toBeNull()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(defaultsAfterStart)
+  })
+
+  it('stop() drops the in-flight lock so the next tick does not join a stale run', async () => {
+    vi.useFakeTimers()
+    mockConfig.netPolDefaultsResyncIntervalSec = 60
+    const watcher = await startWatcherForDefaultsOnlyTick()
+    const held = deferred()
+    mocks.ensureDefaultPolicies.mockImplementation(() => held.promise)
+    void (watcher as any).runNetworkPolicyDefaultsOnly()
+    await flushMicrotasks()
+    expect((watcher as any).netPolDefaultsOnlyRun).not.toBeNull()
+    const callsWhileHeld = mocks.ensureDefaultPolicies.mock.calls.length
+
+    await watcher.stop()
+    expect((watcher as any).netPolDefaultsOnlyRun).toBeNull()
+
+    mocks.ensureDefaultPolicies.mockResolvedValue(undefined)
+    await (watcher as any).runNetworkPolicyDefaultsOnly()
+    expect(mocks.ensureDefaultPolicies).toHaveBeenCalledTimes(callsWhileHeld + 1)
+    expect((watcher as any).netPolDefaultsOnlyRun).toBeNull()
+
+    held.resolve()
+    await flushMicrotasks()
+  })
 })

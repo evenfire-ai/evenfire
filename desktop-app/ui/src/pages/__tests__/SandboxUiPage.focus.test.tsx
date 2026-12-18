@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
-import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { SandboxUiPage } from '../SandboxUiPage'
+import {
+  LaunchingSandboxUiPage as SandboxUiPage,
+  createPageEmbed,
+} from './__fixtures__/launchingSandboxUiPage'
 
 const sandboxUi = {
   listApps: vi.fn(),
   open: vi.fn(),
   close: vi.fn(),
-  reload: vi.fn(),
   copyDeepLink: vi.fn(),
   setBounds: vi.fn(),
   setVisible: vi.fn(),
@@ -17,8 +18,6 @@ const sandboxUi = {
   stopFindInPage: vi.fn(),
   focusActive: vi.fn(),
   onFindResult: vi.fn(() => vi.fn()),
-  onClosed: vi.fn(() => vi.fn()),
-  onRefreshError: vi.fn(() => vi.fn()),
 }
 
 const apps = [
@@ -38,7 +37,7 @@ function installSandboxBridge(): void {
 
 async function openApp(): Promise<void> {
   fireEvent.click(await screen.findByRole('button', { name: 'Open Sales CRM' }))
-  await screen.findByRole('button', { name: 'Back to apps' })
+  await screen.findByTestId('sandbox-ui-mounted')
 }
 
 describe('SandboxUiPage contextual-search focus ownership', () => {
@@ -96,7 +95,7 @@ describe('SandboxUiPage contextual-search focus ownership', () => {
     expect(document.activeElement).toBe(input)
 
     fireEvent.change(input, { target: { value: 'invoice' } })
-    screen.getByRole('button', { name: 'Refresh' }).focus()
+    screen.getByRole('button', { name: 'Refresh app content' }).focus()
     rendered.rerender(<SandboxUiPage localSearchRequestId={2} />)
 
     expect(document.activeElement).toBe(input)
@@ -118,20 +117,16 @@ describe('SandboxUiPage contextual-search focus ownership', () => {
   })
 
   it('does not replay a stale focus request after the page remounts', async () => {
-    const first = render(<SandboxUiPage localSearchRequestId={0} />)
+    // App's machine outlives the page: a remount finds the app already mounted.
+    const embed = createPageEmbed()
+    const first = render(<SandboxUiPage embed={embed} localSearchRequestId={0} />)
     await openApp()
-    first.rerender(<SandboxUiPage localSearchRequestId={1} />)
+    first.rerender(<SandboxUiPage embed={embed} localSearchRequestId={1} />)
     await screen.findByRole('textbox', { name: 'Find in current app' })
     first.unmount()
 
-    render(
-      <SandboxUiPage
-        localSearchRequestId={1}
-        shortcutApp={{ appRef: apps[0]!.appRef, defaultPath: '/', title: 'Sales CRM' }}
-        shortcutOpenRequestId={1}
-      />
-    )
-    await screen.findByRole('button', { name: 'Back to apps' })
+    render(<SandboxUiPage embed={embed} localSearchRequestId={1} />)
+    await screen.findByTestId('sandbox-ui-mounted')
     await new Promise(resolve => window.setTimeout(resolve, 0))
 
     expect(screen.queryByRole('textbox', { name: 'Find in current app' })).toBeNull()

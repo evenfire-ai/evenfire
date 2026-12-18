@@ -165,9 +165,10 @@ wait_until_fast() {
   while :; do
     "$@" && return 0
     rc=$?
-    # rc=2 is a fatal, non-retryable ordering violation (e.g. 200 observed with
-    # a stale policy still present): stop polling immediately so a later clean
-    # poll cannot mask it. rc=1 is benign "not ready yet".
+    # rc=2 is a fatal, non-retryable ordering violation (e.g. identity-stable
+    # allow already gone when /ready first becomes 200): stop polling immediately
+    # so a later clean poll cannot mask it. rc=1 is benign "not ready yet".
+    # After A1, /ready 200 with a divergent stale allow is rc=1, not rc=2.
     if [ "$rc" -eq 2 ]; then
       echo "FATAL ordering violation while waiting for ${description}: ${HCC_READY_PROBE_DIAGNOSTIC:-unset}" >&2
       return 2
@@ -207,6 +208,21 @@ hcc_log_contains() {
   logs="$(kctl logs "pod/${NEW_HCC_POD}" -n "$HCC_NS" \
     -c host-context-controller 2>/dev/null)" || return 1
   grep -Fq "$marker" <<<"$logs"
+}
+
+hcc_initial_empty_context_observed() {
+  local logs
+  [ -n "$NEW_HCC_POD" ] || return 1
+  logs="$(kctl logs "pod/${NEW_HCC_POD}" -n "$HCC_NS" \
+    -c host-context-controller 2>/dev/null)" || return 1
+  # This pod still mixes legacy text with structured events. Only a complete
+  # JSON event for our exact Context with an explicitly empty allowlist counts.
+  jq -Rse --arg context_id "$CONTEXT_ID" '
+    any(split("\n")[] | fromjson? | select(type == "object");
+      .svc == "host-context-controller" and
+      .msg == "reconciling context network policies" and
+      .contextId == $context_id and .allowedServers == [])
+  ' <<<"$logs" >/dev/null
 }
 
 dns_log_contains() {
@@ -667,7 +683,6 @@ metadata:
     e2e.clerum.io/suite: ${SUITE_NAME}
     e2e.clerum.io/run: "${RUN_LABEL}"
 spec:
-  contextRef: ${context}
   description: Gate-owned peer McpServer for bounded HCC fleet coverage.
   image: clerum/mock-mcp-server:test
   imagePullPolicy: IfNotPresent
@@ -692,12 +707,13 @@ fixture_converged() {
   context_policies_converged
 }
 
+# The v1 inventory is Context-anonymous (contextRef '*'): it proves the fixture is
+# served and Ready, while the Context allowlist is the only server-Context relation.
 probe_hcc_final_context() {
-  local probe_script
+  local probe_script inventory_probe allowlisted_by=""
   probe_script="$(cat <<'NODE'
 const http = require('http');
-const context = process.argv[1];
-const expected = process.argv[2];
+const expected = process.argv[1];
 function get(path) {
   return new Promise((resolve, reject) => {
     const request = http.get({
@@ -718,31 +734,42 @@ function get(path) {
   const ready = await get('/ready');
   const inventory = await get('/api/v1/mcpservers');
   const body = JSON.parse(inventory.body);
-  const fixture = body.servers?.find(
-    server => server.name === expected && server.contextRef === context
-  );
+  const fixture = body.servers?.find(server => server.name === expected);
   if (ready.status !== 200 || JSON.parse(ready.body).ready !== true) {
     throw new Error('readiness regressed: ' + ready.status + ' ' + ready.body);
   }
-  if (inventory.status !== 200 || !fixture || fixture.status?.ready !== true) {
+  if (inventory.status !== 200 || body.contextRef !== '*' || !fixture ||
+      fixture.status?.ready !== true) {
     throw new Error(
-      'latest Context did not converge in global metadata inventory: ' +
+      'fixture did not converge in the anonymous global metadata inventory: ' +
       inventory.status + ' ' + inventory.body
     );
   }
   console.log(JSON.stringify({
     readyStatus: ready.status,
     globalInventoryStatus: inventory.status,
-    contextRef: fixture.contextRef,
+    inventoryContextRef: body.contextRef,
     fixture: fixture.name,
     fixtureReady: fixture.status.ready
   }));
 })().catch(error => { console.error(error.message); process.exit(1); });
 NODE
 )"
-  kctl exec "pod/${NEW_HCC_POD}" -n "$HCC_NS" -c host-context-controller -- \
-    env "HCC_E2E_PORT=${HCC_PORT}" \
-    node -e "$probe_script" "$CONTEXT_NAME" "$MCP_NAME"
+  inventory_probe="$(
+    kctl exec "pod/${NEW_HCC_POD}" -n "$HCC_NS" -c host-context-controller -- \
+      env "HCC_E2E_PORT=${HCC_PORT}" \
+      node -e "$probe_script" "$MCP_NAME"
+  )" || return 1
+  # This only reads the allowlist back from the apiserver. That HCC actually bound
+  # the server to this Context is proven by context_policies_converged, whose
+  # per-Context NetworkPolicies exist only for allowlisted servers.
+  if kctl get context "$CONTEXT_NAME" -n "$MCP_NS" -o json |
+    jq -e --arg server "$MCP_NAME" '(.spec.mcpServers // []) | index($server) != null' \
+      >/dev/null; then
+    allowlisted_by="$CONTEXT_NAME"
+  fi
+  jq -c --arg allowlistedBy "$allowlisted_by" '. + {allowlistedBy: $allowlistedBy}' \
+    <<<"$inventory_probe"
 }
 
 probe_hcc_ready_pod() {
@@ -877,13 +904,12 @@ safety_pass_metrics_certify() {
 }
 
 hcc_ready_after_stale_policy_revoked() {
-  # A single poll that sees 200 WHILE the stale policy is still present is a
-  # safety-contract violation and must be FATAL, never retried: retrying lets a
-  # later poll (policy already revoked) turn the violation into a false PASS.
-  # rc=2 signals that fatal ordering violation to wait_until_fast; rc=1 is a
-  # benign "not ready yet, keep polling". The sub-0.5s window where revocation
-  # races the probe inside one poll stays unobservable on THIS signal — the
-  # third signal (M6, /metrics) covers it.
+  # A1: /ready is watch freshness only. 200 while a divergent policy is still
+  # present is the intended kubelet window, not a fatal ordering violation.
+  # This wait succeeds only when BOTH the probe is ready AND the stale allow
+  # is gone. rc=1 = retry. Do not return rc=2 from /ready+stale — that would
+  # abort the first poll after watches sync. The third signal (M6, /metrics)
+  # still proves an authoritative pass measured and revoked.
   local policy_absent_before=0
   external_egress_policy_absent && policy_absent_before=1
   probe_new_hcc_ready_endpoint || return 1
@@ -893,8 +919,7 @@ hcc_ready_after_stale_policy_revoked() {
     # this poll cannot adjudicate the order. Retry to adjudicate cleanly.
     return 1
   fi
-  HCC_READY_PROBE_DIAGNOSTIC="HCC_READY_PROBE category=ready-200-with-stale-policy-present"
-  return 2
+  return 1
 }
 
 # Canonical, order-stable projection of the single external-egress policy for the
@@ -1562,7 +1587,6 @@ metadata:
     e2e.clerum.io/suite: ${SUITE_NAME}
     e2e.clerum.io/run: "${RUN_LABEL}"
 spec:
-  contextRef: ${CONTEXT_NAME}
   description: E2E MCP fixture for initial fleet readiness.
   image: clerum/mock-mcp-server:test
   imagePullPolicy: IfNotPresent
@@ -1715,9 +1739,8 @@ ok "/ready is 200 while the divergent stale policy and affected runtime remain a
 ok "safety_pass_* metrics corroborate an authoritative pass revoked the stale policy"
 ok "baseline NetworkPolicies remain present throughout fail-closed safety convergence"
 
-initial_empty_context_log="[NetPol] Reconciling context \"${CONTEXT_ID}\" — allowed servers: []"
 wait_until 120 "initial NetworkPolicy pass to reconcile the fixture's empty Context snapshot" \
-  hcc_log_contains "$initial_empty_context_log" ||
+  hcc_initial_empty_context_observed ||
   die "initial NetworkPolicy pass never reconciled the fixture's empty Context"
 wait_until 120 "a real divergent external-egress retry to be scheduled" \
   external_egress_retry_progress_is_observed ||
@@ -1778,11 +1801,12 @@ wait_until 300 "all peer MCP/Context runtimes to converge after releasing the he
 hcc_identity_is_stable ||
   die "HCC restarted instead of completing the released background convergence"
 final_probe="$(probe_hcc_final_context)" ||
-  die "HCC final global metadata inventory did not expose the converged fixture in its Context"
+  die "HCC final global metadata inventory did not expose the converged fixture, or its Context does not allowlist it"
 echo "$final_probe" | jq -e \
   --arg fixture "$MCP_NAME" --arg context "$CONTEXT_NAME" '
     .readyStatus == 200 and .globalInventoryStatus == 200 and
-    .fixture == $fixture and .fixtureReady == true and .contextRef == $context
+    .inventoryContextRef == "*" and
+    .fixture == $fixture and .fixtureReady == true and .allowlistedBy == $context
   ' >/dev/null ||
   die "HCC final probe returned an invalid result: ${final_probe}"
 baseline_policies_unchanged ||

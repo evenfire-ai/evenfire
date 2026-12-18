@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { encodeSessionsCursor, sessionsCursorScope } from '@clerum/action-context-contracts'
 import { createApp } from '../app.js'
 import { createRpcRouter } from '../routes/rpc.js'
 
@@ -8,7 +9,6 @@ const authTokenMock = vi.hoisted(() => ({ verifyRpcToken: vi.fn() }))
 const serviceMock = vi.hoisted(() => ({
   resolveHostConnectionForUser: vi.fn(),
 }))
-
 vi.mock('../authToken.js', () => authTokenMock)
 vi.mock('../services/mcpProxyService.js', () => serviceMock)
 
@@ -44,6 +44,8 @@ function makeApp() {
   return app
 }
 
+const originalFetch = globalThis.fetch
+
 describe('GET /rpc/hosts/:hostRef/sessions — passthrough to mcp-host', () => {
   beforeEach(() => {
     authTokenMock.verifyRpcToken.mockReturnValue(VALID_CLAIMS)
@@ -52,6 +54,7 @@ describe('GET /rpc/hosts/:hostRef/sessions — passthrough to mcp-host', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    globalThis.fetch = originalFetch
   })
 
   it('forwards to mcp-host and returns the upstream body verbatim', async () => {
@@ -82,6 +85,11 @@ describe('GET /rpc/hosts/:hostRef/sessions — passthrough to mcp-host', () => {
   })
 
   it('forwards only supported session pagination query parameters', async () => {
+    const cursor = encodeSessionsCursor(
+      '2026-04-22T00:00:00.000Z',
+      'session-a',
+      sessionsCursorScope(VALID_CLAIMS.sub)
+    )
     const fetchMock = vi.fn().mockResolvedValue({
       status: 200,
       headers: new Headers({ 'content-type': 'application/json' }),
@@ -90,12 +98,14 @@ describe('GET /rpc/hosts/:hostRef/sessions — passthrough to mcp-host', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch
 
     await request(makeApp())
-      .get('/rpc/hosts/chatllm/sessions?limit=25&cursor=current&userId=other')
+      .get(`/rpc/hosts/chatllm/sessions?limit=25&cursor=${encodeURIComponent(cursor)}&userId=other`)
       .set('authorization', 'Bearer user-token')
       .expect(200)
 
     const [url] = fetchMock.mock.calls[0]
-    expect(String(url)).toBe('http://chatllm:8080/v1/runtime/sessions?limit=25&cursor=current')
+    expect(String(url)).toBe(
+      `http://chatllm:8080/v1/runtime/sessions?limit=25&cursor=${encodeURIComponent(cursor)}`
+    )
   })
 
   it('bounds and scopes session pagination before forwarding upstream', async () => {
@@ -159,7 +169,10 @@ describe('GET /rpc/hosts/:hostRef/sessions — passthrough to mcp-host', () => {
   })
 
   it('returns 403 if the user cannot access the host', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     await request(makeApp())
       .get('/rpc/hosts/other-host/sessions')
       .set('authorization', 'Bearer user-token')
@@ -183,6 +196,7 @@ describe('GET /rpc/hosts/:hostRef/sessions/:agent/:chatId/messages — passthrou
 
   afterEach(() => {
     vi.restoreAllMocks()
+    globalThis.fetch = originalFetch
   })
 
   it('forwards to mcp-host with :agent and :chatId in the path', async () => {
@@ -356,6 +370,7 @@ describe('GET /rpc/hosts/:hostRef/sessions/:agent/:chatId/context-breakdown — 
 
   afterEach(() => {
     vi.restoreAllMocks()
+    globalThis.fetch = originalFetch
   })
 
   it('forwards to mcp-host with :agent and :chatId in the path', async () => {
@@ -417,7 +432,10 @@ describe('GET /rpc/hosts/:hostRef/sessions/:agent/:chatId/context-breakdown — 
   })
 
   it('returns 403 if the user cannot access the host', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     await request(makeApp())
       .get('/rpc/hosts/other-host/sessions/chatllm/c1/context-breakdown')
       .set('authorization', 'Bearer user-token')

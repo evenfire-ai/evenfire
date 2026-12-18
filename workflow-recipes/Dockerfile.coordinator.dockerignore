@@ -1,5 +1,11 @@
 **
 !packages/
+!packages/llm-provider-attempt-contract/
+!packages/llm-provider-attempt-contract/**
+!packages/grok-provider-attempt-contract/
+!packages/grok-provider-attempt-contract/**
+!packages/codex-catalog-projection/
+!packages/codex-catalog-projection/**
 !packages/network-policy-core/
 !packages/network-policy-core/**
 !packages/workflow-runtime-core/
@@ -12,9 +18,14 @@
 !packages/workflow-recipe-capability-policy/**
 !packages/image-policy/
 !packages/image-policy/**
+!packages/desktop-app-links/
+!packages/desktop-app-links/package.json
+!packages/desktop-app-links/index.cjs
+!packages/desktop-app-links/index.d.ts
 !workflow-recipes/
 !workflow-recipes/package.json
 !workflow-recipes/package-lock.json
 !workflow-recipes/tsconfig.json
+!workflow-recipes/tsconfig.build.json
 !workflow-recipes/src/
 !workflow-recipes/src/**

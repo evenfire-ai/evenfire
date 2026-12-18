@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { WorkflowRecipeSpec } from '../types'
+import type { CodexRecipeVerdict } from './codexRecipeVerdict'
 import { PluginWorkloadSdkProvisioner } from './pluginWorkloadSdkProvisioner'
 import type { PluginWorkloadSdkProvisionerDeps } from './pluginWorkloadSdkProvisioner'
-import { buildMcpHostPod, pluginWorkloadSdkRuntimeContractHash } from './podFactory'
+import {
+  buildMcpHostPod,
+  pluginWorkloadSdkRuntimeContractHash,
+  recipeDeclaresGrokSubscription,
+} from './podFactory'
 import type { WorkflowRuntimePlan } from './runtimePlan'
 import type { WorkflowConfig } from './types'
 
@@ -16,19 +21,21 @@ const RECIPE = 'demo'
 function podWithPhase(
   image: string,
   phase: 'Running' | 'Pending',
-  opts: { deleting?: boolean; runtimeContractHash?: string } = {}
+  opts: { deleting?: boolean; runtimeContractHash?: string; tokenGeneration?: string } = {}
 ) {
+  const annotations = {
+    ...(opts.runtimeContractHash
+      ? { 'clerum.io/plugin-workload-sdk-runtime-contract-hash': opts.runtimeContractHash }
+      : {}),
+    ...(opts.tokenGeneration
+      ? { 'clerum.io/mcp-host-runtime-token-generation': opts.tokenGeneration }
+      : {}),
+  }
   return {
     metadata: {
       uid: 'pod-uid-1',
       ...(opts.deleting ? { deletionTimestamp: '2026-06-19T18:00:00Z' } : {}),
-      ...(opts.runtimeContractHash
-        ? {
-            annotations: {
-              'clerum.io/plugin-workload-sdk-runtime-contract-hash': opts.runtimeContractHash,
-            },
-          }
-        : {}),
+      ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
     },
     spec: { containers: [{ name: 'mcp-host', image }] },
     status: { phase, conditions: [], containerStatuses: [] },
@@ -38,9 +45,24 @@ function podWithPhase(
 function makeProvisioner(
   podImage: string,
   phase: 'Running' | 'Pending' = 'Running',
-  opts: { deleting?: boolean; runtimeContractHash?: string } = {}
+  opts: {
+    deleting?: boolean
+    runtimeContractHash?: string
+    tokenRefresh?: {
+      reminted: boolean
+      reason?: 'scope' | 'binding' | 'ttl'
+      tokenGeneration?: string
+    }
+    tokenGeneration?: string
+  } = {}
 ) {
-  const readNamespacedPod = vi.fn().mockResolvedValue(podWithPhase(podImage, phase, opts))
+  const readNamespacedPod = vi.fn().mockResolvedValue(
+    podWithPhase(podImage, phase, {
+      deleting: opts.deleting,
+      runtimeContractHash: opts.runtimeContractHash,
+      tokenGeneration: opts.tokenGeneration,
+    })
+  )
   const deleteNamespacedPod = vi.fn().mockResolvedValue({})
   const createNamespacedPod = vi.fn().mockResolvedValue({})
   const coreApi = {
@@ -48,14 +70,17 @@ function makeProvisioner(
     deleteNamespacedPod,
     createNamespacedPod,
   }
+  const applyWorkflowNetworkPolicies = vi
+    .fn()
+    .mockResolvedValue({ conflicts: [], retryPending: false })
 
   const deps = {
     coreApi,
     config: TEST_CONFIG,
     tokenFactory: {},
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
-    applyWorkflowNetworkPolicies: vi.fn().mockResolvedValue(undefined),
+    ensureMcpHostSecrets: vi.fn().mockResolvedValue(opts.tokenRefresh),
+    applyWorkflowNetworkPolicies,
     ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
     modelConfigHandler: {
       configurePluginWorkloadSdkBootstrap: vi.fn().mockResolvedValue({ status: 503 }),
@@ -65,7 +90,13 @@ function makeProvisioner(
   } as unknown as PluginWorkloadSdkProvisionerDeps
 
   const provisioner = new PluginWorkloadSdkProvisioner(deps)
-  return { provisioner, readNamespacedPod, deleteNamespacedPod, createNamespacedPod }
+  return {
+    provisioner,
+    readNamespacedPod,
+    deleteNamespacedPod,
+    createNamespacedPod,
+    applyWorkflowNetworkPolicies,
+  }
 }
 
 // spec.agent resolves to a complete agent so ensureEagerSdkMcpHost does not
@@ -113,23 +144,66 @@ function desiredRuntimeContractHash(): string {
       mountWorkflowOutput: false,
       pluginWorkloadSdkCapabilities: ['promptBridge'],
       pluginWorkloadSdkRuntimeMode: 'sdk-only',
+      grokSubscriptionEnabled: TEST_CONFIG.grokSubscriptionEnabled === true,
+      recipeAgentProvider: SPEC.agent.provider,
+      recipeDeclaresGrok: recipeDeclaresGrokSubscription(SPEC),
     }
   )
   return pluginWorkloadSdkRuntimeContractHash(desiredPod)
+}
+
+/**
+ * The one verdict the provisioner reads. These image-drift cases are about pod
+ * rolls, not Codex policy, so they use an authoritative-but-ineligible verdict:
+ * a real decision, never uncertainty (which would take the configure skip).
+ */
+const decidedVerdict: CodexRecipeVerdict = {
+  provenance: 'authoritative',
+  provenanceReason: 'standalone',
+  connectionKey: 'unassigned',
+  projection: {
+    targets: [],
+    eligibleTargets: [],
+    derivedScopes: [],
+    requiresCodexProxyEgress: false,
+    catalogContentHash: null,
+    catalogRevision: null,
+    connectionRevision: null,
+    eligibility: 'ineligible',
+    reason: 'unassigned',
+    driftHashInput: '{}',
+  },
+  hostBinding: null,
+  hostBindingReason: 'unassigned',
+  grokProjection: {
+    targets: [],
+    eligibleTargets: [],
+    derivedScopes: [],
+    requiresCodexProxyEgress: false,
+    requiresGrokProxyEgress: false,
+    catalogContentHash: null,
+    catalogRevision: null,
+    connectionRevision: null,
+    eligibility: 'ineligible',
+    reason: 'static_only',
+    driftHashInput: '{}',
+  },
+  grokBinding: null,
+  grokBindingReason: 'static_only',
 }
 
 describe('ensureEagerSdkMcpHost image-drift roll', () => {
   it('rolls a healthy eager mcp-host pod when its image drifts from the platform image', async () => {
     const { provisioner, deleteNamespacedPod, createNamespacedPod } = makeProvisioner(STALE_IMAGE)
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: 'Running' }
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
     )
 
     // Pod deleted so the next reconcile recreates it from the platform image;
@@ -158,7 +232,7 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: 'Running' }
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
     )
 
     expect(deleteNamespacedPod).not.toHaveBeenCalled()
@@ -168,14 +242,14 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
   it('rolls a same-image pod when the runtime contract hash is missing', async () => {
     const { provisioner, deleteNamespacedPod } = makeProvisioner(DESIRED_IMAGE)
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: 'Running' }
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
     )
 
     expect(status).toBe('deploying')
@@ -191,14 +265,14 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       'Pending'
     )
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: 'Pending' }
+      { mcpHostPhase: 'Pending', codexVerdict: decidedVerdict }
     )
 
     expect(status).toBe('deploying')
@@ -216,14 +290,14 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       { deleting: true }
     )
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: 'Running' }
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
     )
 
     expect(status).toBe('deploying')
@@ -250,7 +324,9 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       },
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
       ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
-      applyWorkflowNetworkPolicies: vi.fn().mockResolvedValue(undefined),
+      applyWorkflowNetworkPolicies: vi
+        .fn()
+        .mockResolvedValue({ conflicts: [], retryPending: false }),
       ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
       // Invoke the create thunk so the recreated pod body is observable on
       // createNamespacedPod, proving it is built from the platform image.
@@ -262,14 +338,14 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
     } as unknown as PluginWorkloadSdkProvisionerDeps
     const provisioner = new PluginWorkloadSdkProvisioner(deps)
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: undefined }
+      { mcpHostPhase: undefined, codexVerdict: decidedVerdict }
     )
 
     expect(status).toBe('deploying')
@@ -317,7 +393,9 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       },
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
       ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
-      applyWorkflowNetworkPolicies: vi.fn().mockResolvedValue(undefined),
+      applyWorkflowNetworkPolicies: vi
+        .fn()
+        .mockResolvedValue({ conflicts: [], retryPending: false }),
       ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
       createIfNotExists: vi.fn(async (fn: () => Promise<unknown>) => {
         await fn()
@@ -327,14 +405,14 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
     } as unknown as PluginWorkloadSdkProvisionerDeps
     const provisioner = new PluginWorkloadSdkProvisioner(deps)
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       SPEC,
       RUNTIME,
-      { mcpHostPhase: 'Pending' }
+      { mcpHostPhase: 'Pending', codexVerdict: decidedVerdict }
     )
 
     expect(status).toBe('deploying')
@@ -347,15 +425,14 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
   it('does not broker /configure into a terminating Ready pod already on the platform image (promptBridge)', async () => {
     // Safety property — credential into a dying pod: a promptBridge recipe whose
     // pod is terminating (deletionTimestamp set) must short-circuit to 'deploying'
-    // via the `deleting` guard BEFORE the configure path, so the provider key is
-    // never brokered into a pod about to be replaced.
+    // via the `deleting` guard before the drift rolls and the configure path, so
+    // the pod is not deleted a second time and the provider key is never brokered
+    // into a pod about to be replaced.
     //
-    // This case deliberately uses DESIRED_IMAGE + a Ready condition: the
-    // image-drift guard does NOT fire (image already matches) and readiness IS
-    // 'ready', so the ONLY thing standing between the reconcile and a
-    // signWrcConfigureToken/handle call is the `deleting` guard. Removing that
-    // guard makes this test fail (configure brokered into the terminating pod) —
-    // i.e. the negative assertions below are load-bearing, not incidental.
+    // Removing the `deleting` guard fails this test on the delete assertion: the
+    // fixture carries no runtime-contract-hash annotation, so the contract-drift
+    // roll deletes the pod. The configure path is covered by the next test, where
+    // the deletion lands after the drift-state read.
     const promptBridgeSpec = {
       agent: { provider: 'openai', model: 'gpt-4' },
       pluginWorkloadSdk: { promptBridge: {} },
@@ -385,21 +462,23 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       modelConfigHandler: { handle },
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
       ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
-      applyWorkflowNetworkPolicies: vi.fn().mockResolvedValue(undefined),
+      applyWorkflowNetworkPolicies: vi
+        .fn()
+        .mockResolvedValue({ conflicts: [], retryPending: false }),
       ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
       createIfNotExists: vi.fn().mockResolvedValue(true),
       safeDelete: vi.fn().mockResolvedValue(undefined),
     } as unknown as PluginWorkloadSdkProvisionerDeps
     const provisioner = new PluginWorkloadSdkProvisioner(deps)
 
-    const status = await provisioner.ensureEagerSdkMcpHost(
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
       RECIPE,
       'recipe-uid',
       SANDBOX_NS,
       RECIPE,
       promptBridgeSpec,
       RUNTIME,
-      { mcpHostPhase: 'Running' }
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
     )
 
     expect(status).toBe('deploying')
@@ -407,6 +486,96 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
     expect(signWrcConfigureToken).not.toHaveBeenCalled()
     expect(handle).not.toHaveBeenCalled()
   })
+
+  it.each([
+    { state: 'live', deletedAfterDriftRead: false, configured: true },
+    { state: 'deleted after the drift read', deletedAfterDriftRead: true, configured: false },
+  ])(
+    'brokers /configure into a Ready pod only when it is not being deleted at the readiness read ($state)',
+    async row => {
+      const promptBridgeSpec = {
+        agent: { provider: 'openai', model: 'gpt-4' },
+        pluginWorkloadSdk: { promptBridge: {} },
+      } as unknown as WorkflowRecipeSpec
+      const expectedRuntimeContractHash = pluginWorkloadSdkRuntimeContractHash(
+        buildMcpHostPod(
+          RECIPE,
+          promptBridgeSpec.agent,
+          TEST_CONFIG,
+          RECIPE,
+          SANDBOX_NS,
+          undefined,
+          undefined,
+          undefined,
+          {
+            mountWorkflowOutput: false,
+            pluginWorkloadSdkCapabilities: ['promptBridge'],
+            pluginWorkloadSdkRuntimeMode: 'sdk-only',
+          }
+        )
+      )
+      // Reads 1 and 2 are the waiting-reason and drift-state reads, which find
+      // a live pod. Reads 3 and 4 are the phase and readiness reads.
+      let reads = 0
+      const readNamespacedPod = vi.fn().mockImplementation(async () => {
+        reads += 1
+        return {
+          metadata: {
+            uid: 'pod-uid-1',
+            ...(row.deletedAfterDriftRead && reads > 2
+              ? { deletionTimestamp: '2026-06-19T18:00:00Z' }
+              : {}),
+            annotations: {
+              'clerum.io/plugin-workload-sdk-runtime-contract-hash': expectedRuntimeContractHash,
+            },
+          },
+          spec: { containers: [{ name: 'mcp-host', image: DESIRED_IMAGE }] },
+          status: {
+            phase: 'Running',
+            conditions: [{ type: 'Ready', status: 'True' }],
+            containerStatuses: [],
+          },
+        }
+      })
+      const deleteNamespacedPod = vi.fn().mockResolvedValue({})
+      const createNamespacedPod = vi.fn().mockResolvedValue({})
+      const configurePluginWorkloadSdkBootstrap = vi.fn().mockResolvedValue({ status: 500 })
+      const signWrcConfigureToken = vi.fn().mockResolvedValue('configure-token')
+      const coreApi = { readNamespacedPod, deleteNamespacedPod, createNamespacedPod }
+      const deps = {
+        coreApi,
+        config: TEST_CONFIG,
+        tokenFactory: { signWrcConfigureToken },
+        modelConfigHandler: { configurePluginWorkloadSdkBootstrap },
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+        ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
+        applyWorkflowNetworkPolicies: vi
+          .fn()
+          .mockResolvedValue({ conflicts: [], retryPending: false }),
+        ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
+        createIfNotExists: vi.fn().mockResolvedValue(true),
+        safeDelete: vi.fn().mockResolvedValue(undefined),
+      } as unknown as PluginWorkloadSdkProvisionerDeps
+      const provisioner = new PluginWorkloadSdkProvisioner(deps)
+
+      const { status } = await provisioner.ensureEagerSdkMcpHost(
+        RECIPE,
+        'recipe-uid',
+        SANDBOX_NS,
+        RECIPE,
+        promptBridgeSpec,
+        RUNTIME,
+        { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+      )
+
+      // Witness: the pass went past the drift-state guard to the readiness read.
+      expect(readNamespacedPod).toHaveBeenCalledTimes(4)
+      expect(deleteNamespacedPod).not.toHaveBeenCalled()
+      expect(status).toBe('deploying')
+      expect(signWrcConfigureToken).toHaveBeenCalledTimes(row.configured ? 1 : 0)
+      expect(configurePluginWorkloadSdkBootstrap).toHaveBeenCalledTimes(row.configured ? 1 : 0)
+    }
+  )
 
   it('resets the configure failure budget after an image-drift roll', async () => {
     // Explicit WRC rolls remain a broker-state boundary. Even if a unit-test
@@ -465,24 +634,29 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
       modelConfigHandler: { handle },
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
       ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
-      applyWorkflowNetworkPolicies: vi.fn().mockResolvedValue(undefined),
+      applyWorkflowNetworkPolicies: vi
+        .fn()
+        .mockResolvedValue({ conflicts: [], retryPending: false }),
       ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
       createIfNotExists: vi.fn().mockResolvedValue(true),
       safeDelete: vi.fn().mockResolvedValue(undefined),
     } as unknown as PluginWorkloadSdkProvisionerDeps
     const provisioner = new PluginWorkloadSdkProvisioner(deps)
     const reconcile = () =>
-      provisioner.ensureEagerSdkMcpHost(
-        RECIPE,
-        'recipe-uid',
-        SANDBOX_NS,
-        RECIPE,
-        promptBridgeSpec,
-        RUNTIME,
-        {
-          mcpHostPhase: 'Running',
-        }
-      )
+      provisioner
+        .ensureEagerSdkMcpHost(
+          RECIPE,
+          'recipe-uid',
+          SANDBOX_NS,
+          RECIPE,
+          promptBridgeSpec,
+          RUNTIME,
+          {
+            mcpHostPhase: 'Running',
+            codexVerdict: decidedVerdict,
+          }
+        )
+        .then(result => result.status)
 
     // Two configure failures on a healthy, image-matching pod (budget -> 2 of 3).
     expect(await reconcile()).toBe('deploying')
@@ -496,5 +670,299 @@ describe('ensureEagerSdkMcpHost image-drift roll', () => {
     // mocked UID, because the roll reset the budget.
     podImage = DESIRED_IMAGE
     expect(await reconcile()).toBe('deploying')
+  })
+})
+
+describe('ensureEagerSdkMcpHost runtime token roll', () => {
+  it('rolls a healthy eager mcp-host when runtime JWT scopes were reminted', async () => {
+    const { provisioner, deleteNamespacedPod, createNamespacedPod } = makeProvisioner(
+      DESIRED_IMAGE,
+      'Running',
+      {
+        runtimeContractHash: desiredRuntimeContractHash(),
+        tokenRefresh: { reminted: true, reason: 'scope' },
+      }
+    )
+
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
+      RECIPE,
+      'recipe-uid',
+      SANDBOX_NS,
+      RECIPE,
+      SPEC,
+      RUNTIME,
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+    )
+
+    expect(status).toBe('deploying')
+    expect(deleteNamespacedPod).toHaveBeenCalledWith({
+      name: `${RECIPE}-mcp-host`,
+      namespace: SANDBOX_NS,
+    })
+    expect(createNamespacedPod).not.toHaveBeenCalled()
+  })
+
+  it('does not roll the eager mcp-host on a TTL-only runtime token remint', async () => {
+    const { provisioner, deleteNamespacedPod } = makeProvisioner(DESIRED_IMAGE, 'Running', {
+      runtimeContractHash: desiredRuntimeContractHash(),
+      tokenRefresh: { reminted: true, reason: 'ttl' },
+    })
+
+    await provisioner.ensureEagerSdkMcpHost(
+      RECIPE,
+      'recipe-uid',
+      SANDBOX_NS,
+      RECIPE,
+      SPEC,
+      RUNTIME,
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+    )
+
+    expect(deleteNamespacedPod).not.toHaveBeenCalled()
+  })
+
+  it('rolls a healthy eager mcp-host when Secret token generation drifted after a failed roll', async () => {
+    const { provisioner, deleteNamespacedPod, createNamespacedPod } = makeProvisioner(
+      DESIRED_IMAGE,
+      'Running',
+      {
+        runtimeContractHash: desiredRuntimeContractHash(),
+        tokenGeneration: '1',
+        tokenRefresh: { reminted: false, tokenGeneration: '2' },
+      }
+    )
+
+    const { status } = await provisioner.ensureEagerSdkMcpHost(
+      RECIPE,
+      'recipe-uid',
+      SANDBOX_NS,
+      RECIPE,
+      SPEC,
+      RUNTIME,
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+    )
+
+    expect(status).toBe('deploying')
+    expect(deleteNamespacedPod).toHaveBeenCalledWith({
+      name: `${RECIPE}-mcp-host`,
+      namespace: SANDBOX_NS,
+    })
+    expect(createNamespacedPod).not.toHaveBeenCalled()
+  })
+
+  it('does not roll when Secret and pod token generations already match', async () => {
+    const { provisioner, deleteNamespacedPod } = makeProvisioner(DESIRED_IMAGE, 'Running', {
+      runtimeContractHash: desiredRuntimeContractHash(),
+      tokenGeneration: '2',
+      tokenRefresh: { reminted: false, tokenGeneration: '2' },
+    })
+
+    await provisioner.ensureEagerSdkMcpHost(
+      RECIPE,
+      'recipe-uid',
+      SANDBOX_NS,
+      RECIPE,
+      SPEC,
+      RUNTIME,
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+    )
+
+    expect(deleteNamespacedPod).not.toHaveBeenCalled()
+  })
+})
+
+describe('ensureEagerSdkMcpHost ConfigMap snapshot skip', () => {
+  const CODEX_SPEC = {
+    agent: { provider: 'codex-subscription', model: 'gpt-5.6-luna' },
+    pluginWorkloadSdk: { promptBridge: {} },
+  } as unknown as WorkflowRecipeSpec
+
+  function desiredCodexRuntimeContractHash(): string {
+    const desiredPod = buildMcpHostPod(
+      RECIPE,
+      CODEX_SPEC.agent,
+      TEST_CONFIG,
+      RECIPE,
+      SANDBOX_NS,
+      undefined,
+      undefined,
+      undefined,
+      {
+        mountWorkflowOutput: false,
+        pluginWorkloadSdkCapabilities: ['promptBridge'],
+        pluginWorkloadSdkRuntimeMode: 'sdk-only',
+      }
+    )
+    return pluginWorkloadSdkRuntimeContractHash(desiredPod)
+  }
+
+  it('does not send a binding-less Codex configure when the allowlist snapshot is unavailable', async () => {
+    const configure = vi.fn()
+    const signWrcConfigureToken = vi.fn()
+    const readNamespacedPod = vi.fn().mockResolvedValue({
+      metadata: {
+        uid: 'pod-uid-1',
+        annotations: {
+          'clerum.io/plugin-workload-sdk-runtime-contract-hash': desiredCodexRuntimeContractHash(),
+        },
+      },
+      spec: { containers: [{ name: 'mcp-host', image: DESIRED_IMAGE }] },
+      status: {
+        phase: 'Running',
+        conditions: [{ type: 'Ready', status: 'True' }],
+        containerStatuses: [],
+      },
+    })
+    const deps = {
+      coreApi: {
+        readNamespacedPod,
+        deleteNamespacedPod: vi.fn(),
+        createNamespacedPod: vi.fn(),
+      },
+      config: TEST_CONFIG,
+      tokenFactory: { signWrcConfigureToken },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      ensureMcpHostSecrets: vi.fn().mockResolvedValue(undefined),
+      applyWorkflowNetworkPolicies: vi
+        .fn()
+        .mockResolvedValue({ conflicts: [], retryPending: false }),
+      ensureMcpHostHeadlessService: vi.fn().mockResolvedValue(undefined),
+      modelConfigHandler: { configurePluginWorkloadSdkBootstrap: configure },
+      createIfNotExists: vi.fn().mockResolvedValue(true),
+      safeDelete: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PluginWorkloadSdkProvisionerDeps
+    const provisioner = new PluginWorkloadSdkProvisioner(deps)
+
+    await expect(
+      provisioner.ensureEagerSdkMcpHost(
+        RECIPE,
+        'recipe-uid',
+        SANDBOX_NS,
+        RECIPE,
+        CODEX_SPEC,
+        RUNTIME,
+        {
+          mcpHostPhase: 'Running',
+          // Undecidable is now a field of the one verdict.
+          codexVerdict: {
+            provenance: 'uncertain',
+            provenanceReason: 'parent_spec_unavailable',
+            connectionKey: 'team-plus',
+            projection: {
+              targets: [],
+              eligibleTargets: [],
+              derivedScopes: [],
+              requiresCodexProxyEgress: false,
+              catalogContentHash: null,
+              catalogRevision: null,
+              connectionRevision: null,
+              eligibility: 'uncertain',
+              reason: 'provenance_uncertain',
+              driftHashInput: '{}',
+            },
+            hostBinding: null,
+            hostBindingReason: 'provenance_uncertain',
+            grokProjection: {
+              targets: [],
+              eligibleTargets: [],
+              derivedScopes: [],
+              requiresCodexProxyEgress: false,
+              requiresGrokProxyEgress: false,
+              catalogContentHash: null,
+              catalogRevision: null,
+              connectionRevision: null,
+              eligibility: 'ineligible',
+              reason: 'static_only',
+              driftHashInput: '{}',
+            },
+            grokBinding: null,
+            grokBindingReason: 'static_only',
+          } satisfies CodexRecipeVerdict,
+        }
+      )
+    ).resolves.toMatchObject({ status: 'awaiting_policy' })
+    expect(configure).not.toHaveBeenCalled()
+    expect(deps.tokenFactory.signWrcConfigureToken).not.toHaveBeenCalled()
+  })
+})
+
+describe('ensureEagerSdkMcpHost NetworkPolicy summary', () => {
+  function captureProvisionerLogs(): {
+    entries: Array<Record<string, unknown>>
+    restore: () => void
+  } {
+    const previousLevel = process.env.LOG_LEVEL
+    process.env.LOG_LEVEL = 'info'
+    const entries: Array<Record<string, unknown>> = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+      const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk as Uint8Array).toString()
+      for (const line of text.split('\n')) {
+        if (line.startsWith('{')) entries.push(JSON.parse(line) as Record<string, unknown>)
+      }
+      return true
+    }) as unknown as typeof process.stdout.write)
+    return {
+      entries,
+      restore: () => {
+        spy.mockRestore()
+        if (previousLevel === undefined) delete process.env.LOG_LEVEL
+        else process.env.LOG_LEVEL = previousLevel
+      },
+    }
+  }
+
+  // No summary at all, not an empty one: an empty summary reads as "every
+  // policy converged" and would clear a published ownership conflict.
+  it('returns no summary without applying policies when promptBridge has no agent', async () => {
+    const logs = captureProvisionerLogs()
+    try {
+      const { provisioner, applyWorkflowNetworkPolicies } = makeProvisioner(DESIRED_IMAGE)
+      const agentless = { pluginWorkloadSdk: { promptBridge: {} } } as unknown as WorkflowRecipeSpec
+
+      const result = await provisioner.ensureEagerSdkMcpHost(
+        RECIPE,
+        'recipe-uid',
+        SANDBOX_NS,
+        RECIPE,
+        agentless,
+        RUNTIME,
+        { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+      )
+
+      // Witness: the early-return branch ran, not some later failure.
+      expect(
+        logs.entries.some(
+          entry =>
+            entry.level === 'warn' &&
+            String(entry.msg).includes('promptBridge declared but no agent is resolvable')
+        )
+      ).toBe(true)
+      expect(result).toEqual({ status: 'failed' })
+      expect(applyWorkflowNetworkPolicies).toHaveBeenCalledTimes(0)
+    } finally {
+      logs.restore()
+    }
+  })
+
+  it('returns the apply summary alongside the status', async () => {
+    const { provisioner, applyWorkflowNetworkPolicies } = makeProvisioner(STALE_IMAGE)
+    const summary = {
+      conflicts: [{ policy: `${RECIPE}-mcp-host-to-gfs`, reason: 'owner-reference-mismatch' }],
+      retryPending: true,
+    }
+    applyWorkflowNetworkPolicies.mockResolvedValueOnce(summary)
+
+    const result = await provisioner.ensureEagerSdkMcpHost(
+      RECIPE,
+      'recipe-uid',
+      SANDBOX_NS,
+      RECIPE,
+      SPEC,
+      RUNTIME,
+      { mcpHostPhase: 'Running', codexVerdict: decidedVerdict }
+    )
+
+    expect(applyWorkflowNetworkPolicies).toHaveBeenCalledTimes(1)
+    expect(result).toEqual({ status: 'deploying', networkPolicies: summary })
   })
 })

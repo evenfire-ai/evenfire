@@ -1,0 +1,19 @@
+{
+  "kind": "evenfire-subscription-image-base-image-v1",
+  "reference": "node:24.22.3-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54",
+  "nodeMajor": 24,
+  "provenance": "mcp-host/Dockerfile.slim:34 pins this Node 24.22.3 slim digest in the same repository; reuse avoids inventing a new base",
+  "requiredCommands": [
+    "sfw",
+    "apt-get",
+    "git",
+    "xauth",
+    "Xvfb",
+    "dbus-daemon",
+    "gnome-keyring-daemon"
+  ],
+  "unprovedPrerequisites": [
+    "node:24.22.3-slim does not ship sfw; main must supply a reviewed base that does or approve staging the host sfw into the build context",
+    "the apt package names are proved by the build command and ldd checks against the pinned Debian suite"
+  ]
+}

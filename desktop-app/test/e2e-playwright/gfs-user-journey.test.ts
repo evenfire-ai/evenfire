@@ -75,9 +75,9 @@ async function loginControlUi(page: Page): Promise<void> {
 async function openControlGfs(page: Page): Promise<void> {
   await loginControlUi(page)
   await page.getByRole('button', { name: 'Directories', exact: true }).click()
-  await page.getByRole('link', { name: /Global File System/i }).click()
+  await page.getByRole('link', { name: /EvenDrive/i }).click()
   await expect(page).toHaveURL(/\/global-file-system(?:$|\?)/, { timeout: 15_000 })
-  await expect(page.getByRole('region', { name: 'Global File System browser' })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'EvenDrive browser' })).toBeVisible()
 }
 
 async function expectCopyButtonWritesClipboard(
@@ -365,9 +365,9 @@ test.describe('GFS Desktop user journey', () => {
           await expect(
             ownerSession.page.getByRole('region', { name: 'GFS resources shared with you' })
           ).toBeVisible()
-          await expect(ownerSession.page.getByLabel('gfs URI')).toBeVisible()
+          await expect(ownerSession.page.getByLabel('EvenDrive link')).toBeVisible()
           await expect(
-            ownerSession.page.getByText(/Automatic GFS discovery is not available/i)
+            ownerSession.page.getByText(/Automatic EvenDrive discovery is not available/i)
           ).toHaveCount(0)
         })
 
@@ -394,7 +394,7 @@ test.describe('GFS Desktop user journey', () => {
           })
           await shared.getByRole('button', { name: fixture.name, exact: true }).click()
           const browser = ownerSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser).toBeVisible({ timeout: 30_000 })
           await expect(
@@ -413,10 +413,10 @@ test.describe('GFS Desktop user journey', () => {
         })
 
         await test.step('user can still open a direct gfs:// link manually', async () => {
-          await ownerSession.page.getByLabel('gfs URI').fill(fixture.uri)
+          await ownerSession.page.getByLabel('EvenDrive link').fill(fixture.uri)
           await ownerSession.page.getByRole('button', { name: 'Open', exact: true }).click()
           const browser = ownerSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser).toContainText(fixture.childName, { timeout: 30_000 })
         })
@@ -435,7 +435,7 @@ test.describe('GFS Desktop user journey', () => {
 
         await test.step('user creates, uploads, renames, replaces, and deletes with their own GFS permissions', async () => {
           const browser = ownerSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser.getByRole('button', { name: 'New folder' })).toBeVisible()
           await expect(browser.locator('label:has-text("Upload file")')).toBeVisible()
@@ -559,7 +559,7 @@ test.describe('GFS Desktop user journey', () => {
             .toMatchObject({ deleted: true })
           await expect(browser.getByRole('heading', { name: renamedName })).toHaveCount(0)
 
-          await ownerSession.page.getByLabel('gfs URI').fill(fixture.uri)
+          await ownerSession.page.getByLabel('EvenDrive link').fill(fixture.uri)
           await ownerSession.page.getByRole('button', { name: 'Open', exact: true }).click()
           await expect(browser).toContainText(fixture.childName, { timeout: 30_000 })
         })
@@ -591,45 +591,18 @@ test.describe('GFS Desktop user journey', () => {
             })
         })
 
-        await test.step('user with the share bit creates a read share through Desktop UI', async () => {
+        await test.step('user with the share bit cannot create a share through Desktop UI', async () => {
           const shared = ownerSession.page.getByRole('region', {
             name: 'GFS resources shared with you',
           })
           await shared.getByRole('button', { name: shareChainFixture.name, exact: true }).click()
           const browser = ownerSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser).toContainText(shareChainFixture.childName, { timeout: 30_000 })
 
           const delegation = ownerSession.page.getByRole('region', { name: 'Delegate access' })
-          await expect(delegation.getByRole('button', { name: 'Create share' })).toBeVisible()
-          await expect(
-            delegation.getByRole('group', { name: 'permissions' }).getByRole('button', {
-              name: 'share',
-            })
-          ).toBeVisible()
-          await delegation.getByLabel('Subject type').selectOption('user')
-          await delegation.getByLabel('subject', { exact: true }).selectOption(delegateUserId)
-          await delegation.getByRole('button', { name: 'Create share' }).click()
-          await expect(ownerSession.page.getByText('Share created')).toBeVisible({
-            timeout: 20_000,
-          })
-
-          await expect
-            .poll(
-              () =>
-                getGfsShareSummary({
-                  resourceId: shareChainFixture.resourceId,
-                  subjectType: 'user',
-                  subjectId: delegateUserId,
-                }),
-              { timeout: 15_000, intervals: [250, 500, 1_000] }
-            )
-            .toMatchObject({
-              permissions: ['read'],
-              includeDescendants: true,
-              createdBy: `user:${ownerUserId}`,
-            })
+          await expect(delegation.getByRole('button', { name: 'Create share' })).toHaveCount(0)
         })
 
         await test.step('user delegates read access to a visible team through Desktop UI', async () => {
@@ -638,7 +611,7 @@ test.describe('GFS Desktop user journey', () => {
           })
           await shared.getByRole('button', { name: teamFixture.name, exact: true }).click()
           const browser = ownerSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser).toContainText(teamFixture.childName, { timeout: 30_000 })
 
@@ -689,7 +662,7 @@ test.describe('GFS Desktop user journey', () => {
             delegateSession.page.getByRole('heading', { name: 'Files', exact: true })
           ).toBeVisible({ timeout: 20_000 })
           await expect(
-            delegateSession.page.getByText(/Automatic GFS discovery is not available/i)
+            delegateSession.page.getByText(/Automatic EvenDrive discovery is not available/i)
           ).toHaveCount(0)
           const shared = delegateSession.page.getByRole('region', {
             name: 'GFS resources shared with you',
@@ -711,7 +684,7 @@ test.describe('GFS Desktop user journey', () => {
           })
           await shared.getByRole('button', { name: fixture.childName, exact: true }).click()
           const browser = delegateSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser).toBeVisible({ timeout: 30_000 })
           await expect(browser).toContainText(fixture.childName)
@@ -727,10 +700,10 @@ test.describe('GFS Desktop user journey', () => {
         })
 
         await test.step('second user opens an authorized share from a direct gfs:// URI', async () => {
-          await delegateSession.page.getByLabel('gfs URI').fill(fixture.childUri)
+          await delegateSession.page.getByLabel('EvenDrive link').fill(fixture.childUri)
           await delegateSession.page.getByRole('button', { name: 'Open', exact: true }).click()
           const browser = delegateSession.page.getByRole('region', {
-            name: 'Global File System browser',
+            name: 'EvenDrive browser',
           })
           await expect(browser).toContainText(fixture.childName, { timeout: 30_000 })
           const delegation = delegateSession.page.getByRole('region', { name: 'Delegate access' })
@@ -755,7 +728,7 @@ test.describe('GFS Desktop user journey', () => {
         })
 
         await test.step('second user cannot open an unrelated direct file link', async () => {
-          await delegateSession.page.getByLabel('gfs URI').fill(fileFixture.fileUri)
+          await delegateSession.page.getByLabel('EvenDrive link').fill(fileFixture.fileUri)
           await delegateSession.page.getByRole('button', { name: 'Open', exact: true }).click()
           await expect(delegateSession.page.getByText(/forbidden|denied|403/i)).toBeVisible({
             timeout: 20_000,

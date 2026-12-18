@@ -4,6 +4,7 @@ import type { ConnectorAccessSummary } from '../../components/McpServerTable.typ
 import type { ContextResource } from '../api'
 import {
   contextNamesForConnector,
+  hostOwnedContextNamesForConnector,
   mergeAccessSummaries,
   sortAccessPrincipals,
 } from '../connectorAccess'
@@ -245,5 +246,65 @@ describe('contextNamesForConnector invariants', () => {
         }
       )
     )
+  })
+})
+
+describe('hostOwnedContextNamesForConnector', () => {
+  it('excludes connector scopes that have no owning host', () => {
+    const contexts: ContextResource[] = [
+      {
+        metadata: { name: 'agent-scope' },
+        spec: { contextId: 'agent-scope', mcpServers: ['search'] },
+      },
+      {
+        metadata: { name: 'install-private' },
+        spec: { contextId: 'install-private', mcpServers: ['search'] },
+      },
+      {
+        metadata: { name: 'recipe-private' },
+        spec: { contextId: 'recipe-private', mcpServers: ['search'] },
+      },
+    ]
+    const hosts = [
+      { metadata: { name: 'agent-alpha' }, spec: { contextRef: 'agent-scope' } },
+      { metadata: { name: 'agent-with-other-connector' }, spec: { contextRef: 'other-scope' } },
+    ]
+
+    expect(hostOwnedContextNamesForConnector(contexts, hosts, 'search')).toEqual(['agent-scope'])
+  })
+
+  it('resolves a Host contextRef by Context name, not through a legacy alias', () => {
+    const contexts: ContextResource[] = [
+      {
+        metadata: { name: 'ctx-resource' },
+        spec: { contextId: 'ctx-wire', mcpServers: ['search'] },
+      },
+    ]
+    const byName = [{ metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-resource' } }]
+    const byAlias = [{ metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-wire' } }]
+
+    expect(contextNamesForConnector(contexts, 'search')).toEqual(['ctx-wire'])
+    expect(hostOwnedContextNamesForConnector(contexts, byName, 'search')).toEqual(['ctx-resource'])
+    expect(hostOwnedContextNamesForConnector(contexts, byAlias, 'search')).toEqual([])
+  })
+
+  it('owns a scope only through the Context a Host names exactly', () => {
+    // ctx-b carries ctx-a only as its alias; the agent reaches ctx-a, which lacks the connector.
+    const contexts: ContextResource[] = [
+      { metadata: { name: 'ctx-b' }, spec: { contextId: 'ctx-a', mcpServers: ['search'] } },
+      { metadata: { name: 'ctx-a' }, spec: { contextId: 'ctx-a', mcpServers: [] } },
+    ]
+    const hosts = [{ metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-a' } }]
+
+    expect(hostOwnedContextNamesForConnector(contexts, hosts, 'search')).toEqual([])
+  })
+
+  it('does not match a Host contextRef that differs only by whitespace', () => {
+    const contexts: ContextResource[] = [
+      { metadata: { name: 'ctx-a' }, spec: { contextId: 'ctx-a', mcpServers: ['search'] } },
+    ]
+    const hosts = [{ metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-a ' } }]
+
+    expect(hostOwnedContextNamesForConnector(contexts, hosts, 'search')).toEqual([])
   })
 })

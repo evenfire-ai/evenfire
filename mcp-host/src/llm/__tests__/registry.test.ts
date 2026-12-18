@@ -5,9 +5,20 @@
  * the dev auto-detection priority order (§5.4/§5.9), the prototype-pollution
  * guard in `isLlmProvider` (§1), and the factory fail-safe (§5.7).
  */
-import { describe, expect, it } from 'vitest'
-import { createLLMProvider } from '../index'
-import { ALL_PROVIDERS, descriptorFor, isLlmProvider } from '../registryCore'
+import { describe, expect, it, vi } from 'vitest'
+import { LIMITS as GROK_LIMITS } from '@clerum/grok-provider-attempt-contract'
+import { LIMITS as CODEX_LIMITS } from '@clerum/llm-provider-attempt-contract'
+import { logger } from '../../logger'
+import { apiKeysFromEnv, createLLMProvider } from '../index'
+import { makeProvider } from '../registry'
+import {
+  ALL_PROVIDERS,
+  SUBSCRIPTION_DEFAULT_CONTEXT_WINDOW_TOKENS,
+  descriptorFor,
+  isLlmProvider,
+  primarySlot,
+  resolveContextWindow,
+} from '../registryCore'
 
 describe('provider registry — auto-detection order (§5.9)', () => {
   it('preserves the dev priority prefix openai > claude > zai > bailian > vertex > bedrock', () => {
@@ -27,8 +38,13 @@ describe('provider registry — auto-detection order (§5.9)', () => {
     ])
   })
 
-  it('registers all 22 canonical providers and every R6 addition', () => {
-    expect(ALL_PROVIDERS).toHaveLength(22)
+  it('registers all 22 static providers plus the Codex and Grok brokers', () => {
+    expect(
+      ALL_PROVIDERS.filter(p => descriptorFor(p).authMode === 'static-credentials')
+    ).toHaveLength(22)
+    expect(ALL_PROVIDERS).toContain('codex-subscription')
+    expect(ALL_PROVIDERS).toContain('grok-subscription')
+    expect(ALL_PROVIDERS).toHaveLength(24)
     for (const p of [
       'openrouter',
       'gemini',
@@ -69,8 +85,8 @@ describe('provider registry — auto-detection order (§5.9)', () => {
 
 describe('descriptor id === key invariant', () => {
   it('every descriptor reports its own key as id', () => {
-    // CoreProviderDescriptor.id is typed `string` and OpenAICompatibleProvider
-    // returns `cfg.id as LlmProvider`, so a typo (key `bailian`, id `'balian'`)
+    // CoreProviderDescriptor.id is typed `string` and `compatibleProfile`
+    // reports `cfg.id as LlmProvider`, so a typo (key `bailian`, id `'balian'`)
     // would compile and report the wrong provider. Lock id === key here.
     for (const p of ALL_PROVIDERS) {
       expect(descriptorFor(p).id).toBe(p)
@@ -118,6 +134,24 @@ describe('createLLMProvider — fail-safe (§5.7)', () => {
     expect(result).toBeNull()
   })
 
+  it('logs unknown providers without a format string or raw newlines', () => {
+    const spy = vi.spyOn(logger, 'error').mockImplementation(() => {})
+    createLLMProvider(
+      { openai: { 'openai-api-key': 'sk-test' } },
+      {
+        provider: 'mystery\n[injected]' as 'openai',
+        name: 'whatever',
+      }
+    )
+    expect(spy).toHaveBeenCalledExactlyOnceWith({}, 'Unknown LLM provider')
+    const logged = JSON.stringify(spy.mock.calls)
+    spy.mockRestore()
+    expect(logged).toContain('Unknown LLM provider')
+    expect(logged).not.toContain('mystery')
+    expect(logged).not.toContain('%s')
+    expect(logged).not.toMatch(/mystery\n/)
+  })
+
   it('returns null when the matching key is missing', () => {
     const result = createLLMProvider(
       { claude: { 'claude-api-key': 'sk-claude' } },
@@ -152,10 +186,11 @@ describe('createLLMProvider — fail-safe (§5.7)', () => {
     expect(result?.getProviderType()).toBe('openai')
   })
 
-  // Covers the OpenAI-compatible factory arm end-to-end: the registry's
-  // descriptor.baseURL lookup + OpenAICompatibleProvider construction. The
-  // provider-specific tests build OpenAICompatibleProvider directly, so this is
-  // the only path exercising makeProvider's OpenAI-compatible (baseURL) branch.
+  // Covers the OpenAI-compatible factory arm through createLLMProvider: the
+  // registry's descriptor.baseURL lookup + OpenAIProvider composed with
+  // `compatibleProfile`. The provider-specific tests build the legacy
+  // OpenAICompatibleProvider alias directly; the wire-family tests
+  // (openaiFamily/__tests__/familyHarness.ts) also reach this branch via makeProvider.
   it('constructs an OpenAI-compatible provider (zai) through the registry', () => {
     const result = createLLMProvider(
       { zai: { 'zai-api-key': 'sk-zai' } },
@@ -185,5 +220,87 @@ describe('createLLMProvider — fail-safe (§5.7)', () => {
     }
     expect(internals.defaultModel).toBe(desc.defaultModel)
     expect(internals.client.baseURL).toBe(desc.baseURL)
+  })
+})
+
+describe('codex-subscription zero-slot broker', () => {
+  it('exposes oauth-broker/dynamic metadata with no slots or defaultModel', () => {
+    expect(descriptorFor('codex-subscription')).toMatchObject({
+      authMode: 'oauth-broker',
+      modelCatalogMode: 'dynamic',
+      credentialSlots: [],
+      nonSecretEnv: [],
+    })
+    expect(descriptorFor('codex-subscription').credentialSlots).toEqual([])
+    expect(descriptorFor('codex-subscription').defaultModel).toBeUndefined()
+  })
+
+  it('rejects the static credential helper for a broker', () => {
+    expect(() => primarySlot(descriptorFor('codex-subscription'))).toThrow(
+      /static credential helper/
+    )
+  })
+
+  it('does not autodetect Codex from env API keys', () => {
+    const keys = apiKeysFromEnv({
+      OPENAI_API_KEY: 'sk-test',
+      CODEX_SUBSCRIPTION_API_KEY: 'should-not-count',
+    })
+    expect(keys.openai).toBeDefined()
+    expect(keys['codex-subscription']).toBeUndefined()
+  })
+
+  it('fails closed when constructing Codex without runtime dependencies', () => {
+    process.env.MCP_HOST_CODEX_SUBSCRIPTION_ENABLED = 'true'
+    expect(() => makeProvider('codex-subscription', {})).toThrow(
+      /requires an explicit model and runtime authorizer/
+    )
+    const provider = createLLMProvider({}, { provider: 'codex-subscription', name: 'gpt-5.1' })
+    expect(provider?.getProviderType()).toBe('codex-subscription')
+    delete process.env.MCP_HOST_CODEX_SUBSCRIPTION_ENABLED
+  })
+})
+
+describe('provider registry — contract message bound (#731)', () => {
+  it('T-R2-3b subscription providers carry their attempt contract maxMessages', () => {
+    // Read from the contracts, never written as a literal: origin/main still ships
+    // 128 where dev ships 1024, and a literal would drift from whichever it copied.
+    expect(descriptorFor('codex-subscription').maxMessages).toBe(CODEX_LIMITS.maxMessages)
+    expect(descriptorFor('grok-subscription').maxMessages).toBe(GROK_LIMITS.maxMessages)
+    // A provider without an attempt contract carries no message bound.
+    expect(descriptorFor('openai').maxMessages).toBeUndefined()
+  })
+})
+
+describe('provider registry — context window (#731 R3-4)', () => {
+  it('T-R3-4d subscription providers default to a 256k window when their catalog names none', () => {
+    expect(SUBSCRIPTION_DEFAULT_CONTEXT_WINDOW_TOKENS).toBe(256_000)
+    expect(descriptorFor('codex-subscription').defaultContextWindowTokens).toBe(256_000)
+    expect(descriptorFor('grok-subscription').defaultContextWindowTokens).toBe(256_000)
+    // Other providers keep CLERUM_CONTEXT_MAX_TOKENS.
+    expect(descriptorFor('openai').defaultContextWindowTokens).toBeUndefined()
+  })
+
+  it('T-R3-4d resolves the catalog window first, then the subscription default, then the env value', () => {
+    expect(resolveContextWindow('codex-subscription', 272_000, 100_000)).toEqual({
+      contextWindowTokens: 272_000,
+      source: 'catalog',
+    })
+    expect(resolveContextWindow('grok-subscription', undefined, 100_000)).toEqual({
+      contextWindowTokens: 256_000,
+      source: 'default',
+    })
+    expect(resolveContextWindow('openai', 400_000, 100_000)).toEqual({
+      contextWindowTokens: 400_000,
+      source: 'catalog',
+    })
+    expect(resolveContextWindow('openai', undefined, 100_000)).toEqual({
+      contextWindowTokens: 100_000,
+      source: 'env',
+    })
+    expect(resolveContextWindow('unregistered', undefined, 100_000)).toEqual({
+      contextWindowTokens: 100_000,
+      source: 'env',
+    })
   })
 })

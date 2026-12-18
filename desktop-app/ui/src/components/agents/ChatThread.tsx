@@ -1,28 +1,29 @@
 import {
   Fragment,
   type ReactElement,
+  type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
+import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
+import { useChatLinkActivation } from '@contexts/ChatLinkActivationContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useChatThreadStateContext } from '@contexts/ChatThreadStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
+import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
 import { Button, IconButton, MenuItem } from '@components/Common'
-import { ConfirmDialog } from '@components/ConfirmDialog'
+import { GfsFileIcon } from '@components/GfsFileIcon'
+import { GfsImagePreview } from '@components/GfsImagePreview'
 import { MessageArtifactActions } from '@components/MessageArtifactActions'
 import { SecureHtmlPreview } from '@components/SecureHtmlPreview'
-import {
-  IconAttachFile,
-  IconConnectors,
-  IconContexts,
-  IconWorkflows,
-} from '@components/SidebarNav/icons'
+import { IconConnectors, IconContexts, IconWorkflows } from '@components/SidebarNav/icons'
 import { WorkflowRunArtifactActions } from '@components/WorkflowRunArtifactActions'
 import {
   AGENT_ERROR_CODE_LABELS,
@@ -30,21 +31,33 @@ import {
   SESSION_PREVIEW_LIMIT,
 } from '@constants/agents'
 import { HTML_PREVIEW_INLINE_MAX_BYTES } from '@constants/htmlPreview'
-import type { ChatMessageAttachment } from '../../../../src/types'
+import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
+import { useInlineRename } from '@hooks/useInlineRename'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
+import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
+import { ArtifactPresentationOwner } from '../../lib/artifactPresentation'
+import { extractArtifactNames } from '../../lib/artifacts'
+import { estimateBase64DecodedLength } from '../../lib/base64Size'
+import { byUpdatedDesc } from '../../lib/catalogMerge'
+import { ChatBodyFailureOwner } from '../../lib/chatBodyFailure'
 import { chatMessageDomId } from '../../lib/chatLocalSearch'
 import {
   getChatMessageAttachmentTypeLabel,
   parseChatMessageDisplay,
 } from '../../lib/chatMessageAttachments'
+import { getComposerDraft, setComposerDraft } from '../../lib/composerDraftStore'
+import { buildComposerResendDraft, findNearestPrecedingUserMessage } from '../../lib/composerResend'
 import {
   extractHtmlVisualization,
   formatChatTimestamp,
   formatRelativeTime,
   looksLikeJson,
 } from '../../lib/format'
+import { presentationLifetimeFor } from '../../lib/presentationLifetime'
 import { resolveTaskActionState } from '../../pages/AgentsPage.helpers'
 import type { AgentChatMessage, ProgressStep, TaskProgress } from '../../uiTypes'
 import { ProgressStepper } from '../ProgressStepper'
+import { ChatMarkdownBoundary } from './ChatMarkdownBoundary'
 import { ChatMarkdownContent } from './ChatMarkdownContent'
 import { ChatStateBadge } from './ChatStateBadge'
 import { InFlightAssistantPlaceholder } from './InFlightAssistantPlaceholder'
@@ -54,6 +67,7 @@ import { NudgeArea } from './NudgeArea'
 type ChatThreadProps = {
   showAgentLabel?: boolean
   onScrollPositionChange?: (isScrolledAwayFromBottom: boolean) => void
+  agentContextByName?: AccessCatalog['agentContextByName']
 }
 type RenderableChatMessage = AgentChatMessage & {
   messageKey: string
@@ -134,12 +148,13 @@ function extractWorkflowArtifactScopeFromProgress(
   }
 }
 
-function getChatMessageAttachmentIcon(type: ChatMessageAttachment['type']) {
-  if (type === 'plugin') return <IconWorkflows />
-  if (type === 'connector') return <IconConnectors />
-  if (type === 'agent_file') return <IconContexts />
-  if (type === 'global_file') return <IconAttachFile />
-  return <IconAttachFile />
+function getChatMessageAttachmentIcon(attachment: ChatMessageAttachment) {
+  if (attachment.type === 'plugin') return <IconWorkflows />
+  if (attachment.type === 'connector') return <IconConnectors />
+  if (attachment.type === 'agent_file' || attachment.type === 'global_folder') {
+    return <IconContexts />
+  }
+  return <GfsFileIcon name={attachment.filename || attachment.label} />
 }
 
 function canDownloadResponseFileAttachment(attachment: ChatMessageAttachment): boolean {
@@ -148,6 +163,22 @@ function canDownloadResponseFileAttachment(attachment: ChatMessageAttachment): b
     attachment.encoding === 'base64' &&
     typeof attachment.dataBase64 === 'string' &&
     attachment.dataBase64.length > 0
+  )
+}
+
+/**
+ * BUG-176: a user-attached image whose bytes ride on the attachment
+ * (inline base64, same contract as response_file) can reopen the shared
+ * `GfsImagePreview` modal from the sent-message chip. Parsed legacy
+ * `[Attached images]` chips carry labels only and stay inert.
+ */
+function canPreviewUploadedFileAttachment(attachment: ChatMessageAttachment): boolean {
+  return (
+    attachment.type === 'uploaded_file' &&
+    attachment.encoding === 'base64' &&
+    typeof attachment.dataBase64 === 'string' &&
+    attachment.dataBase64.length > 0 &&
+    (attachment.mimeType ?? '').startsWith('image/')
   )
 }
 
@@ -172,7 +203,13 @@ function downloadResponseFileAttachment(attachment: ChatMessageAttachment): void
 }
 
 function MessageAttachmentList({ attachments }: { attachments: ChatMessageAttachment[] }) {
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null)
   if (!attachments.length) return null
+  const previewAttachment =
+    attachments.find(
+      attachment =>
+        attachment.id === previewAttachmentId && canPreviewUploadedFileAttachment(attachment)
+    ) ?? null
   return (
     <span className="message-attachments-list" aria-label="Message attachments">
       {attachments.map(attachment => {
@@ -181,22 +218,39 @@ function MessageAttachmentList({ attachments }: { attachments: ChatMessageAttach
           attachment.type === 'uploaded_file' ? 'uploaded-image' : attachment.type
         const downloadable = canDownloadResponseFileAttachment(attachment)
         const isResponseFile = attachment.type === 'response_file'
+        const previewable = canPreviewUploadedFileAttachment(attachment)
+        const chipBody = (
+          <>
+            <span
+              className={`composer-reference-icon message-attachment-icon composer-reference-icon--${iconTypeClass}`}
+              aria-hidden="true"
+            >
+              {getChatMessageAttachmentIcon(attachment)}
+            </span>
+            {isResponseFile ? (
+              <span className="message-attachment-type-label">Generated file</span>
+            ) : null}
+            <span className="message-attachment-label">{attachment.label}</span>
+          </>
+        )
         return (
           <span
             key={attachment.id}
             className={`message-attachment-chip${isResponseFile ? ' message-attachment-chip--response-file' : ''}`}
             title={typeLabel}
           >
-            <span
-              className={`composer-reference-icon message-attachment-icon composer-reference-icon--${iconTypeClass}`}
-              aria-hidden="true"
-            >
-              {getChatMessageAttachmentIcon(attachment.type)}
-            </span>
-            {isResponseFile ? (
-              <span className="message-attachment-type-label">Generated file</span>
-            ) : null}
-            <span className="message-attachment-label">{attachment.label}</span>
+            {previewable ? (
+              <button
+                type="button"
+                className="message-attachment-preview-trigger"
+                onClick={() => setPreviewAttachmentId(attachment.id)}
+                title={typeLabel}
+              >
+                {chipBody}
+              </button>
+            ) : (
+              chipBody
+            )}
             {downloadable ? (
               <Button
                 className="message-attachment-download-button"
@@ -211,13 +265,53 @@ function MessageAttachmentList({ attachments }: { attachments: ChatMessageAttach
           </span>
         )
       })}
+      {previewAttachment ? (
+        <GfsImagePreview
+          byteLength={
+            previewAttachment.sizeBytes ??
+            // Base64 length overstates the decoded size by ~33%; the accurate
+            // 3/4 estimate keeps the 10 MB early-skip from refusing previews
+            // that are actually under the limit (PR #859 review).
+            estimateBase64DecodedLength(previewAttachment.dataBase64 ?? '')
+          }
+          fileName={previewAttachment.filename || previewAttachment.label}
+          dataBase64={previewAttachment.dataBase64}
+          mimeType={previewAttachment.mimeType || 'image/png'}
+          onClose={() => setPreviewAttachmentId(null)}
+        />
+      ) : null}
     </span>
   )
 }
 
-export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: ChatThreadProps) {
-  const { selectedAgent, handleSelectChatAgent: onStartNewChat } = useNavigationContext()
-  const { decideApproval } = useNotificationsContext()
+export function ChatThread({
+  showAgentLabel = false,
+  onScrollPositionChange,
+  agentContextByName,
+}: ChatThreadProps) {
+  const { selectedAgent, openSessionsSection } = useNavigationContext()
+  const { decideApproval, pushToast } = useNotificationsContext()
+  const activateChatLink = useChatLinkActivation()
+  const handleAssistantMarkdownClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      // React already retargets a click on a Text node to its parent element.
+      const anchor = (event.target as Element).closest('a')
+      if (!anchor || !event.currentTarget.contains(anchor)) return
+      // Any default navigation of the main document reloads the app and drops every tab.
+      event.preventDefault()
+      // The second click of a double click would open the external target again.
+      // Keyboard activation (Enter) dispatches a click with detail 0.
+      if (event.detail > 1) return
+      void activateChatLink(anchor.getAttribute('href') ?? '')
+    },
+    [activateChatLink]
+  )
+  const {
+    composerImageAttachments,
+    composerReferenceAttachments,
+    requestComposerFocus,
+    workspaceChatTabId,
+  } = useChatComposerStateContext()
   const {
     activeMessages,
     groupedMessages,
@@ -231,37 +325,158 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
     localSearchQuery,
     localSearchCurrentMatch,
     semanticModelsByMessageId,
+    semanticFailuresByMessageId,
+    canShowSemanticFailure,
+    artifactPresentationScope,
+    artifactPresentationRevision,
+    getHostAuthorityEpoch,
+    isArtifactPresentationScopeCurrent,
+    chatPresentationRevision,
+    isChatPresentationCurrent,
   } = useChatThreadStateContext()
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading = false,
     chatListHasMoreRemoteSessions = false,
-    loadMoreChatSessions,
     sessionStateByChatId,
+    sessionUnion,
   } = useChatListContext()
+  // One title per chat across surfaces: the session union's, which is `all`'s
+  // when both lists hold the chat.
+  const unionTitles = useMemo(
+    () =>
+      new Map(sessionUnion.map(row => [sessionPresentationKey(row.agentRef, row.id), row.title])),
+    [sessionUnion]
+  )
   const {
     chatEndRef,
     handleSelectChat: onSelectChat,
     handleRenameChat: onRenameChat,
-    handleDeleteChat: onDeleteChat,
+    handleAddComposerImageAttachments: onAddComposerImageAttachments,
+    handleAddComposerReferenceAttachments: onAddComposerReferenceAttachments,
   } = useAgentChatActionsContext()
   const { cancelTask: onCancelTask } = useMcpRuntimeContext()
 
-  const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
-  const [showAllSessions, setShowAllSessions] = useState(false)
-  const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
-  const [sessionRenameValue, setSessionRenameValue] = useState('')
-  const [pendingDeleteSession, setPendingDeleteSession] = useState<{
-    id: string
-    title: string
+  const presentationLifetime = presentationLifetimeFor(document)
+  const presentationIdentity = useSyncExternalStore(
+    presentationLifetime.subscribe,
+    presentationLifetime.current,
+    presentationLifetime.current
+  )
+  const hostEpoch =
+    selectedAgent && getHostAuthorityEpoch ? getHostAuthorityEpoch(selectedAgent) : null
+  const artifactOwner = useMemo(
+    () =>
+      new ArtifactPresentationOwner(() =>
+        Boolean(
+          presentationIdentity &&
+          presentationLifetime.current() === presentationIdentity &&
+          (!isChatPresentationCurrent ||
+            (chatPresentationRevision !== undefined &&
+              isChatPresentationCurrent(activeChatId, selectedAgent, chatPresentationRevision))) &&
+          (!isArtifactPresentationScopeCurrent ||
+            (artifactPresentationScope !== undefined &&
+              selectedAgent &&
+              artifactPresentationRevision !== undefined &&
+              hostEpoch !== null &&
+              isArtifactPresentationScopeCurrent(
+                artifactPresentationScope,
+                artifactPresentationRevision,
+                selectedAgent,
+                hostEpoch
+              )))
+        )
+      ),
+    [
+      activeChatId,
+      selectedAgent,
+      presentationIdentity,
+      presentationLifetime,
+      artifactPresentationScope,
+      artifactPresentationRevision,
+      hostEpoch,
+      isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+    ]
+  )
+  const chatBodyOwner = useMemo(
+    () => new ChatBodyFailureOwner(() => artifactOwner.isLive()),
+    [artifactOwner]
+  )
+  const artifactOwners = useRef(new Map<ArtifactPresentationOwner, number>())
+  useEffect(() => {
+    const owners = artifactOwners.current
+    owners.set(artifactOwner, (owners.get(artifactOwner) ?? 0) + 1)
+    return () => {
+      owners.set(artifactOwner, (owners.get(artifactOwner) ?? 1) - 1)
+      // StrictMode immediately remounts effects; retire only an owner that stayed detached.
+      queueMicrotask(() => {
+        if (owners.get(artifactOwner) === 0) {
+          owners.delete(artifactOwner)
+          const errors: unknown[] = []
+          try {
+            artifactOwner.dispose()
+          } catch (error) {
+            errors.push(error)
+          }
+          try {
+            chatBodyOwner.dispose()
+          } catch (error) {
+            errors.push(error)
+          }
+          if (errors.length === 1) throw errors[0]
+          if (errors.length > 1)
+            throw new AggregateError(errors, 'chat presentation cleanup failed')
+        }
+      })
+    }
+  }, [artifactOwner, chatBodyOwner])
+  const artifactMessages = useRef<{
+    owner: ArtifactPresentationOwner
+    ids: Set<string>
+    markdownIds: Set<string>
   } | null>(null)
+  useEffect(() => {
+    if (chatMessagesLoading) return
+    const ids = new Set(activeMessages.map(message => message.id))
+    const markdownIds = new Set(
+      activeMessages
+        .filter(
+          message =>
+            message.role === 'assistant' && !message.isError && !looksLikeJson(message.content)
+        )
+        .map(message => message.id)
+    )
+    const previous = artifactMessages.current
+    if (previous?.owner === artifactOwner) {
+      for (const id of previous.ids)
+        if (!ids.has(id)) {
+          artifactOwner.retireMessage(id)
+          chatBodyOwner.retireMessage(id)
+        }
+      for (const id of previous.markdownIds)
+        if (ids.has(id) && !markdownIds.has(id)) chatBodyOwner.retireMessage(id)
+    }
+    if (selectedAgent)
+      for (const message of activeMessages)
+        artifactOwner.retainNames(message.id, selectedAgent, extractArtifactNames(message.content))
+    artifactMessages.current = { owner: artifactOwner, ids, markdownIds }
+  }, [activeMessages, artifactOwner, chatBodyOwner, chatMessagesLoading, selectedAgent])
+
+  const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
+  const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
+  const sessionOptionsTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const deleteConfirmation = useConfirmedChatDelete()
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const renameChatIdRef = useRef<string | null>(null)
+  const rename = useInlineRename({
+    returnFocusToRef: renameTriggerRef,
+    onRename: (chatId, nextTitle) => onRenameChat(chatId, nextTitle),
+    onRejected: () => pushToast('Could not rename the session.', 'error'),
+  })
   const dedicatedSessionsRef = useRef<HTMLDivElement | null>(null)
-  const sessionRenameInputRef = useRef<HTMLInputElement | null>(null)
   const chatThreadRef = useRef<HTMLDivElement | null>(null)
-  const sessionRenameClosedRef = useRef(false)
-  const chatListRef = useRef(chatList)
   const copyResetTimeoutRef = useRef<number | null>(null)
 
   const groupedWithKeys = useMemo(
@@ -294,20 +509,16 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
 
   const sortedChats = useMemo(
     () =>
-      [...chatList].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      ),
+      // A row with no known activity has an empty `updatedAt`; `byUpdatedDesc`
+      // sorts it last instead of comparing NaN.
+      [...chatList].sort(byUpdatedDesc),
     [chatList]
   )
   const hasMoreSessions =
     sortedChats.length > SESSION_PREVIEW_LIMIT || chatListHasMoreRemoteSessions
-  const visibleChats = showAllSessions ? sortedChats : sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
+  const visibleChats = sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
 
   const isDedicatedAgentView = !activeChatId
-
-  useEffect(() => {
-    chatListRef.current = chatList
-  }, [chatList])
 
   useEffect(() => {
     const chatThread = chatThreadRef.current
@@ -328,13 +539,6 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
   }, [activeChatId, chatMessagesLoading, groupedWithKeys, onScrollPositionChange])
 
   useEffect(() => {
-    if (renamingSessionId && sessionRenameInputRef.current) {
-      sessionRenameInputRef.current.focus()
-      sessionRenameInputRef.current.select()
-    }
-  }, [renamingSessionId])
-
-  useEffect(() => {
     return () => {
       if (copyResetTimeoutRef.current != null) {
         window.clearTimeout(copyResetTimeoutRef.current)
@@ -343,27 +547,11 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
   }, [])
 
   useEffect(() => {
-    if (
-      chatList.length <= SESSION_PREVIEW_LIMIT &&
-      !chatListHasMoreRemoteSessions &&
-      showAllSessions
-    ) {
-      setShowAllSessions(false)
-    }
     if (sessionMenuChatId && !chatList.some(chat => chat.id === sessionMenuChatId)) {
       setSessionMenuChatId(null)
     }
-    if (renamingSessionId && !chatList.some(chat => chat.id === renamingSessionId)) {
-      setRenamingSessionId(null)
-      setSessionRenameValue('')
-    }
-  }, [
-    chatList,
-    chatListHasMoreRemoteSessions,
-    renamingSessionId,
-    sessionMenuChatId,
-    showAllSessions,
-  ])
+    if (rename.editingKey && !chatList.some(chat => chat.id === rename.editingKey)) rename.cancel()
+  }, [chatList, rename.cancel, rename.editingKey, sessionMenuChatId])
 
   useEffect(() => {
     if (!sessionMenuChatId) return
@@ -385,42 +573,31 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
     }
   }, [sessionMenuChatId])
 
-  const startSessionRename = useCallback((chatId: string, currentTitle: string) => {
-    sessionRenameClosedRef.current = false
-    setRenamingSessionId(chatId)
-    setSessionRenameValue(currentTitle)
-    setSessionMenuChatId(null)
-  }, [])
+  const startSessionRename = useCallback(
+    (chatId: string, currentTitle: string) => {
+      setSessionMenuChatId(null)
+      renameChatIdRef.current = chatId
+      rename.start(chatId, currentTitle)
+    },
+    [rename.start]
+  )
 
-  const cancelSessionRename = useCallback(() => {
-    sessionRenameClosedRef.current = true
-    setRenamingSessionId(null)
-    setSessionRenameValue('')
-  }, [])
-
-  const commitSessionRename = useCallback(() => {
-    if (sessionRenameClosedRef.current) return
-    if (!renamingSessionId) return
-    sessionRenameClosedRef.current = true
-    const nextTitle = sessionRenameValue.trim()
-    const currentTitle =
-      chatListRef.current.find(chat => chat.id === renamingSessionId)?.title || ''
-    if (nextTitle && nextTitle !== currentTitle) {
-      void onRenameChat(renamingSessionId, nextTitle)
-    }
-    cancelSessionRename()
-  }, [cancelSessionRename, onRenameChat, renamingSessionId, sessionRenameValue])
-
-  const deleteSession = useCallback((chatId: string, chatTitle: string) => {
-    setSessionMenuChatId(null)
-    setPendingDeleteSession({ id: chatId, title: chatTitle })
-  }, [])
-
-  const confirmDeleteSession = useCallback(() => {
-    if (!pendingDeleteSession) return
-    void onDeleteChat(pendingDeleteSession.id)
-    setPendingDeleteSession(null)
-  }, [onDeleteChat, pendingDeleteSession])
+  const deleteSession = useCallback(
+    (chatId: string, chatTitle: string) => {
+      setSessionMenuChatId(null)
+      if (!selectedAgent) return
+      void deleteConfirmation.request({
+        agentRef: selectedAgent,
+        chatId,
+        title: chatTitle,
+        returnFocusTo: sessionOptionsTriggerRef.current,
+        fallbackFocusWithin:
+          chatThreadRef.current?.closest<HTMLElement>('.agent-workspace-shell') ??
+          chatThreadRef.current?.parentElement,
+      })
+    },
+    [deleteConfirmation.request, selectedAgent]
+  )
 
   const handleCopyMessage = useCallback(async (messageKey: string, content: string) => {
     try {
@@ -437,6 +614,72 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
       setCopiedMessageKey(null)
     }
   }, [])
+
+  // TASK-42: resend repopulates the composer from the ORIGINAL prompt — text in
+  // the per-chat draft store, uploaded files re-attached (bytes ride the chip),
+  // plugin/connector/file indicators re-applied as composer references. The
+  // source is always a user message: resending a reply re-issues the prompt that
+  // produced it (see `findNearestPrecedingUserMessage`).
+  //
+  // Replace-vs-append contract (PR #859 review): like the failed-send recovery
+  // path (`handleRecoverFailedAgentSend`), resend REFUSES to touch a dirty
+  // composer instead of silently merging into a half-written draft — text is
+  // replaced and attachments are appended by the store handlers, so merging
+  // would strand the user's earlier chips under the resent ones. Once the
+  // composer is clean, the resend is a full repopulate.
+  const handleResendMessage = useCallback(
+    (source: Pick<RenderableChatMessage, 'content' | 'attachments'>) => {
+      if (!activeChatId) return
+      if (
+        getComposerDraft(activeChatId, selectedAgent ?? undefined, workspaceChatTabId) ||
+        composerImageAttachments.length ||
+        composerReferenceAttachments.length
+      ) {
+        pushToast('Keep or clear the current draft before resending this message.', 'error')
+        return
+      }
+      const draft = buildComposerResendDraft(source)
+      if (
+        !setComposerDraft(
+          activeChatId,
+          draft.content,
+          selectedAgent ?? undefined,
+          workspaceChatTabId
+        )
+      ) {
+        pushToast(
+          'This composer no longer owns the draft. Select its chat tab and try again.',
+          'error'
+        )
+        return
+      }
+      if (draft.imageAttachments.length) {
+        onAddComposerImageAttachments(draft.imageAttachments)
+      }
+      if (draft.referenceAttachments.length) {
+        onAddComposerReferenceAttachments(draft.referenceAttachments)
+      }
+      if (draft.unrestorable.length) {
+        const count = draft.unrestorable.length
+        pushToast(
+          `${count} ${count === 1 ? 'attachment' : 'attachments'} from the original message couldn't be restored.`,
+          'warn'
+        )
+      }
+      requestComposerFocus()
+    },
+    [
+      activeChatId,
+      selectedAgent,
+      composerImageAttachments,
+      composerReferenceAttachments,
+      workspaceChatTabId,
+      onAddComposerImageAttachments,
+      onAddComposerReferenceAttachments,
+      pushToast,
+      requestComposerFocus,
+    ]
+  )
 
   const renderProgressStepper = useCallback(
     (message: RenderableChatMessage, filterStatus?: 'completed' | 'non-completed') => {
@@ -462,7 +705,7 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
               ? () => {
                   // Surface (c), §4.7.4: the in-chat gate funnels through the
                   // central decider (optimistic FSM dispatch + RPC + resolve/toast).
-                  void decideApproval({
+                  return decideApproval({
                     agentRef: selectedAgent,
                     chatId: activeChatId,
                     taskId: taskId!,
@@ -473,10 +716,47 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                 }
               : undefined
           }
+          onAlwaysApprove={
+            // The host may refuse to allowlist this call (`alwaysApproveAllowed: false`).
+            // A shell card replaces Always with the shell actions below.
+            canAct &&
+            si &&
+            !si.shellCard &&
+            si.alwaysApproveAllowed !== false &&
+            selectedAgent &&
+            activeChatId
+              ? () => {
+                  return decideApproval({
+                    agentRef: selectedAgent,
+                    chatId: activeChatId,
+                    taskId: taskId!,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    alwaysApprove: true,
+                    source: 'in_chat',
+                  })
+                }
+              : undefined
+          }
+          onShellAction={
+            canAct && si?.shellCard && selectedAgent && activeChatId
+              ? action => {
+                  return decideApproval({
+                    agentRef: selectedAgent,
+                    chatId: activeChatId,
+                    taskId: taskId!,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    shellAction: action,
+                    source: 'in_chat',
+                  })
+                }
+              : undefined
+          }
           onDeny={
             canAct && si && selectedAgent && activeChatId
               ? () => {
-                  void decideApproval({
+                  return decideApproval({
                     agentRef: selectedAgent,
                     chatId: activeChatId,
                     taskId: taskId!,
@@ -488,12 +768,42 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
               : undefined
           }
           onCancel={canCancel ? () => onCancelTask!(taskId!) : undefined}
+          onConnect={
+            // U5: a connect_required suspension opens the provider OAuth flow,
+            // host-bound to this conversation's agent (hostRef ≡ selectedAgent).
+            // The deep-link completion resumes the task via the same approval RPC.
+            si?.reason === 'connect_required' && si.mcpServerName && selectedAgent
+              ? () => {
+                  // R4-L1: a failed mint (403 membership, rpc-proxy down) must not
+                  // escape as an unhandled rejection. The ProgressStepper's 5s timer
+                  // re-enables the Connect button so the user can retry; log the
+                  // failure so it is observable. (Follow-up: a user-facing error
+                  // indicator on the button — needs pushToast wiring / an
+                  // onConnect→Promise contract in ProgressStepper.)
+                  // The McpServer names no Context, so a context-scoped grant is
+                  // authorized against the Context of the Host being chatted with.
+                  window.clerum.rpc
+                    .connectMcpServer(
+                      si.mcpServerName!,
+                      selectedAgent,
+                      agentContextByName?.[selectedAgent] ?? undefined
+                    )
+                    .catch(err => {
+                      console.error('[connect] connectMcpServer failed', {
+                        mcpServerName: si.mcpServerName,
+                        error: err instanceof Error ? err.message : String(err),
+                      })
+                    })
+                }
+              : undefined
+          }
         />
       )
     },
     [
       activityByMessageId,
       activeChatId,
+      agentContextByName,
       decideApproval,
       onCancelTask,
       progressByMessageId,
@@ -571,7 +881,8 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                         message.role === 'user' ? parseChatMessageDisplay(message.content) : null
                       const displayContent = parsedUserMessage?.content ?? message.content
                       const semanticModel = semanticModelsByMessageId.get(message.id)
-                      if (!semanticModel) return null
+                      const semanticFailure = semanticFailuresByMessageId?.get(message.id)
+                      if (!semanticModel && semanticFailure?.source !== message.content) return null
                       const activeSearchOccurrence =
                         localSearchCurrentMatch?.messageId === message.id
                           ? localSearchCurrentMatch.occurrence
@@ -597,6 +908,13 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                         /\b[a-zA-Z0-9][a-zA-Z0-9._-]*\.html?\b/i.test(displayContent)
                       const showMetaRow = message.role === 'assistant' || message.role === 'user'
                       const copyContent = message.role === 'user' ? displayContent : message.content
+                      // Only error bubbles offer retry. An assistant error
+                      // restores the user prompt that produced it.
+                      const resendSource = message.isError
+                        ? message.role === 'user'
+                          ? message
+                          : findNearestPrecedingUserMessage(groupedWithKeys, groupIndex)
+                        : null
                       const metaRowRoleClass =
                         message.role === 'user'
                           ? 'chat-message-meta-row--user'
@@ -621,7 +939,13 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                           key={message.messageKey}
                           id={chatMessageDomId(message.id)}
                           data-chat-message-id={message.id}
-                          data-testid={message.role === 'assistant' ? 'agent-response' : undefined}
+                          data-testid={
+                            message.role === 'assistant'
+                              ? 'agent-response'
+                              : message.role === 'user'
+                                ? 'user-message'
+                                : undefined
+                          }
                           className={`chat-bubble ${message.role}${message.isError ? ' chat-bubble--error' : ''}${
                             htmlPreview || hasHtmlArtifactMention ? ' chat-bubble--wide' : ''
                           }`}
@@ -639,7 +963,7 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                                 <div className="error-bubble-message">
                                   {localSearchQuery ? (
                                     <ChatMarkdownContent
-                                      model={semanticModel}
+                                      model={semanticModel!}
                                       query={localSearchQuery}
                                       activeOccurrence={activeSearchOccurrence}
                                     />
@@ -668,22 +992,50 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                               {isJson ? (
                                 <pre className="message-block json-content">
                                   <ChatMarkdownContent
-                                    model={semanticModel}
+                                    model={semanticModel!}
                                     query={localSearchQuery}
                                     activeOccurrence={activeSearchOccurrence}
                                   />
                                 </pre>
                               ) : message.role === 'assistant' ? (
                                 <div className="message-block markdown-content">
-                                  <ChatMarkdownContent
-                                    model={semanticModel}
-                                    query={localSearchQuery}
-                                    activeOccurrence={activeSearchOccurrence}
-                                  />
+                                  <div
+                                    className="chat-md-root"
+                                    onClick={handleAssistantMarkdownClick}
+                                  >
+                                    {semanticModel ? (
+                                      <ChatMarkdownBoundary
+                                        owner={presentationIdentity ? chatBodyOwner : undefined}
+                                        messageId={message.id}
+                                        source={semanticModel.contentRevision}
+                                      >
+                                        <ChatMarkdownContent
+                                          model={semanticModel}
+                                          query={localSearchQuery}
+                                          activeOccurrence={activeSearchOccurrence}
+                                        />
+                                      </ChatMarkdownBoundary>
+                                    ) : canShowSemanticFailure?.(message.id, message.content) ? (
+                                      <p role="status">Could not display Markdown.</p>
+                                    ) : null}
+                                  </div>
                                   {selectedAgent && !hasResponseFileAttachment && (
                                     <MessageArtifactActions
+                                      key={JSON.stringify([
+                                        activeChatId,
+                                        selectedAgent,
+                                        presentationIdentity?.id ?? null,
+                                        artifactPresentationScope ?? null,
+                                        artifactPresentationRevision ?? null,
+                                        hostEpoch,
+                                        chatPresentationRevision ?? null,
+                                      ])}
                                       hostRef={selectedAgent}
                                       content={displayContent}
+                                      messageId={message.id}
+                                      presentationOwner={
+                                        presentationIdentity ? artifactOwner : undefined
+                                      }
                                     />
                                   )}
                                   {workflowArtifactScopeForAssistant ? (
@@ -695,15 +1047,15 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                               ) : displayContent ? (
                                 <p className="message-block">
                                   <ChatMarkdownContent
-                                    model={semanticModel}
+                                    model={semanticModel!}
                                     query={localSearchQuery}
                                     activeOccurrence={activeSearchOccurrence}
                                   />
                                 </p>
                               ) : null}
-                              <MessageAttachmentList attachments={displayAttachments} />
                             </>
                           )}
+                          <MessageAttachmentList attachments={displayAttachments} />
                           {isLastAssistantMessage &&
                             prevGroup?.role === 'user' &&
                             (() => {
@@ -726,6 +1078,25 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                                   <MessageTokens tokens={message.tokens} />
                                 )}
                               </div>
+                              {resendSource ? (
+                                <IconButton
+                                  className="message-resend-button message-copy-button message-copy-button--inline"
+                                  onClick={() => handleResendMessage(resendSource)}
+                                  aria-label={
+                                    message.role === 'user' ? 'Resend message' : 'Resend prompt'
+                                  }
+                                  label={
+                                    message.role === 'user' ? 'Resend message' : 'Resend prompt'
+                                  }
+                                  size="xs"
+                                  variant="ghost"
+                                >
+                                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                                    <path fill="none" d="M0 0h24v24H0V0z" />
+                                    <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
+                                  </svg>
+                                </IconButton>
+                              ) : null}
                               <IconButton
                                 className={`message-copy-button message-copy-button--inline${
                                   copiedMessageKey === message.messageKey ? ' copied' : ''
@@ -793,13 +1164,13 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
           onCancelTask={onCancelTask}
           decideApproval={decideApproval}
           pendingApproval={sessionStateByChatId[activeChatId]?.pendingApproval}
+          agentContextByName={agentContextByName}
         />
       )}
       {activeChatId && selectedAgent && (
         <NudgeArea
           agentRef={selectedAgent}
           chatId={activeChatId}
-          onStartNewChat={() => onStartNewChat(selectedAgent, { selectLatest: false })}
           onRefreshState={() => onSelectChat(activeChatId)}
         />
       )}
@@ -820,12 +1191,21 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
             </p>
           ) : (
             <div className="agent-dedicated-sessions-list" ref={dedicatedSessionsRef}>
-              {visibleChats.map(chat => {
+              {visibleChats.map(listedChat => {
+                const unionTitle = selectedAgent
+                  ? unionTitles.get(sessionPresentationKey(selectedAgent, listedChat.id))
+                  : undefined
+                const chat =
+                  unionTitle === undefined ? listedChat : { ...listedChat, title: unionTitle }
                 const isMenuOpen = sessionMenuChatId === chat.id
-                const isRenaming = renamingSessionId === chat.id
+                const isRenaming = rename.editingKey === chat.id
                 return (
                   <div
                     key={chat.id}
+                    data-testid="agent-chat-row"
+                    data-agent-ref={selectedAgent}
+                    data-chat-id={chat.id}
+                    aria-current={chat.id === activeChatId ? 'true' : undefined}
                     className={`agent-dedicated-session-row${isMenuOpen ? ' menu-open' : ''}`}
                   >
                     <span className="agent-dedicated-session-main">
@@ -843,22 +1223,13 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                       </span>
                       {isRenaming ? (
                         <input
-                          ref={sessionRenameInputRef}
+                          ref={rename.inputRef}
                           className="agent-dedicated-session-rename-input"
                           aria-label="Rename session"
-                          value={sessionRenameValue}
-                          onChange={event => setSessionRenameValue(event.target.value)}
-                          onKeyDown={event => {
-                            if (event.key === 'Enter') {
-                              event.preventDefault()
-                              commitSessionRename()
-                            }
-                            if (event.key === 'Escape') {
-                              event.preventDefault()
-                              cancelSessionRename()
-                            }
-                          }}
-                          onBlur={commitSessionRename}
+                          value={rename.value}
+                          onChange={rename.onChange}
+                          onKeyDown={rename.onKeyDown}
+                          onBlur={rename.onBlur}
                           maxLength={100}
                         />
                       ) : (
@@ -885,10 +1256,14 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                         unreadTerminal={chat.unreadTerminal === true}
                       />
                       <span className="agent-dedicated-session-time">
-                        {formatRelativeTime(chat.updatedAt)}
+                        {chat.updatedAt ? formatRelativeTime(chat.updatedAt) : '—'}
                       </span>
                       {!isRenaming && (
                         <IconButton
+                          ref={element => {
+                            if (renameChatIdRef.current === chat.id)
+                              renameTriggerRef.current = element
+                          }}
                           className="agent-dedicated-session-menu-btn"
                           aria-label={`Session actions for ${chat.title}`}
                           aria-haspopup="true"
@@ -896,6 +1271,7 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                           label={`Session actions for ${chat.title}`}
                           onClick={event => {
                             event.stopPropagation()
+                            sessionOptionsTriggerRef.current = event.currentTarget
                             setSessionMenuChatId(previous =>
                               previous === chat.id ? null : chat.id
                             )
@@ -938,37 +1314,14 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
                 <span className="agent-dedicated-sessions-meta">
                   {sortedChats.length} {sortedChats.length === 1 ? 'session' : 'sessions'}
                 </span>
-                {hasMoreSessions && !showAllSessions && (
+                {hasMoreSessions && (
                   <Button
                     color="neutral"
-                    onClick={() => setShowAllSessions(true)}
+                    onClick={() => openSessionsSection(selectedAgent)}
                     size="xs"
                     variant="text"
                   >
-                    Show more
-                  </Button>
-                )}
-                {showAllSessions && sortedChats.length > SESSION_PREVIEW_LIMIT && (
-                  <Button
-                    color="neutral"
-                    onClick={() => setShowAllSessions(false)}
-                    size="xs"
-                    variant="text"
-                  >
-                    Show less
-                  </Button>
-                )}
-                {showAllSessions && chatListHasMoreRemoteSessions && loadMoreChatSessions && (
-                  <Button
-                    color="neutral"
-                    disabled={chatListMoreLoading}
-                    onClick={() => {
-                      void loadMoreChatSessions()
-                    }}
-                    size="xs"
-                    variant="text"
-                  >
-                    {chatListMoreLoading ? 'Loading…' : 'Load more'}
+                    View all
                   </Button>
                 )}
               </div>
@@ -976,20 +1329,12 @@ export function ChatThread({ showAgentLabel = false, onScrollPositionChange }: C
           )}
         </section>
       )}
-      {pendingDeleteSession ? (
-        <ConfirmDialog
-          title="Delete session?"
-          body={
-            <p>
-              Delete <strong>{pendingDeleteSession.title}</strong>? Messages cannot be recovered.
-            </p>
-          }
-          confirmLabel="Delete"
-          tone="danger"
-          onCancel={() => setPendingDeleteSession(null)}
-          onConfirm={confirmDeleteSession}
-        />
-      ) : null}
+      <ChatDeleteConfirmation
+        onCancel={deleteConfirmation.cancel}
+        onConfirm={deleteConfirmation.confirm}
+        pending={deleteConfirmation.pending}
+        title="Delete session?"
+      />
       <div ref={chatEndRef} />
     </div>
   )

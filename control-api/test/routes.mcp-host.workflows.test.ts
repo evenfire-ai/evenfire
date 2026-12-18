@@ -61,6 +61,7 @@ vi.mock('../src/services/adminAuthService.js', () => ({
 vi.mock('../src/services/rateLimiterService.js', () => ({
   checkAndIncrement: vi.fn().mockResolvedValue({
     allowed: true,
+    backendAvailable: true,
     remaining: 10,
     resetMs: Date.now() + 60_000,
     windowStartMs: Date.now(),
@@ -410,7 +411,7 @@ describe('routes/mcp-host/workflows', () => {
     )
     expect(scopedQueries).toHaveLength(2)
     for (const [sql, values] of scopedQueries) {
-      expect(String(sql)).toContain("phase IN ('Pending', 'Running')")
+      expect(String(sql)).toContain("phase IN ('Pending', 'Running', 'AuthorizationPaused')")
       expect(sql).toContain("workflowTrigger'->>'conversationId' = $6")
       expect(values).toEqual([
         'sandbox-recipes',

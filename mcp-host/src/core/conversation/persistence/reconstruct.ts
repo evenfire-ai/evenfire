@@ -1,3 +1,4 @@
+import { parseTaskExecutionBudget } from '../../../agent/taskExecutionBudget'
 /**
  * Reconstruct a live `Conversation` from rows pulled out of the SQLite store.
  *
@@ -5,20 +6,28 @@
  * shape groups messages by `turn_number` to mirror `ConversationManager`'s
  * `Turn[]` representation.
  *
- * Anything ephemeral (`auto_approved_tools`, `compactionState`) is set to
- * empty defaults — by design (see T2.1 §11.3 and `aclaraciones/sqlite-persistence.md`).
+ * Anything ephemeral (`auto_approved_tools`, `auto_shell_grants`,
+ * `last_effective_approval_mode`, `compactionState`) is set to empty defaults —
+ * by design (see T2.1 §11.3 and `aclaraciones/sqlite-persistence.md`).
+ * `denied_tools` is durable (migration 018) and is rehydrated from the session row.
+ * `approval_mode` is durable (migration 019). An unknown stored value reads as
+ * `manual`. `channel_type` is loaded from the column.
  */
 import type { MessageRow, PendingApprovalRow, PersistedSession } from '../../../db/worker/protocol'
 import { deserializeCompletedResults } from '../../../db/worker/protocol'
+import { logger } from '../../../logger'
+import { normalizeApprovalMode } from '../../approval/approvalMode'
 import type {
   ChatMessage,
   Conversation,
   PendingApproval,
+  ResumeSourceMessage,
   TraceContextV1,
   Turn,
   TurnToolCall,
 } from '../../types'
 import { ConversationState, isTraceContextV1 } from '../../types'
+import { parseDenials } from '../denialPolicy'
 
 function parseTraceContext(raw: string | null | undefined): TraceContextV1 | null {
   if (!raw) return null
@@ -70,12 +79,30 @@ export function reconstructConversation(persisted: PersistedSession): Reconstruc
     turns,
     pending_approval: pending,
     auto_approved_tools: new Set(),
+    approval_mode: normalizeApprovalMode(persisted.session.approval_mode),
+    ...(persisted.session.channel_type != null
+      ? { channel_type: persisted.session.channel_type }
+      : {}),
+    ...(persisted.session.linked_user_id != null
+      ? { linked_user_id: persisted.session.linked_user_id }
+      : {}),
+    auto_shell_grants: { wholeTool: false, commands: new Set() },
+    denials: parseDenials(persisted.session.denied_tools, () =>
+      logger.error(
+        { event: 'denied_tools_unreadable', sessionId: persisted.session.id },
+        'Persisted tool denials could not be read'
+      )
+    ),
     created_at: startedAt,
     updated_at: lastActivityAt,
     // D.1 — repopulate the in-flight task from the durable column. After a pod
     // restart this may point at a task whose reporter is gone (ghost); the D.2
     // processing reaper reconciles that at boot.
     activeTaskId: persisted.session.active_task_id ?? undefined,
+    // Server-authoritative title (spec 15). `?? undefined` (not null) so the
+    // RAM shape matches the memory store for dual-store parity (a persisted
+    // NULL becomes undefined, which `normalizeParityValue` drops on both sides).
+    title: persisted.session.title ?? undefined,
     traceContext:
       parseTraceContext(persisted.session.active_trace_context) ?? pending?.traceContext ?? null,
     // Lifetime token totals — rehydrate the RAM mirror from the durable columns.
@@ -92,9 +119,28 @@ export function reconstructConversation(persisted: PersistedSession): Reconstruc
     // per-task resolver honours a saved choice after a pod restart. Read-plumbing
     // previously died at this store→Conversation frontier; parse it here.
     modelSelections: parseModelSelections(persisted.session.model_selections),
+    // #654 (migration 015) — rehydrate the CAS base. Without it a cold-loaded
+    // session would arm its next write against `undefined` (legacy
+    // unconditional) and could overwrite a selection that landed while this
+    // replica was cold. `undefined` from a pre-migration row reads as the column
+    // default 0, so the first CAS still has a well-defined base.
+    modelSelectionRevision: normalizeModelSelectionRevision(
+      persisted.session.model_selection_revision
+    ),
   }
 
   return { conversation, highestOrdinal, highestTurnNumber }
+}
+
+/**
+ * #654 — narrow the durable revision to a non-negative safe integer, defaulting
+ * to the column default 0 when the row predates migration 015 or carries a value
+ * SQLite could not have written. Never returns `undefined`: the CAS base is
+ * always an explicit revision so a caller cannot silently fall back to the
+ * unconditional legacy write by omission.
+ */
+function normalizeModelSelectionRevision(raw: number | null | undefined): number {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : 0
 }
 
 /**
@@ -104,7 +150,7 @@ export function reconstructConversation(persisted: PersistedSession): Reconstruc
  * string values survive, so a corrupted row can never inject a non-string model
  * into the resolver.
  */
-function parseModelSelections(raw: string | null): Record<string, string> | undefined {
+export function parseModelSelections(raw: string | null): Record<string, string> | undefined {
   if (!raw) return undefined
   try {
     const parsed = JSON.parse(raw) as unknown
@@ -119,9 +165,36 @@ function parseModelSelections(raw: string | null): Record<string, string> | unde
   }
 }
 
+/**
+ * U5 — narrow a persisted `reason` column to the `PendingApproval.reason` union.
+ * Only the known reactive-consent value survives; NULL / legacy / unknown values
+ * read as the default HITL gate (undefined). Shared by `reconstructPendingApproval`
+ * (full rehydration) and the lightweight summary/message-page REST projections so
+ * the "degrade unknown → generic approval" rule lives in ONE place (no divergence).
+ */
+export function normalizeConnectReason(
+  raw: string | null | undefined
+): 'connect_required' | undefined {
+  return raw === 'connect_required' ? 'connect_required' : undefined
+}
+
+export function normalizeAuthorizationScope(
+  raw: string | null | undefined
+): PendingApproval['authorization_scope'] {
+  if (raw === null || raw === undefined) return undefined
+  if (raw === 'turn_tools' || raw === 'exact_invocation') return raw
+  throw new Error(`Invalid pending approval authorization scope: ${raw}`)
+}
+
 export function reconstructPendingApproval(row: PendingApprovalRow): PendingApproval {
   const snapshot = JSON.parse(row.context_snapshot) as ChatMessage[]
   return {
+    task_budget:
+      row.task_budget === 'legacy'
+        ? undefined
+        : parseTaskExecutionBudget(JSON.parse(row.task_budget ?? 'null')),
+    legacy_budget: row.task_budget === 'legacy',
+    authorization_scope: normalizeAuthorizationScope(row.authorization_scope),
     request_id: row.request_id,
     tool_name: row.tool_name,
     parameters: JSON.parse(row.parameters) as Record<string, unknown>,
@@ -131,7 +204,19 @@ export function reconstructPendingApproval(row: PendingApprovalRow): PendingAppr
     completed_results: deserializeCompletedResults(row.completed_results),
     intent_summary: row.intent_summary ?? undefined,
     traceContext: parseTraceContext(row.trace_context),
+    sourceMessage: parseSourceMessage(row.source_message),
+    // U5 — rehydrate the connect_required discriminator so a cold restart does
+    // NOT degrade a reactive-consent suspension into a generic approval.
+    reason: normalizeConnectReason(row.reason),
+    mcpServerName: row.mcp_server_name ?? undefined,
   }
+}
+
+function parseSourceMessage(raw: string | null): ResumeSourceMessage | undefined {
+  if (!raw) return undefined
+  // A corrupt row throws, like context_snapshot, parameters and task_budget:
+  // dropping it would silently resume without the file version pins.
+  return JSON.parse(raw) as ResumeSourceMessage
 }
 
 function mapState(raw: string): ConversationState {

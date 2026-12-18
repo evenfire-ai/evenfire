@@ -1,4 +1,13 @@
-import type { ReapedSession } from '../../db/worker/protocol'
+import type {
+  ChannelAttachmentInventoryRow,
+  EndObsoleteApprovalSessionResult,
+  InsertChannelAttachmentResult,
+  ModelSelectionWriteOutcome,
+  ReapedSession,
+  RetainedChannelAttachmentRow,
+  SweptChannelAttachmentRef,
+} from '../../db/worker/protocol'
+import type { ApprovalMode } from '../approval/approvalMode'
 import {
   type Conversation,
   ConversationState,
@@ -6,6 +15,7 @@ import {
   type Turn,
   type TurnToolCall,
 } from '../types'
+import { type PendingApprovalSummary, summarizePendingApproval } from './pendingApprovalView'
 import { sessionPartsFromPrefixedKey, userIdFromRpcPrefix } from './sessionKeyParts'
 
 /**
@@ -31,7 +41,8 @@ export interface SessionTokenUsage {
  * the durable store project the sessionKey into indexable columns
  * (user_id, channel_type, channel_id, thread_id, source, team_id). All
  * fields are optional — the in-memory store ignores them; the SQLite store
- * derives any missing pieces from the sessionKey itself.
+ * derives any missing pieces from the sessionKey itself, except
+ * `channel_type`, which is written only from `channelType` (null when absent).
  */
 export interface GetOrCreateOptions {
   userId?: string
@@ -41,10 +52,21 @@ export interface GetOrCreateOptions {
   source?: string
   teamId?: string | null
   model?: string
+  /**
+   * Stored approval mode for a session this call creates. Ignored when the
+   * session is loaded from the store or already cached.
+   */
+  approvalMode?: ApprovalMode
+  /**
+   * Migration 020 — live verified linked user ID for external channel sessions.
+   * Persisted onto `sessions.linked_user_id` when creating a session.
+   */
+  linkedUserId?: string | null
 }
 
 export interface PersistedSessionListing {
   sessionKey: string
+  channelType?: string | null
   approval: PendingApproval
   taskId: string
   sourceMessage?: Record<string, unknown>
@@ -86,7 +108,10 @@ export interface ConversationSessionSummary {
   chatId: string
   state: ConversationState
   activeTaskId?: string
-  pendingApproval?: Pick<PendingApproval, 'request_id' | 'tool_name'>
+  // U5 — includes the connect_required discriminator (reason/mcpServerName)
+  // so the REST rejoin snapshot lets the desktop rebuild a "Connect <server>"
+  // suspension, not a generic approval. Absent reason ⇒ generic approval.
+  pendingApproval?: PendingApprovalSummary
   turnCount: number
   messageCount: number
   lastActivityAt: Date
@@ -95,8 +120,21 @@ export interface ConversationSessionSummary {
   cache_read_tokens?: number
   cache_write_tokens?: number
   cacheTokensReported?: boolean
+  /** Server-authoritative session title (spec 15). `undefined` until turn 1. */
+  title?: string
+  /** Stored `sessions.approval_mode`. Not the ceiling, cap, or effective mode. */
+  approvalMode?: ApprovalMode
+  /** Stored `sessions.channel_type`. Absent when the column is null. */
+  channelType?: string
+  /** Stored model selections, so a listing can resolve the classifier without a provider. */
+  modelSelections?: Record<string, string>
 }
 
+// NOTE (spec 15 debt): `ConversationSessionMessages` inherits `title?` from the
+// summary via Omit, but the messages projections (`getSessionMessagesByKey`) do
+// NOT populate it and the `/messages` wire does not emit it — Fase A only
+// projects `title` on the LIST endpoint. Left unpopulated on purpose; threading
+// it through the two messages paths would add surface with no observable effect.
 export interface ConversationSessionMessages extends Omit<
   ConversationSessionSummary,
   'lastActivityAt' | 'turnCount' | 'messageCount'
@@ -164,10 +202,7 @@ function sessionMessagesFromConversation(
     state: conversation.state,
     activeTaskId: conversation.activeTaskId,
     pendingApproval: conversation.pending_approval
-      ? {
-          request_id: conversation.pending_approval.request_id,
-          tool_name: conversation.pending_approval.tool_name,
-        }
+      ? summarizePendingApproval(conversation.pending_approval)
       : undefined,
     turns,
     totalTurns: conversation.turns.length,
@@ -178,6 +213,11 @@ function sessionMessagesFromConversation(
     cache_read_tokens: conversation.cache_read_tokens,
     cache_write_tokens: conversation.cache_write_tokens,
     cacheTokensReported: conversation.cacheTokensReported,
+    approvalMode: conversation.approval_mode,
+    ...(conversation.channel_type !== undefined ? { channelType: conversation.channel_type } : {}),
+    ...(conversation.modelSelections !== undefined
+      ? { modelSelections: conversation.modelSelections }
+      : {}),
   }
 }
 
@@ -282,7 +322,7 @@ export interface ConversationStore {
    *  commit the user message + state flip as ONE transaction and return a
    *  promise the caller MUST await (the durability barrier for retry
    *  semantics); the in-memory store stays a sync no-op. */
-  persistTurnStart(conv: Conversation, userInput: string): Promise<void> | void
+  persistTurnStart(conv: Conversation, userInput: string, autoTitle?: string): Promise<void> | void
   /** Called when a turn completes (assistant final response appended). D3:
    *  durable stores commit the assistant message + state flip +
    *  `active_task_id` clear as ONE transaction and return a promise the
@@ -304,12 +344,47 @@ export interface ConversationStore {
   persistSystemPromptStableHash(conv: Conversation, stableHash: string): Promise<void> | void
 
   /**
-   * R2 — persist the per-session `{ provider → model }` selection map after a
-   * `set-model`. Async (enqueued via the worker), keyed by sessionKey so it
-   * lands after the session's own `insert_session`. In-memory stores no-op.
-   * Optional so legacy/in-memory stores don't have to implement it.
+   * R2 / #654 — compare-and-swap write of the per-session `{ provider → model }`
+   * selection: the map plus the monotonic `model_selection_revision` that guards
+   * it, committed as ONE durable write.
+   *
+   * `expectedRevision` is the CAS base the caller read:
+   *   - a number → the write lands only while the stored revision still equals
+   *     it. Otherwise the row is untouched and the caller receives
+   *     `applied: false` with the revision that won.
+   *   - `undefined` → the legacy unconditional write (last-write-wins). It STILL
+   *     increments the revision, so an accepted straggler invalidates any CAS
+   *     that was armed against the previous value.
+   *
+   * Callers MUST await the outcome before ACKing a selection to the user: the
+   * write is the durability barrier this method exists to provide (the previous
+   * fire-and-forget enqueue could fail silently and leave RAM ahead of disk).
+   *
+   * The store does NOT mutate the `Conversation`: it only decides and persists.
+   * `ConversationManager` mirrors the accepted outcome into RAM, so a conflicting
+   * write can never leave RAM holding a selection the row does not contain.
    */
-  persistModelSelections?(conv: Conversation): Promise<void> | void
+  applyModelSelection(
+    conv: Conversation,
+    provider: string,
+    model: string,
+    expectedRevision?: number
+  ): Promise<ModelSelectionWriteOutcome> | ModelSelectionWriteOutcome
+
+  /**
+   * Persist `sessions.approval_mode` and then mirror it on `conv`. SQLite
+   * awaits `enqueueSync` before the mirror changes. A failed write leaves the
+   * previous mode in place.
+   */
+  persistApprovalMode(conv: Conversation, mode: ApprovalMode): Promise<void>
+
+  /**
+   * Spec 15 Fase B — persist a user rename (`sessions.title` overwrite). Async
+   * (enqueued via the worker), keyed by sessionKey. In-memory stores no-op (the
+   * title already lives on the Conversation object). Optional so legacy stores
+   * don't have to implement it.
+   */
+  persistTitle?(conv: Conversation): Promise<void> | void
 
   /**
    * Accumulate the token usage of ONE LLM call into the durable per-session
@@ -330,8 +405,44 @@ export interface ConversationStore {
     decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void>
 
+  /** Migration 020 — durable channel attachment ops and the atomic end of an obsolete session. */
+  insertChannelAttachment?(
+    row: RetainedChannelAttachmentRow
+  ): Promise<InsertChannelAttachmentResult>
+  /** X402: the newest `limit` active rows, newest first. */
+  listActiveChannelAttachments?(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch?: number
+  ): Promise<RetainedChannelAttachmentRow[]>
+  getChannelAttachmentForOwner?(
+    attachmentId: string,
+    sessionKey: string,
+    linkedUserId: string,
+    nowEpoch?: number
+  ): Promise<RetainedChannelAttachmentRow | null>
+  sweepExpiredChannelAttachments?(
+    nowEpoch?: number,
+    limit?: number
+  ): Promise<SweptChannelAttachmentRef[]>
+  /** X703: every stored channel attachment row (path, owner, size), unfiltered. */
+  listChannelAttachmentInventory?(): Promise<ChannelAttachmentInventoryRow[]>
+  /** Required (X115): every store ends an obsolete approval session atomically;
+   *  callers never substitute a pending-approval clear for it. */
+  endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }): Promise<EndObsoleteApprovalSessionResult>
+
   /** Optional shutdown drain. Implementations without a worker may no-op. */
   shutdown?(): Promise<void>
+}
+
+function refusedRpcEnd(): EndObsoleteApprovalSessionResult {
+  return { ended: false, sessionId: null, refused: 'rpc_session' }
 }
 
 export class InMemoryConversationStore implements ConversationStore {
@@ -398,10 +509,7 @@ export class InMemoryConversationStore implements ConversationStore {
         state: conversation.state,
         activeTaskId: conversation.activeTaskId,
         pendingApproval: conversation.pending_approval
-          ? {
-              request_id: conversation.pending_approval.request_id,
-              tool_name: conversation.pending_approval.tool_name,
-            }
+          ? summarizePendingApproval(conversation.pending_approval)
           : undefined,
         turnCount: conversation.turns.length,
         messageCount: conversation.turns.reduce(
@@ -414,6 +522,15 @@ export class InMemoryConversationStore implements ConversationStore {
         cache_read_tokens: conversation.cache_read_tokens,
         cache_write_tokens: conversation.cache_write_tokens,
         cacheTokensReported: conversation.cacheTokensReported,
+        // Auto-title (spec 15) — hot/memory projection.
+        title: conversation.title,
+        approvalMode: conversation.approval_mode,
+        ...(conversation.channel_type !== undefined
+          ? { channelType: conversation.channel_type }
+          : {}),
+        ...(conversation.modelSelections !== undefined
+          ? { modelSelections: conversation.modelSelections }
+          : {}),
       })
     }
 
@@ -451,6 +568,9 @@ export class InMemoryConversationStore implements ConversationStore {
           sessionKey,
           approval: conv.pending_approval,
           taskId: conv.activeTaskId,
+          ...(conv.pending_approval.sourceMessage
+            ? { sourceMessage: conv.pending_approval.sourceMessage }
+            : {}),
         })
       }
     }
@@ -460,7 +580,7 @@ export class InMemoryConversationStore implements ConversationStore {
   persistSessionCreate(_conv: Conversation, _opts: GetOrCreateOptions): void {
     /* no-op */
   }
-  persistTurnStart(_conv: Conversation, _userInput: string): void {
+  persistTurnStart(_conv: Conversation, _userInput: string, _autoTitle?: string): void {
     /* no-op */
   }
   persistTurnComplete(_conv: Conversation, _response: string): void {
@@ -480,8 +600,47 @@ export class InMemoryConversationStore implements ConversationStore {
     /* no-op */
   }
 
-  persistModelSelections(_conv: Conversation): void {
-    /* no-op — RAM-only store keeps the selection on the Conversation object */
+  /**
+   * #654 — RAM-only equivalent of the durable CAS. The map lives on the
+   * `Conversation` object and the manager applies the accepted one, so the store
+   * only has to arbitrate on the revision. This is the real `memory`-mode
+   * contract (the dev default), NOT a silent skip: a stale CAS is refused here
+   * exactly as it is in SQLite.
+   */
+  applyModelSelection(
+    conv: Conversation,
+    provider: string,
+    model: string,
+    expectedRevision?: number
+  ): ModelSelectionWriteOutcome {
+    const current = conv.modelSelectionRevision ?? 0
+    if (!Number.isSafeInteger(current) || current < 0 || current === Number.MAX_SAFE_INTEGER) {
+      throw new Error('Invalid model selection revision')
+    }
+    if (expectedRevision !== undefined && expectedRevision !== current) {
+      return {
+        applied: false,
+        reason: 'model_selection_conflict',
+        modelSelectionRevision: current,
+        modelSelections: { ...conv.modelSelections },
+      }
+    }
+    // Memory mode arbitrates synchronously, before the manager's await yields.
+    conv.modelSelections = { ...conv.modelSelections, [provider]: model }
+    conv.modelSelectionRevision = current + 1
+    return {
+      applied: true,
+      modelSelectionRevision: current + 1,
+      modelSelections: { ...conv.modelSelections },
+    }
+  }
+
+  async persistApprovalMode(conv: Conversation, mode: ApprovalMode): Promise<void> {
+    conv.approval_mode = mode
+  }
+
+  persistTitle(_conv: Conversation): void {
+    /* no-op — RAM-only store keeps the title on the Conversation object */
   }
 
   persistSessionUsage(_conv: Conversation, _usage: SessionTokenUsage): void {
@@ -498,5 +657,37 @@ export class InMemoryConversationStore implements ConversationStore {
     _decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void> {
     /* no-op */
+  }
+
+  async endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }): Promise<EndObsoleteApprovalSessionResult> {
+    // X112: a session id names the target, as the SQLite store resolves it
+    // (`selectSessionById` first, dispatcher `end_obsolete_approval_session`).
+    // An end addressed to an older id never removes the newer session now under
+    // the same key; only a key-only call ends whatever is under the key.
+    // A desktop (rpc) session never ends, on every store: the SQLite worker
+    // refuses it, and the dual store must not drop here what SQLite keeps.
+    if (params.sessionId) {
+      for (const [key, conv] of this.map) {
+        if (conv.id === params.sessionId) {
+          if (conv.channel_type === 'rpc') return refusedRpcEnd()
+          this.map.delete(key)
+          return { ended: true, sessionId: conv.id }
+        }
+      }
+      return { ended: false, sessionId: null }
+    }
+    if (params.sessionKey) {
+      const existing = this.map.get(params.sessionKey)
+      if (!existing) return { ended: false, sessionId: null }
+      if (existing.channel_type === 'rpc') return refusedRpcEnd()
+      this.map.delete(params.sessionKey)
+      return { ended: true, sessionId: existing.id }
+    }
+    return { ended: false, sessionId: null }
   }
 }

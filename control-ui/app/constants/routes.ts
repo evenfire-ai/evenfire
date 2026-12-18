@@ -35,15 +35,11 @@ export const CONTROL_ROUTES = {
   connectors: {
     root: '/connectors',
     new: '/connectors/new',
+    remoteNew: '/connectors/remote/new',
+    detail: (name: string) => `/connectors/${segment(name)}`,
+    detailTab: (name: string, tab: string) => `/connectors/${segment(name)}/${segment(tab)}`,
     edit: (name: string) => `/connectors/${segment(name)}/edit`,
     editTab: (name: string, tab: string) => `/connectors/${segment(name)}/edit/${segment(tab)}`,
-  },
-  contexts: {
-    root: '/contexts',
-    new: '/contexts/new',
-    detail: (name: string) => `/contexts/${segment(name)}`,
-    tab: (name: string, tab: string) => `/contexts/${segment(name)}/${segment(tab)}`,
-    connectors: (name: string) => `/contexts/${segment(name)}/connectors`,
   },
   costAndUsage: {
     base: '/cost-and-usage',
@@ -58,6 +54,7 @@ export const CONTROL_ROUTES = {
   },
   externalChannels: {
     root: '/external-channels',
+    provider: (provider: string) => `/external-channels/providers/${segment(provider)}`,
     new: (query?: ControlRouteQuery) => withQuery('/external-channels/new', query),
     edit: (name: string) => `/external-channels/${segment(name)}/edit`,
   },
@@ -65,6 +62,7 @@ export const CONTROL_ROUTES = {
   guardrails: {
     root: '/guardrails',
     detail: (name: string) => `/guardrails/${segment(name)}`,
+    tab: (name: string, tab: string) => `/guardrails/${segment(name)}/${segment(tab)}`,
   },
   llmModels: {
     root: '/llm-models',
@@ -121,11 +119,17 @@ export const CONTROL_ROUTES = {
   secrets: {
     root: '/secrets',
     llm: '/secrets/llm',
+    llmSubscriptions: '/secrets/llm/subscriptions',
     connector: '/secrets/connector',
     recipe: '/secrets/recipe',
+    subscription: '/secrets/llm/subscriptions',
     new: (query?: ControlRouteQuery) => withQuery('/secrets/new', query),
+    editConnector: (name: string, query?: ControlRouteQuery) =>
+      withQuery(`/secrets/connector/${segment(name)}/edit`, query),
     editRecipe: (name: string, query?: ControlRouteQuery) =>
       withQuery(`/secrets/recipe/${segment(name)}/edit`, query),
+    editLlm: (name: string, query?: ControlRouteQuery) =>
+      withQuery(`/secrets/llm/${segment(name)}/edit`, query),
   },
   settings: {
     root: '/settings',

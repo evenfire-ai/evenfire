@@ -7,15 +7,25 @@
  * this tool with `ref` (and optionally a `[start, end)` byte range) to fetch
  * the full content on demand.
  *
- * Important: this tool itself NEVER spills its own output (excepción §4.1 of
- * the plan). The check lives in `executeSingleTool` and is keyed by tool name.
+ * Important: this tool itself NEVER spills its own output (exception §4.1 of
+ * the plan). It declares `spilloverExempt()`, which `executeSingleTool`
+ * honours; `SpilloverStorage.maybePersist` keeps a guard on the tool name as
+ * its own recursion invariant.
  */
 import { Tool } from '../interfaces'
 import { SpilloverStorage, clerumSpilloverReadsTotal } from '../spillover'
 import { ToolOutput } from '../types'
 
+export interface SpilloverReadScope {
+  linkedUserId?: string | null
+  sessionKey?: string | null
+}
+
 export class SpilloverReadTool implements Tool {
-  constructor(private readonly storage: SpilloverStorage) {}
+  constructor(
+    private readonly storage: SpilloverStorage,
+    private readonly scope?: SpilloverReadScope
+  ) {}
 
   name(): string {
     return 'clerum__spillover_read'
@@ -64,6 +74,12 @@ export class SpilloverReadTool implements Tool {
     return false
   }
 
+  spilloverExempt(): boolean {
+    // The model asked for the bytes of a blob that was spilled once;
+    // spilling them again would be recursion.
+    return true
+  }
+
   async execute(params: Record<string, unknown>): Promise<ToolOutput> {
     const start = Date.now()
     const ref = typeof params.ref === 'string' ? (params.ref as string) : null
@@ -82,7 +98,7 @@ export class SpilloverReadTool implements Tool {
     }
 
     const blob = await this.storage.load(ref)
-    if (!blob) {
+    if (!blob || !this.blobMatchesScope(blob)) {
       return {
         content: `Error: spillover blob ${ref} not found or expired.`,
         duration_ms: Date.now() - start,
@@ -126,5 +142,27 @@ export class SpilloverReadTool implements Tool {
       duration_ms: Date.now() - start,
       is_error: false,
     }
+  }
+
+  private blobMatchesScope(blob: {
+    linked_user_id?: string | null
+    session_key?: string | null
+  }): boolean {
+    const scopeLinked = this.scope?.linkedUserId ?? null
+    const blobLinked = blob.linked_user_id ?? null
+    const scopeSession = this.scope?.sessionKey ?? null
+    const blobSession = blob.session_key ?? null
+    if (scopeLinked === null) {
+      // Desktop, rpc, cron and unlinked turns: a blob bound to a linked channel
+      // user stays that user's; an unbound blob reads as before.
+      if (blobLinked !== null) return false
+      return scopeSession === null || blobSession === null || blobSession === scopeSession
+    }
+    // A linked channel turn reads only blobs its own linked turns wrote: the
+    // tool loop stamps the linked id and session key on every blob of a linked
+    // turn (taskExecutor `spilloverScope`), so an unbound blob was written by a
+    // Desktop, rpc, cron or unlinked turn, or by an older version.
+    if (blobLinked !== scopeLinked) return false
+    return scopeSession === null || blobSession === scopeSession
   }
 }

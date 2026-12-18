@@ -11,6 +11,7 @@
     "module": "esnext",
     "esModuleInterop": true,
     "moduleResolution": "bundler",
+    "preserveSymlinks": true,
     "paths": {
       "@/*": ["./*"],
       "@components/*": ["./components/*"],
@@ -35,5 +36,5 @@
     "**/*.tsx",
     ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "e2e", "**/__tests__/**", "**/*.test.ts", "**/*.test.tsx"]
 }

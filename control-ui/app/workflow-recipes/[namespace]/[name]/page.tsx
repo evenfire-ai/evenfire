@@ -2,6 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useRouter, useSearchParams } from 'next/navigation'
+import { DataTable, TableViewport } from '@clerum/frontend-components'
 import { AuthGate } from '@components/AuthGate'
 import { BodyLoadingSkeleton } from '@components/BodyLoadingSkeleton'
 import { useConfirmDialog } from '@components/ConfirmDialog'
@@ -14,6 +15,7 @@ import { RecipeEditor } from '@components/RecipeEditor'
 import { RecipeIntegrationsPanel } from '@components/RecipeIntegrationsPanel'
 import { RecipeSecretsPanel } from '@components/RecipeSecretsPanel'
 import { GrantsReadonlyPanel, RecipeStatusContent } from '@components/RecipeStatusContent'
+import { RowActionsMenu } from '@components/RowActionsMenu'
 import { SectionLoadingSkeleton } from '@components/SectionLoadingSkeleton'
 import { IconWorkflow } from '@components/Sidebar/icons'
 import { SkeletonTableRows } from '@components/SkeletonTableRows'
@@ -62,7 +64,7 @@ const RUNS_COLUMNS: TableHeaderColumn[] = [
   { key: 'startedAt', label: 'Started' },
   { key: 'completedAt', label: 'Completed' },
   { key: 'triggerer', label: 'Triggered by' },
-  { key: 'arrow', label: '' },
+  { key: 'actions', align: 'right', ariaLabel: 'Actions' },
 ]
 
 const STATUS_POLL_MS = 5000
@@ -555,7 +557,7 @@ function WorkflowRecipeDetailContent() {
   const hideRunButton = !runStatusStillLoading && !runnable
   const conditionsCount = extractConditions(recipeStatus).length
   const showIntegrations = hasBackgroundOauthClients(recipe)
-  const pluginTitleActions = (
+  const pluginHeaderActions = (
     <>
       {!hideRunButton && (
         <button
@@ -568,14 +570,17 @@ function WorkflowRecipeDetailContent() {
           Run…
         </button>
       )}
+      <button
+        type="button"
+        className="cu-btn cu-btn--secondary cu-btn--sm"
+        disabled={!recipe}
+        onClick={() => router.push(CONTROL_ROUTES.plugins.edit(namespace, name))}
+      >
+        Edit plugin
+      </button>
       <KebabMenu
         ariaLabel="More plugin actions"
         items={[
-          {
-            label: 'Edit',
-            disabled: !recipe,
-            onClick: () => router.push(CONTROL_ROUTES.plugins.edit(namespace, name)),
-          },
           ...(String(recipeStatus?.phase ?? '') === 'failed'
             ? [
                 {
@@ -692,7 +697,7 @@ function WorkflowRecipeDetailContent() {
         tabClassName="cu-tabs--compact"
         tabs={detailTabs}
         title={name || 'Plugin'}
-        titleActions={pluginTitleActions}
+        actions={pluginHeaderActions}
       >
         {activeTab === 'workloads' ? (
           <WorkloadsTab
@@ -752,23 +757,23 @@ function WorkflowRecipeDetailContent() {
                 </div>
               ) : null}
               {loadingRuns && visibleRuns.length === 0 ? (
-                <div className="cu-table-wrap">
-                  <table className="cu-table">
+                <TableViewport className="cu-table-wrap">
+                  <DataTable className="eft-table cu-table">
                     <thead>
                       <TableHeaderRow columns={RUNS_COLUMNS} />
                     </thead>
                     <tbody>
                       <SkeletonTableRows columns={RUNS_COLUMNS.length} rows={3} />
                     </tbody>
-                  </table>
-                </div>
+                  </DataTable>
+                </TableViewport>
               ) : visibleRuns.length === 0 ? (
                 <div className="cu-empty">
                   No runs yet. Click <strong>Run…</strong> to trigger one.
                 </div>
               ) : (
-                <div className="cu-table-wrap">
-                  <table className="cu-table">
+                <TableViewport className="cu-table-wrap">
+                  <DataTable className="eft-table cu-table">
                     <thead>
                       <TableHeaderRow columns={RUNS_COLUMNS} />
                     </thead>
@@ -840,15 +845,31 @@ function WorkflowRecipeDetailContent() {
                             <td style={{ padding: '10px' }}>{formatTime(run.startedAt)}</td>
                             <td style={{ padding: '10px' }}>{formatTime(run.completedAt)}</td>
                             <td style={{ padding: '10px' }}>{formatTriggerer(run)}</td>
-                            <td style={{ padding: '10px', textAlign: 'right' }} aria-hidden>
-                              ›
+                            <td
+                              className="cu-table__cell-actions"
+                              onClick={event => event.stopPropagation()}
+                              onKeyDown={event => event.stopPropagation()}
+                            >
+                              {canOpenRun ? (
+                                <RowActionsMenu
+                                  ariaLabel={`Actions for run ${shortId}`}
+                                  horizontalTrigger
+                                  actions={[
+                                    {
+                                      key: 'view',
+                                      label: 'View details',
+                                      onClick: openRun,
+                                    },
+                                  ]}
+                                />
+                              ) : null}
                             </td>
                           </tr>
                         )
                       })}
                     </tbody>
-                  </table>
-                </div>
+                  </DataTable>
+                </TableViewport>
               )}
             </div>
           </>
@@ -894,7 +915,7 @@ function WorkloadsTab({
               the current runtime pod state.
             </>
           }
-          actions={
+          refreshAction={
             <button
               type="button"
               className="cu-btn cu-btn--icon cu-btn--toolbar"
@@ -912,21 +933,21 @@ function WorkloadsTab({
           </div>
         ) : null}
         {loading && rowIds.length === 0 ? (
-          <div className="cu-table-wrap">
-            <table className="cu-table">
+          <TableViewport className="cu-table-wrap">
+            <DataTable className="eft-table cu-table">
               <thead>
                 <TableHeaderRow columns={WORKLOAD_COLUMNS} />
               </thead>
               <tbody>
                 <SkeletonTableRows columns={WORKLOAD_COLUMNS.length} rows={3} />
               </tbody>
-            </table>
-          </div>
+            </DataTable>
+          </TableViewport>
         ) : rowIds.length === 0 ? (
           <div className="cu-empty">This plugin has no workloads or pods yet.</div>
         ) : (
-          <div className="cu-table-wrap">
-            <table className="cu-table">
+          <TableViewport className="cu-table-wrap">
+            <DataTable className="eft-table cu-table">
               <thead>
                 <TableHeaderRow columns={WORKLOAD_COLUMNS} />
               </thead>
@@ -1004,8 +1025,8 @@ function WorkloadsTab({
                   })
                 })}
               </tbody>
-            </table>
-          </div>
+            </DataTable>
+          </TableViewport>
         )}
       </div>
     </>
@@ -1033,8 +1054,8 @@ function ConditionsTab({ status }: { status: Record<string, unknown> | null }) {
           No conditions reported. Everything that the controller checks is healthy.
         </div>
       ) : (
-        <div className="cu-table-wrap">
-          <table className="cu-table">
+        <TableViewport className="cu-table-wrap">
+          <DataTable className="eft-table cu-table">
             <thead>
               <TableHeaderRow columns={CONDITION_COLUMNS} />
             </thead>
@@ -1069,8 +1090,8 @@ function ConditionsTab({ status }: { status: Record<string, unknown> | null }) {
                 )
               })}
             </tbody>
-          </table>
-        </div>
+          </DataTable>
+        </TableViewport>
       )}
     </div>
   )

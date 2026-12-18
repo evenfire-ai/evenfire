@@ -4,7 +4,7 @@
  * The Context Mapper provides McpServer CRDs via REST API, so mcp-host
  * doesn't need direct K8s access to McpServer resources.
  */
-import { config } from './config'
+import { CONTEXT_MAPPER_REQUEST_TIMEOUT_MS, config } from './config'
 import { McpServerInfo } from './types'
 
 export interface McpServersResponse {
@@ -17,7 +17,6 @@ export interface AuthTokenResponse {
   credentialRevision: string
 }
 
-const DEFAULT_CONTEXT_MAPPER_REQUEST_TIMEOUT_MS = 10_000
 const MCP_SERVER_NAME_PATTERN = /^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$/
 
 export type ContextMapperRequestKind = 'inventory' | 'credential'
@@ -121,6 +120,31 @@ function decodeMcpServer(value: unknown): McpServerInfo {
   if (value.authRequired && typeof value.credentialRevision !== 'string') {
     throw new Error('HCC authenticated server is missing its credential revision')
   }
+  // authKind is non-secret policy (mini-spec §3.3): an absent value degrades to
+  // `static` at dispatch (fail-closed); a present-but-unknown value is rejected,
+  // consistent with the strictness of the rest of the decoder. authKind is NOT
+  // on the forbidden-metadata denylist, so accepting it leaves that guard intact.
+  if (
+    value.authKind !== undefined &&
+    !['static', 'oauth-user', 'oauth-context'].includes(String(value.authKind))
+  ) {
+    throw new Error('HCC inventory response contains an invalid authKind')
+  }
+  // `remote` is non-secret policy (mini-spec 19 §D-6), the sibling of authKind:
+  // absent degrades to local (fail-safe default); a present-but-non-boolean value
+  // is rejected, consistent with the decoder's strictness. HCC emits it
+  // omit-when-false, so a real inventory carries it only for remote servers. Like
+  // authKind it is NOT on the forbidden-metadata denylist, so accepting it leaves
+  // that guard intact.
+  if (value.remote !== undefined && typeof value.remote !== 'boolean') {
+    throw new Error('HCC inventory response contains an invalid remote flag')
+  }
+  // `bearerInBody` is non-secret transport policy (mini-spec 19 §D-8), the sibling
+  // of `remote`: absent → header (fail-safe default); present-but-non-boolean is
+  // rejected; NOT on the forbidden-metadata denylist, so the guard stays intact.
+  if (value.bearerInBody !== undefined && typeof value.bearerInBody !== 'boolean') {
+    throw new Error('HCC inventory response contains an invalid bearerInBody flag')
+  }
 
   return {
     name: value.name,
@@ -135,6 +159,11 @@ function decodeMcpServer(value: unknown): McpServerInfo {
     ...(typeof value.credentialRevision === 'string'
       ? { credentialRevision: value.credentialRevision }
       : {}),
+    ...(typeof value.authKind === 'string'
+      ? { authKind: value.authKind as McpServerInfo['authKind'] }
+      : {}),
+    ...(typeof value.remote === 'boolean' ? { remote: value.remote } : {}),
+    ...(typeof value.bearerInBody === 'boolean' ? { bearerInBody: value.bearerInBody } : {}),
     status: {
       deployed: value.status.deployed,
       ready: value.status.ready,
@@ -178,13 +207,15 @@ export class ContextMapperClient {
 
   constructor(
     baseUrl: string,
-    options: number | ContextMapperClientOptions = DEFAULT_CONTEXT_MAPPER_REQUEST_TIMEOUT_MS
+    // The authority staleness rule (validateHccAuthorityTiming in ./config) is
+    // derived from this shared request timeout.
+    options: number | ContextMapperClientOptions = CONTEXT_MAPPER_REQUEST_TIMEOUT_MS
   ) {
     this.baseUrl = baseUrl.replace(/\/$/, '') // Remove trailing slash
     this.requestTimeoutMs =
       typeof options === 'number'
         ? options
-        : (options.requestTimeoutMs ?? DEFAULT_CONTEXT_MAPPER_REQUEST_TIMEOUT_MS)
+        : (options.requestTimeoutMs ?? CONTEXT_MAPPER_REQUEST_TIMEOUT_MS)
     this.authentication = typeof options === 'number' ? undefined : options.authentication
   }
 

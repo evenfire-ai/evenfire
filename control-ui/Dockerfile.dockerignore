@@ -4,6 +4,15 @@
 !packages/workflow-recipe-capability-policy/**
 !packages/display-field/
 !packages/display-field/**
+!packages/frontend-components/
+!packages/frontend-components/package.json
+!packages/frontend-components/src/
+!packages/frontend-components/src/index.tsx
+!packages/frontend-components/styles.css
+packages/frontend-components/node_modules/
+!packages/gfs-interaction-policy/
+!packages/gfs-interaction-policy/**
+packages/gfs-interaction-policy/node_modules/
 !packages/llm-providers/
 !packages/llm-providers/**
 !scripts/
@@ -30,3 +39,7 @@ control-ui/node_modules/
 control-ui/coverage/
 control-ui/playwright-report/
 control-ui/test-results/
+# `!control-ui/` re-includes the whole directory, so test trees must be excluded
+# explicitly: `next build` type-checks them, and fixtures import control-api/,
+# which is not in this context.
+control-ui/test/

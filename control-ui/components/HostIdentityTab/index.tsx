@@ -1,19 +1,21 @@
 'use client'
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { SingleValueEditDialog } from '@clerum/frontend-components'
+import { MarkdownContent } from '@components/MarkdownContent'
 import { MarkdownEditor } from '@components/MarkdownEditor'
 import { TabBar } from '@components/TabBar'
 import { useToast } from '@components/Toast'
-import { IconCheck, IconRefresh } from '@components/icons'
+import { IconPencil, IconRefresh } from '@components/icons'
 import { Button } from '@components/ui'
 import { getHostPersonalization, updateHostPersonalization } from '@lib/api'
-import {
-  EMPTY_IDENTITY_FIELDS,
-  FIELD_MAX_BYTES,
-  IDENTITY_FIELDS,
-  IDENTITY_FIELD_ORDER,
-} from './constants'
-import type { HostIdentityTabState, IdentityFieldKey, IdentityFields } from './types'
+import { EMPTY_IDENTITY_FIELDS, FIELD_MAX_BYTES, IDENTITY_FIELDS } from './constants'
+import type {
+  HostIdentityTabProps,
+  HostIdentityTabState,
+  IdentityFieldKey,
+  IdentityFields,
+} from './types'
 
 function fieldBytes(value: string): number {
   return new TextEncoder().encode(value).length
@@ -28,7 +30,7 @@ function fieldsFromPayload(payload: IdentityFields): IdentityFields {
   }
 }
 
-export function HostIdentityTab({ hostName }: { hostName: string }) {
+export function HostIdentityTab({ hostName, onActionsChange }: HostIdentityTabProps) {
   const { showToast } = useToast()
   const loadRequestId = useRef(0)
   const [state, setState] = useState<HostIdentityTabState>({
@@ -41,14 +43,14 @@ export function HostIdentityTab({ hostName }: { hostName: string }) {
     resourceVersion: '',
     saving: false,
   })
+  const [editing, setEditing] = useState(false)
+  const [editBytes, setEditBytes] = useState(0)
+  const stateRef = useRef(state)
+  stateRef.current = state
 
   const activeConfig =
     IDENTITY_FIELDS.find(field => field.key === state.activeField) ?? IDENTITY_FIELDS[0]
   const activeValue = state.fields[activeConfig.key]
-  const activeBytes = fieldBytes(activeValue)
-  const activeDirty = activeValue !== state.initial[activeConfig.key]
-  const activeTooLarge = activeBytes > FIELD_MAX_BYTES
-  const anyDirty = IDENTITY_FIELD_ORDER.some(key => state.fields[key] !== state.initial[key])
 
   const loadIdentityFiles = useCallback(async () => {
     const requestId = loadRequestId.current + 1
@@ -82,49 +84,45 @@ export function HostIdentityTab({ hostName }: { hostName: string }) {
     }
   }, [loadIdentityFiles])
 
-  function setActiveField(key: IdentityFieldKey) {
-    setState(prev => ({ ...prev, activeField: key }))
+  useEffect(() => {
+    onActionsChange?.(null)
+    return () => onActionsChange?.(null)
+  }, [onActionsChange])
+
+  function openEditor() {
+    setState(prev => ({ ...prev, error: '', reloadHint: false }))
+    setEditBytes(fieldBytes(activeValue))
+    setEditing(true)
   }
 
-  function setField(key: IdentityFieldKey, value: string) {
-    setState(prev => ({
-      ...prev,
-      fields: { ...prev.fields, [key]: value },
-    }))
+  function closeEditor() {
+    if (state.saving) return
+    setEditing(false)
+    setState(prev => ({ ...prev, error: '', reloadHint: false }))
   }
 
-  function discardEdits() {
-    setState(prev => ({
-      ...prev,
-      fields: { ...prev.initial },
-      error: prev.reloadHint ? prev.error : '',
-    }))
-  }
+  async function saveActiveField(value: string): Promise<void> {
+    const current = stateRef.current
+    const currentConfig =
+      IDENTITY_FIELDS.find(field => field.key === current.activeField) ?? IDENTITY_FIELDS[0]
+    if (value === current.fields[currentConfig.key] || fieldBytes(value) > FIELD_MAX_BYTES) return
 
-  async function saveActiveField() {
-    if (!activeDirty || activeTooLarge || state.reloadHint) return
-
+    const nextFields = { ...current.fields, [currentConfig.key]: value }
     setState(prev => ({ ...prev, error: '', saving: true }))
+    let result: { resourceVersion: string }
     try {
-      const result = await updateHostPersonalization(hostName, {
-        agents: state.fields.agents,
-        identity: state.fields.identity,
-        resourceVersion: state.resourceVersion,
-        soul: state.fields.soul,
-        user: state.fields.user,
+      result = await updateHostPersonalization(hostName, {
+        agents: nextFields.agents,
+        identity: nextFields.identity,
+        resourceVersion: current.resourceVersion,
+        soul: nextFields.soul,
+        user: nextFields.user,
       })
-      setState(prev => ({
-        ...prev,
-        initial: { ...prev.fields },
-        resourceVersion: result.resourceVersion,
-        saving: false,
-      }))
-      showToast('Identity files saved.', { tone: 'success' })
     } catch (error) {
       const err = error as { message?: string; status?: number }
       const isConflict = err.status === 409 || /409/.test(err.message ?? '')
       const message = isConflict
-        ? 'Someone else updated these identity files. Reload before saving again.'
+        ? 'Someone else updated these identity files. Reload the latest version and reapply this draft.'
         : err.message || 'Save failed'
       setState(prev => ({
         ...prev,
@@ -133,10 +131,43 @@ export function HostIdentityTab({ hostName }: { hostName: string }) {
         saving: false,
       }))
       showToast(message, { tone: 'error' })
+      return
+    }
+
+    try {
+      const authoritative = await getHostPersonalization(hostName)
+      const authoritativeFields = fieldsFromPayload(authoritative)
+      setState(prev => ({
+        ...prev,
+        error: '',
+        fields: authoritativeFields,
+        initial: { ...authoritativeFields },
+        reloadHint: false,
+        resourceVersion: authoritative.resourceVersion,
+        saving: false,
+      }))
+      setEditing(false)
+      showToast(`${currentConfig.fileName} saved.`, { tone: 'success' })
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? `Document saved, but the latest identity files could not be reloaded: ${error.message}`
+          : 'Document saved, but the latest identity files could not be reloaded.'
+      setState(prev => ({
+        ...prev,
+        error: message,
+        fields: nextFields,
+        initial: { ...nextFields },
+        reloadHint: false,
+        resourceVersion: result.resourceVersion,
+        saving: false,
+      }))
+      setEditing(false)
+      showToast(message, { tone: 'error' })
     }
   }
 
-  if (state.loading) {
+  if (state.loading && !editing) {
     return (
       <div className="cu-identity-skeleton" aria-label="Loading identity files">
         <div className="cu-identity-skeleton__tabs" />
@@ -150,35 +181,11 @@ export function HostIdentityTab({ hostName }: { hostName: string }) {
 
   return (
     <section className="cu-identity-panel" aria-label="Admin-managed identity files">
-      <div className="cu-identity-panel__intro">
-        <p className="cu-muted cu-muted-note--compact">
-          Admin-managed identity files are readable by the agent but blocked from agent writes.
-        </p>
-        <div aria-hidden={!anyDirty} className="cu-identity-dirty-actions" data-hidden={!anyDirty}>
-          <Button
-            disabled={!activeDirty || activeTooLarge || state.saving || state.reloadHint}
-            onClick={() => void saveActiveField()}
-            size="sm"
-            type="button"
-            variant="primary"
-          >
-            <IconCheck width={14} height={14} />
-            {state.saving ? 'Saving' : 'Save'}
-          </Button>
-          <Button
-            disabled={state.saving}
-            onClick={discardEdits}
-            size="sm"
-            type="button"
-            variant="ghost"
-          >
-            Discard all
-          </Button>
-        </div>
-      </div>
-
-      {state.error && state.reloadHint ? (
-        <div className="cu-banner cu-banner--error">
+      <p className="cu-identity-panel__intro">
+        Admin-managed identity files are readable by the agent but blocked from agent writes.
+      </p>
+      {state.error && !editing ? (
+        <div className="cu-banner cu-banner--error" role="alert">
           {state.error}
           <Button
             className="cu-identity-reload"
@@ -196,7 +203,7 @@ export function HostIdentityTab({ hostName }: { hostName: string }) {
         activeValue={state.activeField}
         ariaLabel="Identity file sections"
         className="cu-tabs--compact cu-identity-tabs"
-        onChange={setActiveField}
+        onChange={key => setState(prev => ({ ...prev, activeField: key, error: '' }))}
         options={IDENTITY_FIELDS.map(field => ({
           label: field.label,
           value: field.key,
@@ -205,30 +212,91 @@ export function HostIdentityTab({ hostName }: { hostName: string }) {
 
       <div className="cu-identity-section">
         <div className="cu-identity-section__header">
-          <div className="cu-identity-section__title-row">
+          <div>
             <h3 className="cu-identity-section__title">{activeConfig.fileName}</h3>
-            <span aria-hidden={!anyDirty} className="cu-identity-dirty" data-hidden={!anyDirty}>
-              Unsaved edits
-            </span>
+            <p className="cu-identity-section__meta">{activeConfig.help}</p>
           </div>
+          <Button
+            aria-label={`Edit ${activeConfig.fileName}`}
+            onClick={openEditor}
+            size="sm"
+            type="button"
+            variant="secondary"
+          >
+            <IconPencil width={14} height={14} />
+            Edit
+          </Button>
         </div>
 
-        <p className="cu-field__hint">{activeConfig.help}</p>
-
-        <div className="cu-identity-editor">
-          <MarkdownEditor
-            ariaLabel={`${activeConfig.label} markdown`}
-            className="cu-identity-editor__markdown"
-            invalid={activeTooLarge}
-            onChange={value => setField(activeConfig.key, value)}
-            placeholder={activeConfig.placeholder}
-            value={activeValue}
+        <div
+          className="cu-identity-preview cu-identity-preview--editable"
+          onClick={event => {
+            if (
+              event.target instanceof Element &&
+              event.target.closest(
+                'a, button, input, select, textarea, summary, [role="button"], [role="menuitem"], [tabindex]'
+              )
+            ) {
+              return
+            }
+            openEditor()
+          }}
+        >
+          <MarkdownContent
+            ariaLabel={`Rendered ${activeConfig.label} document`}
+            className="cu-gfs-markdown-preview__content"
+            emptyMessage="This identity document is empty."
+            source={activeValue}
           />
-          <div className={activeTooLarge ? 'cu-field__error' : 'cu-field__hint'}>
-            {activeBytes.toLocaleString()} bytes / {FIELD_MAX_BYTES.toLocaleString()} max
-          </div>
         </div>
       </div>
+
+      <SingleValueEditDialog
+        closeButtonLabel={`Close ${activeConfig.fileName} editor`}
+        className="cu-identity-edit-dialog"
+        description={activeConfig.help}
+        discardLabel="Cancel"
+        error={state.error || undefined}
+        initialValue={activeValue}
+        isValid={editBytes <= FIELD_MAX_BYTES && !state.reloadHint}
+        onDismiss={closeEditor}
+        onSave={value => void saveActiveField(value)}
+        open={editing}
+        pending={state.saving || state.loading}
+        renderEditor={({ value, onChange, disabled }) => (
+          <div className="cu-identity-dialog-editor">
+            <MarkdownEditor
+              ariaLabel={`${activeConfig.label} markdown`}
+              className="cu-identity-editor__markdown"
+              invalid={editBytes > FIELD_MAX_BYTES}
+              onChange={next => {
+                setEditBytes(fieldBytes(next))
+                onChange(next)
+              }}
+              placeholder={activeConfig.placeholder}
+              value={value}
+            />
+            <div className={editBytes > FIELD_MAX_BYTES ? 'cu-field__error' : 'cu-field__hint'}>
+              {editBytes.toLocaleString()} bytes / {FIELD_MAX_BYTES.toLocaleString()} max
+            </div>
+            {state.reloadHint ? (
+              <Button
+                disabled={disabled}
+                onClick={() => void loadIdentityFiles()}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                <IconRefresh width={14} height={14} />
+                Reload latest and reapply draft
+              </Button>
+            ) : null}
+          </div>
+        )}
+        saveLabel="Save document"
+        size="large"
+        title={`Edit ${activeConfig.fileName}`}
+      />
     </section>
   )
 }

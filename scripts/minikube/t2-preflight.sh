@@ -8,6 +8,8 @@ set -euo pipefail
 set +x
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+T2_EVIDENCE_KIND=planner
+export T2_EVIDENCE_KIND
 # shellcheck source=scripts/minikube/t2-common.sh
 source "$SCRIPT_DIR/t2-common.sh"
 
@@ -49,6 +51,9 @@ main() {
   t2_resource_checks
   t2_postgres_check
   t2_deployment_check
+  t2_proxy_runtime_check "$T2_DEPLOYMENT_JSON"
+  t2_control_api_runtime_check "$T2_DEPLOYMENT_JSON"
+  t2_image_capability_fixture_check "$T2_DEPLOYMENT_JSON"
   t2_process_check
   t2_classify_transition
   t2_write_plan "$T2_PLAN_FILE"

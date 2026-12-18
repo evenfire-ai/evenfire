@@ -14,7 +14,9 @@ import {
   getRecipeSecrets,
 } from '@lib/api'
 import { useLlmAllowedModels } from '@lib/hooks/useLlmAllowedModels'
-import { LLM_PROVIDER_OPTIONS, getAllModelOptions } from '@lib/llm'
+import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilities'
+import { budgetUnitAllowedForProviders, getAllModelOptions, runtimeProviderOptions } from '@lib/llm'
+import { SubscriptionCapabilityNotice } from '../SubscriptionCapabilityNotice'
 import { ScopeSelector } from './ScopeSelector'
 import { DEFAULT_CURRENCY, DEFAULT_TIMEZONE } from './constants'
 import type { ScopeDimensionConfig, ScopeOption, TokenBudgetFormProps } from './types'
@@ -27,11 +29,6 @@ function parseNumber(raw: string): number | null {
   const n = Number(trimmed)
   return Number.isFinite(n) ? n : null
 }
-
-const PROVIDER_OPTIONS: ScopeOption[] = LLM_PROVIDER_OPTIONS.map(o => ({
-  value: o.value,
-  label: o.label,
-}))
 
 export function TokenBudgetForm({
   mode,
@@ -61,6 +58,18 @@ export function TokenBudgetForm({
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [scope, setScope] = useState<Record<string, string[]>>(initial?.scope ?? {})
   const [showErrors, setShowErrors] = useState(false)
+
+  // Grok stays out of the provider scope until the capability probe proves the
+  // flag on; a saved Grok scope value keeps a "(disabled)" label.
+  const subscriptionCapabilities = useSubscriptionCapabilities()
+  const grokEnabled =
+    subscriptionCapabilities.capabilities?.providers['grok-subscription']?.enabled ?? false
+  const savedProviders = initial?.scope?.provider
+  const grokAvailabilityKnown = subscriptionCapabilities.capabilities !== null
+  const providerOptions = useMemo<ScopeOption[]>(
+    () => runtimeProviderOptions({ grokEnabled, grokAvailabilityKnown, saved: savedProviders }),
+    [grokAvailabilityKnown, grokEnabled, savedProviders]
+  )
 
   // Dimension option sources (best-effort; a failed fetch just leaves a
   // dimension with no select options — the budget can still be saved).
@@ -134,7 +143,7 @@ export function TokenBudgetForm({
 
   const dimensions: ScopeDimensionConfig[] = useMemo(
     () => [
-      { key: 'provider', label: 'Provider', options: PROVIDER_OPTIONS },
+      { key: 'provider', label: 'Provider', options: providerOptions },
       {
         key: 'model',
         label: 'Model',
@@ -148,7 +157,7 @@ export function TokenBudgetForm({
       { key: 'host_ref', label: 'Agent', options: hostOptions },
       { key: 'llm_secret_name', label: 'Secret', options: secretOptions },
     ],
-    [teamOptions, userOptions, hostOptions, secretOptions, modelSuggestions]
+    [providerOptions, teamOptions, userOptions, hostOptions, secretOptions, modelSuggestions]
   )
 
   // Labels for already-selected team/user values so edited budgets show names.
@@ -169,8 +178,15 @@ export function TokenBudgetForm({
   const minStartInvalid = minStartValue === null || minStartValue < 0
   const maxTaskInvalid = maxTaskAmount.trim() !== '' && (maxTaskValue === null || maxTaskValue <= 0)
   const currencyInvalid = unit === 'cost' && currency.trim().length === 0
+  const codexCostInvalid =
+    unit === 'cost' && !budgetUnitAllowedForProviders('cost', scope.provider ?? [])
   const hasErrors =
-    nameInvalid || limitInvalid || minStartInvalid || maxTaskInvalid || currencyInvalid
+    nameInvalid ||
+    limitInvalid ||
+    minStartInvalid ||
+    maxTaskInvalid ||
+    currencyInvalid ||
+    codexCostInvalid
 
   // Live unpriced surfacing (§6.2): derived from the CURRENT form scope and the
   // loaded price list, not the saved snapshot — so it appears on create and
@@ -219,6 +235,7 @@ export function TokenBudgetForm({
 
   return (
     <form className="cu-create-content cu-tb-form" onSubmit={handleSubmit}>
+      <SubscriptionCapabilityNotice state={subscriptionCapabilities} />
       <FormSection title="Budget" description="A name and the limit this budget enforces.">
         <div className="cu-form-grid cu-form-grid--2">
           <Field
@@ -237,11 +254,21 @@ export function TokenBudgetForm({
               autoFocus
             />
           </Field>
-          <Field htmlFor="budget-unit" label="Unit" required>
+          <Field
+            htmlFor="budget-unit"
+            label="Unit"
+            required
+            error={
+              showErrors && codexCostInvalid
+                ? 'Codex subscription budgets must use unit tokens, not cost.'
+                : undefined
+            }
+          >
             <SelectInput
               id="budget-unit"
               value={unit}
               onChange={event => setUnit(event.target.value as 'cost' | 'tokens')}
+              invalid={showErrors && codexCostInvalid}
               disabled={saving}
             >
               <option value="cost">Cost (currency)</option>
@@ -331,7 +358,7 @@ export function TokenBudgetForm({
 
       <FormSection
         title="Thresholds"
-        description="Guardrails applied per task (enforcement arrives in a later phase)."
+        description="Guardrails applied per task. With Block enforcement, a task cannot start below the minimum remaining and is stopped once it exceeds the per-task cap. With Warn, neither stops a task."
       >
         <div className="cu-form-grid cu-form-grid--2">
           <Field

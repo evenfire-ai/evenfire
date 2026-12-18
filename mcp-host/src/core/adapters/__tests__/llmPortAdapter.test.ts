@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { SingleTurnProvider } from '../../../llm'
 import { ClaudeProvider } from '../../../llm/claude'
 import { OpenAIProvider } from '../../../llm/openai'
+import { officialChatProfile } from '../../../llm/openaiFamily/__tests__/familyHarness'
 import { LlmError, LlmErrorCode } from '../../errors'
 import { FinishReason } from '../../types'
 import { LlmPortAdapter } from '../llmPortAdapter'
@@ -264,6 +265,48 @@ describe('LlmPortAdapter usage reporting', () => {
     })
     expect(typeof event.request_id).toBe('string')
     expect(typeof event.ts).toBe('string')
+  })
+
+  it('does not enqueue Codex usage because proxy finalize owns the ledger', async () => {
+    const enqueue = vi.fn()
+    const onUsageRecorded = vi.fn()
+    const reporter = { enqueue, drain: vi.fn(), stop: vi.fn(), bufferSize: vi.fn() }
+    const provider: SingleTurnProvider = {
+      completeSingleTurn: vi.fn(),
+      completeSingleTurnWithTools: vi.fn().mockResolvedValue({
+        content: null,
+        tool_calls: [],
+        usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+        finish_reason: FinishReason.Stop,
+      }),
+      getProviderType: () => 'codex-subscription' as const,
+      classifyError: vi.fn(),
+    }
+    const adapter = new LlmPortAdapter(
+      provider,
+      'gpt-5.1',
+      'codex-subscription',
+      reporter as never,
+      {
+        host_ref: 'research-host',
+        context_ref: null,
+        llm_secret_name: null,
+      },
+      undefined,
+      undefined,
+      onUsageRecorded
+    )
+    await adapter.completeWithTools({
+      messages: [],
+      tools: [],
+      usageContext: {
+        source_kind: 'channel',
+        team_id: null,
+        user_id: null,
+      },
+    })
+    expect(onUsageRecorded).toHaveBeenCalled()
+    expect(enqueue).not.toHaveBeenCalled()
   })
 
   it('does not enqueue when usageContext is omitted', async () => {
@@ -579,7 +622,8 @@ describe('Cross-provider ToolCall normalization', () => {
       ],
       usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
     })
-    const openai = new OpenAIProvider(openaiClient as any, 'gpt-4o')
+    // The Chat decode; the Responses one is pinned in responsesProtocol.test.ts.
+    const openai = new OpenAIProvider(openaiClient as any, 'gpt-4o', officialChatProfile())
     const openaiResult = await openai.completeSingleTurnWithTools(
       [{ role: 'user', content: 'Search' }],
       [{ name: 'search', description: 'Search', parameters: {} }]
@@ -612,5 +656,101 @@ describe('Cross-provider ToolCall normalization', () => {
     expect(claudeResult.tool_calls![0]).toMatchObject(expectedToolCall)
     expect(typeof openaiResult.tool_calls![0].arguments).toBe('object')
     expect(typeof claudeResult.tool_calls![0].arguments).toBe('object')
+  })
+
+  it('preserves Codex insufficient_scope on the LlmError boundary', async () => {
+    const mockProvider: SingleTurnProvider = {
+      completeSingleTurn: vi.fn().mockRejectedValue(new Error('missing scope')),
+      completeSingleTurnWithTools: vi.fn(),
+      getProviderType: () => 'codex-subscription' as const,
+      classifyError: vi.fn(() => ({
+        code: LlmErrorCode.AuthenticationFailed,
+        retryable: false,
+        message: 'missing scope',
+        providerCode: 'insufficient_scope',
+      })),
+    }
+    const adapter = new LlmPortAdapter(mockProvider, 'gpt-5.3-codex', 'codex-subscription')
+    await expect(
+      adapter.complete({ messages: [{ role: 'user', content: 'Hi' }] })
+    ).rejects.toMatchObject({
+      code: LlmErrorCode.AuthenticationFailed,
+      providerCode: 'insufficient_scope',
+      retryable: false,
+    })
+  })
+})
+
+describe('LlmPortAdapter image destination degrade', () => {
+  const imageMessage = {
+    role: 'user' as const,
+    content: 'image',
+    imageOrigin: 'tool_result' as const,
+    contentParts: [
+      {
+        type: 'image' as const,
+        mimeType: 'image/png' as const,
+        data: 'cGl4ZWwtYnl0ZXM=',
+        source: {
+          kind: 'gfs' as const,
+          drive: 'main',
+          resourceId: 'a'.repeat(32),
+          gfsUri: `gfs://main/${'a'.repeat(32)}`,
+          version: 1,
+          name: 'pic.png',
+        },
+      },
+    ],
+  }
+
+  it('strips unverified image parts and continues the turn', async () => {
+    const completeSingleTurnWithTools = vi.fn().mockResolvedValue({
+      content: 'ok',
+      tool_calls: [],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: FinishReason.Stop,
+    })
+    const adapter = new LlmPortAdapter(
+      {
+        completeSingleTurn: vi.fn(),
+        completeSingleTurnWithTools,
+        getProviderType: () => 'openai' as const,
+        classifyError: vi.fn(),
+      },
+      'unknown-model',
+      'openai'
+    )
+    const messages = [structuredClone(imageMessage)]
+    const result = await adapter.completeWithTools({ messages, tools: [] })
+    expect(result.content).toBe('ok')
+    expect(completeSingleTurnWithTools).toHaveBeenCalledTimes(1)
+    const sent = completeSingleTurnWithTools.mock.calls[0][0]
+    expect(
+      sent.flatMap((m: { contentParts?: { type: string }[] }) => m.contentParts ?? [])
+    ).not.toEqual(expect.arrayContaining([expect.objectContaining({ type: 'image' })]))
+    expect(JSON.parse(sent[0].contentParts[0].text)).toMatchObject({
+      delivery: 'reference_only',
+      reason: 'model_image_input_unavailable',
+    })
+    expect(JSON.stringify(sent)).not.toContain('cGl4ZWwtYnl0ZXM=')
+  })
+
+  it('still rejects image parts that left the user visual message', async () => {
+    const adapter = new LlmPortAdapter(
+      {
+        completeSingleTurn: vi.fn(),
+        completeSingleTurnWithTools: vi.fn(),
+        getProviderType: () => 'openai' as const,
+        classifyError: vi.fn(),
+      },
+      'gpt-4o',
+      'openai'
+    )
+    await expect(
+      adapter.completeWithTools({
+        messages: [{ ...imageMessage, role: 'system', imageOrigin: undefined }],
+        tools: [],
+      })
+    ).rejects.toMatchObject({ code: LlmErrorCode.ImageInputUnknown })
   })
 })

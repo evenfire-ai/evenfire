@@ -12,8 +12,11 @@ import {
   retireDesktopUser,
   updateAdminUserContext,
 } from '../../services/directory/index.js'
+import {
+  disableIdentityByIdForUser,
+  listActiveIdentitiesWithoutAccount,
+} from '../../services/externalChannelIdentityRevocationService.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
-import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
   preferVerifiedMediumAccount,
@@ -26,21 +29,13 @@ async function userExists(userId: string): Promise<boolean> {
   return Boolean(await getAdminUserContext(userId))
 }
 
-function mediumLifecycleStatus(error: string): number {
-  if (error === 'unsupported_medium') return 400
-  if (error === 'telegram_target_required') return 400
-  if (error === 'slack_workspace_id_required') return 400
-  if (error === 'invalid_provider_workspace_id') return 400
-  return 500
-}
-
 export function createAdminUsersRouter(gateway: K8sGateway): Router {
   const router = Router()
 
   router.get('/admin/users', async (req, res, next) => {
     try {
       const q = String(req.query.q || '')
-      res.status(200).json({ items: await listUsers(q) })
+      res.status(200).json({ items: await listUsers(q, { includeRetired: true }) })
     } catch (error) {
       next(error)
     }
@@ -86,40 +81,39 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         res.status(404).json({ error: 'not_found' })
         return
       }
-      res
-        .status(200)
-        .json({ items: await listVerifiedMediumAccountsWithPreference(req.params.userId) })
+      res.status(200).json({
+        items: await listVerifiedMediumAccountsWithPreference(req.params.userId),
+        identities: await listActiveIdentitiesWithoutAccount(req.params.userId),
+      })
     } catch (error) {
       next(error)
     }
   })
 
-  router.post(
-    '/admin/users/:userId/workflow-approval-mediums/link-sessions',
+  router.delete(
+    '/admin/users/:userId/workflow-approval-mediums/identities/:identityId',
     async (req, res, next) => {
       try {
-        if (!(await userExists(req.params.userId))) {
-          res.status(404).json({ error: 'not_found' })
+        const userId = String(req.params.userId || '').trim()
+        if (!UUID_RE.test(userId)) {
+          res.status(400).json({ error: 'Invalid user id format' })
           return
         }
-        const result = await createMediumLinkSession({
-          userId: req.params.userId,
-          medium: String(req.body?.medium || '').trim(),
-          providerWorkspaceId: req.body?.providerWorkspaceId,
+        const identityId = String(req.params.identityId || '').trim()
+        if (!UUID_RE.test(identityId)) {
+          res.status(400).json({ error: 'Invalid identity id format' })
+          return
+        }
+        const disabled = await disableIdentityByIdForUser({
+          userId,
+          identityId,
+          reason: 'admin_removal',
         })
-        res.status(202).json({
-          linkSessionId: result.id,
-          nonce: result.nonce,
-          expiresAt: result.expiresAt,
-          deepLinkUrl: result.deepLinkUrl,
-        })
+        res.status(disabled ? 204 : 404).send()
       } catch (error) {
-        if (error instanceof Error) {
-          const status = mediumLifecycleStatus(error.message)
-          if (status !== 500) {
-            res.status(status).json({ error: error.message })
-            return
-          }
+        if (error instanceof Error && error.message === 'identity_has_account') {
+          res.status(409).json({ error: error.message })
+          return
         }
         next(error)
       }
@@ -181,6 +175,10 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         }
         if (result.error === 'no_accepted_invitation') {
           res.status(409).json({ error: 'no_accepted_invitation' })
+          return
+        }
+        if (result.error === 'oidc_linked') {
+          res.status(409).json({ error: 'oidc_linked' })
           return
         }
       }

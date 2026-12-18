@@ -5,19 +5,20 @@ export interface NavigationContextValue {
   navItem: NavItem
   selectedAgent: string | null
   selectedAgentRoute: AgentWorkspaceRoute
-  selectedContext: string | null
-  selectedTeam: string | null
   handleNavSelect: (item: NavItem) => void
   handleOpenAgentWorkspace: (agentName: string, route?: AgentWorkspaceRoute) => void
   handleSelectChatAgent: (
     agentName: string,
-    options?: { selectLatest?: boolean; chatId?: string; isRemote?: boolean; title?: string }
+    options?: {
+      selectLatest?: boolean
+      chatId?: string
+      title?: string
+      /** `false` for an implicit pick that must not wake the agent's host. */
+      wake?: boolean
+    }
   ) => void
   handleBackToAgents: () => void
-  handleOpenContextDetails: (contextId: string) => void
-  handleBackToContexts: () => void
-  handleOpenTeamDetails: (teamId: string) => void
-  handleBackToTeams: () => void
+  openSessionsSection: (agentFilter: string | null) => void
 }
 
 const NavigationContext = createContext<NavigationContextValue | null>(null)

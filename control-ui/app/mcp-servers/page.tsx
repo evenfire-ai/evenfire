@@ -7,100 +7,25 @@ import { useConfirmDialog } from '../../components/ConfirmDialog'
 import { DashboardLayout } from '../../components/DashboardLayout'
 import { McpServerTable } from '../../components/McpServerTable'
 import type {
-  ConnectorAccessPrincipal,
-  ConnectorAccessSummary,
-  ConnectorAccessSummaryMap,
+  ConnectorAgentBinding,
+  ConnectorAgentTarget,
 } from '../../components/McpServerTable.types'
 import { useToast } from '../../components/Toast'
 import {
-  apiSend,
-  getContextTeams,
-  getContextUsers,
+  McpServerUninstallIncompleteError,
+  deleteMcpServer,
   getContexts,
   getHosts,
   getMcpServers,
   isSilentApiError,
-  updateContext,
 } from '../../lib/api'
-import type { ContextResource, ContextSpec, HostResource, McpServerResource } from '../../lib/api'
+import type { ContextResource, McpServerResource } from '../../lib/api'
 import {
-  contextNamesForConnector,
-  mergeAccessSummaries,
-  sortAccessPrincipals,
-} from '../../lib/connectorAccess'
-import { buildContextUpdatePayload, contextMutationError } from '../../lib/contextMutation'
-
-function resourceName(resource: { metadata?: { name?: string } }): string {
-  return resource.metadata?.name || 'unknown'
-}
-
-function resourceNamespace(resource: { metadata?: { namespace?: string } }): string {
-  return resource.metadata?.namespace || 'default'
-}
-
-function connectorKey(connector: McpServerResource): string {
-  return `${resourceNamespace(connector)}/${resourceName(connector)}`
-}
-
-function getContextRef(resource: { spec?: Record<string, unknown> }): string {
-  const contextRef = resource.spec?.contextRef
-  return typeof contextRef === 'string' ? contextRef.trim() : ''
-}
-
-function agentsForContext(hosts: HostResource[], contextRef: string): ConnectorAccessPrincipal[] {
-  return sortAccessPrincipals(
-    hosts
-      .filter(host => getContextRef(host) === contextRef)
-      .map(host => {
-        const name = resourceName(host)
-        return { id: name, label: name }
-      })
-  )
-}
-
-async function loadContextAccess(
-  contextRef: string,
-  hosts: HostResource[]
-): Promise<readonly [ConnectorAccessSummary, boolean]> {
-  const [usersResult, teamsResult] = await Promise.allSettled([
-    getContextUsers(contextRef),
-    getContextTeams(contextRef),
-  ])
-  const accessLoadFailed = usersResult.status === 'rejected' || teamsResult.status === 'rejected'
-  if (usersResult.status === 'rejected') {
-    console.warn(`Failed to load users for context ${contextRef}:`, usersResult.reason)
-  }
-  if (teamsResult.status === 'rejected') {
-    console.warn(`Failed to load teams for context ${contextRef}:`, teamsResult.reason)
-  }
-  const users =
-    usersResult.status === 'fulfilled'
-      ? sortAccessPrincipals(
-          (usersResult.value.items ?? []).map(user => ({
-            id: user.id,
-            label: user.displayName || user.name || user.email || user.id,
-          }))
-        )
-      : []
-  const teams =
-    teamsResult.status === 'fulfilled'
-      ? sortAccessPrincipals(
-          (teamsResult.value.items ?? []).map(team => ({
-            id: team.id,
-            label: team.name || team.id,
-          }))
-        )
-      : []
-
-  return [
-    {
-      agents: agentsForContext(hosts, contextRef),
-      users,
-      teams,
-    },
-    accessLoadFailed,
-  ] as const
-}
+  addConnectorToAgentContexts,
+  connectorAccessMutationError,
+  connectorAgentBindingsFromContexts,
+  connectorAgentTargetsFromHosts,
+} from '../../lib/connectorAccessManagement'
 
 export default function McpServersPage() {
   const router = useRouter()
@@ -109,18 +34,18 @@ export default function McpServersPage() {
   const [error, setError] = useState('')
   const [mcpServers, setMcpServers] = useState<McpServerResource[]>([])
   const [contexts, setContexts] = useState<ContextResource[]>([])
-  const [accessByConnectorKey, setAccessByConnectorKey] = useState<ConnectorAccessSummaryMap>({})
-  const [accessWarning, setAccessWarning] = useState('')
+  const [agentTargets, setAgentTargets] = useState<ConnectorAgentTarget[]>([])
+  const [bindingsByConnectorName, setBindingsByConnectorName] = useState<
+    Record<string, ConnectorAgentBinding[]>
+  >({})
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
-  const [updatingContextMembershipKey, setUpdatingContextMembershipKey] = useState<string | null>(
-    null
-  )
+  const [updatingAgentAccessKey, setUpdatingAgentAccessKey] = useState<string | null>(null)
   const { confirm, confirmDialog } = useConfirmDialog()
 
-  async function loadAll() {
+  /** Resolves to the load error it displayed, or '' when the reload succeeded. */
+  async function loadAll(): Promise<string> {
     setLoading(true)
     setError('')
-    setAccessWarning('')
     try {
       const [serversResult, hostsResult, contextsResult] = await Promise.all([
         getMcpServers(),
@@ -128,51 +53,19 @@ export default function McpServersPage() {
         getContexts(),
       ])
       const connectors = (serversResult.items || []) as McpServerResource[]
-      const hosts = (hostsResult.items || []) as HostResource[]
+      const hosts = hostsResult.items || []
       const nextContexts = (contextsResult.items || []) as ContextResource[]
-      const contextRefs = [
-        ...new Set(
-          nextContexts
-            .map(context => String(context.metadata?.name || context.spec?.contextId || '').trim())
-            .filter(Boolean)
-        ),
-      ]
-      const accessResults = await Promise.all(
-        contextRefs.map(
-          async contextRef => [contextRef, await loadContextAccess(contextRef, hosts)] as const
-        )
-      )
-      const accessByContext = new Map(
-        accessResults.map(([contextRef, [summary]]) => [contextRef, summary] as const)
-      )
-      const accessLoadFailed = accessResults.some(([, [, failed]]) => failed)
-      if (accessLoadFailed) {
-        setAccessWarning(
-          'Some connector access data could not be loaded. User or team access may be incomplete.'
-        )
-      }
-      const nextAccessByConnectorKey = connectors.reduce<ConnectorAccessSummaryMap>(
-        (acc, connector) => {
-          const connectorName = resourceName(connector)
-          const connectorContexts = contextNamesForConnector(nextContexts, connectorName)
-          if (connectorContexts.length > 0) {
-            acc[connectorKey(connector)] = mergeAccessSummaries(
-              connectorContexts.map(
-                contextRef =>
-                  accessByContext.get(contextRef) ?? { agents: [], users: [], teams: [] }
-              )
-            )
-          }
-          return acc
-        },
-        {}
-      )
+      const nextAgentTargets = connectorAgentTargetsFromHosts(hosts)
       setMcpServers(connectors)
       setContexts(nextContexts)
-      setAccessByConnectorKey(nextAccessByConnectorKey)
+      setAgentTargets(nextAgentTargets)
+      setBindingsByConnectorName(connectorAgentBindingsFromContexts(nextContexts, nextAgentTargets))
+      return ''
     } catch (e) {
-      if (isSilentApiError(e)) return
-      setError(e instanceof Error ? e.message : 'Failed to load connectors')
+      if (isSilentApiError(e)) return ''
+      const message = e instanceof Error ? e.message : 'Failed to load connectors'
+      setError(message)
+      return message
     } finally {
       setLoading(false)
     }
@@ -190,108 +83,54 @@ export default function McpServersPage() {
     setDeletingKey(key)
     setError('')
     try {
-      await apiSend('DELETE', `/api/v1/admin/mcp-servers/${encodeURIComponent(server.name)}`)
+      await deleteMcpServer(server.name)
       await loadAll()
       showToast(`Connector ${key} deleted.`, { tone: 'success' })
     } catch (e) {
       if (isSilentApiError(e)) return
+      if (e instanceof McpServerUninstallIncompleteError) {
+        // Part of the cleanup already ran (e.g. agent access removed) while the
+        // connector stays listed; reload so the row reflects that before retrying.
+        const refreshError = await loadAll()
+        setError(
+          [
+            `${key}: ${e.message}`,
+            refreshError && `The list could not be refreshed: ${refreshError}`,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        )
+        return
+      }
       setError(e instanceof Error ? e.message : `Failed to delete ${key}`)
     } finally {
       setDeletingKey(null)
     }
   }
 
-  function handleOpenContext(contextName: string) {
-    const trimmed = contextName.trim()
-    if (!trimmed) return
-    router.push(CONTROL_ROUTES.contexts.connectors(trimmed))
-  }
-
-  function contextName(context: ContextResource): string {
-    return String(context.metadata?.name || context.spec?.contextId || '').trim()
-  }
-
-  function contextSpec(context: ContextResource): ContextSpec {
-    const name = contextName(context)
-    return {
-      contextId: context.spec?.contextId || name,
-      description: context.spec?.description,
-      mcpServers: Array.isArray(context.spec?.mcpServers) ? context.spec.mcpServers : [],
-      sharedFileSystems: context.spec?.sharedFileSystems ?? [],
-    }
-  }
-
-  async function addConnectorToContexts(
+  async function addConnectorToAgents(
     server: { name: string; namespace: string },
-    contextNames: string[]
-  ) {
+    agents: Array<{ name: string; contextRef: string }>
+  ): Promise<boolean> {
     const key = `${server.namespace}/${server.name}`
-    const targets = contexts.filter(context => contextNames.includes(contextName(context)))
-    if (targets.length !== contextNames.length) {
-      setError('One or more selected contexts could not be loaded. Please refresh and try again.')
-      return
-    }
-
-    setUpdatingContextMembershipKey(key)
+    setUpdatingAgentAccessKey(key)
     setError('')
     try {
-      await Promise.all(
-        targets.map(context => {
-          const name = contextName(context)
-          const spec = contextSpec(context)
-          return updateContext(
-            name,
-            buildContextUpdatePayload(context.metadata?.resourceVersion, {
-              ...spec,
-              mcpServers: Array.from(new Set([...spec.mcpServers, server.name])),
-            })
-          )
-        })
-      )
+      await addConnectorToAgentContexts(server, agents, contexts)
       await loadAll()
       showToast(
-        contextNames.length === 1
-          ? `Connector ${server.name} added to context.`
-          : `Connector ${server.name} added to ${contextNames.length} contexts.`,
+        agents.length === 1
+          ? `Connector ${server.name} added to agent ${agents[0].name}.`
+          : `Connector ${server.name} added to ${agents.length} agents.`,
         { tone: 'success' }
       )
+      return true
     } catch (e) {
-      if (isSilentApiError(e)) return
-      setError(contextMutationError(e, `Failed to add ${server.name} to contexts`))
+      if (isSilentApiError(e)) return false
+      setError(connectorAccessMutationError(e, `Failed to give agents access to ${server.name}`))
+      return false
     } finally {
-      setUpdatingContextMembershipKey(null)
-    }
-  }
-
-  async function removeConnectorFromContext(
-    server: { name: string; namespace: string },
-    targetContextName: string
-  ) {
-    const key = `${server.namespace}/${server.name}`
-    const target = contexts.find(context => contextName(context) === targetContextName)
-    if (!target) {
-      setError('Context could not be loaded. Please refresh and try again.')
-      return
-    }
-
-    setUpdatingContextMembershipKey(key)
-    setError('')
-    try {
-      const spec = contextSpec(target)
-      await updateContext(
-        targetContextName,
-        buildContextUpdatePayload(target.metadata?.resourceVersion, {
-          ...spec,
-          mcpServers: spec.mcpServers.filter(name => name !== server.name),
-        })
-      )
-      await loadAll()
-      showToast(`Connector ${server.name} removed from ${targetContextName}.`, { tone: 'success' })
-    } catch (e) {
-      if (isSilentApiError(e)) return
-      setError(contextMutationError(e, `Failed to remove ${server.name} from context`))
-    } finally {
-      setUpdatingContextMembershipKey(null)
+      setUpdatingAgentAccessKey(null)
     }
   }
 
@@ -302,30 +141,18 @@ export default function McpServersPage() {
   return (
     <DashboardLayout>
       {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
-      {accessWarning ? (
-        <div className="cu-banner cu-banner--warning" role="status">
-          {accessWarning}
-        </div>
-      ) : null}
       <McpServerTable
         items={mcpServers as any}
-        accessByConnectorKey={accessByConnectorKey}
-        contexts={contexts
-          .map(context => ({
-            name: contextName(context),
-            description: context.spec?.description,
-            mcpServers: context.spec?.mcpServers ?? [],
-          }))
-          .filter(context => context.name)}
-        onOpenContext={handleOpenContext}
-        onAddToContexts={addConnectorToContexts}
-        onRemoveFromContext={removeConnectorFromContext}
-        updatingContextMembershipKey={updatingContextMembershipKey}
+        agentBindingsByConnectorName={bindingsByConnectorName}
+        agentTargets={agentTargets}
+        onAddToAgents={addConnectorToAgents}
+        updatingAgentAccessKey={updatingAgentAccessKey}
         onDelete={handleDelete}
-        onEdit={server => router.push(CONTROL_ROUTES.connectors.edit(server.name))}
+        onOpen={server => router.push(CONTROL_ROUTES.connectors.detail(server.name))}
         deletingKey={deletingKey}
         onRefresh={loadAll}
         onCreate={() => router.push(CONTROL_ROUTES.connectors.new)}
+        onAddRemote={() => router.push(CONTROL_ROUTES.connectors.remoteNew)}
         onInstallFromRegistry={() => router.push(CONTROL_ROUTES.marketplace.root)}
         refreshing={loading}
         loading={loading && mcpServers.length === 0}

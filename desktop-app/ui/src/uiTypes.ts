@@ -1,8 +1,10 @@
+import type { FileClassification } from '@clerum/gfs-interaction-policy'
 import type {
   ChatMessageAttachment,
   HostActivityEvent,
   MessageToolStep,
   SessionTokensLite,
+  ShellCardDescriptor,
 } from '../../src/types'
 import type {
   AgentWorkspaceRoute as AgentWorkspaceRouteValue,
@@ -105,6 +107,14 @@ export type ToastMessage = {
   tone: Tone
   text: string
   durationMs?: number
+  /** Optional inline action (e.g. "Discard all" after a kept-payload event). */
+  action?: ToastMessageAction
+}
+
+export type ToastMessageAction = {
+  label: string
+  ariaLabel?: string
+  onAction: () => void
 }
 
 export type AppNotificationKind =
@@ -133,6 +143,13 @@ export type WorkflowCompletionNotificationTarget = {
   completedAt: string
 }
 
+/**
+ * How an approval notification was resolved. `already_decided` is the Host
+ * refusing a request another surface or device decided first: it does not say
+ * which way, so the notification only stops offering a decision.
+ */
+export type ApprovalNotificationState = 'approved' | 'denied' | 'already_decided'
+
 export type AppNotification = {
   id: string
   kind: AppNotificationKind
@@ -148,7 +165,7 @@ export type AppNotification = {
     requestId: string
     displayName?: string
   }
-  approvalState?: 'approved' | 'denied'
+  approvalState?: ApprovalNotificationState
   workflow?: WorkflowCompletionNotificationTarget
   sdk?: SdkNotificationTarget
   dedupeKey?: string
@@ -159,13 +176,48 @@ export type AppErrorKind = 'network' | 'auth' | 'validation' | 'upstream' | 'wak
 export type FailedAgentSend = {
   content: string
   attachments: ComposerImageAttachment[]
+  files: ReadyComposerFileAttachment[]
   references: ComposerReferenceAttachment[]
   message: string
   kind: AppErrorKind
   timestamp: number
+  /**
+   * Send identity of the failed attempt (issue #654). Lets the recovery path tie
+   * the retained snapshot to its owner/chat/message instead of guessing, and
+   * never overwrite the composer of a different chat or a newer draft.
+   */
+  agentRef?: string
+  chatId?: string | null
+  /**
+   * The composer the send was issued from, as the sender supplied it: the blank
+   * (or still attachment-live promoted) composer's draft-owner id, otherwise the
+   * workspace chat tab id of an ordinary saved-chat composer; null when neither
+   * was supplied. Only the draft-owner case matches a saved binding, so a tab id
+   * is inert for handoff handling. Held in memory with the failure; nothing is
+   * persisted.
+   */
+  workspaceTabId?: string | null
+  userMessageId?: string
+  /** Model validated by the image guard when this attempt carried images. */
+  model?: string
+  /**
+   * The Host answered the text but never received the documents (#678 D13).
+   * Only the documents can be recovered; a retry would send the text again.
+   */
+  answeredWithoutFiles?: boolean
+  /**
+   * With `answeredWithoutFiles`: the documents the Host did not admit. The Host
+   * already read the others, so recovery brings back only these.
+   */
+  undeliveredFileIds?: string[]
 }
 
 export type HostConnectionTone = 'healthy' | 'degraded' | 'offline'
+
+export interface ApprovalInputPreview {
+  text: string
+  truncated: boolean
+}
 
 export interface SuspendedInfo {
   requestId: string
@@ -173,6 +225,17 @@ export interface SuspendedInfo {
   /** Raw tool name (e.g. `clerum__plot_pnl`) — lets the approval label surface
    *  the function when the display name is generic. */
   toolName?: string
+  /** U5 (mcp-oauth reactive consent): `'connect_required'` makes the stepper
+   *  render a "Connect <server>" prompt instead of Approve/Deny. `mcpServerName`
+   *  is the server to connect. Absent on ordinary approval suspensions. */
+  reason?: string
+  mcpServerName?: string
+  /** `false` when the host refuses to allowlist this call (hides "Always
+   *  approve"). Absent means allowed. */
+  alwaysApproveAllowed?: false
+  inputPreview?: ApprovalInputPreview
+  /** Auto shell card. Absent means today's Approve / Always approve / Deny buttons. */
+  shellCard?: ShellCardDescriptor
 }
 
 export interface TaskProgress {
@@ -244,6 +307,59 @@ export type ComposerImageAttachment = {
   previewDataUrl: string
 }
 
+/** Captures one composer owner and clear lifetime for an asynchronous image read. */
+export type ComposerImageReadOwner = {
+  ownerKey: string
+  clearGeneration: number
+  acceptedAgentRef: string | null
+}
+
+type ComposerFileAttachmentBase = {
+  id: string
+  addedOrder?: number
+  type: 'file'
+  filename: string
+  /** Size the picker reported; the bytes read must match it. */
+  sizeBytes: number
+  /** Media type the browser attached to the file; empty when it has none. */
+  declaredMediaType: string
+}
+
+/**
+ * A document picked for the current message (#678). It is read completely in
+ * the renderer (`selected` → `reading`) before it can be sent; only a `ready`
+ * file travels, as an inline `kind:'file'` attachment. A file that is refused
+ * or cannot be read never stays in this list: it becomes a
+ * `ComposerFileRefusal` instead.
+ */
+export type ComposerFileAttachment = ComposerFileAttachmentBase &
+  (
+    | { status: 'reading' }
+    | {
+        status: 'ready'
+        classification: FileClassification
+        dataBase64: string
+        digestHex: string
+      }
+  )
+
+/** A document that is fully read and hashed: the only state that can be sent. */
+export type ReadyComposerFileAttachment = Extract<ComposerFileAttachment, { status: 'ready' }>
+
+/** The outcome of reading a picked document: ready to send, or the reason it cannot be. */
+export type ComposerFileReadResult =
+  | ReadyComposerFileAttachment
+  | (ComposerFileAttachmentBase & { status: 'failed'; error: string })
+
+/**
+ * Why a picked document was not attached (#678). Shown as a notice until the
+ * next attach, a send or an agent change.
+ */
+export type ComposerFileRefusal = {
+  id: string
+  text: string
+}
+
 export type ComposerPluginReference = {
   id: string
   addedOrder?: number
@@ -280,6 +396,23 @@ export type ComposerGlobalFileReference = {
   drive: string
   gfsUri: string
   label: string
+  /** Version and size the picker listed; they become the structured FileReference (#666). */
+  version: number
+  bytes: number
+}
+
+/**
+ * A Global Files folder named as the place the message is about. It carries no
+ * version or size: a folder changes whenever something is created inside it.
+ */
+export type ComposerGlobalFolderReference = {
+  id: string
+  addedOrder?: number
+  type: 'global_folder'
+  resourceId: string
+  drive: string
+  gfsUri: string
+  label: string
 }
 
 export type ComposerReferenceAttachment =
@@ -287,3 +420,4 @@ export type ComposerReferenceAttachment =
   | ComposerConnectorReference
   | ComposerAgentFileReference
   | ComposerGlobalFileReference
+  | ComposerGlobalFolderReference

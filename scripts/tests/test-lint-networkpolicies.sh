@@ -4,19 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 
-# The minikube k8s-api-ip patch is a machine-specific, gitignored file rendered
-# at setup time. On a developer box with a live minikube it may already exist;
-# this test shadows it with a dummy render below. Save the real one (if any) and
-# restore it on EXIT so the test leaves the working tree exactly as it found it.
-MINIKUBE_API_IP_PATCH=""
-MINIKUBE_API_IP_PATCH_BACKUP=""
-MINIKUBE_API_IP_PATCH_PREEXISTING=0
+# The minikube overlay renders two generated, gitignored patches
+# (k8s-api-ip.yaml and profile-ui-origin.yaml). A developer's checkout may hold
+# real ones for a live profile -- possibly while a T2 run is deploying from it --
+# so this test renders a COPY of deploy/ and never writes into the checkout.
 cleanup() {
-  if [[ "${MINIKUBE_API_IP_PATCH_PREEXISTING}" -eq 1 ]]; then
-    cp "${MINIKUBE_API_IP_PATCH_BACKUP}" "${MINIKUBE_API_IP_PATCH}"
-  elif [[ -n "${MINIKUBE_API_IP_PATCH:-}" && -f "${MINIKUBE_API_IP_PATCH}" ]]; then
-    rm -f "${MINIKUBE_API_IP_PATCH}"
-  fi
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -151,30 +143,34 @@ ${PUBLIC_EXCEPT_BLOCK}"
 run_lint "${TMP_DIR}/public-with-excepts.yaml" >/dev/null
 echo "PASS: lint-networkpolicies allows public-only exception set with explicit ports"
 
-# The minikube overlay references patches/k8s-api-ip.yaml, which is rendered
-# from a gitignored template at setup time (deploy/scripts/minikube-detect-k8s-api-ip.sh)
-# and absent on a fresh checkout — so `kubectl kustomize` would abort with a
-# "no such file" evalsymlink error before ever reaching a lint verdict. Render
-# it inline here from the template with a placeholder CIDR, exactly as the
-# single-writer CI step does (.github/workflows/ci-public.yml), so this test
-# exercises the real rendered overlay instead of failing on a missing env file.
-MINIKUBE_API_IP_TEMPLATE="${ROOT}/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template"
-MINIKUBE_API_IP_PATCH="${ROOT}/deploy/overlays/minikube/patches/k8s-api-ip.yaml"
-if [[ ! -f "${MINIKUBE_API_IP_TEMPLATE}" ]]; then
-  echo "FAIL: missing ${MINIKUBE_API_IP_TEMPLATE}; cannot render the minikube k8s-api-ip patch" >&2
-  exit 1
-fi
-if [[ -f "${MINIKUBE_API_IP_PATCH}" ]]; then
-  # A developer's real rendered patch is present — preserve it so the dummy
-  # render below doesn't clobber it; the EXIT trap restores it verbatim.
-  MINIKUBE_API_IP_PATCH_BACKUP="${TMP_DIR}/k8s-api-ip.yaml.orig"
-  cp "${MINIKUBE_API_IP_PATCH}" "${MINIKUBE_API_IP_PATCH_BACKUP}"
-  MINIKUBE_API_IP_PATCH_PREEXISTING=1
-fi
-sed 's#__K8S_API_IP__#10.96.0.1#g' "${MINIKUBE_API_IP_TEMPLATE}" >"${MINIKUBE_API_IP_PATCH}"
+# The minikube overlay patches with two generated, gitignored files absent on a
+# fresh checkout, so `kubectl kustomize` would abort with an evalsymlink error
+# before reaching a lint verdict. Render a copy of deploy/ instead: k8s-api-ip
+# from its template with a placeholder CIDR (as the single-writer CI step does)
+# and profile-ui-origin through its real generator, for a shared profile and an
+# empty profile cache. The checkout's own generated files are only fingerprinted
+# to prove they are left byte for byte.
+root_generated_digest() {
+  local f
+  for f in k8s-api-ip.yaml profile-ui-origin.yaml; do
+    f="${ROOT}/deploy/overlays/minikube/patches/${f}"
+    if [[ -f "${f}" ]]; then shasum -a 256 "${f}" | awk '{print $1}'; else echo absent; fi
+  done
+}
+ROOT_GENERATED_BEFORE="$(root_generated_digest)"
+MINIKUBE_COPY="${TMP_DIR}/render-copy"
+mkdir -p "${MINIKUBE_COPY}"
+cp -R "${ROOT}/deploy" "${MINIKUBE_COPY}/deploy"
+MINIKUBE_COPY_OVERLAY="${MINIKUBE_COPY}/deploy/overlays/minikube"
+sed 's#__K8S_API_IP__#10.96.0.1#g' "${MINIKUBE_COPY_OVERLAY}/patches/k8s-api-ip.yaml.template" \
+  >"${MINIKUBE_COPY_OVERLAY}/patches/k8s-api-ip.yaml"
+CLERUM_PROFILE_CACHE_ROOT="${TMP_DIR}/profile-cache" \
+  env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+  bash "${ROOT}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context clerum-test --overlay-dir "${MINIKUBE_COPY_OVERLAY}" >/dev/null
 
 MINIKUBE_RENDERED="${TMP_DIR}/minikube-rendered.yaml"
-kubectl kustomize "${ROOT}/deploy/overlays/minikube" >"${MINIKUBE_RENDERED}"
+kubectl kustomize "${MINIKUBE_COPY_OVERLAY}" >"${MINIKUBE_RENDERED}"
 RUBYOPT=--disable=gems ruby -ryaml -e '
   forbidden = %w[allow-dns-egress-sandbox-ui deny-all-sandbox-ui]
   required = %w[sandbox-ui-static-deny-all sandbox-ui-static-dns-egress]
@@ -218,3 +214,78 @@ RUBYOPT=--disable=gems ruby -ryaml -e '
   abort("sandbox-ui static slice must render renamed baseline policies: #{missing.join(", ")}") unless missing.empty?
 ' "${MINIKUBE_RENDERED}"
 echo "PASS: minikube sandbox-ui static policies do not take HCC-owned deny-all/DNS ownership and retain kube-dns-only DNS egress"
+
+RUBYOPT=--disable=gems ruby -ryaml -e '
+  ingress = nil
+  egress = nil
+  YAML.load_stream(File.read(ARGV.fetch(0))) do |doc|
+    next unless doc.is_a?(Hash) && doc["kind"] == "NetworkPolicy"
+    next unless doc.dig("metadata", "namespace") == "control-plane"
+    case doc.dig("metadata", "name")
+    when "codex-llm-proxy-ingress" then ingress = doc
+    when "codex-llm-proxy-egress" then egress = doc
+    end
+  end
+  abort("rendered overlay is missing codex-llm-proxy-ingress") unless ingress
+  abort("rendered overlay is missing codex-llm-proxy-egress") unless egress
+
+  ingress_ports = Array(ingress.dig("spec", "ingress")).flat_map { |rule| Array(rule["ports"]).map { |port| port["port"] } }
+  abort("codex-llm-proxy-ingress must expose 8080/8081/9090") unless ([8080, 8081, 9090] - ingress_ports).empty?
+
+  Array(ingress.dig("spec", "ingress")).each_with_index do |rule, rule_idx|
+    abort("codex-llm-proxy-ingress[#{rule_idx}] must declare from") if Array(rule["from"]).empty?
+    Array(rule["from"]).each do |peer|
+      abort("codex-llm-proxy-ingress must not use a namespace-wide selector") if peer == { "namespaceSelector" => {} } || peer == { "podSelector" => {} }
+    end
+  end
+
+  forbidden_apps = %w[control-api control-postgres host-context-controller workflow-recipes mcp-host]
+  saw_gateway = false
+  saw_public = false
+  Array(egress.dig("spec", "egress")).each_with_index do |rule, rule_idx|
+    Array(rule["to"]).each do |peer|
+      app = peer.dig("podSelector", "matchLabels", "app")
+      abort("codex-llm-proxy-egress[#{rule_idx}] must not allow #{app}") if forbidden_apps.include?(app)
+      saw_gateway = true if app == "control-api-rpc-gateway"
+      ip = peer.dig("ipBlock", "cidr")
+      next unless ip == "0.0.0.0/0"
+      saw_public = true
+      excepts = Array(peer.dig("ipBlock", "except"))
+      abort("codex-llm-proxy-egress public HTTPS is missing private-range exceptions") if excepts.empty?
+      abort("codex-llm-proxy-egress public HTTPS is missing metadata exception") unless excepts.include?("169.254.0.0/16")
+    end
+  end
+  abort("codex-llm-proxy-egress must allow control-api-rpc-gateway") unless saw_gateway
+  abort("codex-llm-proxy-egress must allow public HTTPS with exceptions") unless saw_public
+' "${MINIKUBE_RENDERED}"
+echo "PASS: rendered Codex proxy NetworkPolicies stay narrowly scoped"
+
+BROAD_RENDERED="${TMP_DIR}/minikube-rendered-broad-proxy.yaml"
+RUBYOPT=--disable=gems ruby -ryaml -e '
+  docs = []
+  YAML.load_stream(File.read(ARGV.fetch(0))) do |doc|
+    next unless doc.is_a?(Hash)
+    if doc["kind"] == "NetworkPolicy" && doc.dig("metadata", "name") == "codex-llm-proxy-egress"
+      doc["spec"] ||= {}
+      doc["spec"]["egress"] ||= []
+      doc["spec"]["egress"] << {
+        "ports" => [{ "port" => 443, "protocol" => "TCP" }],
+        "to" => [{ "ipBlock" => { "cidr" => "0.0.0.0/0" } }]
+      }
+    end
+    docs << doc
+  end
+  File.write(ARGV.fetch(1), docs.map { |doc| YAML.dump(doc) }.join("---\n"))
+' "${MINIKUBE_RENDERED}" "${BROAD_RENDERED}"
+if run_lint "${BROAD_RENDERED}" >/tmp/lint-netpol-codex-broad.out 2>&1; then
+  echo "FAIL: Codex proxy broad public egress without exceptions should fail" >&2
+  exit 1
+fi
+grep -q "without public-only exceptions" /tmp/lint-netpol-codex-broad.out
+echo "PASS: lint-networkpolicies rejects a broad Codex proxy egress mutation"
+
+[[ "$(root_generated_digest)" == "${ROOT_GENERATED_BEFORE}" ]] || {
+  echo "FAIL: the checkout's generated minikube patches changed during the test" >&2
+  exit 1
+}
+echo "PASS: the checkout's generated minikube patches are left byte for byte"

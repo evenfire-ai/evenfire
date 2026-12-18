@@ -7,18 +7,24 @@ URLs, DSNs, credentials, customer data, or raw runtime logs.
 ## Scope and entry points
 
 The contract is local-development-only. It requires a clean development
-branch descended from the current `origin/dev`, a generated profile owned by
-that worktree and `HEAD`, and an explicit Kubernetes context for that profile.
+branch descended from the current `origin/dev` (the commit pinned when the lane
+takes its profile lease; see Ownership and concurrency), a generated profile owned by
+that canonical worktree path plus branch, and an explicit Kubernetes context
+for that profile. Exact-HEAD freshness is proved by the deployed marker and
+gate evidence, not by reallocating a profile after every commit.
 It refuses protected branches, production/GKE/Cloudflare contexts, shared
 profiles, ambiguous ownership, and Kubernetes contexts whose cluster endpoint
 does not resolve to a local Minikube address.
 
-Run the read-only planner first. It is not T0, T1, or T2. Default
+Run the cluster-read-only planner first. It may write ignored local
+lock/evidence metadata, but it does not mutate the cluster and is not T0, T1,
+or T2. Default
 `T2_PLAN_MODE=false` fails loud on `full-bootstrap` and never calls
 `pre-gate-sync`:
 
 ```bash
-make minikube-t2-preflight MINIKUBE_PROFILE=<generated-profile>
+MINIKUBE_PROFILE=<generated-profile> CONTROL_API_REAL_PG_CONTEXT=<verified-context> \
+  make minikube-t2-preflight
 ```
 
 The full orchestrator uses the same checks as a planner (`T2_PLAN_MODE=true`
@@ -27,23 +33,68 @@ transition, T0, T1, and the exact-head T2 verdict (`T2_PLAN_MODE=false` and
 the plan must be `already-synced`):
 
 ```bash
-make minikube-t2 MINIKUBE_PROFILE=<generated-profile>
+MINIKUBE_PROFILE=<generated-profile> CONTROL_API_REAL_PG_CONTEXT=<verified-context> \
+  make minikube-t2
 ```
 
 After T0 and T1 are already green on the same HEAD and owned profile, close
 T2 without re-running those lanes:
 
 ```bash
-make minikube-t2-runtime MINIKUBE_PROFILE=<generated-profile>
+MINIKUBE_PROFILE=<generated-profile> CONTROL_API_REAL_PG_CONTEXT=<verified-context> \
+  make minikube-t2-runtime
 ```
 
 `make minikube-t2-runtime` is valid only when the pre-gate marker already
-matches HEAD. `make minikube-pre-gate-sync` reconciles the profile; it does
-not emit a T2 verdict.
+matches HEAD and the current source fingerprint. `make minikube-pre-gate-sync`
+reconciles the profile; it does not emit a T2 verdict.
 
 The profile helper that generated the profile remains the source of truth for
-the profile metadata and random localhost port mapping. Do not copy ports from
-another worktree or use shared fixed ports.
+the profile metadata and random localhost port mapping. Resolve it from
+this worktree's `scripts/minikube-profiles/branch.mk`. A legacy creation
+SHA is historical metadata; it does not override stable worktree+branch
+ownership. Persisted `ports.env` is allocated once. Missing, corrupt, or
+ambiguous metadata fails closed; never regenerate or copy another lane's ports.
+
+First-hand entry point `scripts/minikube-profiles/branch.mk`:
+
+```bash
+MINIKUBE_PROFILE=<owned-profile> \
+  make -f scripts/minikube-profiles/branch.mk branch-profile-pf
+
+MINIKUBE_PROFILE=<owned-profile> \
+  make -f scripts/minikube-profiles/branch.mk branch-profile-health
+```
+
+Implementation: `scripts/minikube-profiles/branch-profile.sh`.
+HARD DENY: do not `ls`/`cat` `~/.cache/clerum/minikube-profiles/`.
+This is the host-side hold for Control UI / Desktop. Profile-owned random
+ports only (never shared `:3000`/`:8090`). `make minikube-pf-all-bg` is a
+gate refresh only; it must not replace `branch-profile-pf`. Do not start UI
+PFs from a sandboxed agent shell (hooks/PATH; runners clean children). A
+`make ... branch-profile-pf` that prints `PF` lines and exits 0 can still
+leave registered-but-dead pidfiles; the planner then fail-louds
+`PORT_FORWARD_CONFLICT` + `DEVELOPMENT_SCOPE_REQUIRED` before a transition.
+`T2_PORT_FORWARD_COMMAND` does not skip that pre-transition check. Restore
+with a lasting host hold + `branch-profile-health`, then re-enter
+`make minikube-t2`. Run the make target on the host. Do not kill this
+lane's `branch-profile-pf`.
+Inner `pre-gate-sync` may use `--skip-port-forwards`; never pass that
+globally into `make minikube-t2`. `branch-profile-pf-health` starts PFs then
+STOPS them on EXIT — do not use it as the lasting hold.
+
+`pre-gate-sync` can roll every deployment (a full image build runs
+`minikube-restart-all`). A `kubectl port-forward svc/...` stays bound to the
+pod it resolved at start, so after an in-run sync the host hold points at
+terminated pods and the Health/Playwright journeys fail against it. Run
+`make minikube-t2` from a host terminal with
+`T2_PORT_FORWARD_COMMAND='MINIKUBE_PROFILE=<owned-profile> make -f scripts/minikube-profiles/branch.mk branch-profile-pf'`.
+T2 runs that command from the worktree, so `scripts/minikube-profiles/branch.mk`
+resolves here. T2 runs it once, after NP-08 and before Health, only when
+`pre-gate-sync` ran in this invocation, and records `PortForwards=PASS`,
+`SKIPPED` (already synced), `NOT_RUN` (no registered hold and no command) or
+`FAIL` (`PORT_FORWARD_CONFLICT`: the command failed, or a registered hold
+exists and no command renews it). T2 never adopts or kills the hold itself.
 
 ## State transitions
 
@@ -60,8 +111,18 @@ delete a PVC by default.
 ### Targeted sync
 
 When the pre-gate marker already matches the current worktree path and `HEAD`,
-the planner selects `already-synced` and `make minikube-t2` skips setup and
-`pre-gate-sync`. That is the T2-runtime precondition.
+and its `clusterFingerprint` still matches the fingerprint recomputed from the
+current source tree, the planner selects `already-synced` and
+`make minikube-t2` skips setup and `pre-gate-sync`. That is the T2-runtime
+precondition. A marker whose `HEAD` matches but whose source fingerprint does
+not (for example after an uncommitted edit or a rewritten generated file) is
+planned as `targeted-sync` with reason `source fingerprint changed since the
+pre-gate marker`; outside plan mode it fails with `HEAD_MARKER_MISMATCH`. A
+fingerprint that cannot be computed fails with `HEAD_MARKER_MISMATCH` in both
+modes. Agent state under `*/.claude/*` is not part of the fingerprint. After
+an in-run `pre-gate-sync`, T2 re-reads the marker it stamped, so the T0/T1
+attestation carries the fingerprint that `make minikube-t2-runtime` needs to
+reuse it.
 
 An already healthy profile whose marker is stale may use a targeted
 image/deployment update only when the diff since `origin/dev` is limited to a
@@ -90,31 +151,122 @@ after the reconcile.
 
 The lock is keyed by repository, branch, `HEAD`, and profile, while the
 profile-level lock prevents two processes from mutating one profile at the
-same time. The lock record contains only local metadata and is removed by
-success, failure, timeout, and interrupt traps. A live owner produces
-`PROFILE_BUSY`; stale metadata may be reclaimed only after its recorded PID is
-no longer running. Reclaimers serialize through an atomic `.reclaim` directory
-inside that exact profile lock. A concurrent loser fails closed and never
-removes either the stale directory or the winner's replacement lock.
+same time. The active lock is `$T2_LOCK_ROOT/<profile>.lock`; its record
+contains only local metadata and is removed by success, failure, timeout, and
+interrupt traps. A live owner produces `PROFILE_BUSY`; stale metadata may be
+reclaimed only after its recorded PID is no longer running. Reclaimers
+serialize through the atomic sibling directory
+`$T2_LOCK_ROOT/<profile>.reclaim`, never a child of the active lock. A
+concurrent loser fails closed and never removes either the stale directory or
+the winner's replacement lock.
+
+The lease owner also pins `origin/dev`. It records the commit it resolved as
+`ORIGIN_DEV` in the lock record and exports it as `T2_PINNED_ORIGIN_DEV`; every
+child of the lease validates ancestry against that pin instead of re-reading
+the remote-tracking ref, which a `git fetch` in any worktree of the repository
+moves. A move is reported as `origin/dev moved during the lane` and does not
+invalidate the lane. The pin is honored only under an inherited lease, must be
+a full commit SHA present in the repository, and must still be an ancestor of
+the local `origin/dev`: a force-push of `dev` during the lane, a lease child
+without a pin, or a pin that differs from the owner's record fails with
+`DEVELOPMENT_SCOPE_REQUIRED` or `PROFILE_OWNERSHIP_MISMATCH`.
 
 The pre-gate marker must contain the current worktree identifier, exact `HEAD`,
-cluster fingerprint, and image coordinate. A mismatch stops with a stable
-error code instead of allowing a mixed-commit run.
+cluster fingerprint, image coordinate, and the exact `imagesGeneratedAt` value
+from the image manifest. A mismatch—including a new image acquisition at the
+same HEAD—stops with a stable error code instead of allowing a mixed-commit run.
+
+Certifying preflight also verifies the live `codex-llm-proxy` against the
+profile's recorded production image ID. The Deployment and every selected
+running pod must have the production image, with no approved-tools fixture
+annotation or environment flags. A bounded read-only predicate checks the live
+environment without exposing values, including flags inherited through
+`envFrom`. Repository digests are resolved to config image IDs through the
+bounded, profile-local image inventory; missing or ambiguous mappings fail
+`PROXY_RUNTIME_MISMATCH`. Ready replicas and a matching marker alone cannot
+certify a fixture proxy left by prepare or an interrupted journey. Restore the
+production proxy before retrying runtime certification. This check runs again
+in the final preflight after optional journeys; planner mode does not certify it.
+
+Health and Playwright commands inherit the parent's opaque lease token,
+profile, explicit context, repository, and lock root for that invocation only.
+A nested mutation wrapper revalidates the full repository/branch/HEAD/profile/
+context/worktree/lock-key/`origin/dev` binding and live owner before using the
+lease. A missing token or mismatched binding fails; the journey cannot acquire a second
+lease or redirect an inherited lease to another profile. Hermetic coverage is
+`bash scripts/tests/test-minikube-t2-proxy-runtime.sh`.
+
+Mutating image acquisition/builds and targeted deploys are children of that
+same exact profile lease. Public Make targets acquire it; private body targets,
+`pull-images.sh`, and `build-images.sh` validate the inherited token again
+before the first Docker,
+Minikube, or Kubernetes operation. `build-images.sh --verify-only` is the
+read-only exception. Empty/unknown selectors fail before the lease or runtime
+is touched. The legacy `scripts/minikube/setup.sh` path is protected the same
+way for both `--build` and no-build invocations and requires matching explicit
+branch-profile/context variables; it never defaults to the shared
+`clerum-test` profile. The published-image puller bounds parallelism to 1-64,
+retries to 1-10, and retry delay to 0-300 seconds; empty successful
+`minikube docker-env` output is a hard failure.
+
+### Codex approved-tools test fixture lifecycle
+
+These four targets are development-only and require Node 24, the verified
+branch-owned `MINIKUBE_PROFILE`, and matching explicit
+`CONTROL_API_REAL_PG_CONTEXT`. Each target acquires or validates the same
+mutation lease. They must not target production, staging, or a shared profile.
+Use the [setup instructions](../../tests/e2e/fixtures/codex-subscription/approved-tools-setup/README.md)
+for the required environment and a fresh evidence directory under the canonical
+checkout's ignored `.local-notes/infra/runs/` path.
+
+1. `make minikube-build-codex-approved-tools-fixtures` acquires seven images:
+   the normal Control API, Codex proxy and custom-workflow SDK bases, plus the
+   Control API OAuth, proxy, MCP and workflow test fixtures. The private body
+   validates the inherited lease before building. Fixture tags never replace
+   production tags. Acquisition changes the manifest timestamp, so complete the
+   supported reconcile and exact-HEAD validation sequence before preparation.
+2. `make minikube-run-codex-approved-tools` prepares the isolated resources,
+   runs the visible deterministic Playwright journey, and restores the recorded
+   Control API/proxy images and environments and cleans up owned resources and
+   forwards. It can run as the T2 Playwright command after image acquisition and
+   reconciliation; a successful hermetic test alone is not a runtime verdict.
+3. For investigation, `make minikube-prepare-codex-approved-tools` leaves the
+   test fixtures active. Finish with `make minikube-restore-codex-approved-tools`
+   using the same evidence directory. Restoration verifies run ownership;
+   incomplete cleanup must be resolved before another run or T2 certification.
+
+The synthetic lane requires deterministic upstream mode. It does not establish
+real-subscription interoperability or authorize real account use. The four
+public targets and the guarded build body have hermetic boundary coverage in
+`scripts/tests/test-minikube-mutation-boundary.sh`.
 
 ### Orphaned lock recovery
 
 If `PROFILE_BUSY` reports that the lock has no valid owner PID, or that a stale
-reclaim is already in progress, first verify that neither the recorded owner
-nor a reclaimer process owns the profile. A `.reclaim` directory can remain
-after a reclaimer is killed and is intentionally not auto-reclaimed. After
-those checks, remove only the exact profile lock directory and retry the same
-command:
+reclaim is already in progress, first verify that the recorded owner PID is not
+alive, that no reclaimer process is alive, and that no other session is
+mutating the profile. A `$T2_LOCK_ROOT/<profile>.reclaim` sibling directory can
+remain after a reclaimer is killed and is intentionally not auto-reclaimed.
+After those checks, operate only on the two exact profile paths:
 
 ```bash
+rmdir -- "$T2_LOCK_ROOT/<profile>.reclaim"
 rm -rf -- "$T2_LOCK_ROOT/<profile>.lock"
 ```
 
-Never remove a lock with a live owner, and never remove the whole lock root.
+Use only the command for a path that exists: if only the claim exists, run
+`rmdir`; if only the lock exists, run `rm -rf`; if both exist, remove the empty
+claim first and then the stale lock. `rmdir` is preferred for the claim because
+it must be empty. Never remove either path with a live owner/reclaimer, and
+never remove the whole lock root.
+
+After bootstrap or reconcile, `make minikube-t2` calls `pre-gate-sync` with
+`--skip-port-forwards`. Never pass that flag globally into `make minikube-t2`.
+T1 opens its own `control-postgres` port-forward and
+does not inherit Control UI stack forwards. Do not kill this lane's
+`branch-profile-pf`. `t2_process_check` accepts only
+real `kubectl` port-forward PIDs recorded in the profile cache or legacy
+`/tmp/pf-<profile>-*.pid`.
 
 ## Preconditions and secrets
 
@@ -123,13 +275,41 @@ the `control-postgres` PVC/deployment, all required deployment readiness, the
 image manifest/source, and real `kubectl port-forward` processes for this
 profile. The conflict check is a loose argv pre-filter (`kubectl` as argv0 or
 path token plus a later standalone `port-forward` token; flags may sit
-between them) plus a `comm=kubectl` hardening and a PID allowlist.
-Allowed port-forward PIDs live in
-`$HOME/.cache/clerum/minikube-profiles/<profile>/pids/*.pid` (and the
-legacy `/tmp/pf-<profile>-*.pid` files written by `pf-all-stack.sh`).
+between them), followed by exact `comm`, argv, PID/start-time, profile,
+context, canonical worktree, Service, and port bindings. Each live process
+must have exactly one atomic `0600` ownership record under
+`$HOME/.cache/clerum/minikube-profiles/<profile>/pids/`. A live legacy
+`/tmp/pf-<profile>-*.pid` record cannot be adopted or killed because it lacks
+the full binding; dead legacy records may be pruned. Registered pidfiles are
+also checked when `ps` no longer lists a child, and a successful user-facing
+health probe is followed by exact process/start-time/argv revalidation.
 `make minikube-t2` invokes `pre-gate-sync` with `--skip-port-forwards` so the
-orchestrator does not plant forwards that fail its own T2 check. Secret values
-are never printed. The local Real PostgreSQL lane resolves the
+orchestrator does not plant forwards that fail its own T2 check. The Control
+UI / Desktop hold stays on the host via the first-hand helper above; do not
+replace it with `make minikube-pf-all-bg`. Secret values
+are never printed.
+
+Docker endpoint discovery runs before isolation and accepts only an explicit
+local Unix socket or loopback TCP endpoint. The endpoint is then pinned while
+Docker uses an empty task-local config; ambient auth, credential helpers,
+custom headers, and context precedence do not cross that boundary. Public
+pulls remain unauthenticated. A private pull must opt in with an explicit
+`MINIKUBE_DOCKER_AUTH_CONFIG`, scoped only to that pull. Docker probes, pulls,
+builds, Minikube image operations, Minikube status/docker-env, Kubernetes node
+inventory, and targeted health commands all have validated finite deadlines
+and process-group cleanup on timeout or interrupt.
+
+Host `npm test` is a separate precondition from cluster Ready. The T1
+preflight (`[real-pg-preflight] PASS ... packages=2`) only checks
+`control-api` and `gfs-controller` for host `vitest`+`pg`. After planner PASS
+and Ready deployments, `pre-gate-sync` still runs host `npm test` in each
+changed package listed in `scripts/minikube/pre-gate-sync.sh` (`run_if_changed`).
+`sh: vitest: command not found` / `minikube-pre-gate-sync` Error 127 is a
+missing host `npm ci` in that directory — not GFS and not a new profile.
+Install every remaining pre-gate package, then re-enter `make minikube-t2`.
+See `.cursor/skills/minikube-t0-t1-t2/reference.md` (Host npm vs cluster Ready).
+
+The local Real PostgreSQL lane resolves the
 `control-postgres` Secret using the explicit context, constructs its admin DSN
 only in process memory, and passes it only to the shared-server suites. Suites
 that drop or rewrite cluster-global roles (`db.realPostgresMigration`,
@@ -152,11 +332,11 @@ non-current ReplicaSet that contributes no Ready pod (its live unready pod
 would otherwise keep the stale-pod recovery pending forever), and deletes
 CrashLoopBackOff reader pods so they re-read the restored Secret without
 waiting out kubelet backoff. HCC's gfsReconciler owns the reader Deployment
-template and strips the `restartedAt` annotation `kubectl rollout restart`
-adds, so a generation-based `kubectl rollout status` chases flapping
-revisions until timeout; every harness GFS reconcile therefore runs with the
-`scripts/minikube/gfs-rollout-shim` PATH prefix, which intercepts exactly
-the reader `rollout status` wait and judges readiness instead
+template and now preserves the `restartedAt` annotation `kubectl rollout restart`
+adds. Leftover reader ReplicaSets can still make a generation-based
+`kubectl rollout status` wait the wrong revision; every harness GFS reconcile
+therefore runs with the `scripts/minikube/gfs-rollout-shim` PATH prefix, which
+intercepts exactly the reader `rollout status` wait and judges readiness instead
 (`scripts/minikube/wait-gfs-reader-ready.sh`: desired replicas Ready and no
 live non-terminating unready reader pod). A reader pod also fails closed
 when `gfs-config.jwt-public-key` is empty — the overlay re-applies the base
@@ -202,6 +382,60 @@ The executable composition contract in
 `sync-auth-key → settle → reconcile-with-shim-on-PATH → converge` and the
 non-T2 scope guard.
 
+### Pinned producer inputs
+
+T1 runs migration-compatibility suites against two Control API builds pinned in
+`tests/contracts/certification-inputs.json`. `observedDev` is an immutable
+pre-fence `dev` commit. `latestDev` is the `dev` tip of the last merge of `dev`
+into the change, the state a shared database starts from, so every such merge
+moves its commit and source hashes in the contract. Once the change is on `dev`,
+the pin stays at the last `dev` commit before it and means "`dev` before this
+change". `make
+minikube-t2` (with T1 enabled) and the standalone Real PostgreSQL lane refuse
+before T0 unless `TASK106_R61_B1_DEV_SOURCE_DIR` and
+`TASK106_R61_B1_LATEST_DEV_SOURCE_DIR` name clean checkouts of those commits
+that carry a matching build receipt. CI prepares them in the
+`control-api-migration` job; locally, run the same sequence from the active
+worktree with Node 24, before the lane starts:
+
+```bash
+node scripts/ci/certification-inputs.mjs pins
+# prints observed_commit=<sha> and latest_commit=<sha>
+PRODUCERS=<absolute directory outside the active worktree>
+git worktree add --detach "$PRODUCERS/observed-dev" <observed_commit>
+git worktree add --detach "$PRODUCERS/latest-dev" <latest_commit>
+for producer in observed-dev latest-dev; do
+  (cd "$PRODUCERS/$producer/packages/workflow-runtime-core" && npm ci && npm run build)
+  (cd "$PRODUCERS/$producer/control-api" && npm ci)
+done
+TASK106_R61_B1_DEV_SOURCE_DIR="$PRODUCERS/observed-dev" \
+  node scripts/ci/certification-inputs.mjs build-producer --producer observedDev
+TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
+  node scripts/ci/certification-inputs.mjs build-producer --producer latestDev
+export TASK106_R61_B1_DEV_SOURCE_DIR="$PRODUCERS/observed-dev"
+export TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev"
+```
+
+`build-producer` refuses a checkout whose `HEAD` is not the pinned commit, a
+dirty checkout, or source files whose hashes differ from the contract, and
+writes the receipt only after its own builds. The receipt binds the lockfiles
+and build outputs, so rebuild a producer after any change inside it. While a
+lane runs, do not fetch, pull or check out inside the producer worktrees, and
+do not run `git fetch` in any worktree of the repository. Confirm the inputs with
+`node scripts/ci/certification-inputs.mjs check --scope t1` before launching.
+
+After the `latestDev` pin moves, `check` and the lane refuse an existing
+`latest-dev` worktree with `producer commit mismatch`. Between lanes, re-point
+it to the new `latest_commit`, install and rebuild:
+
+```bash
+git -C "$PRODUCERS/latest-dev" checkout --detach <latest_commit>
+(cd "$PRODUCERS/latest-dev/packages/workflow-runtime-core" && npm ci && npm run build)
+(cd "$PRODUCERS/latest-dev/control-api" && npm ci)
+TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
+  node scripts/ci/certification-inputs.mjs build-producer --producer latestDev
+```
+
 ## T0, T1, and T2 boundaries
 
 - **T0** — shell syntax/ShellCheck where available, contract tests, affected
@@ -210,19 +444,31 @@ non-T2 scope guard.
   `control-postgres`, except the role-reset suites which use an isolated
   Postgres 16; the lane reports `PASS`, `FAIL`, `SKIPPED`, and `NOT_RUN`
   separately and fails on an unavailable DSN, an isolated server that did not
-  start, or zero executed tests. The JSON reporter must be complete and green
-  (expected files, executed/passed, zero failures, zero pending), and the
-  Vitest process must also exit zero; a green reporter cannot hide teardown,
-  worker, OOM, or signal failure.
+  start, or zero executed tests. A fast Node/package/Docker preflight runs
+  before T0. T1 is serial by contract (`VITEST_MAX_WORKERS=1`, no file
+  parallelism). The JSON reporter must be complete and green, its
+  `testResults[].name` set must exactly equal the selected physical files, and
+  the Vitest process must also exit zero; a green reporter cannot hide
+  teardown, worker, OOM, signal, or partial-selection failure.
+  Control API selection uses the same validated `publicPostgres` census as CI
+  in `tests/contracts/password-recovery-suites.json`. Both private producer
+  suites must still exist, but their execution is a separate
+  [private PostgreSQL lane](password-recovery-private-postgres.md), reported as
+  `NOT_RUN` by T1. A T1 pass does not verify Member Registration integration.
 * **T2** — the final exact-head preflight inside `make minikube-t2` (or
   `make minikube-t2-runtime`): the marker matches this worktree/`HEAD`, the
   image manifest is current, PostgreSQL and required namespaces/Services are
   present, deployments are Ready, and no foreign `kubectl port-forward` owns
-  this profile. User-facing health and Control UI/Desktop Playwright journeys
-  are opt-in via `T2_HEALTHCHECK_COMMAND` / `T2_PLAYWRIGHT_COMMAND` and are
-  recorded as separate evidence statuses (`NOT_RUN` by default;
+  this profile. A targeted sync requires a bounded user-facing journey via
+  `T2_HEALTHCHECK_COMMAND` on the same `make minikube-t2` invocation
+  (planner `T2_PREFLIGHT_PASS` then `PROFILE_UNHEALTHY` means the command
+  was missing); other transitions may leave it opt-in. Control
+  UI/Desktop Playwright remains opt-in via `T2_PLAYWRIGHT_COMMAND`. Both are
+  recorded as separate evidence statuses (`NOT_RUN` when optional;
   `T2_REQUIRE_PLAYWRIGHT=true` refuses a missing journey). Product E2E scripts
-  such as `scripts/e2e/e2e-hcc-rollout-readiness.sh` are not T2.
+  such as `scripts/e2e/e2e-hcc-rollout-readiness.sh` are not T2. When
+  `pre-gate-sync` ran, `T2_PORT_FORWARD_COMMAND` renews the host hold
+  before those journeys (see Branch-profile UI port-forwards).
 
 CI, static tests, T1, T2, Playwright, and product E2E scripts are separate
 evidence lanes. A green CI job or unit suite is not proof of T2 runtime
@@ -247,6 +493,14 @@ profile:
 
 The canonical T2 journey remains
 `scripts/e2e/e2e-np08-hcc-authorization.sh`; these helpers do not replace it.
+That journey observes the existing Host access-token lineage. It may reread a
+newer persisted access token only when the sole `hostRefs` entry,
+`recipeNamespace`, and `recipeName` exactly match the mounted access-token
+binding. It never reads a
+refresh token or calls refresh/reissue; mcp-host remains the sole writer of the
+single-use lineage. Before fixture mutation it requires the in-pod runtime
+health endpoint, and a 401 triggers a bounded access-state reread rather than a
+second writer.
 Their manual status must be recorded as `PASS`, `FAIL`, or `NOT_RUN` in the
 sanitized run evidence rather than inferred from unit or CI results.
 
@@ -263,11 +517,28 @@ refused. An interrupted bootstrap leaves the profile intact and can be safely
 retried after the reported prerequisite is repaired. Do not reuse evidence
 from a different `HEAD` or profile.
 
+REUSE_DB recovery fences all four database writers—HCC, workflow-recipes,
+trace-maintenance-worker, and control-api—before migrations, role provisioning,
+or the recovery overlay. The interrupted `HEAD` remains historical state for
+the owned profile/context/worktree/branch; exact-head freshness is decided by
+the pre-gate marker and image stamp. The trace worker is not considered fenced
+until its Deployment reports zero desired replicas and no matching pods remain.
+The incremental planner treats a changed image stamp as stale in both local and
+GHCR modes, even when the recorded gitHead is unchanged.
+
+Retry by phase. During a T1 failure, iterate with
+`minikube-t2-real-postgres`, then run one full `minikube-t2` certification once
+green. After exact-head T0/T1 lane evidence is already `PASS`, a failure in
+NP08, a user-facing health check, or Playwright is repaired and retried with
+`minikube-t2-runtime` on the same profile/context; repeating T0/T1 adds cost
+without new evidence. A bootstrap, marker, infrastructure, or final-preflight
+failure still uses the full target.
+
 ## Evidence and redaction
 
 Each run writes a sanitized `evidence.json` below the ignored local path
 `.local-notes/infra/runs/<timestamp>-<sha>/`. It contains branch/`HEAD`,
-`origin/dev`, merge-base, worktree path, profile/context identifiers,
+the `origin/dev` pinned at lane start, merge-base, worktree path, profile/context identifiers,
 fingerprint and image-manifest references, phase timestamps, lane statuses,
 test counts, and references to local log files. It never contains Secret
 values, DSNs, tokens, kubeconfig data, private URLs, user data, screenshots, or

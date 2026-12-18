@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
 import { AuthGate } from '@components/AuthGate'
 import { Button } from '@components/Button'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
@@ -17,6 +18,7 @@ import { useToast } from '@components/Toast'
 import { IconTrash } from '@components/icons'
 import { PROFILE_ROUTES } from '@constants/routes'
 import { inviteManagedMember } from '@lib/api'
+import { MAX_INVITATION_EMAIL_LENGTH, isInvitationEmailFormatValid } from '@lib/invitationEmail'
 import {
   formatTeamRole,
   permissionsForTeamRole,
@@ -25,7 +27,6 @@ import {
 } from '@lib/teamRoles'
 import type { ManageableTeam, Role } from '@/app/types/profile'
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const STEPS = ['Member', 'Team'] as const
 const STEP_DETAILS = [
   {
@@ -55,7 +56,7 @@ export default function InviteMemberPage() {
   const [inviteRoles, setInviteRoles] = useState<Record<string, Role>>({})
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const emailValid = EMAIL_PATTERN.test(email.trim())
+  const emailValid = isInvitationEmailFormatValid(email)
   const nameValid = Boolean(name.trim())
   const selectedTeamIds = useMemo(() => Object.keys(inviteRoles), [inviteRoles])
   const selectedTeams = useMemo(
@@ -173,6 +174,7 @@ export default function InviteMemberPage() {
                       type="email"
                       value={email}
                       onChange={event => setEmail(event.target.value)}
+                      maxLength={MAX_INVITATION_EMAIL_LENGTH}
                       placeholder="user@example.com"
                       disabled={saving}
                       autoComplete="email"
@@ -272,8 +274,8 @@ function PermissionTable({
   onRoleChange: (team: ManageableTeam, role: Role) => void
 }) {
   return (
-    <div className="members-table-wrap">
-      <table className="members-table">
+    <TableViewport>
+      <DataTable className="eft-table eft-table--wide">
         <thead>
           <tr>
             <th>Team</th>
@@ -310,22 +312,25 @@ function PermissionTable({
                     aria-label={`Can delete members for ${team.name}`}
                   />
                 </td>
-                <td>
-                  <button
-                    type="button"
-                    className="icon-button icon-button--danger"
-                    onClick={() => onRemove(team)}
-                    disabled={busy}
-                    aria-label={`Remove ${team.name}`}
-                  >
-                    <IconTrash />
-                  </button>
+                <td className="eft-table__cell--actions">
+                  <RowActionMenu
+                    ariaLabel={`Actions for ${team.name}`}
+                    actions={[
+                      {
+                        key: 'remove',
+                        label: 'Remove team',
+                        danger: true,
+                        disabled: busy,
+                        onSelect: () => onRemove(team),
+                      },
+                    ]}
+                  />
                 </td>
               </tr>
             )
           })}
         </tbody>
-      </table>
-    </div>
+      </DataTable>
+    </TableViewport>
   )
 }

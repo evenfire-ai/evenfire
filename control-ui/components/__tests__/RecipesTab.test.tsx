@@ -44,6 +44,8 @@ describe('RecipesTab — render', () => {
   it('shows recipe name in table', () => {
     render(<RecipesTab {...DEFAULT_PROPS} />)
     expect(screen.getByText('test-recipe')).toBeInTheDocument()
+    expect(screen.getAllByRole('columnheader')).toHaveLength(3)
+    expect(screen.queryByRole('columnheader', { name: 'Navigation' })).not.toBeInTheDocument()
   })
 
   it('does not show namespace in the table', () => {
@@ -138,9 +140,12 @@ describe('RecipesTab — render', () => {
     expect(screen.getByText(/Install Plugin/)).toBeInTheDocument()
   })
 
-  it('shows Plugins SDK button', () => {
+  it('shows Plugin SDK in the plugin actions menu', () => {
     render(<RecipesTab {...DEFAULT_PROPS} />)
-    expect(screen.getByRole('button', { name: 'Plugins SDK' })).toBeInTheDocument()
+    const actionsButton = screen.getByRole('button', { name: 'Plugin actions' })
+    expect(actionsButton).toBeInTheDocument()
+    fireEvent.click(actionsButton)
+    expect(screen.getByRole('menuitem', { name: 'Plugin SDK' })).toBeInTheDocument()
   })
 
   it('shows Refresh button', () => {
@@ -152,7 +157,9 @@ describe('RecipesTab — render', () => {
     render(<RecipesTab {...DEFAULT_PROPS} items={[]} />)
     // Copy/branches are covered by PluginsEmptyState.test; here we only assert
     // the explainer is shown for the no-plugins (non-search) empty state.
-    expect(screen.getByText('plugins-empty-state')).toBeInTheDocument()
+    const explainer = screen.getByText('plugins-empty-state')
+    expect(explainer).toBeInTheDocument()
+    expect(explainer.closest('td')?.querySelector('span > div')).toBeNull()
   })
 
   it('shows loading state in Refresh button', () => {
@@ -166,11 +173,11 @@ describe('RecipesTab — render', () => {
     expect(screen.getByText('API error 500')).toBeInTheDocument()
   })
 
-  it('shows table headers with an unlabeled navigation column', () => {
+  it('shows data headers without a redundant navigation column', () => {
     render(<RecipesTab {...DEFAULT_PROPS} />)
     expect(screen.getByText('Name')).toBeInTheDocument()
     expect(screen.getByText('Created')).toBeInTheDocument()
-    expect(screen.getByRole('columnheader', { name: 'Navigation' })).toBeInTheDocument()
+    expect(screen.queryByRole('columnheader', { name: 'Navigation' })).not.toBeInTheDocument()
     expect(screen.queryByText('Navigation')).not.toBeInTheDocument()
     expect(screen.queryByText('Namespace')).not.toBeInTheDocument()
     expect(screen.queryByText('Workloads')).not.toBeInTheDocument()
@@ -194,9 +201,10 @@ describe('RecipesTab — actions', () => {
     expect(onRefresh).toHaveBeenCalledOnce()
   })
 
-  it("navigates to the Plugin SDK when 'Plugins SDK' clicked", () => {
+  it("navigates to the Plugin SDK when 'Plugin SDK' is selected", () => {
     render(<RecipesTab {...DEFAULT_PROPS} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Plugins SDK' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Plugin actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Plugin SDK' }))
     expect(pushSpy).toHaveBeenCalledWith('/plugins/sdk')
   })
 

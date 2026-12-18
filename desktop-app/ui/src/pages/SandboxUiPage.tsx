@@ -1,21 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Button, StatusBanner } from '@components/Common'
+import { SandboxUiTitlebarLeadingActions } from '@components/SandboxUiTitlebarLeadingActions'
+import { useEmbedOwnership } from '@hooks/useEmbedOwnership'
+import { embedFailureMessage, embedViewState, httpStatusOf } from '@lib/embedOwnershipView'
 import SandboxCurrentContentSearch from '../components/SandboxCurrentContentSearch'
 import type { AppFindState } from '../components/SandboxCurrentContentSearch/types'
-import {
-  IconChat,
-  IconClose,
-  IconCopy,
-  IconRefresh,
-  IconSandboxUi,
-} from '../components/SidebarNav/icons'
+import { IconSandboxUi } from '../components/SidebarNav/icons'
 import { clickableRowProps } from '../lib/clickableRowProps'
+import { toActiveSandboxUiApp } from '../lib/sandboxUiAppSelection'
 import type { SandboxUiAppListing } from '../lib/sandboxUiAppSelection.types'
-import type {
-  SandboxUiLaunchApp,
-  SandboxUiPageProps,
-  SandboxUiShortcutOpenResult,
-} from './SandboxUiPage.types'
+import type { SandboxUiPageProps } from './SandboxUiPage.types'
 
 type PhasePillTone = 'allowed' | 'warning' | 'denied' | 'info' | 'muted'
 
@@ -50,18 +45,24 @@ function phasePill(phase: string | null): { label: string; tone: PhasePillTone }
   }
 }
 
-type LaunchState =
-  | { kind: 'idle' }
-  | { kind: 'minting'; appRef: string }
-  | { kind: 'mounted'; appRef: string }
-  | { kind: 'error'; appRef: string; message: string }
+// Past this, the overlay hides the native view without a preview: a brief flash
+// of the empty slot is better than a view that never gets out of the way.
+const CAPTURE_PREVIEW_TIMEOUT_MS = 500
 
 function statusFromError(err: unknown): { status: number | null; message: string } {
   const message = err instanceof Error ? err.message : String(err)
-  // SandboxUiSessionError surfaces "(404):" / "(403):" etc., while bridge
-  // failures can include "403 Forbidden". Pull out either form for UX copy.
-  const m = /\((\d{3})\)|\b(\d{3})\s+[A-Za-z]/.exec(message)
-  return { status: m ? Number(m[1] ?? m[2]) : null, message }
+  return { status: httpStatusOf(message), message }
+}
+
+function previewWithin(timeoutMs: number): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), timeoutMs)
+  })
+  const capture = Promise.resolve()
+    .then(() => window.clerum.sandboxUi.capturePreview())
+    .catch(() => null)
+  return Promise.race([capture, timedOut]).finally(() => clearTimeout(timer))
 }
 
 function appLabel(app: SandboxUiAppListing): string {
@@ -112,8 +113,15 @@ function useEmbedBounds(
   enabled: boolean,
   parked: boolean,
   refreshKey: string | number,
-  onBoundsApplied?: () => void
+  onBoundsApplied?: () => void,
+  onSlotTopChange?: (topPx: number) => void,
+  onSlotRightChange?: (rightPx: number) => void
 ): void {
+  // Dedupe the emitted slot-top across pushes AND across effect re-runs, so a
+  // resize/scroll storm (or a dep change) never churns the parent's state when
+  // the measured top is unchanged.
+  const lastEmittedTopRef = useRef<number | null>(null)
+  const lastEmittedRightRef = useRef<number | null>(null)
   useLayoutEffect(() => {
     if (!enabled) return
     const target = ref.current
@@ -124,6 +132,20 @@ function useEmbedBounds(
       cancelAnimationFrame(raf)
       raf = requestAnimationFrame(() => {
         const rect = target.getBoundingClientRect()
+        if (onSlotTopChange) {
+          const top = Math.round(rect.top)
+          if (lastEmittedTopRef.current !== top) {
+            lastEmittedTopRef.current = top
+            onSlotTopChange(top)
+          }
+        }
+        if (onSlotRightChange) {
+          const right = Math.round(rect.right)
+          if (lastEmittedRightRef.current !== right) {
+            lastEmittedRightRef.current = right
+            onSlotRightChange(right)
+          }
+        }
         void window.clerum.sandboxUi
           .setBounds(boundsFromRect(rect))
           .then(() => onBoundsApplied?.())
@@ -141,37 +163,37 @@ function useEmbedBounds(
       window.removeEventListener('resize', push)
       window.removeEventListener('scroll', push, true)
     }
-  }, [parked, ref, enabled, onBoundsApplied, refreshKey])
+  }, [parked, ref, enabled, onBoundsApplied, onSlotTopChange, onSlotRightChange, refreshKey])
 }
 
 const APP_PAGE_SIZE = 6
-let pendingSandboxUiUnmountCleanup: number | null = null
 let nextSandboxFindClientRequestId = 0
 
 export function SandboxUiPage({
-  actionRequest = null,
+  embed,
+  activeAppRef = null,
+  refreshError = null,
   boundsRefreshKey = 0,
-  conversationOrigin = null,
   currentTeamId = '',
   headerShellOverlayOpen = false,
   sidebarShellOverlayOpen = false,
   toastShellOverlayOpen = false,
-  shortcutApp = null,
-  shortcutOpenRequestId = 0,
+  deepLinkShellOverlayOpen = false,
+  appRootOverlayOpen = false,
+  chatShellOverlayOpen = false,
   localSearchRequestId = 0,
-  onBackToConversation,
-  onEmbeddedAppOpening,
-  onEmbeddedAppMounted,
-  onEmbeddedAppBack,
-  onEmbeddedAppRemoved,
+  titlebarLeadingContainer = null,
+  onLaunchApp,
+  onRefresh,
+  onRelaunch,
   onEmbedBoundsApplied,
+  onEmbedSlotTopChange,
+  onEmbedSlotRightChange,
   onNotify,
-  onShortcutOpenResult,
-}: SandboxUiPageProps = {}) {
+}: SandboxUiPageProps) {
+  const view = embedViewState(useEmbedOwnership(embed))
   const [apps, setApps] = useState<SandboxUiAppListing[] | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [launch, setLaunch] = useState<LaunchState>({ kind: 'idle' })
-  const [refreshError, setRefreshError] = useState<{ appRef: string; message: string } | null>(null)
   const [appsPage, setAppsPage] = useState(0)
   const [embedPreviewDataUrl, setEmbedPreviewDataUrl] = useState<string | null>(null)
   const [localSearchOpen, setLocalSearchOpen] = useState(false)
@@ -180,12 +202,20 @@ export function SandboxUiPage({
   const embedSlotRef = useRef<HTMLDivElement>(null)
   const activeFindClientRequestIdRef = useRef<number | null>(null)
   const localSearchStateRef = useRef<AppFindState>({ status: 'idle' })
-  const lastLocalSearchRequestIdRef = useRef(shortcutApp ? localSearchRequestId : 0)
+  const lastLocalSearchRequestIdRef = useRef(
+    view.kind === 'mounted' || view.kind === 'minting' ? localSearchRequestId : 0
+  )
   const localSearchPreviousFocusRef = useRef<HTMLElement | null>(null)
-  const lastShortcutOpenRequestIdRef = useRef(0)
-  const lastActionRequestIdRef = useRef(0)
+  // The deep-link confirm/error dialogs render as renderer DOM at the App
+  // shell level; like the other shell overlays they must hide the native
+  // WebContentsView, which always paints above the DOM, to be visible at all.
   const shellOverlayOpen =
-    headerShellOverlayOpen || sidebarShellOverlayOpen || toastShellOverlayOpen
+    headerShellOverlayOpen ||
+    sidebarShellOverlayOpen ||
+    toastShellOverlayOpen ||
+    deepLinkShellOverlayOpen ||
+    appRootOverlayOpen ||
+    chatShellOverlayOpen
 
   const reload = useCallback(async () => {
     setError(null)
@@ -207,25 +237,18 @@ export function SandboxUiPage({
     setAppsPage(0)
   }, [apps?.length])
 
-  // Re-render the picker if the main process tears the view down (e.g. on
-  // app quit, parent window close, or partition GC).
-  useEffect(() => {
-    return window.clerum.sandboxUi.onClosed(() => {
-      setLaunch(current =>
-        current.kind === 'mounted' || current.kind === 'minting' ? { kind: 'idle' } : current
-      )
-      setRefreshError(null)
-      onEmbeddedAppBack?.()
-    })
-  }, [onEmbeddedAppBack])
-
-  // Surface refresh failures (403 / 410 / network) as an in-chrome banner.
-  // The main-process timer has already stopped firing by the time we get
-  // here — this is informational, not actionable beyond the user closing
-  // and re-opening.
-  useEffect(() => {
-    return window.clerum.sandboxUi.onRefreshError(args => setRefreshError(args))
-  }, [])
+  // A launch waits for a registered measurer before anything is sent to main,
+  // so the slot it opens into is the one this page lays out. The slot only
+  // renders while a launch owns the tab; a measurement that never finds it laid
+  // out reports `null` and the launch fails before reaching main.
+  useLayoutEffect(
+    () =>
+      embed.registerMeasurer(async () => {
+        const rect = await waitForEmbedSlotRect(embedSlotRef)
+        return rect ? boundsFromRect(rect) : null
+      }),
+    [embed]
+  )
 
   useEffect(() => {
     return window.clerum.sandboxUi.onFindResult(result => {
@@ -309,152 +332,18 @@ export function SandboxUiPage({
   )
 
   useEffect(() => {
-    if (localSearchRequestId <= lastLocalSearchRequestIdRef.current || launch.kind !== 'mounted') {
+    if (localSearchRequestId <= lastLocalSearchRequestIdRef.current || view.kind !== 'mounted') {
       return
     }
     lastLocalSearchRequestIdRef.current = localSearchRequestId
     localSearchPreviousFocusRef.current = document.activeElement as HTMLElement | null
     setLocalSearchOpen(true)
-  }, [launch.kind, localSearchRequestId])
+  }, [view.kind, localSearchRequestId])
 
   useEffect(() => {
-    if (launch.kind === 'mounted' || !localSearchOpen) return
+    if (view.kind === 'mounted' || !localSearchOpen) return
     stopLocalSearch()
-  }, [launch.kind, localSearchOpen, stopLocalSearch])
-
-  // Tear down the embed when this page unmounts (user navigates away).
-  useLayoutEffect(() => {
-    if (pendingSandboxUiUnmountCleanup !== null) {
-      window.clearTimeout(pendingSandboxUiUnmountCleanup)
-      pendingSandboxUiUnmountCleanup = null
-    }
-    return () => {
-      pendingSandboxUiUnmountCleanup = window.setTimeout(() => {
-        pendingSandboxUiUnmountCleanup = null
-        void window.clerum.sandboxUi.close()
-        onEmbeddedAppBack?.()
-      }, 0)
-    }
-  }, [onEmbeddedAppBack])
-
-  const openApp = useCallback(
-    async (app: SandboxUiLaunchApp): Promise<SandboxUiShortcutOpenResult> => {
-      if (app.ready === false) {
-        return { status: 'failed', message: 'This app is starting up. Try again in a moment.' }
-      }
-      const [recipeNs, recipeName] = app.appRef.split('/', 2)
-      if (!recipeNs || !recipeName) {
-        return { status: 'failed', message: 'Invalid app reference' }
-      }
-      // Transition to 'minting' so the slot div mounts. Wait for the next
-      // layout commit so getBoundingClientRect() reflects the slot's real
-      // position (otherwise we'd be reading before React has rendered the
-      // slot, and the fallback would mount the WebContentsView full-window —
-      // covering the close button until the next ResizeObserver tick).
-      setLaunch({ kind: 'minting', appRef: app.appRef })
-      onEmbeddedAppOpening?.({
-        appRef: app.appRef,
-        label: app.label,
-        icon: app.icon,
-        defaultPath: app.defaultPath,
-        ...(app.routePath ? { routePath: app.routePath } : {}),
-      })
-      try {
-        const rect = await waitForEmbedSlotRect(embedSlotRef)
-        if (!rect) {
-          throw new Error('Embed slot is not laid out — cannot determine bounds')
-        }
-        const bounds = boundsFromRect(rect)
-        await window.clerum.sandboxUi.open({
-          recipeNs,
-          recipeName,
-          // Title travels from the trusted app list into consent prompts and
-          // notification attribution. The plugin never gets to name itself.
-          ...(app.label ? { title: app.label } : {}),
-          defaultPath: app.defaultPath,
-          ...(app.routePath ? { routePath: app.routePath } : {}),
-          bounds,
-        })
-        setLaunch({ kind: 'mounted', appRef: app.appRef })
-        onEmbeddedAppMounted?.()
-        return { status: 'mounted' }
-      } catch (err) {
-        const { status, message } = statusFromError(err)
-        const userFacing =
-          status === 404
-            ? 'This app was removed.'
-            : status === 403
-              ? "You don't have access to this app."
-              : status === 409
-                ? 'This app is starting up — try again in a moment.'
-                : message
-        setLaunch({ kind: 'error', appRef: app.appRef, message: userFacing })
-        onEmbeddedAppRemoved?.()
-        return { status: 'failed', message: userFacing }
-      }
-    },
-    [onEmbeddedAppMounted, onEmbeddedAppOpening, onEmbeddedAppRemoved]
-  )
-
-  const onOpen = useCallback(
-    async (app: SandboxUiAppListing) => {
-      await openApp({
-        appRef: app.appRef,
-        label: appLabel(app),
-        icon: app.icon,
-        defaultPath: app.defaultPath,
-        ready: app.ready,
-      })
-    },
-    [openApp]
-  )
-
-  const closeEmbed = useCallback(async () => {
-    try {
-      await window.clerum.sandboxUi.close()
-    } catch {
-      // Always return the user to the app picker even if the main-process
-      // close call races with an already-closed view.
-    }
-    setLaunch({ kind: 'idle' })
-    setRefreshError(null)
-  }, [])
-
-  const onBackToApps = useCallback(async () => {
-    await closeEmbed()
-    onEmbeddedAppBack?.()
-  }, [closeEmbed, onEmbeddedAppBack])
-
-  const handleBackToConversation = useCallback(async () => {
-    if (!conversationOrigin || !onBackToConversation) return
-    try {
-      await onBackToConversation()
-      await closeEmbed()
-    } catch {
-      // The owner keeps the embedded app open and reports the failed team or
-      // conversation transition without leaving the two views inconsistent.
-    }
-  }, [closeEmbed, conversationOrigin, onBackToConversation])
-
-  // In-place hard-reload of the embedded app — fetches freshly-arrived
-  // server data (e.g. new inbox items) without tearing the view down, so the
-  // user no longer has to navigate away and back to see updates.
-  const onRefresh = useCallback(() => {
-    void window.clerum.sandboxUi.reload()
-  }, [])
-
-  useEffect(() => {
-    if (!actionRequest || actionRequest.id <= lastActionRequestIdRef.current) return
-    lastActionRequestIdRef.current = actionRequest.id
-    if (launch.kind !== 'mounted') return
-    if (actionRequest.action === 'refresh') {
-      onRefresh()
-    } else if (actionRequest.action === 'back-to-apps') {
-      void onBackToApps()
-    } else {
-      void handleBackToConversation()
-    }
-  }, [actionRequest, handleBackToConversation, launch.kind, onBackToApps, onRefresh])
+  }, [view.kind, localSearchOpen, stopLocalSearch])
 
   const onCopyDeepLink = useCallback(async () => {
     try {
@@ -466,28 +355,22 @@ export function SandboxUiPage({
     }
   }, [currentTeamId, onNotify])
 
-  const onRemoveApp = useCallback(async () => {
-    await closeEmbed()
-    onEmbeddedAppRemoved?.()
-  }, [closeEmbed, onEmbeddedAppRemoved])
+  const embedLive = view.kind === 'mounted' || view.kind === 'minting'
+  // Main only honours setVisible/setBounds for a view it has already attached,
+  // and attaches a freshly opened one visible. Re-running the visibility effect
+  // per mounted view re-applies a hide requested while it was still opening.
+  const mountedLaunchId = view.kind === 'mounted' ? view.launch.launchId : null
 
-  useEffect(() => {
-    if (shortcutOpenRequestId === lastShortcutOpenRequestIdRef.current) return
-    lastShortcutOpenRequestIdRef.current = shortcutOpenRequestId
-    if (shortcutOpenRequestId <= 0 || !shortcutApp) return
-    void openApp(shortcutApp).then(result => {
-      void onShortcutOpenResult?.(shortcutOpenRequestId, result)
-    })
-  }, [onShortcutOpenResult, openApp, shortcutApp, shortcutOpenRequestId])
-
-  // Track bounds while mounted; also during 'minting' so onOpen can read
-  // the slot's rect AFTER the layout pass that renders the slot div.
+  // Track bounds while mounted; also while minting so the slot is placed by
+  // the time the open reads it.
   useEmbedBounds(
     embedSlotRef,
-    launch.kind === 'mounted' || launch.kind === 'minting',
+    embedLive,
     shellOverlayOpen,
     boundsRefreshKey,
-    onEmbedBoundsApplied
+    onEmbedBoundsApplied,
+    onEmbedSlotTopChange,
+    onEmbedSlotRightChange
   )
 
   // Native WebContentsView content always paints above renderer DOM. Capture
@@ -497,12 +380,7 @@ export function SandboxUiPage({
     let cancelled = false
     const updateVisibility = async (): Promise<void> => {
       if (shellOverlayOpen) {
-        let dataUrl: string | null = null
-        try {
-          dataUrl = await window.clerum.sandboxUi.capturePreview()
-        } catch {
-          // A missing preview must not prevent the shell overlay from opening.
-        }
+        const dataUrl = await previewWithin(CAPTURE_PREVIEW_TIMEOUT_MS)
         if (cancelled) return
         if (dataUrl) {
           setEmbedPreviewDataUrl(dataUrl)
@@ -517,7 +395,7 @@ export function SandboxUiPage({
         return
       }
 
-      if (launch.kind === 'mounted' || launch.kind === 'minting') {
+      if (embedLive) {
         const rect = embedSlotRef.current?.getBoundingClientRect()
         if (rect) {
           try {
@@ -540,74 +418,50 @@ export function SandboxUiPage({
     return () => {
       cancelled = true
     }
-  }, [launch.kind, shellOverlayOpen])
+  }, [embedLive, mountedLaunchId, shellOverlayOpen])
 
-  if (launch.kind === 'mounted' || launch.kind === 'minting') {
+  if (view.kind === 'mounted' || view.kind === 'minting') {
+    // Only failures of the launch that owns the tab right now; one from a view
+    // the user already left must not surface on its replacement.
     const showRefreshBanner =
-      refreshError && launch.kind === 'mounted' && refreshError.appRef === launch.appRef
+      refreshError !== null &&
+      view.kind === 'mounted' &&
+      refreshError.launchId === view.launch.launchId
+    // The refresh/copy pair only exists while 'mounted'. The chat-drawer toggle
+    // moved to the app header (mini-spec 04a §C), so the leading slot carries no
+    // drawer control any more. In the 'minting' state both are absent, so
+    // portaling the wrapper unconditionally would inject an empty <div> into the
+    // shared title bar. Only portal when at least one control will render.
+    const hasLeadingActions = view.kind === 'mounted'
     return (
-      <section className="page">
-        <div className="sandbox-ui-mounted-header">
-          {conversationOrigin && onBackToConversation ? (
-            <Button
-              color="neutral"
-              variant="soft"
-              size="sm"
-              className="sandbox-ui-conversation-btn"
-              aria-label={`Back to ${conversationOrigin.title}`}
-              title={`Back to ${conversationOrigin.title}`}
-              onClick={() => void handleBackToConversation()}
-            >
-              <IconChat />
-              <span>Back to {conversationOrigin.title}</span>
-            </Button>
-          ) : null}
-          <Button
-            color="neutral"
-            variant="soft"
-            size="sm"
-            className="sandbox-ui-close-btn"
-            aria-label="Back to apps"
-            title="Back to apps"
-            onClick={() => void onBackToApps()}
-          >
-            <IconClose />
-            <span>Back to apps</span>
-          </Button>
-          {launch.kind === 'mounted' && (
-            <>
-              <Button
-                color="neutral"
-                variant="soft"
-                size="sm"
-                className="sandbox-ui-refresh-btn"
-                aria-label="Refresh"
-                title="Refresh app content"
-                onClick={onRefresh}
-              >
-                <IconRefresh />
-                <span>Refresh</span>
-              </Button>
-              <Button
-                color="neutral"
-                variant="soft"
-                size="sm"
-                className="sandbox-ui-copy-link-btn"
-                aria-label="Copy current app link"
-                title="Copy current app link"
-                onClick={() => void onCopyDeepLink()}
-              >
-                <IconCopy />
-                <span>Copy URL</span>
-              </Button>
-            </>
+      <section className="page" data-testid="sandbox-ui-mounted">
+        {/* App actions live in the native title bar's leading slot (icon-only,
+            label in a hover flyout). They render through a portal only once the
+            title bar has published its container; there is no inline fallback,
+            mirroring how the header search/bell portal works. "Back to apps" is
+            intentionally gone — the sidebar owns the return to the app picker;
+            the chat-drawer toggle now lives in the app header. */}
+        {titlebarLeadingContainer &&
+          hasLeadingActions &&
+          createPortal(
+            <SandboxUiTitlebarLeadingActions
+              onRefresh={() => onRefresh?.()}
+              onCopyLink={() => void onCopyDeepLink()}
+            />,
+            titlebarLeadingContainer
           )}
-        </div>
         {showRefreshBanner && (
-          <StatusBanner
-            tone="error"
-            text={`Session refresh failed: ${refreshError.message}. Close and re-open the app to continue.`}
-          />
+          <StatusBanner tone="error">
+            <span>{`Session refresh failed: ${refreshError.message}.`}</span>
+            <Button
+              className="sandbox-ui-status-action"
+              size="xs"
+              variant="outline"
+              onClick={() => onRelaunch?.()}
+            >
+              Retry
+            </Button>
+          </StatusBanner>
         )}
         {localSearchOpen ? (
           <SandboxCurrentContentSearch
@@ -633,7 +487,7 @@ export function SandboxUiPage({
               data-testid="sandbox-ui-embed-preview"
             />
           )}
-          {launch.kind === 'minting' && (
+          {view.kind === 'minting' && (
             <div className="sandbox-ui-loading" role="status" aria-live="polite">
               <span className="sandbox-ui-loading__mark" aria-hidden="true">
                 <span />
@@ -647,6 +501,27 @@ export function SandboxUiPage({
       </section>
     )
   }
+
+  const failure = view.kind === 'failed' ? view.failure : null
+  const failureBanner =
+    failure === null ? null : failure.kind === 'crashed' ? (
+      <StatusBanner tone="error">
+        <span>{embedFailureMessage(failure)}</span>
+        <Button
+          className="sandbox-ui-status-action"
+          size="xs"
+          variant="outline"
+          onClick={() => onRelaunch?.()}
+        >
+          Reopen
+        </Button>
+      </StatusBanner>
+    ) : (
+      <StatusBanner
+        tone="error"
+        text={`${activeAppRef ?? 'App'}: ${embedFailureMessage(failure)}`}
+      />
+    )
 
   if (apps === null) {
     return (
@@ -685,6 +560,7 @@ export function SandboxUiPage({
     return (
       <section className="page apps-page">
         {error && <StatusBanner tone="error" text={error} />}
+        {failureBanner}
 
         <div className="apps-page-header">
           <div className="apps-page-header-text">
@@ -729,9 +605,7 @@ export function SandboxUiPage({
   return (
     <section className="page apps-page">
       {error && <StatusBanner tone="error" text={error} />}
-      {launch.kind === 'error' && (
-        <StatusBanner tone="error" text={`${launch.appRef}: ${launch.message}`} />
-      )}
+      {failureBanner}
 
       <div className="apps-page-header">
         <div className="apps-page-header-text">
@@ -754,7 +628,7 @@ export function SandboxUiPage({
             const activatable = app.ready
             const activate = (): void => {
               if (!activatable) return
-              void onOpen(app)
+              onLaunchApp(toActiveSandboxUiApp(app))
             }
             return (
               <div

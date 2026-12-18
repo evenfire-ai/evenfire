@@ -1,6 +1,15 @@
+/**
+ * Chat Completions behavior of the OpenAI wire-family driver. The official
+ * endpoint speaks Responses, whose equivalents live in
+ * `openaiFamily/__tests__/responsesProtocol.test.ts`; these cases pin the
+ * official profile to Chat so the serializer Azure still uses stays covered.
+ */
 import { describe, expect, it, vi } from 'vitest'
 import { type ChatMessage, FinishReason, type ToolDefinition } from '../../core/types'
+import { TOOL_RESULT_IMAGE_TEXT } from '../../visualInput/messageProjection'
 import { OpenAIProvider } from '../openai'
+import { officialChatProfile } from '../openaiFamily/__tests__/familyHarness'
+import { recordedResponse } from '../openaiFamily/__tests__/responsesFixtures'
 
 function createMockOpenAIClient() {
   return {
@@ -54,7 +63,7 @@ describe('OpenAI completeSingleTurnWithTools', () => {
   it('should pass tools as undefined when tool list is empty', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('Hello'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     await provider.completeSingleTurnWithTools([{ role: 'user', content: 'Hi' }], [])
 
@@ -66,7 +75,7 @@ describe('OpenAI completeSingleTurnWithTools', () => {
   it('should pass populated tools array when tools are provided', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse("I'll search that"))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const tools: ToolDefinition[] = [
       {
@@ -97,7 +106,7 @@ describe('OpenAI argument parsing', () => {
         },
       ])
     )
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const result = await provider.completeSingleTurnWithTools(
       [{ role: 'user', content: 'Search' }],
@@ -122,7 +131,7 @@ describe('OpenAI argument parsing', () => {
         },
       ])
     )
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const result = await provider.completeSingleTurnWithTools(
       [{ role: 'user', content: 'Search' }],
@@ -144,7 +153,7 @@ describe('OpenAI tool_call_id preservation', () => {
         { id: 'call_002', name: 'read', arguments: '{"path":"/tmp"}' },
       ])
     )
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const result = await provider.completeSingleTurnWithTools(
       [{ role: 'user', content: 'Do both' }],
@@ -165,7 +174,7 @@ describe('OpenAI message conversion', () => {
   it('should convert tool result messages to OpenAI format', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('Got it'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const messages: ChatMessage[] = [
       { role: 'user', content: 'Search for X' },
@@ -189,7 +198,7 @@ describe('OpenAI message conversion', () => {
   it('should convert assistant tool_calls back to OpenAI function format', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('Done'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const messages: ChatMessage[] = [
       { role: 'user', content: 'Do X' },
@@ -209,13 +218,48 @@ describe('OpenAI message conversion', () => {
     expect(assistantMsg.tool_calls[0].function.arguments).toBe('{"query":"X"}')
     expect(typeof assistantMsg.tool_calls[0].function.arguments).toBe('string')
   })
+
+  it('should omit ZAI reasoning_content from native OpenAI requests', async () => {
+    const create = vi.fn(async (_payload: unknown) => recordedResponse('v1-text-gpt-4.1'))
+    const chatCreate = vi.fn()
+    const provider = new OpenAIProvider(
+      { responses: { create }, chat: { completions: { create: chatCreate } } } as never,
+      'gpt-4.1'
+    )
+
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'Continue after a ZAI fallback' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: 'Prior ZAI reasoning',
+        tool_calls: [{ id: 'tc_zai', name: 'search', arguments: { query: 'fallback' } }],
+      },
+      { role: 'tool', content: 'result', tool_call_id: 'tc_zai' },
+    ]
+
+    await provider.completeSingleTurnWithTools(messages, [])
+
+    expect(chatCreate).not.toHaveBeenCalled()
+    const payload = create.mock.calls[0]![0] as { input: Array<Record<string, unknown>> }
+    expect(payload.input.filter(item => item.type === 'function_call')).toEqual([
+      {
+        type: 'function_call',
+        call_id: 'tc_zai',
+        name: 'search',
+        arguments: '{"query":"fallback"}',
+      },
+    ])
+    expect(JSON.stringify(payload)).not.toContain('reasoning_content')
+    expect(JSON.stringify(payload)).not.toContain('Prior ZAI reasoning')
+  })
 })
 
 describe('OpenAI contentParts in user messages (screenshot images)', () => {
   it('should convert user message with contentParts to array with image_url parts', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('I see the screenshot'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const messages: ChatMessage[] = [
       { role: 'user', content: 'Take a screenshot' },
@@ -232,9 +276,9 @@ describe('OpenAI contentParts in user messages (screenshot images)', () => {
       },
       {
         role: 'user',
-        content: 'Here are the screenshots from the tool results above.',
+        content: TOOL_RESULT_IMAGE_TEXT,
         contentParts: [
-          { type: 'text', text: 'Here are the screenshots from the tool results above.' },
+          { type: 'text', text: TOOL_RESULT_IMAGE_TEXT },
           { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
         ],
       },
@@ -250,7 +294,7 @@ describe('OpenAI contentParts in user messages (screenshot images)', () => {
     expect(userImgMsg.content).toHaveLength(2)
     expect(userImgMsg.content[0]).toEqual({
       type: 'text',
-      text: 'Here are the screenshots from the tool results above.',
+      text: TOOL_RESULT_IMAGE_TEXT,
     })
     expect(userImgMsg.content[1]).toEqual({
       type: 'image_url',
@@ -273,7 +317,7 @@ describe('OpenAI finish_reason mapping', () => {
       choices: [{ message: { role: 'assistant', content: 'Hi' }, finish_reason: apiReason }],
       usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
     })
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const result = await provider.completeSingleTurn([{ role: 'user', content: 'Hi' }])
 
@@ -285,7 +329,7 @@ describe('OpenAI token limit parameter compatibility', () => {
   it('uses max_completion_tokens for the GPT-5 family', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('OK'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-5.4-mini')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-5.4-mini', officialChatProfile())
 
     await provider.completeSingleTurn([{ role: 'user', content: 'Hi' }], { max_tokens: 8 })
 
@@ -297,7 +341,7 @@ describe('OpenAI token limit parameter compatibility', () => {
   it('keeps max_tokens for established native models', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('OK'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     await provider.completeSingleTurn([{ role: 'user', content: 'Hi' }], { max_tokens: 8 })
 
@@ -309,7 +353,7 @@ describe('OpenAI token limit parameter compatibility', () => {
   it('uses max_completion_tokens for GPT-5 tool calls', async () => {
     const mockClient = createMockOpenAIClient()
     mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('OK'))
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-5.4-mini')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-5.4-mini', officialChatProfile())
 
     await provider.completeSingleTurnWithTools(
       [{ role: 'user', content: 'Use the tool' }],
@@ -323,6 +367,47 @@ describe('OpenAI token limit parameter compatibility', () => {
   })
 })
 
+describe('OpenAI reasoning effort on Chat Completions', () => {
+  async function sent(model: string, effort?: 'none', profileId: 'openai' | 'azure' = 'openai') {
+    const mockClient = createMockOpenAIClient()
+    mockClient.chat.completions.create.mockResolvedValue(openAITextResponse('OK'))
+    const profile = { ...officialChatProfile(), id: profileId }
+    const provider = new OpenAIProvider(mockClient as any, model, profile)
+    await provider.completeSingleTurn(
+      [{ role: 'user', content: 'Hi' }],
+      effort ? { max_tokens: 16, reasoning_effort: effort } : { max_tokens: 16 }
+    )
+    return mockClient.chat.completions.create.mock.calls[0][0]
+  }
+
+  it('sends reasoning_effort none for a GPT-5 chat model', async () => {
+    const callArgs = await sent('gpt-5.4-mini', 'none')
+    expect(callArgs.reasoning_effort).toBe('none')
+    expect(callArgs.max_completion_tokens).toBe(16)
+  })
+
+  it('does not send reasoning_effort for gpt-4o', async () => {
+    const callArgs = await sent('gpt-4o', 'none')
+    expect(callArgs.model).toBe('gpt-4o')
+    expect(callArgs.max_tokens).toBe(16)
+    expect(callArgs).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('does not send reasoning_effort when the caller does not ask', async () => {
+    const callArgs = await sent('gpt-5.4-mini')
+    expect(callArgs.model).toBe('gpt-5.4-mini')
+    expect(callArgs.max_completion_tokens).toBe(16)
+    expect(callArgs).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('does not send reasoning_effort for a non-OpenAI profile', async () => {
+    const callArgs = await sent('gpt-5.4-mini', 'none', 'azure')
+    expect(callArgs.model).toBe('gpt-5.4-mini')
+    expect(callArgs.max_completion_tokens).toBe(16)
+    expect(callArgs).not.toHaveProperty('reasoning_effort')
+  })
+})
+
 describe('OpenAI token usage mapping', () => {
   it('should map prompt_tokens/completion_tokens to input_tokens/output_tokens', async () => {
     const mockClient = createMockOpenAIClient()
@@ -330,7 +415,7 @@ describe('OpenAI token usage mapping', () => {
       choices: [{ message: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 42, completion_tokens: 18, total_tokens: 60 },
     })
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const result = await provider.completeSingleTurn([{ role: 'user', content: 'Hi' }])
 
@@ -347,7 +432,7 @@ describe('OpenAI token usage mapping', () => {
     mockClient.chat.completions.create.mockResolvedValue({
       choices: [{ message: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }],
     })
-    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o')
+    const provider = new OpenAIProvider(mockClient as any, 'gpt-4o', officialChatProfile())
 
     const result = await provider.completeSingleTurn([{ role: 'user', content: 'Hi' }])
 

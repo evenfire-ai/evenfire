@@ -10,7 +10,8 @@
  * flip the canary to `sqlite`.
  */
 import { Counter } from 'prom-client'
-import type { ReapedSession } from '../../../db/worker/protocol'
+import type { ModelSelectionWriteOutcome, ReapedSession } from '../../../db/worker/protocol'
+import type { ApprovalMode } from '../../approval/approvalMode'
 import type { Conversation, PendingApproval, TurnToolCall } from '../../types'
 import type {
   ConversationSessionMessages,
@@ -192,8 +193,7 @@ export class DualConversationStore implements ConversationStore {
       return memList
     }
 
-    const sqlParityPage =
-      query.limit === undefined ? sqlList : sqlList.slice(0, query.limit)
+    const sqlParityPage = query.limit === undefined ? sqlList : sqlList.slice(0, query.limit)
     this.recordParity('listSessionSummariesByPrefix', pagesMatch(memList, sqlParityPage))
     if (query.limit !== undefined && memList.length >= query.limit) return memList
     // A live memory copy is canonical even when its timestamp places it outside
@@ -248,7 +248,16 @@ export class DualConversationStore implements ConversationStore {
     // keeps divergence observability intact.
     const bySessionKey = new Map<string, PersistedSessionListing>()
     for (const entry of sqlList) bySessionKey.set(entry.sessionKey, entry)
-    for (const entry of memList) bySessionKey.set(entry.sessionKey, entry)
+    for (const entry of memList) {
+      const durable = bySessionKey.get(entry.sessionKey)
+      bySessionKey.set(entry.sessionKey, {
+        ...durable,
+        ...entry,
+        channelType: entry.channelType ?? durable?.channelType,
+        sourceMessage: entry.sourceMessage ?? durable?.sourceMessage,
+        expiresAt: entry.expiresAt ?? durable?.expiresAt,
+      })
+    }
     return Array.from(bySessionKey.values())
   }
 
@@ -278,10 +287,10 @@ export class DualConversationStore implements ConversationStore {
     ])
   }
 
-  async persistTurnStart(conv: Conversation, userInput: string): Promise<void> {
+  async persistTurnStart(conv: Conversation, userInput: string, autoTitle?: string): Promise<void> {
     await Promise.all([
-      Promise.resolve(this.memory.persistTurnStart(conv, userInput)),
-      Promise.resolve(this.sqlite.persistTurnStart(conv, userInput)),
+      Promise.resolve(this.memory.persistTurnStart(conv, userInput, autoTitle)),
+      Promise.resolve(this.sqlite.persistTurnStart(conv, userInput, autoTitle)),
     ])
   }
 
@@ -320,6 +329,34 @@ export class DualConversationStore implements ConversationStore {
     ])
   }
 
+  /**
+   * #654 — the CAS arbiter is the DURABLE store, and only it. In `dual` mode the
+   * memory store holds the same `Conversation` reference the manager mirrors the
+   * accepted outcome into, so its own revision counter has nothing to arbitrate:
+   * asking both would invent a second, weaker authority whose counter can drift
+   * from the row (a cold load leaves SQLite ahead) and start rejecting writes the
+   * durable store accepts. Without this method the canary mode would inherit the
+   * interface default — a silent no-op that reports success while nothing is
+   * persisted, which is exactly what `enqueueSync` above removes.
+   */
+  async applyModelSelection(
+    conv: Conversation,
+    provider: string,
+    model: string,
+    expectedRevision?: number
+  ): Promise<ModelSelectionWriteOutcome> {
+    return this.sqlite.applyModelSelection(conv, provider, model, expectedRevision)
+  }
+
+  /**
+   * The durable store is the only writer, same as `applyModelSelection`.
+   * It updates the shared conversation after the row is acknowledged, so the
+   * memory side does not keep a second copy of the mode.
+   */
+  async persistApprovalMode(conv: Conversation, mode: ApprovalMode): Promise<void> {
+    await this.sqlite.persistApprovalMode(conv, mode)
+  }
+
   async persistSessionUsage(conv: Conversation, usage: SessionTokenUsage): Promise<void> {
     await Promise.all([
       Promise.resolve(this.memory.persistSessionUsage?.(conv, usage)),
@@ -343,6 +380,71 @@ export class DualConversationStore implements ConversationStore {
       this.memory.persistApprovalResolved(conv, requestId, decision),
       this.sqlite.persistApprovalResolved(conv, requestId, decision),
     ])
+  }
+
+  async insertChannelAttachment(
+    row: import('../../../db/worker/protocol').RetainedChannelAttachmentRow
+  ) {
+    if (!this.sqlite.insertChannelAttachment) {
+      throw new Error('SQLite store does not support insertChannelAttachment')
+    }
+    return this.sqlite.insertChannelAttachment(row)
+  }
+
+  async listActiveChannelAttachments(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch?: number
+  ) {
+    return (
+      (await this.sqlite.listActiveChannelAttachments?.(
+        sessionKey,
+        linkedUserId,
+        limit,
+        nowEpoch
+      )) ?? []
+    )
+  }
+
+  async getChannelAttachmentForOwner(
+    attachmentId: string,
+    sessionKey: string,
+    linkedUserId: string,
+    nowEpoch?: number
+  ) {
+    return (
+      (await this.sqlite.getChannelAttachmentForOwner?.(
+        attachmentId,
+        sessionKey,
+        linkedUserId,
+        nowEpoch
+      )) ?? null
+    )
+  }
+
+  async sweepExpiredChannelAttachments(nowEpoch?: number, limit?: number) {
+    return (await this.sqlite.sweepExpiredChannelAttachments?.(nowEpoch, limit)) ?? []
+  }
+
+  // X703: delegates to SQLite and fails loud when SQLite lacks the method, as
+  // insertChannelAttachment does. An empty inventory would count no stored
+  // blob, so it is never substituted for a missing reader.
+  async listChannelAttachmentInventory() {
+    if (!this.sqlite.listChannelAttachmentInventory) {
+      throw new Error('SQLite store does not support listChannelAttachmentInventory')
+    }
+    return this.sqlite.listChannelAttachmentInventory()
+  }
+
+  async endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }) {
+    await this.memory.endObsoleteApprovalSession(params)
+    return this.sqlite.endObsoleteApprovalSession(params)
   }
 
   async shutdown(): Promise<void> {

@@ -14,6 +14,7 @@ import { decodeJwt } from 'jose'
 import { randomBytes } from 'node:crypto'
 import { isIP } from 'node:net'
 import type { Pool } from 'pg'
+import { GROK_EXECUTE_SCOPE } from '@clerum/codex-catalog-projection'
 import {
   hasInvalidDigest,
   hasLatestTag,
@@ -24,7 +25,24 @@ import {
 import { mintRecipeHostGfsToken } from '../gfsBinding'
 import { createLogger } from '../observability/logger'
 import { CRD_GROUP, CRD_VERSION, WORKFLOWRECIPE_PLURAL } from '../reconciler/crdConstants'
-import { getErrorCode, isRetryableInfraError } from '../reconciler/k8sErrors'
+import {
+  deleteOutcomeFields,
+  observeNamespacedDelete,
+  shouldRecordDelete,
+} from '../reconciler/deleteOutcome'
+import {
+  ResourceVanishedAfterConflictError,
+  RetryableReconcileError,
+  getErrorCode,
+  isRetryableInfraError,
+} from '../reconciler/k8sErrors'
+import {
+  type NetworkPolicyConflictReason,
+  type NetworkPolicyConvergenceDecision,
+  buildNetworkPolicyReplacement,
+  classifyOwnerlessNetworkPolicyOwnership,
+  decideNetworkPolicyConvergence,
+} from '../reconciler/networkPolicyConvergence'
 import {
   resolveStatefulSetHeadlessServiceName,
   resolveWorkloadMcpServerLabel,
@@ -38,30 +56,62 @@ import type {
   WorkflowRecipeSpec,
   WorkflowSnippetRunSpec,
 } from '../types'
-import { resolveMcpHostAgent } from './agentResolution'
+import { resolveEagerSdkMcpHostAgent, resolveMcpHostAgent } from './agentResolution'
 import {
+  CODEX_EXECUTE_SCOPE,
+  type CodexCatalogSnapshot,
+  type CodexExecutionProjection,
+} from './codexExecutionProjection'
+import {
+  type CodexAllowlistView,
+  type CodexRecipeVerdict,
+  type CodexReconcileContext,
+  projectCodexRecipeVerdict,
+} from './codexRecipeVerdict'
+import {
+  type PodPresence,
   type PodReadiness,
   deletePodIfExists,
   evaluateCompletedRuntimePodRecovery,
   evaluateCrashRecovery,
   getContainerWaitingReason,
   getPodPhase,
+  getPodPresence,
   getPodReadiness,
   isRecoverableContainerWaitingReason,
   waitForPodDeletion,
 } from './crashRecovery'
 import { JwtTokenFactory } from './jwtTokenFactory'
 import {
+  ALLOWED_MODELS_CONFIGMAP_NAME,
+  ALLOWLIST_CONFIGMAP_NAMESPACE,
+  CODEX_UNASSIGNED_CONNECTION_KEY,
+  parseAllowedModelsSnapshot,
+  snapshotFromConfigMapError,
+} from './llmAllowedModelsSnapshot'
+import {
+  type EffectiveWorkflowControlScope,
   type WorkflowControlScope,
   issueMcpHostRuntimeTokens,
   issueMcpHostWorkflowControlToken,
 } from './mcpHostRuntimeTokenIssuerClient'
 import type { ModelConfigHandler } from './modelConfigHandler'
-import { NetworkPolicyConfig, buildWorkflowNetworkPolicies } from './networkPolicyFactory'
+import {
+  NetworkPolicyConfig,
+  buildRunLaneNetworkPolicyCatalog,
+  buildWorkflowNetworkPolicies,
+} from './networkPolicyFactory'
 import { ObjectStorageClient, StorageCredentials, StorageRef } from './objectStorageClient'
 import {
   type EagerSdkBootstrapProof,
+  type McpHostRuntimeTokenRefreshReason,
+  type McpHostRuntimeTokenRefreshResult,
+  NO_MCP_HOST_RUNTIME_TOKEN_REFRESH,
+  type NetworkPolicyLegacyFact,
+  type NetworkPolicyPassSummary,
+  type NetworkPolicyPruneFact,
   PluginWorkloadSdkProvisioner,
+  type WorkflowNetworkPolicyApplySummary,
 } from './pluginWorkloadSdkProvisioner'
 import type {
   PluginWorkloadSdkRevocationClient,
@@ -84,6 +134,7 @@ import {
   buildWorkflowOutputPreparePod,
   buildWorkflowOutputPreparePodName,
   declaredPluginWorkloadSdkCapabilities,
+  recipeDeclaresGrokSubscription,
   workflowOutputLabelValue,
 } from './podFactory'
 import {
@@ -123,7 +174,13 @@ import {
   deleteScheduling,
   reconcileScheduling,
 } from './schedulingHandler'
-import { buildMcpHostRuntimeTokenSecret, createCoordinatorTokens } from './secretFactory'
+import {
+  MCP_HOST_RUNTIME_TOKEN_GENERATION_ANNOTATION,
+  buildMcpHostRuntimeTokenSecret,
+  createCoordinatorTokens,
+  nextMcpHostRuntimeTokenGeneration,
+  readMcpHostRuntimeTokenGeneration,
+} from './secretFactory'
 import { SNIPPET_RUN_KEYS } from './snippetRunSchema'
 import {
   CyclicDependencyError,
@@ -159,6 +216,35 @@ const RUNTIME_HTTP_EGRESS_PREVIOUS_EXPIRES_AT_ANNOTATION =
 const RUNTIME_HTTP_EGRESS_PREVIOUS_CIDR_EXPIRIES_ANNOTATION =
   'clerum.io/runtime-http-egress-previous-cidr-expiries'
 const RUNTIME_HTTP_EGRESS_RESOLVED_AT_ANNOTATION = 'clerum.io/runtime-http-egress-resolved-at'
+// The run lane authors these keys even when desired omits them, so a stale
+// live value is drift and the replacement drops it.
+const RUNTIME_HTTP_EGRESS_OWNED_ANNOTATIONS: ReadonlySet<string> = new Set([
+  RUNTIME_HTTP_EGRESS_CURRENT_CIDRS_ANNOTATION,
+  RUNTIME_HTTP_EGRESS_PREVIOUS_CIDRS_ANNOTATION,
+  RUNTIME_HTTP_EGRESS_PREVIOUS_EXPIRES_AT_ANNOTATION,
+  RUNTIME_HTTP_EGRESS_PREVIOUS_CIDR_EXPIRIES_ANNOTATION,
+  RUNTIME_HTTP_EGRESS_RESOLVED_AT_ANNOTATION,
+])
+
+type RunLaneNetworkPolicyApplyResult =
+  | { policy: string; action: 'created' | 'replaced' | 'unchanged' }
+  | {
+      policy: string
+      action: 'retry'
+      reason: 'terminating' | 'contended'
+    }
+  | { policy: string; action: 'conflict'; reason: NetworkPolicyConflictReason }
+/**
+ * Which Codex/Grok proxy policy survives a prune that does not desire it: a
+ * proxy whose verdict is uncertain. The skip log names it `reason: 'uncertain'`.
+ */
+interface RunLaneProxyKeepReasons {
+  codex: boolean
+  grok: boolean
+}
+// Read-then-write rounds per NetworkPolicy and pass. Three rounds is at most
+// three writes, the same as the create plus two replaces it replaced.
+const NETWORK_POLICY_APPLY_ROUNDS = 3
 const MCP_HOST_READINESS_WAIT_TIMEOUT_MS = 4 * 60_000
 const DNS_SUBDOMAIN_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
@@ -179,6 +265,278 @@ export interface PluginWorkloadSdkCleanupOptions {
    * remains the owner of shared runtime resources.
    */
   preserveWorkflowRuntime?: boolean
+  /**
+   * Identity for the live legacy-delete ledger. It shares the gone-set and
+   * backoff with `reconcile()` and the WRC retry; it never erases either.
+   */
+  recipeUid?: string
+  /**
+   * True only while the recipe itself is being deleted. A completed cleanup
+   * may then drop the process-local legacy ledger entry; a pending cleanup
+   * must retain it so the finalizer retry resumes from the same window.
+   */
+  recipeDeleted?: boolean
+}
+
+export class LegacyNetworkPolicyDeletePendingError extends Error {
+  constructor(
+    recipeName: string,
+    readonly retryAfterMs: number
+  ) {
+    super(`Legacy mcp-servers internet egress NetworkPolicy delete is pending for ${recipeName}`)
+    this.name = 'LegacyNetworkPolicyDeletePendingError'
+  }
+}
+
+function buildLegacyMcpServersInternetEgressPolicyName(recipeName: string): string {
+  return `${recipeName}-mcp-servers-egress-internet`
+}
+
+export const NETWORK_POLICY_OWNERSHIP_CONDITION_TYPE = 'WorkflowNetworkPolicyOwnership'
+
+/**
+ * Published only as `False` while the run-lane policies have not converged,
+ * and removed once they have. It carries two independent facts (see
+ * `networkPolicyMarkerFacts`):
+ *
+ * - apply (`converged | pending`): `pending` when a desired policy was left
+ *   unwritten (terminating or contended). The pass requeues, and the WRC
+ *   short-circuits of a running workflow, which never reach `reconcile()`,
+ *   apply the policies again while it is set.
+ * - prune (`converged | pending | unevaluated`, see `NetworkPolicyPruneFact`):
+ *   `pending` when a DELETE the prune owed did not land, `unevaluated` when
+ *   its LIST failed. No requeue for either, since nothing but `reconcile()`
+ *   prunes. Only a later `reconcile()` prune that lands, the `unmanaged`
+ *   writer after a full SDK teardown, or the finalizer clears it; every other
+ *   path carries it over (see `networkPolicyMarkerConditions`).
+ *
+ * Each combination with a fact that is not converged has its own reason
+ * (`RetryPending`, `PrunePending`, `PruneUnevaluated`, `RetryAndPrunePending`,
+ * `RetryAndPruneUnevaluated`), and current facts are read back from the reason.
+ * The frozen historical combined marker is normalized by the decoder below.
+ */
+export const NETWORK_POLICIES_CONVERGED_CONDITION_TYPE = 'WorkflowNetworkPoliciesConverged'
+
+/** The two facts the WorkflowNetworkPoliciesConverged marker carries. */
+export interface NetworkPolicyMarkerFacts {
+  apply: 'converged' | 'pending'
+  prune: NetworkPolicyPruneFact
+}
+
+const CONVERGED_NETWORK_POLICY_MARKER_FACTS = {
+  apply: 'converged',
+  prune: 'converged',
+} as const satisfies NetworkPolicyMarkerFacts
+
+/**
+ * One current reason per combination of facts. Current messages are prose for
+ * operators. The decoder separately recognizes the exact historical combined
+ * marker emitted before those facts had distinct reasons.
+ */
+const NETWORK_POLICY_MARKER_REASONS = {
+  RetryPending: {
+    facts: { apply: 'pending', prune: 'converged' },
+    message: 'One or more run-lane NetworkPolicies are pending a retry (terminating or contended)',
+  },
+  PrunePending: {
+    facts: { apply: 'converged', prune: 'pending' },
+    message:
+      'One or more run-lane NetworkPolicies the spec no longer wants are pending a delete; the next reconcile() pass or the finalizer removes them',
+  },
+  PruneUnevaluated: {
+    facts: { apply: 'converged', prune: 'unevaluated' },
+    message:
+      'The run-lane NetworkPolicies the spec no longer wants could not be listed, so none was pruned; the next reconcile() pass or the finalizer removes them',
+  },
+  RetryAndPrunePending: {
+    facts: { apply: 'pending', prune: 'pending' },
+    message:
+      'One or more run-lane NetworkPolicies are pending a retry (terminating or contended), and one or more the spec no longer wants are pending a delete',
+  },
+  RetryAndPruneUnevaluated: {
+    facts: { apply: 'pending', prune: 'unevaluated' },
+    message:
+      'One or more run-lane NetworkPolicies are pending a retry (terminating or contended), and the ones the spec no longer wants could not be listed for a prune',
+  },
+} as const satisfies Record<string, { facts: NetworkPolicyMarkerFacts; message: string }>
+
+/**
+ * The only historical message this controller interprets. Before every fact
+ * had its own reason, `af0152924` encoded apply-plus-prune as `RetryPending`
+ * with exactly this prose. Equality is deliberate: substring or reworded
+ * messages do not gain a prune fact.
+ */
+const HISTORICAL_RETRY_AND_PRUNE_PENDING_MESSAGE =
+  'One or more run-lane NetworkPolicies are pending a retry (terminating or contended), and one or more the spec no longer wants are pending a delete'
+
+type NetworkPolicyMarkerReason = keyof typeof NETWORK_POLICY_MARKER_REASONS
+
+function isNetworkPolicyMarkerReason(
+  reason: string | undefined
+): reason is NetworkPolicyMarkerReason {
+  return reason !== undefined && Object.hasOwn(NETWORK_POLICY_MARKER_REASONS, reason)
+}
+
+/** The reason for `facts`, or `undefined` when both are converged. */
+function networkPolicyMarkerReason(
+  facts: NetworkPolicyMarkerFacts
+): NetworkPolicyMarkerReason | undefined {
+  const retry = facts.apply === 'pending'
+  switch (facts.prune) {
+    case 'converged':
+      return retry ? 'RetryPending' : undefined
+    case 'pending':
+      return retry ? 'RetryAndPrunePending' : 'PrunePending'
+    case 'unevaluated':
+      return retry ? 'RetryAndPruneUnevaluated' : 'PruneUnevaluated'
+    default: {
+      const unreachable: never = facts.prune
+      throw new Error(`Unknown NetworkPolicy prune fact: ${String(unreachable)}`)
+    }
+  }
+}
+
+/**
+ * Published only as `False`/`DeletePending` while the legacy
+ * `<recipe>-mcp-servers-egress-internet` policy is pending a delete (see
+ * `NetworkPolicyLegacyFact`), and removed once it is gone. The fact is read
+ * back from the reason alone.
+ */
+export const LEGACY_NETWORK_POLICY_REMOVED_CONDITION_TYPE = 'WorkflowLegacyNetworkPolicyRemoved'
+
+const LEGACY_NETWORK_POLICY_REASONS = {
+  DeletePending: {
+    fact: 'pending',
+    message:
+      'The legacy mcp-servers internet egress NetworkPolicy is pending a delete; a later pass or the finalizer removes it',
+  },
+} as const satisfies Record<string, { fact: NetworkPolicyLegacyFact; message: string }>
+
+type LegacyNetworkPolicyReason = keyof typeof LEGACY_NETWORK_POLICY_REASONS
+
+function isLegacyNetworkPolicyReason(
+  reason: string | undefined
+): reason is LegacyNetworkPolicyReason {
+  return reason !== undefined && Object.hasOwn(LEGACY_NETWORK_POLICY_REASONS, reason)
+}
+
+/**
+ * Merged by its own group in `patchStatus`, apart from the workflow-output
+ * group: a pass that never reached the policy apply leaves the field
+ * undefined, and the published conditions must survive that pass's patch.
+ */
+export const NETWORK_POLICY_OWNERSHIP_CONDITION_TYPES = new Set([
+  NETWORK_POLICY_OWNERSHIP_CONDITION_TYPE,
+  NETWORK_POLICIES_CONVERGED_CONDITION_TYPE,
+  LEGACY_NETWORK_POLICY_REMOVED_CONDITION_TYPE,
+])
+
+/**
+ * Whether `fresh` differs from the conditions of the NetworkPolicy group
+ * already in `existing`, by status, reason and message. `lastTransitionTime`
+ * and every type outside the group are ignored, so a pass that republishes the
+ * same conditions opens no status patch.
+ */
+export function networkPolicyConditionsChanged(
+  existing: StatusCondition[] | undefined,
+  fresh: StatusCondition[]
+): boolean {
+  const signal = (conditions: StatusCondition[]) =>
+    conditions
+      .filter(c => NETWORK_POLICY_OWNERSHIP_CONDITION_TYPES.has(c.type))
+      .map(c => `${c.type}\u0000${c.status}\u0000${c.reason ?? ''}\u0000${c.message ?? ''}`)
+      .sort()
+      .join('\u0001')
+  return signal(existing ?? []) !== signal(fresh)
+}
+
+/**
+ * True when the published marker says an apply is pending a retry. A marker
+ * that carries only a pending prune does not count: the retry prunes nothing,
+ * so reapplying for it would do no work.
+ */
+export function hasNetworkPolicyRetryPendingMarker(
+  conditions: StatusCondition[] | undefined
+): boolean {
+  return networkPolicyMarkerFacts(conditions).apply === 'pending'
+}
+
+/**
+ * True while the published group says the legacy mcp-servers internet policy
+ * is pending a delete (`WorkflowLegacyNetworkPolicyRemoved=False/DeletePending`).
+ * Only this reason enters the `legacy-retry` writer; a reason this controller
+ * did not write is never interpreted.
+ */
+export function hasLegacyNetworkPolicyDeletePendingMarker(
+  conditions: StatusCondition[] | undefined
+): boolean {
+  const published = publishedMarker(
+    conditions,
+    LEGACY_NETWORK_POLICY_REMOVED_CONDITION_TYPE,
+    isLegacyNetworkPolicyReason
+  )
+  return (
+    published.kind === 'known' &&
+    LEGACY_NETWORK_POLICY_REASONS[published.condition.reason as LegacyNetworkPolicyReason].fact ===
+      'pending'
+  )
+}
+
+/**
+ * Backoff between two DELETEs of the legacy mcp-servers internet policy for
+ * one recipe after a DELETE that did not land: 60 s, doubling up to 1 h. A
+ * transient 403 does not leave a false DeletePending for hours, a sustained
+ * one costs one DELETE per hour per recipe, and a converged recipe costs none.
+ */
+export const LEGACY_NETWORK_POLICY_DELETE_BACKOFF_BASE_MS = 60_000
+export const LEGACY_NETWORK_POLICY_DELETE_BACKOFF_MAX_MS = 3_600_000
+
+/**
+ * Reads the facts a published marker carries. This and
+ * `buildNetworkPolicyConvergedCondition` are the only places that encode what
+ * the marker means. A `False` marker with any other reason was not written by
+ * this controller and reads as converged facts.
+ */
+export function networkPolicyMarkerFacts(
+  conditions: StatusCondition[] | undefined
+): NetworkPolicyMarkerFacts {
+  const marker = (conditions ?? []).find(
+    c => c.type === NETWORK_POLICIES_CONVERGED_CONDITION_TYPE && c.status === 'False'
+  )
+  if (!isNetworkPolicyMarkerReason(marker?.reason)) {
+    return { ...CONVERGED_NETWORK_POLICY_MARKER_FACTS }
+  }
+  if (
+    marker.reason === 'RetryPending' &&
+    marker.message === HISTORICAL_RETRY_AND_PRUNE_PENDING_MESSAGE
+  ) {
+    return { apply: 'pending', prune: 'pending' }
+  }
+  return { ...NETWORK_POLICY_MARKER_REASONS[marker.reason].facts }
+}
+
+/**
+ * The marker for `facts`, or `undefined` when both are converged (the marker
+ * is then removed). `lastTransitionTime` follows `status`: a marker that stays
+ * `False` keeps the time it was first published, whichever fact it now names.
+ */
+export function buildNetworkPolicyConvergedCondition(
+  facts: NetworkPolicyMarkerFacts,
+  now: string,
+  existingConditions?: StatusCondition[]
+): StatusCondition | undefined {
+  const reason = networkPolicyMarkerReason(facts)
+  if (reason === undefined) return undefined
+  const existing = existingConditions?.find(
+    c => c.type === NETWORK_POLICIES_CONVERGED_CONDITION_TYPE && c.status === 'False'
+  )
+  return {
+    type: NETWORK_POLICIES_CONVERGED_CONDITION_TYPE,
+    status: 'False',
+    reason,
+    message: NETWORK_POLICY_MARKER_REASONS[reason].message,
+    lastTransitionTime: existing?.lastTransitionTime ?? now,
+  }
 }
 
 export const WORKFLOW_OUTPUT_CONDITION_TYPES = new Set([
@@ -188,6 +546,267 @@ export const WORKFLOW_OUTPUT_CONDITION_TYPES = new Set([
   'WorkflowOutputExternalClaim',
   'WorkflowOutputLegacyGlobalClaim',
 ])
+
+/**
+ * The ownership condition for one policy apply pass: `False` naming every
+ * policy another controller owns, or `[]` when no policy is owned by another
+ * controller (a pending retry does not count as a conflict). The result goes in
+ * `networkPolicyOwnershipConditions`, where `[]` removes a previously published
+ * condition and `undefined` keeps it. `lastTransitionTime` follows `status`, as
+ * the Kubernetes condition convention has it: a change in the set of
+ * conflicting policies rewrites `message` and keeps the time the conflict began.
+ */
+export function buildNetworkPolicyOwnershipConditions(
+  summary: WorkflowNetworkPolicyApplySummary,
+  now: string,
+  existingConditions?: StatusCondition[]
+): StatusCondition[] {
+  if (summary.conflicts.length === 0) return []
+  const conflicts = summary.conflicts
+    .map(conflict => `${conflict.policy} (${conflict.reason})`)
+    .sort()
+    .join(', ')
+  const existing = existingConditions?.find(
+    c => c.type === NETWORK_POLICY_OWNERSHIP_CONDITION_TYPE && c.status === 'False'
+  )
+  return [
+    {
+      type: NETWORK_POLICY_OWNERSHIP_CONDITION_TYPE,
+      status: 'False',
+      reason: 'OwnershipConflict',
+      message: `NetworkPolicy ownership conflict: ${conflicts}`,
+      lastTransitionTime: existing?.lastTransitionTime ?? now,
+    },
+  ]
+}
+
+/**
+ * The legacy marker for `fact`, or `undefined` once the policy is removed.
+ * `lastTransitionTime` is kept while the marker stays `False`.
+ */
+function buildLegacyNetworkPolicyCondition(
+  fact: NetworkPolicyLegacyFact,
+  now: string,
+  existingConditions?: StatusCondition[]
+): StatusCondition | undefined {
+  switch (fact) {
+    case 'removed':
+      return undefined
+    case 'pending': {
+      const existing = existingConditions?.find(
+        c => c.type === LEGACY_NETWORK_POLICY_REMOVED_CONDITION_TYPE && c.status === 'False'
+      )
+      return {
+        type: LEGACY_NETWORK_POLICY_REMOVED_CONDITION_TYPE,
+        status: 'False',
+        reason: 'DeletePending',
+        message: LEGACY_NETWORK_POLICY_REASONS.DeletePending.message,
+        lastTransitionTime: existing?.lastTransitionTime ?? now,
+      }
+    }
+    default: {
+      const unreachable: never = fact
+      throw new Error(`Unknown legacy NetworkPolicy fact: ${String(unreachable)}`)
+    }
+  }
+}
+
+/**
+ * Who writes the NetworkPolicy condition group, and so which facts it
+ * observed (Table A on `retryRunLaneNetworkPolicies`):
+ *
+ * - `reconcile`: a full pass (run lane, eager lane, SDK-only lane with a
+ *   summary). Observes the apply, the prune and the legacy delete.
+ * - `apply-retry`: the mid-run retry. Observes the apply; carries the prune
+ *   and legacy facts.
+ * - `legacy-retry`: the legacy delete the WRC retries before its
+ *   short-circuits while `DeletePending` is published. Observes the legacy
+ *   fact; carries the apply and prune facts and the ownership condition.
+ * - `terminal`: the run ended, so a pending apply is dropped; carries the
+ *   prune and legacy facts and the ownership condition.
+ * - `unmanaged`: the kill switch, the SDK-only lane without a runtime and
+ *   the capability removal. Written only after a teardown that deleted every
+ *   SDK policy, the legacy one by name included, so it clears the group.
+ */
+export type NetworkPolicyMarkerWriter =
+  | { kind: 'reconcile'; summary: NetworkPolicyPassSummary }
+  | { kind: 'apply-retry'; summary: WorkflowNetworkPolicyApplySummary }
+  | { kind: 'legacy-retry'; legacy: NetworkPolicyLegacyFact }
+  | { kind: 'terminal' }
+  | { kind: 'unmanaged' }
+
+/**
+ * A marker a carrying writer found published. `unknown` is a condition of a
+ * marker type whose status or reason this controller did not write: it is
+ * never interpreted, only kept as it is.
+ */
+type PublishedMarker =
+  | { kind: 'absent' }
+  | { kind: 'known'; condition: StatusCondition }
+  | { kind: 'unknown'; condition: StatusCondition }
+
+function publishedMarker(
+  existingConditions: StatusCondition[] | undefined,
+  type: string,
+  isKnownReason: (reason: string | undefined) => boolean
+): PublishedMarker {
+  const condition = (existingConditions ?? []).find(c => c.type === type)
+  if (condition === undefined) return { kind: 'absent' }
+  if (condition.status === 'False' && isKnownReason(condition.reason)) {
+    return { kind: 'known', condition }
+  }
+  return { kind: 'unknown', condition }
+}
+
+function warnUnknownNetworkPolicyMarker(
+  writer: NetworkPolicyMarkerWriter['kind'],
+  condition: StatusCondition
+): void {
+  createLogger('wrc', 'network-policy-marker').warn(
+    'Keeping a NetworkPolicy marker with a reason this controller did not write',
+    { writer, type: condition.type, status: condition.status, reason: condition.reason }
+  )
+}
+
+/** The converged marker a carrying writer publishes for its observed apply. */
+function carriedConvergedMarker(
+  writer: NetworkPolicyMarkerWriter['kind'],
+  apply: NetworkPolicyMarkerFacts['apply'],
+  existingConditions: StatusCondition[] | undefined,
+  now: string
+): StatusCondition | undefined {
+  const published = publishedMarker(
+    existingConditions,
+    NETWORK_POLICIES_CONVERGED_CONDITION_TYPE,
+    isNetworkPolicyMarkerReason
+  )
+  if (published.kind === 'unknown') {
+    warnUnknownNetworkPolicyMarker(writer, published.condition)
+    return published.condition
+  }
+  const { prune } = networkPolicyMarkerFacts(existingConditions)
+  return buildNetworkPolicyConvergedCondition({ apply, prune }, now, existingConditions)
+}
+
+/** The legacy marker a carrying writer publishes: the published one, as is. */
+function carriedLegacyMarker(
+  writer: NetworkPolicyMarkerWriter['kind'],
+  existingConditions: StatusCondition[] | undefined
+): StatusCondition | undefined {
+  const published = publishedMarker(
+    existingConditions,
+    LEGACY_NETWORK_POLICY_REMOVED_CONDITION_TYPE,
+    isLegacyNetworkPolicyReason
+  )
+  switch (published.kind) {
+    case 'absent':
+      return undefined
+    case 'known':
+      return published.condition
+    case 'unknown':
+      warnUnknownNetworkPolicyMarker(writer, published.condition)
+      return published.condition
+    default: {
+      const unreachable: never = published
+      throw new Error(`Unknown published marker: ${String(unreachable)}`)
+    }
+  }
+}
+
+function presentConditions(conditions: (StatusCondition | undefined)[]): StatusCondition[] {
+  return conditions.filter((c): c is StatusCondition => c !== undefined)
+}
+
+/**
+ * The whole NetworkPolicy condition group `writer` publishes: the ownership
+ * condition, the converged marker and the legacy marker, each only while it
+ * is `False`. `[]` removes the group. Every writer goes through here, so each
+ * fact is observed, carried or cleared exactly as Table A says.
+ */
+export function networkPolicyMarkerConditions(
+  writer: NetworkPolicyMarkerWriter,
+  existingConditions: StatusCondition[] | undefined,
+  now: string
+): StatusCondition[] {
+  switch (writer.kind) {
+    case 'reconcile': {
+      const { summary } = writer
+      return presentConditions([
+        ...buildNetworkPolicyOwnershipConditions(summary, now, existingConditions),
+        buildNetworkPolicyConvergedCondition(
+          { apply: summary.retryPending ? 'pending' : 'converged', prune: summary.prune },
+          now,
+          existingConditions
+        ),
+        buildLegacyNetworkPolicyCondition(summary.legacy, now, existingConditions),
+      ])
+    }
+    case 'apply-retry': {
+      const { summary } = writer
+      return presentConditions([
+        ...buildNetworkPolicyOwnershipConditions(summary, now, existingConditions),
+        carriedConvergedMarker(
+          writer.kind,
+          summary.retryPending ? 'pending' : 'converged',
+          existingConditions,
+          now
+        ),
+        carriedLegacyMarker(writer.kind, existingConditions),
+      ])
+    }
+    case 'legacy-retry':
+      return presentConditions([
+        ...(existingConditions ?? []).filter(
+          c => c.type === NETWORK_POLICY_OWNERSHIP_CONDITION_TYPE
+        ),
+        carriedConvergedMarker(
+          writer.kind,
+          networkPolicyMarkerFacts(existingConditions).apply,
+          existingConditions,
+          now
+        ),
+        buildLegacyNetworkPolicyCondition(writer.legacy, now, existingConditions),
+      ])
+    case 'terminal':
+      return presentConditions([
+        ...(existingConditions ?? []).filter(
+          c => c.type === NETWORK_POLICY_OWNERSHIP_CONDITION_TYPE
+        ),
+        carriedConvergedMarker(writer.kind, 'converged', existingConditions, now),
+        carriedLegacyMarker(writer.kind, existingConditions),
+      ])
+    case 'unmanaged':
+      return []
+    default: {
+      const unreachable: never = writer
+      throw new Error(`Unknown NetworkPolicy marker writer: ${String(unreachable)}`)
+    }
+  }
+}
+
+/**
+ * The status fields one full pass contributes, shared by the run lane, the
+ * eager lane and the SDK-only lane so all three translate a summary the same
+ * way (the `reconcile` writer). No summary (the pass returned before the
+ * apply) yields neither field, which keeps the published conditions. A
+ * summary always yields the whole group, `[]` included. Only a pending retry
+ * sets the retry flag (and with it a requeue).
+ */
+export function translateNetworkPolicyPassSummary(
+  summary: NetworkPolicyPassSummary | undefined,
+  existingConditions: StatusCondition[] | undefined,
+  now: string
+): Pick<WorkflowReconcileResult, 'networkPolicyOwnershipConditions' | 'networkPolicyRetryPending'> {
+  if (summary === undefined) return {}
+  return {
+    networkPolicyOwnershipConditions: networkPolicyMarkerConditions(
+      { kind: 'reconcile', summary },
+      existingConditions,
+      now
+    ),
+    ...(summary.retryPending ? { networkPolicyRetryPending: true } : {}),
+  }
+}
 
 interface CoordinatorTokenRefreshOptions {
   includeMcpHostToken?: boolean
@@ -203,6 +822,12 @@ interface RuntimeHttpEgressPolicyState {
   effectiveCidrs: string[]
   annotations: Record<string, string>
 }
+
+type RuntimeHttpEgressPolicyRead =
+  | { kind: 'absent' }
+  | { kind: 'foreign' }
+  | { kind: 'terminating'; annotations: Record<string, string> }
+  | { kind: 'live'; annotations: Record<string, string> }
 
 type PublicHttpEgressClass = 'exact-host' | 'public-web'
 
@@ -305,6 +930,28 @@ function latestDate(a: Date | undefined, b: Date | undefined): Date | undefined 
   return a.getTime() >= b.getTime() ? a : b
 }
 
+/**
+ * The latest live resolved-at when every policy the apply writes exists and
+ * already carries the computed CIDR state. Undefined when a policy is missing,
+ * any CIDR state annotation changed (a previous-CIDR overlap expiry included),
+ * or no live value parses, so the caller stamps the current time.
+ */
+function unchangedRuntimeHttpEgressResolvedAt(
+  liveAnnotationSets: Array<Record<string, string> | undefined>,
+  computed: Record<string, string>
+): Date | undefined {
+  let latest: Date | undefined
+  for (const live of liveAnnotationSets) {
+    if (!live) return undefined
+    for (const key of RUNTIME_HTTP_EGRESS_OWNED_ANNOTATIONS) {
+      if (key === RUNTIME_HTTP_EGRESS_RESOLVED_AT_ANNOTATION) continue
+      if (live[key] !== computed[key]) return undefined
+    }
+    latest = latestDate(latest, parseDate(live[RUNTIME_HTTP_EGRESS_RESOLVED_AT_ANNOTATION]))
+  }
+  return latest
+}
+
 function addRuntimeHttpEgressPreviousExpiry(
   expiries: Map<string, Date>,
   cidr: string,
@@ -334,14 +981,22 @@ const WORKFLOW_CONTROL_SCOPE_ORDER: WorkflowControlScope[] = [
   'plugin-workload-sdk',
 ]
 
+const EFFECTIVE_WORKFLOW_CONTROL_SCOPE_ORDER: EffectiveWorkflowControlScope[] = [
+  ...WORKFLOW_CONTROL_SCOPE_ORDER,
+  'llm:codex:execute',
+  'llm:grok:execute',
+]
+
+export type { CodexReconcileContext } from './codexRecipeVerdict'
+
 function orderedScopesEqual<T extends string>(actual: T[], expected: T[]): boolean {
   if (actual.length !== expected.length) return false
   return actual.every((scope, index) => scope === expected[index])
 }
 
 function workflowControlScopesEqual(
-  actual: WorkflowControlScope[],
-  expected: WorkflowControlScope[]
+  actual: EffectiveWorkflowControlScope[],
+  expected: EffectiveWorkflowControlScope[]
 ): boolean {
   return orderedScopesEqual(actual, expected)
 }
@@ -355,6 +1010,17 @@ function gfsScopesEqual(
 
 function workflowHasGfsPublishTargets(spec: WorkflowRecipeSpec): boolean {
   return (spec.gfs?.publishTargets ?? []).length > 0
+}
+
+function isCodexSnapshotTimeout(error: unknown): boolean {
+  const code = (error as { code?: unknown }).code
+  if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ABORT_ERR') {
+    return true
+  }
+  const name = (error as { name?: string }).name
+  if (name === 'AbortError' || name === 'TimeoutError') return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /timed?\s*out/i.test(message)
 }
 
 function deriveRecipeHostGfsScopes(spec: WorkflowRecipeSpec): WorkflowRecipeGfsScope[] {
@@ -380,6 +1046,8 @@ function deriveWorkflowControlScopes(
   spec: WorkflowRecipeSpec,
   opts: { pluginWorkloadSdkEnabled?: boolean } = {}
 ): WorkflowControlScope[] {
+  // Declarative workflow/SDK scopes only. `llm:codex:execute` is derive-only
+  // from the Codex eligibility projection and must never be minted here.
   const scopes = new Set<WorkflowControlScope>()
   // Plugin Workload SDK (plan §3.6): only recipes that declare the
   // capability — and only while the feature flag is on — receive the scope
@@ -658,6 +1326,14 @@ export interface WorkflowReconcileResult {
   clearWorkflowExecution?: boolean
   workflowConditions?: StatusCondition[]
   /**
+   * The NetworkPolicy condition group this pass's policy apply produced
+   * (`networkPolicyMarkerConditions`): the ownership condition and the
+   * converged and legacy markers. Undefined when the pass returned before the
+   * apply, which keeps the published group; `[]` when every fact converged
+   * and no policy is owned by another controller, which removes it.
+   */
+  networkPolicyOwnershipConditions?: StatusCondition[]
+  /**
    * Set when a transient K8s API blip aborted reconcile: the caller must NOT
    * patch the CRD status (preserve the current execution state) and should
    * requeue. Propagated up through WRC's ReconcileResult.
@@ -667,6 +1343,14 @@ export interface WorkflowReconcileResult {
   pluginWorkloadSdkBootstrapProof?: EagerSdkBootstrapProof
   /** Eager host identity is ready, but prompt policy awaits operator action. */
   pluginWorkloadSdkPolicyPending?: boolean
+  /**
+   * A NetworkPolicy this pass left unwritten and wants retried: it is
+   * terminating, or it was still contended after the bounded apply rounds.
+   * The caller requeues and publishes the RetryPending marker, which lets the
+   * recipe reconciler's short-circuits reapply the policies (see its requeue
+   * comment).
+   */
+  networkPolicyRetryPending?: boolean
 }
 
 function mcpHostReadinessMessage(readiness: PodReadiness): string {
@@ -696,14 +1380,61 @@ function workflowPhaseForMcpHostReadinessWait(
   return execution?.phase === 'recovering' ? 'recovering' : 'initializing'
 }
 
+/**
+ * Whether the pre-coordinator wait for the mcp-host pod has run out. The gate
+ * judges the pod it read against that pod's own window of
+ * MCP_HOST_READINESS_WAIT_TIMEOUT_MS. Where the window starts depends only on
+ * the state of that pod:
+ * - absent: no pod has the name, so there is nothing to wait for and no
+ *   verdict. The next pass creates the pod, and that pod gets its own window.
+ *   The run start is not used.
+ * - present: the later of the run start and the creation of the pod. A pod
+ *   created after the run started (the output anchor/prepare pods ran first,
+ *   or crash recovery replaced it) gets the whole window; a pod that predates
+ *   the run, or that reports no creation time, is measured from the run start.
+ * - terminating: the pod is the predecessor of the pod this run waits for, and
+ *   its creation is not counted. The window starts at the later of the run
+ *   start and its deletionTimestamp (the deletion request plus its grace
+ *   period), so a predecessor that never goes away still ends the wait.
+ *
+ * Crash recovery writes `attempt + 1` to the recipe status before it replaces
+ * the pod and fails the run instead of replacing once the `attempt` it reads
+ * is 3, and each replacement gets a new window. The bound is on the stored
+ * `attempt`, not on the number of windows: a pod deleted by anything else is
+ * recreated without counting an attempt and gets a new window.
+ */
 function hasMcpHostReadinessWaitExpired(
   execution: WorkflowExecutionStatus | undefined,
+  readiness: PodReadiness,
   nowMs = Date.now()
 ): boolean {
   if (!execution?.startedAt) return false
 
   const startedAtMs = Date.parse(execution.startedAt)
-  return Number.isFinite(startedAtMs) && nowMs - startedAtMs >= MCP_HOST_READINESS_WAIT_TIMEOUT_MS
+  let waitStartedAtMs: number
+  switch (readiness.kind) {
+    case 'absent':
+      return false
+    case 'present':
+      waitStartedAtMs =
+        readiness.createdAt === undefined
+          ? startedAtMs
+          : Math.max(startedAtMs, Date.parse(readiness.createdAt))
+      break
+    case 'terminating':
+      waitStartedAtMs = Math.max(startedAtMs, Date.parse(readiness.deletingAt))
+      break
+    default: {
+      const unreachable: never = readiness
+      throw new Error(
+        `Unknown mcp-host pod readiness: ${String((unreachable as { kind: unknown }).kind)}`
+      )
+    }
+  }
+  return (
+    Number.isFinite(waitStartedAtMs) &&
+    nowMs - waitStartedAtMs >= MCP_HOST_READINESS_WAIT_TIMEOUT_MS
+  )
 }
 
 function trimOutputClaimName(spec: WorkflowRecipeSpec | undefined): string | undefined {
@@ -840,6 +1571,43 @@ export interface WorkflowReconcilerDeps {
 export class WorkflowReconciler {
   private readonly log = createLogger('wrc', 'reconciler')
   private readonly pluginWorkloadSdkProvisioner: PluginWorkloadSdkProvisioner
+  /**
+   * The last allowlist refresh as ONE value. `configMap` is kept raw so each
+   * recipe's projection can re-parse it with that recipe's assigned grant key
+   * (HCC keeps the same shape for Hosts), and it is cleared on a failed read so
+   * the projection sees `missing`. They are a single field because they must be
+   * read together: a `configMap` from one refresh paired with a verdict from
+   * another is how a concurrently-reconciled recipe turns a failed read into a
+   * binding-less v3 configure that wipes a live mcp-host binding.
+   * Readers capture `this.codexView` once and use only that snapshot.
+   *
+   * There is deliberately NO derived boolean here. Every
+   * consumer reads a field of the ONE `CodexRecipeVerdict` a pass computes
+   * with `projectCodexRecipeVerdict`. Converging one dimension at a time —
+   * first `readOk`, then `snapshotError` — always left the next one free to
+   * diverge; provenance was that next one.
+   *
+   * Cleared on a failed read so grant decisions stay fail-closed. Do not send
+   * a binding-less v3 configure in that window — skip configure so mcp-host
+   * keeps a live binding. Symmetrically (see `resolveEffectiveControlScopes`),
+   * an unreadable ConfigMap must not revoke the Codex scope either: with no
+   * data there is no policy decision to apply in either direction.
+   */
+  private codexView: {
+    configMap?: k8s.V1ConfigMap
+    snapshot: CodexCatalogSnapshot
+  } = { snapshot: { flagEnabled: false } }
+  private readonly codexContexts = new Map<string, CodexReconcileContext>()
+  /** B3(c): one process-lifetime DELETE of the leftover mcp-servers internet NP. Keyed by recipe uid. */
+  private readonly prunedLegacyMcpServersInternetEgress = new Set<string>()
+  /**
+   * R4-L4: the backoff after a legacy DELETE that did not land, keyed like the
+   * gone set. `notBeforeMs` is the earliest time the next DELETE may be sent.
+   */
+  private readonly legacyMcpServersInternetEgressBackoff = new Map<
+    string,
+    { delayMs: number; notBeforeMs: number }
+  >()
 
   constructor(private readonly deps: WorkflowReconcilerDeps) {
     this.pluginWorkloadSdkProvisioner = new PluginWorkloadSdkProvisioner({
@@ -848,15 +1616,31 @@ export class WorkflowReconciler {
       tokenFactory: deps.tokenFactory,
       modelConfigHandler: deps.modelConfigHandler,
       log: this.log,
-      ensureMcpHostSecrets: (namespace, recipeName, runtimeScopeRecipeName, spec) =>
-        this.ensureMcpHostSecrets(namespace, recipeName, runtimeScopeRecipeName, spec),
+      ensureMcpHostSecrets: (
+        namespace,
+        recipeName,
+        runtimeScopeRecipeName,
+        spec,
+        recipeUid,
+        codexVerdict
+      ) =>
+        this.ensureMcpHostSecrets(
+          namespace,
+          recipeName,
+          runtimeScopeRecipeName,
+          spec,
+          recipeUid,
+          codexVerdict
+        ),
       applyWorkflowNetworkPolicies: (
         recipeName,
         recipeUid,
         spec,
         runtime,
         awaitsTriggeredRun,
-        eagerSdkMcpHost
+        codexProjection,
+        eagerSdkMcpHost,
+        grokProjection
       ) =>
         this.applyWorkflowNetworkPolicies(
           recipeName,
@@ -864,12 +1648,144 @@ export class WorkflowReconciler {
           spec,
           runtime,
           awaitsTriggeredRun,
-          eagerSdkMcpHost
+          codexProjection,
+          eagerSdkMcpHost,
+          grokProjection
         ),
       ensureMcpHostHeadlessService: recipeName => this.ensureMcpHostHeadlessService(recipeName),
       createIfNotExists: (createFn, label) => this.createIfNotExists(createFn, label),
       safeDelete: deleteFn => this.safeDelete(deleteFn),
     })
+  }
+
+  setCodexReconcileContext(context: CodexReconcileContext | null, recipeUid?: string): void {
+    if (!context) {
+      const uid = recipeUid?.trim()
+      if (uid) this.codexContexts.delete(uid)
+      return
+    }
+    this.codexContexts.set(context.recipeUid, context)
+  }
+
+  private resolveCodexContext(
+    recipeUid: string,
+    recipeName: string,
+    runtimeScopeRecipeName: string
+  ): CodexReconcileContext {
+    const stored = this.codexContexts.get(recipeUid)
+    if (stored) return stored
+    return {
+      recipeUid,
+      recipeName,
+      runtimeScopeRecipeName,
+      claimedParent: false,
+      parentSpec: null,
+      connectionKey: CODEX_UNASSIGNED_CONNECTION_KEY,
+    }
+  }
+
+  /**
+   * The single Codex verdict for one reconcile pass.
+   *
+   * `view` is a REQUIRED parameter and never defaults to `this.codexView`:
+   * the caller must capture the allowlist refresh once and hand the same
+   * object to every consumer. Reading the live field here is exactly how the
+   * scope path and the configure path ended up on two different snapshots
+   * within one pass (scope dimension).
+   */
+  private codexVerdictFor(
+    spec: WorkflowRecipeSpec,
+    recipeUid: string,
+    recipeName: string,
+    runtimeScopeRecipeName: string,
+    view: CodexAllowlistView
+  ): CodexRecipeVerdict {
+    const context = this.resolveCodexContext(recipeUid, recipeName, runtimeScopeRecipeName)
+    return projectCodexRecipeVerdict({
+      ownSpec: spec,
+      context,
+      hostAgent: resolveEagerSdkMcpHostAgent(spec),
+      view,
+      // The WRC master switch is an input of the ONE Grok verdict, so scopes,
+      // grok-proxy egress and the SDK bootstrap binding agree with the pod env
+      // (`buildMcpHostPod` gates on the same flag).
+      grokSubscriptionEnabled: this.deps.config.grokSubscriptionEnabled === true,
+      log: this.log,
+    })
+  }
+
+  /**
+   * Effective control scopes plus whether the Codex decision rests on data.
+   *
+   * `codexScopeUncertain` is true when the projection could not decide —
+   * an unreadable allowlist ConfigMap, or a spec whose Codex provenance could
+   * not be established. In that state `derivedScopes` is empty, which is
+   * indistinguishable from a real revocation; the token refresh uses the flag
+   * to preserve whatever the live JWT already carries instead of reminting
+   * (and rolling the pod) over a transient read failure. A readable ConfigMap
+   * that says `reauth-required` is a decision, not uncertainty: it still
+   * withdraws the scope.
+   */
+  private resolveEffectiveControlScopes(
+    spec: WorkflowRecipeSpec,
+    verdict: CodexRecipeVerdict
+  ): {
+    scopes: EffectiveWorkflowControlScope[]
+    codexScopeUncertain: boolean
+    grokScopeUncertain: boolean
+  } {
+    const workflow = deriveWorkflowControlScopes(spec, {
+      pluginWorkloadSdkEnabled: this.deps.config.pluginWorkloadSdkEnabled,
+    })
+    const derived = [
+      ...verdict.projection.derivedScopes,
+      ...(verdict.grokProjection?.derivedScopes ?? []),
+    ].filter(scope => !workflow.includes(scope as WorkflowControlScope))
+    return {
+      scopes: [...workflow, ...derived] as EffectiveWorkflowControlScope[],
+      codexScopeUncertain: verdict.projection.eligibility === 'uncertain',
+      grokScopeUncertain: verdict.grokProjection?.eligibility === 'uncertain',
+    }
+  }
+
+  private async refreshCodexSnapshot(): Promise<{
+    configMap?: k8s.V1ConfigMap
+    snapshot: CodexCatalogSnapshot
+  }> {
+    try {
+      const cm = await this.deps.coreApi.readNamespacedConfigMap({
+        name: ALLOWED_MODELS_CONFIGMAP_NAME,
+        namespace: ALLOWLIST_CONFIGMAP_NAMESPACE,
+      })
+      this.codexView = { configMap: cm, snapshot: parseAllowedModelsSnapshot(cm) }
+      return this.codexView
+    } catch (err) {
+      if (isCodexSnapshotTimeout(err)) {
+        this.codexView = { snapshot: snapshotFromConfigMapError('timeout') }
+        this.log.warn('Codex allowlist ConfigMap read timed out; failing closed', {
+          configMap: ALLOWED_MODELS_CONFIGMAP_NAME,
+          namespace: ALLOWLIST_CONFIGMAP_NAMESPACE,
+        })
+        return this.codexView
+      }
+      const code = getErrorCode(err)
+      if (code === 401 || code === 403) {
+        this.codexView = { snapshot: snapshotFromConfigMapError('forbidden') }
+        this.log.warn('Codex allowlist ConfigMap read forbidden; failing closed', {
+          configMap: ALLOWED_MODELS_CONFIGMAP_NAME,
+          namespace: ALLOWLIST_CONFIGMAP_NAMESPACE,
+          statusCode: code,
+        })
+        return this.codexView
+      }
+      this.codexView = { snapshot: snapshotFromConfigMapError('missing') }
+      this.log.warn('Codex allowlist ConfigMap unavailable; failing closed', {
+        configMap: ALLOWED_MODELS_CONFIGMAP_NAME,
+        namespace: ALLOWLIST_CONFIGMAP_NAMESPACE,
+        statusCode: code,
+      })
+      return this.codexView
+    }
   }
 
   private get runtimeTokenRefreshBeforeSeconds(): number {
@@ -928,13 +1844,31 @@ export class WorkflowReconciler {
     phase: 'active' | 'awaiting_policy' | 'deploying' | 'failed' | 'provider_unavailable'
     message: string
     pluginWorkloadSdkBootstrapProof?: EagerSdkBootstrapProof
+    /** Undefined when the eager host returned before applying the policies. */
+    networkPolicies?: NetworkPolicyPassSummary
   }> {
     if (!this.deps.config.pluginWorkloadSdkEnabled || !spec.pluginWorkloadSdk) {
-      return { phase: 'active', message: 'Plugin Workload SDK runtime disabled' }
+      // Nothing is applied here, so no summary: an empty one would read as
+      // "evaluated, no conflict" and clear a published ownership condition.
+      return {
+        phase: 'active',
+        message: 'Plugin Workload SDK runtime disabled',
+      }
     }
     if ((spec.steps?.length ?? 0) > 0) {
       throw new Error('SDK-only runtime requires spec.steps to be absent or empty')
     }
+
+    const codexView = await this.refreshCodexSnapshot()
+    // One verdict per pass. Scope, binding and the configure skip are fields of
+    // this object, not three derivations that must be kept in agreement.
+    const codexVerdict = this.codexVerdictFor(
+      spec,
+      recipeUid,
+      recipeName,
+      runtimeScopeRecipeName,
+      codexView
+    )
 
     const runtime = deriveWorkflowRuntimePlan(spec, {
       recipeName,
@@ -946,15 +1880,16 @@ export class WorkflowReconciler {
       `${recipeName}-mcp-host`,
       this.deps.config.sandboxNamespace
     )
-    const status = await this.pluginWorkloadSdkProvisioner.ensureEagerSdkMcpHost(
-      recipeName,
-      recipeUid,
-      namespace,
-      runtimeScopeRecipeName,
-      spec,
-      runtime,
-      { mcpHostPhase }
-    )
+    const { status, networkPolicies } =
+      await this.pluginWorkloadSdkProvisioner.ensureEagerSdkMcpHost(
+        recipeName,
+        recipeUid,
+        namespace,
+        runtimeScopeRecipeName,
+        spec,
+        runtime,
+        { mcpHostPhase, codexVerdict }
+      )
     const bootstrapProof = this.pluginWorkloadSdkProvisioner.getBootstrapProof(recipeName)
     switch (status) {
       case 'ready':
@@ -962,22 +1897,33 @@ export class WorkflowReconciler {
           phase: 'active',
           message: 'Plugin Workload SDK mcp-host registered',
           pluginWorkloadSdkBootstrapProof: bootstrapProof,
+          networkPolicies,
         }
       case 'awaiting_policy':
         return {
           phase: 'awaiting_policy',
           message: `Plugin Workload SDK operator policy pending (${pluginWorkloadSdkPolicyReason(spec, bootstrapProof)})`,
           pluginWorkloadSdkBootstrapProof: bootstrapProof,
+          networkPolicies,
         }
       case 'deploying':
-        return { phase: 'deploying', message: 'Plugin Workload SDK mcp-host starting' }
+        return {
+          phase: 'deploying',
+          message: 'Plugin Workload SDK mcp-host starting',
+          networkPolicies,
+        }
       case 'provider_unavailable':
         return {
           phase: 'provider_unavailable',
           message: 'Plugin Workload SDK mcp-host provider unavailable',
+          networkPolicies,
         }
       case 'failed':
-        return { phase: 'failed', message: 'Plugin Workload SDK mcp-host could not start' }
+        return {
+          phase: 'failed',
+          message: 'Plugin Workload SDK mcp-host could not start',
+          networkPolicies,
+        }
     }
   }
 
@@ -1004,6 +1950,8 @@ export class WorkflowReconciler {
       `${recipeName}-mcp-host-to-llm-api`,
       `${recipeName}-mcp-host-to-gfs`,
       `${recipeName}-mcp-host-to-approval-gateway`,
+      `${recipeName}-mcp-host-to-codex-proxy`,
+      `${recipeName}-mcp-host-to-grok-proxy`,
     ]
     const networkPolicyNames = preserveWorkflowRuntime
       ? sdkNetworkPolicyNames
@@ -1067,13 +2015,15 @@ export class WorkflowReconciler {
             this.teardownDelete(() =>
               this.deleteNetworkPoliciesByLabelSelector(
                 ns,
-                `clerum.io/recipe=${recipeName},clerum.io/managed-by=wrc`
+                `clerum.io/recipe=${recipeName},clerum.io/managed-by=wrc`,
+                buildLegacyMcpServersInternetEgressPolicyName(recipeName)
               )
             ),
             this.teardownDelete(() =>
               this.deleteNetworkPoliciesByLabelSelector(
                 this.deps.config.mcpServerNamespace,
-                `clerum.io/recipe=${recipeName},clerum.io/managed-by=wrc`
+                `clerum.io/recipe=${recipeName},clerum.io/managed-by=wrc`,
+                buildLegacyMcpServersInternetEgressPolicyName(recipeName)
               )
             ),
           ]),
@@ -1108,6 +2058,18 @@ export class WorkflowReconciler {
             ),
           ]),
     ])
+    if (!preserveWorkflowRuntime) {
+      // The legacy internet policy may carry no labels, while a labeled copy
+      // is excluded from the sweeps above. Both forms go through the one live
+      // ledger so a completed cleanup can prove `unmanaged`. It runs after the
+      // host pod and token Secrets are gone: a pending legacy DELETE must not
+      // hold the SDK credentials in place.
+      await this.cleanupLegacyMcpServersInternetEgress(
+        recipeName,
+        options.recipeUid,
+        options.recipeDeleted === true
+      )
+    }
     await this.assertPluginWorkloadSdkResourcesAbsent(recipeName, ns, networkPolicyNames, {
       preserveWorkflowRuntime,
     })
@@ -1129,6 +2091,9 @@ export class WorkflowReconciler {
           `Plugin Workload SDK revocation for ${recipeName} was not confirmed disabled or absent`
         )
       }
+    }
+    if (options.recipeDeleted === true) {
+      this.forgetLegacyMcpServersInternetEgress(recipeName, options.recipeUid)
     }
   }
 
@@ -1230,8 +2195,24 @@ export class WorkflowReconciler {
   ): Promise<WorkflowReconcileResult> {
     const preflightError = this.validateWorkflowSpec(spec)
     if (preflightError) return { phase: 'failed', message: preflightError, workflowPhase: 'failed' }
-    const secretPreflightError = await this.validateSnippetSecretRefs(
+    // Capture the allowlist refresh ONCE for this pass and
+    // compute the verdict from it. Every consumer below — eager configure, the
+    // run path's secrets, and the NetworkPolicy decision — reads this object
+    // instead of `this.codexView`, which a concurrent recipe can replace
+    // between two of them.
+    const codexView = await this.refreshCodexSnapshot()
+    const codexVerdict = this.codexVerdictFor(
+      spec,
+      recipeUid,
       recipeName,
+      runtimeScopeRecipeName,
+      codexView
+    )
+    // A triggered run reconciles the run-scoped child CR; snippet Secret ownership
+    // belongs to the verified parent scope (WRC-resolved runtimeScopeRecipeName),
+    // never the child name. Non-triggered recipes default the scope to recipeName.
+    const secretPreflightError = await this.validateSnippetSecretRefs(
+      runtimeScopeRecipeName,
       spec,
       currentStatus?.resourceInstances
     )
@@ -1276,9 +2257,14 @@ export class WorkflowReconciler {
       new Date().toISOString(),
       currentStatus?.conditions
     )
+    // Empty until this pass applies the policies, then what the apply found.
+    // A return before the apply leaves it empty, and patchStatus keeps the
+    // published condition.
+    let networkPolicyStatus: ReturnType<typeof translateNetworkPolicyPassSummary> = {}
     const withWorkflowConditions = (result: WorkflowReconcileResult): WorkflowReconcileResult => ({
       ...result,
       workflowConditions,
+      ...networkPolicyStatus,
     })
     const outputAnchorPodName = runtime.output.anchorRequired
       ? buildWorkflowOutputAnchorPodName(runtimeScopeRecipeName)
@@ -1298,11 +2284,12 @@ export class WorkflowReconciler {
 
     try {
       // Check crash recovery for existing Pods
-      let coordPhase = await getPodPhase(
+      const coordPresence = await getPodPresence(
         this.deps.coreApi,
         `${recipeName}-coordinator`,
         this.deps.config.sandboxNamespace
       )
+      let coordPhase = coordPresence.kind === 'present' ? coordPresence.phase : undefined
       const coordWaitingReason = await getContainerWaitingReason(
         this.deps.coreApi,
         `${recipeName}-coordinator`,
@@ -1322,13 +2309,14 @@ export class WorkflowReconciler {
             this.deps.config.sandboxNamespace
           )
         : undefined
-      let mcpHostPhase = needsMcpHost
-        ? await getPodPhase(
+      const mcpHostPresence: PodPresence = needsMcpHost
+        ? await getPodPresence(
             this.deps.coreApi,
             `${recipeName}-mcp-host`,
             this.deps.config.sandboxNamespace
           )
-        : undefined
+        : { kind: 'unread' }
+      let mcpHostPhase = mcpHostPresence.kind === 'present' ? mcpHostPresence.phase : undefined
       let artifactReaderPhase = needsArtifactReader
         ? await getPodPhase(
             this.deps.coreApi,
@@ -1380,11 +2368,26 @@ export class WorkflowReconciler {
       }
 
       if (awaitsTriggeredRun) {
+        const samePassPresence: Partial<Record<WorkflowRuntimeComponent, PodPresence>> = {
+          'workflow-coordinator': coordPresence,
+          ...(mcpHostPresence.kind !== 'unread' ? { 'workflow-mcp-host': mcpHostPresence } : {}),
+        }
         for (const component of runtime.cleanup.deleteBeforeTriggeredRun) {
           // Plugin Workload SDK: keep the mcp-host alive across the
           // awaiting-trigger window — it hosts the always-on SDK server.
           // Only the coordinator (and run-scoped pods) are torn down here.
           if (eagerMcpHostForSdk && component === 'workflow-mcp-host') continue
+          // B3(d): skip DELETE only when the same-pass GET was a 404. A live
+          // pod with an empty status.phase is present and must still be deleted.
+          const presence = samePassPresence[component]
+          if (presence?.kind === 'absent') {
+            log.debug('Skipping runtime component DELETE; same-pass GET was absent', {
+              recipe: recipeName,
+              component,
+              presence: presence.kind,
+            })
+            continue
+          }
           await this.deleteRuntimeComponentIfExists(recipeName, component)
         }
 
@@ -1398,17 +2401,35 @@ export class WorkflowReconciler {
           // (that PVC is provisioned by the triggered-run path). Mounting it
           // here would wedge the pod in Pending — the PVC does not exist until a
           // run starts. The triggered run later recreates the pod with the mount.
-          const eagerStatus = await this.pluginWorkloadSdkProvisioner.ensureEagerSdkMcpHost(
-            recipeName,
-            recipeUid,
-            namespace,
-            runtimeScopeRecipeName,
-            spec,
-            runtime,
-            { mcpHostPhase }
-          )
+          // Reuse the verdict this pass already computed rather than deriving a
+          // second one from the same view. Two derivations cannot disagree here
+          // (identical arguments, `codexView` is const), but a second one is a
+          // seam waiting to drift the moment either call site's arguments move —
+          // and it emits the uncertain-provenance warning twice per pass.
+          // Resolving the binding inside the provisioner (after its own awaits)
+          // let a concurrently-reconciled recipe's failed refresh hand over a
+          // null binding that read as decidable — a binding-less v3 configure
+          // that wipes the live host binding.
+          const { status: eagerStatus, networkPolicies: eagerNetworkPolicies } =
+            await this.pluginWorkloadSdkProvisioner.ensureEagerSdkMcpHost(
+              recipeName,
+              recipeUid,
+              namespace,
+              runtimeScopeRecipeName,
+              spec,
+              runtime,
+              { mcpHostPhase, codexVerdict }
+            )
           const eagerBootstrapProof =
             this.pluginWorkloadSdkProvisioner.getBootstrapProof(recipeName)
+          // No summary means the host returned before the apply, so the pass
+          // cannot say whether a conflict is gone. A `failed` pod after the
+          // apply still carries a real summary and publishes it.
+          networkPolicyStatus = translateNetworkPolicyPassSummary(
+            eagerNetworkPolicies,
+            currentStatus?.conditions,
+            new Date().toISOString()
+          )
           if (eagerStatus === 'failed') {
             return withWorkflowConditions({
               phase: 'failed',
@@ -1425,9 +2446,11 @@ export class WorkflowReconciler {
             // "still booting".
             const providerUnavailableMessage = `Plugin Workload SDK mcp-host provider unavailable: /configure failed repeatedly (${classification})`
             return {
-              phase: 'active',
-              message: providerUnavailableMessage,
-              clearWorkflowExecution: true,
+              ...withWorkflowConditions({
+                phase: 'active',
+                message: providerUnavailableMessage,
+                clearWorkflowExecution: true,
+              }),
               workflowConditions: [
                 ...workflowConditions,
                 buildStatusCondition(
@@ -1639,7 +2662,14 @@ export class WorkflowReconciler {
       }
 
       if (needsMcpHost && !awaitsTriggeredRun) {
-        await this.ensureMcpHostSecrets(namespace, recipeName, runtimeScopeRecipeName, spec)
+        await this.ensureMcpHostSecrets(
+          namespace,
+          recipeName,
+          runtimeScopeRecipeName,
+          spec,
+          recipeUid,
+          codexVerdict
+        )
       }
 
       if (runtime.output.ensurePvc) {
@@ -1828,45 +2858,21 @@ export class WorkflowReconciler {
 
       if (needsMcpHost && !awaitsTriggeredRun) {
         await this.ensureMcpHostHeadlessService(recipeName)
-        const routeAliasSvc = buildMcpHostRouteAliasHeadlessService(
-          recipeName,
-          this.deps.config.sandboxNamespace
-        )
-        await this.createIfNotExists(
-          () =>
-            this.deps.coreApi.createNamespacedService({
-              namespace: this.deps.config.sandboxNamespace,
-              body: routeAliasSvc,
-            }),
-          `Headless Service "${buildMcpHostRouteAliasServiceName(recipeName, this.deps.config.sandboxNamespace)}"`
+        await this.ensureHeadlessServiceExists(
+          buildMcpHostRouteAliasServiceName(recipeName, this.deps.config.sandboxNamespace),
+          buildMcpHostRouteAliasHeadlessService(recipeName, this.deps.config.sandboxNamespace)
         )
       }
       if (needsArtifactReader && !awaitsTriggeredRun) {
-        const readerSvc = buildArtifactReaderHeadlessService(
-          recipeName,
-          this.deps.config.sandboxNamespace
-        )
-        await this.createIfNotExists(
-          () =>
-            this.deps.coreApi.createNamespacedService({
-              namespace: this.deps.config.sandboxNamespace,
-              body: readerSvc,
-            }),
-          `Headless Service "${buildArtifactReaderServiceName(recipeName)}"`
+        await this.ensureHeadlessServiceExists(
+          buildArtifactReaderServiceName(recipeName),
+          buildArtifactReaderHeadlessService(recipeName, this.deps.config.sandboxNamespace)
         )
       }
       if (needsSnippetRunner && !awaitsTriggeredRun) {
-        const snippetRunnerSvc = buildSnippetRunnerHeadlessService(
-          recipeName,
-          this.deps.config.sandboxNamespace
-        )
-        await this.createIfNotExists(
-          () =>
-            this.deps.coreApi.createNamespacedService({
-              namespace: this.deps.config.sandboxNamespace,
-              body: snippetRunnerSvc,
-            }),
-          `Headless Service "${buildSnippetRunnerServiceName(recipeName)}"`
+        await this.ensureHeadlessServiceExists(
+          buildSnippetRunnerServiceName(recipeName),
+          buildSnippetRunnerHeadlessService(recipeName, this.deps.config.sandboxNamespace)
         )
       }
 
@@ -1874,12 +2880,20 @@ export class WorkflowReconciler {
       // already active, and custom coordinators can call WRC immediately on
       // startup. Applying allow policies first avoids a startup race where the
       // first status/probe request is blocked before coord-to-wrc exists.
-      await this.applyWorkflowNetworkPolicies(
+      const runLaneNetworkPolicies = await this.applyWorkflowNetworkPolicies(
         recipeName,
         recipeUid,
         spec,
         runtime,
-        awaitsTriggeredRun
+        awaitsTriggeredRun,
+        codexVerdict.projection,
+        false,
+        codexVerdict.grokProjection
+      )
+      networkPolicyStatus = translateNetworkPolicyPassSummary(
+        runLaneNetworkPolicies,
+        currentStatus?.conditions,
+        new Date().toISOString()
       )
 
       // 6. Create Pods — mcp-host FIRST, then coordinator. If the coordinator
@@ -1955,6 +2969,9 @@ export class WorkflowReconciler {
             pluginWorkloadSdkCapabilities: this.deps.config.pluginWorkloadSdkEnabled
               ? declaredPluginWorkloadSdkCapabilities(spec.pluginWorkloadSdk)
               : [],
+            grokSubscriptionEnabled: this.deps.config.grokSubscriptionEnabled === true,
+            recipeAgentProvider: spec.agent?.provider,
+            recipeDeclaresGrok: recipeDeclaresGrokSubscription(spec),
           }
         )
         await this.createIfNotExists(
@@ -1975,7 +2992,7 @@ export class WorkflowReconciler {
         )
         if (!readiness.ready) {
           const message = mcpHostReadinessMessage(readiness)
-          if (hasMcpHostReadinessWaitExpired(currentStatus?.workflowExecution)) {
+          if (hasMcpHostReadinessWaitExpired(currentStatus?.workflowExecution, readiness)) {
             return withWorkflowConditions({
               phase: 'failed',
               message: `${message}; readiness deadline exceeded`,
@@ -2097,6 +3114,7 @@ export class WorkflowReconciler {
         ? {
             cron: scheduleTrigger.cron,
             timezone: scheduleTrigger.timezone,
+            concurrencyPolicy: scheduleTrigger.concurrencyPolicy,
             suspend: scheduleTrigger.suspend,
           }
         : spec.scheduling
@@ -2147,6 +3165,7 @@ export class WorkflowReconciler {
         'pending',
         'initializing',
         'running',
+        'authorization_paused',
         'completed',
         'failed',
         'recovering',
@@ -2160,8 +3179,13 @@ export class WorkflowReconciler {
       // "completed" → "active" (infrastructure still exists, execution done)
       // "failed"    → "failed" (surfaces failure in CRD status)
       let recipePhase = 'deploying'
-      if (workflowPhase === 'running' || workflowPhase === 'completed') recipePhase = 'active'
-      else if (workflowPhase === 'failed' || workflowPhase === 'cancelled') recipePhase = 'failed'
+      if (
+        workflowPhase === 'running' ||
+        workflowPhase === 'authorization_paused' ||
+        workflowPhase === 'completed'
+      ) {
+        recipePhase = 'active'
+      } else if (workflowPhase === 'failed' || workflowPhase === 'cancelled') recipePhase = 'failed'
 
       return withWorkflowConditions({
         phase: recipePhase,
@@ -2174,8 +3198,10 @@ export class WorkflowReconciler {
       // the terminal `failed` phase — that would brick a recoverable run with no
       // retry. Preserve the current workflow execution phase/message and signal
       // skipStatusPatch so WRC leaves status untouched and requeues. Mirrors the
-      // outer WRC catch-all (isRetryableInfraError); same classifier.
-      if (isRetryableInfraError(error)) {
+      // outer WRC catch-all (isRetryableInfraError); same classifier. A step that
+      // throws RetryableReconcileError (e.g. a Service that vanished after a
+      // create conflict) has declared itself transient and is treated the same.
+      if (error instanceof RetryableReconcileError || isRetryableInfraError(error)) {
         log.warn(`Transient infra error reconciling workflow — will retry, not failing`, {
           error: error instanceof Error ? error.message : String(error),
         })
@@ -2405,8 +3431,10 @@ export class WorkflowReconciler {
    * so dropping mcp-host/coordinator/snippet-runner here frees CPU/RAM without
    * losing any artifacts.
    *
-   * Idempotent: deleting an already-gone pod is a 404 no-op (deletePodIfExists).
-   * Deliberately EXCLUDES `workflow-artifact-reader`.
+   * DELETE-first and 404-safe (`deletePodIfExists`). This path is outside B3
+   * (E.4(e), §7.16): do not add a GET just to skip the DELETE. The archive
+   * TTL still owns leftover objects. Deliberately EXCLUDES
+   * `workflow-artifact-reader`.
    *
    * The component list is an explicit literal (not derived from
    * `runtime.cleanup.*`) on purpose: the "artifact-reader is preserved"
@@ -2430,7 +3458,8 @@ export class WorkflowReconciler {
     recipeNamespace: string,
     recipeName: string,
     spec: WorkflowRecipeSpec,
-    runtimeScopeRecipeName = recipeName
+    runtimeScopeRecipeName = recipeName,
+    recipeUid?: string
   ): Promise<void> {
     const runtime = deriveWorkflowRuntimePlan(spec, {
       recipeName,
@@ -2438,7 +3467,145 @@ export class WorkflowReconciler {
       pluginWorkloadSdkEnabled: this.deps.config.pluginWorkloadSdkEnabled,
     })
     if (!runtime.mcpHost.required) return
-    await this.ensureMcpHostSecrets(recipeNamespace, recipeName, runtimeScopeRecipeName, spec)
+    const codexView = await this.refreshCodexSnapshot()
+    await this.ensureMcpHostSecrets(
+      recipeNamespace,
+      recipeName,
+      runtimeScopeRecipeName,
+      spec,
+      recipeUid,
+      this.codexVerdictFor(spec, recipeUid ?? '', recipeName, runtimeScopeRecipeName, codexView)
+    )
+  }
+
+  /**
+   * Reapply the run-lane NetworkPolicies outside reconcile(). The running and
+   * active short-circuits return before reconcile(), so a policy a previous
+   * pass left pending (terminating or contended) would otherwise stay as it is
+   * until the run ends. Builds the desired set with a verdict computed now and
+   * applies it, but deletes nothing: the run's pods are live and may still use
+   * any lane the spec wanted when they were created, so a revoke here cuts
+   * their traffic. That includes the legacy mcp-servers internet policy, which
+   * this path keeps. The summary is apply-only, so this path
+   * is the `apply-retry` writer of Table A below: it observes the apply and
+   * carries the published prune and legacy facts.
+   *
+   * What each path does to a run-lane policy (verdict = Codex/Grok
+   * eligibility; it governs only the proxy lanes, every other catalog lane
+   * follows the spec alone; legacy = `<recipe>-mcp-servers-egress-internet`):
+   *
+   * | path                 | proxy required | proxy uncertain | proxy retired | other lane, not desired | legacy          |
+   * | reconcile() pass     | applied        | kept if live    | pruned        | pruned                  | deleted         |
+   * | mid-run retry (this) | applied        | kept if live    | kept          | kept                    | kept            |
+   * | legacy retry         | untouched      | untouched       | untouched     | untouched               | deleted, backoff |
+   * | terminal teardown    | kept           | kept            | kept          | kept                    | kept            |
+   * | finalizer            | deleted        | deleted         | deleted       | deleted                 | deleted         |
+   *
+   * Table A, what each writer publishes (`networkPolicyMarkerConditions`).
+   * The facts are A (apply: `converged | pending`), P (prune: `converged |
+   * pending | unevaluated`, `unevaluated` being a failed LIST) and L (legacy:
+   * `removed | pending`), read back from the condition reasons alone:
+   *
+   * | A         | P           | `WorkflowNetworkPoliciesConverged` | requeue            |
+   * | converged | converged   | absent                             | none               |
+   * | pending   | converged   | False/`RetryPending`               | the retry's        |
+   * | converged | pending     | False/`PrunePending`               | none               |
+   * | converged | unevaluated | False/`PruneUnevaluated`           | none               |
+   * | pending   | pending     | False/`RetryAndPrunePending`       | as RetryPending    |
+   * | pending   | unevaluated | False/`RetryAndPruneUnevaluated`   | as RetryPending    |
+   *
+   * | L       | `WorkflowLegacyNetworkPolicyRemoved` |
+   * | removed | absent                               |
+   * | pending | False/`DeletePending`                |
+   *
+   * | writer                                             | A                | P       | L       | clears             |
+   * | `reconcile` (run lane, eager, SDK with a summary)  | observed         | observed | observed | what converged    |
+   * | SDK with a runtime and no summary                  | not written      | not written | not written | nothing     |
+   * | `apply-retry` (this, in-progress and active)       | observed         | carried | carried | A only             |
+   * | `legacy-retry` (WRC, before the short-circuits)    | carried          | carried | observed, backoff | L only   |
+   * | `terminal`                                         | forced converged | carried | carried | A                  |
+   * | `unmanaged` (kill switch, SDK lane without a runtime, capability removal) | converged | converged | removed | everything |
+   * | finalizer                                          | the object is deleted |    |         |                    |
+   *
+   * The legacy retry runs in the WRC before limit validation, every
+   * short-circuit and the early token reap, only while `DeletePending` is
+   * published. It, the reconcile() pass and a full SDK cleanup share one
+   * backoff per recipe: after a DELETE that did
+   * not land, the next one waits `min(prev * 2 || 60 s, 1 h)`, and inside
+   * that window the delete answers `pending` without a request. A `removed`
+   * answer clears L with a conditions-only patch; `pending` writes nothing.
+   * The watcher's legacy-only callback requeues after the rest of the window;
+   * it does not force a full reconcile. A cleanup that must remove the legacy
+   * policy but observes `pending` fails before `unmanaged` and requeues the
+   * full cleanup at the same window. Finalizer cleanup is the last chance:
+   * it sends through the same ledger even inside a window, then records and
+   * forgets state only after the complete cleanup succeeds.
+   *
+   * A carrying writer keeps a marker whose reason it did not write as it is
+   * and warns; `reconcile` overwrites it. `unmanaged` is written only after
+   * `cleanupPluginWorkloadSdk` without `preserveWorkflowRuntime` succeeded:
+   * its label sweeps exclude the legacy name, and the shared live ledger
+   * deletes that name once; a failure or backoff fails the pass before the
+   * writer runs. A pending or
+   * unevaluated prune is not retried outside reconcile(): only reconcile()
+   * can compute the desired set, and the finalizer's label sweep removes
+   * every run-lane leftover. On the finalizer, a non-404 DELETE is logged by
+   * `safeDelete` and not rethrown, so the finalizer completes.
+   *
+   * Historical `af0152924` markers are read only from their reason, except
+   * the one exact `RetryPending` combined message defined beside the decoder.
+   * Its ambiguous `PrunePending` cannot be safely promoted to L: current
+   * ordinary prune failures use the same reason, so they require a real
+   * reconcile() observation before the legacy retry can run.
+   *
+   * A desired lane is applied on both apply paths; an uncertain verdict never
+   * creates a proxy. Terminal teardown deletes a run-scoped run's compute pods
+   * and its cross-namespace transport workloads, and, for every terminal
+   * recipe, revokes `<recipe>-coordinator-to-gfs` unless the run completed and
+   * that policy may open; that policy is outside the run-lane catalog. It
+   * deletes no run-lane policy. The finalizer deletes a fixed list of run-lane
+   * names and sweeps by the recipe labels in the sandbox and mcp-server
+   * namespaces; the legacy policy predates those labels and is deleted by
+   * name in the mcp-server namespace.
+   *
+   * reconcile(), and so its prune, also runs while the run's pods are live:
+   * the WRC falls through to it for a run in `initializing` or `recovering`,
+   * and for any in-progress run while transport network readiness is pending.
+   */
+  async retryRunLaneNetworkPolicies(
+    recipeName: string,
+    recipeUid: string,
+    spec: WorkflowRecipeSpec,
+    runtimeScopeRecipeName = recipeName,
+    workflowRunId?: string
+  ): Promise<WorkflowNetworkPolicyApplySummary> {
+    const runId = workflowRunId?.trim()
+    const runtime = deriveWorkflowRuntimePlan(spec, {
+      recipeName,
+      runtimeScopeRecipeName,
+      workflowRunId: runId,
+      pluginWorkloadSdkEnabled: this.deps.config.pluginWorkloadSdkEnabled,
+    })
+    const awaitsTriggeredRun = runtime.mcpHost.required && !runId
+    const codexView = await this.refreshCodexSnapshot()
+    const codexVerdict = this.codexVerdictFor(
+      spec,
+      recipeUid,
+      recipeName,
+      runtimeScopeRecipeName,
+      codexView
+    )
+    const { policies } = await this.buildWorkflowNetworkPoliciesForSpec(
+      recipeName,
+      recipeUid,
+      spec,
+      runtime,
+      awaitsTriggeredRun,
+      codexVerdict.projection,
+      false,
+      codexVerdict.grokProjection
+    )
+    return this.applyNetworkPolicyList(policies)
   }
 
   async ensureCoordinatorRuntimeCredentials(
@@ -2467,14 +3634,19 @@ export class WorkflowReconciler {
     })
   }
 
+  /**
+   * Reapply the runtime HTTP egress policies outside reconcile(). Returns what
+   * the apply could not converge: this path has no status to publish it on, so
+   * the caller logs it.
+   */
   async refreshRuntimeHttpEgressNetworkPolicies(
     _recipeNamespace: string,
     recipeName: string,
     recipeUid: string,
     spec: WorkflowRecipeSpec,
     _runtimeScopeRecipeName = recipeName
-  ): Promise<void> {
-    if (!this.needsRuntimeHttpEgressRefresh(spec)) return
+  ): Promise<WorkflowNetworkPolicyApplySummary> {
+    if (!this.needsRuntimeHttpEgressRefresh(spec)) return { conflicts: [], retryPending: false }
     let policies: k8s.V1NetworkPolicy[]
     try {
       policies = await this.buildRuntimeHttpEgressNetworkPoliciesForSpec(
@@ -2486,9 +3658,7 @@ export class WorkflowReconciler {
       await this.pruneExpiredRuntimeHttpEgressNetworkPolicyOverlaps(recipeName, recipeUid, spec)
       throw error
     }
-    for (const policy of policies) {
-      await this.applyNetworkPolicy(policy)
-    }
+    return this.applyNetworkPolicyList(policies)
   }
 
   private async buildRuntimeHttpEgressNetworkPoliciesForSpec(
@@ -2611,18 +3781,128 @@ export class WorkflowReconciler {
       runtimeHttpEgressPolicyNames,
       state
     )
-    for (const policy of policies) {
-      await this.applyNetworkPolicy(policy)
+    const pruned = await this.applyNetworkPolicyList(policies)
+    // The refresh rethrows the DNS error after this prune, so this line is the
+    // only record that a policy still carries the CIDRs the prune meant to drop.
+    // A conflict is warn-logged by applyNetworkPolicy and not published here:
+    // this path runs outside reconcile() and writes no status.
+    if (pruned.retryPending) {
+      this.log.error(
+        'DNS-failure prune left a NetworkPolicy pending a retry; a later refresh retries it',
+        { recipeName }
+      )
     }
   }
 
-  private async pruneLegacyMcpServersInternetEgressPolicy(recipeName: string): Promise<void> {
-    await this.safeDelete(() =>
+  private legacyMcpServersInternetEgressKey(recipeName: string, recipeUid?: string): string {
+    return recipeUid && recipeUid.length > 0 ? recipeUid : recipeName
+  }
+
+  private forgetLegacyMcpServersInternetEgress(recipeName: string, recipeUid?: string): void {
+    this.prunedLegacyMcpServersInternetEgress.delete(recipeName)
+    this.legacyMcpServersInternetEgressBackoff.delete(recipeName)
+    if (recipeUid) {
+      this.prunedLegacyMcpServersInternetEgress.delete(recipeUid)
+      this.legacyMcpServersInternetEgressBackoff.delete(recipeUid)
+    }
+  }
+
+  private async cleanupLegacyMcpServersInternetEgress(
+    recipeName: string,
+    recipeUid?: string,
+    lastChance = false
+  ): Promise<void> {
+    const fact = await this.pruneLegacyMcpServersInternetEgressPolicy(
+      recipeName,
+      recipeUid,
+      lastChance
+    )
+    if (fact === 'pending') {
+      throw new LegacyNetworkPolicyDeletePendingError(
+        recipeName,
+        Math.max(1, this.legacyMcpServersInternetEgressRetryDelayMs(recipeName, recipeUid ?? ''))
+      )
+    }
+  }
+
+  /**
+   * R4-L4: the legacy delete the WRC retries before its short-circuits while
+   * `DeletePending` is published (the `legacy-retry` writer). The same delete
+   * and backoff as the reconcile() pass: inside the backoff window it answers
+   * `pending` without a request.
+   */
+  async retryLegacyMcpServersInternetEgressDelete(
+    recipeName: string,
+    recipeUid: string
+  ): Promise<NetworkPolicyLegacyFact> {
+    return this.pruneLegacyMcpServersInternetEgressPolicy(recipeName, recipeUid)
+  }
+
+  /**
+   * R4-L4: how long until the next legacy DELETE may be sent for this recipe;
+   * 0 when no backoff is running. The WRC requeues a pass that leaves
+   * `DeletePending` published after this delay.
+   */
+  legacyMcpServersInternetEgressRetryDelayMs(recipeName: string, recipeUid: string): number {
+    const backoff = this.legacyMcpServersInternetEgressBackoff.get(
+      this.legacyMcpServersInternetEgressKey(recipeName, recipeUid)
+    )
+    if (backoff === undefined) return 0
+    return Math.max(0, backoff.notBeforeMs - Date.now())
+  }
+
+  private async pruneLegacyMcpServersInternetEgressPolicy(
+    recipeName: string,
+    recipeUid?: string,
+    lastChance = false
+  ): Promise<NetworkPolicyLegacyFact> {
+    const key = this.legacyMcpServersInternetEgressKey(recipeName, recipeUid)
+    if (this.prunedLegacyMcpServersInternetEgress.has(key)) {
+      this.log.debug('Skipping legacy mcp-servers internet NP delete; already observed gone', {
+        recipe: recipeName,
+      })
+      return 'removed'
+    }
+    const backoff = this.legacyMcpServersInternetEgressBackoff.get(key)
+    if (backoff !== undefined && !lastChance && Date.now() < backoff.notBeforeMs) {
+      this.log.debug('Skipping legacy mcp-servers internet NP delete; inside its backoff window', {
+        recipe: recipeName,
+        retryInMs: backoff.notBeforeMs - Date.now(),
+      })
+      return 'pending'
+    }
+    const outcome = await observeNamespacedDelete(() =>
       this.deps.networkingApi.deleteNamespacedNetworkPolicy({
-        name: `${recipeName}-mcp-servers-egress-internet`,
+        name: buildLegacyMcpServersInternetEgressPolicyName(recipeName),
         namespace: this.deps.config.mcpServerNamespace,
       })
     )
+    if (outcome.kind === 'failed') {
+      const delayMs = Math.min(
+        backoff === undefined ? LEGACY_NETWORK_POLICY_DELETE_BACKOFF_BASE_MS : backoff.delayMs * 2,
+        LEGACY_NETWORK_POLICY_DELETE_BACKOFF_MAX_MS
+      )
+      this.legacyMcpServersInternetEgressBackoff.set(key, {
+        delayMs,
+        notBeforeMs: Date.now() + delayMs,
+      })
+      this.log.error('Legacy mcp-servers internet NP delete failed', {
+        recipe: recipeName,
+        ...deleteOutcomeFields(outcome),
+        retryInMs: delayMs,
+        err: outcome.error,
+      })
+      return 'pending'
+    }
+    this.legacyMcpServersInternetEgressBackoff.delete(key)
+    this.log.info('Legacy mcp-servers internet NP delete', {
+      recipe: recipeName,
+      ...deleteOutcomeFields(outcome),
+    })
+    if (shouldRecordDelete(outcome)) {
+      this.prunedLegacyMcpServersInternetEgress.add(key)
+    }
+    return 'removed'
   }
 
   private needsRuntimeHttpEgressRefresh(spec: WorkflowRecipeSpec): boolean {
@@ -2642,8 +3922,22 @@ export class WorkflowReconciler {
     spec: WorkflowRecipeSpec,
     runtime: WorkflowRuntimePlan,
     awaitsTriggeredRun: boolean,
-    eagerSdkMcpHost = false
-  ): Promise<k8s.V1NetworkPolicy[]> {
+    /**
+     * The pass's Codex projection. Recomputing it here read the
+     * live allowlist view after this method's own awaits, so a NetworkPolicy
+     * decision could rest on a different snapshot than the binding did.
+     */
+    codexProjection: CodexExecutionProjection,
+    eagerSdkMcpHost = false,
+    grokProjection: CodexExecutionProjection & { requiresGrokProxyEgress?: boolean } = {
+      ...codexProjection,
+      derivedScopes: [],
+      requiresCodexProxyEgress: false,
+      requiresGrokProxyEgress: false,
+      eligibility: 'ineligible',
+      reason: 'static_only',
+    }
+  ): Promise<{ policies: k8s.V1NetworkPolicy[]; catalog: Set<string> }> {
     const runtimeHttpEgressPolicyNames = this.runtimeHttpEgressPolicyNames(recipeName, spec)
     const runtimeHttpEgressState =
       runtimeHttpEgressPolicyNames.length > 0 && runtimeHttpEgressClass(spec) === 'exact-host'
@@ -2661,6 +3955,8 @@ export class WorkflowReconciler {
     // deploys the mcp-host (and its NetworkPolicy lanes) before any run is
     // triggered. The artifact-reader/snippet-runner stay run-only.
     const mcpHostLaneLive = !awaitsTriggeredRun || eagerSdkMcpHost
+    const includeMcpHost = runtime.network.includeMcpHost && mcpHostLaneLive
+
     const npConfig: NetworkPolicyConfig = {
       recipeName,
       sandboxNamespace: this.deps.config.sandboxNamespace,
@@ -2670,7 +3966,9 @@ export class WorkflowReconciler {
       mcpHostPort: 8080,
       artifactReaderPort: 8080,
       snippetRunnerPort: 8095,
-      includeMcpHost: runtime.network.includeMcpHost && mcpHostLaneLive,
+      includeMcpHost,
+      includeCodexProxyEgress: codexProjection.requiresCodexProxyEgress && includeMcpHost,
+      includeGrokProxyEgress: grokProjection.requiresGrokProxyEgress === true && includeMcpHost,
       // A stepless eager SDK host has no coordinator pod. Keep the mcp-host
       // control/egress lanes, but do not manufacture coordinator policies
       // whose selectors can never match a real workload.
@@ -2746,7 +4044,12 @@ export class WorkflowReconciler {
         runtimeHttpEgressState.annotations
       )
     }
-    return policies
+    const catalog = buildRunLaneNetworkPolicyCatalog(
+      npConfig,
+      mcpServerFullNames,
+      snippetMcpServerFullNames
+    )
+    return { policies, catalog }
   }
 
   /**
@@ -2762,20 +4065,153 @@ export class WorkflowReconciler {
     spec: WorkflowRecipeSpec,
     runtime: WorkflowRuntimePlan,
     awaitsTriggeredRun: boolean,
-    eagerSdkMcpHost = false
-  ): Promise<void> {
-    const policies = await this.buildWorkflowNetworkPoliciesForSpec(
+    codexProjection: CodexExecutionProjection,
+    eagerSdkMcpHost = false,
+    grokProjection?: CodexExecutionProjection & { requiresGrokProxyEgress?: boolean }
+  ): Promise<NetworkPolicyPassSummary> {
+    const { policies, catalog } = await this.buildWorkflowNetworkPoliciesForSpec(
       recipeName,
       recipeUid,
       spec,
       runtime,
       awaitsTriggeredRun,
-      eagerSdkMcpHost
+      codexProjection,
+      eagerSdkMcpHost,
+      grokProjection
     )
-    for (const policy of policies) {
-      await this.applyNetworkPolicy(policy)
+    return this.applyAndPruneRunLaneNetworkPolicies(recipeName, recipeUid, policies, catalog, {
+      codex: codexProjection.eligibility === 'uncertain',
+      grok: grokProjection?.eligibility === 'uncertain',
+    })
+  }
+
+  private async applyAndPruneRunLaneNetworkPolicies(
+    recipeName: string,
+    recipeUid: string,
+    policies: k8s.V1NetworkPolicy[],
+    catalog: Set<string>,
+    keepProxies: RunLaneProxyKeepReasons
+  ): Promise<NetworkPolicyPassSummary> {
+    const applied = await this.applyNetworkPolicyList(policies)
+    const policyNames = new Set(policies.map(policy => policy.metadata?.name))
+    const prune = await this.pruneUndesiredRunLaneNetworkPolicies(
+      recipeName,
+      policyNames,
+      catalog,
+      keepProxies
+    )
+    const legacy = await this.pruneLegacyMcpServersInternetEgressPolicy(recipeName, recipeUid)
+    return { ...applied, prune, legacy }
+  }
+
+  /**
+   * Drop run-lane NetworkPolicies that exist and are no longer desired.
+   * Two-term selector only (`managed-by=wrc`): a single-term recipe selector
+   * would also return the recipes-lane policies in the same namespace.
+   * Universe is the factory catalog (GFS never in it), not LIST \ desired.
+   * A Codex/Grok proxy whose verdict is uncertain survives even when it is
+   * absent from this pass's desired set. A listed policy with an
+   * ownerReference is skipped, matching the apply's ownership veto. Only
+   * reconcile() prunes; the mid-run retry never calls this (see
+   * retryRunLaneNetworkPolicies for the per-path table). A failed LIST
+   * evaluated nothing and answers `unevaluated`; a DELETE that did not land
+   * answers `pending`.
+   */
+  private async pruneUndesiredRunLaneNetworkPolicies(
+    recipeName: string,
+    desiredNames: Set<string | undefined>,
+    catalog: Set<string>,
+    keepProxies: RunLaneProxyKeepReasons
+  ): Promise<NetworkPolicyPruneFact> {
+    const namespace = this.deps.config.sandboxNamespace
+    const labelSelector = `clerum.io/recipe=${recipeName},clerum.io/managed-by=wrc`
+    let list: { items?: k8s.V1NetworkPolicy[] }
+    try {
+      list = await this.deps.networkingApi.listNamespacedNetworkPolicy({
+        namespace,
+        labelSelector,
+      })
+    } catch (error: unknown) {
+      this.log.error('Run-lane NP prune LIST failed; apply outcome is kept', {
+        recipe: recipeName,
+        err: error,
+      })
+      return 'unevaluated'
     }
-    await this.pruneLegacyMcpServersInternetEgressPolicy(recipeName)
+    const codexProxyPolicyName = `${recipeName}-mcp-host-to-codex-proxy`
+    const grokProxyPolicyName = `${recipeName}-mcp-host-to-grok-proxy`
+    let deletePending = false
+    for (const policy of list.items ?? []) {
+      const name = policy.metadata?.name
+      if (!name || desiredNames.has(name)) continue
+      const keep =
+        name === codexProxyPolicyName
+          ? keepProxies.codex
+          : name === grokProxyPolicyName
+            ? keepProxies.grok
+            : false
+      if (keep) {
+        this.log.debug('Skipping run-lane NP prune', {
+          recipe: recipeName,
+          policy: name,
+          reason: 'uncertain',
+        })
+        continue
+      }
+      if (!catalog.has(name)) {
+        this.log.debug('Skipping run-lane NP prune', {
+          recipe: recipeName,
+          policy: name,
+          reason: 'not-in-catalog',
+        })
+        continue
+      }
+      // Same ownership veto the run-lane apply uses: a policy under our name
+      // that carries an ownerReference belongs to someone else, and the apply
+      // already refuses to replace it.
+      const ownership = classifyOwnerlessNetworkPolicyOwnership(policy)
+      if (ownership.kind !== 'owned') {
+        this.log.warn('Skipping run-lane NP prune', {
+          recipe: recipeName,
+          policy: name,
+          reason: ownership.kind === 'conflict' ? ownership.reason : ownership.kind,
+        })
+        continue
+      }
+      const outcome = await observeNamespacedDelete(() =>
+        this.deps.networkingApi.deleteNamespacedNetworkPolicy({ name, namespace })
+      )
+      if (outcome.kind === 'failed') {
+        this.log.error('Run-lane NP prune delete failed', {
+          recipe: recipeName,
+          policy: name,
+          ...deleteOutcomeFields(outcome),
+          err: outcome.error,
+        })
+        deletePending = true
+      }
+    }
+    return deletePending ? 'pending' : 'converged'
+  }
+
+  /**
+   * Apply each policy and collect what the pass could not converge. A conflict
+   * or a pending retry leaves that one policy as it is and the loop moves on;
+   * each caller decides how to surface both, so neither fails the pass.
+   */
+  private async applyNetworkPolicyList(
+    policies: k8s.V1NetworkPolicy[]
+  ): Promise<WorkflowNetworkPolicyApplySummary> {
+    const summary: WorkflowNetworkPolicyApplySummary = { conflicts: [], retryPending: false }
+    for (const policy of policies) {
+      const applied = await this.applyNetworkPolicy(policy)
+      if (applied.action === 'conflict') {
+        summary.conflicts.push({ policy: applied.policy, reason: applied.reason })
+      } else if (applied.action === 'retry') {
+        summary.retryPending = true
+      }
+    }
+    return summary
   }
 
   private async resolveRuntimeHttpEgressPolicyState(
@@ -2789,13 +4225,21 @@ export class WorkflowReconciler {
     )
     const currentSerialized = serializeCidrs(currentCidrs)
     const previousExpiries = new Map<string, Date>()
+    const liveAnnotationSets: Array<Record<string, string> | undefined> = []
 
     // Coordinator and snippet policies share one WorkflowRecipe runtimeEgress contract.
     // Merge valid annotations from all matching policies so a partial refresh or restart
     // preserves the widest still-active overlap window before writing identical state back.
     // Taking the latest expiration avoids one policy shortening another policy's DNS rollover.
     for (const policyName of policyNames) {
-      const annotations = await this.readNetworkPolicyAnnotations(namespace, policyName)
+      const live = await this.readRuntimeHttpEgressPolicy(namespace, policyName)
+      // The apply leaves a foreign or terminating policy unwritten, so its
+      // annotations stop following DNS. Merging them reopened the overlap for
+      // its stale CIDR and re-stamped resolved-at on every pass; counting it as
+      // missing would re-stamp too. It is left out of the state entirely.
+      if (live.kind === 'foreign' || live.kind === 'terminating') continue
+      const annotations = live.kind === 'live' ? live.annotations : undefined
+      liveAnnotationSets.push(annotations)
       if (!annotations) continue
 
       const existingCurrent = parseCidrsAnnotation(
@@ -2845,8 +4289,6 @@ export class WorkflowReconciler {
 
     const annotations: Record<string, string> = {
       [RUNTIME_HTTP_EGRESS_CURRENT_CIDRS_ANNOTATION]: currentSerialized,
-      // Observability only; policy decisions use current/previous CIDR annotations above.
-      [RUNTIME_HTTP_EGRESS_RESOLVED_AT_ANNOTATION]: now.toISOString(),
     }
     if (activePreviousCidrs.length > 0) {
       const activePreviousExpiries = new Map(activePreviousEntries)
@@ -2861,6 +4303,14 @@ export class WorkflowReconciler {
       annotations[RUNTIME_HTTP_EGRESS_PREVIOUS_CIDR_EXPIRIES_ANNOTATION] =
         serializeRuntimeHttpEgressCidrExpiries(activePreviousExpiries)
     }
+    // Observability only; policy decisions use current/previous CIDR annotations above.
+    // The key records the last change of the CIDR state annotations, not the last resolution:
+    // stamping every pass made each refresh a replace of an otherwise converged policy.
+    // A pass that finds any sibling policy missing, or no parseable live value,
+    // stamps the current time on every policy, so the siblings are replaced once.
+    annotations[RUNTIME_HTTP_EGRESS_RESOLVED_AT_ANNOTATION] = (
+      unchangedRuntimeHttpEgressResolvedAt(liveAnnotationSets, annotations) ?? now
+    ).toISOString()
 
     return { currentCidrs, effectiveCidrs, annotations }
   }
@@ -2876,8 +4326,12 @@ export class WorkflowReconciler {
     let prunedPrevious = false
 
     for (const policyName of policyNames) {
-      const annotations = await this.readNetworkPolicyAnnotations(namespace, policyName)
-      if (!annotations) continue
+      const live = await this.readRuntimeHttpEgressPolicy(namespace, policyName)
+      // A foreign policy's CIDRs are not this workflow's state. A terminating
+      // one still counts: the prune only drops expired entries, and its apply
+      // defers that policy and reports the pending retry.
+      if (live.kind === 'absent' || live.kind === 'foreign') continue
+      const annotations = live.annotations
 
       for (const cidr of parseTrustedRuntimeHttpEgressCidrsAnnotation(
         annotations[RUNTIME_HTTP_EGRESS_CURRENT_CIDRS_ANNOTATION]
@@ -2961,17 +4415,24 @@ export class WorkflowReconciler {
     return this.runtimeHttpEgressOverlapMs * 2
   }
 
-  private async readNetworkPolicyAnnotations(
+  /**
+   * Read a run-lane policy and classify it the way applyNetworkPolicy will. The
+   * run-lane policies carry no ownerReferences, so the ownership veto of
+   * decideNetworkPolicyConvergence reduces to the ownerless classification.
+   */
+  private async readRuntimeHttpEgressPolicy(
     namespace: string,
     name: string
-  ): Promise<Record<string, string> | undefined> {
-    try {
-      const policy = await this.deps.networkingApi.readNamespacedNetworkPolicy({ namespace, name })
-      return policy.metadata?.annotations ?? {}
-    } catch (error: unknown) {
-      if (getErrorCode(error) === 404) return undefined
-      throw error
+  ): Promise<RuntimeHttpEgressPolicyRead> {
+    const policy = await this.readNetworkPolicyOrNull(name, namespace)
+    if (!policy) return { kind: 'absent' }
+    if (classifyOwnerlessNetworkPolicyOwnership(policy).kind !== 'owned') {
+      return { kind: 'foreign' }
     }
+    const annotations = policy.metadata?.annotations ?? {}
+    return policy.metadata?.deletionTimestamp
+      ? { kind: 'terminating', annotations }
+      : { kind: 'live', annotations }
   }
 
   private annotateRuntimeHttpEgressPolicies(
@@ -2994,12 +4455,14 @@ export class WorkflowReconciler {
   async reconcileDelete(
     recipeName: string,
     recipeNamespace?: string,
-    spec?: WorkflowRecipeSpec
+    spec?: WorkflowRecipeSpec,
+    recipeUid?: string
   ): Promise<void> {
     const ns = this.deps.config.sandboxNamespace
     const log = createLogger('wrc', recipeName)
     log.info(`Deleting workflow resources`)
     this.pluginWorkloadSdkProvisioner.clearRecipeState(recipeName)
+    this.forgetLegacyMcpServersInternetEgress(recipeName, recipeUid)
 
     // Best-effort cleanup of the recipe's subdirectory on the workflow output PVC.
     // Must run BEFORE pod deletion while mcp-host is still reachable; failures
@@ -3033,10 +4496,26 @@ export class WorkflowReconciler {
       // swallowed: stranding the CRD finalizer over a transient DB blip
       // is worse than an orphaned grant row that a human can DELETE by
       // hand if needed.
+      //
+      // Lock order: the approval rows are cancelled before any grant row is
+      // deleted. The global order is approval rows before grant rows, and the
+      // control-api approval decision and consume use the same order (approval
+      // row `FOR UPDATE`, then the bound grant rows `FOR SHARE`), so this
+      // cleanup and a concurrent decision cannot wait on each other in a cycle.
       try {
         const client = await this.deps.pgPool.connect()
         try {
           await client.query('BEGIN')
+          await client.query(
+            `UPDATE workflow_approval_requests
+                SET status = 'cancelled',
+                    cancelled_at = COALESCE(cancelled_at, NOW()),
+                    cancelled_by = COALESCE(cancelled_by, 'workflow-recipe-delete')
+              WHERE recipe_namespace = $1
+                AND recipe_name = $2
+                AND status IN ('pending', 'approved')`,
+            [recipeNamespace, recipeName]
+          )
           await client.query(
             `DELETE FROM user_workflow_triggers
               WHERE recipe_namespace = $1 AND recipe_name = $2`,
@@ -3065,16 +4544,6 @@ export class WorkflowReconciler {
               [recipeNamespace, recipeName]
             )
           }
-          await client.query(
-            `UPDATE workflow_approval_requests
-                SET status = 'cancelled',
-                    cancelled_at = COALESCE(cancelled_at, NOW()),
-                    cancelled_by = COALESCE(cancelled_by, 'workflow-recipe-delete')
-              WHERE recipe_namespace = $1
-                AND recipe_name = $2
-                AND status IN ('pending', 'approved')`,
-            [recipeNamespace, recipeName]
-          )
           await client.query('COMMIT')
         } catch (err) {
           await client.query('ROLLBACK').catch(rollbackErr => {
@@ -3105,6 +4574,8 @@ export class WorkflowReconciler {
       `${recipeName}-mcp-host-to-servers`,
       `${recipeName}-mcp-host-to-llm-api`,
       `${recipeName}-mcp-host-to-approval-gateway`,
+      `${recipeName}-mcp-host-to-codex-proxy`,
+      `${recipeName}-mcp-host-to-grok-proxy`,
       `${recipeName}-coord-to-snippet-runner`,
       `${recipeName}-coord-to-snippet-runner-ingress`,
       `${recipeName}-snippet-runner-egress`,
@@ -3112,8 +4583,9 @@ export class WorkflowReconciler {
     // NP-02: wf-mcp-host-ingress lives in mcpServerNamespace, not sandboxNamespace.
     // NP-03: now one NP per mcp-server (named `wf-mcp-ingress-${mcpServerName}`).
     // List-by-label is the cleanest cleanup — all managed NPs have recipe label.
-    const mcpServerNpNames: string[] = [] // legacy single-NP name no longer used;
-    // per-mcp-server NPs are deleted via label selector below.
+    // Per-mcp-server NPs are deleted via label selector below. The legacy
+    // internet policy predates those labels, so it is deleted by name (R4-L4).
+    const mcpServerNpNames: string[] = [buildLegacyMcpServersInternetEgressPolicyName(recipeName)]
     const mcpNs = this.deps.config.mcpServerNamespace
 
     const cleanupTasks: Array<{ label: string; run: () => Promise<void> }> = [
@@ -3332,7 +4804,8 @@ export class WorkflowReconciler {
 
   private async deleteNetworkPoliciesByLabelSelector(
     namespace: string,
-    labelSelector: string
+    labelSelector: string,
+    excludeName?: string
   ): Promise<void> {
     const list = await this.deps.networkingApi.listNamespacedNetworkPolicy({
       namespace,
@@ -3342,6 +4815,7 @@ export class WorkflowReconciler {
       (list.items ?? [])
         .map(policy => policy.metadata?.name)
         .filter((name): name is string => Boolean(name))
+        .filter(name => name !== excludeName)
         .map(async name => {
           try {
             await this.deps.networkingApi.deleteNamespacedNetworkPolicy({ name, namespace })
@@ -3474,56 +4948,87 @@ export class WorkflowReconciler {
     namespace: string,
     recipeName: string,
     runtimeScopeRecipeName: string,
-    spec: WorkflowRecipeSpec
-  ): Promise<void> {
-    await this.ensureMcpHostRuntimeTokenSecret(
+    spec: WorkflowRecipeSpec,
+    recipeUid: string | undefined,
+    // The SAME verdict the caller used for the configure decision.
+    // Recomputing it here read `this.codexView` live, so a concurrent refresh
+    // could give the binding one snapshot and the scopes another.
+    codexVerdict: CodexRecipeVerdict
+  ): Promise<McpHostRuntimeTokenRefreshResult> {
+    const effectiveScopes = this.resolveEffectiveControlScopes(spec, codexVerdict)
+    const tokenRefresh = await this.ensureMcpHostRuntimeTokenSecret(
       namespace,
       recipeName,
       runtimeScopeRecipeName,
-      deriveWorkflowControlScopes(spec, {
-        pluginWorkloadSdkEnabled: this.deps.config.pluginWorkloadSdkEnabled,
-      }),
-      deriveRecipeHostGfsScopes(spec)
+      effectiveScopes.scopes,
+      deriveRecipeHostGfsScopes(spec),
+      effectiveScopes.codexScopeUncertain,
+      effectiveScopes.grokScopeUncertain
     )
     if (this.deps.config.pluginWorkloadSdkEnabled && spec.pluginWorkloadSdk) {
       await this.pluginWorkloadSdkProvisioner.ensurePluginWorkloadSdkTokenSecret(recipeName, spec)
     }
+    return tokenRefresh
   }
 
   /**
-   * Create the mcp-host headless Service that backs its in-cluster DNS name
+   * Converge the mcp-host headless Service that backs its in-cluster DNS name
    * (wf-<recipe>-mcp-host). Shared by the triggered-run and eager SDK paths;
    * without it the SDK endpoint and coordinator→mcp-host calls fail at DNS.
+   *
+   * Reads first and writes only when needed: creates the Service when it is
+   * absent, and replaces it when its selector or ports have drifted. A live
+   * Service that matches is left untouched. A replace that conflicts with a
+   * concurrent write is re-judged against a fresh read and retried once.
    */
   private async ensureMcpHostHeadlessService(recipeName: string): Promise<void> {
     const headlessSvc = buildMcpHostHeadlessService(recipeName, this.deps.config.sandboxNamespace)
     const namespace = this.deps.config.sandboxNamespace
     const name = buildMcpHostServiceName(recipeName)
-    try {
-      await this.deps.coreApi.createNamespacedService({ namespace, body: headlessSvc })
-      this.log.info(`Created Headless Service "${name}"`)
-    } catch (error: unknown) {
-      if (getErrorCode(error) !== 409) throw error
-      const existing = await this.deps.coreApi.readNamespacedService({ name, namespace })
-      // Skip the replace when the live Service already matches the desired
-      // spec — this method runs on every eager reconcile, and an unconditional
-      // GET+PUT churns resourceVersions and apiserver writes for no drift.
-      const normalizePorts = (ports: k8s.V1ServicePort[] | undefined) =>
-        (ports ?? []).map(p => ({
-          name: p.name ?? null,
-          port: p.port,
-          targetPort: p.targetPort ?? null,
-          protocol: p.protocol ?? 'TCP',
-        }))
-      const desiredSpec = {
-        selector: headlessSvc.spec?.selector ?? null,
-        ports: normalizePorts(headlessSvc.spec?.ports),
+    // Read first: this method runs on every eager reconcile, and a POST used as
+    // an existence probe is an apiserver write (409) on every pass.
+    let existing = await this.readServiceIfExists(name, namespace)
+    if (!existing) {
+      try {
+        await this.deps.coreApi.createNamespacedService({ namespace, body: headlessSvc })
+        this.log.info(`Created Headless Service "${name}"`)
+        return
+      } catch (error: unknown) {
+        if (getErrorCode(error) !== 409) throw error
+        // Another writer created it between the read and the POST.
+        existing = await this.readServiceIfExists(name, namespace)
+        if (!existing) {
+          // ...and it was deleted again before the re-read. There is no live
+          // Service to judge, so this pass stops and asks for a fresh one.
+          throw new ResourceVanishedAfterConflictError(`Headless Service "${name}"`, {
+            cause: error,
+          })
+        }
       }
-      const existingSpec = {
+    }
+    // Skip the replace when the live Service already matches the desired
+    // spec — an unconditional PUT churns resourceVersions and apiserver writes
+    // for no drift.
+    const normalizePorts = (ports: k8s.V1ServicePort[] | undefined) =>
+      (ports ?? []).map(p => ({
+        name: p.name ?? null,
+        port: p.port,
+        targetPort: p.targetPort ?? null,
+        protocol: p.protocol ?? 'TCP',
+      }))
+    const desiredSpec = JSON.stringify({
+      selector: headlessSvc.spec?.selector ?? null,
+      ports: normalizePorts(headlessSvc.spec?.ports),
+    })
+    // A 409 on the replace means another writer changed the Service after the
+    // read, so its resourceVersion is stale. Re-read, judge the new live
+    // Service, and retry once, as applyNetworkPolicy does.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const existingSpec = JSON.stringify({
         selector: existing.spec?.selector ?? null,
         ports: normalizePorts(existing.spec?.ports),
-      }
-      if (JSON.stringify(desiredSpec) === JSON.stringify(existingSpec)) {
+      })
+      if (desiredSpec === existingSpec) {
         return
       }
       const updatedSvc: k8s.V1Service = {
@@ -3537,8 +5042,55 @@ export class WorkflowReconciler {
           clusterIP: existing.spec?.clusterIP ?? headlessSvc.spec?.clusterIP,
         },
       }
-      await this.deps.coreApi.replaceNamespacedService({ name, namespace, body: updatedSvc })
-      this.log.info(`Updated Headless Service "${name}"`)
+      try {
+        await this.deps.coreApi.replaceNamespacedService({ name, namespace, body: updatedSvc })
+        this.log.info(`Updated Headless Service "${name}"`)
+        return
+      } catch (error: unknown) {
+        if (getErrorCode(error) !== 409) throw error
+        if (attempt === 1) {
+          // Contention, not a defect: another writer changed the Service again
+          // between the re-read and the retry. Ask for a fresh pass instead of
+          // failing the run, as the vanished-after-conflict path does.
+          throw new RetryableReconcileError(
+            `Headless Service "${name}" replace conflicted on both attempts; a fresh reconciliation is required`,
+            { cause: error }
+          )
+        }
+        const reread = await this.readServiceIfExists(name, namespace)
+        if (!reread) {
+          throw new RetryableReconcileError(
+            `Headless Service "${name}" disappeared after a replace conflict; a fresh reconciliation is required`,
+            { cause: error }
+          )
+        }
+        existing = reread
+      }
+    }
+  }
+
+  /**
+   * Create-only headless Service: an existing Service is left as it is, and
+   * the read keeps the POST from running as an existence probe on every pass.
+   */
+  private async ensureHeadlessServiceExists(name: string, body: k8s.V1Service): Promise<void> {
+    const namespace = this.deps.config.sandboxNamespace
+    if (await this.readServiceIfExists(name, namespace)) return
+    await this.createIfNotExists(
+      () => this.deps.coreApi.createNamespacedService({ namespace, body }),
+      `Headless Service "${name}"`
+    )
+  }
+
+  private async readServiceIfExists(
+    name: string,
+    namespace: string
+  ): Promise<k8s.V1Service | undefined> {
+    try {
+      return await this.deps.coreApi.readNamespacedService({ name, namespace })
+    } catch (error: unknown) {
+      if (getErrorCode(error) === 404) return undefined
+      throw error
     }
   }
 
@@ -4210,41 +5762,122 @@ export class WorkflowReconciler {
     }
   }
 
-  private async applyNetworkPolicy(policy: k8s.V1NetworkPolicy): Promise<void> {
+  private async readNetworkPolicyOrNull(
+    name: string,
+    namespace: string
+  ): Promise<k8s.V1NetworkPolicy | null> {
+    try {
+      return await this.deps.networkingApi.readNamespacedNetworkPolicy({ name, namespace })
+    } catch (error: unknown) {
+      if (getErrorCode(error) === 404) return null
+      throw error
+    }
+  }
+
+  /**
+   * Read first, then write only when the live object differs from desired. The
+   * write is a full-object PUT: desired spec and annotations, plus the live
+   * labels, finalizers and annotations outside the owned key set. Owned
+   * annotations that desired no longer carries are therefore removed, and
+   * foreign ones are kept.
+   *
+   * Each round reads the policy again. An absent policy is created; a present
+   * one goes through `decideNetworkPolicyConvergence`. A 409 on the create, or
+   * a 404 or 409 on the PUT, means another writer moved the object between
+   * the read and the write, so the next round reads it again. A policy that
+   * disappears is therefore recreated in the same pass. After
+   * `NETWORK_POLICY_APPLY_ROUNDS` rounds the policy is reported as
+   * `retry/contended`; that bound matches the write count of the previous
+   * create-then-replace-twice apply.
+   *
+   * Ownership conflicts, terminating objects and contention are returned, not
+   * thrown: the workflow reconcile catch turns every error it does not
+   * classify as transient into a terminal `failed`. Any other API error still
+   * propagates.
+   */
+  private async applyNetworkPolicy(
+    policy: k8s.V1NetworkPolicy
+  ): Promise<RunLaneNetworkPolicyApplyResult> {
     const name = policy.metadata?.name
     const namespace = policy.metadata?.namespace
     if (!name || !namespace)
       throw new Error('NetworkPolicy metadata.name and namespace are required')
 
-    try {
-      await this.deps.networkingApi.createNamespacedNetworkPolicy({ namespace, body: policy })
-      this.log.info(`Created NetworkPolicy "${name}"`)
-      return
-    } catch (error: unknown) {
-      if (getErrorCode(error) !== 409) throw error
-    }
+    for (let round = 0; round < NETWORK_POLICY_APPLY_ROUNDS; round += 1) {
+      const existing = await this.readNetworkPolicyOrNull(name, namespace)
+      if (!existing) {
+        try {
+          await this.deps.networkingApi.createNamespacedNetworkPolicy({ namespace, body: policy })
+          this.log.info(`Created NetworkPolicy "${name}"`)
+          return { policy: name, action: 'created' }
+        } catch (error: unknown) {
+          // Another writer created it after our read: read it again.
+          if (getErrorCode(error) !== 409) throw error
+          continue
+        }
+      }
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const existing = await this.deps.networkingApi.readNamespacedNetworkPolicy({
-        name,
-        namespace,
-      })
-      policy.metadata = {
-        ...policy.metadata,
-        resourceVersion: existing.metadata?.resourceVersion,
-      }
-      try {
-        await this.deps.networkingApi.replaceNamespacedNetworkPolicy({
-          name,
-          namespace,
-          body: policy,
-        })
-        this.log.info(`Updated NetworkPolicy "${name}"`)
-        return
-      } catch (error: unknown) {
-        if (getErrorCode(error) !== 409 || attempt === 1) throw error
+      const decision: NetworkPolicyConvergenceDecision = decideNetworkPolicyConvergence(
+        'workload-egress',
+        policy,
+        existing,
+        RUNTIME_HTTP_EGRESS_OWNED_ANNOTATIONS
+      )
+      switch (decision.action) {
+        case 'unchanged':
+          this.log.info(`Unchanged NetworkPolicy "${name}"; skipping update`, { namespace })
+          return { policy: name, action: 'unchanged' }
+        case 'conflict':
+          this.log.warn(`NetworkPolicy "${name}" is not owned by this workflow; leaving it`, {
+            namespace,
+            reason: decision.reason,
+          })
+          return { policy: name, action: 'conflict', reason: decision.reason }
+        case 'retry':
+          this.log.warn(`NetworkPolicy "${name}" cannot be written yet; retrying later`, {
+            namespace,
+            reason: decision.reason,
+          })
+          return { policy: name, action: 'retry', reason: decision.reason }
+        case 'replace':
+          try {
+            await this.deps.networkingApi.replaceNamespacedNetworkPolicy({
+              name,
+              namespace,
+              body: buildNetworkPolicyReplacement(
+                policy,
+                existing,
+                RUNTIME_HTTP_EGRESS_OWNED_ANNOTATIONS
+              ),
+            })
+            this.log.info(`Updated NetworkPolicy "${name}"`, { namespace, reason: decision.reason })
+            return { policy: name, action: 'replaced' }
+          } catch (error: unknown) {
+            // 404: deleted after our read. 409: changed after our read. Either
+            // way the next round reads it again and decides from that.
+            const code = getErrorCode(error)
+            if (code !== 404 && code !== 409) throw error
+          }
+          break
+        default: {
+          // Unreachable while every action has a case; a new action fails to
+          // compile here instead of falling through to a write.
+          const unhandled: never = decision
+          throw new Error(
+            `NetworkPolicy "${name}": unhandled convergence action ${String(
+              (unhandled as { action: unknown }).action
+            )}`
+          )
+        }
       }
     }
+    // Contention, not a defect: another writer moved the policy after every
+    // one of our reads. Leave it for a later pass.
+    this.log.warn(
+      `NetworkPolicy "${name}" is still contended after ${NETWORK_POLICY_APPLY_ROUNDS} write attempts; retrying later`,
+      { namespace, reason: 'contended' }
+    )
+    return { policy: name, action: 'retry', reason: 'contended' }
   }
 
   private async safeDelete(deleteFn: () => Promise<unknown>): Promise<void> {
@@ -4416,9 +6049,11 @@ export class WorkflowReconciler {
     recipeNamespace: string,
     recipeName: string,
     runtimeScopeRecipeName = recipeName,
-    workflowControlScopes: WorkflowControlScope[] = [],
-    gfsScopes: WorkflowRecipeGfsScope[] = ['gfs.read']
-  ): Promise<void> {
+    workflowControlScopes: EffectiveWorkflowControlScope[] = [],
+    gfsScopes: WorkflowRecipeGfsScope[] = ['gfs.read'],
+    codexScopeUncertain = false,
+    grokScopeUncertain = false
+  ): Promise<McpHostRuntimeTokenRefreshResult> {
     const secretName = `wf-${recipeName}-mcp-host-runtime-tokens`
     const sandboxNamespace = this.deps.config.sandboxNamespace
 
@@ -4427,19 +6062,23 @@ export class WorkflowReconciler {
         name: secretName,
         namespace: sandboxNamespace,
       })
-      await this.refreshMcpHostRuntimeTokensIfExpiring(
+      return await this.refreshMcpHostRuntimeTokensIfExpiring(
         recipeNamespace,
         recipeName,
         runtimeScopeRecipeName,
         workflowControlScopes,
         gfsScopes,
-        existing
+        existing,
+        codexScopeUncertain,
+        grokScopeUncertain
       )
-      return
     } catch (err) {
       if (getErrorCode(err) !== 404) throw err
     }
 
+    // First mint: there is no live JWT whose Codex decision could be preserved,
+    // so an uncertain snapshot mints without the scope (fail-closed). The real
+    // remint happens once the ConfigMap is readable again.
     const mcpHostRuntimeTokens = await issueMcpHostRuntimeTokens(
       recipeNamespace,
       runtimeScopeRecipeName,
@@ -4464,21 +6103,25 @@ export class WorkflowReconciler {
         body: mcpHostRuntimeSecret,
       })
       this.log.info(`Created Secret "${secretName}"`)
+      return NO_MCP_HOST_RUNTIME_TOKEN_REFRESH
     } catch (err) {
       if (getErrorCode(err) !== 409) throw err
       const existing = await this.deps.coreApi.readNamespacedSecret({
         name: secretName,
         namespace: sandboxNamespace,
       })
-      await this.refreshMcpHostRuntimeTokensIfExpiring(
+      const tokenRefresh = await this.refreshMcpHostRuntimeTokensIfExpiring(
         recipeNamespace,
         recipeName,
         runtimeScopeRecipeName,
         workflowControlScopes,
         gfsScopes,
-        existing
+        existing,
+        codexScopeUncertain,
+        grokScopeUncertain
       )
       this.log.info(`Secret "${secretName}" already exists (skip)`)
+      return tokenRefresh
     }
   }
 
@@ -4486,15 +6129,26 @@ export class WorkflowReconciler {
    * Refreshes the mcp-host-runtime-token Secret if either stored JWT is missing or will expire
    * within the configured runtime refresh window. Refresh failures are fatal to reconcile so the
    * mounted Secret never silently drifts stale after a pod restart.
+   *
+   * `codexScopeUncertain` marks a projection that had no data to decide on (see
+   * `resolveEffectiveControlScopes`). In that state the expected scope set
+   * inherits `llm:codex:execute` from the live JWT instead of dropping it: a
+   * transient ConfigMap read failure otherwise looks exactly like a revocation
+   * and remints with reason `scope`, which rolls the eager pod, discards its
+   * bootstrap proof, and rolls it a second time when the ConfigMap returns.
+   * Every other scope is still compared, and a readable ConfigMap that denies
+   * the grant still withdraws the scope and rolls the pod.
    */
   private async refreshMcpHostRuntimeTokensIfExpiring(
     recipeNamespace: string,
     recipeName: string,
     runtimeScopeRecipeName: string,
-    workflowControlScopes: WorkflowControlScope[],
+    requestedWorkflowControlScopes: EffectiveWorkflowControlScope[],
     expectedGfsScopes: WorkflowRecipeGfsScope[],
-    existing: k8s.V1Secret
-  ): Promise<void> {
+    existing: k8s.V1Secret,
+    codexScopeUncertain = false,
+    grokScopeUncertain = false
+  ): Promise<McpHostRuntimeTokenRefreshResult> {
     const rawAccess = existing.data?.['mcp-host-runtime-access-token']
     const rawRefresh = existing.data?.['mcp-host-runtime-refresh-token']
     const accessJwt = rawAccess ? Buffer.from(rawAccess, 'base64').toString('utf-8') : ''
@@ -4511,6 +6165,38 @@ export class WorkflowReconciler {
       refreshJwt,
       'workflowControlScopes'
     )
+    // Uncertain neither grants nor revokes: with no readable catalog the Codex
+    // decision already in the live access JWT is carried forward, so a failed
+    // ConfigMap read cannot masquerade as a revocation. Applies to the issued
+    // tokens as well — expecting a scope the mint would drop would remint on
+    // every pass.
+    const preservedCodexScope =
+      codexScopeUncertain &&
+      accessScopes.includes(CODEX_EXECUTE_SCOPE) &&
+      !requestedWorkflowControlScopes.includes(CODEX_EXECUTE_SCOPE)
+    if (preservedCodexScope) {
+      this.log.warn('Codex catalog is undecidable; preserving the live Codex scope', {
+        recipeName,
+        runtimeScopeRecipeName,
+        scope: CODEX_EXECUTE_SCOPE,
+      })
+    }
+    const preservedGrokScope =
+      grokScopeUncertain &&
+      accessScopes.includes(GROK_EXECUTE_SCOPE) &&
+      !requestedWorkflowControlScopes.includes(GROK_EXECUTE_SCOPE)
+    if (preservedGrokScope) {
+      this.log.warn('Grok catalog is undecidable; preserving the live Grok scope', {
+        recipeName,
+        runtimeScopeRecipeName,
+        scope: GROK_EXECUTE_SCOPE,
+      })
+    }
+    const workflowControlScopes: EffectiveWorkflowControlScope[] = [
+      ...requestedWorkflowControlScopes,
+      ...(preservedCodexScope ? [CODEX_EXECUTE_SCOPE] : []),
+      ...(preservedGrokScope ? [GROK_EXECUTE_SCOPE] : []),
+    ]
     const rawMcpHostControl = existing.data?.['mcp-host-workflow-control-token']
     const mcpHostControlJwt = rawMcpHostControl
       ? Buffer.from(rawMcpHostControl, 'base64').toString('utf-8')
@@ -4575,8 +6261,19 @@ export class WorkflowReconciler {
       gfsScopesMismatch ||
       gfsAccessExp - nowSecs < refreshBeforeSeconds
 
-    if (!needsMcpHostRuntimeRefresh && !needsWorkflowControlRefresh && !needsGfsAccessRefresh)
-      return
+    if (!needsMcpHostRuntimeRefresh && !needsWorkflowControlRefresh && !needsGfsAccessRefresh) {
+      const tokenGeneration = readMcpHostRuntimeTokenGeneration(existing)
+      return tokenGeneration
+        ? { reminted: false, tokenGeneration }
+        : NO_MCP_HOST_RUNTIME_TOKEN_REFRESH
+    }
+
+    const refreshReason: McpHostRuntimeTokenRefreshReason =
+      runtimeScopesMismatch || controlScopesMismatch
+        ? 'scope'
+        : runtimeBindingMismatch || controlBindingMismatch
+          ? 'binding'
+          : 'ttl'
 
     if (
       runtimeBindingMismatch ||
@@ -4641,19 +6338,43 @@ export class WorkflowReconciler {
         data['mcp-host-gfs-token'] = Buffer.from(gfs.token).toString('base64')
       }
 
+      const currentGeneration = readMcpHostRuntimeTokenGeneration(existing)
+      const tokenGeneration =
+        refreshReason === 'scope' || refreshReason === 'binding'
+          ? nextMcpHostRuntimeTokenGeneration(currentGeneration)
+          : currentGeneration
       await this.deps.coreApi.patchNamespacedSecret(
         {
           name: `wf-${recipeName}-mcp-host-runtime-tokens`,
           namespace: this.deps.config.sandboxNamespace,
           body: {
             data,
+            ...(tokenGeneration && (refreshReason === 'scope' || refreshReason === 'binding')
+              ? {
+                  metadata: {
+                    annotations: {
+                      [MCP_HOST_RUNTIME_TOKEN_GENERATION_ANNOTATION]: tokenGeneration,
+                    },
+                  },
+                }
+              : {}),
           },
         },
         { middleware: [k8s.setHeaderMiddleware('Content-Type', 'application/merge-patch+json')] }
       )
       this.log.info(
-        `Refreshed workflow auth Secret for ${recipeName} (mcpHostRuntime=${needsMcpHostRuntimeRefresh}, mcpHostControl=${needsWorkflowControlRefresh})`
+        `Refreshed workflow auth Secret for ${recipeName} (mcpHostRuntime=${needsMcpHostRuntimeRefresh}, mcpHostControl=${needsWorkflowControlRefresh}, reason=${refreshReason})`
       )
+      // Do not delete ${recipeName}-mcp-host here. This helper also runs on the
+      // in-progress step-based credential refresh path, where a mid-run pod
+      // delete is not recreated. Eager sdk-only hosts roll via
+      // eagerMcpHostRequiresTokenRoll → rollEagerSdkMcpHostPod, including when
+      // this pass only reports the Secret generation residue.
+      return {
+        reminted: true,
+        reason: refreshReason,
+        ...(tokenGeneration ? { tokenGeneration } : {}),
+      }
     } catch (err) {
       this.log.error(`Failed to refresh mcpHost runtime tokens for ${recipeName}`, {
         error: err instanceof Error ? err.message : String(err),
@@ -4665,7 +6386,7 @@ export class WorkflowReconciler {
   private async issueMcpHostControlToken(
     recipeNamespace: string,
     recipeName: string,
-    workflowControlScopes: WorkflowControlScope[]
+    workflowControlScopes: EffectiveWorkflowControlScope[]
   ): Promise<string> {
     try {
       return await issueMcpHostWorkflowControlToken(
@@ -4713,23 +6434,23 @@ export class WorkflowReconciler {
   private static jwtWorkflowControlScopes(
     jwt: string,
     claim: 'scopes' | 'workflowControlScopes' = 'scopes'
-  ): WorkflowControlScope[] {
+  ): EffectiveWorkflowControlScope[] {
     try {
       const payload = decodeJwt(jwt)
       const scopes = Array.isArray(payload[claim]) ? payload[claim] : []
-      const normalized: WorkflowControlScope[] = []
+      const normalized: EffectiveWorkflowControlScope[] = []
       const seen = new Set<string>()
       for (const scope of scopes) {
         if (
           typeof scope === 'string' &&
-          (WORKFLOW_CONTROL_SCOPE_ORDER as string[]).includes(scope) &&
+          (EFFECTIVE_WORKFLOW_CONTROL_SCOPE_ORDER as string[]).includes(scope) &&
           !seen.has(scope)
         ) {
           seen.add(scope)
-          normalized.push(scope as WorkflowControlScope)
+          normalized.push(scope as EffectiveWorkflowControlScope)
         }
       }
-      return WORKFLOW_CONTROL_SCOPE_ORDER.filter(scope => normalized.includes(scope))
+      return EFFECTIVE_WORKFLOW_CONTROL_SCOPE_ORDER.filter(scope => normalized.includes(scope))
     } catch {
       return []
     }

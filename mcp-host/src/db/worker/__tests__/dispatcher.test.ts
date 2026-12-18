@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import Database from 'better-sqlite3'
+import { reconstructPendingApproval } from '../../../core/conversation/persistence/reconstruct'
 import { runMigrations } from '../../migrate'
 import { applyPragmas } from '../../pragmas'
 import { prepareStatements } from '../../statements'
 import { createDispatcher, dispatch } from '../dispatcher'
-import type { MessageRow, PersistedSession, ReapedSession, SessionRow } from '../protocol'
+import type {
+  MessageRow,
+  PendingApprovalRow,
+  PersistedSession,
+  ReapedSession,
+  SessionRow,
+} from '../protocol'
 
 describe('dbWorker dispatcher', () => {
   let db: Database.Database
@@ -631,6 +638,8 @@ describe('dbWorker dispatcher', () => {
       registered_at: Date.now() / 1000,
       expires_at: Date.now() / 1000 + 3600,
       trace_context: null,
+      reason: null,
+      mcp_server_name: null,
     }
     await dispatch({ kind: 'insert_pending_approval', payload: approvalRow }, deps)
     const rows = (await dispatch({ kind: 'load_all_pending_approvals' }, deps)) as Array<{
@@ -640,6 +649,295 @@ describe('dbWorker dispatcher', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0].approval.request_id).toBe('req-1')
     expect(rows[0].session_key).toBe('u-3:rpc:agent:default')
+  })
+
+  describe('resolving a pending approval with update_session_state', () => {
+    async function seedAwaitingApproval(deps: ReturnType<typeof createDispatcher>) {
+      await dispatch(
+        {
+          kind: 'insert_session',
+          payload: {
+            ...makeSession('conv-deny', 'u-deny:rpc:agent:default'),
+            state: 'awaiting_approval',
+            active_task_id: 'task-deny',
+          },
+        },
+        deps
+      )
+      await dispatch(
+        {
+          kind: 'insert_pending_approval',
+          payload: {
+            request_id: 'req-deny',
+            session_id: 'conv-deny',
+            task_id: 'task-deny',
+            tool_name: 'review-server__write',
+            tool_call_id: 'tc-1',
+            parameters: '{}',
+            description: 'test',
+            context_snapshot: '[]',
+            completed_results: null,
+            intent_summary: null,
+            source_message: null,
+            registered_at: Date.now() / 1000,
+            expires_at: Date.now() / 1000 + 3600,
+            trace_context: null,
+            reason: null,
+            mcp_server_name: null,
+          },
+        },
+        deps
+      )
+    }
+
+    const denyOp = {
+      kind: 'update_session_state' as const,
+      sessionId: 'conv-deny',
+      state: 'idle',
+      activeTaskId: null,
+      activeTraceContext: null,
+      deniedToolsJson: JSON.stringify([{ tool: 'review-server__write', userId: 'u-deny' }]),
+      deletePendingRequestId: 'req-deny',
+    }
+
+    function pendingCount() {
+      return (
+        db
+          .prepare('SELECT COUNT(*) AS n FROM pending_approvals WHERE request_id = ?')
+          .get('req-deny') as { n: number }
+      ).n
+    }
+
+    function sessionRow() {
+      return db
+        .prepare('SELECT state, denied_tools FROM sessions WHERE id = ?')
+        .get('conv-deny') as { state: string; denied_tools: string | null }
+    }
+
+    it('consumes the pending row and records the denial together', async () => {
+      const deps = createDispatcher(db)
+      await seedAwaitingApproval(deps)
+
+      await dispatch(denyOp, deps)
+
+      expect(pendingCount()).toBe(0)
+      expect(sessionRow().state).toBe('idle')
+      expect(JSON.parse(sessionRow().denied_tools!)).toEqual([
+        { tool: 'review-server__write', userId: 'u-deny' },
+      ])
+    })
+
+    it('keeps the pending row when recording the denial fails', async () => {
+      const deps = createDispatcher(db)
+      await seedAwaitingApproval(deps)
+      db.exec(`CREATE TRIGGER fail_denial BEFORE UPDATE OF denied_tools ON sessions
+               BEGIN SELECT RAISE(ABORT, 'injected denial write failure'); END`)
+
+      await expect(dispatch(denyOp, deps)).rejects.toThrow('injected denial write failure')
+
+      expect(pendingCount()).toBe(1)
+      expect(sessionRow().state).toBe('awaiting_approval')
+      expect(sessionRow().denied_tools ?? null).toBeNull()
+    })
+
+    it('rolls back the session and denial when consuming the pending row fails', async () => {
+      const deps = createDispatcher(db)
+      await seedAwaitingApproval(deps)
+      db.exec(`CREATE TRIGGER fail_consume BEFORE DELETE ON pending_approvals
+               BEGIN SELECT RAISE(ABORT, 'injected consume failure'); END`)
+
+      await expect(dispatch(denyOp, deps)).rejects.toThrow('injected consume failure')
+
+      expect(pendingCount()).toBe(1)
+      expect(sessionRow().state).toBe('awaiting_approval')
+      expect(sessionRow().denied_tools ?? null).toBeNull()
+    })
+  })
+
+  it('COORD-01 · update_session_state leaves a session ended by the reconcile ended, with no live sibling', async () => {
+    const deps = createDispatcher(db)
+    await dispatch(
+      {
+        kind: 'insert_session',
+        // A channel session: only those end (an rpc one is refused).
+        payload: {
+          ...makeSession('conv-ended', 'u-e:telegram:chat-e:default'),
+          source: 'telegram',
+          channel_type: 'telegram',
+          channel_id: 'chat-e',
+          state: 'idle',
+          active_task_id: 'task-old',
+        },
+      },
+      deps
+    )
+    await dispatch(
+      { kind: 'insert_session', payload: makeSession('conv-live', 'u-l:rpc:agent:default') },
+      deps
+    )
+    await expect(
+      dispatch(
+        {
+          kind: 'end_obsolete_approval_session',
+          sessionId: 'conv-ended',
+          endedAt: Date.now() / 1000,
+          endReason: 'identity_changed',
+        },
+        deps
+      )
+    ).resolves.toEqual({ ended: true, sessionId: 'conv-ended' })
+
+    await expect(
+      dispatch(
+        {
+          kind: 'update_session_state',
+          sessionId: 'conv-ended',
+          state: 'idle',
+          activeTaskId: 'task-new',
+        },
+        deps
+      )
+    ).resolves.toEqual({ ok: true })
+    await dispatch(
+      {
+        kind: 'update_session_state',
+        sessionId: 'conv-live',
+        state: 'idle',
+        activeTaskId: 'task-new',
+      },
+      deps
+    )
+
+    const selectRow = db.prepare(
+      'SELECT state, active_task_id, end_reason FROM sessions WHERE id = ?'
+    )
+    const ended = selectRow.get('conv-ended') as {
+      state: string
+      active_task_id: string | null
+      end_reason: string | null
+    }
+    expect(ended.state).toBe('ended')
+    expect(ended.active_task_id).toBeNull()
+    expect(ended.end_reason).toBe('identity_changed')
+    // Liveness witness: the same op on a live session applies.
+    const live = selectRow.get('conv-live') as { state: string; active_task_id: string | null }
+    expect(live.state).toBe('idle')
+    expect(live.active_task_id).toBe('task-new')
+  })
+
+  it.each([undefined, null, 'exact_invocation', 'turn_tools'] as const)(
+    'round-trips an optional authorization scope through the real dispatcher: %s',
+    async scope => {
+      const deps = createDispatcher(db)
+      const session = {
+        ...makeSession('conv-scope', 'conv-scope:rpc:agent:scope'),
+        state: 'awaiting_approval',
+        active_task_id: '11111111-1111-4111-8111-111111111111',
+      }
+      await dispatch({ kind: 'insert_session', payload: session }, deps)
+      const row: PendingApprovalRow = {
+        request_id: 'req-scope',
+        session_id: session.id,
+        task_id: session.active_task_id,
+        tool_name: 'shell_exec',
+        tool_call_id: 'tc-scope',
+        parameters: '{"command":"printf scoped"}',
+        description: 'Scope round trip',
+        context_snapshot: '[]',
+        completed_results: null,
+        intent_summary: null,
+        source_message: null,
+        registered_at: 0,
+        expires_at: 9999999999,
+        trace_context: null,
+        reason: null,
+        mcp_server_name: null,
+        task_budget: JSON.stringify({
+          elapsedActiveMs: 0,
+          iterationsUsed: 0,
+          durationMs: 30_000,
+          maxIterations: 10,
+        }),
+        ...(scope === undefined ? {} : { authorization_scope: scope }),
+      }
+      await dispatch({ kind: 'insert_pending_approval', payload: row }, deps)
+      const loaded = (await dispatch(
+        { kind: 'load_active_session', sessionKey: session.session_key },
+        deps
+      )) as PersistedSession
+
+      expect(loaded.pending_approval?.authorization_scope).toBe(scope ?? null)
+      expect(reconstructPendingApproval(loaded.pending_approval!).authorization_scope).toBe(
+        scope ?? undefined
+      )
+      expect(loaded.pending_approval?.parameters).toBe(row.parameters)
+      expect(loaded.pending_approval?.tool_call_id).toBe(row.tool_call_id)
+    }
+  )
+
+  it('projects the connect_required discriminator on the cold DB paths (page + summary)', async () => {
+    const deps = createDispatcher(db)
+    const session = {
+      ...makeSession('conv-connect', 'conv-connect:rpc:agent:chat-1'),
+      state: 'awaiting_approval',
+      active_task_id: 'task-connect',
+    }
+    await dispatch({ kind: 'insert_session', payload: session }, deps)
+    await dispatch(
+      {
+        kind: 'insert_pending_approval',
+        payload: {
+          request_id: 'req-connect',
+          session_id: 'conv-connect',
+          task_id: 'task-connect',
+          tool_name: 'monday__list_boards',
+          tool_call_id: 'tc-1',
+          parameters: '{}',
+          description: 'Connect monday to continue',
+          context_snapshot: '[]',
+          completed_results: null,
+          intent_summary: null,
+          source_message: null,
+          registered_at: Date.now() / 1000,
+          expires_at: Date.now() / 1000 + 3600,
+          trace_context: null,
+          reason: 'connect_required',
+          mcp_server_name: 'monday',
+        },
+      },
+      deps
+    )
+
+    // Cold path A — the specific-conversation rejoin (load_session_message_page).
+    const page = (await dispatch(
+      { kind: 'load_session_message_page', sessionKey: session.session_key },
+      deps
+    )) as { pending_approval: Record<string, unknown> | null }
+    expect(page.pending_approval).toMatchObject({
+      request_id: 'req-connect',
+      tool_name: 'monday__list_boards',
+      reason: 'connect_required',
+      mcp_server_name: 'monday',
+    })
+    expect(page.pending_approval).not.toHaveProperty('provider')
+
+    // Cold path B — the session-list summary projection (narrow SELECT).
+    const summaries = (await dispatch(
+      {
+        kind: 'list_session_summaries_by_prefix',
+        sessionKeyPrefix: 'conv-connect:rpc:',
+        userId: 'conv-connect',
+      },
+      deps
+    )) as Array<{ pending_approval: Record<string, unknown> | null }>
+    expect(summaries).toHaveLength(1)
+    expect(summaries[0].pending_approval).toMatchObject({
+      request_id: 'req-connect',
+      tool_name: 'monday__list_boards',
+      reason: 'connect_required',
+      mcp_server_name: 'monday',
+    })
+    expect(summaries[0].pending_approval).not.toHaveProperty('provider')
   })
 
   it('selects the earliest pending approval consistently for one session', async () => {
@@ -673,6 +971,8 @@ describe('dbWorker dispatcher', () => {
             registered_at: registeredAt,
             expires_at: 100,
             trace_context: null,
+            reason: null,
+            mcp_server_name: null,
           },
         },
         deps
@@ -725,6 +1025,8 @@ describe('dbWorker dispatcher', () => {
             registered_at: now / 1000,
             expires_at: now / 1000 + 3600,
             trace_context: null,
+            reason: null,
+            mcp_server_name: null,
           },
         },
         deps
@@ -902,6 +1204,38 @@ describe('dbWorker dispatcher', () => {
       deps
     )
     expect(Array.isArray(rows)).toBe(true)
+  })
+
+  it('update_session_approval_mode stores the mode and refuses a missing row', async () => {
+    const deps = createDispatcher(db)
+    await dispatch(
+      { kind: 'insert_session', payload: makeSession('s-mode', 'u-mode:rpc:agent:mode') },
+      deps
+    )
+
+    await expect(
+      dispatch(
+        { kind: 'update_session_approval_mode', sessionId: 's-mode', approvalMode: 'auto' },
+        deps
+      )
+    ).resolves.toEqual({ ok: true })
+    const stored = db.prepare('SELECT approval_mode FROM sessions WHERE id = ?').get('s-mode') as {
+      approval_mode: string
+    }
+    expect(stored.approval_mode).toBe('auto')
+
+    let error: (Error & { code?: string }) | undefined
+    try {
+      await dispatch(
+        { kind: 'update_session_approval_mode', sessionId: 's-missing', approvalMode: 'auto' },
+        deps
+      )
+    } catch (err) {
+      error = err as Error & { code?: string }
+    }
+    expect(error?.code).toBe('APPROVAL_MODE_SESSION_NOT_FOUND')
+    expect(error?.message).toContain('s-missing')
+    expect(db.prepare('SELECT COUNT(*) AS n FROM sessions').get()).toEqual({ n: 1 })
   })
 })
 

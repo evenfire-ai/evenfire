@@ -14,6 +14,7 @@ import {
 } from './administrativeOutcomeReporter'
 import { BindingDef, BindingPolicyReconciler } from './bindingPolicyReconciler'
 import { config } from './config'
+import { NETPOL_PASS_OVERRUN_WARN_MS } from './constants'
 import {
   ExternalEgressConvergenceCoordinator,
   type ExternalEgressRetryHandle,
@@ -33,14 +34,17 @@ import {
   HostReconciler,
   type ResolvedSfsMount,
 } from './hostReconciler'
+import type { DeploymentObservation } from './informers/deploymentInformer'
+import type { SecretEvent, SecretEventType } from './informers/secretInformer'
 import {
   type InfrastructureTelemetryReporter,
   createInfrastructureTelemetryReporter,
 } from './infrastructureTelemetryReporter'
 import { K8sGfsApi } from './k8s/gfsK8sApi'
-import { makeHostK8sApiClient } from './k8s/hostK8sApiClient'
 import { pvcName as sfsPvcName } from './k8s/sharedFileSystemFactory'
+import { createWatcherK8sClients } from './k8s/watcherK8sClients'
 import { LlmHookReconciler, computePodKey, referencedHookIds } from './llmHookReconciler'
+import { hccLogger } from './logger'
 import type {
   AuthorityContext,
   AuthorityHost,
@@ -52,17 +56,38 @@ import type {
 import {
   confirmAuthoritativeMcpServerAbsence,
   isMcpServerStatusOnlyUpdate,
+  runtimeDesired,
   sameMcpServerDesiredRevision,
+  sameMcpServerPolicyRevision,
 } from './mcpServerSafety'
 import {
+  type NetworkPolicyPassOverrunPhase,
+  type NetworkPolicyPassOverrunSeverity,
+  contextMetadataOnlyEventsTotal,
+  countMcpServerRolloutReread,
+  countNetworkPolicyPassOverrun,
   hostDeleteCleanupTotal,
+  hostFleetLifecycleCatchTotal,
   hostFleetRequestsTotal,
   hostWatchRecoverySeconds,
+  initialConvergenceEffectsDroppedTotal,
   initialConvergenceLastSuccessTimestampSeconds,
+  initialConvergencePassDurationSeconds,
+  initialConvergencePassResultsTotal,
   initialConvergenceRetriesTotal,
+  initialConvergenceSwallowedTotal,
+  netPolDefaultsOnlyTickDurationSeconds,
+  netPolDefaultsOnlyTicksTotal,
+  netPolResyncTicksSkippedTotal,
 } from './metrics'
-import { NetworkPolicyReconciler, sameContextDesiredRevision } from './networkPolicyReconciler'
+import {
+  DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE,
+  NetworkPolicyReconciler,
+  sameContextDesiredRevision,
+} from './networkPolicyReconciler'
+import type { ReadinessInventoryDetail } from './readinessGate'
 import { McpServerReconciler } from './reconciler'
+import { SessionCatalogRebuildRegistrar } from './sessionCatalogRebuildRegistrar'
 import { SharedFileSystemReconciler } from './sharedFileSystemReconciler'
 import {
   CommunicationChannelCRD,
@@ -80,7 +105,8 @@ import {
   SharedFileSystemCRD,
   SharedFileSystemSpec,
 } from './types'
-import { getErrorCode } from './utils'
+import { getErrorCode, mapSettledWithConcurrency } from './utils'
+import { signInternalControlJwt } from './utils/internalControlSigner'
 
 // Only initialize K8s client if not in dev mode
 let customObjectsApi: k8s.CustomObjectsApi | null = null
@@ -91,13 +117,7 @@ let kc: k8s.KubeConfig | null = null
 if (!config.devMode) {
   kc = new k8s.KubeConfig()
   kc.loadFromDefault()
-  customObjectsApi = kc.makeApiClient(k8s.CustomObjectsApi)
-  hostCustomObjectsApi = makeHostK8sApiClient(
-    kc,
-    k8s.CustomObjectsApi,
-    config.hostK8sRequestTimeoutMs
-  )
-  coreApi = kc.makeApiClient(k8s.CoreV1Api)
+  ;({ customObjectsApi, hostCustomObjectsApi, coreApi } = createWatcherK8sClients(kc))
 }
 
 /**
@@ -121,6 +141,13 @@ const PLURAL_LLMHOOKS = 'llmhooks'
 // sweep made provider.start() fail and Kubernetes restarted HCC. These retries
 // retain that convergence guarantee now that the sweeps run in the background.
 const INITIAL_CONVERGENCE_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000, 300000]
+// One tick per minute while a verdict waits for an outside change: a Secret read
+// tests HCC's access for denied servers, and each terminal RolloutIncomplete has
+// its Deployment read again.
+const MCPSERVER_VERDICT_REOBSERVATION_INTERVAL_MS = 60_000
+// A recovered access wakes every denied server at once, and each one recreates
+// its runtime. Same bound as the fleet pass. The rollout re-read uses it too.
+const MCP_SERVER_SECRET_ACCESS_WAKE_CONCURRENCY = 10
 
 const COMMUNICATION_CHANNEL_CACHE_RECOVERY_RETRY_MS = 5000
 // Retry-after-failure pacing for the three hardened inventory lanes
@@ -217,6 +244,69 @@ type HostSnapshot = {
 type HostInventoryRecoveryCause = 'cold-start' | 'watch-recovery'
 type HostWatchEventType = 'ADDED' | 'MODIFIED' | 'DELETED'
 type InitialConvergenceLane = 'McpServer' | 'NetworkPolicy'
+type VerdictReobservationTrigger =
+  | 'deployment-change'
+  | 'inventory-recovery'
+  | 'secret-access'
+  | 'periodic-reread'
+type NetworkPolicyConvergenceCause =
+  | 'mcp-recovery'
+  | 'context-recovery'
+  | 'periodic-resync'
+  | 'startup'
+  | 'retry'
+  | 'mcp-change'
+  | 'context-change'
+  | 'context-reconcile-failure'
+type CompletedInventoryRevision = { contextRevision: number; serverRevision: number }
+// A scoped McpServer pass retries only names left incomplete by a pass whose
+// effects all ran under this inventory revision, or names an out-of-pass
+// reconcile left incomplete while that same revision was already certified
+// (#1338). 'full' covers the fleet.
+type McpServerConvergenceRequest =
+  | 'full'
+  | (CompletedInventoryRevision & { names: ReadonlySet<string> })
+
+function widenMcpServerConvergence(
+  current: McpServerConvergenceRequest | undefined,
+  next: McpServerConvergenceRequest
+): McpServerConvergenceRequest {
+  if (current === undefined) return next
+  if (
+    current === 'full' ||
+    next === 'full' ||
+    current.contextRevision !== next.contextRevision ||
+    current.serverRevision !== next.serverRevision
+  ) {
+    return 'full'
+  }
+  return { ...next, names: new Set([...current.names, ...next.names]) }
+}
+
+type InitialConvergencePassResult =
+  | 'certified'
+  | 'aborted-authority'
+  | 'deferred-unsynced'
+  | 'aborted-bump'
+  | 'failed'
+
+function observeInitialNetworkPolicyPass(
+  startedAtMs: number,
+  result: InitialConvergencePassResult
+): void {
+  const seconds = Math.max(0, (Date.now() - startedAtMs) / 1000)
+  initialConvergencePassResultsTotal.inc({ lane: 'NetworkPolicy', result })
+  initialConvergencePassDurationSeconds.observe({ lane: 'NetworkPolicy', result }, seconds)
+}
+
+function isDesiredNetworkPolicyInventoryInterruption(error: unknown): boolean {
+  if (error instanceof AggregateError) {
+    return (
+      error.errors.length > 0 && error.errors.every(isDesiredNetworkPolicyInventoryInterruption)
+    )
+  }
+  return error instanceof Error && error.message === DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE
+}
 
 type NetworkPolicySafetyCertificate = {
   // VESTIGIAL — retained for record shape only, never read in any decision.
@@ -232,6 +322,32 @@ type NetworkPolicySafetyCertificate = {
 type ActiveInitialConvergenceRun = {
   trailingRequested: boolean
   promise: Promise<void>
+}
+
+/** The keyed effect a NetworkPolicy pass is waiting on: queued behind other work, or running. */
+type NetworkPolicyPassEffect = {
+  kind: 'context' | 'server'
+  // The Context id or McpServer name the effect is keyed on. Not called `key`:
+  // HostContextLogger redacts every field whose name contains "key".
+  name: string
+  state: 'queued' | 'running'
+  sinceMs: number
+}
+
+/**
+ * Where an active NetworkPolicy pass is. A pass is single-flight, so one that
+ * never settles blocks every later pass (#1338); this is what its overrun
+ * report names.
+ */
+type NetworkPolicyPassProgress = {
+  startedAtMs: number
+  phase: NetworkPolicyPassOverrunPhase
+  pendingEffect: NetworkPolicyPassEffect | null
+}
+
+export type McpServerWatcherDeps = {
+  /** Ends the process when a NetworkPolicy pass exceeds its hard limit. */
+  exitProcess?: (code: number) => void
 }
 
 type HostInventoryRecoveryRequest = {
@@ -329,7 +445,7 @@ async function listMcpServerSnapshot(): Promise<McpServerSnapshot> {
   }
 
   try {
-    console.log(`[K8s] Listing all McpServers in namespace ${config.namespace}`)
+    hccLogger.info(`[K8s] Listing all McpServers in namespace ${config.namespace}`)
 
     const response = await customObjectsApi.listNamespacedCustomObject({
       group: GROUP,
@@ -365,10 +481,10 @@ async function listMcpServerSnapshot(): Promise<McpServerSnapshot> {
       status: item.status,
     }))
 
-    console.log(`[K8s] Found ${servers.length} McpServer(s)`)
+    hccLogger.info(`[K8s] Found ${servers.length} McpServer(s)`)
     return { servers, resourceVersion: list.metadata?.resourceVersion }
   } catch (error) {
-    console.error('[K8s] Failed to list McpServers:', error)
+    hccLogger.error('[K8s] Failed to list McpServers:', { err: error })
     throw error
   }
 }
@@ -386,7 +502,7 @@ async function listContextSnapshot(): Promise<ContextSnapshot> {
   }
 
   try {
-    console.log(`[K8s] Listing all Contexts in namespace ${config.namespace}`)
+    hccLogger.info(`[K8s] Listing all Contexts in namespace ${config.namespace}`)
 
     const response = await customObjectsApi.listNamespacedCustomObject({
       group: GROUP,
@@ -416,10 +532,10 @@ async function listContextSnapshot(): Promise<ContextSnapshot> {
       spec: item.spec,
     }))
 
-    console.log(`[K8s] Found ${contexts.length} Context(s)`)
+    hccLogger.info(`[K8s] Found ${contexts.length} Context(s)`)
     return { contexts, resourceVersion: list.metadata?.resourceVersion }
   } catch (error) {
-    console.error('[K8s] Failed to list Contexts:', error)
+    hccLogger.error('[K8s] Failed to list Contexts:', { err: error })
     throw error
   }
 }
@@ -437,7 +553,7 @@ async function listHostSnapshot(): Promise<HostSnapshot> {
   }
 
   try {
-    console.log(`[K8s] Listing all Hosts in namespace ${config.hostNamespace}`)
+    hccLogger.info(`[K8s] Listing all Hosts in namespace ${config.hostNamespace}`)
 
     const response = await hostCustomObjectsApi.listNamespacedCustomObject({
       group: GROUP,
@@ -473,10 +589,10 @@ async function listHostSnapshot(): Promise<HostSnapshot> {
       status: item.status,
     }))
 
-    console.log(`[K8s] Found ${hosts.length} Host(s)`)
+    hccLogger.info(`[K8s] Found ${hosts.length} Host(s)`)
     return { hosts, resourceVersion: list.metadata?.resourceVersion }
   } catch (error) {
-    console.error('[K8s] Failed to list Hosts:', error)
+    hccLogger.error('[K8s] Failed to list Hosts:', { err: error })
     throw error
   }
 }
@@ -494,7 +610,7 @@ export async function listAllSharedFileSystems(): Promise<SharedFileSystemCRD[]>
     throw new Error('K8s client not initialized - are you in dev mode?')
   }
   try {
-    console.log(`[K8s] Listing all SharedFileSystems in namespace ${config.hostNamespace}`)
+    hccLogger.info(`[K8s] Listing all SharedFileSystems in namespace ${config.hostNamespace}`)
     // Deadline-bearing client, like listHostSnapshot: the cold-start Host fleet
     // pass waits on this inventory, so an apiserver that never answers would
     // otherwise strand the fleet behind an already-certified readiness — and
@@ -516,10 +632,10 @@ export async function listAllSharedFileSystems(): Promise<SharedFileSystemCRD[]>
       namespace: item.metadata.namespace || config.hostNamespace,
       spec: item.spec,
     }))
-    console.log(`[K8s] Found ${sfses.length} SharedFileSystem(s)`)
+    hccLogger.info(`[K8s] Found ${sfses.length} SharedFileSystem(s)`)
     return sfses
   } catch (error) {
-    console.error('[K8s] Failed to list SharedFileSystems:', error)
+    hccLogger.error('[K8s] Failed to list SharedFileSystems:', { err: error })
     throw error
   }
 }
@@ -554,7 +670,7 @@ export async function listAllGlobalFileSystems(): Promise<GlobalFileSystemCRD[]>
       status: item.status,
     }))
   } catch (error) {
-    console.error('[K8s] Failed to list GlobalFileSystems:', error)
+    hccLogger.error('[K8s] Failed to list GlobalFileSystems:', { err: error })
     throw error
   }
 }
@@ -562,7 +678,11 @@ export async function listAllGlobalFileSystems(): Promise<GlobalFileSystemCRD[]>
 /**
  * List all CommunicationChannel CRDs in the channels namespace.
  *
- * HCC reads only spec.hostRef to count CCs per Host (#281).
+ * HCC reads only `spec.hostRef` and `spec.credentialsSecretRef.name`: the first
+ * groups CommunicationChannels per Host (#281), the second decides the
+ * channel's SecretResolved condition and, only when it names the channel's own
+ * credentials Secret, adds that Secret to the per-Host reader's Role and
+ * credentials revision.
  * The per-Host channel-reader pod's own watch handles full CC config
  * (telegram[], email[], slack[]).
  */
@@ -581,7 +701,9 @@ async function listCommunicationChannelSnapshot(): Promise<CommunicationChannelS
     throw new Error('K8s client not initialized - are you in dev mode?')
   }
   try {
-    console.log(`[K8s] Listing all CommunicationChannels in namespace ${config.channelsNamespace}`)
+    hccLogger.info(
+      `[K8s] Listing all CommunicationChannels in namespace ${config.channelsNamespace}`
+    )
     const response = await customObjectsApi.listNamespacedCustomObject({
       group: GROUP,
       version: VERSION,
@@ -605,10 +727,10 @@ async function listCommunicationChannelSnapshot(): Promise<CommunicationChannelS
           : {}),
       },
     }))
-    console.log(`[K8s] Found ${ccs.length} CommunicationChannel(s)`)
+    hccLogger.info(`[K8s] Found ${ccs.length} CommunicationChannel(s)`)
     return { channels: ccs, resourceVersion: list.metadata?.resourceVersion }
   } catch (error) {
-    console.error('[K8s] Failed to list CommunicationChannels:', error)
+    hccLogger.error('[K8s] Failed to list CommunicationChannels:', { err: error })
     throw error
   }
 }
@@ -621,7 +743,7 @@ export async function listAllLlmHooks(): Promise<LlmHookCRD[]> {
     throw new Error('K8s client not initialized - are you in dev mode?')
   }
   try {
-    console.log(`[K8s] Listing all LlmHooks in namespace ${config.llmHooksNamespace}`)
+    hccLogger.info(`[K8s] Listing all LlmHooks in namespace ${config.llmHooksNamespace}`)
     const response = await customObjectsApi.listNamespacedCustomObject({
       group: GROUP,
       version: VERSION,
@@ -652,10 +774,10 @@ export async function listAllLlmHooks(): Promise<LlmHookCRD[]> {
       spec: item.spec,
       status: item.status,
     }))
-    console.log(`[K8s] Found ${hooks.length} LlmHook(s)`)
+    hccLogger.info(`[K8s] Found ${hooks.length} LlmHook(s)`)
     return hooks
   } catch (error) {
-    console.error('[K8s] Failed to list LlmHooks:', error)
+    hccLogger.error('[K8s] Failed to list LlmHooks:', { err: error })
     throw error
   }
 }
@@ -670,7 +792,7 @@ export async function getContext(contextId: string): Promise<ContextCRD | null> 
   }
 
   try {
-    console.log(`[K8s] Reading Context CRD: ${contextId}`)
+    hccLogger.info(`[K8s] Reading Context CRD: ${contextId}`)
 
     const response = await customObjectsApi.getNamespacedCustomObject({
       group: GROUP,
@@ -692,10 +814,10 @@ export async function getContext(contextId: string): Promise<ContextCRD | null> 
     }
   } catch (error) {
     if (getErrorCode(error) === 404) {
-      console.warn(`[K8s] Context CRD not found: ${contextId}`)
+      hccLogger.warn(`[K8s] Context CRD not found: ${contextId}`)
       return null
     }
-    console.error(`[K8s] Failed to read Context CRD:`, error)
+    hccLogger.error(`[K8s] Failed to read Context CRD:`, { err: error })
     throw error
   }
 }
@@ -735,6 +857,30 @@ export class McpServerWatcher implements McpServerProvider {
   // the startup role the (now removed) generation equalities used to play.
   private networkPolicyRevocationContextRevision = -1
   private networkPolicyRevocationServerRevision = -1
+  // Safety certification precedes additive policy work and runtime effects.
+  // Only successful, current completions discharge these separate obligations.
+  private completedNetworkPolicyRevision: CompletedInventoryRevision | null = null
+  private completedRuntimeRevision: CompletedInventoryRevision | null = null
+  private networkPolicyRepairPending = false
+  private runtimeRepairPending = false
+  private pendingMcpServerConvergence: McpServerConvergenceRequest | undefined
+  private mcpServerRetryRequest: McpServerConvergenceRequest | undefined
+  private runtimeInventoryGeneration: number | null = null
+  private readonly pendingNetworkPolicyCauses = new Set<NetworkPolicyConvergenceCause>()
+  private networkPolicyPassSequence = 0
+  private activeNetworkPolicyPass: {
+    passId: number
+    causes: NetworkPolicyConvergenceCause[]
+    trailing: boolean
+    contextRevision: number
+    serverRevision: number
+  } | null = null
+  private networkPolicyPassProgress: NetworkPolicyPassProgress | null = null
+  private networkPolicyPassWatchdog: {
+    overrun: ReturnType<typeof setInterval>
+    hardLimit: ReturnType<typeof setTimeout>
+  } | null = null
+  private readonly exitProcess: (code: number) => void
   private mcpServerCacheSynced = false
   private contextCacheSynced = false
   private mcpServerCacheRecoveryTimer: ReturnType<typeof setTimeout> | null = null
@@ -785,7 +931,9 @@ export class McpServerWatcher implements McpServerProvider {
   private initialHostFleetSfsInventory: Promise<boolean> | null = null
   // B2: tracks whether the CC snapshot is paired with a continuing watch.
   // Set to true only while a complete snapshot is paired with a live watch;
-  // used by HostReconciler to make fail-closed lifecycle decisions.
+  // HostReconciler reads it (isCommunicationChannelCacheSynced) for its reader
+  // snapshot, channel-ingress and stateless lifecycle checks; this class also
+  // reads it directly.
   private ccCacheSynced = false
   private ccWatchGeneration = 0
   private ccCacheRecoveryTimer: ReturnType<typeof setTimeout> | null = null
@@ -816,7 +964,7 @@ export class McpServerWatcher implements McpServerProvider {
     listServers: () => [...this.servers.values()],
     getCurrentServer: name => this.servers.get(name),
     inventoryAuthoritative: () => !this.stopped && this.mcpServerCacheSynced,
-    sameDesiredRevision: sameMcpServerDesiredRevision,
+    sameDesiredRevision: sameMcpServerPolicyRevision,
     enqueue: (server, work) => this.enqueueMcpServerReconciliation(server, work),
     mutate: (type, server, options) => this.performExternalEgressMutation(type, server, options),
     replay: (type, server, retry) =>
@@ -836,6 +984,22 @@ export class McpServerWatcher implements McpServerProvider {
   // member cannot block unrelated live events while same-resource updates
   // still retain last-writer ordering.
   private readonly mcpServerReconciliationQueues = new Map<string, KeyedReconciliationQueue>()
+  // #1338: `namespace/name` of Secrets that changed while the
+  // McpServer inventory was not authoritative. Bounded by the Secrets in the
+  // namespace and emptied at every authority gain (restartMcpServerWatch).
+  // Only MODIFIED and DELETED events land here; ADDED is not evidence.
+  private readonly unroutedSecretChanges = new Set<string>()
+  // `namespace/name` of Secrets first seen while the inventory was not
+  // authoritative, or whose queued ADDED job was dropped by an authority change
+  // while authority was still missing. A resume-mode informer emits ADDED once,
+  // so a dropped one never returns. ADDED is not change evidence, so this set
+  // stays apart from the one above: it replays after the recovery decision and
+  // cannot change it.
+  private readonly unroutedSecretAdditions = new Set<string>()
+  // McpServers whose re-observation found no inventory authority. Replayed at
+  // the next authority gain, so an event inside a recovery window is not left
+  // to wait for the next pass.
+  private readonly deferredVerdictReobservations = new Set<string>()
   private readonly contextReconciliationQueues = new Map<string, KeyedReconciliationQueue>()
   private readonly sharedFileSystemReconciliationQueues = new Map<
     string,
@@ -865,11 +1029,37 @@ export class McpServerWatcher implements McpServerProvider {
   // GlobalFileSystem stuck at Initializing converges to Ready (and seeds its
   // root directories) once the writer is up. Disabled when interval <= 0 (tests).
   private gfsResyncTimer: ReturnType<typeof setInterval> | null = null
+  // Periodic NetworkPolicy resync (#478): re-enters the coordinated
+  // single-flight pass. Disabled by default (interval <= 0); startup still
+  // runs one convergence. Never call netPolReconciler.fullReconcile from here.
+  private netPolResyncTimer: ReturnType<typeof setInterval> | null = null
+  // Periodic L0/L1 defaults-only tick (#488). Disabled by default
+  // (interval <= 0). Never shares the full-pass in-flight skip; write sets
+  // are disjoint from the typed sweep.
+  private netPolDefaultsResyncTimer: ReturnType<typeof setInterval> | null = null
+  private verdictReobservationTimer: ReturnType<typeof setInterval> | null = null
+  private secretAccessProbeRun: Promise<void> | null = null
+  // Serializes overlapping defaults-only ticks. Distinct from
+  // initialConvergenceRuns.get('NetworkPolicy').
+  private netPolDefaultsOnlyRun: Promise<void> | null = null
+  // Set by a timer tick so the next coordinated NetworkPolicy pass re-applies
+  // L0/L1 defaults (class D). Startup and event-driven entry leave this false
+  // — start() already ran ensureDefaultPolicies as a bootstrap barrier.
+  private netPolConvergenceEnsureDefaults = false
 
-  constructor() {
+  constructor(deps: McpServerWatcherDeps = {}) {
     if (!kc) {
       throw new Error('K8s client not initialized - are you in dev mode?')
     }
+    if (
+      !Number.isSafeInteger(config.netPolPassHardLimitMs) ||
+      config.netPolPassHardLimitMs <= NETPOL_PASS_OVERRUN_WARN_MS
+    ) {
+      throw new Error(
+        `NetworkPolicy pass hard limit must be an integer above ${NETPOL_PASS_OVERRUN_WARN_MS}ms, got ${config.netPolPassHardLimitMs}`
+      )
+    }
+    this.exitProcess = deps.exitProcess ?? (code => process.exit(code))
     this.watch = new k8s.Watch(kc)
     this.reconciler = new McpServerReconciler(kc)
     this.reconciler.setInventoryAuthority(() => ({
@@ -877,6 +1067,9 @@ export class McpServerWatcher implements McpServerProvider {
       generation: this.mcpWatchGeneration,
     }))
     this.reconciler.setResolveCurrentServer(name => this.servers.get(name))
+    this.reconciler.setIncompleteReconciliationListener(name =>
+      this.scheduleOutOfPassMcpServerRetry(name)
+    )
     const infrastructureTelemetryReporter = config.controlApiBaseUrl
       ? createInfrastructureTelemetryReporter(config.governedTracingEnabled, {
           baseUrl: config.controlApiBaseUrl,
@@ -892,6 +1085,13 @@ export class McpServerWatcher implements McpServerProvider {
     this.hostReconciler = new HostReconciler(kc, {
       infrastructureTelemetryReporter: this.infrastructureTelemetryReporter,
       administrativeOutcomeReporter: this.administrativeOutcomeReporter,
+      sessionCatalogRebuildObserver: config.controlApiBaseUrl
+        ? new SessionCatalogRebuildRegistrar({
+            controlApiBaseUrl: config.controlApiBaseUrl,
+            signToken: () => signInternalControlJwt(),
+            getCachedHost: name => this.hosts.get(name),
+          })
+        : undefined,
     })
     this.netPolReconciler = new NetworkPolicyReconciler(kc, this.servers)
     // LlmHook reconciler shares the live hook + host caches so it can recompute
@@ -916,12 +1116,22 @@ export class McpServerWatcher implements McpServerProvider {
     // Wire the cross-CRD lookup the HostReconciler needs to mount each
     // referenced SharedFileSystem RO into the per-Host mcp-host pod.
     this.hostReconciler.setResolveContextMounts(host => this.resolveContextMounts(host))
-    // #281: HostReconciler drives channel-reader Deployment replicas from
-    // the CC count below, populated by the CommunicationChannel watch
-    // (see startCommunicationChannelWatch).
+    // Wire the oauth-server probe the HostReconciler uses to gate the
+    // derive-only `oauth:user-token` runtime scope: true iff the Host's Context
+    // fronts an enabled `auth.type: oauth` mcp-server. Reuses the same
+    // Context-scoped allow-list projection as mcp-host discovery.
+    this.hostReconciler.setHostFrontsOAuthServer(host => this.hostFrontsOAuthServer(host))
+    // The CC count feeds HostReconciler's channel-ingress scope and stateless
+    // lifecycle checks. Reader replicas come from the per-pass reader snapshot
+    // (setFindCommunicationChannelsByHostRef below).
     this.hostReconciler.setCountCommunicationChannels(host => this.countCommunicationChannels(host))
-    // B2: Wire the CC cache-sync flag so HostReconciler can gate replica
-    // scale-down on whether the initial CC list has completed.
+    // B2: Wire the CC cache-sync flag. While it is false HostReconciler
+    // creates or updates no reader RBAC or Deployment, patches no revision and
+    // writes no SecretResolved condition (runtime teardown still deletes them;
+    // the egress NetworkPolicy is still reconciled, and the reader Service is
+    // reconciled on every pass that reaches the reader block, which a pass
+    // that did not apply the Host Deployment does not), and the channel-ingress
+    // and stateless lifecycle checks do not trust the CC count.
     this.hostReconciler.setIsCommunicationChannelCacheSynced(() =>
       this.isCommunicationChannelCacheSynced()
     )
@@ -978,12 +1188,11 @@ export class McpServerWatcher implements McpServerProvider {
       dependencies.push(...channels.map(channel => desiredRevision(channel)))
       return dependencies
     })
-    // Per-CC credentials Secret migration: HostReconciler computes the
-    // channel-reader credentials-revision annotation by hashing the Secret(s)
-    // referenced by all CCs of a host. Wire both finders so
-    // patchChannelReaderRevisionAnnotation (CC events) and
-    // reconcileChannelReaderRevision (Secret rotation events) can look up
-    // affected hosts from our in-process CC cache.
+    // Wire both CC finders from our in-process CC cache. The hostRef finder
+    // feeds HostReconciler's per-pass reader snapshot (reconcile and
+    // patchChannelReaderRevisionAnnotation); the Secret-name finder lets
+    // reconcileChannelReaderRevision (Secret rotation events) find the
+    // affected hosts.
     this.hostReconciler.setFindCommunicationChannelsByHostRef(host =>
       this.findCommunicationChannelsByHostRef(host)
     )
@@ -999,8 +1208,11 @@ export class McpServerWatcher implements McpServerProvider {
 
   /**
    * B2: Returns true while the CC cache is backed by a complete snapshot and
-   * its resourceVersion-continuing watch. HostReconciler gates scale-down and
-   * stateless eligibility on this flag.
+   * its resourceVersion-continuing watch. While it is false HostReconciler
+   * creates or updates no reader RBAC or Deployment, patches no revision and
+   * writes no SecretResolved condition (runtime teardown still deletes them),
+   * and the channel-ingress and stateless eligibility checks do not trust the
+   * CC count.
    */
   isCommunicationChannelCacheSynced(): boolean {
     return this.ccCacheSynced
@@ -1013,12 +1225,27 @@ export class McpServerWatcher implements McpServerProvider {
    * by preserving replicas and disabling stateless suspension until recovery.
    * SFS/GFS retain their established eventual-resync contract.
    */
+  getReadinessInventoryDetail(): ReadinessInventoryDetail {
+    return {
+      stopped: this.stopped,
+      mcpServerCacheSynced: this.mcpServerCacheSynced,
+      contextCacheSynced: this.contextCacheSynced,
+      hostCacheSynced: this.hostCacheSynced,
+      safetyInventoryCertified: this.netPolReconciler.hasCertifiedSafetyInventory(),
+      contextRevisionAligned:
+        this.networkPolicyRevocationContextRevision === this.contextDesiredRevision,
+      serverRevisionAligned:
+        this.networkPolicyRevocationServerRevision === this.mcpServerDesiredRevision,
+    }
+  }
+
   isReadinessInventoryAuthoritative(): boolean {
+    const detail = this.getReadinessInventoryDetail()
     return (
-      !this.stopped &&
-      this.mcpServerCacheSynced &&
-      this.contextCacheSynced &&
-      this.hostCacheSynced &&
+      !detail.stopped &&
+      detail.mcpServerCacheSynced &&
+      detail.contextCacheSynced &&
+      detail.hostCacheSynced &&
       // Certification is pinned to CONTENT identity (the desired-revision
       // counters), not CHANNEL identity (the watch-generation counters). A
       // "Premature close" reconnect re-LISTs the same inventory and bumps the
@@ -1031,9 +1258,9 @@ export class McpServerWatcher implements McpServerProvider {
       // forces re-certification. Losing a delete fence bumps no revision, so
       // hasCertifiedSafetyInventory() remains the fence for that one failure
       // mode that no equality below can see.
-      this.netPolReconciler.hasCertifiedSafetyInventory() &&
-      this.networkPolicyRevocationContextRevision === this.contextDesiredRevision &&
-      this.networkPolicyRevocationServerRevision === this.mcpServerDesiredRevision
+      detail.safetyInventoryCertified &&
+      detail.contextRevisionAligned &&
+      detail.serverRevisionAligned
     )
   }
 
@@ -1191,7 +1418,7 @@ export class McpServerWatcher implements McpServerProvider {
         watchGeneration
       )
       if (!authorized && !this.hasMcpServerInventoryAuthority(watchGeneration)) {
-        console.warn(
+        hccLogger.warn(
           `[K8s] McpServer inventory authority changed while deleting ${server.name}; ` +
             'full cleanup deferred until retry'
         )
@@ -1200,10 +1427,10 @@ export class McpServerWatcher implements McpServerProvider {
       }
       return authorized
     } catch (error) {
-      console.error(
+      hccLogger.error(
         `[K8s] Authoritative absence check failed for deleted McpServer ${server.name}; ` +
           'cleanup blocked until retry:',
-        error
+        { err: error }
       )
       this.scheduleExternalEgressRetry('DELETED', server)
       this.changeCallback?.()
@@ -1342,7 +1569,7 @@ export class McpServerWatcher implements McpServerProvider {
     if (snapshot.servers.length !== this.servers.size) return true
     for (const server of snapshot.servers) {
       const previous = this.servers.get(server.name)
-      if (previous === undefined || !sameMcpServerDesiredRevision(previous, server)) {
+      if (previous === undefined || !sameMcpServerPolicyRevision(previous, server)) {
         return true
       }
     }
@@ -1396,7 +1623,45 @@ export class McpServerWatcher implements McpServerProvider {
       throw new Error('McpServer snapshot could not be paired with an active watch')
     }
     this.mcpServerCacheSynced = true
+    this.routeUnroutedSecretChanges()
     return watchGeneration
+  }
+
+  /** Record Secret-change evidence for every cached McpServer that references the Secret. */
+  private recordSecretChangeEvidence(secretNamespace: string, secretName: string): void {
+    for (const server of this.servers.values()) {
+      if (server.namespace === secretNamespace && server.spec.envSecret?.name === secretName) {
+        this.reconciler.recordSecretChangeEvidence(server.name)
+      }
+    }
+  }
+
+  /**
+   * #1338: route the Secret changes deferred while the inventory
+   * was not authoritative against the inventory just installed. The recovery
+   * decision that follows sees the evidence and requests a full convergence.
+   */
+  private routeUnroutedSecretChanges(): void {
+    for (const entry of this.unroutedSecretChanges) {
+      const separator = entry.indexOf('/')
+      this.recordSecretChangeEvidence(entry.slice(0, separator), entry.slice(separator + 1))
+    }
+    this.unroutedSecretChanges.clear()
+  }
+
+  private replayDeferredSecretAdditions(): void {
+    const deferred = [...this.unroutedSecretAdditions]
+    this.unroutedSecretAdditions.clear()
+    for (const entry of deferred) {
+      const separator = entry.indexOf('/')
+      this.reconcileByEnvSecret(
+        entry.slice(separator + 1),
+        entry.slice(0, separator),
+        'ADDED'
+      ).catch(err => {
+        hccLogger.error('[K8s] reconcileByEnvSecret failed', { err })
+      })
+    }
   }
 
   private async restartContextWatch(snapshot: ContextSnapshot): Promise<number> {
@@ -1423,6 +1688,7 @@ export class McpServerWatcher implements McpServerProvider {
     if (this.mcpServerCacheRecoveryInFlight) return this.mcpServerCacheRecoveryInFlight
 
     const recovery = (async () => {
+      const before = this.currentDesiredInventoryRevision()
       try {
         const snapshot = await listMcpServerSnapshot()
         if (this.stopped) return false
@@ -1432,15 +1698,19 @@ export class McpServerWatcher implements McpServerProvider {
         this.mcpServerWatchRecoveryFailures = 0
         this.mcpServerWatchRecoveryRetryAfterMs = undefined
         this.changeCallback?.()
-        if (this.contextCacheSynced) {
-          void this.runInitialNetworkPolicyConvergence()
+        if (this.shouldRequestNetworkPolicyRecovery('McpServer', before)) {
+          void this.runInitialNetworkPolicyConvergence({ cause: 'mcp-recovery' })
         }
+        // After the decision above, so a replay cannot change it. Neither is
+        // awaited here: each job holds that server's queue key.
+        this.replayDeferredSecretAdditions()
+        this.replayDeferredVerdictReobservations()
         return true
       } catch (error) {
         this.mcpServerCacheSynced = false
         this.mcpServerWatchRecoveryFailures += 1
         this.mcpServerWatchRecoveryRetryAfterMs = getRetryAfterMs(error)
-        console.error('[K8s] McpServer cache recovery failed:', error)
+        hccLogger.error('[K8s] McpServer cache recovery failed:', { err: error })
         return false
       }
     })()
@@ -1459,6 +1729,7 @@ export class McpServerWatcher implements McpServerProvider {
     if (this.contextCacheRecoveryInFlight) return this.contextCacheRecoveryInFlight
 
     const recovery = (async () => {
+      const before = this.currentDesiredInventoryRevision()
       try {
         const snapshot = await listContextSnapshot()
         if (this.stopped) return false
@@ -1468,7 +1739,9 @@ export class McpServerWatcher implements McpServerProvider {
         this.contextWatchRecoveryFailures = 0
         this.contextWatchRecoveryRetryAfterMs = undefined
         this.hostFleetScheduler.bumpInputRevision()
-        void this.runInitialNetworkPolicyConvergence()
+        if (this.shouldRequestNetworkPolicyRecovery('Context', before)) {
+          void this.runInitialNetworkPolicyConvergence({ cause: 'context-recovery' })
+        }
         void this.runInitialSharedFileSystemConvergence()
         if (this.hostCacheSynced) {
           const pendingCcLifecycleGeneration =
@@ -1486,7 +1759,7 @@ export class McpServerWatcher implements McpServerProvider {
         this.contextCacheSynced = false
         this.contextWatchRecoveryFailures += 1
         this.contextWatchRecoveryRetryAfterMs = getRetryAfterMs(error)
-        console.error('[K8s] Context cache recovery failed:', error)
+        hccLogger.error('[K8s] Context cache recovery failed:', { err: error })
         return false
       }
     })()
@@ -1622,16 +1895,17 @@ export class McpServerWatcher implements McpServerProvider {
         }
         this.ccCacheSynced = true
         const lifecycleGeneration = this.beginCommunicationChannelLifecycleTransition()
-        console.log(
+        hccLogger.info(
           `[K8s] Recovered ${snapshot.channels.length} CommunicationChannel(s) into cache ` +
-            '(ccCacheSynced=true)'
+            '(ccCacheSynced=true)',
+          { ccLifecycleGeneration: lifecycleGeneration }
         )
         void this.requestHostFleetReconcile('CommunicationChannel recovery', lifecycleGeneration)
         return true
       } catch (error) {
-        console.error(
-          '[K8s] CommunicationChannel cache recovery failed; stateless lifecycle remains held active:',
-          error
+        hccLogger.error(
+          '[K8s] CommunicationChannel cache recovery failed; preserving durable Host lifecycle state:',
+          { err: error }
         )
         return false
       }
@@ -1867,7 +2141,7 @@ export class McpServerWatcher implements McpServerProvider {
       if (!this.stopped) {
         this.hostWatchRecoveryFailures += 1
         this.hostWatchRecoveryRetryAfterMs = getRetryAfterMs(error)
-        console.error('[K8s] Host watch recovery failed:', error)
+        hccLogger.error('[K8s] Host watch recovery failed:', { err: error })
         this.scheduleHostCacheRecovery(request)
       }
       throw error
@@ -1914,7 +2188,7 @@ export class McpServerWatcher implements McpServerProvider {
     try {
       await this.hostReconciler.reconcile(host, 'urgent')
     } catch (error) {
-      console.error(`[K8s] Urgent Host reconcile failed for "${name}":`, error)
+      hccLogger.error(`[K8s] Urgent Host reconcile failed for "${name}":`, { err: error })
     }
   }
 
@@ -1965,9 +2239,9 @@ export class McpServerWatcher implements McpServerProvider {
       hostDeleteCleanupTotal.inc({ outcome: 'completed' })
     } catch (error) {
       hostDeleteCleanupTotal.inc({ outcome: 'retried' })
-      console.error(
+      hccLogger.error(
         `[K8s] Recovered Host delete cleanup failed for "${name}"; the safety-net sweep will retry:`,
-        error
+        { err: error }
       )
     }
   }
@@ -2077,7 +2351,7 @@ export class McpServerWatcher implements McpServerProvider {
     const attempt = (this.hostWatchRetryAttempts.get(host.name) ?? 0) + 1
     const retryDelay = HOST_WATCH_RECONCILE_RETRY_DELAYS_MS[attempt - 1]
     if (retryDelay === undefined) {
-      console.error(
+      hccLogger.error(
         `[K8s] Host watch reconciliation retry exhausted for ${host.name} after ${HOST_WATCH_RECONCILE_RETRY_DELAYS_MS.length} attempts`
       )
       this.completeHostWatchEvent(host.name, eventRevision)
@@ -2085,7 +2359,7 @@ export class McpServerWatcher implements McpServerProvider {
     }
 
     this.hostWatchRetryAttempts.set(host.name, attempt)
-    console.warn(
+    hccLogger.warn(
       `[K8s] Scheduling Host watch reconciliation retry ${attempt}/${HOST_WATCH_RECONCILE_RETRY_DELAYS_MS.length} ` +
         `for ${host.name} in ${retryDelay}ms`
     )
@@ -2111,7 +2385,9 @@ export class McpServerWatcher implements McpServerProvider {
       await this.reconcileHostWatchEvent(type, host, eventRevision, 'retry')
       this.completeHostWatchEvent(host.name, eventRevision)
     } catch (error) {
-      console.error(`[K8s] Host watch reconciliation retry failed for ${host.name}:`, error)
+      hccLogger.error(`[K8s] Host watch reconciliation retry failed for ${host.name}:`, {
+        err: error,
+      })
       this.scheduleHostWatchReconcileRetry(type, host, eventRevision)
     }
   }
@@ -2146,7 +2422,7 @@ export class McpServerWatcher implements McpServerProvider {
       // Failures); only fullReconcile runs the authority-gated orphan cleanup.
       const hosts = [...this.hosts.values()]
       if (mode === 'full') {
-        console.log(`[K8s] Reconciling ${hosts.length} Host(s) after ${reason}`)
+        hccLogger.info(`[K8s] Reconciling ${hosts.length} Host(s) after ${reason}`)
         await this.hostReconciler.fullReconcile(hosts)
       } else {
         if (
@@ -2156,24 +2432,29 @@ export class McpServerWatcher implements McpServerProvider {
         ) {
           return
         }
-        console.log(`[K8s] Reconciling ${hosts.length} Host(s) for lifecycle after ${reason}`)
+        hccLogger.info(`[K8s] Reconciling ${hosts.length} Host(s) for lifecycle after ${reason}`)
         await this.hostReconciler.reconcileHosts(hosts)
       }
       if (!this.stopped) {
         if (ccLifecycleGeneration !== undefined) {
           this.markCommunicationChannelLifecycleApplied(ccLifecycleGeneration)
         }
-        console.log(`[K8s] Completed Host reconciliation after ${reason}`)
+        hccLogger.info(`[K8s] Completed Host reconciliation after ${reason}`, {
+          mode,
+          ccLifecycleGeneration,
+        })
       }
     } catch (error) {
       hostFleetRequestsTotal.inc({ result: 'failed' })
-      console.error(`[K8s] Host reconciliation after ${reason} failed:`, error)
+      hccLogger.error(`[K8s] Host reconciliation after ${reason} failed:`, { err: error })
       if (!this.stopped && ccLifecycleGeneration !== undefined) {
         if (error instanceof HostFleetReconcileError && error.hostFailures.length === 0) {
+          hostFleetLifecycleCatchTotal.inc({ decision: 'applied' })
           this.markCommunicationChannelLifecycleApplied(ccLifecycleGeneration)
         } else {
           // Retry Host convergence without coupling the lifecycle ladder to
           // orphan cleanup. A later periodic full pass retries cleanup work.
+          hostFleetLifecycleCatchTotal.inc({ decision: 'retry' })
           this.scheduleCommunicationChannelFleetRetry({
             ...request,
             mode: error instanceof HostFleetReconcileError ? 'lifecycle' : request.mode,
@@ -2219,14 +2500,15 @@ export class McpServerWatcher implements McpServerProvider {
   /**
    * Count CommunicationChannels whose spec.hostRef matches the given host name.
    *
-   * Wired into HostReconciler via setCountCommunicationChannels so
-   * buildChannelReaderDeployment can drive per-Host channel-reader Deployment
-   * replicas based on whether the Host has any active channels (#281).
+   * Wired into HostReconciler via setCountCommunicationChannels for the
+   * channel-ingress scope and the stateless lifecycle checks. Reader replicas
+   * come from HostReconciler's reader snapshot, not from this count.
    *
    * Returns 0 for unknown hosts — safe fallback when:
    *   - CC ADDED event arrives before its Host CRD is in HCC's cache (race;
    *     fullReconcile will catch up on next cycle).
-   *   - Host has genuinely no CCs (the intended scale-to-0 case).
+   *   - Host has genuinely no CCs (the count contributes no channel ingress
+   *     and does not block stateless lifecycle).
    */
   countCommunicationChannels(hostName: string): number {
     let n = 0
@@ -2297,7 +2579,9 @@ export class McpServerWatcher implements McpServerProvider {
       try {
         await this.sharedFileSystemReconciler.reconcile(sfs)
       } catch (err) {
-        console.error(`[K8s] SFS re-reconcile after Context change failed for "${name}":`, err)
+        hccLogger.error(`[K8s] SFS re-reconcile after Context change failed for "${name}":`, {
+          err,
+        })
       }
     }
   }
@@ -2323,7 +2607,7 @@ export class McpServerWatcher implements McpServerProvider {
       try {
         await this.hostReconciler.reconcile(host)
       } catch (err) {
-        console.error(`[K8s] Host re-reconcile failed for "${host.name}":`, err)
+        hccLogger.error(`[K8s] Host re-reconcile failed for "${host.name}":`, { err })
       }
     }
   }
@@ -2367,7 +2651,9 @@ export class McpServerWatcher implements McpServerProvider {
       await this.hostReconciler.reconcile(host)
       return true
     } catch (err) {
-      console.error(`[K8s] Host re-reconcile after CC change failed for "${host.name}":`, err)
+      hccLogger.error(`[K8s] Host re-reconcile after CC change failed for "${host.name}":`, {
+        err,
+      })
       return false
     }
   }
@@ -2379,6 +2665,33 @@ export class McpServerWatcher implements McpServerProvider {
    * no matching SharedFileSystem CRD are skipped (and logged) so the pod
    * can still come up while the operator catches up.
    */
+  /**
+   * True iff the Host's referenced Context fronts at least one ENABLED
+   * `auth.type: oauth` mcp-server. HostReconciler uses this to gate the
+   * derive-only `oauth:user-token` runtime scope. Reads the same
+   * Context-scoped allow-list projection (`getServerInfosByContext`, which
+   * already filters to enabled + allowed servers) that mcp-host discovery uses,
+   * so HCC does not need a second cross-CRD read path. HostReconciler wraps this
+   * call in a fail-closed guard, so a thrown read there yields no oauth scope.
+   *
+   * A retired McpServer watch keeps its last `servers` cache, so an answer read
+   * from it is only an observation while the same LIST -> WATCH generation stays
+   * authoritative across the whole read. Otherwise this throws: a server an
+   * admin disabled during the outage must not re-grant the scope from the stale
+   * cache, and HostReconciler treats the throw as an unobserved read.
+   */
+  private async hostFrontsOAuthServer(host: HostCRD): Promise<boolean> {
+    const watchGeneration = this.mcpWatchGeneration
+    if (!this.hasMcpServerInventoryAuthority(watchGeneration)) {
+      throw new Error('McpServer inventory is not authoritative; OAuth scope is unobserved')
+    }
+    const servers = await this.getServerInfosByContext(host.spec.contextRef)
+    if (!this.hasMcpServerInventoryAuthority(watchGeneration)) {
+      throw new Error('McpServer inventory lost authority during the OAuth scope read')
+    }
+    return servers.some(server => server.enabled && server.auth?.type === 'oauth')
+  }
+
   private async resolveContextMounts(host: HostCRD): Promise<ResolvedSfsMount[]> {
     const context = this.contexts.get(host.spec.contextRef)
     const refs = context?.spec.sharedFileSystems ?? []
@@ -2387,7 +2700,7 @@ export class McpServerWatcher implements McpServerProvider {
     for (const ref of refs) {
       const sfs = this.sharedFileSystems.get(ref.name)
       if (!sfs) {
-        console.warn(
+        hccLogger.warn(
           `[K8s] Context "${host.spec.contextRef}" references SharedFileSystem ` +
             `"${ref.name}" which is not yet known to HCC; skipping mount for now`
         )
@@ -2415,7 +2728,7 @@ export class McpServerWatcher implements McpServerProvider {
           name: sfs.name,
           namespace: sfs.namespace,
         }).phase
-        console.log(
+        hccLogger.info(
           `[K8s] SharedFileSystem "${ref.name}" PVC is not Bound yet (phase=${phase ?? 'unknown'}); ` +
             `deferring RO mount for Host "${host.name}" until the volume binds`
         )
@@ -2463,7 +2776,7 @@ export class McpServerWatcher implements McpServerProvider {
   async reconcileChannelReaderRevision(secretName: string, secretNamespace: string): Promise<void> {
     const convergenceReason = `CommunicationChannel Secret "${secretNamespace}/${secretName}" Host convergence`
     if (!this.ccCacheSynced) {
-      console.warn(
+      hccLogger.warn(
         `[K8s] Deferring ${convergenceReason}; CommunicationChannel cache is not authoritative`
       )
       return
@@ -2475,51 +2788,347 @@ export class McpServerWatcher implements McpServerProvider {
   }
 
   /**
+   * The mcp-server SecretInformer's consumer (#1338). It passes the event
+   * type through unchanged: that type decides whether the change is evidence.
+   */
+  readonly handleSecretEvent = (evt: SecretEvent): void => {
+    this.reconcileByEnvSecret(evt.name, evt.namespace, evt.type).catch(err => {
+      hccLogger.error('[K8s] reconcileByEnvSecret failed', { err })
+    })
+  }
+
+  /**
+   * The managed Deployment informer's consumer. Only an observation that can
+   * move a terminal verdict costs a reconcile.
+   */
+  readonly handleDeploymentObservation = (observation: DeploymentObservation): void => {
+    if (!this.reconciler.rolloutObservationRequiresReconcile(observation)) return
+    this.reobserveMcpServerVerdict(observation.name, 'deployment-change').catch(err => {
+      hccLogger.error('[K8s] McpServer verdict re-observation failed', {
+        name: observation.name,
+        trigger: 'deployment-change',
+        err,
+      })
+    })
+  }
+
+  /**
+   * Reconcile one server whose published verdict waits for an outside change.
+   * The job is runtime-only: a scoped lane request would certify the revision
+   * on a clean end, and the watch path adds egress, binding and Context work.
+   */
+  private async reobserveMcpServerVerdict(
+    name: string,
+    trigger: VerdictReobservationTrigger
+  ): Promise<void> {
+    const generation = this.mcpWatchGeneration
+    if (!this.hasMcpServerInventoryAuthority(generation)) {
+      this.deferredVerdictReobservations.add(name)
+      return
+    }
+    const server = this.servers.get(name)
+    if (!server) return
+    hccLogger.info('[K8s] Re-observing a terminal McpServer verdict', {
+      event: 'mcpserver-verdict-reobservation',
+      name,
+      trigger,
+    })
+    await this.enqueueMcpServerReconciliation(server, async () => {
+      if (!this.hasMcpServerInventoryAuthority(generation)) {
+        // Not awaited: this job holds the key. It defers if authority is still
+        // missing, and runs under the new generation if not.
+        void this.reobserveMcpServerVerdict(name, trigger).catch(err => {
+          hccLogger.error('[K8s] McpServer verdict re-observation failed', { name, trigger, err })
+        })
+        return
+      }
+      const current = this.servers.get(name)
+      // A spec superseded while this job waited has its own queued watch job,
+      // which runs external egress before the runtime.
+      if (!current || !sameMcpServerDesiredRevision(server, current)) return
+      // Each wake queues its own job, and the reconcile clears the verdict at
+      // its start. A job behind one that already reconciled finds the verdict
+      // gone: it was moved, or the reconcile left an obligation whose retry
+      // the lane owns.
+      const stillAwaiting =
+        this.reconciler.namesAwaitingExternalChange('RolloutIncomplete').includes(name) ||
+        this.reconciler.namesAwaitingExternalChange('SecretAccessDenied').includes(name)
+      if (!stillAwaiting) return
+      try {
+        await this.reconciler.reconcile(current, {
+          isCurrent: () => this.mcpServerWatchEffectIsCurrent(current, generation),
+        })
+      } catch (err) {
+        hccLogger.error('[K8s] McpServer verdict re-observation failed', { name, trigger, err })
+      }
+    })
+  }
+
+  /**
+   * One tick of the verdict re-observation timer: the Secret access probe, then
+   * the rollout re-read. The guard holds through the probe's fan-out and the
+   * re-read's GETs, so a tick is skipped while the previous one still runs.
+   */
+  private probeMcpServerSecretAccess(): void {
+    if (this.secretAccessProbeRun !== null) return
+    if (!this.hasMcpServerInventoryAuthority(this.mcpWatchGeneration)) return
+    const run = (async () => {
+      // The re-read runs whatever the probe returned or threw.
+      await this.runSecretAccessProbe().catch(err => {
+        hccLogger.error('[K8s] Secret access probe failed', { err })
+      })
+      await this.rereadTerminalRollouts()
+    })()
+      .catch(err => {
+        hccLogger.error('[K8s] Verdict re-observation tick failed', { err })
+      })
+      .finally(() => {
+        if (this.secretAccessProbeRun === run) this.secretAccessProbeRun = null
+      })
+    this.secretAccessProbeRun = run
+  }
+
+  /**
+   * Level-triggered wake for a terminal RolloutIncomplete: read each awaiting
+   * Deployment and feed the result to the decision the Deployment informer
+   * feeds, so a lost or missing informer event is corrected at the next tick.
+   * A rollout that is still stuck costs one GET.
+   */
+  private async rereadTerminalRollouts(): Promise<void> {
+    const names = this.reconciler.namesAwaitingExternalChange('RolloutIncomplete')
+    if (names.length === 0) return
+    const results = await mapSettledWithConcurrency(
+      names,
+      MCP_SERVER_SECRET_ACCESS_WAKE_CONCURRENCY,
+      async name => {
+        // Left the inventory since the names were taken: nothing to read.
+        const server = this.servers.get(name)
+        if (!server) return undefined
+        const observation = await this.reconciler.readRolloutObservation(name, server.namespace)
+        if (!observation) return 'failed'
+        if (!this.reconciler.rolloutObservationRequiresReconcile(observation)) return 'unchanged'
+        // Not awaited, as for an informer observation: the wake is queued work.
+        this.reobserveMcpServerVerdict(name, 'periodic-reread').catch(err => {
+          hccLogger.error('[K8s] McpServer verdict re-observation failed', {
+            name,
+            trigger: 'periodic-reread',
+            err,
+          })
+        })
+        return observation.deleted ? 'deleted' : 'moved'
+      }
+    )
+    const outcomes = results.map(result =>
+      result.status === 'fulfilled' ? result.value : 'failed'
+    )
+    for (const outcome of outcomes) if (outcome) countMcpServerRolloutReread(outcome)
+    const failed = outcomes.filter(outcome => outcome === 'failed').length
+    if (failed === 0) return
+    hccLogger.warn('[K8s] Terminal rollout re-read failed', {
+      event: 'mcpserver-rollout-reread-failed',
+      failed,
+      read: names.length,
+    })
+  }
+
+  private async runSecretAccessProbe(): Promise<void> {
+    const denied = this.reconciler.namesAwaitingExternalChange('SecretAccessDenied')
+    if (denied.length === 0) return
+    const outcome = await this.reconciler.probeSecretAccess(denied)
+    if (outcome !== 'allowed') return
+    const results = await mapSettledWithConcurrency(
+      this.reconciler.namesAwaitingExternalChange('SecretAccessDenied'),
+      MCP_SERVER_SECRET_ACCESS_WAKE_CONCURRENCY,
+      name => this.reobserveMcpServerVerdict(name, 'secret-access')
+    )
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        hccLogger.error('[K8s] McpServer verdict re-observation failed', {
+          trigger: 'secret-access',
+          err: result.reason,
+        })
+      }
+    }
+  }
+
+  private replayDeferredVerdictReobservations(): void {
+    if (this.deferredVerdictReobservations.size === 0) return
+    const deferred = [...this.deferredVerdictReobservations]
+    this.deferredVerdictReobservations.clear()
+    const awaiting = new Set([
+      ...this.reconciler.namesAwaitingExternalChange('RolloutIncomplete'),
+      ...this.reconciler.namesAwaitingExternalChange('SecretAccessDenied'),
+    ])
+    for (const name of deferred) {
+      if (!awaiting.has(name)) continue
+      this.reobserveMcpServerVerdict(name, 'inventory-recovery').catch(err => {
+        hccLogger.error('[K8s] McpServer verdict re-observation failed', {
+          name,
+          trigger: 'inventory-recovery',
+          err,
+        })
+      })
+    }
+  }
+
+  /**
    * Trigger a reconcile for any cached McpServer whose `envSecret.name`
    * matches the given Secret. Used by SecretInformer to react to Secret
    * lifecycle changes (create/update/delete) without waiting for a CRD
    * event.
+   *
+   * `eventType` decides whether the change is Secret-change evidence:
+   * MODIFIED and DELETED are, ADDED is not (#1338). The evidence is
+   * reconciler state, recorded after the authority check. While the McpServer
+   * inventory is not authoritative, a MODIFIED or DELETED is held unrouted and
+   * routed at the next authority gain, whose recovery decision then requests a
+   * full convergence; an ADDED is held apart and replayed after that recovery
+   * decision, so it cannot change it. A queued job that an authority change
+   * drops dispatches an ADDED again (`redispatchSecretAddition`): for its own
+   * server only while the inventory is authoritative, otherwise held for the
+   * Secret and replayed, after the recovery decision, to every server that
+   * references it.
    */
-  async reconcileByEnvSecret(secretName: string, secretNamespace: string): Promise<void> {
+  async reconcileByEnvSecret(
+    secretName: string,
+    secretNamespace: string,
+    eventType: SecretEventType
+  ): Promise<void> {
     const inventoryGeneration = this.mcpWatchGeneration
-    if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) return
+    if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) {
+      this.deferSecretEvent(secretName, secretNamespace, eventType)
+      return
+    }
+    if (eventType !== 'ADDED') this.recordSecretChangeEvidence(secretNamespace, secretName)
     const selected = [...this.servers.values()].filter(
       server => server.namespace === secretNamespace && server.spec.envSecret?.name === secretName
     )
     await Promise.all(
       selected.map(server =>
-        this.enqueueMcpServerReconciliation(server, async () => {
-          if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) return
-          const current = this.servers.get(server.name)
-          if (
-            !current ||
-            current.namespace !== secretNamespace ||
-            current.spec.envSecret?.name !== secretName
-          ) {
-            return
-          }
-          try {
-            console.log(
-              `[K8s] Re-reconciling McpServer "${current.name}" after Secret "${secretName}" change`
-            )
-            await this.reconciler.reconcile(current, {
-              isCurrent: () => {
-                if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) return false
-                const latest = this.servers.get(current.name)
-                return (
-                  latest !== undefined &&
-                  latest.namespace === secretNamespace &&
-                  latest.spec.envSecret?.name === secretName &&
-                  sameMcpServerDesiredRevision(current, latest)
-                )
-              },
-            })
-          } catch (err) {
-            console.error(`[K8s] Secret-triggered reconcile failed for "${current.name}":`, err)
-          }
-        })
+        this.enqueueSecretTriggeredReconcile(
+          server,
+          secretName,
+          secretNamespace,
+          eventType,
+          inventoryGeneration
+        )
       )
     )
+  }
+
+  /** Hold a Secret event that arrived while the McpServer inventory is not authoritative. */
+  private deferSecretEvent(
+    secretName: string,
+    secretNamespace: string,
+    eventType: SecretEventType
+  ): void {
+    const deferred =
+      eventType === 'ADDED' ? this.unroutedSecretAdditions : this.unroutedSecretChanges
+    deferred.add(`${secretNamespace}/${secretName}`)
+    // It cannot filter while the inventory is not authoritative, so it would
+    // log every Secret name in the namespace. Only the count is logged.
+    hccLogger.warn('[K8s] Secret change deferred until the McpServer inventory is authoritative', {
+      event: 'secret-change-deferred',
+      eventType,
+      deferredChanges: this.unroutedSecretChanges.size + this.unroutedSecretAdditions.size,
+    })
+  }
+
+  /**
+   * Dispatch a dropped ADDED again for the one server whose job dropped it.
+   * Every other server the event selected has its own queued job, which
+   * re-dispatches itself if it is dropped too. The job re-checks that the
+   * server still references the Secret. While the inventory is not
+   * authoritative the ADDED is held for the Secret instead, and its replay
+   * after the recovery decision selects every server that references it.
+   */
+  private async redispatchSecretAddition(
+    serverName: string,
+    secretName: string,
+    secretNamespace: string
+  ): Promise<void> {
+    const inventoryGeneration = this.mcpWatchGeneration
+    if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) {
+      this.deferSecretEvent(secretName, secretNamespace, 'ADDED')
+      return
+    }
+    const server = this.servers.get(serverName)
+    if (!server) return
+    await this.enqueueSecretTriggeredReconcile(
+      server,
+      secretName,
+      secretNamespace,
+      'ADDED',
+      inventoryGeneration
+    )
+  }
+
+  /** Queue the Secret-triggered reconcile of one server under one inventory generation. */
+  private enqueueSecretTriggeredReconcile(
+    server: McpServerCRD,
+    secretName: string,
+    secretNamespace: string,
+    eventType: SecretEventType,
+    inventoryGeneration: number
+  ): Promise<void> {
+    return this.enqueueMcpServerReconciliation(server, async () => {
+      if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) {
+        // A MODIFIED or DELETED recorded its evidence at the event; the
+        // recovery that restores authority sees it and requests a full
+        // convergence. An ADDED recorded nothing and is dispatched again: for
+        // this server only once authority holds, or held for the Secret and
+        // replayed to every server that references it while it does not.
+        hccLogger.warn(
+          '[K8s] Secret-triggered reconcile dropped: McpServer inventory authority changed',
+          { event: 'secret-reconcile-dropped', serverName: server.name, eventType }
+        )
+        // No evidence stands behind an ADDED. Not awaited: this job holds
+        // the key. It defers if authority is still missing, and runs under
+        // the new generation if not.
+        if (eventType === 'ADDED') {
+          void this.redispatchSecretAddition(server.name, secretName, secretNamespace).catch(
+            err => {
+              hccLogger.error('[K8s] Secret ADDED re-dispatch failed', {
+                serverName: server.name,
+                err,
+              })
+            }
+          )
+        }
+        return
+      }
+      const current = this.servers.get(server.name)
+      if (
+        !current ||
+        current.namespace !== secretNamespace ||
+        current.spec.envSecret?.name !== secretName
+      ) {
+        return
+      }
+      try {
+        hccLogger.info(
+          `[K8s] Re-reconciling McpServer ${current.name} after Secret ${secretName} ${eventType}`,
+          { serverName: current.name }
+        )
+        await this.reconciler.reconcile(current, {
+          isCurrent: () => {
+            if (!this.hasMcpServerInventoryAuthority(inventoryGeneration)) return false
+            const latest = this.servers.get(current.name)
+            return (
+              latest !== undefined &&
+              latest.namespace === secretNamespace &&
+              latest.spec.envSecret?.name === secretName &&
+              sameMcpServerDesiredRevision(current, latest)
+            )
+          },
+        })
+      } catch (err) {
+        hccLogger.error('[K8s] Secret-triggered reconcile failed', {
+          serverName: current.name,
+          err,
+        })
+      }
+    })
   }
 
   /**
@@ -2534,7 +3143,7 @@ export class McpServerWatcher implements McpServerProvider {
     for (const hook of this.llmHooks.values()) {
       if (hook.spec.target?.image?.envSecret !== secretName) continue
       try {
-        console.log(
+        hccLogger.info(
           `[K8s] Re-reconciling LlmHook "${hook.name}" after Secret "${secretName}" change`
         )
         // Pod key is unchanged by a contents-only rotation, so pass it as the
@@ -2542,7 +3151,9 @@ export class McpServerWatcher implements McpServerProvider {
         // credentials-revision and rolls the shared pod.
         await this.llmHookReconciler.reconcile(hook, computePodKey(hook))
       } catch (err) {
-        console.error(`[K8s] Secret-triggered LlmHook reconcile failed for "${hook.name}":`, err)
+        hccLogger.error(`[K8s] Secret-triggered LlmHook reconcile failed for "${hook.name}":`, {
+          err,
+        })
       }
     }
   }
@@ -2568,9 +3179,13 @@ export class McpServerWatcher implements McpServerProvider {
     return {
       name: server.name,
       description: server.spec.description,
-      contextRef: server.spec.contextRef,
       transport,
       auth: server.spec.auth,
+      // Discovery metadata only: the OAuth block is projected verbatim, but
+      // mcp-host does NOT read it — per-connection partition dispatch is driven
+      // by `authKind` (derived separately from the AuthorityMcpServer store),
+      // so this field currently has no consumer. Token is NEVER mounted (O4).
+      oauth: server.spec.oauth,
       enabled: server.spec.enabled !== false,
       status: this.reconciler.getStatus(server),
     }
@@ -2591,12 +3206,12 @@ export class McpServerWatcher implements McpServerProvider {
     const context = await getContext(contextRef)
 
     if (!context) {
-      console.warn(`[Provider] Context "${contextRef}" not found — returning no servers`)
+      hccLogger.warn(`[Provider] Context "${contextRef}" not found — returning no servers`)
       return []
     }
 
     const allowedNames = new Set(context.spec.mcpServers)
-    console.log(
+    hccLogger.info(
       `[Provider] Context "${contextRef}" allows servers: [${context.spec.mcpServers.join(', ')}]`
     )
 
@@ -2635,9 +3250,9 @@ export class McpServerWatcher implements McpServerProvider {
       await this.restartMcpServerWatch(initialServerSnapshot)
     } catch (error) {
       this.mcpServerCacheSynced = false
-      console.error(
+      hccLogger.error(
         '[K8s] Initial McpServer inventory is unavailable; HCC remains unready while in-process recovery continues:',
-        error
+        { err: error }
       )
     }
     if (!this.mcpServerCacheSynced) {
@@ -2649,9 +3264,9 @@ export class McpServerWatcher implements McpServerProvider {
       await this.restartContextWatch(initialContextSnapshot)
     } catch (error) {
       this.contextCacheSynced = false
-      console.error(
+      hccLogger.error(
         '[K8s] Initial Context inventory is unavailable; HCC remains unready while in-process recovery continues:',
-        error
+        { err: error }
       )
     }
     if (!this.contextCacheSynced) {
@@ -2675,10 +3290,10 @@ export class McpServerWatcher implements McpServerProvider {
       initialCCSnapshot = await listCommunicationChannelSnapshot()
       this.installCommunicationChannelSnapshot(initialCCSnapshot)
     } catch (error) {
-      console.error(
+      hccLogger.error(
         '[K8s] CommunicationChannel initial load failed; ccCacheSynced remains false ' +
-          '(B2 preserves channel-reader replicas and holds stateless lifecycle active):',
-        error
+          '(B2 preserves channel-reader replicas, preserving durable Host lifecycle state):',
+        { err: error }
       )
     }
     try {
@@ -2691,28 +3306,28 @@ export class McpServerWatcher implements McpServerProvider {
         this.ccWatchRequest !== null
       ) {
         this.ccCacheSynced = true
-        console.log(
+        hccLogger.info(
           `[K8s] Loaded ${initialCCSnapshot.channels.length} CommunicationChannel(s) into cache ` +
             '(ccCacheSynced=true)'
         )
       } else if (initialCCSnapshot) {
-        console.error(
+        hccLogger.error(
           '[K8s] CommunicationChannel snapshot could not be paired with an active watch; ' +
             'ccCacheSynced remains false'
         )
       }
     } catch (error) {
       this.ccCacheSynced = false
-      console.error(
+      hccLogger.error(
         '[K8s] CommunicationChannel watch failed to start; ccCacheSynced remains false:',
-        error
+        { err: error }
       )
     }
     if (!this.ccCacheSynced) {
       this.scheduleCommunicationChannelCacheRecovery()
     }
 
-    console.log(
+    hccLogger.info(
       `[K8s] Starting initial Host background convergence... (ccCacheSynced=${this.ccCacheSynced})`
     )
     const initialLifecycleGeneration =
@@ -2731,9 +3346,9 @@ export class McpServerWatcher implements McpServerProvider {
       // Continue startup with hostCacheSynced=false: the HTTP server stays live,
       // dynamic readiness remains 503, and recovery promotes readiness only
       // after a fresh LIST is paired with its continuing WATCH.
-      console.warn(
+      hccLogger.warn(
         '[K8s] Initial Host inventory is unavailable; HCC remains unready while in-process recovery continues:',
-        error
+        { err: error }
       )
     }
 
@@ -2748,13 +3363,12 @@ export class McpServerWatcher implements McpServerProvider {
       for (const hook of initialHooks) {
         this.llmHooks.set(hook.name, hook)
       }
-      console.log('[K8s] Running initial LlmHook reconciliation...')
+      hccLogger.info('[K8s] Running initial LlmHook reconciliation...')
       await this.llmHookReconciler.fullReconcile(initialHooks)
     } catch (error) {
-      console.error(
-        '[K8s] Skipping initial LlmHook reconciliation because discovery failed:',
-        error
-      )
+      hccLogger.error('[K8s] Skipping initial LlmHook reconciliation because discovery failed:', {
+        err: error,
+      })
     }
     await this.startLlmHookWatch()
 
@@ -2763,9 +3377,9 @@ export class McpServerWatcher implements McpServerProvider {
       this.resyncTimer = setInterval(() => {
         void this.runHostResync()
       }, resyncSec * 1000)
-      console.log(`[K8s] Host periodic resync enabled (every ${resyncSec}s)`)
+      hccLogger.info(`[K8s] Host periodic resync enabled (every ${resyncSec}s)`)
     } else {
-      console.warn(
+      hccLogger.warn(
         '[K8s] Host periodic resync disabled; runtime-auth degraded mcp-host pods will not self-heal through controller-driven rollout unless another Host event triggers reconciliation.'
       )
     }
@@ -2775,9 +3389,9 @@ export class McpServerWatcher implements McpServerProvider {
       this.sfsResyncTimer = setInterval(() => {
         void this.runSfsResync()
       }, sfsResyncSec * 1000)
-      console.log(`[K8s] SharedFileSystem periodic resync enabled (every ${sfsResyncSec}s)`)
+      hccLogger.info(`[K8s] SharedFileSystem periodic resync enabled (every ${sfsResyncSec}s)`)
     } else {
-      console.warn(
+      hccLogger.warn(
         '[K8s] SharedFileSystem periodic resync disabled; a SharedFileSystem stuck in Initializing/Degraded will not auto-recover to Ready until another SFS event triggers reconciliation (#592).'
       )
     }
@@ -2787,9 +3401,9 @@ export class McpServerWatcher implements McpServerProvider {
       this.llmHookResyncTimer = setInterval(() => {
         void this.runLlmHookResync()
       }, llmHookResyncSec * 1000)
-      console.log(`[K8s] LlmHook periodic resync enabled (every ${llmHookResyncSec}s)`)
+      hccLogger.info(`[K8s] LlmHook periodic resync enabled (every ${llmHookResyncSec}s)`)
     } else {
-      console.warn(
+      hccLogger.warn(
         '[K8s] LlmHook periodic resync disabled; label-orphaned hook workloads will not be swept until another LlmHook event triggers reconciliation.'
       )
     }
@@ -2799,10 +3413,54 @@ export class McpServerWatcher implements McpServerProvider {
       this.gfsResyncTimer = setInterval(() => {
         void this.runGfsResync()
       }, gfsResyncSec * 1000)
-      console.log(`[K8s] GlobalFileSystem periodic resync enabled (every ${gfsResyncSec}s)`)
+      hccLogger.info(`[K8s] GlobalFileSystem periodic resync enabled (every ${gfsResyncSec}s)`)
     } else {
-      console.warn(
+      hccLogger.warn(
         '[K8s] GlobalFileSystem periodic resync disabled; a GlobalFileSystem stuck in Initializing will not auto-recover to Ready (nor seed its root directories) until another gfs event triggers reconciliation.'
+      )
+    }
+
+    // Interval > 0 is an ops enable, not a merge default. Issue #478: with
+    // this skip-if-in-flight guard the chosen enable is 1500s. Without it the
+    // floor would be 3600s. 300s is not a valid enable while passes last
+    // minutes (treadmill ⇔ pass duration ≥ period). Event-driven coalescing
+    // is unchanged; only this timer trigger is filtered.
+    const netPolResyncSec = config.netPolResyncIntervalSec
+    if (netPolResyncSec > 0) {
+      this.netPolResyncTimer = setInterval(() => {
+        if (this.initialConvergenceRuns.has('NetworkPolicy')) {
+          netPolResyncTicksSkippedTotal.inc({ reason: 'pass-in-flight' })
+          return
+        }
+        void this.runInitialNetworkPolicyConvergence({
+          ensureDefaults: true,
+          cause: 'periodic-resync',
+        })
+      }, netPolResyncSec * 1000)
+      hccLogger.info('[K8s] NetworkPolicy periodic resync enabled', {
+        intervalSeconds: netPolResyncSec,
+      })
+    } else {
+      hccLogger.warn(
+        '[K8s] NetworkPolicy periodic resync disabled; dropped watch events will not self-heal stale NetworkPolicy allows through controller-driven convergence until another Context or McpServer event triggers reconciliation.'
+      )
+    }
+
+    this.verdictReobservationTimer = setInterval(
+      () => this.probeMcpServerSecretAccess(),
+      MCPSERVER_VERDICT_REOBSERVATION_INTERVAL_MS
+    )
+
+    // Class-D cheap path (#488). Interval > 0 is an ops enable, not a merge
+    // default. This timer never consults initialConvergenceRuns and never
+    // calls runInitialNetworkPolicyConvergence / fullReconcile.
+    const netPolDefaultsResyncSec = config.netPolDefaultsResyncIntervalSec
+    if (netPolDefaultsResyncSec > 0) {
+      this.netPolDefaultsResyncTimer = setInterval(() => {
+        void this.runNetworkPolicyDefaultsOnly()
+      }, netPolDefaultsResyncSec * 1000)
+      hccLogger.info(
+        `[K8s] NetworkPolicy defaults-only resync enabled (every ${netPolDefaultsResyncSec}s)`
       )
     }
 
@@ -2824,7 +3482,7 @@ export class McpServerWatcher implements McpServerProvider {
     // its certification callback, before additive policy convergence completes.
     // This prevents the startup egress refresh from racing or undoing the safety
     // pass while keeping readiness independent from both additive fleets.
-    void this.runInitialNetworkPolicyConvergence()
+    void this.runInitialNetworkPolicyConvergence({ cause: 'startup' })
     void initialSharedFileSystemInventory.then(inventoryComplete => {
       if (inventoryComplete && !this.stopped) {
         void this.runInitialSharedFileSystemConvergence()
@@ -2840,9 +3498,9 @@ export class McpServerWatcher implements McpServerProvider {
       inventoryComplete = true
       for (const sfs of initialSfses) this.sharedFileSystems.set(sfs.name, sfs)
     } catch (error) {
-      console.error(
+      hccLogger.error(
         '[K8s] Skipping initial SharedFileSystem background convergence because discovery failed:',
-        error
+        { err: error }
       )
     }
     // The cold-start Host fleet pass gates on this promise, so it must settle on
@@ -2852,7 +3510,7 @@ export class McpServerWatcher implements McpServerProvider {
     // re-strand the fleet behind an already-certified readiness, which is the
     // exact failure bounding the LIST was meant to close.
     void this.startSharedFileSystemWatch().catch(error => {
-      console.error('[K8s] SharedFileSystem background watch failed to start:', error)
+      hccLogger.error('[K8s] SharedFileSystem background watch failed to start:', { err: error })
       this.scheduleSharedFileSystemWatchRestart(5000)
     })
     if (inventoryComplete && !this.stopped) {
@@ -2868,15 +3526,15 @@ export class McpServerWatcher implements McpServerProvider {
       inventoryComplete = true
       for (const gfs of initialGfses) this.globalFileSystems.set(gfs.name, gfs)
     } catch (error) {
-      console.error(
+      hccLogger.error(
         '[K8s] Skipping initial GlobalFileSystem background convergence because discovery failed:',
-        error
+        { err: error }
       )
     }
     try {
       await this.startGlobalFileSystemWatch()
     } catch (error) {
-      console.error('[K8s] GlobalFileSystem background watch failed to start:', error)
+      hccLogger.error('[K8s] GlobalFileSystem background watch failed to start:', { err: error })
       this.scheduleGlobalFileSystemWatchRestart(5000)
     }
     if (inventoryComplete && !this.stopped) {
@@ -2884,7 +3542,68 @@ export class McpServerWatcher implements McpServerProvider {
     }
   }
 
-  private runInitialMcpServerConvergence(): Promise<void> {
+  private currentDesiredInventoryRevision(): CompletedInventoryRevision {
+    return {
+      contextRevision: this.contextDesiredRevision,
+      serverRevision: this.mcpServerDesiredRevision,
+    }
+  }
+
+  private matchesCurrentInventory(revision: CompletedInventoryRevision | null): boolean {
+    return (
+      revision !== null &&
+      revision.contextRevision === this.contextDesiredRevision &&
+      revision.serverRevision === this.mcpServerDesiredRevision
+    )
+  }
+
+  private shouldRequestNetworkPolicyRecovery(
+    kind: 'McpServer' | 'Context',
+    before: CompletedInventoryRevision
+  ): boolean {
+    let reason:
+      | 'identical-complete'
+      | 'relevant-change'
+      | 'no-authority'
+      | 'work-pending'
+      | 'resync-disabled'
+    const deferred = kind === 'McpServer' && !this.contextCacheSynced
+    if (deferred) reason = 'no-authority'
+    else if (!this.matchesCurrentInventory(before)) reason = 'relevant-change'
+    else if (this.netPolResyncTimer === null) reason = 'resync-disabled'
+    else if (this.currentNetworkPolicySafetyCertificate() === null) reason = 'no-authority'
+    else if (
+      !this.matchesCurrentInventory(this.completedNetworkPolicyRevision) ||
+      !this.matchesCurrentInventory(this.completedRuntimeRevision) ||
+      this.networkPolicyRepairPending ||
+      this.runtimeRepairPending ||
+      this.reconciler.hasPendingReconciliation() ||
+      this.reconciler.hasSecretChangeEvidence() ||
+      (this.runtimeInventoryGeneration !== null &&
+        this.runtimeInventoryGeneration !== this.mcpWatchGeneration) ||
+      this.initialConvergenceRetryTimers.has('NetworkPolicy') ||
+      this.initialConvergenceRetryTimers.has('McpServer')
+    ) {
+      reason = 'work-pending'
+    } else reason = 'identical-complete'
+    const request = !deferred && reason !== 'identical-complete'
+    hccLogger.info('[K8s] NetworkPolicy recovery decision', {
+      event: 'networkpolicy-recovery-decision',
+      kind,
+      decision: deferred ? 'defer' : request ? 'request' : 'skip',
+      reason,
+      ...this.currentDesiredInventoryRevision(),
+    })
+    return request
+  }
+
+  private runInitialMcpServerConvergence(
+    request: McpServerConvergenceRequest = 'full'
+  ): Promise<void> {
+    this.pendingMcpServerConvergence = widenMcpServerConvergence(
+      this.pendingMcpServerConvergence,
+      request
+    )
     return this.runInitialConvergence('McpServer')
   }
 
@@ -2940,46 +3659,152 @@ export class McpServerWatcher implements McpServerProvider {
   }
 
   private async runInitialMcpServerConvergenceCore(): Promise<void> {
+    const request = this.pendingMcpServerConvergence ?? 'full'
+    this.pendingMcpServerConvergence = undefined
     const safetyCertificate = this.currentNetworkPolicySafetyCertificate()
+    // A retired run may settle normally without invoking work. Keep its repair
+    // obligation until an authoritative pass actually completes every effect.
+    this.runtimeRepairPending = true
     if (safetyCertificate === null) return
+    let effectsComplete = true
+    // A scoped retry completes only the pass it came from. Once the inventory
+    // has moved, the rest of the fleet may need work too, so run a full pass.
+    const scope =
+      request !== 'full' && this.matchesCurrentInventory(request) ? request.names : undefined
     const inventoryGeneration = this.mcpWatchGeneration
+    this.runtimeInventoryGeneration = inventoryGeneration
     const inventoryAuthoritative = () =>
       this.hasMcpServerInventoryAuthority(inventoryGeneration) &&
       this.isNetworkPolicySafetyCertificateCurrent(safetyCertificate)
     try {
       const initialServers = [...this.servers.values()]
       const initialExternalEgressGates = this.externalEgressCoordinator.prepareStartupGates(
-        initialServers,
+        scope ? initialServers.filter(server => scope.has(server.name)) : initialServers,
         inventoryAuthoritative
       )
       if (this.stopped) return
-      console.log('[K8s] Running initial McpServer background reconciliation...')
+      if (scope) {
+        hccLogger.info('[K8s] Running scoped McpServer background reconciliation retry...', {
+          servers: [...scope].sort(),
+        })
+      } else {
+        hccLogger.info('[K8s] Running initial McpServer background reconciliation...')
+      }
       await this.reconciler.fullReconcile(initialServers, {
+        scope,
         runEffect: async (serverName, work) => {
           const selected = this.servers.get(serverName)
           const laneOwner = selected ?? {
             name: serverName,
             namespace: config.namespace,
           }
-          if (!(await initialExternalEgressGates.waitFor(laneOwner))) return
-          if (!inventoryAuthoritative()) return
+          if (!(await initialExternalEgressGates.waitFor(laneOwner))) {
+            effectsComplete = false
+            return
+          }
+          if (!inventoryAuthoritative()) {
+            effectsComplete = false
+            return
+          }
           await this.enqueueMcpServerReconciliation(laneOwner, async () => {
-            if (!inventoryAuthoritative()) return
+            if (!inventoryAuthoritative()) {
+              effectsComplete = false
+              return
+            }
             await work()
           })
         },
       })
-      if (!inventoryAuthoritative()) return
+      if (!effectsComplete || !inventoryAuthoritative()) {
+        this.scheduleInitialConvergenceRetry('McpServer')
+        return
+      }
+      if (this.reconciler.hasIncompleteReconciliation()) {
+        // Every offered effect ran under this certificate, so only individual
+        // servers are unfinished: for example a remote spec HCC refuses to render,
+        // or a Kubernetes answer that is not transient. Retry just those names: one
+        // persistently failing server must not re-reconcile the whole fleet at the
+        // retry cap.
+        this.scheduleInitialConvergenceRetry('McpServer', {
+          contextRevision: safetyCertificate.contextRevision,
+          serverRevision: safetyCertificate.serverRevision,
+          names: new Set(this.reconciler.incompleteReconciliationNames()),
+        })
+        return
+      }
+      this.completedRuntimeRevision = safetyCertificate
+      this.runtimeRepairPending = false
       initialConvergenceLastSuccessTimestampSeconds.set({ lane: 'McpServer' }, Date.now() / 1000)
       this.clearInitialConvergenceRetry('McpServer')
     } catch (error) {
-      console.error('[K8s] Initial McpServer background reconciliation failed:', error)
+      hccLogger.error('[K8s] Initial McpServer background reconciliation failed:', { err: error })
       this.scheduleInitialConvergenceRetry('McpServer')
+    } finally {
+      this.runtimeInventoryGeneration = null
     }
   }
 
-  private runInitialNetworkPolicyConvergence(): Promise<void> {
+  private runInitialNetworkPolicyConvergence(options: {
+    ensureDefaults?: boolean
+    cause: NetworkPolicyConvergenceCause
+  }): Promise<void> {
+    if (options?.ensureDefaults) {
+      this.netPolConvergenceEnsureDefaults = true
+    }
+    const cause = options.cause
+    this.pendingNetworkPolicyCauses.add(cause)
+    hccLogger.info('[K8s] NetworkPolicy convergence requested', {
+      event: 'networkpolicy-request',
+      cause,
+      ...this.currentDesiredInventoryRevision(),
+      admission: this.activeNetworkPolicyPass === null ? 'before-capture' : 'trailing',
+    })
     return this.runInitialConvergence('NetworkPolicy')
+  }
+
+  /**
+   * Class-D defaults-only tick (#488).
+   *
+   * `ensureDefaultPolicies` writes only L0/L1: `ensureDefaultDeny`,
+   * `ensureInfrastructurePolicies`, `ensureAllowContextMapperApi`, and the
+   * two `deleteLegacyStaticPolicy` calls. The fleet sweep lists typed
+   * `policy-type ∈ {context-allow, rpc-proxy-egress, external-egress}`.
+   * Baseline never appears in that list, so a concurrent full NetPol pass
+   * is safe. Do not re-apply HARD REQUIREMENT 2 here and do not share
+   * `initialConvergenceRuns.has('NetworkPolicy')`.
+   *
+   * Overlapping defaults-only ticks serialize: a second tick increments
+   * `netPolResyncTicksSkippedTotal{reason="defaults-only-in-flight"}` and
+   * joins the in-flight run. Never increment `pass-in-flight` from here.
+   * Each executed tick records `netPolDefaultsOnlyTicksTotal` and
+   * `netPolDefaultsOnlyTickDurationSeconds` with result success|error.
+   */
+  private runNetworkPolicyDefaultsOnly(): Promise<void> {
+    if (this.netPolDefaultsOnlyRun) {
+      netPolResyncTicksSkippedTotal.inc({ reason: 'defaults-only-in-flight' })
+      return this.netPolDefaultsOnlyRun
+    }
+    const run = (async () => {
+      const startedAtMs = Date.now()
+      let result: 'success' | 'error' = 'success'
+      try {
+        await this.netPolReconciler.ensureDefaultPolicies()
+      } catch (error) {
+        result = 'error'
+        hccLogger.error('[K8s] NetworkPolicy defaults-only tick failed:', { err: error })
+      } finally {
+        const seconds = Math.max(0, (Date.now() - startedAtMs) / 1000)
+        netPolDefaultsOnlyTicksTotal.inc({ result })
+        netPolDefaultsOnlyTickDurationSeconds.observe({ result }, seconds)
+      }
+    })()
+    this.netPolDefaultsOnlyRun = run
+    void run.finally(() => {
+      if (this.netPolDefaultsOnlyRun === run) {
+        this.netPolDefaultsOnlyRun = null
+      }
+    })
+    return run
   }
 
   private runInitialConvergence(lane: InitialConvergenceLane): Promise<void> {
@@ -2996,13 +3821,33 @@ export class McpServerWatcher implements McpServerProvider {
     this.initialConvergenceRuns.set(lane, run)
     run.promise = Promise.resolve()
       .then(async () => {
+        let trailing = false
         do {
           run.trailingRequested = false
           if (lane === 'McpServer') {
             await this.runInitialMcpServerConvergenceCore()
           } else {
-            await this.runInitialNetworkPolicyConvergenceCore()
+            const pass = {
+              passId: ++this.networkPolicyPassSequence,
+              causes: [...this.pendingNetworkPolicyCauses],
+              trailing,
+              ...this.currentDesiredInventoryRevision(),
+            }
+            this.pendingNetworkPolicyCauses.clear()
+            try {
+              this.activeNetworkPolicyPass = pass
+              this.startNetworkPolicyPassWatchdog()
+              hccLogger.info('[K8s] NetworkPolicy pass started', {
+                event: 'networkpolicy-pass-start',
+                ...pass,
+              })
+              await this.runInitialNetworkPolicyConvergenceCore()
+            } finally {
+              this.stopNetworkPolicyPassWatchdog()
+              this.activeNetworkPolicyPass = null
+            }
           }
+          trailing = true
         } while (!this.stopped && run.trailingRequested)
         // Retire the active slot synchronously before this promise settles.
         // A request arriving in the following settlement microtask must start
@@ -3020,50 +3865,208 @@ export class McpServerWatcher implements McpServerProvider {
     return run.promise
   }
 
+  /**
+   * Bounds one NetworkPolicy pass (#1338). The pass is single-flight and every
+   * later request only attaches to it, so a pass that never settles keeps the
+   * provider inventory non-authoritative while the probe lane stays green.
+   * Each overrun mark logs where the pass is; at the hard limit the process
+   * exits so the container restarts and the startup pass reconverges.
+   * Abandoning the pass instead would leave its effects running beside a new
+   * pass, i.e. two NetworkPolicy writers.
+   */
+  private startNetworkPolicyPassWatchdog(): void {
+    if (this.networkPolicyPassWatchdog !== null) {
+      throw new Error('NetworkPolicy pass watchdog is already armed')
+    }
+    this.networkPolicyPassProgress = {
+      startedAtMs: Date.now(),
+      phase: 'starting',
+      pendingEffect: null,
+    }
+    this.networkPolicyPassWatchdog = {
+      overrun: setInterval(
+        () => this.reportNetworkPolicyPassOverrun('warn'),
+        NETPOL_PASS_OVERRUN_WARN_MS
+      ),
+      hardLimit: setTimeout(
+        () => this.reportNetworkPolicyPassOverrun('fatal'),
+        config.netPolPassHardLimitMs
+      ),
+    }
+  }
+
+  private stopNetworkPolicyPassWatchdog(): void {
+    if (this.networkPolicyPassWatchdog !== null) {
+      clearInterval(this.networkPolicyPassWatchdog.overrun)
+      clearTimeout(this.networkPolicyPassWatchdog.hardLimit)
+      this.networkPolicyPassWatchdog = null
+    }
+    this.networkPolicyPassProgress = null
+  }
+
+  private reportNetworkPolicyPassOverrun(severity: NetworkPolicyPassOverrunSeverity): void {
+    const pass = this.activeNetworkPolicyPass
+    const progress = this.networkPolicyPassProgress
+    if (pass === null || progress === null) {
+      throw new Error('NetworkPolicy pass watchdog fired without an active pass')
+    }
+    const now = Date.now()
+    const effect = progress.pendingEffect
+    const fields = {
+      event: severity === 'warn' ? 'networkpolicy-pass-overrun' : 'networkpolicy-pass-hard-limit',
+      ...pass,
+      elapsedSeconds: Math.round((now - progress.startedAtMs) / 1000),
+      hardLimitSeconds: Math.round(config.netPolPassHardLimitMs / 1000),
+      phase: progress.phase,
+      pendingEffect:
+        effect === null
+          ? null
+          : {
+              kind: effect.kind,
+              name: effect.name,
+              state: effect.state,
+              seconds: Math.round((now - effect.sinceMs) / 1000),
+            },
+    }
+    countNetworkPolicyPassOverrun(severity, progress.phase)
+    if (severity === 'warn') {
+      hccLogger.warn('[K8s] NetworkPolicy pass overrun', fields)
+      return
+    }
+    hccLogger.error(
+      '[K8s] NetworkPolicy pass exceeded its hard limit; exiting so the container restarts',
+      fields
+    )
+    this.exitProcess(1)
+  }
+
+  /**
+   * Runs one keyed effect of the active NetworkPolicy pass and records it as
+   * the pass's pending effect while it waits for its queue and while it runs.
+   */
+  private trackNetworkPolicyPassEffect(
+    progress: NetworkPolicyPassProgress,
+    kind: NetworkPolicyPassEffect['kind'],
+    name: string,
+    enqueue: (markRunning: () => void) => Promise<void>
+  ): Promise<void> {
+    const effect: NetworkPolicyPassEffect = { kind, name, state: 'queued', sinceMs: Date.now() }
+    progress.pendingEffect = effect
+    return enqueue(() => {
+      effect.state = 'running'
+      effect.sinceMs = Date.now()
+    }).finally(() => {
+      if (progress.pendingEffect === effect) progress.pendingEffect = null
+    })
+  }
+
   private async runInitialNetworkPolicyConvergenceCore(): Promise<void> {
+    const progress = this.networkPolicyPassProgress
+    if (progress === null) {
+      throw new Error('NetworkPolicy convergence core ran outside a watched pass')
+    }
     // A NetworkPolicy full pass combines authoritative Context/McpServer allow
     // revocation with additive Context policy effects. External egress
     // creation and DNS refresh have one separate owner: the startup/resync
     // coordinator. Running safety from a partial inventory would be neither a
     // full convergence nor safe evidence of success. Recovery of either
     // missing LIST -> WATCH pair schedules a fresh current-cache pass.
-    if (!this.contextCacheSynced || !this.mcpServerCacheSynced) return
+    const startedAtMs = Date.now()
+    const observePass = (result: InitialConvergencePassResult) => {
+      observeInitialNetworkPolicyPass(startedAtMs, result)
+      hccLogger.info('[K8s] NetworkPolicy pass finished', {
+        event: 'networkpolicy-pass-result',
+        ...this.activeNetworkPolicyPass,
+        result,
+      })
+    }
+    if (!this.contextCacheSynced || !this.mcpServerCacheSynced) {
+      const unsynced = [
+        !this.contextCacheSynced ? 'Context' : undefined,
+        !this.mcpServerCacheSynced ? 'McpServer' : undefined,
+      ]
+        .filter((name): name is string => name !== undefined)
+        .join(' and ')
+      hccLogger.warn(
+        `[K8s] NetworkPolicy convergence request deferred: caches unsynced (${unsynced})`
+      )
+      initialConvergenceSwallowedTotal.inc({ lane: 'NetworkPolicy', sink: 'unsynced' })
+      observePass('deferred-unsynced')
+      this.networkPolicyRepairPending = true
+      this.scheduleInitialConvergenceRetry('NetworkPolicy')
+      // A timer tick may have requested defaults. This path never reached
+      // fullReconcile, so drop the flag: event/retry entry stays false.
+      this.netPolConvergenceEnsureDefaults = false
+      return
+    }
+    let effectsComplete = true
     let authoritativeRevocationCompleted = false
+    let safetyCertificate: NetworkPolicySafetyCertificate | undefined
     try {
       const initialContexts = [...this.contexts.values()]
       const initialServers = [...this.servers.values()]
       const contextInventoryGeneration = this.contextWatchGeneration
       const serverInventoryGeneration = this.mcpWatchGeneration
-      const safetyCertificate: NetworkPolicySafetyCertificate = {
+      const capturedSafetyCertificate: NetworkPolicySafetyCertificate = {
         contextGeneration: contextInventoryGeneration,
         serverGeneration: serverInventoryGeneration,
         contextRevision: this.contextDesiredRevision,
         serverRevision: this.mcpServerDesiredRevision,
       }
+      safetyCertificate = capturedSafetyCertificate
       const serverInventoryComplete = this.mcpServerCacheSynced
       const contextInventoryAuthoritative = () =>
-        this.hasContextInventoryAuthority(contextInventoryGeneration)
+        this.contextCacheSynced &&
+        this.contextDesiredRevision === capturedSafetyCertificate.contextRevision
       const serverInventoryAuthoritative = () =>
-        this.hasMcpServerInventoryAuthority(serverInventoryGeneration)
-      console.log('[K8s] Running initial NetworkPolicy background reconciliation...')
+        this.mcpServerCacheSynced &&
+        this.mcpServerDesiredRevision === capturedSafetyCertificate.serverRevision
+      hccLogger.info('[K8s] Running initial NetworkPolicy background reconciliation...')
+      const ensureDefaults = this.netPolConvergenceEnsureDefaults
+      this.netPolConvergenceEnsureDefaults = false
       await this.netPolReconciler.fullReconcile(initialContexts, initialServers, {
         serverInventoryComplete,
-        ensureDefaults: false,
+        ensureDefaults,
         contextInventoryAuthoritative,
         serverInventoryAuthoritative,
+        onPhase: phase => {
+          progress.phase = phase
+        },
         runContextEffect: (contextId, work) =>
-          this.enqueueContextReconciliation(contextId, async () => {
-            if (!contextInventoryAuthoritative() || !serverInventoryAuthoritative()) return
-            await work()
-          }),
+          this.trackNetworkPolicyPassEffect(progress, 'context', contextId, markRunning =>
+            this.enqueueContextReconciliation(contextId, async () => {
+              markRunning()
+              if (!contextInventoryAuthoritative() || !serverInventoryAuthoritative()) {
+                effectsComplete = false
+                this.networkPolicyRepairPending = true
+                initialConvergenceEffectsDroppedTotal.inc({
+                  lane: 'NetworkPolicy',
+                  kind: 'context',
+                })
+                return
+              }
+              await work()
+            })
+          ),
         runServerEffect: (serverName, work) => {
           const selected = this.servers.get(serverName)
-          return this.enqueueMcpServerReconciliation(
-            selected ?? { name: serverName, namespace: config.namespace },
-            async () => {
-              if (!serverInventoryAuthoritative()) return
-              await work()
-            }
+          return this.trackNetworkPolicyPassEffect(progress, 'server', serverName, markRunning =>
+            this.enqueueMcpServerReconciliation(
+              selected ?? { name: serverName, namespace: config.namespace },
+              async () => {
+                markRunning()
+                if (!serverInventoryAuthoritative()) {
+                  effectsComplete = false
+                  this.networkPolicyRepairPending = true
+                  initialConvergenceEffectsDroppedTotal.inc({
+                    lane: 'NetworkPolicy',
+                    kind: 'server',
+                  })
+                  return
+                }
+                await work()
+              }
+            )
           )
         },
         resolveCurrentContext: name => this.contexts.get(name),
@@ -3080,7 +4083,7 @@ export class McpServerWatcher implements McpServerProvider {
         onExternalEgressRevoked: server =>
           this.externalEgressCoordinator.scheduleRetry('MODIFIED', server),
         onAuthoritativeRevocationComplete: () => {
-          if (!this.recordNetworkPolicySafetyCertificate(safetyCertificate)) return
+          if (!this.recordNetworkPolicySafetyCertificate(capturedSafetyCertificate)) return
           authoritativeRevocationCompleted = true
           // Start runtime convergence at the safety boundary, before this full
           // pass enters additive Context work. Startup egress gates may now
@@ -3089,20 +4092,77 @@ export class McpServerWatcher implements McpServerProvider {
           void this.runInitialMcpServerConvergence()
         },
       })
-      if (!contextInventoryAuthoritative() || !serverInventoryAuthoritative()) return
+      if (
+        !effectsComplete ||
+        !authoritativeRevocationCompleted ||
+        !contextInventoryAuthoritative() ||
+        !serverInventoryAuthoritative()
+      ) {
+        // #1494: classify as the exception path does. A moved desired inventory
+        // wins over an unsynced cache; only a pass with no movement lost
+        // authority.
+        const movement = this.networkPolicyInventoryMovement(capturedSafetyCertificate)
+        if (movement.contextMoved || movement.serverMoved) {
+          hccLogger.warn('[K8s] pass ended without certifying: desired inventory changed', movement)
+          initialConvergenceSwallowedTotal.inc({ lane: 'NetworkPolicy', sink: 'inventory-changed' })
+          observePass('aborted-bump')
+        } else {
+          hccLogger.warn('[K8s] pass ended without certifying: inventory authority lost', movement)
+          initialConvergenceSwallowedTotal.inc({ lane: 'NetworkPolicy', sink: 'authority-lost' })
+          observePass('aborted-authority')
+        }
+        this.networkPolicyRepairPending = true
+        this.scheduleInitialConvergenceRetry('NetworkPolicy')
+        return
+      }
+      this.completedNetworkPolicyRevision = capturedSafetyCertificate
+      this.networkPolicyRepairPending = false
       initialConvergenceLastSuccessTimestampSeconds.set(
         { lane: 'NetworkPolicy' },
         Date.now() / 1000
       )
       this.clearInitialConvergenceRetry('NetworkPolicy')
+      observePass('certified')
     } catch (error) {
-      console.error(
+      hccLogger.error(
         authoritativeRevocationCompleted
           ? '[K8s] Initial NetworkPolicy post-certification additive reconciliation failed:'
           : '[K8s] Initial NetworkPolicy background reconciliation failed:',
-        error
+        { err: error }
       )
+      const inventoryInterruption =
+        safetyCertificate !== undefined && isDesiredNetworkPolicyInventoryInterruption(error)
+      const movement = safetyCertificate
+        ? this.networkPolicyInventoryMovement(safetyCertificate)
+        : undefined
+      const result: InitialConvergencePassResult =
+        inventoryInterruption && movement
+          ? movement.contextMoved || movement.serverMoved
+            ? 'aborted-bump'
+            : 'aborted-authority'
+          : 'failed'
+      if (result === 'aborted-bump') {
+        hccLogger.warn('[K8s] pass ended without certifying: desired inventory changed', movement)
+      } else if (result === 'aborted-authority') {
+        hccLogger.warn('[K8s] pass ended without certifying: inventory authority lost', movement)
+      }
+      observePass(result)
+      this.networkPolicyRepairPending = true
       this.scheduleInitialConvergenceRetry('NetworkPolicy')
+    }
+  }
+
+  private networkPolicyInventoryMovement(certificate: NetworkPolicySafetyCertificate): {
+    contextMoved: boolean
+    serverMoved: boolean
+    contextCacheSynced: boolean
+    mcpServerCacheSynced: boolean
+  } {
+    return {
+      contextMoved: this.contextDesiredRevision !== certificate.contextRevision,
+      serverMoved: this.mcpServerDesiredRevision !== certificate.serverRevision,
+      contextCacheSynced: this.contextCacheSynced,
+      mcpServerCacheSynced: this.mcpServerCacheSynced,
     }
   }
 
@@ -3113,10 +4173,38 @@ export class McpServerWatcher implements McpServerProvider {
       this.initialConvergenceRetryTimers.delete(lane)
     }
     this.initialConvergenceRetryAttempts.delete(lane)
+    if (lane === 'McpServer') this.mcpServerRetryRequest = undefined
   }
 
-  private scheduleInitialConvergenceRetry(lane: InitialConvergenceLane): void {
-    if (this.stopped || this.initialConvergenceRetryTimers.has(lane)) return
+  /**
+   * #1338: the owner of an obligation a reconcile left outside a fleet
+   * pass (watch, SecretInformer, readiness poll). The retry is scoped to the
+   * name only while the current inventory revision is already certified, so
+   * a scoped success re-asserts that certificate and never certifies an
+   * unverified fleet. Otherwise the whole fleet is retried.
+   */
+  private scheduleOutOfPassMcpServerRetry(name: string): void {
+    const request: McpServerConvergenceRequest = this.matchesCurrentInventory(
+      this.completedRuntimeRevision
+    )
+      ? { ...this.currentDesiredInventoryRevision(), names: new Set([name]) }
+      : 'full'
+    this.scheduleInitialConvergenceRetry('McpServer', request)
+  }
+
+  private scheduleInitialConvergenceRetry(
+    lane: InitialConvergenceLane,
+    mcpServerRequest: McpServerConvergenceRequest = 'full'
+  ): void {
+    if (this.stopped) return
+    if (lane === 'McpServer') {
+      // An armed retry widens to cover every request made before it fires.
+      this.mcpServerRetryRequest = widenMcpServerConvergence(
+        this.mcpServerRetryRequest,
+        mcpServerRequest
+      )
+    }
+    if (this.initialConvergenceRetryTimers.has(lane)) return
 
     const attempt = (this.initialConvergenceRetryAttempts.get(lane) ?? 0) + 1
     const delayMs =
@@ -3125,7 +4213,7 @@ export class McpServerWatcher implements McpServerProvider {
       ]
     this.initialConvergenceRetryAttempts.set(lane, attempt)
     initialConvergenceRetriesTotal.inc({ lane })
-    console.warn(
+    hccLogger.warn(
       `[K8s] Scheduling initial ${lane} background convergence retry ${attempt} in ${delayMs}ms`
     )
 
@@ -3133,10 +4221,12 @@ export class McpServerWatcher implements McpServerProvider {
       this.initialConvergenceRetryTimers.delete(lane)
       if (this.stopped) return
       if (lane === 'McpServer') {
-        void this.runInitialMcpServerConvergence()
+        const request = this.mcpServerRetryRequest ?? 'full'
+        this.mcpServerRetryRequest = undefined
+        void this.runInitialMcpServerConvergence(request)
         return
       }
-      void this.runInitialNetworkPolicyConvergence()
+      void this.runInitialNetworkPolicyConvergence({ cause: 'retry' })
     }, delayMs)
     this.initialConvergenceRetryTimers.set(lane, timer)
   }
@@ -3151,10 +4241,12 @@ export class McpServerWatcher implements McpServerProvider {
   private async runInitialSharedFileSystemConvergenceCore(): Promise<void> {
     try {
       const initialSfses = [...this.sharedFileSystems.values()]
-      console.log('[K8s] Running initial SharedFileSystem background reconciliation...')
+      hccLogger.info('[K8s] Running initial SharedFileSystem background reconciliation...')
       await this.sharedFileSystemReconciler.fullReconcile(initialSfses)
     } catch (error) {
-      console.error('[K8s] Initial SharedFileSystem background reconciliation failed:', error)
+      hccLogger.error('[K8s] Initial SharedFileSystem background reconciliation failed:', {
+        err: error,
+      })
     }
   }
 
@@ -3168,10 +4260,12 @@ export class McpServerWatcher implements McpServerProvider {
   private async runInitialGlobalFileSystemConvergenceCore(): Promise<void> {
     try {
       const initialGfses = [...this.globalFileSystems.values()]
-      console.log('[K8s] Running initial GlobalFileSystem background reconciliation...')
+      hccLogger.info('[K8s] Running initial GlobalFileSystem background reconciliation...')
       await this.gfsReconciler.fullReconcile(initialGfses)
     } catch (error) {
-      console.error('[K8s] Initial GlobalFileSystem background reconciliation failed:', error)
+      hccLogger.error('[K8s] Initial GlobalFileSystem background reconciliation failed:', {
+        err: error,
+      })
     }
   }
 
@@ -3180,19 +4274,20 @@ export class McpServerWatcher implements McpServerProvider {
    */
   private async startSharedFileSystemWatch(): Promise<void> {
     const path = `/apis/${GROUP}/${VERSION}/namespaces/${config.hostNamespace}/${PLURAL_SHAREDFILESYSTEMS}`
-    console.log(`[K8s] Starting SharedFileSystem watch`)
+    hccLogger.info(`[K8s] Starting SharedFileSystem watch`)
 
     const watchCallback = async (
       type: string,
       apiObj: { metadata: { name: string; namespace?: string }; spec: SharedFileSystemSpec }
     ) => {
+      if (type === 'BOOKMARK') return
       const sfs: SharedFileSystemCRD = {
         name: apiObj.metadata.name,
         namespace: apiObj.metadata.namespace || config.hostNamespace,
         spec: apiObj.spec,
       }
 
-      console.log(`[K8s] SharedFileSystem watch event: ${type} for ${sfs.name}`)
+      hccLogger.info(`[K8s] SharedFileSystem watch event: ${type} for ${sfs.name}`)
 
       if (type === 'ADDED' || type === 'MODIFIED') {
         this.sharedFileSystems.set(sfs.name, sfs)
@@ -3209,7 +4304,9 @@ export class McpServerWatcher implements McpServerProvider {
             await this.sharedFileSystemReconciler.reconcileDelete(sfs.name, sfs.namespace, sfs.spec)
           }
         } catch (error) {
-          console.error(`[K8s] SharedFileSystem reconciliation failed for ${sfs.name}:`, error)
+          hccLogger.error(`[K8s] SharedFileSystem reconciliation failed for ${sfs.name}:`, {
+            err: error,
+          })
         }
 
         // Re-reconcile any Host whose Context references this SharedFileSystem.
@@ -3218,9 +4315,9 @@ export class McpServerWatcher implements McpServerProvider {
         try {
           await this.reconcileHostsReferencingSfs(sfs.name)
         } catch (error) {
-          console.error(
+          hccLogger.error(
             `[K8s] Failed to re-reconcile Hosts referencing SharedFileSystem ${sfs.name}:`,
-            error
+            { err: error }
           )
         }
       })
@@ -3230,9 +4327,9 @@ export class McpServerWatcher implements McpServerProvider {
       if (this.stopped) return
       this.sfsWatchRequest = null
       if (err) {
-        console.error('[K8s] SharedFileSystem watch error:', err)
+        hccLogger.error('[K8s] SharedFileSystem watch error:', { err })
       }
-      console.log('[K8s] SharedFileSystem watch ended, restarting...')
+      hccLogger.info('[K8s] SharedFileSystem watch ended, restarting...')
       this.scheduleSharedFileSystemWatchRestart(err ? 5000 : 1000)
     }
 
@@ -3245,7 +4342,7 @@ export class McpServerWatcher implements McpServerProvider {
       this.sfsWatchRestartTimer = null
       if (this.stopped) return
       void this.startSharedFileSystemWatch().catch(error => {
-        console.error('[K8s] SharedFileSystem background watch restart failed:', error)
+        hccLogger.error('[K8s] SharedFileSystem background watch restart failed:', { err: error })
         this.scheduleSharedFileSystemWatchRestart(5000)
       })
     }, delayMs)
@@ -3260,7 +4357,7 @@ export class McpServerWatcher implements McpServerProvider {
   private async startGlobalFileSystemWatch(): Promise<void> {
     const namespace = gfsDefaultFactoryConfig().gfsNamespace
     const path = `/apis/${GROUP}/${VERSION}/namespaces/${namespace}/${PLURAL_GLOBALFILESYSTEMS}`
-    console.log(`[K8s] Starting GlobalFileSystem watch`)
+    hccLogger.info(`[K8s] Starting GlobalFileSystem watch`)
 
     const watchCallback = async (
       type: string,
@@ -3270,13 +4367,14 @@ export class McpServerWatcher implements McpServerProvider {
         status?: GlobalFileSystemCRD['status']
       }
     ) => {
+      if (type === 'BOOKMARK') return
       const gfs: GlobalFileSystemCRD = {
         name: apiObj.metadata.name,
         namespace: apiObj.metadata.namespace || namespace,
         spec: apiObj.spec,
         status: apiObj.status,
       }
-      console.log(`[K8s] GlobalFileSystem watch event: ${type} for ${gfs.name}`)
+      hccLogger.info(`[K8s] GlobalFileSystem watch event: ${type} for ${gfs.name}`)
       if (type === 'ADDED' || type === 'MODIFIED') {
         this.globalFileSystems.set(gfs.name, gfs)
       } else if (type === 'DELETED') {
@@ -3291,7 +4389,9 @@ export class McpServerWatcher implements McpServerProvider {
             await this.gfsReconciler.reconcileDelete(gfs)
           }
         } catch (error) {
-          console.error(`[K8s] GlobalFileSystem reconciliation failed for ${gfs.name}:`, error)
+          hccLogger.error(`[K8s] GlobalFileSystem reconciliation failed for ${gfs.name}:`, {
+            err: error,
+          })
         }
       })
     }
@@ -3300,9 +4400,9 @@ export class McpServerWatcher implements McpServerProvider {
       if (this.stopped) return
       this.gfsWatchRequest = null
       if (err) {
-        console.error('[K8s] GlobalFileSystem watch error:', err)
+        hccLogger.error('[K8s] GlobalFileSystem watch error:', { err })
       }
-      console.log('[K8s] GlobalFileSystem watch ended, restarting...')
+      hccLogger.info('[K8s] GlobalFileSystem watch ended, restarting...')
       this.scheduleGlobalFileSystemWatchRestart(err ? 5000 : 1000)
     }
 
@@ -3315,7 +4415,7 @@ export class McpServerWatcher implements McpServerProvider {
       this.gfsWatchRestartTimer = null
       if (this.stopped) return
       void this.startGlobalFileSystemWatch().catch(error => {
-        console.error('[K8s] GlobalFileSystem background watch restart failed:', error)
+        hccLogger.error('[K8s] GlobalFileSystem background watch restart failed:', { err: error })
         this.scheduleGlobalFileSystemWatchRestart(5000)
       })
     }, delayMs)
@@ -3334,6 +4434,7 @@ export class McpServerWatcher implements McpServerProvider {
     }
   ) => Promise<void> {
     return async (type, apiObj) => {
+      if (type === 'BOOKMARK') return
       const cc: CommunicationChannelCRD = {
         name: apiObj.metadata.name,
         namespace: apiObj.metadata.namespace || config.channelsNamespace,
@@ -3345,7 +4446,7 @@ export class McpServerWatcher implements McpServerProvider {
         },
       }
 
-      console.log(`[K8s] CommunicationChannel watch event: ${type} for ${cc.name}`)
+      hccLogger.info(`[K8s] CommunicationChannel watch event: ${type} for ${cc.name}`)
 
       // Track the previous hostRef to handle MODIFIED-with-hostRef-change
       // (R5 in the spec): both old and new Hosts must be re-reconciled.
@@ -3383,6 +4484,22 @@ export class McpServerWatcher implements McpServerProvider {
         )
         return
       }
+      // The cache entry holds only hostRef and the credentials Secret name,
+      // and both Host reconciles and revision patches read a CommunicationChannel
+      // only through that entry. A MODIFIED event that changes neither field
+      // (a status-only write, or a spec edit to fields this controller does not
+      // read) cannot change their output, so it runs neither.
+      if (
+        type === 'MODIFIED' &&
+        previous !== undefined &&
+        previous.spec.hostRef === cc.spec.hostRef &&
+        previous.spec.credentialsSecretRef?.name === cc.spec.credentialsSecretRef?.name
+      ) {
+        hccLogger.info(
+          `[K8s] CommunicationChannel ${cc.name} MODIFIED without a hostRef or credentials Secret change; no Host reconcile`
+        )
+        return
+      }
       let needsFleetRetry = false
       for (const hostRef of affectedHostRefs) {
         if (!(await this.reconcileHostsReferencingCC(hostRef))) {
@@ -3391,9 +4508,9 @@ export class McpServerWatcher implements McpServerProvider {
         try {
           await this.hostReconciler.patchChannelReaderRevisionAnnotation(hostRef)
         } catch (err) {
-          console.error(
+          hccLogger.error(
             `[K8s] channel-reader revision patch after CC change failed for "${hostRef}":`,
-            err
+            { err }
           )
           needsFleetRetry = true
         }
@@ -3412,8 +4529,8 @@ export class McpServerWatcher implements McpServerProvider {
   /**
    * Start watching CommunicationChannel CRDs in the channels namespace.
    *
-   * Drives per-Host channel-reader Deployment replicas via
-   * HostReconciler.countCommunicationChannels (#281). Mirrors the
+   * Feeds the CC cache that HostReconciler's reader snapshot, channel-ingress
+   * scope and stateless lifecycle checks read. Mirrors the
    * SharedFileSystem watch — auto-restart on disconnect.
    */
   private async startCommunicationChannelWatch(resourceVersion?: string): Promise<number> {
@@ -3443,7 +4560,7 @@ export class McpServerWatcher implements McpServerProvider {
     watchGeneration: number
   ): Promise<void> {
     const path = `/apis/${GROUP}/${VERSION}/namespaces/${config.channelsNamespace}/${PLURAL_COMMUNICATIONCHANNELS}`
-    console.log(`[K8s] Starting CommunicationChannel watch`)
+    hccLogger.info(`[K8s] Starting CommunicationChannel watch`)
 
     let watchEnded = false
     const applyWatchEvent = this.getCommunicationChannelWatchCallback()
@@ -3465,10 +4582,10 @@ export class McpServerWatcher implements McpServerProvider {
       this.ccCacheSynced = false
       const lifecycleGeneration = this.beginCommunicationChannelLifecycleTransition()
       if (err) {
-        console.error('[K8s] CommunicationChannel watch error:', err)
+        hccLogger.error('[K8s] CommunicationChannel watch error:', { err })
       }
-      console.log(
-        '[K8s] CommunicationChannel watch ended; holding stateless lifecycle active until snapshot recovery'
+      hccLogger.info(
+        '[K8s] CommunicationChannel watch ended; preserving durable Host lifecycle state until snapshot recovery'
       )
       void this.requestHostFleetReconcile(
         'CommunicationChannel watch interruption',
@@ -3554,7 +4671,7 @@ export class McpServerWatcher implements McpServerProvider {
         this.runGfsResyncCore(gfses, cacheRevisionAtListStart)
       )
     } catch (err) {
-      console.error(
+      hccLogger.error(
         `[K8s] GlobalFileSystem periodic resync failed: ${
           err instanceof Error ? err.message : String(err)
         }`
@@ -3580,7 +4697,7 @@ export class McpServerWatcher implements McpServerProvider {
       }
       await this.gfsReconciler.fullReconcile(reconcileInventory)
     } catch (err) {
-      console.error(
+      hccLogger.error(
         `[K8s] GlobalFileSystem periodic resync failed: ${
           err instanceof Error ? err.message : String(err)
         }`
@@ -3601,7 +4718,7 @@ export class McpServerWatcher implements McpServerProvider {
         this.runSfsResyncCore(sfses, cacheRevisionAtListStart)
       )
     } catch (error) {
-      console.error('[K8s] Periodic SharedFileSystem resync failed:', error)
+      hccLogger.error('[K8s] Periodic SharedFileSystem resync failed:', { err: error })
     }
   }
 
@@ -3650,7 +4767,7 @@ export class McpServerWatcher implements McpServerProvider {
         }
       }
     } catch (error) {
-      console.error('[K8s] Periodic SharedFileSystem resync failed:', error)
+      hccLogger.error('[K8s] Periodic SharedFileSystem resync failed:', { err: error })
     }
   }
 
@@ -3661,6 +4778,7 @@ export class McpServerWatcher implements McpServerProvider {
     watchGeneration = this.mcpWatchGeneration
   ): (type: string, apiObj: McpServerWatchObject) => Promise<void> {
     return async (type, apiObj) => {
+      if (type === 'BOOKMARK') return
       if (this.stopped || watchGeneration !== this.mcpWatchGeneration) return
       const server: McpServerCRD = {
         name: apiObj.metadata.name,
@@ -3673,7 +4791,7 @@ export class McpServerWatcher implements McpServerProvider {
         status: apiObj.status,
       }
 
-      console.log(`[K8s] McpServer watch event: ${type} for ${server.name}`)
+      hccLogger.info(`[K8s] McpServer watch event: ${type} for ${server.name}`)
 
       const previous = this.servers.get(server.name)
 
@@ -3681,7 +4799,7 @@ export class McpServerWatcher implements McpServerProvider {
       let desiredStateChanged = false
       if (type === 'ADDED' || type === 'MODIFIED') {
         desiredStateChanged =
-          previous === undefined || !sameMcpServerDesiredRevision(previous, server)
+          previous === undefined || !sameMcpServerPolicyRevision(previous, server)
         this.servers.set(server.name, server)
       } else if (type === 'DELETED') {
         if (!previous?.uid || !server.uid || previous.uid === server.uid) {
@@ -3690,14 +4808,29 @@ export class McpServerWatcher implements McpServerProvider {
       }
       if (desiredStateChanged) {
         this.mcpServerDesiredRevision += 1
-        void this.runInitialNetworkPolicyConvergence()
+        void this.runInitialNetworkPolicyConvergence({ cause: 'mcp-change' })
       }
 
-      // HCC writes McpServer status during reconciliation. Those writes emit
-      // MODIFIED events but do not change the desired runtime or policy state.
-      // Suppress that self-induced work while still publishing the fresh status
-      // through discovery. Any UID/spec/annotation/label change remains live.
+      // Most status writes do not change desired state. A runtime eligibility
+      // edge does change policy intent: propagate it without re-entering the
+      // runtime owner inline. The scheduled replay also retries runtime
+      // reconciliation. Discovery receives every update; UID/spec/annotation/
+      // label changes remain live.
       if (type === 'MODIFIED' && previous && isMcpServerStatusOnlyUpdate(previous, server)) {
+        if (runtimeDesired(previous) !== runtimeDesired(server)) {
+          // The revision bump above retires old policy work and requests a
+          // certified safety pass; replay also retries per-server additions.
+          this.externalEgressCoordinator.scheduleRetry('MODIFIED', server)
+          try {
+            await this.reconcileContextsForMcpServer(server, watchGeneration)
+          } catch (err) {
+            // The certified fleet pass and the server replay remain scheduled.
+            hccLogger.error('Runtime verdict policy propagation failed', {
+              serverName: server.name,
+              err,
+            })
+          }
+        }
         this.changeCallback?.()
         return
       }
@@ -3709,6 +4842,47 @@ export class McpServerWatcher implements McpServerProvider {
           watchGeneration
         )
       )
+    }
+  }
+
+  private async reconcileContextsForMcpServer(
+    server: McpServerCRD,
+    watchGeneration: number
+  ): Promise<void> {
+    const contextGeneration = this.contextWatchGeneration
+    const isCurrent = (): boolean => {
+      const current = this.servers.get(server.name)
+      return (
+        this.mcpServerWatchEffectIsCurrent(server, watchGeneration) &&
+        current !== undefined &&
+        sameMcpServerPolicyRevision(server, current) &&
+        this.hasContextInventoryAuthority(contextGeneration)
+      )
+    }
+    for (const selected of this.contexts.values()) {
+      if (!isCurrent()) return
+      if (!selected.spec.mcpServers?.includes(server.name)) continue
+      const contextId = selected.spec.contextId
+      await this.enqueueContextReconciliation(contextId, async () => {
+        if (!isCurrent()) return
+        const current = this.contexts.get(selected.name)
+        if (
+          current?.spec.contextId !== contextId ||
+          !current.spec.mcpServers?.includes(server.name)
+        )
+          return
+        hccLogger.debug('Reconciling Context policies after McpServer change', {
+          serverName: server.name,
+          contextName: current.name,
+          contextId,
+        })
+        const completed = await this.netPolReconciler.reconcileContext(current, {
+          isCurrent: () => isCurrent() && this.contexts.get(current.name) === current,
+        })
+        if (completed === false && isCurrent()) {
+          this.scheduleExternalEgressRetry('MODIFIED', server)
+        }
+      })
     }
   }
 
@@ -3735,11 +4909,6 @@ export class McpServerWatcher implements McpServerProvider {
     }
     const deleteAllowed = () =>
       this.mcpServerAbsentForDelete(server.name, server.namespace, watchGeneration)
-    const contextInventoryGeneration = this.contextWatchGeneration
-    const contextPolicyInventoryIsCurrent = (): boolean =>
-      this.mcpServerWatchEffectIsCurrent(server, watchGeneration) &&
-      this.hasContextInventoryAuthority(contextInventoryGeneration)
-
     // External egress is part of the workload's pre-start contract. Reconcile
     // it before HCC creates or updates any managed runtime Deployment so a
     // stdio MCP with egressBindings cannot start before ExternalEgressReady.
@@ -3753,9 +4922,9 @@ export class McpServerWatcher implements McpServerProvider {
             (!retry || this.hasMcpServerInventoryAuthority(watchGeneration)),
         })
       } catch (error) {
-        console.error(
+        hccLogger.error(
           `[K8s] External egress reconciliation failed for ${server.name}; runtime reconciliation blocked:`,
-          error
+          { err: error }
         )
         this.scheduleExternalEgressRetry(type, server)
         this.changeCallback?.()
@@ -3773,9 +4942,9 @@ export class McpServerWatcher implements McpServerProvider {
             (!retry || this.hasMcpServerInventoryAuthority(watchGeneration)),
         })
       } catch (error) {
-        console.error(
+        hccLogger.error(
           `[K8s] External egress reconciliation failed for ${server.name}; runtime reconciliation blocked:`,
-          error
+          { err: error }
         )
         this.scheduleExternalEgressRetry(type, server)
         this.changeCallback?.()
@@ -3805,7 +4974,7 @@ export class McpServerWatcher implements McpServerProvider {
         await this.reconciler.reconcileDelete(server.name, server.namespace)
       }
     } catch (error) {
-      console.error(`[K8s] Reconciliation failed for ${server.name}:`, error)
+      hccLogger.error(`[K8s] Reconciliation failed for ${server.name}:`, { err: error })
       this.scheduleExternalEgressRetry(type, server)
       this.changeCallback?.()
       return
@@ -3839,36 +5008,15 @@ export class McpServerWatcher implements McpServerProvider {
           if (!this.mcpServerWatchEffectIsCurrent(server, watchGeneration)) return
           server = this.servers.get(server.name)!
         }
-        // Re-reconcile cached Contexts after the server cache is populated.
-        for (const selectedContext of this.contexts.values()) {
-          if (!this.mcpServerWatchEffectIsCurrent(server, watchGeneration)) return
-          if (!selectedContext.spec.mcpServers?.includes(server.name)) continue
-          const selectedContextId = selectedContext.spec.contextId
-          console.log(
-            `[K8s] Re-reconciling context "${selectedContext.name}" after McpServer "${server.name}" cached`
-          )
-          await this.enqueueContextReconciliation(selectedContextId, async () => {
-            if (!this.mcpServerWatchEffectIsCurrent(server, watchGeneration)) return
-            const currentContext = this.contexts.get(selectedContext.name)
-            if (
-              currentContext?.spec.contextId !== selectedContextId ||
-              !currentContext.spec.mcpServers?.includes(server.name)
-            ) {
-              return
-            }
-            await this.netPolReconciler.reconcileContext(currentContext, {
-              isCurrent: () =>
-                contextPolicyInventoryIsCurrent() &&
-                this.contexts.get(currentContext.name) === currentContext,
-            })
-          })
-        }
+        await this.reconcileContextsForMcpServer(server, watchGeneration)
       } else if (type === 'DELETED') {
         const recipeName = server.labels?.['clerum.io/recipe'] ?? server.name
         await this.bindingReconciler.cleanupBindings(recipeName, { deleteAllowed })
       }
     } catch (error) {
-      console.error(`[K8s] Binding/egress reconciliation failed for ${server.name}:`, error)
+      hccLogger.error(`[K8s] Binding/egress reconciliation failed for ${server.name}:`, {
+        err: error,
+      })
       this.scheduleExternalEgressRetry(type, server)
       this.changeCallback?.()
       return
@@ -3881,7 +5029,7 @@ export class McpServerWatcher implements McpServerProvider {
   private async startMcpServerWatch(resourceVersion: string): Promise<number> {
     this.requireInventoryResourceVersion('McpServer', resourceVersion)
     const path = `/apis/${GROUP}/${VERSION}/namespaces/${config.namespace}/${PLURAL_MCPSERVERS}`
-    console.log(`[K8s] Starting McpServer watch`)
+    hccLogger.info(`[K8s] Starting McpServer watch`)
     const watchGeneration = ++this.mcpWatchGeneration
     if (this.mcpWatchRequest) {
       this.mcpWatchRequest.abort()
@@ -3897,13 +5045,18 @@ export class McpServerWatcher implements McpServerProvider {
       if (this.stopped || watchGeneration !== this.mcpWatchGeneration) return
       if (!this.retireMcpServerWatch(watchGeneration)) return
       if (err) {
-        console.error('[K8s] McpServer watch error:', err)
+        hccLogger.error('[K8s] McpServer watch error:', { err })
       }
-      console.log('[K8s] McpServer watch ended; recovering authoritative inventory...')
+      hccLogger.info('[K8s] McpServer watch ended; recovering authoritative inventory...')
       this.attemptMcpServerCacheRecovery()
     }
 
-    const request = await this.watch.watch(path, { resourceVersion }, watchCallback, doneCallback)
+    const request = await this.watch.watch(
+      path,
+      { resourceVersion, allowWatchBookmarks: true },
+      watchCallback,
+      doneCallback
+    )
     if (this.stopped || watchGeneration !== this.mcpWatchGeneration || watchEnded) {
       request.abort()
       return watchGeneration
@@ -3988,7 +5141,7 @@ export class McpServerWatcher implements McpServerProvider {
         status: apiObj.status,
       }
 
-      console.log(`[K8s] LlmHook watch event: ${type} for ${hook.name}`)
+      hccLogger.info(`[K8s] LlmHook watch event: ${type} for ${hook.name}`)
 
       // Compute the pod key the CR had BEFORE this event so an image bump can
       // chain teardown of the old pod key with ensure of the new one (§4), and
@@ -4009,7 +5162,7 @@ export class McpServerWatcher implements McpServerProvider {
           await this.llmHookReconciler.reconcileDelete(hook.name, previousPodKey)
         }
       } catch (error) {
-        console.error(`[K8s] LlmHook reconciliation failed for ${hook.name}:`, error)
+        hccLogger.error(`[K8s] LlmHook reconciliation failed for ${hook.name}:`, { err: error })
       }
     }
   }
@@ -4019,16 +5172,16 @@ export class McpServerWatcher implements McpServerProvider {
    */
   private async startLlmHookWatch(): Promise<void> {
     const path = `/apis/${GROUP}/${VERSION}/namespaces/${config.llmHooksNamespace}/${PLURAL_LLMHOOKS}`
-    console.log(`[K8s] Starting LlmHook watch`)
+    hccLogger.info(`[K8s] Starting LlmHook watch`)
 
     const watchCallback = this.getLlmHookWatchCallback()
 
     const doneCallback = (err: Error | null) => {
       if (this.stopped) return
       if (err) {
-        console.error('[K8s] LlmHook watch error:', err)
+        hccLogger.error('[K8s] LlmHook watch error:', { err })
       }
-      console.log('[K8s] LlmHook watch ended, restarting...')
+      hccLogger.info('[K8s] LlmHook watch ended, restarting...')
       setTimeout(() => this.startLlmHookWatch(), err ? 5000 : 1000)
     }
 
@@ -4041,7 +5194,7 @@ export class McpServerWatcher implements McpServerProvider {
     try {
       await this.llmHookReconciler.fullReconcile([...this.llmHooks.values()])
     } catch (error) {
-      console.error('[K8s] LlmHook periodic resync failed:', error)
+      hccLogger.error('[K8s] LlmHook periodic resync failed:', { err: error })
     }
   }
 
@@ -4051,7 +5204,7 @@ export class McpServerWatcher implements McpServerProvider {
   private async startContextWatch(resourceVersion: string): Promise<number> {
     this.requireInventoryResourceVersion('Context', resourceVersion)
     const path = `/apis/${GROUP}/${VERSION}/namespaces/${config.namespace}/${PLURAL_CONTEXTS}`
-    console.log(`[K8s] Starting Context watch`)
+    hccLogger.info(`[K8s] Starting Context watch`)
     const watchGeneration = ++this.contextWatchGeneration
     if (this.ctxWatchRequest) {
       this.ctxWatchRequest.abort()
@@ -4071,6 +5224,7 @@ export class McpServerWatcher implements McpServerProvider {
         spec: ContextSpec
       }
     ) => {
+      if (type === 'BOOKMARK') return
       if (this.stopped || watchGeneration !== this.contextWatchGeneration) return
       const context: ContextCRD = {
         name: apiObj.metadata.name,
@@ -4080,7 +5234,7 @@ export class McpServerWatcher implements McpServerProvider {
         spec: apiObj.spec,
       }
 
-      console.log(`[K8s] Context watch event: ${type} for ${context.name}`)
+      hccLogger.info(`[K8s] Context watch event: ${type} for ${context.name}`)
 
       // Capture the previous spec before mutating the cache so we can
       // re-reconcile any SFS that *was* referenced but is no longer.
@@ -4097,7 +5251,16 @@ export class McpServerWatcher implements McpServerProvider {
       if (type === 'ADDED' || type === 'MODIFIED') {
         desiredStateChanged =
           previous === undefined || !sameContextDesiredRevision(previous, context)
-        this.contexts.set(context.name, context)
+        // Keep the cached object identity when desired revision did not move.
+        // Scoped revoke uses `contexts.get(name) === selectedContext`; replacing
+        // the entry on every label/status MODIFIED aborts an in-flight pass.
+        // `desiredStateChanged` was just computed as
+        // `previous === undefined || !sameContextDesiredRevision(...)`, so the
+        // bootstrap case already implies it; a second disjunct here was dead
+        // (#568 review, jozer-rami minors).
+        if (desiredStateChanged) {
+          this.contexts.set(context.name, context)
+        }
       } else if (type === 'DELETED') {
         desiredStateChanged = this.contexts.delete(context.name)
       }
@@ -4121,8 +5284,30 @@ export class McpServerWatcher implements McpServerProvider {
             serverRevision: previousSafetyCertificate.serverRevision,
           }
         }
-        void this.runInitialNetworkPolicyConvergence()
+        void this.runInitialNetworkPolicyConvergence({ cause: 'context-change' })
       }
+
+      // Metadata-only Context MODIFIED (label ping-pong, annotation churn)
+      // does not change desired revision. Skip SFS propagate and Host fan-out
+      // — that accidental resync is the #460 Loop A storm. Keep scoped
+      // NetworkPolicy revoke: without a delta certificate honorsLostFence is
+      // false, so a lost delete fence still throws into full convergence.
+      // Periodic resync (default 0 / #478) is not the healer for this path.
+      // No changeCallback here. The Context watch never notified before this PR,
+      // and adding the notification on THIS path would have fired it exactly
+      // where nothing changed — the label ping-pong this gate exists to silence —
+      // while a real desired-state change on the same watch still would not fire
+      // it. The only subscriber is an `hccLogger.info` in main.ts that reports the
+      // McpServer cache, so for a Context event the line is wrong, and the
+      // `getAllServers()` behind it is an O(n) rebuild on the hot path this PR
+      // removes work from (#568 review: jozer-rami #2 / zach88 R1-M1, converged).
+      const metadataOnlyModified = type === 'MODIFIED' && !desiredStateChanged
+      // The absorption must not be invisible: if the Loop A storm ever returns,
+      // HCC now silently eats it. A COUNTER rather than a log line, because this
+      // fires on exactly the churn that made the logs unreadable in the first
+      // place (#492) — a per-event line would reproduce the problem it is meant
+      // to make observable (claude[bot] audit, finding 1).
+      if (metadataOnlyModified) contextMetadataOnlyEventsTotal.inc()
 
       // Re-reconcile every SFS this Context referenced before or after the
       // change so SharedFileSystem.status.mountedByContexts stays in sync
@@ -4130,11 +5315,13 @@ export class McpServerWatcher implements McpServerProvider {
       const nextForSfs = type === 'DELETED' ? undefined : context
       const contextInventoryAuthoritative = () => this.hasContextInventoryAuthority(watchGeneration)
       const serverInventoryGeneration = this.mcpWatchGeneration
-      void this.reconcileSharedFileSystemsReferencedByContext(
-        previous,
-        nextForSfs,
-        contextInventoryAuthoritative
-      )
+      if (!metadataOnlyModified) {
+        void this.reconcileSharedFileSystemsReferencedByContext(
+          previous,
+          nextForSfs,
+          contextInventoryAuthoritative
+        )
+      }
 
       const previousContextId = previous?.spec.contextId
       const effectContextIds =
@@ -4181,9 +5368,9 @@ export class McpServerWatcher implements McpServerProvider {
                   this.contexts.get(selectedContext.name) === selectedContext,
                 // Only opt in when there is a certificate to withhold. Without
                 // one the result below is discarded, so a reported lost fence
-                // would vanish: no throw to reach the retry, and the recovery
-                // in the desired-state branch does not run for an event that
-                // did not move the revision.
+                // would vanish: no throw to reach the retry. Metadata-only
+                // MODIFIED never builds a certificate, so this stays false and
+                // a 409 still reaches full convergence without Host/SFS fan-out.
                 honorsLostFence: deltaSafetyCertificate !== undefined,
               }
             )
@@ -4191,7 +5378,7 @@ export class McpServerWatcher implements McpServerProvider {
               if (this.netPolReconciler.hasCertifiedSafetyInventory()) {
                 this.recordNetworkPolicySafetyCertificate(deltaSafetyCertificate)
               } else {
-                console.warn(
+                hccLogger.warn(
                   `[K8s] Not certifying the scoped delta for context "${context.spec.contextId}": the last authoritative safety pass ended without certifying its namespace-wide inventory`
                 )
               }
@@ -4206,23 +5393,29 @@ export class McpServerWatcher implements McpServerProvider {
             )
           }
         } catch (error) {
-          console.error(
+          hccLogger.error(
             `[K8s] NetworkPolicy reconciliation failed for context ${context.name}:`,
-            error
+            {
+              contextName: context.name,
+              err: error,
+            }
           )
-          void this.runInitialNetworkPolicyConvergence()
+          void this.runInitialNetworkPolicyConvergence({ cause: 'context-reconcile-failure' })
           return
         }
 
         if (this.stopped || watchGeneration !== this.contextWatchGeneration) return
+        if (metadataOnlyModified) {
+          return
+        }
         // Re-reconcile any Host that points at this Context so that changes to
         // spec.sharedFileSystems[] propagate into the mcp-host pod template.
         try {
           await this.reconcileHostsReferencingContext(context.name, contextInventoryAuthoritative)
         } catch (error) {
-          console.error(
+          hccLogger.error(
             `[K8s] Host re-reconcile after Context "${context.name}" change failed:`,
-            error
+            { err: error }
           )
         }
       })
@@ -4234,13 +5427,18 @@ export class McpServerWatcher implements McpServerProvider {
       if (this.stopped || watchGeneration !== this.contextWatchGeneration) return
       if (!this.retireContextWatch(watchGeneration)) return
       if (err) {
-        console.error('[K8s] Context watch error:', err)
+        hccLogger.error('[K8s] Context watch error:', { err })
       }
-      console.log('[K8s] Context watch ended; recovering authoritative inventory...')
+      hccLogger.info('[K8s] Context watch ended; recovering authoritative inventory...')
       this.attemptContextCacheRecovery()
     }
 
-    const request = await this.watch.watch(path, { resourceVersion }, watchCallback, doneCallback)
+    const request = await this.watch.watch(
+      path,
+      { resourceVersion, allowWatchBookmarks: true },
+      watchCallback,
+      doneCallback
+    )
     if (this.stopped || watchGeneration !== this.contextWatchGeneration || watchEnded) {
       request.abort()
       return watchGeneration
@@ -4262,7 +5460,7 @@ export class McpServerWatcher implements McpServerProvider {
       this.hostWatchRequest.abort()
       this.hostWatchRequest = null
     }
-    console.log(`[K8s] Starting Host watch`)
+    hccLogger.info(`[K8s] Starting Host watch`)
     let watchEnded = false
 
     const watchCallback = async (
@@ -4292,7 +5490,7 @@ export class McpServerWatcher implements McpServerProvider {
         status: apiObj.status,
       }
 
-      console.log(`[K8s] Host watch event: ${type} for ${host.name}`)
+      hccLogger.info(`[K8s] Host watch event: ${type} for ${host.name}`)
 
       if (type !== 'ADDED' && type !== 'MODIFIED' && type !== 'DELETED') return
       const eventType: HostWatchEventType = type
@@ -4324,7 +5522,7 @@ export class McpServerWatcher implements McpServerProvider {
         await this.reconcileHostWatchEvent(eventType, host, eventRevision)
         this.completeHostWatchEvent(host.name, eventRevision)
       } catch (error) {
-        console.error(`[K8s] Host reconciliation failed for ${host.name}:`, error)
+        hccLogger.error(`[K8s] Host reconciliation failed for ${host.name}:`, { err: error })
         this.scheduleHostWatchReconcileRetry(eventType, host, eventRevision)
       }
 
@@ -4339,9 +5537,9 @@ export class McpServerWatcher implements McpServerProvider {
         try {
           await this.llmHookReconciler.reconcileNetworkPoliciesForHooks([...affectedHookIds])
         } catch (error) {
-          console.error(
+          hccLogger.error(
             `[K8s] LlmHook NetworkPolicy fan-out after Host "${host.name}" change failed:`,
-            error
+            { err: error }
           )
         }
       }
@@ -4354,7 +5552,9 @@ export class McpServerWatcher implements McpServerProvider {
         try {
           await this.llmHookReconciler.reconcileHostEgress(host)
         } catch (error) {
-          console.error(`[K8s] Host egress-to-hooks reconcile for "${host.name}" failed:`, error)
+          hccLogger.error(`[K8s] Host egress-to-hooks reconcile for "${host.name}" failed:`, {
+            err: error,
+          })
         }
       }
     }
@@ -4367,9 +5567,9 @@ export class McpServerWatcher implements McpServerProvider {
       this.hostWatchGeneration += 1
       this.clearAllHostWatchRetries()
       if (err) {
-        console.error('[K8s] Host watch error:', err)
+        hccLogger.error('[K8s] Host watch error:', { err })
       }
-      console.log('[K8s] Host watch ended; rebuilding the Host snapshot before watch recovery')
+      hccLogger.info('[K8s] Host watch ended; rebuilding the Host snapshot before watch recovery')
       this.attemptHostCacheRecovery()
     }
 
@@ -4390,6 +5590,7 @@ export class McpServerWatcher implements McpServerProvider {
    */
   async stop(): Promise<void> {
     this.stopped = true
+    this.stopNetworkPolicyPassWatchdog()
     this.externalEgressCoordinator.stop()
     this.retireMcpServerWatch()
     this.retireContextWatch()
@@ -4440,43 +5641,57 @@ export class McpServerWatcher implements McpServerProvider {
       clearInterval(this.gfsResyncTimer)
       this.gfsResyncTimer = null
     }
+    if (this.netPolResyncTimer) {
+      clearInterval(this.netPolResyncTimer)
+      this.netPolResyncTimer = null
+    }
+    if (this.netPolDefaultsResyncTimer) {
+      clearInterval(this.netPolDefaultsResyncTimer)
+      this.netPolDefaultsResyncTimer = null
+    }
+    if (this.verdictReobservationTimer) {
+      clearInterval(this.verdictReobservationTimer)
+      this.verdictReobservationTimer = null
+    }
+    this.netPolDefaultsOnlyRun = null
+    this.netPolConvergenceEnsureDefaults = false
     for (const timer of this.initialConvergenceRetryTimers.values()) {
       clearTimeout(timer)
     }
     this.initialConvergenceRetryTimers.clear()
     this.initialConvergenceRetryAttempts.clear()
     if (this.mcpWatchRequest) {
-      console.log('[K8s] Stopping McpServer watch')
+      hccLogger.info('[K8s] Stopping McpServer watch')
       this.mcpWatchRequest.abort()
       this.mcpWatchRequest = null
     }
     if (this.ctxWatchRequest) {
-      console.log('[K8s] Stopping Context watch')
+      hccLogger.info('[K8s] Stopping Context watch')
       this.ctxWatchRequest.abort()
       this.ctxWatchRequest = null
     }
     if (this.hostWatchRequest) {
-      console.log('[K8s] Stopping Host watch')
+      hccLogger.info('[K8s] Stopping Host watch')
       this.hostWatchRequest.abort()
       this.hostWatchRequest = null
     }
     if (this.sfsWatchRequest) {
-      console.log('[K8s] Stopping SharedFileSystem watch')
+      hccLogger.info('[K8s] Stopping SharedFileSystem watch')
       this.sfsWatchRequest.abort()
       this.sfsWatchRequest = null
     }
     if (this.gfsWatchRequest) {
-      console.log('[K8s] Stopping GlobalFileSystem watch')
+      hccLogger.info('[K8s] Stopping GlobalFileSystem watch')
       this.gfsWatchRequest.abort()
       this.gfsWatchRequest = null
     }
     if (this.ccWatchRequest) {
-      console.log('[K8s] Stopping CommunicationChannel watch')
+      hccLogger.info('[K8s] Stopping CommunicationChannel watch')
       this.ccWatchRequest.abort()
       this.ccWatchRequest = null
     }
     if (this.llmHookWatchRequest) {
-      console.log('[K8s] Stopping LlmHook watch')
+      hccLogger.info('[K8s] Stopping LlmHook watch')
       this.llmHookWatchRequest.abort()
       this.llmHookWatchRequest = null
     }
@@ -4494,7 +5709,9 @@ export class McpServerWatcher implements McpServerProvider {
  * Context-based filtering mirrors production behaviour:
  *   - If CLERUM_CONTEXTS is set, getServerInfosByContext reads those contexts
  *     and returns only the servers listed in the matching context's mcpServers list.
- *   - If CLERUM_CONTEXTS is NOT set, it falls back to matching by contextRef on the server.
+ *   - If CLERUM_CONTEXTS is NOT set, every context resolves to no servers: the
+ *     Context allowlist is the only server-context relation, so dev mode fails
+ *     closed instead of inventing one.
  */
 export class DevMcpServerProvider implements McpServerProvider {
   private servers: Map<string, McpServerCRD> = new Map()
@@ -4509,7 +5726,6 @@ export class DevMcpServerProvider implements McpServerProvider {
     return {
       name: server.name,
       description: server.spec.description,
-      contextRef: server.spec.contextRef,
       transport: server.spec.transport,
       auth: server.spec.auth,
       enabled: server.spec.enabled !== false,
@@ -4524,7 +5740,7 @@ export class DevMcpServerProvider implements McpServerProvider {
   /**
    * Get servers for a context.
    * If CLERUM_CONTEXTS was provided, uses the context's mcpServers allow-list
-   * (mirrors production behaviour). Otherwise falls back to contextRef matching.
+   * (mirrors production behaviour). Otherwise returns no servers.
    */
   async getServerInfosByContext(contextRef: string): Promise<McpServerInfo[]> {
     const context = this.contexts.get(contextRef)
@@ -4532,7 +5748,7 @@ export class DevMcpServerProvider implements McpServerProvider {
     if (context) {
       // Production-like behaviour: filter by the Context's mcpServers list
       const allowedNames = new Set(context.spec.mcpServers)
-      console.log(
+      hccLogger.info(
         `[Dev] Context "${contextRef}" allows servers: [${context.spec.mcpServers.join(', ')}]`
       )
 
@@ -4541,17 +5757,8 @@ export class DevMcpServerProvider implements McpServerProvider {
         .map(s => this.toServerInfo(s))
     }
 
-    if (this.contexts.size > 0) {
-      // Contexts are loaded but this one doesn't exist — return empty
-      console.warn(`[Dev] Context "${contextRef}" not found — returning no servers`)
-      return []
-    }
-
-    // Fallback: no contexts loaded, filter by contextRef on the server
-    console.log(`[Dev] No CLERUM_CONTEXTS set — falling back to contextRef matching`)
-    return this.getAllServers()
-      .filter(s => s.spec.contextRef === contextRef && s.spec.enabled !== false)
-      .map(s => this.toServerInfo(s))
+    hccLogger.warn(`[Dev] Context "${contextRef}" not found — returning no servers`)
+    return []
   }
 
   onChange(callback: () => void): void {
@@ -4560,7 +5767,7 @@ export class DevMcpServerProvider implements McpServerProvider {
 
   async start(): Promise<void> {
     // Load MCP servers
-    console.log(`[Dev] Loading MCP servers from CLERUM_MCP_SERVERS`)
+    hccLogger.info(`[Dev] Loading MCP servers from CLERUM_MCP_SERVERS`)
 
     for (const server of config.devMcpServers) {
       const serverWithNamespace: McpServerCRD = {
@@ -4568,30 +5775,28 @@ export class DevMcpServerProvider implements McpServerProvider {
         namespace: server.namespace || 'dev',
       }
       this.servers.set(server.name, serverWithNamespace)
-      console.log(`[Dev] Loaded server: ${server.name} (context: ${server.spec.contextRef})`)
+      hccLogger.info(`[Dev] Loaded server: ${server.name}`)
     }
 
-    console.log(`[Dev] Loaded ${this.servers.size} MCP server(s)`)
+    hccLogger.info(`[Dev] Loaded ${this.servers.size} MCP server(s)`)
 
     // Load contexts
     if (config.devContexts.length > 0) {
-      console.log(`[Dev] Loading Contexts from CLERUM_CONTEXTS`)
+      hccLogger.info(`[Dev] Loading Contexts from CLERUM_CONTEXTS`)
       for (const ctx of config.devContexts) {
         this.contexts.set(ctx.spec.contextId, ctx)
-        console.log(
+        hccLogger.info(
           `[Dev] Loaded context: ${ctx.name} → mcpServers=[${ctx.spec.mcpServers.join(', ')}]`
         )
       }
-      console.log(`[Dev] Loaded ${this.contexts.size} Context(s)`)
+      hccLogger.info(`[Dev] Loaded ${this.contexts.size} Context(s)`)
     } else {
-      console.log(
-        `[Dev] No CLERUM_CONTEXTS set — context filtering will fall back to contextRef matching`
-      )
+      hccLogger.info(`[Dev] No CLERUM_CONTEXTS set — every context will resolve to no servers`)
     }
   }
 
   async stop(): Promise<void> {
-    console.log('[Dev] Stopping dev provider')
+    hccLogger.info('[Dev] Stopping dev provider')
   }
 
   /** Add a server dynamically (useful for testing). */
@@ -4624,10 +5829,10 @@ export class DevMcpServerProvider implements McpServerProvider {
  */
 export function createMcpServerProvider(): McpServerProvider {
   if (config.devMode) {
-    console.log('[Provider] Creating dev mode provider')
+    hccLogger.info('[Provider] Creating dev mode provider')
     return new DevMcpServerProvider()
   } else {
-    console.log('[Provider] Creating K8s watcher provider (with reconciler)')
+    hccLogger.info('[Provider] Creating K8s watcher provider (with reconciler)')
     return new McpServerWatcher()
   }
 }
@@ -4763,6 +5968,14 @@ export function createMcpAuthorizationStore(provider: McpServerProvider): McpAut
           description: object.spec.description,
           transport: { ...object.spec.transport },
           auth: object.spec.auth ? { ...object.spec.auth } : undefined,
+          // grantScope drives the inventory authKind derivation (mini-spec 10 §3.1).
+          oauth: object.spec.oauth ? { ...object.spec.oauth } : undefined,
+          // Single source of truth for remote-ness, mirrors the reconciler's isRemote.
+          remote: !!object.spec.remote?.baseUrl,
+          // Transport quirk derived alongside remote (mini-spec 19 §D-8): the
+          // resource advertised bearer_methods_supported:["body"]. Non-secret;
+          // projected omit-when-false to the inventory in listServers.
+          bearerInBody: !!object.spec.oauth?.bearerInBody,
           enabled: object.spec.enabled !== false,
           status,
         }

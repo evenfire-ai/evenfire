@@ -196,6 +196,9 @@ export class WorkflowTriggerTool extends WorkflowTool {
             ...(this.workflowCallerContext.sourceThreadId
               ? { providerThreadId: this.workflowCallerContext.sourceThreadId }
               : {}),
+            ...(this.workflowCallerContext.communicationChannelRef
+              ? { communicationChannelRef: this.workflowCallerContext.communicationChannelRef }
+              : {}),
           }
         : undefined
     const approvalExecutionId = workflowTriggerApprovalExecutionId({

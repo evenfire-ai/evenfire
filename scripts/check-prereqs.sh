@@ -91,27 +91,27 @@ else
   MISSING=$((MISSING + 1))
 fi
 
-# ── Node.js (>= 24; Desktop/Electron validation wants 24.x) ───────────
+# ── Node.js (patched minimum; Desktop/Electron validation wants 24.x) ──
 # The platform itself runs in containers, so the quickstart only needs a
 # floor here. Pinning the whole install to 24.x would lock out newer runtimes
 # for a Desktop-only concern. Desktop validation is where 24.x is contractual:
-# CI pins node-version 24 and desktop-app/scripts/verify-electron-runtime.mjs
+# CI reads .nvmrc and desktop-app/scripts/verify-electron-runtime.mjs
 # enforces it before any Desktop test/build result counts.
 if command -v node >/dev/null 2>&1; then
   NODE_VER="$(node --version | sed 's/^v//')"
   NODE_MAJOR="${NODE_VER%%.*}"
-  if version_ge "$NODE_VER" "24.0.0"; then
+  if node "$SCRIPT_DIR/check-node-version.cjs" >/dev/null 2>&1; then
     ok "node     v${NODE_VER}"
     if [ "$NODE_MAJOR" != "24" ]; then
       warn "node     v${NODE_VER} runs the quickstart, but Desktop/Electron validation requires 24.x"
     fi
   else
-    err "node     v${NODE_VER} (need >= 24)"
+    err "node     v${NODE_VER} (need >= $(tr -d '[:space:]' < "$PROJECT_DIR/.nvmrc"))"
     hint "brew install node@24" "curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash - && sudo apt-get install -y nodejs"
     MISSING=$((MISSING + 1))
   fi
 else
-  err "node     not found (need >= 24)"
+  err "node     not found (need >= $(tr -d '[:space:]' < "$PROJECT_DIR/.nvmrc"))"
   hint "brew install node@24" "curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash - && sudo apt-get install -y nodejs"
   MISSING=$((MISSING + 1))
 fi
@@ -122,6 +122,16 @@ if command -v python3 >/dev/null 2>&1; then
 else
   err "python3  not found"
   hint "brew install python3" "sudo apt-get install -y python3"
+  MISSING=$((MISSING + 1))
+fi
+
+# ── jq ─────────────────────────────────────────────────────────────────
+# Instance bootstrap uses jq to preserve the user-managed context1.
+if command -v jq >/dev/null 2>&1; then
+  ok "jq       available"
+else
+  err "jq       not found (required for Context bootstrap)"
+  hint "brew install jq" "sudo apt-get install -y jq"
   MISSING=$((MISSING + 1))
 fi
 
@@ -225,7 +235,19 @@ echo
 . "$PROJECT_DIR/scripts/e2e/load-dotenv.sh"
 ENV_DIR="$(dotenv_canonical_dir "$PROJECT_DIR")"
 ENV_FILE="$ENV_DIR/.env"
-if [ ! -f "$ENV_FILE" ]; then
+if [ "${E2E_DISABLE_CANONICAL_DOTENV:-false}" = true ]; then
+  # Match the isolated test loader: never inspect the canonical .env and
+  # require the caller to provide its local test credential explicitly.
+  # shellcheck source=scripts/e2e/admin-credentials.sh
+  . "$PROJECT_DIR/scripts/e2e/admin-credentials.sh"
+  if e2e_resolve_admin_password "$PROJECT_DIR" >/dev/null; then
+    ok "isolated test environment: local admin credential set"
+  else
+    err "isolated test environment requires a local admin credential"
+    MISSING=$((MISSING + 1))
+  fi
+  warn "isolated test environment uses local test integration configuration"
+elif [ ! -f "$ENV_FILE" ]; then
   err ".env     not found at ${ENV_FILE} — setup aborts in Step 1"
   if [ "$ENV_DIR" != "$PROJECT_DIR" ]; then
     echo    "        This is a Git worktree; setup reads the primary checkout's .env,"
@@ -295,11 +317,20 @@ azure:AZURE_OPENAI_API_KEY"
   if [ -n "$LLM_KEYS_SET" ]; then
     ok ".env     LLM key set —$LLM_KEYS_SET"
   else
-    # Non-fatal: setup boots with test placeholders (default zai). The agent
-    # just can't reach a model until a real key is added — matches the
-    # "optional" behavior documented in docs/deploy/minikube.md.
-    warn ".env     no LLM key set — setup will boot with placeholders (default zai); the agent can't call a model until you add one"
-    echo    "        Set one of 22 providers in .env (OPENAI_API_KEY / CLAUDE_API_KEY / GEMINI_API_KEY / GROQ_API_KEY / MISTRAL_API_KEY …); setup infers the provider. Full list: docs/deploy/llm-providers.md"
+    # Non-fatal: setup boots with test placeholders (default
+    # openai/gpt-5.4-mini). The agent just can't reach a model until a real
+    # key is added — matches the "optional" behavior documented in
+    # docs/deploy/minikube.md.
+    warn ".env     no LLM key set — setup will boot with placeholders (default openai/gpt-5.4-mini); the agent can't call a model until you add one"
+    echo    "        Set one of 22 providers in .env (OPENAI_API_KEY / CLAUDE_API_KEY / GEMINI_API_KEY / GROQ_API_KEY / MISTRAL_API_KEY …). Setup infers the provider from OPENAI_API_KEY / CLAUDE_API_KEY / ZAI_API_KEY / BAILIAN_API_KEY; any other provider needs CLERUM_MODEL_PROVIDER and CLERUM_MODEL_NAME. Full list: docs/deploy/llm-providers.md"
+  fi
+
+  # CLERUM_MODEL_NAME names one provider's model; without CLERUM_MODEL_PROVIDER
+  # full-setup.sh refuses it (scripts/minikube/host-model.sh) rather than pair
+  # it with whichever key is present.
+  if [ -n "$(env_value CLERUM_MODEL_NAME "$ENV_FILE")" ] &&
+     [ -z "$(env_value CLERUM_MODEL_PROVIDER "$ENV_FILE")" ]; then
+    warn ".env     CLERUM_MODEL_NAME is set without CLERUM_MODEL_PROVIDER — full-setup will refuse it; set both, or remove CLERUM_MODEL_NAME"
   fi
 
   # Provider/key consistency — non-fatal, catches a common mismatch.
@@ -331,6 +362,6 @@ if [ "$MISSING" -eq 0 ]; then
   exit 0
 else
   echo -e "${RED}${BOLD}${MISSING} required prerequisite(s) missing.${NC} Install the item(s) above, then re-run ${BOLD}make prereqs${NC}."
-  echo    "Full walkthrough: docs/get-started/minikube.md"
+  echo    "Full walkthrough: docs/get-started/quickstart.md"
   exit 1
 fi

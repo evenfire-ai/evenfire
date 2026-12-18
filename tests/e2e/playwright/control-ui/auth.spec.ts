@@ -25,8 +25,7 @@ test.describe('Control UI — Auth', () => {
   test('unauthenticated deep-link to a host detail page shows the login form, not host data', async ({
     page,
   }) => {
-    // Negative route-guard: a direct visit to a protected entity route without
-    // a session must land on the login form and must NOT leak host content.
+    // E2E_GUARDIAN_NAVIGATION: negative-route-guard — unauthenticated protected host detail
     await page.goto('/hosts/chatllm')
     await expect(page.locator(CUI_AUTH.USERNAME_INPUT)).toBeVisible()
     await expect(page.locator(CUI_AUTH.SIGN_IN_BUTTON)).toBeVisible()
@@ -71,7 +70,7 @@ test.describe('Control UI — Auth', () => {
 
     // All main tabs visible
     await expect(page.locator(CUI_DASHBOARD.TAB_AGENTS)).toBeVisible()
-    await expect(page.locator(CUI_DASHBOARD.TAB_CONTEXTS)).toBeVisible()
+    await expect(page.locator(CUI_DASHBOARD.TAB_MARKETPLACE)).toBeVisible()
     await expect(page.locator(CUI_DASHBOARD.TAB_MCP_SERVERS)).toBeVisible()
     await expect(page.locator(CUI_DASHBOARD.TAB_CHANNELS)).toBeVisible()
     await expect(page.locator(CUI_DASHBOARD.TAB_MEMBERS_TEAMS)).toBeVisible()
@@ -97,6 +96,7 @@ test.describe('Control UI — Auth', () => {
     })
 
     // Logout
+    await page.click(CUI_DASHBOARD.SETTINGS_MENU_BUTTON)
     await page.click(CUI_DASHBOARD.LOGOUT_BUTTON)
     await expect(page.locator(CUI_AUTH.PAGE_HEADING)).toBeVisible({
       timeout: 10_000,

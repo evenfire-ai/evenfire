@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import {
   deleteAdminTeam,
   deleteAdminUser,
+  formatApiError,
   getAdminTeams,
   getAdminUserTeams,
   getProfileAdminOverview,
@@ -119,7 +120,35 @@ describe('ProfileAdminHome — members invitations', () => {
     expect(screen.queryByText('Pending Invitee')).not.toBeInTheDocument()
     expect(screen.getByText('Accepted Invitee')).toBeInTheDocument()
     expect(screen.getByLabelText('Invitation accepted, password setup pending')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Resend invite' })).toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for invitation to pending@example.com' })
+    )
+    expect(screen.getByRole('menuitem', { name: 'Resend' })).toBeInTheDocument()
+  })
+
+  it('hides the pending invitations section when there are no pending invitations', async () => {
+    vi.mocked(getProfileAdminOverview).mockResolvedValueOnce({
+      teams: [{ id: 'team-1', name: 'Marketing', memberCount: 1 }],
+      users: [
+        {
+          id: 'user-1',
+          email: 'member@example.com',
+          name: 'Member Example',
+          picture: null,
+          displayName: 'Member Example',
+          activeTeamCount: 1,
+        },
+      ],
+      pendingInvitations: [],
+      teamAgentCounts: { 'team-1': 0 },
+      teamContextCounts: { 'team-1': 0 },
+    })
+
+    renderProfileAdminHome()
+
+    expect(await screen.findByText('Member Example')).toBeInTheDocument()
+    expect(screen.queryByText('Pending invitations')).toBeNull()
+    expect(screen.queryByText('No pending invitations.')).toBeNull()
   })
 
   it('keeps the new create member route as the add-member flow', async () => {
@@ -138,15 +167,11 @@ describe('ProfileAdminHome — members invitations', () => {
     const memberRow = await screen.findByLabelText('Open member Accepted Invitee')
 
     fireEvent.click(memberRow)
-    expect(mockPush).toHaveBeenCalledWith(
-      '/users-and-teams/users/accepted-password-pending-user/contact'
-    )
+    expect(mockPush).toHaveBeenCalledWith('/users-and-teams/users/accepted-password-pending-user')
 
     mockPush.mockClear()
     fireEvent.keyDown(memberRow, { key: 'Enter' })
-    expect(mockPush).toHaveBeenCalledWith(
-      '/users-and-teams/users/accepted-password-pending-user/contact'
-    )
+    expect(mockPush).toHaveBeenCalledWith('/users-and-teams/users/accepted-password-pending-user')
   })
 
   it('does not open a member detail page from row action buttons', async () => {
@@ -154,7 +179,9 @@ describe('ProfileAdminHome — members invitations', () => {
 
     await screen.findByLabelText('Open member Accepted Invitee')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete member Accepted Invitee' }))
+    const trigger = screen.getByRole('button', { name: 'Actions for member Accepted Invitee' })
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    fireEvent.click(trigger)
 
     expect(mockPush).not.toHaveBeenCalled()
   })
@@ -164,17 +191,8 @@ describe('ProfileAdminHome — members invitations', () => {
 
     await screen.findByLabelText('Open member Accepted Invitee')
 
-    const createAdminButton = screen.getByRole('button', {
-      name: 'Create admin for member Accepted Invitee',
-    })
-    expect(createAdminButton).toHaveAttribute('title', 'Create admin')
-    expect(createAdminButton.querySelector('svg')).toHaveAttribute(
-      'data-relationship-role',
-      'admin'
-    )
-    expect(createAdminButton.querySelector('svg')).toHaveAttribute('data-create-badge', 'true')
-
-    fireEvent.click(createAdminButton)
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Create administrator access' }))
 
     expect(mockPush).toHaveBeenCalledWith(
       '/users-and-teams/admins/new?email=accepted%40example.com&name=Accepted+Invitee&step=review&source=member'
@@ -201,14 +219,8 @@ describe('ProfileAdminHome — members invitations', () => {
     })
     renderProfileAdminHome()
 
-    const viewAdminButton = await screen.findByRole('button', {
-      name: 'View admin for member Member',
-    })
-    expect(viewAdminButton).toHaveAttribute('title', 'View admin')
-    expect(viewAdminButton.querySelector('svg')).toHaveAttribute('data-relationship-role', 'admin')
-    expect(viewAdminButton.querySelector('svg')).not.toHaveAttribute('data-create-badge')
-
-    fireEvent.click(viewAdminButton)
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for member Member' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'View administrator access' }))
 
     expect(mockPush).toHaveBeenCalledWith('/users-and-teams/admins?highlightAdminId=admin-1')
   })
@@ -219,11 +231,11 @@ describe('ProfileAdminHome — members invitations', () => {
     const teamRow = await screen.findByLabelText('Open team Marketing')
 
     fireEvent.click(teamRow)
-    expect(mockPush).toHaveBeenCalledWith('/users-and-teams/teams/team-1/members')
+    expect(mockPush).toHaveBeenCalledWith('/users-and-teams/teams/team-1')
 
     mockPush.mockClear()
     fireEvent.keyDown(teamRow, { key: ' ' })
-    expect(mockPush).toHaveBeenCalledWith('/users-and-teams/teams/team-1/members')
+    expect(mockPush).toHaveBeenCalledWith('/users-and-teams/teams/team-1')
   })
 
   it('does not open a team detail page from row action buttons', async () => {
@@ -231,7 +243,9 @@ describe('ProfileAdminHome — members invitations', () => {
 
     await screen.findByLabelText('Open team Marketing')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete team Marketing' }))
+    const trigger = screen.getByRole('button', { name: 'Actions for team Marketing' })
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    fireEvent.click(trigger)
 
     expect(mockPush).not.toHaveBeenCalled()
   })
@@ -307,7 +321,10 @@ describe('ProfileAdminHome — members invitations', () => {
 
     await waitFor(() => expect(screen.getByText('Pending invitations')).toBeInTheDocument())
 
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for invitation to pending@example.com' })
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Cancel' }))
 
     expect(screen.getByRole('alertdialog', { name: 'Cancel invitation?' })).toBeInTheDocument()
 
@@ -323,7 +340,8 @@ describe('ProfileAdminHome — members invitations', () => {
 
     await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
 
-    fireEvent.click(screen.getByLabelText('Delete member Accepted Invitee'))
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete member' }))
 
     await waitFor(() => {
       expect(screen.getByRole('checkbox', { name: /Delete empty teams too/ })).toBeInTheDocument()
@@ -355,7 +373,8 @@ describe('ProfileAdminHome — members invitations', () => {
     renderProfileAdminHome()
 
     await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
-    fireEvent.click(screen.getByLabelText('Delete member Accepted Invitee'))
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete member' }))
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Delete account' })).toBeEnabled()
     )
@@ -370,5 +389,48 @@ describe('ProfileAdminHome — members invitations', () => {
     expect(vi.mocked(deleteAdminUser).mock.calls[1]?.[1]).toEqual(
       vi.mocked(deleteAdminUser).mock.calls[0]?.[1]
     )
+  })
+
+  async function openDeleteTeamDialog() {
+    renderProfileAdminHome('teams')
+    await screen.findByLabelText('Open team Marketing')
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for team Marketing' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    return screen.findByRole('alertdialog')
+  }
+
+  function conflictError(code: string) {
+    return formatApiError(
+      new Response(null, { status: 409, statusText: 'Conflict' }),
+      JSON.stringify({ error: code })
+    )
+  }
+
+  it('does not promise to delete active memberships in the delete-team dialog', async () => {
+    const dialog = await openDeleteTeamDialog()
+
+    expect(dialog).not.toHaveTextContent(/all memberships/i)
+    expect(dialog).toHaveTextContent('Only a team with no active members can be deleted')
+    expect(dialog).toHaveTextContent('a team referenced by workflow audit history is kept')
+  })
+
+  it.each([
+    [
+      'team_not_empty',
+      'This team still has active members. Remove every member from the team, then delete it.',
+    ],
+    [
+      'team_has_audit_history',
+      'This team cannot be deleted because workflow audit history references it, and audit history is retained.',
+    ],
+  ])('explains a %s 409 in the delete-team dialog', async (code, message) => {
+    vi.mocked(deleteAdminTeam).mockRejectedValueOnce(conflictError(code))
+    const dialog = await openDeleteTeamDialog()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete team' }))
+
+    await waitFor(() => expect(dialog).toHaveTextContent(message))
+    expect(dialog).not.toHaveTextContent(code)
+    expect(deleteAdminTeam).toHaveBeenCalledWith('team-1')
   })
 })

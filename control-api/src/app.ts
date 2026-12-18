@@ -1,4 +1,5 @@
-import express from 'express'
+import express, { type RequestHandler } from 'express'
+import { posix } from 'node:path'
 import { config } from './config.js'
 import type { DbClient } from './db.js'
 import { clerumErrorHandler } from './http/errorHandler.js'
@@ -10,6 +11,7 @@ import {
   createTracingInFlightLimiter,
   getTracingMaxInFlight,
 } from './middleware/tracingSubmitterAuth.js'
+import { createCimdRouter } from './oauth/cimd.js'
 import { createAdminAuthRouter } from './routes/admin/auth.js'
 import { createAdminRouter } from './routes/admin/index.js'
 import { createWorkflowsAdminRouter } from './routes/admin/workflows/index.js'
@@ -18,18 +20,23 @@ import { createExternalRouter } from './routes/external/index.js'
 import { createOAuthCallbackRouter } from './routes/external/oauthCallback.js'
 import { createGfsRouter } from './routes/gfs/index.js'
 import { createHealthRouter } from './routes/health.js'
+import { createInternalActionAuthorityCheckpointRouter } from './routes/internal/actionAuthorityCheckpoint.js'
+import { createInternalActionAuthorityHostWakeRouter } from './routes/internal/actionAuthorityHostWake.js'
 import { createInternalAdministrativeEventsRouter } from './routes/internal/administrativeEvents.js'
 import { createInternalAgentRunEventsRouter } from './routes/internal/agentRunEvents.js'
 import { createInternalBudgetsCheckRouter } from './routes/internal/budgetsCheck.js'
 import { createInternalInfrastructureTelemetryEventsRouter } from './routes/internal/infrastructureTelemetryEvents.js'
+import { createInternalLlmProviderAttemptRoutes } from './routes/internal/llmProviderAttempts.js'
 import { createInternalOAuthRouter } from './routes/internal/oauth.js'
 import { createInternalPluginWorkloadSdkRouter } from './routes/internal/pluginWorkloadSdk.js'
+import { createInternalPr2ReadinessEvidenceRouter } from './routes/internal/pr2ReadinessEvidence.js'
 import { createInternalSandboxUiRouter } from './routes/internal/sandboxUi.js'
 import { createInternalApprovalPromptHistoryRouter } from './routes/internal/tracing/approvalPromptHistory.routes.js'
 import { createInternalUsageEventsRouter } from './routes/internal/usageEvents.js'
 import { createInternalWebhooksRouter } from './routes/internal/webhooks.js'
 import { createInternalWorkflowApprovalReaderRouter } from './routes/internal/workflowApprovalReader.js'
 import { createMcpHostRoutes } from './routes/mcp-host/index.js'
+import { createMcpOauthRouter } from './routes/mcpOauth.js'
 import { createMetricsRouter } from './routes/metrics.js'
 import { createRecipeOauthRouter } from './routes/recipeOauth.js'
 import { createRegistryRouter } from './routes/registry.js'
@@ -64,6 +71,38 @@ const RPC_HOST_ACCESS_PATH = /^\/api\/v1\/rpc\/access\/users\/[^/]+\/mcp-hosts\/
 // byte or buffer the whole part in the control plane.
 const GFS_UPLOAD_PART_PATH =
   /^\/api\/v1\/(?:gfs\/proxy\/v1|external\/gfs)\/uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/parts\/[0-9]+$/i
+// Authorize parses its own JSON, up to the larger of the Codex and Grok visual
+// envelopes (35 MiB), after the cheap limiter and JWT.
+// The global 150mb parser must not buffer an unauthenticated body.
+const LLM_AUTHORIZE_PATH = /^\/api\/v1\/mcp-host\/llm\/provider-attempts\/authorize\/?$/i
+// Session catalog ingest batches and rebuild phases parse their own JSON with
+// a 256 KiB cap before the JWT; the global 150mb parser must not buffer the
+// unauthenticated body first.
+const SESSION_CATALOG_EVENTS_PATH = /^\/api\/v1\/mcp-host\/session-catalog\/events\/?$/i
+const SESSION_CATALOG_REBUILD_PATH = /^\/api\/v1\/mcp-host\/session-catalog\/rebuild\/?$/i
+
+// nginx selects the authorize location on the percent-decoded, dot-resolved,
+// slash-collapsed URI. Apply the same canonicalization here, so an alias that
+// nginx admitted with the 35 MiB allowance cannot reach the global parser.
+// Returns null when the path holds a malformed percent escape.
+function canonicalRequestPath(path: string): string | null {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(path)
+  } catch (err) {
+    if (err instanceof URIError) return null
+    throw err
+  }
+  return posix.normalize(decoded).replace(/\/+/g, '/')
+}
+
+/**
+ * The JSON 404 for any request no route answered. Exported so the contract
+ * test records the same body the app sends.
+ */
+export const externalNotFoundHandler: RequestHandler = (_req, res) => {
+  res.status(404).json({ error: 'Not Found' })
+}
 
 export function createApp(gateway: K8sGateway) {
   const traceIngestDb: DbClient = meterTracingDbClient({
@@ -71,7 +110,9 @@ export function createApp(gateway: K8sGateway) {
   })
   const app = express()
   app.set('trust proxy', 1)
-  const jsonBodyParser = express.json({ limit: config.jsonBodyLimit })
+  // Reject compressed JSON before inflation: this parser runs before
+  // authentication, and a small encoded body can allocate a much larger one.
+  const jsonBodyParser = express.json({ limit: config.jsonBodyLimit, inflate: false })
   const tracingInFlightLimiter = createTracingInFlightLimiter(getTracingMaxInFlight())
   app.use((req, res, next) => {
     if (req.method === 'POST' && req.path.startsWith(TRACING_INTERNAL_PATH_PREFIX)) {
@@ -85,6 +126,28 @@ export function createApp(gateway: K8sGateway) {
     if (req.method === 'PUT' && GFS_UPLOAD_PART_PATH.test(req.path)) {
       next()
       return
+    }
+    // Match the exemption on the canonical path without changing request
+    // routing. An alias that is not the routed path gets no body parser at
+    // all and ends in the routing 401/404; only the exact route parses its
+    // body, after the limiter and JWT. Express also permits repeated
+    // separators at router mount boundaries, which the canonical form covers.
+    if (req.method === 'POST') {
+      const canonicalPath = canonicalRequestPath(req.path)
+      if (canonicalPath === null) {
+        // The path cannot be classified, so its body is not parsed. The raw
+        // URI is not logged: it is caller-controlled.
+        res.status(400).json({ error: 'invalid_request' })
+        return
+      }
+      if (
+        LLM_AUTHORIZE_PATH.test(canonicalPath) ||
+        SESSION_CATALOG_EVENTS_PATH.test(canonicalPath) ||
+        SESSION_CATALOG_REBUILD_PATH.test(canonicalPath)
+      ) {
+        next()
+        return
+      }
     }
     jsonBodyParser(req, res, next)
   })
@@ -162,6 +225,9 @@ export function createApp(gateway: K8sGateway) {
   // mcp-host runtime routes use mcpHostJwt; provisioner issuance routes use InternalControl JWT.
   // Must be mounted BEFORE requireInternalToken which would block them.
   api.use(createMcpHostRoutes(gateway, directRunAttributionBindingService))
+  api.use(createInternalActionAuthorityCheckpointRouter(gateway))
+  api.use(createInternalPr2ReadinessEvidenceRouter())
+  api.use(createInternalActionAuthorityHostWakeRouter(gateway))
   api.use(
     createInternalAgentRunEventsRouter({
       submit: input => tracingSubmissionService.submit(input),
@@ -192,11 +258,19 @@ export function createApp(gateway: K8sGateway) {
   // parameter, not a Clerum cookie or service token. Mounted BEFORE
   // requireInternalToken so the public can hit it.
   api.use(createOAuthCallbackRouter(gateway))
+  // CIMD (SEP-991): public GET of the platform's OAuth Client ID Metadata
+  // Document for the remote MCP-OAuth lane. Read-only, no auth — a remote AS
+  // fetches it. Mounted BEFORE requireInternalToken so it stays public.
+  api.use(createCimdRouter())
   api.use(createAuthRoutes(gateway))
   // Recipe OAuth broker — background workloads present a per-recipe broker
   // token (Bearer, aud=oauth-broker). Auth is the broker token itself, not a
   // Clerum cookie or service token, so it is mounted BEFORE requireInternalToken.
   api.use(createRecipeOauthRouter(gateway))
+  // OAuth mcp-server broker (U1): POST /api/v1/mcp-oauth/user-token, gated by
+  // the mcp-host control JWT + scope oauth:user-token (self-authenticating, like
+  // the recipe broker — mounted before the internal-token gate below).
+  api.use(createMcpOauthRouter(gateway))
 
   // Workflow trigger endpoints use control-ui JWT auth (admin users).
   // Mounted BEFORE requireInternalToken — same pattern as mcpHost.
@@ -241,11 +315,10 @@ export function createApp(gateway: K8sGateway) {
   // gates the boundary; the public-facing cookie-authed endpoints live in
   // rpc-proxy and forward here with the user identity asserted in the body.
   api.use(createInternalOAuthRouter(gateway))
+  api.use(createInternalLlmProviderAttemptRoutes(gateway.llmAllowedModelsConfigMap()))
   app.use('/api/v1', api)
 
-  app.use((_req, res) => {
-    res.status(404).json({ error: 'Not Found' })
-  })
+  app.use(externalNotFoundHandler)
 
   app.use(clerumErrorHandler)
 
