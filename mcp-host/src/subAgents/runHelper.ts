@@ -305,6 +305,7 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
       reason: outcome.reason,
       duration_ms: durationMs,
       needs_approval_count: needsApproval.length,
+      denied_count: denied.length,
     },
     'Helper finished'
   )

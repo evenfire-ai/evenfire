@@ -735,6 +735,29 @@ describe('runHelper with cards: deny', () => {
     ])
     expect(stub.recordDenial).toHaveBeenCalledTimes(1)
   })
+  it('helper_finished counts the denied calls beside the handed-back ones, with no tool, command or label', async () => {
+    const info = vi.spyOn(logger, 'info')
+    const { loop } = makeLoop({
+      carded: { [SHELL]: {} },
+      results: [
+        toolCalls(call('c1', SHELL, { command: 'make deploy' })),
+        toolCalls(call('c2', SHELL, { command: 'make deploy' })),
+        text('done'),
+      ],
+    })
+    const stub = stubPort(atFront({ kind: 'deny', userId: 'u-9' }))
+
+    const r = await runHelper(input(stub.port, { helperKey: 'h1' }), loop)
+
+    expect(r.denied).toHaveLength(2)
+    const finished = info.mock.calls
+      .map(c => c[0] as Record<string, unknown>)
+      .filter(o => typeof o === 'object' && o.event === 'helper_finished')
+    expect(finished).toEqual([
+      expect.objectContaining({ helper_key: 'h1', needs_approval_count: 0, denied_count: 2 }),
+    ])
+    expect(JSON.stringify(finished)).not.toMatch(/make deploy|shell_exec|jira/)
+  })
 })
 
 describe('runHelper with cards: expiry', () => {
