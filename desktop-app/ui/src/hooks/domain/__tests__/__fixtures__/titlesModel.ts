@@ -357,7 +357,7 @@ function upsertProvisional(w: World, key: Key, title: string) {
 /** A hydration's title is on disk (the index), never a local title. */
 function upsertHydrated(w: World, key: Key, meta: CatalogLocalEntry) {
   if (!present(w, 'agent:a', key)) w.model.observation.delete(cell('agent:a', key))
-  w.h.feeds.upsertHydratedEntry(AGENT, meta, meta.title)
+  w.h.feeds.upsertHydratedEntry(AGENT, meta)
 }
 
 /**

@@ -1,11 +1,13 @@
 import { useCallback } from 'react'
 import type {
+  CatalogHideItem,
   CatalogSessionsPage,
   CatalogSessionsQuery,
   ChatAuthorityScope,
   ChatCreateOptions,
   ChatDeleteFence,
   ChatMessage,
+  ChatTombstoneAck,
   ReplaceChatMessagesOptions,
   SessionMessagesQuery,
 } from '../../../src/types'
@@ -155,6 +157,20 @@ export function useChatStore() {
     []
   )
   const getIndex = useCallback((agentRef: string) => window.clerum.chat.getIndex(agentRef), [])
+  const listUnackedTombstones = useCallback(
+    (scope: ChatAuthorityScope) => window.clerum.chat.listUnackedTombstones(scope),
+    []
+  )
+  const ackTombstones = useCallback(
+    (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
+      window.clerum.chat.ackTombstones(scope, acks),
+    []
+  )
+  const hideCatalogSessions = useCallback(
+    (scope: ChatAuthorityScope, items: CatalogHideItem[]) =>
+      window.clerum.catalog.hideSessions(scope, items),
+    []
+  )
 
   const loadSessionMessages = useCallback(
     (hostRef: string, agent: string, chatId: string, query: SessionMessagesQuery = {}) =>
@@ -248,6 +264,9 @@ export function useChatStore() {
     clearUnreadTerminal,
     setLastActive,
     getIndex,
+    listUnackedTombstones,
+    ackTombstones,
+    hideCatalogSessions,
     loadSessionMessages,
     getContextBreakdown,
     getHostModels,

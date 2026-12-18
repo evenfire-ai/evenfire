@@ -122,6 +122,8 @@ export function useChatListContext() {
     activeChatId: active,
     latestChatSessions: seed.sessions,
     latestChatSessionsLoading: false,
+    // Every session the fixture shows is in `all`: the union is that list.
+    sessionUnion: seed.sessions,
     sessionStateByChatKey: {},
   }
 }

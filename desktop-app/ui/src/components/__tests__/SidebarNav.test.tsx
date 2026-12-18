@@ -34,6 +34,8 @@ vi.mock('@contexts/ChatListContext', () => ({
     activeChatId: null,
     latestChatSessions: sidebarNavChatState.latestChatSessions,
     latestChatSessionsLoading: false,
+    // The sidebar is the only surface here: the union is `all`.
+    sessionUnion: sidebarNavChatState.latestChatSessions,
     sessionStateByChatKey: {},
   }),
 }))
@@ -56,6 +58,8 @@ vi.mock('@contexts/NavigationContext', () => ({
 vi.mock('@hooks/domain/useAgentsDataController', () => ({
   useAgentsDataController: () => ({
     agentDisplayByName: sidebarNavChatState.agentDisplayByName,
+    // Every listed session's agent is in the access list, as the feeds keep it.
+    agentNames: [...new Set(sidebarNavChatState.latestChatSessions.map(s => s.agentRef))],
   }),
 }))
 // The real tree pulls TanStack Query and GFS contexts; the sidebar tests only

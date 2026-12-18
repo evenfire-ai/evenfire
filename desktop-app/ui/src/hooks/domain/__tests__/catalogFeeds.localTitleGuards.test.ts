@@ -165,7 +165,7 @@ describe('a hydration snapshot over a navigation title (only renames write the l
     h.feeds.upsertProvisionalEntry('a', 'k', 'Server title')
     // E-HY over the existing entry.
     const meta = (await h.store.getIndex('a')).chats.find(chat => chat.id === 'k')!
-    h.feeds.upsertHydratedEntry('a', meta, meta.title)
+    h.feeds.upsertHydratedEntry('a', meta)
 
     expect(rowIn('agent:a', 'k')).toMatchObject({ title: 'New Chat', titleSource: 'local' })
   })

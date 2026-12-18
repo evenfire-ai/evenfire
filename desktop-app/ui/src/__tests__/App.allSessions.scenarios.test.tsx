@@ -756,6 +756,77 @@ describe('All sessions labels and agent filter', () => {
     )
   })
 
+  it('a session past the sidebar preview shows its state badge in the table, described on the row without changing its name', async () => {
+    const bridge = installShellBridge()
+    addOlderChatsOfA()
+    // Two sessions older than every session the sidebar previews, served only
+    // by the catalog: one with a task running on its host, one idle.
+    const catalogServer = (bridge as unknown as MockClerum).catalogServer
+    const olderOnServer = [
+      dbRow(B, 'chat-b-running', Date.parse('2026-10-02T10:00:00.000Z'), {
+        title: 'Chat B running',
+        state: 'processing',
+        activeTaskId: 'task-1',
+      }),
+      dbRow(B, 'chat-b-idle', Date.parse('2026-10-01T10:00:00.000Z'), { title: 'Chat B idle' }),
+    ]
+    bridge.catalog.listSessions = vi.fn((query: CatalogSessionsQuery = {}) => {
+      catalogServer.setRows([...catalogRowsFor(), ...olderOnServer])
+      return catalogServer.listSessions(query)
+    })
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    clickShowAll()
+    await settle()
+
+    // What the user sees on one table row, and what a screen reader announces
+    // for it: its name and, as its description, the cells and badge it shows.
+    const shown = (agentRef: string, chatId: string) => {
+      const row = tableRow(agentRef, chatId)!
+      const badges = [...row.querySelectorAll('.badge')].map(badge =>
+        badge.getAttribute('aria-label')
+      )
+      const visible = [
+        row.querySelector('.all-sessions-row__agent')!.textContent,
+        row.querySelector('.all-sessions-row__time')!.textContent,
+        ...badges,
+      ].join(' ')
+      const button = within(row).getByRole('button')
+      return {
+        inSidebar:
+          document.querySelector(
+            `[data-testid="latest-session-row"][data-agent-ref="${agentRef}"][data-chat-id="${chatId}"]`
+          ) !== null,
+        badges,
+        name: button.getAttribute('aria-label'),
+        describedByWhatItShows:
+          within(row).queryByRole('button', { description: visible }) !== null,
+      }
+    }
+
+    expectState(
+      'state badges past the sidebar preview',
+      {
+        running: shown(B, 'chat-b-running'),
+        idle: shown(B, 'chat-b-idle'),
+      },
+      {
+        running: {
+          inSidebar: false,
+          badges: ['Running'],
+          name: 'Open Chat B running',
+          describedByWhatItShows: true,
+        },
+        idle: {
+          inSidebar: false,
+          badges: [],
+          name: 'Open Chat B idle',
+          describedByWhatItShows: true,
+        },
+      }
+    )
+  })
+
   it('S-17: filtering by one of two agents with the same name shows only its rows, also after the labels change; a team without it empties the list but keeps the filter', async () => {
     const bridge = await bootWithCollidingNames()
     clickShowAll()

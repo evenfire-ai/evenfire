@@ -64,8 +64,8 @@ async function settle(times = 2) {
 
 const current = () => app!.result.current
 
-async function boot() {
-  handle = extendMockClerumForAppController(clerum, { agentNames: [AGENT] })
+async function boot(agentNames = [AGENT]) {
+  handle = extendMockClerumForAppController(clerum, { agentNames })
   app = renderAppController()
   await waitFor(() => expect(current().booting).toBe(false), SLOW)
   await waitFor(() => expect(current().isAuthenticated).toBe(true), SLOW)
@@ -251,4 +251,86 @@ describe('the catalog does not re-seed a deleted chat', () => {
       expect(approves()).toEqual([])
     }
   )
+})
+
+/**
+ * The same delete with the hide tab's surfaces: the All sessions table's own feed
+ * and a team switch, each landing inside the held `chat:delete`.
+ */
+describe('neither the sessions table nor a new team re-seeds a deleted chat', () => {
+  const OTHER = 'agent-b'
+
+  it.each([
+    { filter: AGENT, feed: `agent ${AGENT}` },
+    { filter: null, feed: 'all' },
+  ] as const)(
+    'the table feed ($feed) mounted inside the delete re-seeds nothing',
+    async ({ filter }) => {
+      clerum.catalogServer.setRows([
+        connectRow(),
+        dbRow(OTHER, 'c2', ROW_AT + 1000, { state: 'idle' }),
+      ])
+      await boot([AGENT, OTHER])
+      await waitFor(() => expect(badge()).toBe('awaiting_approval'), SLOW)
+      // The table filters by an agent other than the selected one.
+      act(() => {
+        current().handleSelectChatAgent(OTHER, { chatId: 'c2' })
+      })
+      await waitFor(() => expect(current().activeChatId).toBe('c2'), SLOW)
+      await settle()
+      const deleting = await heldDelete()
+      clerum.catalogServer.holdCalls(true)
+      // Past the head cooldown: the `all` feed the sidebar already mounted asks too.
+      vi.setSystemTime(Date.now() + PAST_HEAD_COOLDOWN_MS)
+      const before = clerum.catalogServer.calls.length
+      let unmountTable = () => {}
+      act(() => {
+        unmountTable = current().mountSessionsTableFeed(filter)
+      })
+      await waitFor(() => expect(clerum.catalogServer.pending().length).toBeGreaterThan(0), SLOW)
+      const sent = clerum.catalogServer.calls.slice(before)
+      const tablePages = sent.filter(call => (call.query.agent ?? null) === filter)
+      expect(tablePages.length).toBeGreaterThan(0)
+      await act(async () => {
+        tablePages.forEach(call => call.release())
+      })
+      await settle()
+      // The hole is reached: the table's page re-seeded the chat inside the delete.
+      expect(badge()).toBe('awaiting_approval')
+      clerum.catalogServer.holdCalls(false)
+      expect(await deleting.finish()).toBe('deleted')
+      await act(async () => {
+        sent.filter(call => !call.settled).forEach(call => call.release())
+      })
+      await settle()
+      expect(badge()).toBeUndefined()
+      approveMock().mockResolvedValue(undefined)
+      await completeOauth()
+      expect(approves()).toEqual([])
+      act(() => unmountTable())
+    }
+  )
+
+  it('a team switch inside the delete leaves no entry in the new scope', async () => {
+    clerum.catalogServer.setRows([connectRow()])
+    await boot()
+    await waitFor(() => expect(badge()).toBe('awaiting_approval'), SLOW)
+    const deleting = await heldDelete()
+    // The new team's catalog lists the session too (a shared session): its
+    // head lands inside the delete on a store the switch has already reset.
+    await act(async () => {
+      await current().handleEnsureTeamContext({ teamId: 'team-2' })
+    })
+    await nextHead()
+    // The hole is reached: the new scope's page re-seeded the chat inside the delete.
+    expect(badge()).toBe('awaiting_approval')
+    expect(await deleting.finish()).toBe('deleted')
+    expect(badge()).toBeUndefined()
+    approveMock().mockResolvedValue(undefined)
+    await completeOauth()
+    expect(approves()).toEqual([])
+    // The next head of the new scope still lists it: the mask keeps it out.
+    await nextHead()
+    expect(badge()).toBeUndefined()
+  })
 })

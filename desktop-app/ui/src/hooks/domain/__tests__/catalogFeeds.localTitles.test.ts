@@ -80,14 +80,18 @@ describe('the local title of a chat', () => {
     h.server.setRows(catalog())
     await h.start(['agent:a'])
     h.feeds.applyTitle('a', 'k', 'Written before')
+    // Witness: the rename's local title is what the auto-title reads as the user's.
+    expect(h.feeds.hasLocalTitle('a', 'k')).toBe(true)
     h.feeds.removeRow('a', 'k')
     expect(titleIn('agent:a', 'k')).toBeUndefined()
 
-    // The catalog still lists it (no tombstone in this test): the row comes back untitled.
+    // The catalog still lists it, but a delete here tombstones the chat: no head
+    // brings the row back, so the title is read where the auto-title reads it.
     h.feeds.requestHead('agent:a', { forced: true })
     await h.settle()
 
-    expect(titleIn('agent:a', 'k')).toMatchObject({ title: 'Chat k', titleSource: 'placeholder' })
+    expect(titleIn('agent:a', 'k')).toBeUndefined()
+    expect(h.feeds.hasLocalTitle('a', 'k')).toBe(false)
   })
 
   it('goes with an agent that leaves the access list', async () => {
