@@ -221,4 +221,33 @@ describe('Host provider-identity routes carry and validate providerDirectoryUser
       })
     )
   })
+
+  it('enrollment confirm route forwards a body without an object id without the field (R174)', async () => {
+    const handler = vi.fn(async () => ({ ok: true }))
+    const absent = makeRes()
+    await handleWorkflowApprovalMediumEnrollmentRoute(
+      req({
+        nonce: 'fixture-nonce',
+        medium: 'teams',
+        providerUserId: 'fixture-sender',
+        providerWorkspaceId: 'fixture-tenant',
+        providerChannelId: '19:fixture-channel@thread.tacv2',
+        providerChannelType: 'channel',
+        serviceUrl: SERVICE_URL,
+        communicationChannelRef: 'channels/teams-fixture',
+      }),
+      absent.res,
+      makeHandlers({ workflowApprovalMediumEnrollmentHandler: handler }) as never
+    )
+    // The route reached the confirm handler with the rest of the identity.
+    expect(absent.captured.statusCode).toBe(200)
+    expect(handler).toHaveBeenCalledTimes(1)
+    const forwarded = (handler.mock.calls[0] as unknown[])[0] as Record<string, unknown>
+    expect(forwarded).toMatchObject({
+      medium: 'teams',
+      providerUserId: 'fixture-sender',
+      serviceUrl: SERVICE_URL,
+    })
+    expect(forwarded).not.toHaveProperty('providerDirectoryUserId')
+  })
 })
