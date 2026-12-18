@@ -71,6 +71,11 @@ import type {
   LoopController,
   ToolRegistry,
 } from '../core/interfaces'
+import {
+  approvedCallMessages,
+  executeApprovedTool,
+  resolveApprovedBatch,
+} from '../core/orchestration/approvedCall'
 import { DeferrableToolController } from '../core/orchestration/deferrableToolController'
 import type { SimpleEventEmitter } from '../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../core/orchestration/loopConfig'
@@ -79,25 +84,19 @@ import { DefaultLoopController } from '../core/orchestration/loopConfig'
 import { NativeToolPresentationController } from '../core/orchestration/nativeToolPresentationController'
 import type { SpilloverResolver } from '../core/orchestration/spilloverResolver'
 import { StubSpilloverResolver } from '../core/orchestration/spilloverResolver'
-import { approvedToolResultTransform } from '../core/orchestration/toolCallPolicy'
 import {
   resolveToolPresentation,
   selectDeferredNatives,
 } from '../core/orchestration/toolPresentationPolicy'
 import {
   buildOutputPreview,
-  executeSingleTool,
   extractInputPreview,
   runToolUseLoop,
-  validateToolLinkages,
 } from '../core/orchestration/toolUseLoop'
 import {
   SPAWN_AGENT_TOOL_NAME,
-  appendToolResults,
   collectToolAttachments,
   mergeCollectedAttachments,
-  requestImageUsage,
-  unansweredBatchResults,
 } from '../core/orchestration/toolUseLoopMessages'
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
@@ -1089,7 +1088,10 @@ export class TaskExecutor {
       // expired or GC'd) we abort early — the audit invariant is that what
       // executes equals what the user approved. Re-running prior tools to
       // regenerate the blob could yield different output (web page changed,
-      // file modified) → audit broken.
+      // file modified) → audit broken. The approved-call sequence
+      // (`resolveApprovedBatch`, `executeApprovedTool`, `approvedCallMessages`)
+      // takes everything as arguments, so another runner can share it; the
+      // bookkeeping around it stays here.
       const resolveCtx = {
         taskId: this.taskId,
         requestId: approval.request_id,
@@ -1107,15 +1109,10 @@ export class TaskExecutor {
         }
         return resolver.resolve(m)
       }
-      const resolvedCompletedResults: ToolResult[] = []
+      // The batch results the frozen messages do not hold yet, resolved.
+      let batchResults: ToolResult[]
       try {
-        for (const tr of approval.completed_results ?? []) {
-          const resolvedContent = await resolveOnce({
-            content: tr.content,
-            spillover_ref: tr.spillover_ref,
-          })
-          resolvedCompletedResults.push({ ...tr, content: resolvedContent })
-        }
+        batchResults = (await resolveApprovedBatch(approval, resolveOnce)).batch
       } catch (error) {
         if (error instanceof ApprovalExpiredError) {
           logger.warn({ taskId: this.taskId }, 'Approval expired before tool execution')
@@ -1175,20 +1172,9 @@ export class TaskExecutor {
       // it through either approval gate. The local frozen approval still owns
       // message reconstruction and any connect_required re-suspension below.
       this.conversation.pending_approval = undefined
-      // The batch results the frozen messages do not hold yet.
-      const batchResults = unansweredBatchResults(
-        approval.context_snapshot,
-        resolvedCompletedResults
-      )
       // The frozen request: its messages plus the batch results before this call.
       // The result gets the same post_tool_use redaction as a call the loop admits.
-      const toolResult = await executeSingleTool(
-        suspendedCall,
-        loopConfig,
-        undefined,
-        approvedToolResultTransform(suspendedCall, loopConfig),
-        requestImageUsage(approval.context_snapshot, batchResults)
-      )
+      const toolResult = await executeApprovedTool(approval, loopConfig, batchResults)
       collectToolAttachments([toolResult], this.completedAttachments)
       this.executionBudget.assertTime()
 
@@ -1244,29 +1230,16 @@ export class TaskExecutor {
       // same name, with arguments the user did not see, has to ask again.
       this.conversation.pending_approval = undefined
 
-      // Reconstruct messages using the resolved completed_results.
-      // `resolvedCompletedResults` is `approval.completed_results` with any
-      // spillover ref's blob body swapped in for its content (invariant #2);
-      // the map below drops the ref, so the rebuilt tool messages carry none.
-      // Only the results the snapshot does not answer yet are appended (P1,
-      // A-1). The batch is appended the way the
-      // loop appends it, image parts included: a visual read's pages reach
-      // the model and match the image count forwarded above (review M1). The
-      // scratch collection starts from the turn's attachments before this
-      // batch, the state the loop's own append would have seen; the response
-      // attachments below keep their separate collection.
-      const messages: ChatMessage[] = [...approval.context_snapshot]
-      appendToolResults(
-        messages,
-        [...batchResults, toolResult].map(result => ({
-          ...result,
-          spillover_ref: undefined,
-        })),
-        [...(approval.attachments ?? [])],
+      // Reconstruct messages from the resolved batch results (invariant #2),
+      // without their spillover refs; only the results the snapshot does not
+      // answer yet are appended (P1, A-1). The response attachments below
+      // keep their separate collection.
+      const messages = approvedCallMessages(
+        approval,
+        batchResults,
+        toolResult,
         loopConfig.imageSourceIdentity === true
       )
-
-      validateToolLinkages(messages)
 
       const previousAttachments = [
         ...(approval.attachments || []),
