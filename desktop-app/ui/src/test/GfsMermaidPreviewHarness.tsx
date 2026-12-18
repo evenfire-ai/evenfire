@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import { GfsMarkdownPreviewBody } from '@components/GfsMarkdownPreview'
 import { renderMermaidToDataUri } from '@lib/gfsMermaid'
+import type { ThemeMode } from '@/uiTypes'
 import '../styles.css'
 import '../styles/tokens.css'
 
@@ -16,6 +17,7 @@ type BrowserTransferPreview = {
 declare global {
   interface Window {
     __gfsMermaidRenderToDataUri?: typeof renderMermaidToDataUri
+    __setGfsMermaidAppearance?: (appearance: ThemeMode) => void
     __replaceGfsMarkdownPreview?: (preview: BrowserTransferPreview) => void
     __mountPreviewPermissionNotice?: () => void
     __outsideControlClicks?: number
@@ -26,8 +28,10 @@ window.__gfsMermaidRenderToDataUri = renderMermaidToDataUri
 
 const root = createRoot(document.getElementById('root')!)
 let contentVersion = 0
+let appearance: ThemeMode = 'light'
 
 function renderPreview() {
+  document.documentElement.dataset.theme = appearance
   root.render(
     <>
       <button
@@ -44,6 +48,7 @@ function renderPreview() {
         <div className="da-gfs-preview-content">
           <div className="da-gfs-preview-permission-notices" />
           <GfsMarkdownPreviewBody
+            appearance={appearance}
             byteLength={1}
             contentVersion={contentVersion}
             fileName="diagram.md"
@@ -53,6 +58,11 @@ function renderPreview() {
       </section>
     </>
   )
+}
+
+window.__setGfsMermaidAppearance = next => {
+  appearance = next
+  renderPreview()
 }
 
 window.__replaceGfsMarkdownPreview = preview => {
