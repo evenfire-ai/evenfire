@@ -245,6 +245,10 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     ).length
   }
 
+  // Channel reads are counted on the getResource spy. MockGateway.mutateResource
+  // reads its store without calling getResource, so these counts cover the reads
+  // that decide ownership. In production, the association write reads the channel
+  // again (ResourceService.mutateResource), which these witnesses do not count.
   function channelReads(name: string): number {
     return getResource.mock.calls.filter(
       call => call[0] === 'communicationchannels' && call[1] === name && call[2] === NS

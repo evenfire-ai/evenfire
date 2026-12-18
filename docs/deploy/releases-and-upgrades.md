@@ -1119,8 +1119,10 @@ Roll the images in this order:
    not accepted by the new one, and a code issued by the new image is not
    accepted by the old one; a user whose code is refused starts again in
    Profile. After the upgrade, a Telegram code is confirmed only through a Host
-   that owns the channel of the verification the code names: control-api reads
-   that channel once, after it finds that verification.
+   that owns the channel of the verification the code names: control-api decides
+   ownership from one read of that channel, made after it finds that
+   verification. A confirmed code then records the Telegram target on the same
+   channel, and that update reads the channel again.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
