@@ -72,7 +72,7 @@ export async function acknowledgeNotificationDelivery(
   // Record which channel actually delivered the notification. Only a successful
   // terminal 'sent' is a real delivery, so delivered_medium is written here and
   // never in failNotificationDelivery's retry/failed path. $2 is the resolved
-  // medium ('telegram' | 'slack') from normalizeTerminalParams. This mirrors the
+  // medium ('telegram' | 'slack' | 'teams') from normalizeTerminalParams. This mirrors the
   // desktop ACK path (notificationAckService sets delivered_medium = 'desktop')
   // and applies to every channel delivery (approvals + SDK) for uniform medium
   // attribution — the column is nullable TEXT with no CHECK, so this is additive.

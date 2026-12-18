@@ -645,7 +645,9 @@ describeRealPostgres(
       await expect(resolveThroughRoute([OTHER_HOST], teamsBody(HOST))).resolves.toEqual(
         ACCESS_DENIED_ANSWER
       )
-      // Witness: the owner of the same targets resolves both.
+      // Witness: the owner of the same targets passes the access check: the
+      // Telegram target resolves, and the Teams target, which has no account
+      // row and no directory id here, reaches the lookup and answers 404 (R26).
       await expect(resolveThroughRoute([HOST], telegramBody(HOST))).resolves.toEqual({
         status: 200,
         body: { userId: MEMBER_U },

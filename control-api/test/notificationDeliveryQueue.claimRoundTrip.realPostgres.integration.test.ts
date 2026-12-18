@@ -450,8 +450,9 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
   })
 
   // Plugin SDK deliveries (plugin_workload_sdk.notification): the claim records
-  // the medium it claimed through (claimed_medium) and, for Slack, the
-  // CommunicationChannel (claimed_communication_channel_ref); ack and fail
+  // the medium it claimed through (claimed_medium) and, for a medium with an
+  // adapter (Slack, Teams), the CommunicationChannel
+  // (claimed_communication_channel_ref); ack and fail
   // accept only the recorded medium.
   describe('plugin SDK deliveries: ack and fail follow the claim', () => {
     const PLUGIN_HOST = 'plugin-host'
