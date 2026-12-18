@@ -13,6 +13,7 @@ COPY packages/network-policy-core ./packages/network-policy-core
 # (R4).
 COPY packages/llm-providers ./packages/llm-providers
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY host-context-controller/package*.json ./host-context-controller/
 WORKDIR /app/host-context-controller
 
@@ -41,6 +42,7 @@ COPY packages/network-policy-core ./packages/network-policy-core
 # dependency the production npm ci below resolves against (R4).
 COPY packages/llm-providers ./packages/llm-providers
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY host-context-controller/package*.json ./host-context-controller/
 WORKDIR /app/host-context-controller
 RUN npm ci --omit=dev

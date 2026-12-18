@@ -2,7 +2,6 @@
 # Contract tests for the public local Minikube T0/T1/T2 tooling.
 set -euo pipefail
 set +x
-set +u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 MINIKUBE_DIR="$ROOT/scripts/minikube"
@@ -13,9 +12,6 @@ T2="$MINIKUBE_DIR/t2.sh"
 T0="$MINIKUBE_DIR/t0.sh"
 GFS_FILTER="$MINIKUBE_DIR/filter-gfs-resources.py"
 COMMON="$MINIKUBE_DIR/t2-common.sh"
-TMP_ROOT="$TMPDIR"
-if [ -z "$TMP_ROOT" ]; then TMP_ROOT=/tmp; fi
-set -u
 
 for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minikube-profile-readiness.sh" "$COMMON" "$PREFLIGHT" "$T2" "$T1" "$T0" \
   "$ROOT/scripts/e2e/real-postgres-local-preflight.sh" \
@@ -61,15 +57,16 @@ for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minik
   bash -n "$file"
 done
 
-tmp="$(mktemp -d "$TMP_ROOT/evenfire-t2-contract.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-t2-contract.XXXXXX")"
 scenarios_pid=
 docker_env_pid=
+auth_build_pid=
 cleanup() {
   local pid
-  for pid in "$scenarios_pid" "$docker_env_pid"; do
+  for pid in "$scenarios_pid" "$docker_env_pid" "$auth_build_pid"; do
     [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
   done
-  for pid in "$scenarios_pid" "$docker_env_pid"; do
+  for pid in "$scenarios_pid" "$docker_env_pid" "$auth_build_pid"; do
     [ -z "$pid" ] || wait "$pid" || true
   done
   rm -rf "$tmp"
@@ -77,9 +74,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Keep child logs and caches under the contract's EXIT cleanup.
+export TMPDIR="$tmp"
 
 # These suites own their temporary repositories and mock cluster/Docker
-# state. Run both while the remaining contracts execute, using the existing
+# state. Run them while the remaining contracts execute, using the existing
 # deadline runner to reap their process groups if this check is interrupted.
 node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-transition-scenarios -- \
   bash "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh" >"$tmp/scenarios.out" 2>&1 &
@@ -87,6 +86,19 @@ scenarios_pid=$!
 node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-docker-cli -- \
   bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh" >"$tmp/docker-env.out" 2>&1 &
 docker_env_pid=$!
+# Keep these suites in order and give their fixtures the parent's cleanup.
+# The trailing slash is deliberate: macOS sets TMPDIR with one, and a suite
+# that builds `${TMPDIR}/name` then holds `//` in its paths. Passing it here
+# runs that shape on every host, not only on macOS.
+mkdir "$tmp/fixtures"
+TMPDIR="$tmp/fixtures/" node "$MINIKUBE_DIR/run-with-deadline.mjs" \
+  --timeout-seconds 1200 --label t0-auth-and-build -- \
+  bash -euo pipefail -c 'bash "$1"; bash "$2"; bash "$3"; "$4"' bash \
+  "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh" \
+  "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh" \
+  "$ROOT/scripts/tests/test-minikube-build-section-headers.sh" \
+  "$ROOT/scripts/tests/test-minikube-pull-images.sh" >"$tmp/auth-build.out" 2>&1 &
+auth_build_pid=$!
 
 # shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
 source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
@@ -145,18 +157,17 @@ echo 'PASS: MCP Host unit handoff requires successful tests and matching inputs'
 "$ROOT/scripts/tests/test-minikube-t1-port-forward-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t2-process-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t1-reporter-report.sh"
-CODEX_SCRATCH_ROOT="$TMP_ROOT" node --test "$ROOT/scripts/tests/password-recovery-suite-contract.test.mjs"
+CODEX_SCRATCH_ROOT="$tmp" node --test "$ROOT/scripts/tests/password-recovery-suite-contract.test.mjs"
 "$ROOT/scripts/tests/test-minikube-explicit-context.sh"
 "$ROOT/scripts/tests/test-minikube-t2-evidence.sh"
 "$ROOT/scripts/tests/test-minikube-targeted-health.sh"
 "$ROOT/scripts/tests/test-minikube-t2-port-forward-refresh.sh"
 "$ROOT/scripts/tests/test-minikube-filter-gfs-resources.sh"
 "$ROOT/scripts/tests/test-minikube-t1-docker-boundary.sh"
-"$ROOT/scripts/tests/test-minikube-pull-images.sh"
 "$ROOT/scripts/tests/test-minikube-k8s-api-egress-policy.sh"
 "$ROOT/scripts/tests/test-minikube-writer-recovery-state.sh"
 "$ROOT/scripts/tests/test-minikube-fenced-recovery-render.sh"
-python3 - "$GFS_FILTER" "$TMP_ROOT" <<'PY'
+python3 - "$GFS_FILTER" "$tmp" <<'PY'
 import os
 import py_compile
 import sys
@@ -1094,8 +1105,6 @@ bash "$ROOT/scripts/tests/test-minikube-gfs-provision-order.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-sync-state.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-restore.sh"
 python3 "$ROOT/scripts/tests/test-discover-configmap-key-consumers-properties.py"
-bash "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh"
-bash "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh"
 bash "$ROOT/scripts/tests/test-minikube-mutation-boundary.sh"
 bash "$ROOT/scripts/tests/test-minikube-targeted-gfs-sync.sh"
 bash "$ROOT/scripts/tests/test-minikube-t2-lock-race.sh"
@@ -1103,7 +1112,6 @@ bash "$ROOT/scripts/tests/test-minikube-t1-gfs-restore.sh"
 bash "$ROOT/scripts/tests/test-real-postgres-local-preflight.sh"
 bash "$ROOT/scripts/tests/test-minikube-port-forward-owner.sh"
 bash "$ROOT/scripts/tests/test-minikube-build-images-hardening.sh"
-bash "$ROOT/scripts/tests/test-minikube-build-section-headers.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-shadow.sh"
 
 bash "$ROOT/scripts/tests/test-minikube-image-capability-fixture.sh"
@@ -1115,5 +1123,8 @@ cat "$tmp/scenarios.out"
 wait "$docker_env_pid" || contract_status=$?
 docker_env_pid=
 cat "$tmp/docker-env.out"
+wait "$auth_build_pid" || contract_status=$?
+auth_build_pid=
+cat "$tmp/auth-build.out"
 [ "$contract_status" -eq 0 ] || exit "$contract_status"
 printf 'PASS: local Minikube T0/T1/T2 contract checks\n'

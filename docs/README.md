@@ -173,6 +173,8 @@ as user docs: [design/](design/README.md).
 | [Governance](../GOVERNANCE.md)                 | How the project is run                |
 | [Code of conduct](../CODE_OF_CONDUCT.md)       | Community standards                   |
 | [License](../LICENSE)                          | MPL-2.0 (open source)                 |
+| [Contributions](../CLA.md)                     | Same license for contributions; no CLA |
+| [Trademarks](../TRADEMARK.md)                  | evenfire and Clerum names and logos   |
 
 ## Finding things
 

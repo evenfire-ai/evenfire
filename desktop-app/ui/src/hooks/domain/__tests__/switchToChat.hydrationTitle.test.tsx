@@ -9,7 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { resetComposerDraftStore } from '@lib/composerDraftStore'
-import { localIndex, serverSessions } from './__fixtures__/catalogFixtures'
+import { CATALOG_NOW, catalogRows } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -33,25 +33,14 @@ afterEach(() => {
 })
 
 /**
- * A server-only chat, listed by the catalog with `serverTitle`, hydrated with
- * `indexTitle` (what `ChatStore.createChat` returns: the remembered server
- * title, else 'New Chat'), and a history that starts at turn 1.
+ * A server-only chat, listed by the catalog with `serverTitle` and a history
+ * that starts at turn 1, hydrated against the real store.
  */
-async function openServerOnlyChat(
-  host: string,
-  serverTitle: string | undefined,
-  indexTitle: string
-) {
-  clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-  clerum.rpc.listSessions.mockResolvedValue(
-    serverSessions([{ agent: host, chatId: CHAT_ID, title: serverTitle }])
-  )
-  const createChat = clerum.chat.create.getMockImplementation()
-  if (!createChat) throw new Error('mockClerum chat.create has no implementation')
-  clerum.chat.create.mockImplementation(async (agentRef: string, chatId: string) => ({
-    ...(await createChat(agentRef, chatId)),
-    title: indexTitle,
-  }))
+async function openServerOnlyChat(host: string, serverTitle: string | undefined) {
+  // The index is the real store's (T1): the entry and its title are what the
+  // hydration's `createChat` wrote.
+  clerum.chat.getIndex.mockImplementation((agentRef: string) => clerum.readIndex(agentRef))
+  clerum.catalogServer.setRows(catalogRows([{ agent: host, chatId: CHAT_ID, title: serverTitle }]))
   clerum.chat.loadMessages.mockResolvedValue([])
   clerum.rpc.loadSessionMessages.mockResolvedValue({
     agent: host,
@@ -82,9 +71,14 @@ async function openServerOnlyChat(
     await controller.result.current.switchToChat(host, CHAT_ID)
   })
 
-  // Witness: the hydration ran — the chat was created in the index and its
-  // turn-1 history is the visible transcript.
-  expect(clerum.chat.create).toHaveBeenCalledWith(host, CHAT_ID)
+  // Witness: the hydration ran — the chat was created in the index with the
+  // catalog's title and activity, and its turn-1 history is the visible
+  // transcript.
+  // With no catalog title the entry is born with the first user turn.
+  expect(clerum.chat.create).toHaveBeenCalledWith(host, CHAT_ID, {
+    title: serverTitle ?? FIRST_MESSAGE,
+    updatedAt: CATALOG_NOW,
+  })
   expect(controller.result.current.activeChatId).toBe(CHAT_ID)
   expect(controller.result.current.chatMessages.map(message => message.content)).toContain(
     FIRST_MESSAGE
@@ -99,16 +93,18 @@ const latestTitle = (controller: Awaited<ReturnType<typeof openServerOnlyChat>>)
 
 describe('hydration title of a server-only chat (#1091 A20)', () => {
   it.each(HOSTS)('%s: keeps the server title instead of the first message', async host => {
-    const controller = await openServerOnlyChat(host, 'Server title', 'Server title')
+    const controller = await openServerOnlyChat(host, 'Server title')
 
     expect(sidebarTitle(controller)).toBe('Server title')
     expect(latestTitle(controller)).toBe('Server title')
   })
 
+  // The title is on disk; the list reads it after the re-read the
+  // hydration asks for when it creates the entry.
   it.each(HOSTS)('%s: names an untitled chat after its first message', async host => {
-    const controller = await openServerOnlyChat(host, undefined, 'New Chat')
+    const controller = await openServerOnlyChat(host, undefined)
 
-    expect(sidebarTitle(controller)).toBe(FIRST_MESSAGE)
+    await waitFor(() => expect(sidebarTitle(controller)).toBe(FIRST_MESSAGE))
     expect(latestTitle(controller)).toBe(FIRST_MESSAGE)
   })
 })

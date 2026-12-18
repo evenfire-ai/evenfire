@@ -32,7 +32,7 @@ import { PromptCache } from '../../llm/promptCache'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../../messageHandler'
 import { MessageQueue } from '../../queue/messageQueue'
 import { ResultStore } from '../../resultStore'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../../session'
+import { SessionProcessor } from '../../session'
 import { ScopedWorkspaceProvider } from '../../workspace/scopedWorkspace'
 import { handleMessageRoute } from '../routes'
 import type { IncomingMessage, MessageResponse, ProviderIdentity } from '../types'
@@ -169,11 +169,8 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
-  const sessionKey = resolveCanonicalSessionKey({
-    sender: SENDER,
-    channelType: 'telegram',
-    channelId: CHAT,
-  })
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
+  const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-s119-'))
