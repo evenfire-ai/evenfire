@@ -1053,4 +1053,63 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
       ['channels/own', `${config.namespace}/outside`].sort()
     )
   })
+
+  it('a token stored on a channel that is not Slack is a peer of a later Slack create (PR #2167 round-1 finding M1)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    const app = cluster.app()
+    const xToken = fixtureBotToken('x-telegram')
+    fake.identity(xToken, T1, BOT_A)
+    const yToken = fixtureBotToken('y-slack')
+    fake.identity(yToken, T1, BOT_A)
+
+    // x: no Slack provider, a token of app BOT_A stored with its credentials.
+    const createX = await request(app)
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'x' },
+        spec: TELEGRAM_ONLY_SPEC,
+        credentials: {
+          'telegram-bot-token': `fixture-telegram-${Date.now()}`,
+          'slack-bot-token': xToken,
+          'slack-signing-secret': signingSecret(),
+        },
+      })
+    expect(createX.status).toBe(201)
+    expect(cluster.gateway.createSecret).toHaveBeenCalledOnce()
+    expect(cluster.gateway.createResource).toHaveBeenCalledOnce()
+
+    // y: a Slack channel with another token of app BOT_A.
+    fake.requests.length = 0
+    cluster.gateway.getSecret.mockClear()
+    const createY = await request(app)
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'y' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': yToken, 'slack-signing-secret': signingSecret() },
+      })
+    expect(createY.status).toBe(409)
+    expect(createY.body).toMatchObject({
+      code: 'slack_app_shared',
+      conflictingChannels: ['channels/x'],
+    })
+    // Nothing written for y: the two calls are still x's.
+    expect(cluster.gateway.createSecret).toHaveBeenCalledOnce()
+    expect(cluster.gateway.createResource).toHaveBeenCalledOnce()
+    expect(cluster.channel('y')).toBeUndefined()
+    // Liveness witnesses: x's Secret was read and x's token was asked.
+    expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-x-credentials', 'channels')
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([xToken, yToken].sort())
+
+    // x's enabling spec PUT is not checked (OC2): 200, no Slack call.
+    fake.requests.length = 0
+    const enableX = await request(app)
+      .put('/admin/communicationchannels/x')
+      .send({ spec: { ...TELEGRAM_ONLY_SPEC, ...slackSpec({ flag: true }) } })
+    expect(enableX.status).toBe(200)
+    expect(fake.requests).toHaveLength(0)
+    // Liveness witness: the PUT was written and x is now a Slack channel.
+    expect(cluster.gateway.updateResource).toHaveBeenCalledOnce()
+    expect(cluster.channel('x')!.spec.slackSettings).toBeDefined()
+  })
 })

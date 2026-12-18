@@ -11,8 +11,9 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * Several of our Slack apps can sit in one Slack workspace; each bot decides
  * whether a message is addressed to it from a mention of its own bot user and
  * from its channel's thread state. Two External channels that use the same
- * Slack app share one bot user, so a mention of it addresses both, and the
- * save refuses that. The app of a channel
+ * Slack app share one bot user and one app configuration, whose event request
+ * URL names one channel, so Slack delivers the app's events to one of them
+ * only; the save refuses that. The app of a channel
  * is the bot `user_id` Slack's `auth.test` returns for the channel's bot token;
  * its workspace is the `team_id`. The stored `slackSettings.workspaceId` is not
  * used: it is filled in only after a conversation is verified, and it can be
@@ -20,13 +21,16 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  *
  * Checked before anything is written (`checkSlackAppPerChannel`): every create
  * and every credentials PUT whose request carries `slack-bot-token`, whatever
- * the stored or the new spec says. A spec PUT is never checked: it sends no
- * token. A sharing these checks do not see (a spec PUT that enables Slack over a
- * stored token, a Slack channel stored outside the namespace of the channel
- * being saved, kubectl, GitOps, two saves at the same moment, a create without
- * credentials over an existing Secret), or one older than the check, is
- * reported once per start, in the log (`runSlackSharedWorkspaceStartupCheck`),
- * and does not block later saves.
+ * the stored or the new spec says. The token is compared with every other
+ * channel of the same namespace that holds a bot token, whatever its spec. A
+ * spec PUT is never checked: it sends no token. A sharing these checks do not
+ * see (a token stored before this check or outside the API on a channel that a
+ * spec PUT later turns into a Slack channel, a Slack channel stored outside the
+ * namespace of the channel being saved, kubectl, GitOps, two saves at the same
+ * moment, a create without credentials over an existing Secret), or one older
+ * than the check, is reported once per start, in the log
+ * (`runSlackSharedWorkspaceStartupCheck`), once both channels are Slack
+ * channels, and does not block later saves.
  */
 
 export const slackSharedWorkspaceLogger = rootLogger.child({ module: 'slack-shared-workspace' })
@@ -67,8 +71,9 @@ function isNotFound(err: unknown): boolean {
  * The `slack-bot-token` of a stored channel's credentials Secret, for the
  * startup report and for the other channels of the save check. Null when there
  * is no Secret name, the Secret does not exist, or it holds no token; the
- * report then counts the channel as unreadable, and the save check skips it,
- * with `slack_bot_token_missing`. Any other read failure is thrown.
+ * report then counts the channel as unreadable, and the save check skips a
+ * Slack channel, with `slack_bot_token_missing`, and drops any other channel
+ * without a log line. Any other read failure is thrown.
  */
 async function readSlackBotToken(
   gateway: K8sGateway,
@@ -98,7 +103,26 @@ function isSlackChannel(spec: Record<string, unknown> | undefined): boolean {
 
 type SlackChannel = { ref: string; name: string; namespace: string; spec: Record<string, unknown> }
 
-/** The Slack channels of a CommunicationChannel list, in every namespace the list holds. */
+/**
+ * Every channel of a CommunicationChannel list that has a name and a
+ * namespace, whatever its spec: the candidates of the save check.
+ */
+function namedChannelsOf(channels: unknown[]): SlackChannel[] {
+  const named: SlackChannel[] = []
+  for (const raw of channels) {
+    const channel = raw as CommunicationChannel
+    const name = nonEmptyString(channel.metadata?.name)
+    const namespace = nonEmptyString(channel.metadata?.namespace)
+    if (!name || !namespace) continue
+    named.push({ ref: `${namespace}/${name}`, name, namespace, spec: channel.spec ?? {} })
+  }
+  return named
+}
+
+/**
+ * The Slack channels of a CommunicationChannel list, in every namespace the
+ * list holds: the channels of the startup report.
+ */
 function slackChannelsOf(channels: unknown[]): SlackChannel[] {
   const slack: SlackChannel[] = []
   for (const raw of channels) {
@@ -153,9 +177,10 @@ function storedWorkspaceId(spec: Record<string, unknown>): string | null {
 
 /**
  * Startup report of the one-app-per-channel rule on the stored state, over
- * every namespace. It covers what the save check does not see: a spec PUT that
- * enables Slack over a stored token, and a Slack channel stored outside the
- * namespace of the channel being saved. It only writes log lines and never
+ * every namespace, over Slack channels only. It covers what the save check does
+ * not see: a spec PUT that enables Slack over a token stored before the check
+ * or outside the API, and a Slack channel stored outside the namespace of the
+ * channel being saved. It only writes log lines and never
  * rejects: start it without awaiting it. `auth.test` runs once per Slack channel. Each pair of
  * channels whose tokens authenticate as the same bot user is one error line
  * that names both channels. No line carries a token or a bot user id.
@@ -318,7 +343,10 @@ async function appOfToken(botToken: string): Promise<TokenApp> {
 
 export type SlackAppPerChannelVerdict =
   | { kind: 'unique' }
-  /** Other Slack channels (`<namespace>/<name>`) whose token is the same app. */
+  /**
+   * Other channels (`<namespace>/<name>`), Slack channels or not, whose stored
+   * token is the same app.
+   */
   | { kind: 'shared'; conflictingChannels: string[] }
   /** Slack rejected the saved channel's own token, with this error. */
   | { kind: 'ownTokenRejected'; providerError: string }
@@ -333,10 +361,12 @@ export type SlackAppPerChannelVerdict =
  * PUT whose request carries `slack-bot-token` writes anything, whatever the
  * stored or the new spec says. `saved` names the channel being saved and
  * `botToken` is the request's token; a request without the token, and every
- * spec PUT, do not call it. The other Slack channels are listed from
- * `saved.namespace` only, and each is compared by the bot user its stored token
- * authenticates as. Another channel whose token Slack rejects, or that has no
- * token, cannot be in use: it is skipped and logged. When the list request
+ * spec PUT, do not call it. The other channels are listed from
+ * `saved.namespace` only, and every one of them that holds a bot token, whatever
+ * its spec, is compared by the bot user that token authenticates as. Another
+ * channel whose token Slack rejects, or a Slack channel that has no token,
+ * cannot be in use: it is skipped and logged. A channel that is not a Slack
+ * channel and holds no token is dropped without a log line. When the list request
  * fails (logged by error name only), or Slack gives no verdict on the saved
  * token or on another channel's token and no other channel was found with the
  * same app, the save is not decided (`slackUnavailable`). A failure to read
@@ -390,7 +420,7 @@ export async function checkSlackAppPerChannel(
     )
     return { kind: 'slackUnavailable' }
   }
-  const others = slackChannelsOf(channels).filter(channel => channel.ref !== savedRef)
+  const others = namedChannelsOf(channels).filter(channel => channel.ref !== savedRef)
   const answers = await Promise.all(
     others.map(async channel => {
       const token = await readSlackBotToken(
@@ -398,16 +428,22 @@ export async function checkSlackAppPerChannel(
         credentialsSecretRefName(channel.spec),
         channel.namespace
       )
-      const app: TokenApp = token
-        ? await appOfToken(token)
-        : { kind: 'rejected', providerError: 'slack_bot_token_missing' }
-      return { channel, app }
+      if (!token) {
+        // A channel that is not a Slack channel and holds no token has nothing
+        // to compare; a Slack channel without a token is skipped and logged.
+        if (!isSlackChannel(channel.spec)) return null
+        const missing: TokenApp = { kind: 'rejected', providerError: 'slack_bot_token_missing' }
+        return { channel, app: missing }
+      }
+      return { channel, app: await appOfToken(token) }
     })
   )
 
   const conflictingChannels: string[] = []
   let unavailable = false
-  for (const { channel, app } of answers) {
+  for (const answer of answers) {
+    if (!answer) continue
+    const { channel, app } = answer
     if (app.kind === 'app') {
       if (app.userId === own.userId) conflictingChannels.push(channel.ref)
       continue
@@ -420,7 +456,7 @@ export async function checkSlackAppPerChannel(
           savedChannel: savedRef,
           providerError: app.providerError,
         },
-        'Channel save check skipped another Slack channel: its bot token is missing or Slack rejected it'
+        'Channel save check skipped another channel: its bot token is missing or Slack rejected it'
       )
       continue
     }

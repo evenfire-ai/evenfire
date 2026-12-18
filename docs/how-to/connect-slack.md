@@ -221,20 +221,30 @@ command, the reader answers `ignored: true` unless it does), and that is all it
 shows.
 
 Each External channel needs its own Slack app. Two channels that use the same
-Slack app share one bot user, so a mention of it would address both. The app of
-a channel is the bot `user_id` that Slack's `auth.test` returns for the
-channel's bot token, not `slackSettings.workspaceId`.
+Slack app share one bot user and one app configuration, and the app's event
+request URL names one channel, so Slack delivers the app's events to only one
+of them. The app of a channel is the bot `user_id` that Slack's `auth.test`
+returns for the channel's bot token, not `slackSettings.workspaceId`.
 
 control-api checks this before anything is written (`checkSlackAppPerChannel`)
 whenever a create or a credentials PUT carries `slack-bot-token`, whether or
 not the channel is, or becomes, a Slack channel. It compares that token with
-the Slack channels stored in the same namespace as the channel being saved. A
-spec PUT is never checked: it sends no token, including a spec PUT that turns
-a channel into a Slack channel on a token stored earlier.
+every other channel stored in the same namespace as the channel being saved
+that holds a bot token, whatever providers that channel has. A spec PUT is
+never checked: it sends no token, including a spec PUT that turns a channel
+into a Slack channel on a token stored earlier. A token stored by a create or a
+credentials PUT was checked then, and every later token save of another
+channel in that namespace is compared with it.
 
 - `409 slack_app_shared`: another External channel uses the same Slack app.
   `conflictingChannels` names it, as `namespace/name`. Enter the bot token of
-  another Slack app in this channel's credentials and save again.
+  another Slack app in this channel's credentials and save again. The channel
+  named can be one that is not a Slack channel but still holds a bot token, for
+  example after Slack was removed from it and its key was kept. If that token is
+  stale, remove it from that channel: clear the Slack bot token on its Edit page,
+  or send
+  `DELETE /api/v1/admin/communication-channels/<name>/credentials/slack-bot-token`.
+  Then save this channel again.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` is Slack's error, or `invalid_token_format` when the token
   holds a character an HTTP header cannot carry.
@@ -243,11 +253,12 @@ a channel into a Slack channel on a token stored earlier.
   `slack_app_check_channel_list_failed`, with the error name only). This
   request saved nothing; try again.
 
-A sharing these checks do not see (a spec PUT that turns a channel into a
-Slack channel on a stored token, a Slack channel stored in another namespace,
-kubectl, GitOps, two saves at the same moment, a create without credentials
-over an existing Secret), or one older than the check, is reported in the
-control-api log at each start instead. Such
+A sharing these checks do not see (a token stored before this check, or
+outside the API, on a channel that a spec PUT later turns into a Slack channel;
+a Slack channel stored in another namespace; kubectl; GitOps; two saves at the
+same moment; a create without credentials over an existing Secret), or one older
+than the check, is reported in the control-api log at each start instead, once
+both channels are Slack channels. Such
 a sharing does not block later saves of those channels. Each time control-api
 starts, it runs `auth.test` once per Slack channel and logs:
 
