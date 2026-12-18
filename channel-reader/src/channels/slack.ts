@@ -4,6 +4,7 @@
 import { WebClient } from '@slack/web-api'
 import { config } from '../config'
 import { logCaughtError } from '../safeLog'
+import { type SlackContextRawMessage, SlackContextReadError } from '../slackContextRead'
 import {
   AdapterCredentials,
   Attachment,
@@ -44,6 +45,9 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
 }
+
+/** Page size of the context read calls (`conversations.history` / `replies`). */
+export const SLACK_CONTEXT_PAGE_LIMIT = 200
 
 const SLACK_STATUS_TIMEOUT_MS = 5_000
 /**
@@ -249,6 +253,27 @@ function slackConversationType(channel: Record<string, unknown>): string | null 
   return null
 }
 
+/**
+ * The messages of one context read page. A page with `ok: true` and no
+ * `messages` array, or a message without a string `ts`, refuses the read as
+ * `slack_unavailable` (R71); a message without `text` is kept as Slack sent it.
+ */
+function slackContextPageMessages(response: { messages?: unknown }): SlackContextRawMessage[] {
+  if (!Array.isArray(response.messages)) {
+    throw new SlackContextReadError('slack_unavailable', 'slack_page_without_messages')
+  }
+  return response.messages.map(message => {
+    if (
+      !message ||
+      typeof message !== 'object' ||
+      typeof (message as { ts?: unknown }).ts !== 'string'
+    ) {
+      throw new SlackContextReadError('slack_unavailable', 'slack_message_without_ts')
+    }
+    return message as SlackContextRawMessage
+  })
+}
+
 function slackConversationName(channel: Record<string, unknown>): string | null {
   const name = typeof channel.name === 'string' ? channel.name.trim() : ''
   return name || null
@@ -262,6 +287,13 @@ export class SlackAdapter implements ChannelAdapter {
   private fileInfoClient: WebClient | null = null
   /** Bounded client for `assistant.threads.setStatus` only; set and cleared with `client`. */
   private statusClient: WebClient | null = null
+  /**
+   * Bounded client for the context reads (`conversations.history` and
+   * `conversations.replies`) only; set and cleared with `client`. Built with
+   * SLACK_FILE_INFO_CLIENT_OPTIONS, so a rate-limited page is rejected at once
+   * and a stalled one gives up, instead of holding the conversation queue.
+   */
+  private readClient: WebClient | null = null
   private botToken: string | null = null
   private teamId: string | null = null
   private userCache: Map<string, string> = new Map()
@@ -271,6 +303,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.client = null
     this.fileInfoClient = null
     this.statusClient = null
+    this.readClient = null
     this.botToken = null
     this.teamId = null
     this.userCache.clear()
@@ -311,6 +344,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.client = new WebClient(token, SLACK_WEB_CLIENT_OPTIONS)
     this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
     this.statusClient = new WebClient(token, SLACK_STATUS_CLIENT_OPTIONS)
+    this.readClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
     this.botToken = token
 
     try {
@@ -322,6 +356,7 @@ export class SlackAdapter implements ChannelAdapter {
       this.client = null
       this.fileInfoClient = null
       this.statusClient = null
+      this.readClient = null
       this.botToken = null
       this.teamId = null
     }
@@ -358,6 +393,73 @@ export class SlackAdapter implements ChannelAdapter {
     _options?: FetchMessagesOptions
   ): Promise<Message[]> {
     return []
+  }
+
+  /**
+   * The read client for the next page. It is looked up before every page and
+   * checked again after it: a read whose adapter was disconnected or rebuilt
+   * while it ran is refused (R51), so no page of a dropped connection is used.
+   */
+  private currentReadClient(): WebClient {
+    if (!this.readClient) {
+      throw new SlackContextReadError('slack_unavailable', 'slack_not_connected')
+    }
+    return this.readClient
+  }
+
+  private assertReadClientCurrent(client: WebClient): void {
+    if (this.readClient !== client) {
+      throw new SlackContextReadError('slack_unavailable', 'slack_connection_replaced')
+    }
+  }
+
+  /**
+   * Read `conversations.history` of `channelId`, newest first, following
+   * `response_metadata.next_cursor`, until it holds `maxMessages + 1` messages
+   * or Slack returns no cursor. Paging never stops on a short page, on text
+   * length or on who sent a message. A failed page fails the whole read.
+   */
+  async readHistory(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]> {
+    const held: SlackContextRawMessage[] = []
+    let cursor: string | undefined
+    do {
+      const client = this.currentReadClient()
+      const response = await client.conversations.history({
+        channel: channelId,
+        limit: SLACK_CONTEXT_PAGE_LIMIT,
+        ...(cursor ? { cursor } : {}),
+      })
+      this.assertReadClientCurrent(client)
+      held.push(...slackContextPageMessages(response))
+      cursor = response.response_metadata?.next_cursor || undefined
+    } while (cursor && held.length < maxMessages + 1)
+    return held
+  }
+
+  /**
+   * Read `conversations.replies` of the thread `threadTs` to its end, following
+   * `response_metadata.next_cursor` until Slack returns none, and hand every
+   * page to `onPage`, which keeps the rolling window. A failed page fails the
+   * whole read.
+   */
+  async readThread(
+    channelId: string,
+    threadTs: string,
+    onPage: (messages: readonly SlackContextRawMessage[]) => void
+  ): Promise<void> {
+    let cursor: string | undefined
+    do {
+      const client = this.currentReadClient()
+      const response = await client.conversations.replies({
+        channel: channelId,
+        ts: threadTs,
+        limit: SLACK_CONTEXT_PAGE_LIMIT,
+        ...(cursor ? { cursor } : {}),
+      })
+      this.assertReadClientCurrent(client)
+      onPage(slackContextPageMessages(response))
+      cursor = response.response_metadata?.next_cursor || undefined
+    } while (cursor)
   }
 
   private async resolveChannelId(channelId: string): Promise<string | null> {

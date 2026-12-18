@@ -79,6 +79,9 @@ async function instrumentedReader() {
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
+    // The Slack context read (PR11) of a mention finds an empty conversation.
+    readHistory: vi.fn(async () => []),
+    readThread: vi.fn(async () => undefined),
     sendMessage: vi.fn(async (_channelId, content) => {
       sent.push(content)
       return `sent-${sent.length}`
@@ -136,6 +139,9 @@ describe('channel-reader approval command set', () => {
         await instrumentedReader()
 
       await reader.handleSlackHandoff(slackHandoff(index, text, true))
+      // The hand-off returns at enqueue; a chat message's job now awaits the
+      // Slack context read (PR11) before it forwards, so wait for the queue.
+      await reader.flushConversationQueues()
 
       expect(rpc.authorizeProviderMessage, text).toHaveBeenCalledOnce()
       const handlerCalls =
