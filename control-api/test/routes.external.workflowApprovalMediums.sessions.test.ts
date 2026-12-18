@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
+import { LINK_SESSION_CODE_UNAVAILABLE } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 
 const identityServiceMock = vi.hoisted(() => ({
   confirmMediumChallenge: vi.fn(),
@@ -38,6 +39,7 @@ const teamsTargetMock = vi.hoisted(() => ({
 }))
 
 const linkSessionMock = vi.hoisted(() => ({
+  LINK_SESSION_CODE_UNAVAILABLE: 'link_session_code_unavailable',
   createMediumLinkSession: vi.fn(),
 }))
 const rateLimitMock = vi.hoisted(() => ({ checkAndIncrement: vi.fn() }))
@@ -192,7 +194,7 @@ describe('external workflow approval medium link sessions', () => {
     async (medium, target, resolveTarget) => {
       resolveTarget.mockResolvedValueOnce(target)
       linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
-        new Error('link_session_code_unavailable')
+        new Error(LINK_SESSION_CODE_UNAVAILABLE)
       )
 
       await request(makeApp())

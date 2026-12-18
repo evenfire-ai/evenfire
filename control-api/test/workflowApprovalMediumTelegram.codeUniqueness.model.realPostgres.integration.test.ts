@@ -14,6 +14,7 @@ import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-ap
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
+  CHALLENGE_CODE_UNAVAILABLE,
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
@@ -918,7 +919,7 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
       })
       return { kind: 'code', result: `code ${challenge.code as Code}`, id: challenge.challengeId }
     } catch (error) {
-      if (error instanceof Error && error.message === 'challenge_code_unavailable') {
+      if (error instanceof Error && error.message === CHALLENGE_CODE_UNAVAILABLE) {
         return { kind: 'unavailable', result: 'unavailable' }
       }
       throw error

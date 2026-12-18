@@ -16,6 +16,7 @@ import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-ap
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
+  CHALLENGE_CODE_UNAVAILABLE,
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
@@ -595,7 +596,7 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     draws.mockClear()
     testState.queuedCodes = codes.map(Number)
     await expect(createChallengeFor(USER_B, 'tg-b')).rejects.toThrow(
-      new Error('challenge_code_unavailable')
+      new Error(CHALLENGE_CODE_UNAVAILABLE)
     )
     expect(draws).toHaveBeenCalledTimes(5)
 
