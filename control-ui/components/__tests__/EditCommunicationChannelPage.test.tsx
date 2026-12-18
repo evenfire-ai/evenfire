@@ -2658,7 +2658,29 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
   })
 
-  it('case 14: a failed clear is named after the failed replacements, with the prefix only after an accepted spec', async () => {
+  it('case 14: a failed clear says clear failed, after an accepted spec', async () => {
+    const acceptedSpec = await loadPage()
+    changeSetting()
+    await clearSigningSecret()
+    acceptedSpec.faults.push({
+      request: 'DELETE key slack-signing-secret',
+      error: internalServerError(),
+    })
+    await save(acceptedSpec)
+
+    const sent = requests(acceptedSpec, 1)
+    expect(sent.indexOf('DELETE key slack-signing-secret')).toBeGreaterThan(
+      sent.indexOf('PUT spec')
+    )
+    expect(sent.indexOf('PUT spec')).toBeGreaterThanOrEqual(0)
+    expect(saveMessage()).toBe(
+      `Channel settings were saved, but Slack Signing Secret clear failed: ${SERVER_ERROR}.`
+    )
+
+    // A failed clear is named after the failed replacements, with the prefix
+    // only after an accepted spec.
+    cleanup()
+    vi.clearAllMocks()
     const server = await loadPage()
     changeSetting()
     replaceTelegramToken()
@@ -3213,26 +3235,6 @@ describe('EditCommunicationChannelPage combined save order', () => {
         `Slack Bot User OAuth Token save failed: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT}`
     )
     expect(saveMessage()).not.toContain('Retry Save')
-  })
-
-  it('a failed clear says clear failed, after an accepted spec', async () => {
-    const server = await loadPage()
-    changeSetting()
-    await clearSigningSecret()
-    server.faults.push({
-      request: 'DELETE key slack-signing-secret',
-      error: internalServerError(),
-    })
-    await save(server)
-
-    const sent = requests(server, 1)
-    expect(sent.indexOf('DELETE key slack-signing-secret')).toBeGreaterThan(
-      sent.indexOf('PUT spec')
-    )
-    expect(sent.indexOf('PUT spec')).toBeGreaterThanOrEqual(0)
-    expect(saveMessage()).toBe(
-      `Channel settings were saved, but Slack Signing Secret clear failed: ${SERVER_ERROR}.`
-    )
   })
 
   it('two failed writes are both named, in send order, with no Retry Save', async () => {
