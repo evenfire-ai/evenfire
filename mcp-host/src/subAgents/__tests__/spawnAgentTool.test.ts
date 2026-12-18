@@ -815,6 +815,51 @@ describe('SpawnAgentTool with approval cards', () => {
     expect(controller.signal.aborted).toBe(false)
   })
 
+  it('a sibling that completes while a card is open pauses the parent clock when it settles', async () => {
+    const parentClock = recordingClock()
+    const cardShown = deferred()
+    const siblingMayFinish = deferred()
+    const decided = deferred()
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      if (task.index === 1) {
+        await siblingMayFinish.promise
+        return result(task.label)
+      }
+      openCard(cards!)
+      cardShown.resolve()
+      await decided.promise
+      cards!.waiting('slot')
+      await cards!.slot.retake(signal)
+      cards!.clock.resume()
+      cards!.waiting('running')
+      return result(task.label)
+    })
+    // The progress line comes after the helper's settle, so it reads the
+    // clock as the settle left it.
+    let pausedAtSiblingLine: boolean | undefined
+    const onOutput = vi.fn((line: string) => {
+      if (line === '2 helper-2  completed\n') pausedAtSiblingLine = parentClock.paused
+    })
+    const { tool } = make({
+      cardsApply: () => true,
+      parentClock: parentClock.clock,
+      startHelper,
+    })
+    const pending = tool.execute(tasks(2), ctx({ onOutput }))
+    await cardShown.promise
+    // Helper 1 waits on its card while helper 2 runs: the clock runs.
+    expect(parentClock.calls).toEqual([])
+    siblingMayFinish.resolve()
+    await vi.waitFor(() => expect(pausedAtSiblingLine).toBeDefined())
+    // Helper 2 settled and no helper runs: its settle paused the clock.
+    expect(pausedAtSiblingLine).toBe(true)
+    expect(parentClock.calls).toEqual(['pause'])
+    decided.resolve()
+    const out = await pending
+    expect(out.content.match(/"status":"completed"/g)).toHaveLength(2)
+    expect(parentClock.calls).toEqual(['pause', 'resume'])
+  })
+
   it('a settled helper no longer counts: one that ends on a refused slot retake leaves the parent clock running before the spawn returns', async () => {
     const capacity = new HelperCapacity(2)
     const parentClock = recordingClock()
