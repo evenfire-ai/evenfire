@@ -1,0 +1,330 @@
+/**
+ * Task reads through the RPC server main wires. A reader caller (any caller
+ * other than rpc-proxy) reads only tasks of its own channel, so it must name a
+ * non-empty channel type other than rpc. A Desktop task has channel type rpc
+ * and is read by its owner through rpc-proxy.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type * as http from 'node:http'
+import type { AgentStateMachine } from '../agent/stateMachine'
+import { config } from '../config'
+import { NoopSafety } from '../core/safety/__tests__/noopSafety'
+import { FinishReason } from '../core/types'
+import { TaskLifecycle } from '../lifecycle/taskLifecycle'
+import { logger } from '../logger'
+import { mainRpcTestSeams } from '../main'
+import { SseProgressReporter, progressReporterRegistry } from '../progress/sseProgressReporter'
+import { MessageQueue } from '../queue/messageQueue'
+import type { RPCServer } from '../server'
+import { SessionProcessor } from '../session'
+import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
+
+const OWNER = 'reader-channel-owner'
+const READER_CHAT = 'reader-chat-1'
+const READER_SENDER = 'reader-sender-1'
+
+type ReaderCaller = 'channel-reader' | 'workflow-approval-request-reader'
+type ReaderSource = { channelType?: string; channelId: string; sender: string }
+
+interface Pod {
+  baseUrl: string
+  hostRef: string
+  queue: MessageQueue
+  lifecycle: TaskLifecycle
+  agent: AgentStateMachine
+  sessionProcessor: SessionProcessor
+  rpcServer: RPCServer
+}
+
+const origServerPort = config.serverPort
+const origEnableApproval = config.enableApproval
+let pod: Pod | null = null
+const manualReporters: SseProgressReporter[] = []
+
+beforeEach(() => {
+  config.serverPort = 0
+  config.enableApproval = false
+})
+
+afterEach(async () => {
+  for (const reporter of manualReporters.splice(0)) {
+    progressReporterRegistry.delete(reporter.taskId)
+    reporter.dispose()
+  }
+  if (pod) {
+    await pod.rpcServer.stop()
+    await pod.agent.stop()
+    pod = null
+  }
+  mainRpcTestSeams.setAgent(null)
+  mainRpcTestSeams.setMessageQueue(null)
+  mainRpcTestSeams.setTaskLifecycle(null)
+  config.serverPort = origServerPort
+  config.enableApproval = origEnableApproval
+  vi.restoreAllMocks()
+})
+
+/** main's own agent and RPC server, with a model that answers at once. */
+async function startPod(): Promise<Pod> {
+  const queue = new MessageQueue()
+  const lifecycle = new TaskLifecycle()
+  queue.setLifecycle(lifecycle)
+  const agent = mainRpcTestSeams.createAgent(queue, lifecycle)
+  agent.setLLMProvider(
+    {
+      completeSingleTurn: vi.fn(),
+      completeSingleTurnWithTools: vi.fn(async () => ({
+        content: 'reader channel reply',
+        tool_calls: null,
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.Stop,
+      })),
+      getProviderType: () => 'openai' as const,
+    } as never,
+    'gpt-4o'
+  )
+  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  const sessionProcessor = new SessionProcessor({
+    maxConcurrent: 4,
+    lifecycle,
+    executor: task => agent.executeTask(task),
+  })
+  agent.setSessionProcessor(sessionProcessor)
+
+  mainRpcTestSeams.setAgent(agent)
+  mainRpcTestSeams.setMessageQueue(queue)
+  mainRpcTestSeams.setTaskLifecycle(lifecycle)
+  const rpcServer = await mainRpcTestSeams.startRPCServer()
+  const address = (rpcServer as unknown as { server: http.Server }).server.address()
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP port')
+  pod = {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    hostRef: config.hostName,
+    queue,
+    lifecycle,
+    agent,
+    sessionProcessor,
+    rpcServer,
+  }
+  return pod
+}
+
+/** What rpc-proxy forwards for the Desktop owner, with its edge assertion. */
+function ownerHeaders(hostRef: string): Record<string, string> {
+  return withRpcProxyEdgeTestAuthentication({
+    'content-type': 'application/json',
+    'x-clerum-edge-caller': 'rpc-proxy',
+    'x-clerum-edge-host-ref': hostRef,
+    'x-clerum-edge-user-id': OWNER,
+  })
+}
+
+function readerHeaders(
+  caller: ReaderCaller,
+  hostRef: string,
+  source: ReaderSource
+): Record<string, string> {
+  return {
+    'content-type': 'application/json',
+    'x-clerum-edge-caller': caller,
+    'x-clerum-edge-host-ref': hostRef,
+    ...(source.channelType !== undefined
+      ? { 'x-clerum-edge-channel-type': source.channelType }
+      : {}),
+    'x-clerum-edge-channel-id': source.channelId,
+    'x-clerum-edge-sender': source.sender,
+  }
+}
+
+async function submitAsync(
+  p: Pod,
+  headers: Record<string, string>,
+  source: ReaderSource,
+  messageId: string
+): Promise<string> {
+  const res = await fetch(`${p.baseUrl}/v1/runtime/messages?async=true`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      content: 'Summarise the day',
+      ...source,
+      hostRef: p.hostRef,
+      timestamp: new Date().toISOString(),
+      messageId,
+    }),
+  })
+  expect(res.status).toBe(200)
+  const body = (await res.json()) as { success: boolean; taskId?: string }
+  expect(body.success).toBe(true)
+  expect(typeof body.taskId).toBe('string')
+  return body.taskId!
+}
+
+/** The Desktop turn rpc-proxy forwards: channel type rpc, channel id = Host ref. */
+async function submitRpcTask(p: Pod, messageId: string): Promise<string> {
+  const taskId = await submitAsync(
+    p,
+    ownerHeaders(p.hostRef),
+    { channelType: 'rpc', channelId: p.hostRef, sender: OWNER },
+    messageId
+  )
+  // A reporter registered at once, so the stream answers without waiting.
+  const reporter = new SseProgressReporter(taskId, p.lifecycle, NoopSafety)
+  progressReporterRegistry.set(taskId, reporter)
+  manualReporters.push(reporter)
+  return taskId
+}
+
+/** Runs an admitted task to completion, so main stores its async result. */
+async function runToCompletion(p: Pod, taskId: string): Promise<void> {
+  const task = p.queue.getTask(taskId)
+  expect(task).toBeDefined()
+  p.sessionProcessor.enqueue(`reader-channel-session:${taskId}`, task!)
+  await vi.waitFor(() => expect(p.lifecycle.getStatus(taskId)).toBe('completed'))
+}
+
+async function readResult(
+  p: Pod,
+  taskId: string,
+  headers: Record<string, string>
+): Promise<{ status: number; body: unknown }> {
+  const res = await fetch(`${p.baseUrl}/v1/runtime/tasks/${taskId}/result`, { headers })
+  return { status: res.status, body: await res.json() }
+}
+
+/** Reads the progress stream until it opens or refuses, then hangs up. */
+async function readStream(
+  p: Pod,
+  taskId: string,
+  headers: Record<string, string>
+): Promise<{ event: string; data: unknown }> {
+  const controller = new AbortController()
+  const res = await fetch(`${p.baseUrl}/v1/runtime/tasks/${taskId}/progress/stream`, {
+    headers,
+    signal: controller.signal,
+  })
+  expect(res.status).toBe(200)
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) throw new Error(`stream ended before open or error: ${buffer}`)
+      buffer += decoder.decode(value, { stream: true })
+      const match = /event: (open|error)\ndata: (.*)\n\n/.exec(buffer)
+      if (match) return { event: match[1]!, data: JSON.parse(match[2]!) as unknown }
+    }
+  } finally {
+    controller.abort()
+  }
+}
+
+describe('main task reads: reader callers name a non-rpc channel', () => {
+  it('the rpc-proxy owner reads the result and the progress stream of an rpc-owned task', async () => {
+    const p = await startPod()
+    const taskId = await submitRpcTask(p, 'msg-owner-read')
+
+    const result = await readResult(p, taskId, ownerHeaders(p.hostRef))
+    expect(result.status).toBe(200)
+    expect(result.body).toEqual({ success: true, status: 'pending' })
+
+    const stream = await readStream(p, taskId, ownerHeaders(p.hostRef))
+    expect(stream.event).toBe('open')
+  })
+
+  it.each<ReaderCaller>(['channel-reader', 'workflow-approval-request-reader'])(
+    '%s naming rpc, the Host ref and the owner cannot read that task',
+    async caller => {
+      const p = await startPod()
+      const warn = vi.spyOn(logger, 'warn')
+      const taskId = await submitRpcTask(p, `msg-rpc-read-${caller}`)
+      const asOwnerChannel = readerHeaders(caller, p.hostRef, {
+        channelType: 'rpc',
+        channelId: p.hostRef,
+        sender: OWNER,
+      })
+
+      const result = await readResult(p, taskId, asOwnerChannel)
+      expect(result.status).toBe(404)
+      expect(result.body).toEqual({ error: 'Task not found' })
+
+      const stream = await readStream(p, taskId, asOwnerChannel)
+      expect(stream).toEqual({ event: 'error', data: { message: 'task_not_found_or_expired' } })
+
+      // The refusal ran for this caller on both routes.
+      for (const route of ['task_result', 'task_progress_stream']) {
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'runtime_reader_channel_refused',
+            route,
+            taskId,
+            caller,
+            callerChannelType: 'rpc',
+          }),
+          'Host runtime event'
+        )
+      }
+      // Witness: the task is readable, by its owner through rpc-proxy.
+      const owner = await readResult(p, taskId, ownerHeaders(p.hostRef))
+      expect(owner.status).toBe(200)
+      expect(owner.body).toEqual({ success: true, status: 'pending' })
+    }
+  )
+
+  it.each<ReaderCaller>(['channel-reader', 'workflow-approval-request-reader'])(
+    '%s naming no channel cannot read a task submitted with no channel type',
+    async caller => {
+      const p = await startPod()
+      const warn = vi.spyOn(logger, 'warn')
+      const noChannel: ReaderSource = { channelId: READER_CHAT, sender: READER_SENDER }
+      const slack: ReaderSource = { channelType: 'slack', ...noChannel }
+      const unnamedTask = await submitAsync(
+        p,
+        readerHeaders(caller, p.hostRef, noChannel),
+        noChannel,
+        `msg-no-channel-${caller}`
+      )
+      const slackTask = await submitAsync(
+        p,
+        readerHeaders(caller, p.hostRef, slack),
+        slack,
+        `msg-slack-${caller}`
+      )
+      expect(p.lifecycle.get(unnamedTask)?.submittedChannelType).toBeNull()
+      await runToCompletion(p, unnamedTask)
+      await runToCompletion(p, slackTask)
+
+      const result = await readResult(p, unnamedTask, readerHeaders(caller, p.hostRef, noChannel))
+      expect(result.status).toBe(404)
+      expect(result.body).toEqual({ error: 'Task not found' })
+
+      const stream = await readStream(p, unnamedTask, readerHeaders(caller, p.hostRef, noChannel))
+      expect(stream).toEqual({ event: 'error', data: { message: 'task_not_found_or_expired' } })
+
+      for (const route of ['task_result', 'task_progress_stream']) {
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'runtime_reader_channel_refused',
+            route,
+            taskId: unnamedTask,
+            caller,
+            callerChannelType: null,
+          }),
+          'Host runtime event'
+        )
+      }
+      // Witness: the same caller, naming its slack channel, reads its slack
+      // task through the same routes.
+      const named = await readResult(p, slackTask, readerHeaders(caller, p.hostRef, slack))
+      expect(named.status).toBe(200)
+      expect(named.body).toMatchObject({
+        success: true,
+        status: 'completed',
+        response: 'reader channel reply',
+      })
+      const namedStream = await readStream(p, slackTask, readerHeaders(caller, p.hostRef, slack))
+      expect(namedStream.event).toBe('open')
+    }
+  )
+})

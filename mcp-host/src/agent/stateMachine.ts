@@ -828,9 +828,10 @@ export class AgentStateMachine extends EventEmitter {
     if (binding.userId && binding.userId !== userId) {
       return 'Approval decision does not match the originating user'
     }
-    // CLI approval routes historically carry the user/request ids only. Keep
-    // them valid for the original owner, while channel-aware routes must match
-    // the originating session channel below.
+    // No route decision reaches this branch: rpc-proxy decisions carry channel
+    // type rpc and the Host ref, and the approve and deny routes refuse any
+    // other caller that names no channel type or names rpc. Only a direct
+    // in-process call with no channel is checked on the user id alone.
     if (channelType === undefined && channelId === undefined) {
       return null
     }

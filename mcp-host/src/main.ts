@@ -188,6 +188,7 @@ import {
   ChannelAttachmentIngestTracker,
   createChannelAttachmentIngestHandler,
 } from './server/channelAttachmentIngest'
+import { readerChannelRefused } from './server/readerChannel'
 import { createSessionRouteHandlers } from './server/sessionRouteHandlers'
 import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
@@ -2622,6 +2623,23 @@ function runtimeCallerCanReadTask(
   route: string
 ): boolean {
   if (!caller) return false
+
+  // A reader caller reads only tasks of its own channel, so it names a
+  // non-empty channel type other than rpc. A Desktop task has channel type
+  // rpc and is read through rpc-proxy.
+  if (caller.caller !== 'rpc-proxy' && readerChannelRefused(caller.channelType)) {
+    logger.warn(
+      {
+        event: 'runtime_reader_channel_refused',
+        route,
+        taskId,
+        caller: caller.caller,
+        callerChannelType: caller.channelType ?? null,
+      },
+      'Host runtime event'
+    )
+    return false
+  }
 
   const pending = pendingTaskResults.get(taskId)
   if (pending) {

@@ -74,3 +74,88 @@ describe('runtime route registrations that admit caller rpc-proxy', () => {
     expect(typeof runtimeEdgeGuard(['channel-reader'])).toBe('function')
   })
 })
+
+// What a reader caller (any caller other than rpc-proxy) can do on a route:
+// - 'decides': decide an approval-map entry. A reader caller must name a
+//   non-empty channel type other than rpc (handleApprovalRoute).
+// - 'reads-task': read a task's result or progress stream. The same refusal
+//   applies (runtimeCallerCanReadTask in main.ts).
+// - 'other': neither.
+type ReaderRouteKind = 'decides' | 'reads-task' | 'other'
+
+const READER_ROUTES: Record<string, { callers: string[]; kind: ReaderRouteKind }> = {
+  'POST /v1/runtime/messages': {
+    callers: ['rpc-proxy', 'channel-reader', 'workflow-approval-request-reader'],
+    kind: 'other',
+  },
+  'POST /v1/runtime/channel-attachments/ingest': { callers: ['channel-reader'], kind: 'other' },
+  'POST /v1/runtime/approvals/approve': {
+    callers: ['rpc-proxy', 'channel-reader'],
+    kind: 'decides',
+  },
+  'POST /v1/runtime/approvals/deny': { callers: ['rpc-proxy', 'channel-reader'], kind: 'decides' },
+  'POST /v1/runtime/provider-messages/authorize': {
+    callers: ['channel-reader', 'workflow-approval-request-reader'],
+    kind: 'other',
+  },
+  // A workflow approval is decided by control-api, not in the Host approval map.
+  'POST /v1/runtime/workflow-approvals/decide': {
+    callers: ['channel-reader', 'workflow-approval-request-reader'],
+    kind: 'other',
+  },
+  'POST /v1/runtime/workflow-approval-mediums/link-sessions/confirm': {
+    callers: ['channel-reader', 'workflow-approval-request-reader'],
+    kind: 'other',
+  },
+  'POST /v1/runtime/workflow-approvals/resolve': { callers: ['channel-reader'], kind: 'other' },
+  'POST /v1/runtime/workflow-results/latest': { callers: ['channel-reader'], kind: 'other' },
+  'POST /v1/runtime/workflow-approval-notifications/claim': {
+    callers: ['channel-reader'],
+    kind: 'other',
+  },
+  'POST /v1/runtime/workflow-approval-notifications/deliveries/:id/:action': {
+    callers: ['channel-reader'],
+    kind: 'other',
+  },
+  'POST /v1/runtime/workflow-approval-mediums/telegram/challenges/confirm-provider-event': {
+    callers: ['channel-reader'],
+    kind: 'other',
+  },
+  'GET /v1/runtime/tasks/:taskId/result': {
+    callers: ['rpc-proxy', 'channel-reader', 'workflow-approval-request-reader'],
+    kind: 'reads-task',
+  },
+  // Cron result routes do not read tasks.
+  'GET /v1/runtime/cron/results': { callers: ['channel-reader'], kind: 'other' },
+  'DELETE /v1/runtime/cron/results/:taskId': { callers: ['channel-reader'], kind: 'other' },
+  'GET /v1/runtime/tasks/:taskId/progress/stream': {
+    callers: ['rpc-proxy', 'channel-reader', 'workflow-approval-request-reader'],
+    kind: 'reads-task',
+  },
+}
+
+describe('runtime route registrations that admit a caller other than rpc-proxy', () => {
+  it('guard: every route whose guard admits a caller other than rpc-proxy is pinned and classified', async () => {
+    const { RPCServer } = await import('../../server')
+    // Only the guards this server registers: an earlier test may have built another.
+    const first = guardCalls.length
+    const server = new RPCServer(0)
+    const stack = (server as unknown as { app: { router: { stack: RouteLayer[] } } }).app.router
+      .stack
+
+    const nonRpcProxyRoutes: Record<string, string[]> = {}
+    for (const call of guardCalls.slice(first)) {
+      if (call.callers.every(caller => caller === 'rpc-proxy')) continue
+      const keys = routeKeysUsing(stack, call.middleware)
+      expect(keys).toHaveLength(1)
+      expect(nonRpcProxyRoutes[keys[0]!]).toBeUndefined()
+      nonRpcProxyRoutes[keys[0]!] = call.callers
+    }
+
+    // A new route that admits a reader caller fails here until it is pinned
+    // with its kind.
+    expect(nonRpcProxyRoutes).toEqual(
+      Object.fromEntries(Object.entries(READER_ROUTES).map(([key, route]) => [key, route.callers]))
+    )
+  })
+})
