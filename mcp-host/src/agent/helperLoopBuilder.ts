@@ -109,6 +109,12 @@ export interface HelperLoop {
   files: Attachment[]
   registry: ToolRegistry
   iterationsUsed: () => number
+  /**
+   * Records that a person allowed the helper's call `toolCallId` under
+   * approval request `requestId`; the call's governed `tool_call` event
+   * carries the id, once.
+   */
+  correlateApproval(toolCallId: string, requestId: string): void
 }
 
 /**
@@ -228,6 +234,7 @@ export async function buildHelperLoop(
     files,
     registry: tools.registry,
     iterationsUsed: () => events.iterations(),
+    correlateApproval: (toolCallId, requestId) => events.correlateApproval(toolCallId, requestId),
   }
 }
 

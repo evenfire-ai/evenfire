@@ -2483,12 +2483,13 @@ export class TaskExecutor {
       governed: {
         // The emitter's payload already holds only allowlisted keys; `model`
         // is added on `llm_call`, as on the parent's own `llm_call`.
-        record: (kind, key, payload, at) =>
+        record: (kind, key, payload, at, approvalRequestId) =>
           this.enqueueGovernedRunEvent(
             kind,
             key,
             kind === 'llm_call' ? { ...payload, model: this.deps.modelName } : payload,
-            at
+            at,
+            approvalRequestId
           ),
       },
       modelGate,

@@ -98,6 +98,7 @@ function makeLoop(setup: Setup) {
       get: (n: string) => (resolvable.has(n) ? (spies.get(n) ?? null) : null),
     },
     iterationsUsed: () => used,
+    correlateApproval: () => {},
   }
   const lastMessages = () => {
     const calls = [

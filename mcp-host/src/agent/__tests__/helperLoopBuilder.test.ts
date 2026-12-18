@@ -1156,6 +1156,41 @@ describe('buildHelperLoop over the parent executor', () => {
     })
   })
 
+  it('the governed event the real helperLoopContext().governed.record enqueues carries the id', async () => {
+    const enqueue = vi.fn()
+    const { ctx, executor } = await setup({
+      respond: oneToolThenAnswer('system_info', {}),
+      prepareTask: t => {
+        t.traceContext = {
+          version: 1,
+          runId: '00000000-0000-4000-8000-0000000000ab',
+          origin: 'channel_event',
+          correlationRefs: [],
+        }
+      },
+      deps: {
+        governedRunReporter: { enqueue } as unknown as GovernedRunReporter,
+        usageStaticContext: { host_ref: 'helper-host', context_ref: null, llm_secret_name: null },
+      },
+    })
+    const parentCorrelation = { toolCallId: 'parent-call', approvalRequestId: 'parent-request' }
+    const internals = executor as unknown as {
+      approvedToolCorrelation: typeof parentCorrelation | undefined
+    }
+    internals.approvedToolCorrelation = parentCorrelation
+    const loop = await buildHelperLoop(ctx, spec())
+    loop.correlateApproval('call-1', 'request-1')
+    await runToolUseLoop(loop.config, loop.initialMessages)
+
+    const tool = enqueue.mock.calls
+      .map(call => call[0] as Record<string, any>)
+      .filter(event => event.eventType === 'tool_call')
+    expect(tool).toHaveLength(1)
+    expect(tool[0]!.approvalRequestId).toBe('request-1')
+    // The parent's own correlation is neither read nor consumed.
+    expect(internals.approvedToolCorrelation).toBe(parentCorrelation)
+  })
+
   it('parent createToolRegistry() without options is unchanged', async () => {
     const mcp = fakeMcp(vi.fn() as unknown as McpManager['callTool'])
     const { executor, conversation, ctx } = await setup({ deps: { mcpManager: mcp } })
