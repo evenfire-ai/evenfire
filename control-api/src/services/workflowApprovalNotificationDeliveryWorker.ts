@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { config } from '../config.js'
+import { rootLogger } from '../observability/logger.js'
 import { workflowApprovalDeliverySkippedNoBotTotal } from '../observability/metrics.js'
 import {
   type ChannelCredentialsGateway,
@@ -31,6 +32,7 @@ export type DeliveryWorkerConfig = {
   slackApiRoot: string
 }
 
+const log = rootLogger.child({ module: 'workflowApprovalNotificationDeliveryWorker' })
 let timer: NodeJS.Timeout | null = null
 let running = false
 const APPROVAL_ACTION_PREFIX_RE =
@@ -198,11 +200,14 @@ async function postJson(url: string, body: unknown, headers?: Headers): Promise<
     description?: string
   }
   if (response.ok && data.ok === true) return { ok: true }
-  console.warn('[ControlAPI] approval delivery provider rejected', {
-    status: response.status,
-    providerErrorCode: data.error_code,
-    providerDescription: data.description,
-  })
+  log.warn(
+    {
+      status: response.status,
+      providerErrorCode: data.error_code,
+      providerDescription: data.description,
+    },
+    'approval delivery provider rejected'
+  )
   return { ok: false, status: response.status }
 }
 
@@ -384,11 +389,14 @@ async function deliverOne(
     }
   } catch (error) {
     // Secret/CC read failure (RBAC, timeout, 5xx) — retryable, NOT no_bot.
-    console.error('[ControlAPI] Workflow approval delivery resolve/send error:', {
-      deliveryId: delivery.id,
-      medium: delivery.medium,
-      message: error instanceof Error ? error.message : String(error),
-    })
+    log.error(
+      {
+        deliveryId: delivery.id,
+        medium: delivery.medium,
+        message: error instanceof Error ? error.message : String(error),
+      },
+      'workflow approval delivery resolve/send error'
+    )
     outcome = 'transient_failure'
   }
 
@@ -401,11 +409,14 @@ async function deliverOne(
     const marked = await markUserBoundNotificationDeliverySkippedNoBot(delivery.id)
     if (marked) {
       workflowApprovalDeliverySkippedNoBotTotal.inc({ medium: delivery.medium })
-      console.warn('[ControlAPI] Workflow approval delivery skipped (no bot for channel):', {
-        deliveryId: delivery.id,
-        channelRef: delivery.communicationChannelRef,
-        medium: delivery.medium,
-      })
+      log.warn(
+        {
+          deliveryId: delivery.id,
+          channelRef: delivery.communicationChannelRef,
+          medium: delivery.medium,
+        },
+        'workflow approval delivery skipped (no bot for channel)'
+      )
     }
   } else {
     await markUserBoundNotificationDeliveryFailed(delivery.id)
@@ -434,11 +445,14 @@ export async function deliverWorkflowApprovalNotificationsOnce(
       try {
         await deliverOne(delivery, cfg, resolver)
       } catch (error) {
-        console.error('[ControlAPI] Workflow approval delivery failed (isolated):', {
-          deliveryId: delivery.id,
-          medium: delivery.medium,
-          message: error instanceof Error ? error.message : String(error),
-        })
+        log.error(
+          {
+            deliveryId: delivery.id,
+            medium: delivery.medium,
+            message: error instanceof Error ? error.message : String(error),
+          },
+          'workflow approval delivery failed (isolated)'
+        )
       }
       delivered += 1
     }
@@ -459,9 +473,9 @@ export function startWorkflowApprovalNotificationDeliveryWorker(
     running = true
     deliverWorkflowApprovalNotificationsOnce(cfg, resolver)
       .catch(error => {
-        console.error(
-          '[ControlAPI] Workflow approval notification delivery failed:',
-          error instanceof Error ? error.message : String(error)
+        log.error(
+          { message: error instanceof Error ? error.message : String(error) },
+          'workflow approval notification delivery failed'
         )
       })
       .finally(() => {
