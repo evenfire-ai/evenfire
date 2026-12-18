@@ -1110,20 +1110,23 @@ Roll the images in this order:
    still be sent to the confirmed conversation. They fix both by linking again
    with a code.
 
-   Migration `0169_workflow_approval_link_code_limits` lets one unfinished
-   Telegram verification in Profile hold a six-digit code at a time. It ends
-   every unfinished Telegram verification; no row is deleted, and those users
-   start verification again in Profile. Building its index blocks writes to
-   that table, not reads, until the migration commits. While the old control-api
-   image serves the migrated schema, from the end of the migration Job until
-   the rollout and after a rollback, it can still start and finish Telegram
-   verifications with the codes it issues. A user whose code the other image
-   refuses starts again in Profile. After the upgrade, a Telegram code is
-   confirmed only through a Host
-   that owns the channel of the verification the code names: control-api decides
-   ownership from one read of that channel, made after it finds that
-   verification. A confirmed code then records the Telegram target on the same
-   channel, and that update reads the channel again.
+   Migration `0169_workflow_approval_link_code_limits` records the Host that
+   issued each Telegram verification and lets one unfinished Telegram
+   verification in Profile hold a six-digit code at a time. It ends every
+   unfinished Telegram verification; no row is deleted, and those users start
+   verification again in Profile. Its first statement adds a column, so reads
+   and writes of that table wait from that statement until the migration
+   commits. While the old control-api image serves the migrated schema, from
+   the end of the migration Job until the rollout and after a rollback, it can
+   still start and finish Telegram verifications with the codes it issues. A
+   user whose code the other image refuses starts again in Profile. After the
+   upgrade, a Telegram code is confirmed only through a Host that owned the
+   channel of the verification when the code was issued: control-api finds
+   only the verifications issued by the caller's Hosts, then checks with one
+   read of that channel that the caller still owns it. A code issued before
+   its channel moved to another Host is not found through the new Host; the
+   user starts again in Profile. A confirmed code then records the Telegram
+   target on the same channel, and that update reads the channel again.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`

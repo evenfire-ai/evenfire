@@ -108,7 +108,7 @@ const ALLOWED_POST_PR1_INDEX_LOCKS = [
     relname: 'workflow_approval_medium_challenges',
     mode: 'ShareLock',
     reason:
-      'SHARE lets reads go on and blocks every write of the previous image to the table until COMMIT, for the build of idx_wamc_unconsumed_provider_event_code',
+      'already under AccessExclusiveLock from ADD COLUMN issuing_host_ref until COMMIT, so the build of idx_wamc_unconsumed_provider_event_code adds no blocking',
   },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
