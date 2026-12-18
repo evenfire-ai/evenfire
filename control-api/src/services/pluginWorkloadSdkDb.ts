@@ -1,7 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { type DbClient, pool, withTransaction } from '../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import type { AdministrativeEventSubmitterPrincipalV1 } from '../middleware/tracingSubmitterAuth.js'
 import { stableStringify } from '../utils/stableStringify.js'
+import {
+  type LlmProviderAttemptRow,
+  isLinkedCodexInFlightWithoutUsage,
+  linkedCodexExactUsage,
+  loadLlmProviderAttemptBySdkAttemptId,
+} from './llmProviderAttemptStore.js'
+import {
+  insertSpendOutcomeFloor,
+  isOauthBrokerProvider,
+  spendFloor,
+} from './pluginWorkloadSdkSpendLedger.js'
 import {
   type ControlApiPermissionChange,
   appendControlApiPermissionEventsInTransaction,
@@ -17,6 +28,63 @@ import {
 
 export const PLUGIN_WORKLOAD_SDK_FAMILIES = ['promptBridge', 'clientNotifications'] as const
 export type PluginWorkloadSdkFamily = (typeof PLUGIN_WORKLOAD_SDK_FAMILIES)[number]
+
+// ─── Grant-update NOTIFY (issue #375, P3) ────────────────────────────────
+// CROSS-SERVICE CONTRACT: a transactional `pg_notify` fired inside the
+// grant-mutation transactions (upsert / delete / revoke) so the Workflow
+// Recipes Controller re-reconciles the affected recipe immediately (~1–5s)
+// instead of waiting for its ≤30s level-triggered watchdog. The WRC LISTEN side
+// lives in `workflow-recipes/src/reconciler/grantUpdateListener.ts` — the
+// channel name and payload shape below MUST stay in sync with it.
+//
+// This is an app-level NOTIFY (not a DDL trigger) so the payload stays typed and
+// the change is fully revertible. Being inside the transaction, it is delivered
+// on COMMIT and discarded on ROLLBACK. Semantics are best-effort: a dropped
+// notification degrades to the existing polling backstop, never worse.
+export const PLUGIN_WORKLOAD_SDK_GRANT_UPDATE_CHANNEL = 'plugin_workload_sdk_grant_update'
+
+export interface GrantUpdateNotifyInput {
+  recipeNamespace: string
+  recipeName: string
+  /** Omitted for a whole-recipe revoke that spans multiple families. */
+  capabilityFamily?: string
+}
+
+/**
+ * Build the JSON payload for a grant-update NOTIFY. Pure and exported so the
+ * exact wire shape can be unit-tested without a live Postgres.
+ */
+export function buildGrantUpdateNotifyPayload(input: GrantUpdateNotifyInput): string {
+  return JSON.stringify({
+    recipeNamespace: input.recipeNamespace,
+    recipeName: input.recipeName,
+    ...(input.capabilityFamily ? { capabilityFamily: input.capabilityFamily } : {}),
+  })
+}
+
+/**
+ * Emit the grant-update NOTIFY on the shared channel. MUST be called with the
+ * in-transaction `db` client so the signal is delivered on COMMIT (and dropped
+ * on ROLLBACK), never as a separate connection.
+ *
+ * A `pg_notify` inside the transaction would roll the whole grant mutation back
+ * if it threw — but the only failure mode is a payload over Postgres' 8000-byte
+ * NOTIFY limit, and this payload is just a recipe namespace/name (+ optional
+ * short family), which cannot approach that bound. So the mutation is never at
+ * risk from the notify, and the transactional coupling is intentional.
+ */
+async function notifyGrantUpdate(
+  // issue #375 M3: REQUIRES the branded transaction session — `pool` no longer
+  // structurally satisfies this parameter, so the db→pool refactor that breaks
+  // COMMIT/ROLLBACK coupling fails to COMPILE instead of merely failing a test.
+  db: DbTransactionClient,
+  input: GrantUpdateNotifyInput
+): Promise<void> {
+  await db.query('SELECT pg_notify($1, $2)', [
+    PLUGIN_WORKLOAD_SDK_GRANT_UPDATE_CHANNEL,
+    buildGrantUpdateNotifyPayload(input),
+  ])
+}
 
 export const PLUGIN_WORKLOAD_SDK_INVOCATION_STATUSES = [
   'in_progress',
@@ -99,10 +167,22 @@ export function getPromptBridgeAttemptLeaseSeconds(): number {
 const IDEMPOTENCY_TTL_HOURS = 24
 
 export interface PluginWorkloadSdkQuotaLimits {
+  /** Deprecated (issue #348) — accepted and validated on the wire, never persisted. */
   maxRequestsPerRun?: number
+  /** Deprecated (issue #348) — accepted and validated on the wire, never persisted. */
   maxNotificationsPerRun?: number
   maxInvocationsPerMinute?: number
   maxNotificationsPerMinute?: number
+  /**
+   * Per-grant output ceiling. PERSISTED and enforced: it lands as `max_tokens`
+   * on API-key providers; codex-subscription cannot bind it on the ChatGPT
+   * wire and is bounded there by the contract limit instead. See
+   * `AuthorizedPromptBridge.maxOutputTokens`.
+   *
+   * This said "never persisted" after the per-grant ceiling had already been
+   * reactivated. A reader trusting that comment would drop the persistence or the read
+   * and hand the regression straight back.
+   */
   maxOutputTokens?: number
 }
 
@@ -123,8 +203,20 @@ export interface PluginWorkloadSdkPromptTarget {
   targetRef: string
   provider: string
   model: string
-  /** Secret data-key identity only; never its value. */
+  /**
+   * Secret data-key identity only; never its value. Empty for oauth-broker
+   * providers (Codex): no static Secret key exists for a brokered grant.
+   */
   credentialSlot: string
+  /**
+   * Codex subscription grant (connection key) this target executes against.
+   * Required for oauth-broker providers, absent for API-key providers. The
+   * grant is only *chosen* here — it must already exist and be connected.
+   * Control-api stamps the matching `clerum.io/codex-connection-ref`
+   * annotation; authorize attests that annotation and fail-closes if this
+   * field disagrees.
+   */
+  connectionRef?: string
 }
 
 /**
@@ -223,11 +315,13 @@ export async function hasUsableClientNotificationRecipients(
 
   // Opaque targetRef delivery is backed by verified, non-disabled medium
   // identities; arbitrary strings are intentionally not treated as usable.
+  // A projected row (written by resolve) is not a verified target.
   const mediumAccounts = await db.query(
     `SELECT 1
        FROM workflow_approval_medium_accounts
       WHERE provider_user_id = ANY($1::text[])
         AND disabled_at IS NULL
+        AND NOT projected
       LIMIT 1`,
     [targetRefs]
   )
@@ -260,7 +354,8 @@ export interface PluginWorkloadSdkInvocationRecord {
 }
 
 // Schema lives in pluginWorkloadSdkSchema.ts (type-only db dependency) so
-// db.ts can register migration 0027 without a runtime import cycle.
+// db.ts can register migration 0034_plugin_workload_sdk without a runtime
+// import cycle.
 export { applyPluginWorkloadSdkSchema } from './pluginWorkloadSdkSchema.js'
 
 // ─── Hashing helpers ─────────────────────────────────────────────────────
@@ -310,7 +405,8 @@ function promptTargets(value: unknown): PluginWorkloadSdkPromptTarget[] {
       typeof target.targetRef !== 'string' ||
       typeof target.provider !== 'string' ||
       typeof target.model !== 'string' ||
-      typeof target.credentialSlot !== 'string'
+      typeof target.credentialSlot !== 'string' ||
+      (target.connectionRef !== undefined && typeof target.connectionRef !== 'string')
     ) {
       return []
     }
@@ -320,12 +416,15 @@ function promptTargets(value: unknown): PluginWorkloadSdkPromptTarget[] {
         provider: target.provider,
         model: target.model,
         credentialSlot: target.credentialSlot,
+        ...(typeof target.connectionRef === 'string' && target.connectionRef
+          ? { connectionRef: target.connectionRef }
+          : {}),
       },
     ]
   })
 }
 
-function mapGrantRow(row: Record<string, unknown>): PluginWorkloadSdkGrant {
+export function mapGrantRow(row: Record<string, unknown>): PluginWorkloadSdkGrant {
   const family = row.capability_family
   if (!PLUGIN_WORKLOAD_SDK_FAMILIES.includes(family as PluginWorkloadSdkFamily)) {
     throw new Error(`unknown capability_family from db: ${String(family)}`)
@@ -467,9 +566,27 @@ export interface UpsertGrantParams {
 
 export async function upsertGrant(
   params: UpsertGrantParams,
-  operatorSub: string
+  operatorSub: string,
+  // When the caller already runs inside a carrier transaction (the grant
+  // write-gate, which holds the per-model advisory locks — R1-H3 fase 2), the
+  // upsert MUST reuse that same transaction so the recipe lock is taken AFTER
+  // the model locks (global order: `llm-model:*` before `plugin_workload_sdk:*`)
+  // and the enabled-ness revalidation + the write commit atomically. Every other
+  // caller passes no `db` and gets its own transaction, exactly as before.
+  // The carrier MUST be a real transaction session (branded, issue #375 M3):
+  // it holds the advisory locks and `notifyGrantUpdate` refuses `pool`.
+  db?: DbTransactionClient
 ): Promise<PluginWorkloadSdkGrant> {
-  return withTransaction(async db => {
+  if (db) return upsertGrantInTransaction(params, operatorSub, db)
+  return withTransaction(inner => upsertGrantInTransaction(params, operatorSub, inner))
+}
+
+async function upsertGrantInTransaction(
+  params: UpsertGrantParams,
+  operatorSub: string,
+  db: DbTransactionClient
+): Promise<PluginWorkloadSdkGrant> {
+  {
     // All capability families for a recipe share one lock. A family-scoped
     // lock permits an SDK-only revoke to race an upsert for the other family.
     const recipeLock = `plugin_workload_sdk:${params.recipeNamespace}/${params.recipeName}`
@@ -614,14 +731,27 @@ export async function upsertGrant(
         })),
     ]
     await appendControlApiPermissionEventsInTransaction(db, { operatorSub, changes })
+    // issue #375 (P3): nudge the WRC to re-reconcile now that the grant changed.
+    await notifyGrantUpdate(db, {
+      recipeNamespace: params.recipeNamespace,
+      recipeName: params.recipeName,
+      capabilityFamily: params.capabilityFamily,
+    })
     return grant
-  })
+  }
 }
 
-export async function listGrants(filter?: {
-  recipeNamespace?: string
-  recipeName?: string
-}): Promise<PluginWorkloadSdkGrant[]> {
+export async function listGrants(
+  filter?: {
+    recipeNamespace?: string
+    recipeName?: string
+  },
+  // Accepts a transaction client so the grant write-gate can read the stored
+  // grant (Pieza D no-worsening context) on the SAME connection that holds the
+  // model advisory locks — no extra pool checkout under the lock (adenda A3).
+  // Defaults to the global pool for every other (unlocked) caller.
+  db: Pick<DbClient, 'query'> = pool
+): Promise<PluginWorkloadSdkGrant[]> {
   const clauses: string[] = []
   const values: unknown[] = []
   if (filter?.recipeNamespace) {
@@ -633,10 +763,73 @@ export async function listGrants(filter?: {
     clauses.push(`recipe_name = $${values.length}`)
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-  const result = await pool.query(
+  const result = await db.query(
     `SELECT * FROM plugin_workload_sdk_grants ${where}
      ORDER BY recipe_namespace, recipe_name, capability_family`,
     values
+  )
+  return (result.rows as Record<string, unknown>[]).map(mapGrantRow)
+}
+
+/**
+ * Grants whose `allowed_models` list names `model` — the 4th source of the
+ * LLM-model impact enumeration (Fase 3, `llmModelImpact.ts`).
+ *
+ * MATCH BY MODEL NAME ONLY, deliberately NOT by `(provider, model)`. The
+ * `allowed_models` column is a provider-LESS flat model-name list and is NOT
+ * enforced to hold only models of the grant's `provider` column: the write-gate
+ * (`routes/admin/pluginWorkloadSdk.ts`) validates `prompt_targets` per-provider,
+ * but `allowed_models` is parsed from the request body free-form and passed
+ * straight through — and since `prompt_targets` can span multiple providers, the
+ * mirrored `allowed_models` set can too. Filtering by `provider` would therefore
+ * UNDER-report references, the unsafe direction for a safety gate that gates a
+ * destructive disable/delete. Matching by model name may over-report a same-named
+ * model under a different provider (extra operator friction, never silent
+ * breakage) — the fail-safe trade-off. This is exercised by the realPostgres
+ * integration test `db.listGrantsReferencingModel.realPostgres.integration`.
+ *
+ * No `policy_state` and no `provider IS NOT NULL` filter: a grant is surfaced
+ * whenever it names the model, including legacy NULL-provider and
+ * `revoking`/`disabled` rows (fail-loud — never hide a dangling reference).
+ *
+ * `allowed_models @> to_jsonb($1::text)` is jsonb array-contains-scalar: for a
+ * text `model`, `to_jsonb('m'::text)` is the JSON string `"m"`, and a jsonb
+ * array `@>` a scalar is true when the array contains that element.
+ */
+export async function listGrantsReferencingModel(
+  model: string,
+  db: DbClient = pool
+): Promise<PluginWorkloadSdkGrant[]> {
+  const result = await db.query(
+    `SELECT * FROM plugin_workload_sdk_grants
+      WHERE allowed_models @> to_jsonb($1::text)
+      ORDER BY recipe_namespace, recipe_name, capability_family`,
+    [model]
+  )
+  return (result.rows as Record<string, unknown>[]).map(mapGrantRow)
+}
+
+/**
+ * Grants with a `prompt_targets[]` entry for exactly `(provider, model)`: the
+ * consumers `listGrantsReferencingModel` does not see. Unlike `allowed_models`,
+ * each target carries its provider and the runtime checks the target against
+ * the allowlist by pair, so matching the pair neither under- nor over-reports.
+ * Same lack of `policy_state` filter as the sibling query, for the same reason.
+ *
+ * `@>` with a one-element array of a partial object is true when some element
+ * of `prompt_targets` holds both keys with these values.
+ */
+export async function listGrantsReferencingPromptTarget(
+  provider: string,
+  model: string,
+  db: DbClient = pool
+): Promise<PluginWorkloadSdkGrant[]> {
+  const result = await db.query(
+    `SELECT * FROM plugin_workload_sdk_grants
+      WHERE prompt_targets @> jsonb_build_array(
+              jsonb_build_object('provider', $1::text, 'model', $2::text))
+      ORDER BY recipe_namespace, recipe_name, capability_family`,
+    [provider, model]
   )
   return (result.rows as Record<string, unknown>[]).map(mapGrantRow)
 }
@@ -880,6 +1073,17 @@ export async function revokePluginWorkloadSdkForRecipe(
         changes,
       })
     }
+    // issue #375 (P3): a whole-recipe revoke spans every family, so omit the
+    // capabilityFamily — the WRC only needs the recipe coordinates to re-reconcile.
+    // issue #375 (B2): notify ONLY on an actual transition (rows moved to
+    // 'revoking', or permission changes emitted). A no-op revoke — every grant
+    // already revoking/disabled — must stay silent, otherwise the WRC would
+    // force-reconcile the still-cached recipe, which can re-enter revoke and
+    // NOTIFY again: a reconcile+pg_notify spin. Matches upsert/delete "notify
+    // only on a real mutation" semantics.
+    if ((revoked.rowCount ?? 0) > 0 || changes.length > 0) {
+      await notifyGrantUpdate(db, { recipeNamespace, recipeName })
+    }
     return {
       state:
         hasActivePolicy || hasRevokingPolicy || (revoked.rowCount ?? 0) > 0
@@ -897,6 +1101,11 @@ export async function revokePluginWorkloadSdkForRecipe(
  * that the recipe-bound SDK endpoint and credentials are gone. The state
  * transition is intentionally impossible from `active`, preventing callers
  * from declaring a kill-switch success without the teardown boundary.
+ *
+ * issue #375 (B2 counterpart): finalize (`revoking`→`disabled`) deliberately
+ * emits NO grant-update pg_notify — it is terminal cleanup reachable only after
+ * teardown is proven, its only caller/consumer is the WRC itself, and the
+ * visible `revoke` transition already notified.
  */
 export async function finalizePluginWorkloadSdkRevocation(
   recipeNamespace: string,
@@ -1044,6 +1253,13 @@ export async function deleteGrant(
         })),
     ]
     await appendControlApiPermissionEventsInTransaction(db, { operatorSub, changes })
+    // issue #375 (P3): nudge the WRC to re-reconcile after the grant is removed
+    // so the capability projection transitions back to awaiting_policy/degraded.
+    await notifyGrantUpdate(db, {
+      recipeNamespace: grant.recipeNamespace,
+      recipeName: grant.recipeName,
+      capabilityFamily: grant.capabilityFamily,
+    })
     return true
   })
 }
@@ -1256,7 +1472,8 @@ export async function reservePluginWorkloadSdkProviderAttempt(input: {
       !currentTarget ||
       currentTarget.provider !== input.target.provider ||
       currentTarget.model !== input.target.model ||
-      currentTarget.credentialSlot !== input.target.credentialSlot
+      currentTarget.credentialSlot !== input.target.credentialSlot ||
+      (currentTarget.connectionRef ?? '') !== (input.target.connectionRef ?? '')
     ) {
       return null
     }
@@ -1325,6 +1542,87 @@ export async function getPluginWorkloadSdkProviderAttempt(
   )
   const row = result.rows[0] as Record<string, unknown> | undefined
   return row ? mapProviderAttemptRow(row) : null
+}
+
+export async function lockPluginWorkloadSdkRecipe(
+  db: DbClient,
+  recipeNamespace: string,
+  recipeName: string
+): Promise<void> {
+  const recipeLock = `plugin_workload_sdk:${recipeNamespace}/${recipeName}`
+  await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [recipeLock])
+}
+
+export async function getPluginWorkloadSdkProviderAttemptForUpdate(
+  id: string,
+  db: DbClient
+): Promise<PluginWorkloadSdkProviderAttempt | null> {
+  const result = await db.query(
+    `SELECT * FROM plugin_workload_sdk_provider_attempts WHERE id = $1 FOR UPDATE`,
+    [id]
+  )
+  const row = result.rows[0] as Record<string, unknown> | undefined
+  return row ? mapProviderAttemptRow(row) : null
+}
+
+export async function pluginWorkloadSdkSpendOutcomeExists(
+  providerAttemptId: string,
+  db: DbClient
+): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1 FROM plugin_workload_sdk_spend_outcomes WHERE provider_attempt_id = $1`,
+    [providerAttemptId]
+  )
+  return result.rows.length > 0
+}
+
+/**
+ * JTI-free reserved → in_progress for oauth-broker authorize-link. Does not
+ * write credential_jti. The secret-ticket path still promotes through
+ * registerPluginWorkloadSdkCredentialTicketJti. Provider is a bind parameter
+ * so Codex and Grok cannot promote each other's reserved rows.
+ */
+export async function promoteReservedOauthBrokerProviderAttempt(
+  input: {
+    id: string
+    invocationId: string
+    recipeNamespace: string
+    recipeName: string
+    attemptGeneration: number
+    attemptIndex: number
+    model: string
+    targetRef: string
+    provider: 'codex-subscription' | 'grok-subscription'
+  },
+  db: DbClient
+): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE plugin_workload_sdk_provider_attempts
+        SET status = 'in_progress'
+      WHERE id = $1
+        AND invocation_id = $2
+        AND recipe_namespace = $3
+        AND recipe_name = $4
+        AND attempt_generation = $5
+        AND attempt_index = $6
+        AND provider = $9
+        AND model = $7
+        AND target_ref = $8
+        AND status = 'reserved'
+        AND credential_jti IS NULL`,
+    [
+      input.id,
+      input.invocationId,
+      input.recipeNamespace,
+      input.recipeName,
+      input.attemptGeneration,
+      input.attemptIndex,
+      input.model,
+      input.targetRef,
+      input.provider,
+    ]
+  )
+  return (result.rowCount ?? 0) === 1
 }
 
 export async function markPluginWorkloadSdkProviderAttemptStatus(input: {
@@ -1879,21 +2177,30 @@ export async function failStaleInvocationsInTransaction(
   db: DbClient
 ): Promise<number> {
   const timeoutSeconds = Math.max(1, Math.floor(olderThanSeconds))
-  const result = await db.query(
-    `UPDATE plugin_workload_sdk_invocations
-       SET status = 'provider_unavailable', updated_at = now(), completed_at = now()
-         WHERE status = 'in_progress'
-         AND (
-           (lease_expires_at IS NOT NULL AND lease_expires_at < now())
-           OR (
-             lease_expires_at IS NULL
-             AND updated_at < now() - interval '1 second' * $1
-           )
-         )
-       RETURNING id, attempt_generation`,
+  const stale = await db.query(
+    `SELECT id, attempt_generation, recipe_namespace, recipe_name
+       FROM plugin_workload_sdk_invocations
+      WHERE status = 'in_progress'
+        AND (
+          (lease_expires_at IS NOT NULL AND lease_expires_at < now())
+          OR (
+            lease_expires_at IS NULL
+            AND updated_at < now() - interval '1 second' * $1
+          )
+        )
+      FOR UPDATE`,
     [timeoutSeconds]
   )
-  for (const row of result.rows as Array<{ id: string; attempt_generation: number }>) {
+  let closed = 0
+  for (const row of stale.rows as Array<{
+    id: string
+    attempt_generation: number
+    recipe_namespace: string
+    recipe_name: string
+  }>) {
+    // Invocation FOR UPDATE is the fence. Do not take the recipe advisory lock
+    // here: finalize takes advisory first, then the invocation row. Row-then-
+    // advisory deadlocks the sweeper/finalizer interleaving.
     const physicalAttempts = await db.query(
       `SELECT id, recipe_namespace, recipe_name, attempt_generation,
                 attempt_index, target_ref, provider, model, credential_slot
@@ -1904,30 +2211,63 @@ export async function failStaleInvocationsInTransaction(
           FOR UPDATE`,
       [row.id, row.attempt_generation]
     )
+    let linkedCodexInFlight = false
+    const linkedByAttempt = new Map<string, LlmProviderAttemptRow>()
+    for (const attempt of physicalAttempts.rows as Array<Record<string, unknown>>) {
+      const provider = String(attempt.provider)
+      if (!isOauthBrokerProvider(provider)) continue
+      const linked = await loadLlmProviderAttemptBySdkAttemptId(db, String(attempt.id))
+      if (!linked) continue
+      linkedByAttempt.set(String(attempt.id), linked)
+      if (isLinkedCodexInFlightWithoutUsage(linked)) {
+        linkedCodexInFlight = true
+        break
+      }
+    }
+    // Codex still owns exact usage within the in-flight grace. Leave the
+    // invocation leased so finalize can 409 ledger_pending. After the grace,
+    // or once Codex finalizes without tokens, unknown spend is the honest close.
+    if (linkedCodexInFlight) continue
+
+    const marked = await db.query(
+      `UPDATE plugin_workload_sdk_invocations
+          SET status = 'provider_unavailable', updated_at = now(), completed_at = now()
+        WHERE id = $1
+          AND attempt_generation = $2
+          AND status = 'in_progress'
+        RETURNING id`,
+      [row.id, row.attempt_generation]
+    )
+    if ((marked.rowCount ?? 0) !== 1) continue
+
     for (const attempt of physicalAttempts.rows as Array<Record<string, unknown>>) {
       // The host has disappeared, so no current JWT can prove a host_ref.
-      // Persist an unattributed unknown outcome instead of inventing one
-      // from recipe names; the physical-attempt PK makes this idempotent.
-      await db.query(
-        `INSERT INTO plugin_workload_sdk_spend_outcomes
-             (provider_attempt_id, invocation_id, recipe_namespace, recipe_name,
-              attempt_generation, attempt_index, target_ref, host_ref, provider, model,
-              credential_slot, outcome, reason, input_tokens, output_tokens, usage_request_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10, 'unknown',
-                   'stale_lease', NULL, NULL, NULL)
-           ON CONFLICT (provider_attempt_id) DO NOTHING`,
-        [
-          String(attempt.id),
-          row.id,
-          String(attempt.recipe_namespace),
-          String(attempt.recipe_name),
-          Number(attempt.attempt_generation),
-          Number(attempt.attempt_index),
-          String(attempt.target_ref),
-          String(attempt.provider),
-          String(attempt.model),
-          String(attempt.credential_slot),
-        ]
+      // Persist an unattributed row instead of inventing a host identity from
+      // recipe names; the physical-attempt PK makes this idempotent.
+      //
+      // Persist the best floor provable without a JWT: exact when the linked
+      // Codex row already carries usage, unknown otherwise. Finalize derives
+      // exact at read time for the in-flight residue that lands later.
+      const exact = linkedCodexExactUsage(linkedByAttempt.get(String(attempt.id)) ?? null)
+      await insertSpendOutcomeFloor(
+        db,
+        {
+          providerAttemptId: String(attempt.id),
+          invocationId: row.id,
+          recipeNamespace: String(attempt.recipe_namespace),
+          recipeName: String(attempt.recipe_name),
+          attemptGeneration: Number(attempt.attempt_generation),
+          attemptIndex: Number(attempt.attempt_index),
+          targetRef: String(attempt.target_ref),
+          hostRef: null,
+          provider: String(attempt.provider),
+          model: String(attempt.model),
+          credentialSlot: String(attempt.credential_slot),
+          reason: 'stale_lease',
+          // The sweeper never ingests a usage_events row.
+          usageRequestId: null,
+        },
+        exact ? { outcome: 'exact', ...exact } : spendFloor('unknown')
       )
     }
     await db.query(
@@ -1944,8 +2284,9 @@ export async function failStaleInvocationsInTransaction(
             AND status IN ('reserved', 'in_progress')`,
       [row.id, row.attempt_generation]
     )
+    closed += 1
   }
-  return result.rowCount ?? 0
+  return closed
 }
 
 export interface ListInvocationsFilter {
@@ -1990,43 +2331,61 @@ export async function listInvocations(
  * rows are pruned — an in_progress row past TTL is first failed by
  * failStaleInvocations.
  */
-export async function prunePluginWorkloadSdkExpiredIdempotency(): Promise<number> {
-  return withTransaction(async db => {
-    // Child receipts and one-shot JTIs have no useful life once the parent
-    // idempotency reservation expires. Delete them in one transaction so
-    // usage and ticket lookups cannot observe orphaned authority.
-    await db.query(
-      `DELETE FROM plugin_workload_sdk_credential_ticket_jtis jt
+export async function prunePluginWorkloadSdkExpiredIdempotencyInTransaction(
+  db: DbClient
+): Promise<number> {
+  // Child receipts and one-shot JTIs have no useful life once the parent
+  // idempotency reservation expires. Delete them in one transaction so
+  // usage and ticket lookups cannot observe orphaned authority.
+  await db.query(
+    `DELETE FROM plugin_workload_sdk_credential_ticket_jtis jt
         USING plugin_workload_sdk_invocations inv
        WHERE jt.invocation_id = inv.id
          AND inv.created_at < now() - interval '1 hour' * $1
          AND inv.status <> 'in_progress'`,
-      [IDEMPOTENCY_TTL_HOURS]
-    )
-    await db.query(
-      `DELETE FROM plugin_workload_sdk_invocation_attempts attempts
+    [IDEMPOTENCY_TTL_HOURS]
+  )
+  await db.query(
+    `DELETE FROM plugin_workload_sdk_invocation_attempts attempts
         USING plugin_workload_sdk_invocations inv
        WHERE attempts.invocation_id = inv.id
          AND inv.created_at < now() - interval '1 hour' * $1
          AND inv.status <> 'in_progress'`,
-      [IDEMPOTENCY_TTL_HOURS]
-    )
-    await db.query(
-      `DELETE FROM plugin_workload_sdk_provider_attempts attempts
+    [IDEMPOTENCY_TTL_HOURS]
+  )
+  // Unlink the durable Codex ledger before deleting SDK attempt rows.
+  // 0108 also SET NULLs the FK on delete; this UPDATE keeps prune from
+  // depending on that constraint name and never CASCADE-deletes spend.
+  await db.query(
+    `UPDATE llm_provider_attempts a
+          SET plugin_workload_sdk_provider_attempt_id = NULL
+         FROM plugin_workload_sdk_provider_attempts attempts
+         JOIN plugin_workload_sdk_invocations inv
+           ON attempts.invocation_id = inv.id
+        WHERE a.plugin_workload_sdk_provider_attempt_id = attempts.id
+          AND inv.created_at < now() - interval '1 hour' * $1
+          AND inv.status <> 'in_progress'`,
+    [IDEMPOTENCY_TTL_HOURS]
+  )
+  await db.query(
+    `DELETE FROM plugin_workload_sdk_provider_attempts attempts
         USING plugin_workload_sdk_invocations inv
        WHERE attempts.invocation_id = inv.id
          AND inv.created_at < now() - interval '1 hour' * $1
          AND inv.status <> 'in_progress'`,
-      [IDEMPOTENCY_TTL_HOURS]
-    )
-    const result = await db.query(
-      `DELETE FROM plugin_workload_sdk_invocations
+    [IDEMPOTENCY_TTL_HOURS]
+  )
+  const result = await db.query(
+    `DELETE FROM plugin_workload_sdk_invocations
        WHERE created_at < now() - interval '1 hour' * $1
          AND status <> 'in_progress'`,
-      [IDEMPOTENCY_TTL_HOURS]
-    )
-    return result.rowCount ?? 0
-  })
+    [IDEMPOTENCY_TTL_HOURS]
+  )
+  return result.rowCount ?? 0
+}
+
+export async function prunePluginWorkloadSdkExpiredIdempotency(): Promise<number> {
+  return withTransaction(prunePluginWorkloadSdkExpiredIdempotencyInTransaction)
 }
 
 // ─── Quota counters (historical-only, issue #348) ────────────────────────

@@ -3,7 +3,8 @@ import {
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
-  hasSlackConfigForRequestUrl,
+  hasSlackProviderConfig,
+  hasSlackSpecConfig,
 } from '../communicationChannelEdit'
 import type { CommunicationChannelItem } from '../communicationChannels'
 
@@ -70,10 +71,11 @@ describe('communication channel edit helpers', () => {
     expect(draft.telegramBotHandle).toBe('legacy_bot')
   })
 
-  it('keeps the Slack label annotation out of the Request URL gate and nowhere else', () => {
-    // Only the Request URL and the app manifest ignore an annotation-only bot
-    // handle. The field it fills, the tab the page opens on, and the saved spec
-    // all still honour it, so this pins the split rather than the exclusion alone.
+  it('keeps the Slack label annotation out of the Slack provider gate and the saved spec', () => {
+    // An annotation-only bot handle is not a Slack provider: the Request URL, the
+    // app manifest and the saved spec all ignore it.
+    // The field it fills and the tab the page opens on still honour it, so this
+    // pins the split rather than the exclusion alone.
     const item = channel({
       metadata: {
         name: 'label-only',
@@ -86,18 +88,84 @@ describe('communication channel edit helpers', () => {
 
     expect(draft.slackBotHandle).toBe('Evenfire')
     expect(draft.slackBotHandleFromAnnotation).toBe(true)
-    expect(hasSlackConfigForRequestUrl(draft)).toBe(false)
+    expect(hasSlackProviderConfig(draft)).toBe(false)
     expect(communicationChannelInitialTab(item)).toBe('slack')
     expect(buildCommunicationChannelSpec(draft)).toEqual({
       hostRef: 'chatllm',
       access: { users: [], teams: [] },
-      slack: [],
-      slackSettings: {
-        botHandle: 'Evenfire',
-        replyOnlyWhenMentioned: false,
-        replyInThreads: false,
-      },
     })
+  })
+
+  it('saves a Telegram channel that carries a Slack label without Slack settings', () => {
+    // Writing slackSettings from the label would make control-api count this
+    // Telegram channel as a Slack channel.
+    const draft = createCommunicationChannelDraft(
+      channel({
+        metadata: {
+          name: 'telegram-labelled',
+          namespace: 'channels',
+          annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+        },
+        spec: {
+          hostRef: 'chatllm',
+          access: { users: [], teams: [] },
+          telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+        },
+      })
+    )
+
+    expect(draft.slackBotHandle).toBe('Evenfire')
+    const spec = buildCommunicationChannelSpec(draft)
+    // Witness: the spec was built with the Telegram provider.
+    expect(spec.hostRef).toBe('chatllm')
+    expect(spec.access).toEqual({ users: [], teams: [] })
+    expect(spec.telegram).toEqual([])
+    expect(spec.telegramSettings?.botHandle).toBe('@ops_bot')
+    expect(spec).not.toHaveProperty('slack')
+    expect(spec).not.toHaveProperty('slackSettings')
+  })
+
+  it('a Slack provider keeps a label-only handle in the saved spec', () => {
+    const label = { 'clerum.io/slack-bot-label': 'Evenfire' }
+    const group = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }
+
+    // Slack groups and the label, no stored handle.
+    const withGroups = createCommunicationChannelDraft(
+      channel({
+        metadata: { name: 'slack-groups', namespace: 'channels', annotations: label },
+        spec: { hostRef: 'chatllm', slack: [group] },
+      })
+    )
+    expect(withGroups.slackBotHandleFromAnnotation).toBe(true)
+    expect(hasSlackProviderConfig(withGroups)).toBe(true)
+    const groupsSpec = buildCommunicationChannelSpec(withGroups)
+    expect(groupsSpec.slack).toEqual([group])
+    expect(groupsSpec.slackSettings?.botHandle).toBe('Evenfire')
+
+    // A stored workspace id and the label.
+    const withWorkspace = createCommunicationChannelDraft(
+      channel({
+        metadata: { name: 'slack-workspace', namespace: 'channels', annotations: label },
+        spec: { hostRef: 'chatllm', slackSettings: { workspaceId: 'T1' } },
+      })
+    )
+    expect(withWorkspace.slackBotHandleFromAnnotation).toBe(true)
+    expect(hasSlackProviderConfig(withWorkspace)).toBe(true)
+    const workspaceSpec = buildCommunicationChannelSpec(withWorkspace)
+    expect(workspaceSpec.slackSettings?.botHandle).toBe('Evenfire')
+    expect(workspaceSpec.slackSettings?.workspaceId).toBe('T1')
+
+    // The label draft once the operator typed into the App Name field, which
+    // clears the annotation flag.
+    const labelOnly = createCommunicationChannelDraft(
+      channel({
+        metadata: { name: 'label-only', namespace: 'channels', annotations: label },
+        spec: { hostRef: 'chatllm' },
+      })
+    )
+    const typed = { ...labelOnly, slackBotHandleFromAnnotation: false }
+    expect(hasSlackProviderConfig(typed)).toBe(true)
+    expect(buildCommunicationChannelSpec(typed).slackSettings?.botHandle).toBe('Evenfire')
   })
 
   it('counts a Slack bot handle that came from the spec, not the annotation', () => {
@@ -114,18 +182,74 @@ describe('communication channel edit helpers', () => {
 
     expect(draft.slackBotHandle).toBe('Evenfire')
     expect(draft.slackBotHandleFromAnnotation).toBe(false)
-    expect(hasSlackConfigForRequestUrl(draft)).toBe(true)
+    expect(hasSlackProviderConfig(draft)).toBe(true)
+    expect(buildCommunicationChannelSpec(draft).slackSettings?.botHandle).toBe('Evenfire')
+  })
+
+  it('keeps the Slack settings of a label-seeded channel whose spec carries them (R3-M2)', () => {
+    // control-api counts a channel with any Slack setting as Slack. Dropping the
+    // settings on save removed its Slack provider and lost every flag toggled
+    // on it. The Request URL gate still ignores the annotation.
+    const draft = createCommunicationChannelDraft(
+      channel({
+        metadata: {
+          name: 'slack-legacy',
+          namespace: 'channels',
+          annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+        },
+        spec: {
+          hostRef: 'chatllm',
+          slackSettings: { replyOnlyWhenMentioned: true, replyInThreads: true },
+        },
+      })
+    )
+
+    expect(draft.slackBotHandleFromAnnotation).toBe(true)
+    expect(draft.slackSettingsPersisted).toBe(true)
+    expect(hasSlackSpecConfig(draft)).toBe(true)
+    expect(hasSlackProviderConfig(draft)).toBe(false)
+    const spec = buildCommunicationChannelSpec(draft)
+    expect(spec.slack).toEqual([])
+    expect(spec.slackSettings).toEqual({
+      botHandle: 'Evenfire',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: true,
+    })
+  })
+
+  it('treats an empty slackSettings object as no Slack settings, as control-api does', () => {
+    const draft = createCommunicationChannelDraft(
+      channel({
+        metadata: {
+          name: 'slack-empty-settings',
+          namespace: 'channels',
+          annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+        },
+        spec: { hostRef: 'chatllm', slackSettings: {} },
+      })
+    )
+
+    // Witness: the label reached the draft.
+    expect(draft.slackBotHandle).toBe('Evenfire')
+    expect(draft.slackSettingsPersisted).toBe(false)
+    expect(hasSlackSpecConfig(draft)).toBe(false)
+    expect(buildCommunicationChannelSpec(draft)).toEqual({
+      hostRef: 'chatllm',
+      access: { users: [], teams: [] },
+    })
   })
 
   it('omits inactive provider settings from the saved spec', () => {
     const spec = buildCommunicationChannelSpec({
       accessTeamIds: [],
+      email: [],
       accessUserIds: ['user-1'],
       hostRef: ' chatllm ',
       slack: [],
       slackBotHandle: 'Eventfire Test App',
       slackReplyOnlyWhenMentioned: false,
       slackReplyInThreads: false,
+      slackSettingsPersisted: false,
       slackWorkspaceId: '',
       teams: [],
       teamsAppName: '',
@@ -155,12 +279,14 @@ describe('communication channel edit helpers', () => {
   it('does not save providers that only have default boolean settings', () => {
     const spec = buildCommunicationChannelSpec({
       accessTeamIds: [],
+      email: [],
       accessUserIds: ['user-1'],
       hostRef: 'chatllm',
       slack: [],
       slackBotHandle: '',
       slackReplyOnlyWhenMentioned: true,
       slackReplyInThreads: true,
+      slackSettingsPersisted: false,
       slackWorkspaceId: '',
       teams: [],
       teamsAppName: '',
@@ -179,5 +305,66 @@ describe('communication channel edit helpers', () => {
         teams: [],
       },
     })
+  })
+})
+
+describe('spec fields the edit page does not model', () => {
+  // The edit page has no email controls, but the save is a full-spec PUT and
+  // control-api preserves only credentialsSecretRef. So anything the draft drops
+  // is deleted from the CR. Opening an email-backed channel and saving an
+  // unrelated change used to delete spec.email and stop the inbox being polled,
+  // with no error and nothing in the diff the operator looked at. See #386.
+  const emailGroups = [{ channelId: 'INBOX', emails: ['someone@example.com'] }]
+
+  it('round-trips spec.email through the draft untouched', () => {
+    const item: CommunicationChannelItem = channel({
+      spec: {
+        hostRef: 'agent-a',
+        access: { users: [], teams: [] },
+        email: emailGroups,
+        telegram: [{ channelId: '424242', chatType: 'private' }],
+        telegramSettings: { botHandle: '@bot', replyOnlyWhenMentioned: true },
+      },
+    })
+
+    const spec = buildCommunicationChannelSpec(createCommunicationChannelDraft(item))
+
+    expect(spec.email).toEqual(emailGroups)
+  })
+
+  it('does not invent an empty email array on a channel that never had one', () => {
+    // An empty array is not the same as absent: channel-reader guards on
+    // `spec.email?.length`, and writing `email: []` onto every channel is what
+    // put the provider arrays in that state in the first place.
+    const item: CommunicationChannelItem = channel({
+      spec: {
+        hostRef: 'agent-a',
+        access: { users: [], teams: [] },
+        telegram: [{ channelId: '424242', chatType: 'private' }],
+        telegramSettings: { botHandle: '@bot', replyOnlyWhenMentioned: true },
+      },
+    })
+
+    const spec = buildCommunicationChannelSpec(createCommunicationChannelDraft(item))
+
+    expect('email' in spec).toBe(false)
+  })
+
+  it('keeps email when the modelled providers are edited around it', () => {
+    const item: CommunicationChannelItem = channel({
+      spec: {
+        hostRef: 'agent-a',
+        access: { users: [], teams: [] },
+        email: emailGroups,
+        telegram: [{ channelId: '424242', chatType: 'private' }],
+        telegramSettings: { botHandle: '@old', replyOnlyWhenMentioned: true },
+      },
+    })
+
+    const draft = createCommunicationChannelDraft(item)
+    const spec = buildCommunicationChannelSpec({ ...draft, telegramBotHandle: '@new' })
+
+    expect(spec.telegramSettings?.botHandle).toBe('@new')
+    expect(spec.email).toEqual(emailGroups)
   })
 })

@@ -1,5 +1,6 @@
 export const SIDEBAR_COLLAPSED_KEY = 'clerum.ui.sidebarCollapsed'
-export const SIDEBAR_SESSION_PREVIEW_LIMIT = 5
+export const SIDEBAR_WIDTH_KEY = 'clerum.ui.sidebarWidth'
+export const SIDEBAR_SESSION_PREVIEW_LIMIT = 15
 
 export const DESKTOP_ROUTES = {
   chat: 'chat',
@@ -7,20 +8,18 @@ export const DESKTOP_ROUTES = {
   plugins: 'workflows',
   agents: 'agents',
   connectors: 'mcp-servers',
-  contexts: 'contexts',
-  contextDetails: 'context-details',
-  teams: 'teams',
-  teamDetails: 'team-details',
   files: 'files',
+  preview: 'preview',
+  editor: 'editor',
+  sessions: 'sessions',
   settings: 'settings',
 } as const
 
 export type DesktopRoute = (typeof DESKTOP_ROUTES)[keyof typeof DESKTOP_ROUTES]
 
 export const AGENT_WORKSPACE_ROUTES = {
-  details: 'details',
   connectors: 'mcp-servers',
-  contexts: 'contexts',
+  members: 'members',
   sharedFiles: 'shared-files',
   activity: 'activity',
 } as const

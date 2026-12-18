@@ -1,4 +1,11 @@
-import { DEFAULT_GFSC_PORT, DEFAULT_INIT_IMAGE, GfsFactoryConfig } from './k8s/gfsFactory'
+import {
+  DEFAULT_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA,
+  DEFAULT_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA,
+  DEFAULT_GFSC_PORT,
+  DEFAULT_INIT_IMAGE,
+  GfsFactoryConfig,
+  MAX_GFSC_AGENT_RL_PER_MIN_PER_REPLICA,
+} from './k8s/gfsFactory'
 import { parseNodeLocalDnsCidr } from './k8sApiCidrs'
 
 /**
@@ -24,12 +31,43 @@ function envInt(key: string, fallback: number): number {
   return parsed
 }
 
+/**
+ * A gfsc agent budget. Validated here with gfsc's own rules so a bad value fails
+ * the operator at startup instead of crash-looping every gfsc pod it reaches:
+ * only an absent variable selects the default, and only a canonical decimal
+ * (no sign, exponent, hex, fraction, padding or leading zero) is accepted.
+ */
+function envAgentBudget(key: string, fallback: number): number {
+  const value = process.env[key]
+  if (value === undefined) return fallback
+  const parsed = /^[1-9]\d*$/.test(value) ? Number(value) : Number.NaN
+  if (!Number.isSafeInteger(parsed) || parsed > MAX_GFSC_AGENT_RL_PER_MIN_PER_REPLICA) {
+    throw new Error(
+      `[gfs] ${key} must be an integer between 1 and ${MAX_GFSC_AGENT_RL_PER_MIN_PER_REPLICA}, got ${JSON.stringify(value)}`
+    )
+  }
+  return parsed
+}
+
 function envPullPolicy(key: string): 'Always' | 'IfNotPresent' | 'Never' {
   const value = process.env[key]
   if (value === undefined || value === '') return 'IfNotPresent'
   if (value === 'Always' || value === 'IfNotPresent' || value === 'Never') return value
   // Fail loud on an explicit misconfiguration rather than silently defaulting.
   throw new Error(`[gfs] ${key} must be Always|IfNotPresent|Never, got ${JSON.stringify(value)}`)
+}
+
+// Injected into every gfsc pod as GFS_DRIVE_NAME, which gfsc validates with this same
+// pattern at boot; rejecting it here fails the operator once instead of crash-looping
+// every gfsc pod it creates. The packages share no module, so a test pins it to gfsc's.
+export const DRIVE_NAME_PATTERN = /^[a-z0-9-]{1,63}$/
+
+function envDriveName(key: string): string {
+  const value = env(key, 'main')
+  if (DRIVE_NAME_PATTERN.test(value)) return value
+  throw new Error(
+    `[gfs] ${key} must match ${DRIVE_NAME_PATTERN.source}, got ${JSON.stringify(value)}`
+  )
 }
 
 export function gfsDefaultFactoryConfig(): GfsFactoryConfig {
@@ -62,8 +100,16 @@ export function gfsDefaultFactoryConfig(): GfsFactoryConfig {
     pgSecretKey: env('CONTEXT_MAPPER_GFS_PG_SECRET_KEY', 'connection-string'),
     readerPgSecretName: env('CONTEXT_MAPPER_GFS_READER_PG_SECRET', 'gfs-controller-reader-db'),
     readerPgSecretKey: env('CONTEXT_MAPPER_GFS_READER_PG_SECRET_KEY', 'connection-string'),
-    driveName: env('CONTEXT_MAPPER_GFS_DRIVE_NAME', 'main'),
+    driveName: envDriveName('CONTEXT_MAPPER_GFS_DRIVE_NAME'),
     tokenAudience: env('CONTEXT_MAPPER_GFS_TOKEN_AUDIENCE', 'gfs-controller'),
+    agentReadRlPerMinPerReplica: envAgentBudget(
+      'CONTEXT_MAPPER_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA',
+      DEFAULT_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA
+    ),
+    agentWriteRlPerMinPerReplica: envAgentBudget(
+      'CONTEXT_MAPPER_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA',
+      DEFAULT_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA
+    ),
     syncCopyMaxObjects: process.env.GFS_SYNC_COPY_MAX_OBJECTS,
     syncCopyMaxBytes: process.env.GFS_SYNC_COPY_MAX_BYTES,
     syncCopyTimeoutMs: process.env.GFS_SYNC_COPY_TIMEOUT_MS,

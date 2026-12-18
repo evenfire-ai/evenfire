@@ -39,7 +39,6 @@ function makeServer(
     namespace: 'mcp-server',
     uid: 'uid-test-1234',
     spec: {
-      contextRef: 'ctx1',
       image: 'my-mcp-server:v1',
       transport: { type: 'streamableHttp', port: 3000, url: 'http://test.mcp-server.svc:3000/mcp' },
       ...specOverrides,
@@ -88,7 +87,11 @@ describe('McpServer generated pod hardening', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    // These tests inspect the first generated workload, before it exists in the API.
+    appsApi.readNamespacedDeployment.mockRejectedValueOnce({ code: 404 })
+    coreApi.readNamespacedService.mockRejectedValueOnce({ code: 404 })
     reconciler = new McpServerReconciler({} as k8s.KubeConfig, {
+      assumeInventoryAuthorityWhenUnconfigured: true,
       appsApi: asAppsApi(appsApi),
       coreApi: asCoreApi(coreApi),
       customApi: asCustomApi(customApi),
@@ -106,6 +109,8 @@ describe('McpServer generated pod hardening', () => {
   })
 
   it('applies the same token and seccomp boundary to remote egress proxy pods', async () => {
+    // This case starts without the nginx ConfigMap.
+    coreApi.readNamespacedConfigMap.mockRejectedValueOnce({ code: 404 })
     await reconciler.reconcile(
       makeServer({
         name: 'remote-mcp',

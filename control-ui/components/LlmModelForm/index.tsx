@@ -1,9 +1,17 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { Button, CheckboxField, Field, FormSection, SelectInput, TextInput } from '@components/ui'
 import type { CreateLlmModelInput } from '@lib/api'
-import { LLM_PROVIDER_OPTIONS, isKnownProvider } from '@lib/llm'
+import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilities'
+import {
+  GROK_SUBSCRIPTION_PROVIDER,
+  LLM_PROVIDER_OPTIONS,
+  isKnownProvider,
+  isOauthBrokerProvider,
+  runtimeProviderOptions,
+} from '@lib/llm'
+import { SubscriptionCapabilityNotice } from '../SubscriptionCapabilityNotice'
 import type { LlmModelFormProps } from './types'
 
 // Returns a positive integer, or null when empty. Returns undefined when the
@@ -39,8 +47,20 @@ export function LlmModelForm({
   )
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [showErrors, setShowErrors] = useState(false)
+  const subscriptionCapabilities = useSubscriptionCapabilities()
+  const grokEnabled =
+    subscriptionCapabilities.capabilities?.providers['grok-subscription']?.enabled ?? false
+  const savedProvider = initial?.provider ?? prefill?.provider
+  const grokAvailabilityKnown = subscriptionCapabilities.capabilities !== null
+  const providerOptions = useMemo(
+    () => runtimeProviderOptions({ grokEnabled, grokAvailabilityKnown, saved: [savedProvider] }),
+    [grokAvailabilityKnown, grokEnabled, savedProvider]
+  )
 
   const providerIsKnown = isKnownProvider(provider)
+  // Subscription (oauth-broker) models are enabled by their grant catalog sync,
+  // never from this table — lock the toggle for every broker, not only Codex.
+  const brokerManaged = isOauthBrokerProvider(provider)
   const modelInvalid = model.trim().length === 0
   const contextWindowInvalid = parseContextWindow(contextWindow) === undefined
   const hasErrors = modelInvalid || contextWindowInvalid
@@ -67,6 +87,7 @@ export function LlmModelForm({
 
   return (
     <form className="cu-create-content cu-px-form" onSubmit={handleSubmit}>
+      <SubscriptionCapabilityNotice state={subscriptionCapabilities} />
       <FormSection
         title="Model"
         description="Provider (runtime/platform id) and the exact model name callers request."
@@ -79,7 +100,7 @@ export function LlmModelForm({
               onChange={event => setProvider(event.target.value)}
               disabled={saving}
             >
-              {LLM_PROVIDER_OPTIONS.map(option => (
+              {providerOptions.map(option => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>
@@ -158,10 +179,16 @@ export function LlmModelForm({
       <FormSection title="Settings">
         <CheckboxField
           label="Enabled"
-          description="Only enabled models can be selected for agents and served at runtime. Disable to retire a model without deleting it."
+          description={
+            provider === GROK_SUBSCRIPTION_PROVIDER
+              ? 'Grok subscription models are enabled by the assigned grant catalog after sync, not from this table.'
+              : brokerManaged
+                ? 'ChatGPT subscription models are enabled by the assigned grant catalog after sync, not from this table.'
+                : 'Only enabled models can be selected for agents and served at runtime. Disable to retire a model without deleting it.'
+          }
           checked={enabled}
           onChange={event => setEnabled(event.target.checked)}
-          disabled={saving}
+          disabled={saving || brokerManaged}
         />
       </FormSection>
 

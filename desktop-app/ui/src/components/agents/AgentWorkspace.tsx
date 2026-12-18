@@ -1,26 +1,40 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { RefObject } from 'react'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
+import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
+import { useAuthContext } from '@contexts/AuthContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
-import { DataTable, EmptyState, IconButton, MenuItem, ReferenceTag } from '@components/Common'
+import { DataTable, EmptyState, IconButton, StatusBanner } from '@components/Common'
 import { PageBreadcrumb } from '@components/PageBreadcrumb'
 import type { PageBreadcrumbItem } from '@components/PageBreadcrumb/types'
 import { ResourceBreadcrumbSwitcher } from '@components/ResourceBreadcrumbSwitcher'
-import { IconAgents, IconConnectors, IconContexts } from '@components/SidebarNav/icons'
+import { IconAgents } from '@components/SidebarNav/icons'
 import { useAgentsDataController } from '@hooks/domain/useAgentsDataController'
+import {
+  type ConnectorActionInput,
+  isActionableConnector,
+  useConnectorsController,
+} from '@hooks/domain/useConnectorsController'
 import { useContextsDataController } from '@hooks/domain/useContextsDataController'
 import { useMcpServersDataController } from '@hooks/domain/useMcpServersDataController'
-import { useClickOutside } from '@hooks/useClickOutside'
+import { useTeamsDataController } from '@hooks/domain/useTeamsDataController'
+import { deriveConnectorRows } from '@lib/connectorRows'
+import { openConversationTitle } from '@lib/conversationEntry'
+import { deriveScopedMembers } from '@lib/scopedMembers'
+import type { ScopedMemberContextDetails, ScopedMemberTeamRow } from '@lib/scopedMembers.types'
 import type { AgentWorkspaceRoute } from '../../uiTypes'
 import { McpServerHealthTable } from '../McpServerHealthTable'
+import type { McpServerConnectorAction } from '../McpServerHealthTable.types'
 import { SharedFilesTab } from '../SharedFilesTab'
 import { ActivityDashboard } from './ActivityDashboard'
 import { AgentTitleSelector } from './AgentTitleSelector'
+import { ChatHostStatus } from './ChatHostStatus'
 import { ChatThread } from './ChatThread'
 import { ComposerPanel } from './ComposerPanel'
 import { ContextWindowIndicator } from './ContextWindowIndicator'
+import { ConversationActions } from './ConversationActions'
 import { FallbackBadge } from './FallbackBadge'
 import { SessionTokensIndicator } from './SessionTokensIndicator'
 import { AGENT_ROUTE_LABELS, AGENT_ROUTE_OPTIONS } from './agentRoutes'
@@ -69,31 +83,48 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     handleBackToAgents: onBackToAgents,
     handleOpenAgentWorkspace: onOpenAgentWorkspace,
     handleSelectChatAgent: onSelectChatAgent,
-    handleOpenContextDetails,
   } = useNavigationContext()
   const { agentNames } = useAgentsDataController()
+  const { me } = useAuthContext()
   const {
-    contextIds,
-    contextDisplayById,
+    accessCatalog,
     loading: contextsLoading,
     error: contextsError,
   } = useContextsDataController()
+  const {
+    teams,
+    teamMembers,
+    teamDirectory,
+    ensureHydrated: ensureTeamsHydrated,
+    loading: teamsLoading,
+    error: teamsError,
+  } = useTeamsDataController()
+  const currentTeamId = String(me?.teamId ?? '').trim()
   const { agentContextByName, agentDisplayByName, selectedAgentMcpServers } =
     useMcpServersDataController({
       selectedAgent,
     })
-  const { sessionStateByChatId, activeChatId } = useChatListContext()
+  const { sessionStateByChatId, activeChatId, sessionUnion } = useChatListContext()
   const activeSessionState = activeChatId ? sessionStateByChatId[activeChatId] : undefined
   const { hostRuntimeStatus } = useMcpRuntimeContext()
   const { scrollChatToBottom } = useAgentChatActionsContext()
+  // Connectors action controller (spec §5.E). Its own observer over the shared,
+  // app-coordinated `connectors` query cache — same pattern McpServersPage uses.
+  // `pendingKey`/`authorize`/`disconnect` MUST come from this same instance so
+  // the busy spinner and the action stay paired.
+  const {
+    agents: connectorAgents,
+    pendingKey: connectorPendingKey,
+    actionError: connectorActionError,
+    authorize: authorizeConnector,
+    disconnect: disconnectConnector,
+  } = useConnectorsController()
 
   const [chatScrollNavVisible, setChatScrollNavVisible] = useState(true)
   const [scrollToBottomChatId, setScrollToBottomChatId] = useState<string | null>(null)
   const [delayedScrollToBottomChatId, setDelayedScrollToBottomChatId] = useState<string | null>(
     null
   )
-  const [chatAgentRouteMenuOpen, setChatAgentRouteMenuOpen] = useState(false)
-  const chatAgentRouteMenuRef = useRef<HTMLSpanElement | null>(null)
 
   const mcpHealthNow = undefined
 
@@ -122,54 +153,135 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     return () => window.clearTimeout(timeoutId)
   }, [activeChatId, showScrollToBottom])
 
-  useClickOutside(chatAgentRouteMenuRef, chatAgentRouteMenuOpen, () =>
-    setChatAgentRouteMenuOpen(false)
-  )
-
   const selectedAgentMcpServerNames = selectedAgent
     ? selectedAgentMcpServers.map(server => server.name)
     : []
+
+  // OAuth Authorize/Disconnect actions for THIS agent's connectors, keyed by
+  // mcp-server name so the health table can join them onto its rows. Reuse the
+  // shared `deriveConnectorRows` fold (one row per (connector, agent), canonical
+  // status stamped) filtered to `selectedAgent`, keeping only actionable
+  // (oauth-governed) connectors — a `no_oauth` row is Secret-managed and has no
+  // button. Busy is anchored to the GRANT (`pendingKey === grantKey`) so a shared
+  // grant shows every sibling busy, exactly like McpServersPage.
+  //
+  // Join invariant: the button surfaces on the health table's rows, which are the
+  // agent's MAPPED mcp-servers (`selectedAgentMcpServers`). Mapping is independent
+  // of authorization, so a mapped-but-unauthorized oauth server (`requires_setup`)
+  // still has a health row and therefore an Authorize button — the case this fix
+  // restores. A connector that `listConnectors` reports but the catalog does not
+  // map to this agent is intentionally NOT this agent's connector and shows no row
+  // here. Two cases lack this agent's mapped rows. While the catalog is
+  // mid-hydration (`selectedAgentMcpServerMappingAvailable` false) there are no
+  // rows and thus no buttons, until the post-auth bootstrap populates the
+  // catalog. A selected agent the catalog does not list shows the global
+  // preview rows when that preview is available, and no rows otherwise, for as
+  // long as the catalog omits it.
+  const connectorActionsByName = useMemo(() => {
+    if (!selectedAgent) return undefined
+    const map = new Map<string, McpServerConnectorAction>()
+    for (const row of deriveConnectorRows(connectorAgents)) {
+      if (row.agentName !== selectedAgent) continue
+      if (!isActionableConnector(row.connector)) continue
+      const actionInput: ConnectorActionInput = {
+        agentName: row.agentName,
+        contextRef: row.contextRef,
+        connector: row.connector,
+      }
+      map.set(row.connector.name, {
+        actionInput,
+        authorized: row.connector.status === 'authorized',
+        busy: connectorPendingKey === row.grantKey,
+      })
+    }
+    return map
+  }, [connectorAgents, selectedAgent, connectorPendingKey])
   const selectedAgentContext = selectedAgent
     ? String(agentContextByName[selectedAgent] || '').trim()
     : ''
   // Visible agent name (spec.host) for the workspace hero title. `selectedAgent`
-  // is always a catalog agent, so `agentDisplayByName` is total over it — the
-  // single sanctioned fallback (Decision #6) keeps the id if a display is
-  // missing. Display-only: lookups/actions keep using `selectedAgent`.
+  // may be absent from the catalog, so `agentDisplayByName` can miss it — the
+  // single sanctioned fallback (Decision #6) then keeps the identifier.
+  // Display-only: lookups/actions keep using `selectedAgent`.
   const selectedAgentDisplay = selectedAgent
     ? (agentDisplayByName[selectedAgent] ?? selectedAgent)
     : null
-  const visibleContextIds = useMemo(
-    () =>
-      selectedAgentContext
-        ? [
-            selectedAgentContext,
-            ...contextIds.filter(contextId => contextId !== selectedAgentContext),
-          ]
-        : contextIds,
-    [contextIds, selectedAgentContext]
+
+  // Members tab (spec §5.C). The context detail the projection needs is
+  // reachable from the same app-coordinated caches AgentWorkspace already reads:
+  //  - availableToUser/availableToTeam/userId derive from the access catalog
+  //    (useContextsDataController) given the agent's contextRef;
+  //  - the mapped teams and their members come from the team directory
+  //    (useTeamsDataController).
+  // No new fetch/IPC — this is a pure projection over cached data (deriveScopedMembers).
+  const agentContextRef = selectedAgentContext || null
+  const memberContextDetails = useMemo<ScopedMemberContextDetails>(() => {
+    if (!agentContextRef || !accessCatalog) return null
+    return {
+      availableToUser: accessCatalog.userContextIds.includes(agentContextRef),
+      availableToTeam: accessCatalog.teamContextIds.includes(agentContextRef),
+      userId: accessCatalog.userId,
+    }
+  }, [accessCatalog, agentContextRef])
+  const currentTeam = useMemo(
+    () => teams.find(team => team.id === currentTeamId) ?? null,
+    [teams, currentTeamId]
   )
+  const memberTeamRows = useMemo<ScopedMemberTeamRow[]>(() => {
+    if (!agentContextRef) return []
+    const rowsByTeamId = new Map<string, ScopedMemberTeamRow>()
+    // Iterate teams alphabetically by name so members list in a stable,
+    // human-friendly order — parity with the previous ContextDetailsPage panel,
+    // which sorted contextTeamRows by team.name. deriveScopedMembers preserves
+    // insertion order, so the ordering guarantee lives here at the call site.
+    const teamsByName = [...teams].sort((a, b) => a.name.localeCompare(b.name))
+    for (const team of teamsByName) {
+      const entry = teamDirectory[team.id]
+      if (!entry?.contextIds.includes(agentContextRef)) continue
+      rowsByTeamId.set(team.id, { members: entry.members || [] })
+    }
+    if (memberContextDetails?.availableToTeam && currentTeam && !rowsByTeamId.has(currentTeam.id)) {
+      rowsByTeamId.set(currentTeam.id, { members: teamMembers })
+    }
+    return [...rowsByTeamId.values()]
+  }, [
+    agentContextRef,
+    currentTeam,
+    memberContextDetails?.availableToTeam,
+    teamDirectory,
+    teamMembers,
+    teams,
+  ])
+  const scopedMembers = useMemo(
+    () => deriveScopedMembers(memberContextDetails, memberTeamRows, me),
+    [memberContextDetails, memberTeamRows, me]
+  )
+
   const isChatMode = mode === 'chat'
   const isChatScrollNavMode = isChatMode && Boolean(activeChatId)
   const rootBreadcrumbLabel = mode === 'chat' ? 'Chat' : 'Agents'
+  // The leading crumb of the chat route always goes to a fresh conversation with
+  // the selected agent: the plain "Chat" root on the new-chat landing, and the
+  // agent itself inside an open conversation — the agent is what the user goes
+  // back to.
+  const backToNewConversation = () => {
+    if (selectedAgent) onSelectChatAgent(selectedAgent, { selectLatest: false })
+  }
   const rootBreadcrumbItem: PageBreadcrumbItem =
     mode === 'chat' && selectedAgent
       ? {
-          label: rootBreadcrumbLabel,
-          onClick: () => onSelectChatAgent(selectedAgent, { selectLatest: false }),
-          className: 'page-breadcrumb-link--plain-action',
+          label: isChatScrollNavMode ? selectedAgentDisplay || 'Agent' : rootBreadcrumbLabel,
+          onClick: backToNewConversation,
         }
       : { label: rootBreadcrumbLabel }
   const routeSubtitle =
     selectedAgentRoute === 'mcp-servers'
       ? 'Connector health and mappings for this agent.'
-      : selectedAgentRoute === 'contexts'
-        ? 'Authorized contexts available to this agent.'
+      : selectedAgentRoute === 'members'
+        ? 'People with access to this agent through its context.'
         : selectedAgentRoute === 'shared-files'
           ? 'Agent files available through this agent.'
-          : selectedAgentRoute === 'activity'
-            ? 'Recent conversations, messages, tool calls, and errors.'
-            : 'Workspace status and queue details for this agent.'
+          : 'Recent conversations, messages, tool calls, and errors.'
 
   const agentOptions = useMemo(
     // id stays the identifier (drives selection/matching); label shows the
@@ -186,11 +298,11 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     []
   )
 
-  // Agent selector dropdown for the greeting title row. Each row has two
+  // Agent selector dropdown for the new-chat greeting title row. Each row has two
   // targets: the agent NAME (click → start/switch a chat with that agent) and
-  // the 3-dots (click → open a sections sub-menu: Details / Connectors /
-  // Contexts / Agent Files / Activity, navigating into that agent's workspace
-  // without switching the chat). This mirrors the chatAgentRouteMenu pattern.
+  // the 3-dots (click → open a sections sub-menu: Connectors / Members /
+  // Agent Files / Activity, navigating into that agent's workspace without
+  // switching the chat).
   const agentSwitcherLabel = (
     <AgentTitleSelector
       ariaLabel={isChatMode ? 'Switch chat agent' : 'Switch agent'}
@@ -226,56 +338,10 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     />
   )
 
-  const chatAgentRouteMenu = isChatMode && selectedAgent && (
-    <span className="agent-workspace-agent-route-menu" ref={chatAgentRouteMenuRef}>
-      <IconButton
-        className="agent-workspace-agent-route-trigger"
-        color="neutral"
-        label={`Open ${selectedAgent} options`}
-        size="xs"
-        variant="ghost"
-        aria-haspopup="menu"
-        aria-expanded={chatAgentRouteMenuOpen}
-        onClick={() => setChatAgentRouteMenuOpen(open => !open)}
-      >
-        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-          <circle cx="3.5" cy="8" r="1.2" />
-          <circle cx="8" cy="8" r="1.2" />
-          <circle cx="12.5" cy="8" r="1.2" />
-        </svg>
-      </IconButton>
-      {chatAgentRouteMenuOpen && (
-        <span className="agent-workspace-agent-route-menu-panel" role="menu">
-          {AGENT_ROUTE_OPTIONS.map(route => (
-            <MenuItem
-              key={route}
-              className="agent-workspace-agent-route-menu-item"
-              onClick={() => {
-                setChatAgentRouteMenuOpen(false)
-                onOpenAgentWorkspace(selectedAgent, route)
-              }}
-              role="menuitem"
-            >
-              {AGENT_ROUTE_LABELS[route]}
-            </MenuItem>
-          ))}
-        </span>
-      )}
-    </span>
-  )
-
-  // Chat-mode breadcrumb agent label. The agent NAME always shows. The route
-  // (sections) 3-dots menu shows ONLY inside an active conversation — the
-  // new-chat landing keeps its own agent selector (with 3-dots) in the title
-  // row, so the breadcrumb there shows only the root "Chat" item.
-  const agentBreadcrumbLabel = isChatMode ? (
-    <span className="agent-workspace-agent-breadcrumb-actions">
-      {selectedAgentDisplay || 'Agent'}
-      {isChatMode && activeChatId ? chatAgentRouteMenu : null}
-    </span>
-  ) : (
-    selectedAgentDisplay || 'Agent'
-  )
+  // Agents-mode agent crumb: the display name (spec.host) with the identifier as
+  // the single sanctioned fallback (Decision #6); clicking opens the agent's
+  // latest conversation.
+  const agentBreadcrumbLabel = selectedAgentDisplay || 'Agent'
   const agentBreadcrumbItem: PageBreadcrumbItem =
     mode === 'agents' && selectedAgent
       ? {
@@ -286,10 +352,30 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
           label: agentBreadcrumbLabel,
         }
 
+  // Chat-mode current crumb inside an open conversation: its title, and the
+  // actions that act on it (see ConversationActions). The new-chat landing has
+  // no conversation, so it keeps only the root crumb and its own agent selector.
+  const openConversation =
+    isChatScrollNavMode && selectedAgent && activeChatId
+      ? {
+          agentRef: selectedAgent,
+          chatId: activeChatId,
+          title: openConversationTitle(sessionUnion, selectedAgent, activeChatId),
+        }
+      : null
+
   useEffect(() => {
     setChatScrollNavVisible(true)
-    setChatAgentRouteMenuOpen(false)
   }, [selectedAgent])
+
+  // The Members tab reads the team directory (see memberTeamRows). It is an
+  // app-coordinated query, so a deep-link straight into the Members tab may
+  // arrive before the post-paint bootstrap hydrated it — ensure it once here.
+  useEffect(() => {
+    if (!isChatMode && selectedAgentRoute === 'members') {
+      void ensureTeamsHydrated()
+    }
+  }, [ensureTeamsHydrated, isChatMode, selectedAgentRoute])
 
   useEffect(() => {
     if (!isChatScrollNavMode) {
@@ -341,19 +427,31 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
                     // Chat-mode breadcrumb rules:
                     //  - New-chat landing (no active chat): the agent selector
                     //    lives in the title row, so the breadcrumb shows ONLY the
-                    //    root "Chat" item — no agent name, no dots.
-                    //  - Active conversation: breadcrumb = root "Chat" + the agent
-                    //    NAME plus the 3-dots route menu (see agentBreadcrumbLabel)
-                    //    so the user can jump to Details / Connectors / etc.
-                    //    without leaving the session.
-                    ...(mode === 'chat' && !activeChatId ? [] : [agentBreadcrumbItem]),
+                    //    root "Chat" item.
+                    //  - Open conversation: the agent crumb (back to a fresh
+                    //    conversation with it) + the conversation title with its
+                    //    actions (see ConversationActions).
                     ...(mode === 'agents'
-                      ? [
-                          {
-                            label: routeSwitcherLabel,
-                          },
-                        ]
-                      : []),
+                      ? [agentBreadcrumbItem, { label: routeSwitcherLabel }]
+                      : openConversation
+                        ? [
+                            {
+                              // Keyed by the conversation: its dialogs act on the
+                              // conversation whose title they opened with.
+                              label: (
+                                <ConversationActions
+                                  agentRef={openConversation.agentRef}
+                                  chatId={openConversation.chatId}
+                                  key={makeTaskKey(
+                                    openConversation.agentRef,
+                                    openConversation.chatId
+                                  )}
+                                  title={openConversation.title}
+                                />
+                              ),
+                            },
+                          ]
+                        : []),
                   ]}
                 />
                 {isChatMode && activeChatId && (
@@ -385,61 +483,63 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
             <section className="agent-mcp-panel" aria-label="Agent connectors">
               <AgentHero agentName={selectedAgentDisplay} subtitle={routeSubtitle} />
 
+              {/* Parity with McpServersPage: the controller never rejects and
+                  records any write failure in `actionError`, so both mounts of
+                  it must surface that error — otherwise a failed
+                  authorize/disconnect from this panel is silent (R1-B1). */}
+              {connectorActionError ? (
+                <StatusBanner tone="error">{connectorActionError}</StatusBanner>
+              ) : null}
+
               <McpServerHealthTable
                 hostRef={selectedAgent ?? ''}
                 mcpServerNames={selectedAgentMcpServerNames}
                 status={hostRuntimeStatus}
                 now={mcpHealthNow}
                 alwaysExpanded
+                connectorActions={connectorActionsByName}
+                onAuthorize={input => {
+                  // Failures surface via `connectorActionError`; the hook never
+                  // rejects, so there is nothing to catch here.
+                  void authorizeConnector(input)
+                }}
+                onDisconnect={input => {
+                  void disconnectConnector(input)
+                }}
               />
             </section>
           )}
 
-          {!isChatMode && selectedAgentRoute === 'contexts' && (
-            <section className="agent-workspace-panel" aria-label="Agent contexts">
+          {!isChatMode && selectedAgentRoute === 'members' && (
+            <section className="agent-workspace-panel" aria-label="Agent members">
               <AgentHero agentName={selectedAgentDisplay} subtitle={routeSubtitle} />
 
-              {contextsLoading && !visibleContextIds.length ? (
-                <EmptyState title="Loading" body="Fetching authorized contexts..." />
-              ) : contextsError && !visibleContextIds.length ? (
-                <div className="composer-error" role="alert">
-                  <p className="error-text">{contextsError}</p>
-                </div>
-              ) : visibleContextIds.length ? (
-                <DataTable className="agent-contexts-data-table">
+              {(contextsError || teamsError) && !scopedMembers.length ? (
+                // Error before loading/content: a failed access-catalog or team
+                // directory read otherwise rendered a permanent "No members".
+                <StatusBanner tone="error">{contextsError ?? teamsError}</StatusBanner>
+              ) : (contextsLoading || teamsLoading) && !scopedMembers.length ? (
+                <EmptyState title="Loading" body="Fetching members…" />
+              ) : scopedMembers.length ? (
+                <DataTable className="agent-members-data-table">
                   <thead>
                     <tr>
                       <th className="da-table__col-header" scope="col">
-                        Context
+                        Member
                       </th>
                       <th className="da-table__col-header" scope="col">
-                        Scope
+                        Email
                       </th>
                     </tr>
                   </thead>
                   <tbody>
-                    {visibleContextIds.map(contextId => (
-                      <tr key={contextId}>
+                    {scopedMembers.map(member => (
+                      <tr key={member.id}>
                         <td className="da-table__cell">
-                          <ReferenceTag
-                            kind="context"
-                            onClick={() => handleOpenContextDetails(contextId)}
-                            title={contextId}
-                            aria-label={`Open context ${contextId}`}
-                          >
-                            {/* Visible context name (spec.displayName); fall back
-                                to the id (Decision #6) when no display exists OR
-                                the display is blank/whitespace-only (an out-of-band
-                                write must never render an empty context label). */}
-                            {(contextDisplayById[contextId] ?? '').trim() || contextId}
-                          </ReferenceTag>
+                          <span className="context-members-name">{member.label}</span>
                         </td>
                         <td className="da-table__cell">
-                          <span className="agent-table-muted">
-                            {contextId === selectedAgentContext
-                              ? `Mapped to ${selectedAgent}`
-                              : 'Available'}
-                          </span>
+                          <span className="context-members-email">{member.secondary || '-'}</span>
                         </td>
                       </tr>
                     ))}
@@ -447,8 +547,8 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
                 </DataTable>
               ) : (
                 <EmptyState
-                  title="No contexts"
-                  body="No contexts are currently mapped to this workspace."
+                  title="No members"
+                  body="No members are available for this agent in the current API scope."
                 />
               )}
             </section>
@@ -469,73 +569,6 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
             </section>
           )}
 
-          {!isChatMode && selectedAgentRoute === 'details' && (
-            <section
-              className="agent-workspace-panel agent-details-panel"
-              aria-label="Agent details"
-            >
-              <AgentHero
-                agentName={selectedAgentDisplay}
-                subtitle="Agent details"
-                subtitleTone="eyebrow"
-              />
-
-              <div className="agent-details-resource-grid">
-                <section className="agent-details-resource" aria-label="Mapped context">
-                  <span className="agent-details-resource-icon" aria-hidden="true">
-                    <IconContexts />
-                  </span>
-                  <div className="agent-details-resource-copy">
-                    <span className="agent-details-resource-label">Context</span>
-                    {selectedAgentContext ? (
-                      <ReferenceTag
-                        kind="context"
-                        onClick={() => onOpenAgentWorkspace(selectedAgent ?? '', 'contexts')}
-                        title={selectedAgentContext}
-                        aria-label={`Open contexts for ${selectedAgent}`}
-                      >
-                        {selectedAgentContext}
-                      </ReferenceTag>
-                    ) : (
-                      <span className="agent-table-muted">No mapped context</span>
-                    )}
-                  </div>
-                </section>
-
-                <section className="agent-details-resource" aria-label="Mapped connectors">
-                  <span className="agent-details-resource-icon" aria-hidden="true">
-                    <IconConnectors />
-                  </span>
-                  <div className="agent-details-resource-copy">
-                    <span className="agent-details-resource-label">
-                      Connectors
-                      {selectedAgentMcpServerNames.length
-                        ? ` · ${selectedAgentMcpServerNames.length}`
-                        : ''}
-                    </span>
-                    {selectedAgentMcpServerNames.length ? (
-                      <span className="reference-tag-list">
-                        {selectedAgentMcpServerNames.slice(0, 6).map(serverName => (
-                          <ReferenceTag
-                            key={`${selectedAgent}:${serverName}`}
-                            kind="connector"
-                            onClick={() => onOpenAgentWorkspace(selectedAgent ?? '', 'mcp-servers')}
-                            title={serverName}
-                            aria-label={`Open connectors for ${selectedAgent}`}
-                          >
-                            {serverName}
-                          </ReferenceTag>
-                        ))}
-                      </span>
-                    ) : (
-                      <span className="agent-table-muted">No mapped connectors</span>
-                    )}
-                  </div>
-                </section>
-              </div>
-            </section>
-          )}
-
           {!isChatMode && selectedAgentRoute === 'activity' && (
             <section className="agent-workspace-panel" aria-label="Agent activity">
               <AgentHero agentName={selectedAgentDisplay} subtitle={routeSubtitle} />
@@ -545,17 +578,20 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
           )}
 
           {isChatMode && !activeChatId && (
-            <>
+            <div className="agent-workspace-new-chat">
               <div className="agent-workspace-greeting-row">
-                <h2 className="agent-workspace-greeting">New chat with</h2>
+                <h2 className="agent-workspace-greeting">Start a new conversation with:</h2>
                 {agentSwitcherLabel}
               </div>
               <ComposerPanel inline />
-            </>
+            </div>
           )}
           {isChatMode && (
             <div className="chat-thread-container">
-              <ChatThread onScrollPositionChange={handleScrollPositionChange} />
+              <ChatThread
+                onScrollPositionChange={handleScrollPositionChange}
+                agentContextByName={agentContextByName}
+              />
               {showDelayedScrollToBottom && (
                 <div className="chat-scroll-to-bottom">
                   <IconButton
@@ -577,18 +613,11 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
           )}
           {isChatMode && activeChatId && (
             <div className="agent-chat-composer-dock">
-              {activeSessionState?.offlineMode || activeSessionState?.syncing ? (
-                <div
-                  className={`agent-chat-sync-indicator${
-                    activeSessionState.offlineMode ? ' agent-chat-sync-indicator--offline' : ''
-                  }`}
-                  role="status"
-                  aria-live="polite"
-                >
-                  <span className="agent-chat-sync-indicator-dot" aria-hidden="true" />
-                  {activeSessionState.offlineMode ? 'Offline — showing cached chat' : 'Syncing…'}
-                </div>
-              ) : null}
+              <ChatHostStatus
+                agentRef={selectedAgent}
+                syncing={Boolean(activeSessionState?.syncing)}
+                offline={Boolean(activeSessionState?.offlineMode)}
+              />
               <ComposerPanel />
             </div>
           )}

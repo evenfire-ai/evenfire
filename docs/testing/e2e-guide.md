@@ -16,15 +16,23 @@ From root `README.md` §Testing prerequisites:
 - **Docker Desktop** running
 - **minikube** installed (`brew install minikube`)
 - **kubectl** configured
-- **Node.js 24+** for unit tests
+- **Node.js 24.22.3 or later in the Node 24 line** for unit tests
 - `.env` file at repo root with LLM API keys:
 
-  | Variable                | Required For             | How to Get                              |
-  | ----------------------- | ------------------------ | --------------------------------------- |
-  | `ZAI_API_KEY`           | LLM tool-calling         | https://z.ai                            |
-  | `OPENAI_API_KEY`        | Alternative LLM provider | https://platform.openai.com/api-keys    |
-  | `CLAUDE_API_KEY`        | Alternative LLM provider | https://console.anthropic.com/          |
-  | `CLERUM_MODEL_PROVIDER` | Provider selection       | `zai`, `openai`, `claude`, or `bailian` |
+  | Variable                | Required For                                     | How to Get                              |
+  | ----------------------- | ------------------------------------------------ | --------------------------------------- |
+  | `OPENAI_API_KEY`        | LLM tool-calling (first in auto-detection)       | https://platform.openai.com/api-keys    |
+  | `CLAUDE_API_KEY`        | Alternative LLM provider                         | https://console.anthropic.com/          |
+  | `ZAI_API_KEY`           | Alternative LLM provider                         | https://z.ai                            |
+  | `CLERUM_MODEL_PROVIDER` | Provider selection                               | `openai`, `claude`, `zai`, or `bailian` |
+  | `CLERUM_MODEL_NAME`     | Model override; requires `CLERUM_MODEL_PROVIDER` | a model enabled in `llm_allowed_models` |
+
+  With no provider set, setup takes the first key present in the order
+  `OPENAI_API_KEY`, `CLAUDE_API_KEY`, `ZAI_API_KEY`, `BAILIAN_API_KEY`; with no
+  key it uses `openai/gpt-5.4-mini` and the agent does not reply. Setup exits 1
+  on `CLERUM_MODEL_NAME` without `CLERUM_MODEL_PROVIDER`, and on a pair that is
+  not an enabled `llm_allowed_models` row
+  ([LLM providers §4.7](../llm-providers/README.md#47-local-minikube-make-minikube-setup)).
 
 Copy `.env.example` to `.env` and fill in your keys. `.env` is gitignored.
 
@@ -65,6 +73,8 @@ decides which image refs the pods run — see
 For the E2E fixture set (test user, `e2e-*` recipes, demo MCP servers), use
 `make minikube-setup-e2e`. In ghcr mode that pulls the published images and then
 builds the two unpublished E2E coordinator fixtures locally.
+Demo servers are associated with `context1` only when it is first created;
+rerunning setup preserves its existing connector selection.
 
 > `scripts/bootstrap-cluster.sh` is an older, partial bootstrap (no full JWT
 > chain, UIs, or user seed). E2E suites need the full setup above — do not use
@@ -80,7 +90,9 @@ make minikube-pre-gate-sync GATE=<gate-name>
 ```
 
 Use `--force-cluster-sync --skip-port-forwards` when deployable code changed
-and your test runner will hold its own port-forwards:
+and your test runner will hold its own port-forwards. Inner `pre-gate-sync`
+may use `--skip-port-forwards`; never pass that globally into
+`make minikube-t2`.
 
 ```bash
 make minikube-pre-gate-sync GATE=<gate-name> ARGS="--force-cluster-sync --skip-port-forwards"
@@ -106,7 +118,23 @@ phase. Direct `npx vitest` runs still require a held port-forward terminal:
 make minikube-pf-all
 ```
 
-With port-forwards held, verify the localhost ports used by the tests:
+On a branch-owned profile, use `scripts/minikube-profiles/branch.mk` instead
+of the shared `:3000`/`:8090` mapping. It forwards on profile-owned random
+ports and must run on the host. `branch-profile-pf` is the lasting hold;
+`branch-profile-pf-health` stops its forwards on exit, and
+`make minikube-pf-all-bg` (a gate refresh) does not replace either.
+
+```bash
+MINIKUBE_PROFILE=<owned-profile> \
+  make -f scripts/minikube-profiles/branch.mk branch-profile-pf
+
+MINIKUBE_PROFILE=<owned-profile> \
+  make -f scripts/minikube-profiles/branch.mk branch-profile-health
+```
+
+With shared-profile (`make minikube-pf-all`) port-forwards held, verify the
+localhost ports used by the tests. A branch-owned profile uses the random
+ports from `branch-profile-health`, never shared `:8090`:
 
 ```bash
 curl -sS http://127.0.0.1:8090/health
@@ -222,13 +250,7 @@ This ensures E2E tests validate the real production flow, not a weakened test-mo
 
 ## Unit test suites
 
-Every service in the root Makefile's `TEST_SERVICES` list ships its own vitest suite (mcp-host, workflow-recipes, mcp-servers, control-api, host-context-controller, rpc-proxy, desktop-app, and the rest). Exact per-service counts drift as code changes, so this guide does not pin them — count them yourself, or run the suite:
-
-```bash
-make test-counts          # prints unit-test file and case counts
-                          # (it()/test() cases in *.test.ts, excluding
-                          #  node_modules, tests/e2e, and dist)
-```
+Every service in the root Makefile's `TEST_SERVICES` list ships its own vitest suite (mcp-host, workflow-recipes, mcp-servers, control-api, host-context-controller, rpc-proxy, desktop-app, and the rest). Exact per-service counts drift as code changes, so this guide does not pin them; run the suites to see them.
 
 `npm test` inside each service directory is the source of truth for what actually passes.
 
@@ -280,6 +302,7 @@ Common test-related issues:
 - **`401: "Invalid token"` from chatllm** → `make minikube-gen-keys` followed by `make minikube-sync-auth-key` (auto-syncs + restarts). See the JWT auth chain notes at the top of the root `Makefile`.
 - **Port-forward drops after pod restart** → re-run `make minikube-pf-desktop`
 - **Desktop app shows no agents after login** → `scripts/minikube/seed-test-data.sh`
+- **`403 model_not_allowed` on an E2E lane** → a fresh DB enables only what the models.dev catalog sync enabled. The e2e seed profile enables every pair in `scripts/e2e/e2e-llm-models.txt` through the admin API (minikube only). Add the pair there, since `scripts/tests/test-e2e-llm-models-manifest.sh` fails when a spec names one that is missing, then re-run `scripts/minikube/seed-test-data.sh`. Run directly (only on `clerum-test` or a hashed branch profile), the seed creates missing pairs but does not re-enable a row that is already disabled; enable that one under **LLM models** in the Control UI.
 - **NetworkPolicy Phase 6 passes when it shouldn't** → ensure minikube was started with `--cni=calico`; the default `kindnet` CNI silently ignores NetworkPolicy. Cross-check the rendered policies from the active overlay (`kubectl kustomize deploy/overlays/minikube`).
 - **Approval times out (`e2e-approval-flow.sh` Phase 4/5)** → check mcp-host logs for the `awaiting_approval` entry. The runner approves with `{ toolCallId }` only; for rpc-proxy callers mcp-host derives the approving user from the `x-clerum-edge-user-id` header, not from the request body — so check the identity the RPC token was minted for.
 

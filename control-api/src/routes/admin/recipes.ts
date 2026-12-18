@@ -1,6 +1,9 @@
 import { Router } from 'express'
 import { isWorkflowRecipeDefaultAllowedCapability } from '@clerum/workflow-recipe-capability-policy'
-import { EVENFIRE_REGISTRY_PULL_SECRET_NAME } from '@clerum/workflow-runtime-core'
+import {
+  EVENFIRE_REGISTRY_PULL_SECRET_NAME,
+  scanTemplateReferences,
+} from '@clerum/workflow-runtime-core'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { CONTENT_TYPES } from '../../http/contentTypes.js'
@@ -15,12 +18,14 @@ import {
   type SecretOwnership,
   parseSecretOwnership,
 } from '../../secretOwnership.js'
+import { resolveRecipeGrantTransition } from '../../services/recipeGrantTransition.js'
 import {
   ensureRegistryPullSecrets,
   platformWorkloadNamespaces,
 } from '../../services/registryPullSecretService.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import { invalidSecretDataKeyReason } from '../../services/secretKeys.js'
+import { collectRecipeOauthBrokerProviders } from '../../services/subscriptionGrantIdentity.js'
 import {
   validateWorkflowRecipeEgressPreflight,
   validateWorkflowRecipeLimits,
@@ -110,7 +115,6 @@ const JWT_LIKE_RE = /^[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}
 const SECRET_LIKE_VALUE_RE = /^(sk-[A-Za-z0-9_-]{8,}|pat[A-Za-z0-9_-]{8,})$/
 const URL_WITH_PASSWORD_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^@\s]+)@/i
 const INPUT_TEMPLATE_ONLY_RE = /^\{\{\s*inputs\.[A-Za-z0-9_.-]+\s*\}\}$/
-const TEMPLATE_RE = /\{\{([^}]+)\}\}/g
 // Pre-persistence mirror of workflow-recipes/src/reconciler/templateEngine.ts.
 // Keep in parity with the WRC runtime guard; WRC remains the final source of truth.
 const BLOCKED_TEMPLATE_KEYS = new Set([
@@ -159,7 +163,12 @@ function parseWorkflowSecretOwnershipBody(
 }
 
 export interface RecipeBody {
-  metadata?: { name?: string; namespace?: string; labels?: Record<string, unknown> }
+  metadata?: {
+    name?: string
+    namespace?: string
+    labels?: Record<string, unknown>
+    annotations?: Record<string, unknown>
+  }
   spec?: Record<string, unknown>
 }
 
@@ -357,8 +366,8 @@ function validateTemplateString(
   context: Parameters<typeof validateTemplateRef>[1]
 ): ValidationError[] {
   const errors: ValidationError[] = []
-  for (const match of value.matchAll(TEMPLATE_RE)) {
-    const reason = validateTemplateRef(match[1], context)
+  for (const match of scanTemplateReferences(value)) {
+    const reason = validateTemplateRef(match.body, context)
     if (!reason) continue
     errors.push({
       field,
@@ -864,6 +873,14 @@ function validateRecipeBody(body: RecipeBody): ValidationError[] {
     return errors // no point checking spec fields if spec is invalid
   }
   errors.push(...validateWorkflowRecipeLimits(body.spec))
+  const brokerIds = collectRecipeOauthBrokerProviders(body.spec as Record<string, unknown>)
+  if (brokerIds.length > 1) {
+    errors.push({
+      field: 'spec.agent.provider',
+      message:
+        'a WorkflowRecipe may declare at most one oauth-broker provider across agent and steps',
+    })
+  }
 
   const runRetention = body.spec.runRetention
   if (runRetention !== undefined) {
@@ -1236,9 +1253,11 @@ function validateRecipeBody(body: RecipeBody): ValidationError[] {
 
 function sanitizeRecipeBody(
   body: RecipeBody,
-  currentLabels?: Record<string, string>
+  grantAnnotations: Record<string, string>,
+  currentLabels?: Record<string, string>,
+  currentAnnotations?: Record<string, string>
 ): {
-  metadata: { name: string; labels?: Record<string, string> }
+  metadata: { name: string; labels?: Record<string, string>; annotations: Record<string, string> }
   spec: Record<string, unknown>
 } {
   const metadata = { ...(body.metadata ?? {}) }
@@ -1258,6 +1277,10 @@ function sanitizeRecipeBody(
     metadata: {
       name: metadata.name as string,
       ...(sanitizedLabels ? { labels: sanitizedLabels } : {}),
+      annotations: {
+        ...(currentAnnotations ?? {}),
+        ...grantAnnotations,
+      },
     },
     spec: body.spec as Record<string, unknown>,
   }
@@ -1391,7 +1414,10 @@ async function checkRecipeNameAvailable(
 async function updateRecipeWithConflictRetry(
   gateway: K8sGateway,
   name: string,
-  body: { metadata?: { labels?: Record<string, string> }; spec: Record<string, unknown> },
+  body: {
+    metadata?: { labels?: Record<string, string>; annotations?: Record<string, string> }
+    spec: Record<string, unknown>
+  },
   namespace: string
 ): Promise<unknown> {
   let lastConflict: unknown
@@ -1538,6 +1564,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       const errors = validateRecipeBody(body)
       if (errors.length > 0) {
         res.status(422).json({ valid: false, errors })
+        return
+      }
+      const grant = resolveRecipeGrantTransition({ body })
+      if (!grant.ok) {
+        res.status(422).json({ valid: false, errors: grant.errors })
         return
       }
       const egressErrors = await validateWorkflowRecipeEgressPreflight(body.spec)
@@ -1721,6 +1752,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         res.status(422).json({ errors })
         return
       }
+      const grant = resolveRecipeGrantTransition({ body })
+      if (!grant.ok) {
+        res.status(422).json({ errors: grant.errors })
+        return
+      }
       const egressErrors = await validateWorkflowRecipeEgressPreflight(body.spec)
       if (egressErrors.length > 0) {
         res.status(422).json({ errors: egressErrors })
@@ -1778,7 +1814,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       // The reconciler still independently splits the rendered resources:
       //   - MCP workloads (transport) → mcp-server
       //   - non-MCP workloads + PVCs  → sandbox-recipes
-      const sanitized = sanitizeRecipeBody(body)
+      const sanitized = sanitizeRecipeBody(body, grant.annotations)
       const created = await gateway.createResource(PLURAL, sanitized, RECIPE_CRD_NAMESPACE)
       res
         .status(201)
@@ -1852,6 +1888,25 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       // Discover the canonical recipe resource and update it in sandbox-recipes.
       try {
         const { ns, resource } = await findRecipeNamespace(req.params.name)
+        const currentMeta =
+          isPlainObject(resource) && isPlainObject(resource.metadata)
+            ? resource.metadata
+            : undefined
+        const currentLabels = stringLabels(currentMeta?.labels)
+        const currentAnnotations = stringLabels(currentMeta?.annotations)
+        const currentSpec =
+          isPlainObject(resource) && isPlainObject(resource.spec) ? resource.spec : undefined
+        // Grant identity transitions depend on the stored recipe (provider
+        // change, broker→static). Resolve before any pull-secret mint so a 422
+        // leaves no side effect.
+        const grant = resolveRecipeGrantTransition({
+          body,
+          current: { spec: currentSpec, annotations: currentAnnotations },
+        })
+        if (!grant.ok) {
+          res.status(422).json({ errors: grant.errors })
+          return
+        }
         // Same guard as create: an update is how a recipe FIRST acquires a platform image
         // (edit the workload's image, keep the name), and the stored CRD is what WRC
         // reconciles. Provision AFTER the existence lookup, so a PUT naming a recipe that
@@ -1868,10 +1923,12 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
             return
           }
         }
-        const currentLabels = isPlainObject(resource)
-          ? stringLabels(isPlainObject(resource.metadata) ? resource.metadata.labels : undefined)
-          : undefined
-        const sanitized = sanitizeRecipeBody(body, currentLabels)
+        const sanitized = sanitizeRecipeBody(
+          body,
+          grant.annotations,
+          currentLabels,
+          currentAnnotations
+        )
         const updated = await updateRecipeWithConflictRetry(gateway, req.params.name, sanitized, ns)
         res
           .status(200)

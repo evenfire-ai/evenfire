@@ -23,10 +23,39 @@ FAIL=0
 # fails it.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+source "$REPO_ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+verify_host_on_exit() {
+  local result=$?
+  trap - EXIT
+  if [[ -n "${MINIKUBE_TEST_HOST_ROOT:-}" ]]; then
+    minikube_test_assert_host_unchanged || result=1
+  fi
+  exit "$result"
+}
+trap verify_host_on_exit EXIT
+
 GHCR_COMPONENT="$REPO_ROOT/deploy/components/ghcr-images/kustomization.yaml"
+# shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+source "$REPO_ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+HOST_CHECKOUT_ROOT="$REPO_ROOT"
+HOST_CHECKOUT_HEAD="$(git -C "$HOST_CHECKOUT_ROOT" rev-parse --verify HEAD)"
+HOST_CHECKOUT_BRANCH="$(git -C "$HOST_CHECKOUT_ROOT" branch --show-current)"
+HOST_CHECKOUT_STATUS_HASH="$({ git -C "$HOST_CHECKOUT_ROOT" status --porcelain=v1 || true; } |
+  shasum -a 256 | awk '{print $1}')"
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAIL=1; }
+
+host_checkout_matches_snapshot() {
+  local expected_head="$1" expected_branch="$2" expected_status_hash="$3"
+  local current_status_hash
+  current_status_hash="$({ git -C "$HOST_CHECKOUT_ROOT" status --porcelain=v1 || true; } |
+    shasum -a 256 | awk '{print $1}')"
+  [[ "$(git -C "$HOST_CHECKOUT_ROOT" rev-parse --verify HEAD)" == "$expected_head" ]] \
+    && [[ "$(git -C "$HOST_CHECKOUT_ROOT" branch --show-current)" == "$expected_branch" ]] \
+    && [[ "$current_status_hash" == "$expected_status_hash" ]]
+}
 
 PIN_TAG="$(sed -n 's/^[[:space:]]*newTag:[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' "$GHCR_COMPONENT" | sort -u)"
 if [ -z "$PIN_TAG" ] || [ "$(printf '%s\n' "$PIN_TAG" | wc -l | tr -d ' ')" != "1" ]; then
@@ -94,7 +123,13 @@ STUB
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${TEST_LOG_FILE:?}"
 case "${1:-}" in
-  inspect) echo "sha256:deadbeef0000cafedeadbeef0000cafedeadbeef" ;;
+  context)
+    case "$*" in
+      *SkipTLSVerify*) printf 'unix:///tmp/evenfire-docker.sock\tfalse\t{}\n' ;;
+      *) printf 'unix:///tmp/evenfire-docker.sock\n' ;;
+    esac
+    ;;
+  inspect) echo "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef" ;;
   images)  echo "sha256:deadbeef0000" ;;
 esac
 exit 0
@@ -107,11 +142,34 @@ STUB
 # rather than a fixture that could drift from them.
 prepare_repo() {
   local d=$1
+  if [[ -n "${MINIKUBE_TEST_HOST_ROOT:-}" ]]; then
+    minikube_test_assert_host_unchanged || return 1
+  fi
+  minikube_test_fixture_repo_init "$REPO_ROOT" "$d" || return 1
   make_stubs "$d"
-  mkdir -p "$d/repo"
+  MINIKUBE_TEST_PROFILE=clerum-test \
+    MINIKUBE_TEST_CONTEXT=clerum-test \
+    minikube_test_fixture_repo_init "$REPO_ROOT" "$d"
   cp -R "$REPO_ROOT/deploy" "$d/repo/deploy"
   cp -R "$REPO_ROOT/scripts" "$d/repo/scripts"
   rm -rf "$d/repo/deploy/minikube"
+  git -C "$d/repo" add -A
+  git -C "$d/repo" commit -qm 'fixture: install image verification inputs'
+}
+
+# Pulls, full builds, and --only builds are mutation paths and now require the
+# inherited T2 lease. This fixture has its own Git history for build source
+# provenance but no live profile, so the manifest-writer cases inject a no-op
+# lease boundary below. The real ownership/lock contract is exercised separately by
+# test-minikube-build-images-hardening.sh.
+write_fixture_mutation_lock_stub() {
+  local d=$1
+  cat > "$d/repo/scripts/minikube/require-t2-mutation-lock.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+exit 0
+STUB
+  chmod +x "$d/repo/scripts/minikube/require-t2-mutation-lock.sh"
 }
 
 # $2 is the newline-separated set of refs the stubbed daemon holds.
@@ -271,7 +329,11 @@ assert_the_puller_records_ghcr_and_the_verifier_reads_it_back() {
   local d out rc pull_rc present
   d="$(mktemp -d)"
   prepare_repo "$d"
+  write_fixture_mutation_lock_stub "$d"
   PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
+    T2_PROJECT_DIR="$d/repo" T2_PROFILE=clerum-test T2_CONTEXT=clerum-test \
+    MINIKUBE_PROFILE=clerum-test CONTROL_API_REAL_PG_CONTEXT=clerum-test \
+    DOCKER_HOST=unix:///tmp/evenfire-docker.sock \
     bash "$d/repo/scripts/minikube/pull-images.sh" >"$d/pull.out" 2>&1
   pull_rc=$?
   if [ "$pull_rc" -ne 0 ]; then
@@ -295,8 +357,12 @@ assert_a_full_build_records_local_and_the_verifier_reads_it_back() {
   local d build_rc out rc recorded
   d="$(mktemp -d)"
   prepare_repo "$d"
+  write_fixture_mutation_lock_stub "$d"
   write_present_json "$d/present.json" "$(all_local_refs)"
   PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" TEST_PRESENT_JSON="$d/present.json" \
+  T2_PROJECT_DIR="$d/repo" T2_PROFILE=clerum-test T2_CONTEXT=clerum-test \
+  MINIKUBE_PROFILE=clerum-test CONTROL_API_REAL_PG_CONTEXT=clerum-test \
+  DOCKER_HOST=unix:///tmp/evenfire-docker.sock \
   MINIKUBE_PRELOAD_BASE_IMAGES=false \
     bash "$d/repo/scripts/minikube/build-images.sh" --skip-public >"$d/build.out" 2>&1
   build_rc=$?
@@ -323,9 +389,13 @@ assert_an_only_build_carries_the_recorded_mode_forward() {
   local d build_rc recorded
   d="$(mktemp -d)"
   prepare_repo "$d"
+  write_fixture_mutation_lock_stub "$d"
   write_recorded_manifest "$d" '{"generated":"x","profile":"clerum-test","imageSource":"ghcr","images":{}}'
   write_present_json "$d/present.json" "$(all_local_refs)"
   PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" TEST_PRESENT_JSON="$d/present.json" \
+  T2_PROJECT_DIR="$d/repo" T2_PROFILE=clerum-test T2_CONTEXT=clerum-test \
+  MINIKUBE_PROFILE=clerum-test CONTROL_API_REAL_PG_CONTEXT=clerum-test \
+  DOCKER_HOST=unix:///tmp/evenfire-docker.sock \
   MINIKUBE_PRELOAD_BASE_IMAGES=false \
     bash "$d/repo/scripts/minikube/build-images.sh" --only=workflow-custom-sdk-e2e \
       >"$d/build.out" 2>&1
@@ -657,6 +727,16 @@ assert_every_defined_case_is_invoked() {
   fi
 }
 
+assert_the_host_snapshot_guard_rejects_a_stale_snapshot() {
+  if host_checkout_matches_snapshot \
+    "0000000000000000000000000000000000000000" \
+    "$HOST_CHECKOUT_BRANCH" "$HOST_CHECKOUT_STATUS_HASH"; then
+    fail "host snapshot guard accepted a stale HEAD"
+  else
+    pass "host snapshot guard rejects stale state before later fixtures can mask it"
+  fi
+}
+
 assert_a_recorded_local_build_is_verified_locally_despite_the_ghcr_default
 assert_a_recorded_ghcr_pull_is_verified_against_ghcr_despite_a_local_env
 assert_the_env_is_the_fallback_when_no_manifest_exists
@@ -679,5 +759,11 @@ assert_local_mode_still_demands_the_e2e_fixtures
 assert_the_verify_set_is_read_from_the_manifest_not_hardcoded
 assert_an_empty_verify_set_is_a_failure_not_a_pass
 assert_every_defined_case_is_invoked
+assert_the_host_snapshot_guard_rejects_a_stale_snapshot
+
+if ! host_checkout_matches_snapshot \
+  "$HOST_CHECKOUT_HEAD" "$HOST_CHECKOUT_BRANCH" "$HOST_CHECKOUT_STATUS_HASH"; then
+  fail "fixture mutated the host checkout"
+fi
 
 exit $FAIL

@@ -1,6 +1,7 @@
 import express, { Router } from 'express'
-import type { Request } from 'express'
+import type { Request, Response } from 'express'
 import { config } from '../../config.js'
+import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import {
   requireRpcTokenUserMatch,
@@ -8,8 +9,12 @@ import {
   requireValidRpcAccessTokenAny,
 } from '../../middleware/rpcAccessAuth.js'
 import type { RpcAccessClaims } from '../../profileTypes.js'
-import { resolveInvocableMcpServersForContexts } from '../../services/access/mcpInvocable.js'
 import {
+  resolveConnectorsForAgents,
+  resolveInvocableMcpServersForContexts,
+} from '../../services/access/mcpInvocable.js'
+import {
+  type AuthorizedRpcHostAccess,
   type RpcHostAccessDenialReason,
   type RpcHostAccessDirectory,
   authorizeRpcHostAccess,
@@ -20,6 +25,10 @@ import {
   DirectRunBindingConflictError,
 } from '../../services/tracing/directRunAttributionBindingService.js'
 import { parseDirectRunBindingRequest } from '../../services/tracing/directRunBindingRequest.js'
+import {
+  HostEdgeAssertionBindingError,
+  issueHostEdgeAssertion,
+} from '../../utils/auth/hostEdgeAssertion.js'
 
 type RpcAccessUsersRouterOptions = {
   bindingService: Pick<DirectRunAttributionBindingService, 'bind'>
@@ -38,19 +47,57 @@ const HOST_ACCESS_SCOPES = [
   'host:model:write',
   'host:task:read',
   'host:session:read',
+  'host:session:write',
   'desktop:view',
 ] as const
 
 type RpcAuthedRequest = Request & { rpcAuth?: RpcAccessClaims }
 
-function logHostAccessDenial(
+/**
+ * Response header that tells rpc-proxy why control-api denied Host access. The
+ * 403 body stays exactly `{"error":"Forbidden"}` (a pinned 21-byte contract);
+ * the reason travels out of band so rpc-proxy can tell removed access from
+ * other denials. Scope denials from the auth middleware carry no such header.
+ */
+export const HOST_ACCESS_DENIAL_REASON_HEADER = 'x-host-access-denial-reason'
+
+function denyHostAccess(
   req: RpcAuthedRequest,
+  res: Response,
   reason: RpcHostAccessDenialReason | 'claims_missing'
 ): void {
   req.log?.warn(
     { event: 'rpc_host_access_denied', reason },
     'rpc host access denied by control-plane authority'
   )
+  res.setHeader(HOST_ACCESS_DENIAL_REASON_HEADER, reason)
+  res.status(403).json({ error: 'Forbidden' })
+}
+
+/**
+ * Signs the Host edge assertion for an authorized V1 Host access. Every claim comes from the
+ * verified RPC token or from the authorized connection; the lifetime ends no later than the
+ * token. Returns null, after answering 401 as for an expired token, when the token ends in the
+ * second of issue.
+ */
+function issueV1HostEdgeAssertion(
+  res: Response,
+  claims: RpcAccessClaims,
+  connection: AuthorizedRpcHostAccess
+): string | null {
+  try {
+    return issueHostEdgeAssertion({
+      v: 1,
+      sub: claims.sub,
+      host: `${config.hostsNamespace}/${connection.hostRef}`,
+      expBound: claims.exp,
+      fields: { teamId: claims.teamId, scopes: claims.scopes },
+    })
+  } catch (error) {
+    if (!(error instanceof HostEdgeAssertionBindingError)) throw error
+    res.status(401).json({ error: 'Unauthorized' })
+    return null
+  }
 }
 
 async function bindDirectRunWithinBudget(
@@ -117,16 +164,53 @@ export function createRpcAccessUsersRouter(
     async (req, res, next) => {
       try {
         const userContexts = await getUserContexts(req.params.userId)
+        // `req.params.userId` is authoritative here — `requireRpcTokenUserMatch()`
+        // has already bound it to the RPC token subject. The DB client follows the
+        // pool-wrapper idiom used by the other oauth routes (mcpOauth.ts,
+        // internal/oauth.ts): `{ query: (t, v) => pool.query(t, v) }`.
         const servers = await resolveInvocableMcpServersForContexts(
           gateway,
           config.mcpServersNamespace,
-          userContexts.contextIds
+          userContexts.contextIds,
+          req.params.userId,
+          { query: (text, values) => pool.query(text, values) },
+          config.contextsNamespace
         )
         res.status(200).json({
           userId: req.params.userId,
           contextIds: userContexts.contextIds,
           servers,
         })
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  // Proactive connectors panel read-model (spec 11 U1): the CLASSIFIED fleet
+  // per agent — `authorized` / `requires_setup` / `no_oauth`. Same gate as
+  // `/mcp-servers`; `req.params.userId` is authoritative (bound to the RPC
+  // token subject by `requireRpcTokenUserMatch()`) and flows only into the
+  // grant-presence key, never from a body. Agents derive from `getUserAgents`.
+  router.get(
+    '/rpc/access/users/:userId/mcp-connectors',
+    requireValidRpcAccessToken(),
+    requireRpcTokenUserMatch(),
+    async (req, res, next) => {
+      try {
+        const { agentNames } = await getUserAgents(req.params.userId)
+        const agents = await resolveConnectorsForAgents(
+          gateway,
+          {
+            mcpServersNamespace: config.mcpServersNamespace,
+            contextsNamespace: config.contextsNamespace,
+            hostsNamespace: config.hostsNamespace,
+            agentNames,
+            userId: req.params.userId,
+          },
+          { query: (text, values) => pool.query(text, values) }
+        )
+        res.status(200).json({ userId: req.params.userId, agents })
       } catch (error) {
         next(error)
       }
@@ -147,8 +231,7 @@ export function createRpcAccessUsersRouter(
         const hostRef = String(req.params.hostRef || '').trim()
         const claims = req.rpcAuth
         if (!claims) {
-          logHostAccessDenial(req, 'claims_missing')
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, 'claims_missing')
           return
         }
         const authorization = await authorizeRpcHostAccess(
@@ -159,11 +242,12 @@ export function createRpcAccessUsersRouter(
           directory
         )
         if (!authorization.authorized) {
-          logHostAccessDenial(req, authorization.reason)
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, authorization.reason)
           return
         }
-        res.status(200).json(authorization.connection)
+        const edgeAssertion = issueV1HostEdgeAssertion(res, claims, authorization.connection)
+        if (edgeAssertion === null) return
+        res.status(200).json({ ...authorization.connection, edgeAssertion })
       } catch (error) {
         next(error)
       }
@@ -181,8 +265,7 @@ export function createRpcAccessUsersRouter(
         const claims = req.rpcAuth
         const binding = parseDirectRunBindingRequest(req.body)
         if (!claims) {
-          logHostAccessDenial(req, 'claims_missing')
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, 'claims_missing')
           return
         }
         if (!binding) {
@@ -198,10 +281,12 @@ export function createRpcAccessUsersRouter(
           directory
         )
         if (!authorization.authorized) {
-          logHostAccessDenial(req, authorization.reason)
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, authorization.reason)
           return
         }
+        // Signed before the binding, so a token that has no lifetime left records nothing.
+        const edgeAssertion = issueV1HostEdgeAssertion(res, claims, authorization.connection)
+        if (edgeAssertion === null) return
 
         const bindingStatus = await bindDirectRunWithinBudget(
           bindingService,
@@ -219,6 +304,7 @@ export function createRpcAccessUsersRouter(
           res.status(200).json({
             ...authorization.connection,
             bindingStatus: 'recorded',
+            edgeAssertion,
           })
           return
         }
@@ -237,6 +323,7 @@ export function createRpcAccessUsersRouter(
         res.status(200).json({
           ...authorization.connection,
           bindingStatus: 'unavailable',
+          edgeAssertion,
         })
       } catch (error) {
         next(error)

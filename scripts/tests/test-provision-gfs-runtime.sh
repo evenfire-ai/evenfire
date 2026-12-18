@@ -14,6 +14,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/overlay/instances"
 
+cat >"$TMP/overlay/instances/host.json" <<'JSON'
+{"apiVersion":"clerum.io/v1alpha1","kind":"Host","metadata":{"name":"fixture","namespace":"mcp-host"},"spec":{"host":"fixture","contextRef":"fixture-context"}}
+JSON
+
 cat >"$TMP/bin/bash" <<'MOCK'
 #!/bin/bash
 printf 'bash %s\n' "$*" >>"$CALL_LOG"
@@ -24,6 +28,8 @@ cat >"$TMP/bin/kubectl" <<'MOCK'
 set -euo pipefail
 printf 'kubectl %s\n' "$*" >>"$CALL_LOG"
 case " $* " in
+  *' create --dry-run=client '*) cat "$INSTANCE_FIXTURE" ;;
+  *' apply -f - '*) cat >/dev/null ;;
   *' get globalfilesystem gfs -o name '*) printf 'globalfilesystem.clerum.io/gfs\n' ;;
   *' get globalfilesystem gfs -o jsonpath={.status.phase} '*) printf 'Ready' ;;
   *' get deployment gfsc-writer '*) printf 'gfs-controller-db\n' ;;
@@ -34,18 +40,70 @@ MOCK
 chmod +x "$TMP/bin/bash" "$TMP/bin/kubectl"
 
 export CALL_LOG="$TMP/calls.log"
+export INSTANCE_FIXTURE="$TMP/overlay/instances/host.json"
+
+# Exercise the missing-jq path before auth sync, using only fixture commands.
+NO_JQ_BIN="$TMP/no-jq"
+mkdir -p "$NO_JQ_BIN" "$TMP/no-instances"
+for utility in dirname grep cat; do
+  ln -s "$(command -v "$utility")" "$NO_JQ_BIN/$utility"
+done
+ln -s "$TMP/bin/bash" "$NO_JQ_BIN/bash"
+ln -s "$TMP/bin/kubectl" "$NO_JQ_BIN/kubectl"
+: > "$CALL_LOG"
+if ALLOWED_CONTEXTS=clerum-dev-test PATH="$NO_JQ_BIN" /bin/bash \
+  "$ROOT/deploy/scripts/provision-gfs-runtime.sh" --context clerum-dev-test \
+  --overlay "$TMP/overlay" >"$TMP/no-jq.out" 2>&1; then
+  echo 'FAIL: instance provisioning accepted a missing jq' >&2
+  exit 1
+fi
+grep -Fq 'jq is required' "$TMP/no-jq.out" || {
+  echo 'FAIL: missing-jq case did not reach the prerequisite error' >&2
+  exit 1
+}
+[ ! -s "$CALL_LOG" ] || {
+  echo 'FAIL: missing jq reached a Kubernetes or auth-sync operation' >&2
+  exit 1
+}
+
+# Neither an explicitly skipped instance apply nor an absent directory needs jq.
+for instance_mode in skip absent; do
+  : > "$CALL_LOG"
+  if [ "$instance_mode" = skip ]; then
+    overlay="$TMP/overlay"
+    set -- --skip-instances
+  else
+    overlay="$TMP/no-instances"
+    set --
+  fi
+  if ! ALLOWED_CONTEXTS=clerum-dev-test PATH="$NO_JQ_BIN" /bin/bash \
+    "$ROOT/deploy/scripts/provision-gfs-runtime.sh" --context clerum-dev-test \
+    --overlay "$overlay" "$@" >"$TMP/no-jq-$instance_mode.out" 2>&1; then
+    cat "$TMP/no-jq-$instance_mode.out" >&2
+    echo "FAIL: $instance_mode path unexpectedly required jq" >&2
+    exit 1
+  fi
+  grep -Fq 'sync-auth-key.sh' "$CALL_LOG" || {
+    echo "FAIL: $instance_mode case did not reach auth synchronization" >&2
+    exit 1
+  }
+done
+echo 'PASS: jq is required before auth sync only when instances will be applied'
+: > "$CALL_LOG"
+
 # clerum-dev-test is not one of the generic built-in dev patterns
 # (*example-dev*, minikube, clerum-test, clerum-codex-*, ...), so authorize it
 # through the ALLOWED_CONTEXTS override — the same mechanism a self-hosted dev
 # pipeline uses for a GKE dev context that the generic patterns do not name.
 for run in first-upgrade idempotent-rerun; do
+  : "$run"
   ALLOWED_CONTEXTS=clerum-dev-test PATH="$TMP/bin:$PATH" /bin/bash "$ROOT/deploy/scripts/provision-gfs-runtime.sh" \
     --context clerum-dev-test \
     --overlay "$TMP/overlay" \
     --skip-auth-sync >/dev/null
 done
 PATH="$TMP/bin:$PATH" /bin/bash "$ROOT/deploy/scripts/provision-gfs-runtime.sh" \
-  --context gke-prod-test \
+  --context gke_prod_test \
   --overlay "$TMP/overlay" \
   --allow-prod \
   --skip-auth-sync \
@@ -54,6 +112,16 @@ PATH="$TMP/bin:$PATH" /bin/bash "$ROOT/deploy/scripts/provision-gfs-runtime.sh" 
 reconcile="$ROOT/deploy/scripts/reconcile-gfs-deploy-credentials.sh"
 [ "$(grep -Fc "bash $reconcile" "$CALL_LOG")" -eq 3 ] || {
   echo 'FAIL: post-overlay credential reconciliation did not run once per deploy' >&2
+  exit 1
+}
+grep -Fq 'GFS_REMOTE_RECONCILE_AUTHORIZED=true ALLOWED_CONTEXTS="$CONTEXT"' \
+  "$ROOT/deploy/scripts/provision-gfs-runtime.sh" || {
+  echo 'FAIL: post-overlay credential reconciliation did not carry explicit context authorization' >&2
+  exit 1
+}
+grep -Fq 'bash "$ROOT/scripts/minikube/sync-auth-key.sh" --context "$CONTEXT" --require-gfs' \
+  "$ROOT/deploy/scripts/provision-gfs-runtime.sh" || {
+  echo 'FAIL: GFS runtime provisioning does not require its auth source and target' >&2
   exit 1
 }
 [ "$(grep -Fc "rollout status deployment/host-context-controller --timeout=${HCC_ROLLOUT_TIMEOUT_S}s" "$CALL_LOG")" -eq 3 ] || {
@@ -105,5 +173,7 @@ done
   echo 'FAIL: runtime finalization introduced credential rotation' >&2
   exit 1
 }
+
+/bin/bash "$ROOT/scripts/tests/test-provision-context-preservation.sh"
 
 echo 'PASS: post-overlay GFS runtime reconciliation is ordered and rerunnable'

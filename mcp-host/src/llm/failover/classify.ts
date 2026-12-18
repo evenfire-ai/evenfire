@@ -26,13 +26,22 @@ export const ALL_FAILOVER_CLASSES: readonly FailoverClass[] = [
  *   - `AuthenticationFailed` → auth               (401 and 403 collapse)
  *   - `RateLimited`          → rate_limited        (429)
  *   - `ModelOverloaded`      → provider_unavailable (5xx / 529)
+ *   - `ControlPlaneUnavailable` → provider_unavailable (a control-plane hop no
+ *     live process answered, #720)
  *   - `ApiCallFailed ∧ retryable` → provider_unavailable (timeout / network;
  *     also `classifyUnknown`'s default bucket — restrict `triggerOn` to avoid
  *     firing on unrecognised errors)
- *   - `ApiCallFailed ∧ !retryable` → null (400 / validation / content-policy —
- *     never trigger; masking these would hide bugs)
+ *   - `ApiCallFailed ∧ !retryable` → null (terminal failures with no class
+ *     of their own, for example the Host's `image_source_invalid`, a
+ *     subscription proxy's `request_timeout` or `invalid_request`, a replayed
+ *     or invalid subscription ticket — never trigger; masking these would
+ *     hide bugs). A provider HTTP 400 is `UpstreamRejected` since #1433,
+ *     below.
  *   - everything else (InvalidResponse, ContextLengthExceeded, ContentFiltered,
- *     ModelNotAvailable) → null
+ *     ModelNotAvailable, ToolCallLimitExceeded, StreamDurationExceeded,
+ *     UpstreamRejected, RequestTextRejected — the Host refused the request's
+ *     text before dispatch, #1433; OutputTruncated — the loop's own verdict
+ *     after repeated output-limit cuts) → null
  */
 export function classifyFailoverClass(
   code: LlmErrorCode,
@@ -46,6 +55,7 @@ export function classifyFailoverClass(
     case LlmErrorCode.RateLimited:
       return 'rate_limited'
     case LlmErrorCode.ModelOverloaded:
+    case LlmErrorCode.ControlPlaneUnavailable:
       return 'provider_unavailable'
     case LlmErrorCode.ApiCallFailed:
       return retryable ? 'provider_unavailable' : null

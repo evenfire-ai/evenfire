@@ -1,10 +1,12 @@
 /**
  * Types for the agent system.
  */
+import type { WorkflowCallerContext } from '../core/tools/workflowShared'
 import type { SingleTurnProvider } from '../llm'
 import type { FailoverEngine } from '../llm/failover/engine'
 import type { FallbackEntry, LlmPolicy } from '../llm/failover/types'
 import { Task } from '../queue/types'
+import type { IncomingMessage, ProviderIdentity } from '../server/types'
 
 /**
  * R5 — per-task provider-fallback support injected into the agent (built in
@@ -21,8 +23,17 @@ export interface ExecutorFailoverSupport {
   /**
    * Build a fresh provider instance for a fallback entry from the LIVE
    * ConfigStore keys; `null` when the entry's provider/credentials are absent.
+   *
+   * #654 — the caller passes the EFFECTIVE entry: `model` is already resolved
+   * to the model this attempt will serve (the session model for a same-provider
+   * fallback, the entry's own model otherwise). Implementations must build the
+   * provider with `entry.model` and must not substitute another model, so the
+   * SDK request, the token counter, the usage event and the image-input guard
+   * all name the same pair.
    */
   buildProvider: (entry: FallbackEntry) => SingleTurnProvider | null
+  /** Same per-model catalog used by the primary resolver; no provider construction. */
+  contextWindowForPair?: (provider: string, model: string) => number | undefined
 }
 
 /** Returns the current {@link ExecutorFailoverSupport}, or null when no policy. */
@@ -66,7 +77,7 @@ export interface AgentConfig {
   // Maximum time to process a single task (ms)
   maxTaskDuration: number
 
-  // Maximum tool calls per task
+  // Maximum LLM/tool iterations per task (each iteration may call multiple tools)
   maxToolCallsPerTask: number
 
   // Whether to auto-start processing
@@ -77,16 +88,25 @@ export interface AgentConfig {
 
   // Timeout for approval responses (ms). 0 = no timeout.
   approvalTimeout: number
+
+  /**
+   * Optional live external-channel caller-context resolver injected via DI
+   * (defaults to `resolveProviderWorkflowCallerContext`).
+   */
+  channelCallerContextResolver?: (
+    message: IncomingMessage,
+    traceContext?: Task['traceContext']
+  ) => Promise<WorkflowCallerContext | null>
 }
 
 /**
  * Default agent configuration.
  */
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
-  maxTaskDuration: 5 * 60 * 1000, // 5 minutes
-  maxToolCallsPerTask: 50,
+  maxTaskDuration: 24 * 60 * 60 * 1000, // 24 hours of active task execution
+  maxToolCallsPerTask: 1000,
   autoStart: true,
-  taskDelay: 100, // 100ms between tasks
+  taskDelay: 3, // 3ms minimum between task dispatches
   approvalTimeout: 0, // 0 = no in-memory auto-deny; the request stays available until resolved. Override via CLERUM_APPROVAL_TIMEOUT
 }
 
@@ -141,6 +161,11 @@ export interface CronJob {
     channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
     channelId: string
     sender: string
+    /**
+     * The creating task's provider target, so the job's turns derive the
+     * session channel id of their origin's CommunicationChannel.
+     */
+    providerTarget?: ProviderIdentity['providerTarget']
   }
 }
 

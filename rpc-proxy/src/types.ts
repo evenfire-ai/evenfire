@@ -9,6 +9,7 @@ export type RpcScope =
   | 'host:task:read'
   | 'host:approval:write'
   | 'host:session:read'
+  | 'host:session:write'
   | 'host:model:write'
   | 'desktop:view'
   | 'sandbox:ui:view'
@@ -64,7 +65,6 @@ export type McpServerCRD = {
     namespace?: string
   }
   spec: {
-    contextRef: string
     enabled?: boolean
     transport: {
       type: 'sse' | 'streamableHttp'

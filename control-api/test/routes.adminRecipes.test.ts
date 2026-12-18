@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express, { type Express, Response as ExpressResponse, NextFunction, Request } from 'express'
 import jwt from 'jsonwebtoken'
+import { spawnSync } from 'node:child_process'
 import http from 'node:http'
 import request from 'supertest'
 import { config } from '../src/config.js'
@@ -18,6 +19,15 @@ const WORKFLOW_TEAM_ID_LABEL = 'clerum.io/workflow-team-id'
 const WORKFLOW_TEAM_ID = '11111111-1111-4111-8111-111111111111'
 const NON_TRANSPORT_PUBLIC_WEB_MESSAGE =
   'public-web is only supported on MCP transport workloads; non-transport workloads must use exact-host egressBindings'
+
+function decodeKubernetesData(snapshot: { data?: Record<string, string> }): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(snapshot.data ?? {}).map(([key, value]) => [
+      key,
+      Buffer.from(value, 'base64').toString('utf8'),
+    ])
+  )
+}
 
 const VALID_RECIPE = {
   metadata: { name: 'my-recipe' },
@@ -235,6 +245,51 @@ describe.sequential('routes/admin/recipes', () => {
     await closeTestServer(server)
   })
 
+  it('CodeQL 427 bounds malformed template scanning', async () => {
+    if (process.env.TEMPLATE_REDOS_CHILD !== '1') {
+      const child = spawnSync(
+        process.execPath,
+        [
+          'node_modules/vitest/vitest.mjs',
+          'run',
+          'test/routes.adminRecipes.test.ts',
+          '--pool=threads',
+          '--maxWorkers=1',
+          '-t',
+          'CodeQL 427 bounds malformed template scanning',
+        ],
+        {
+          env: { ...process.env, TEMPLATE_REDOS_CHILD: '1' },
+          encoding: 'utf8',
+          timeout: 15_000,
+          killSignal: 'SIGKILL',
+        }
+      )
+      expect(child.stdout).toContain('TEMPLATE_SCAN_STARTED')
+      expect(
+        child.error,
+        'recipe validation must finish within the generous CPU deadline'
+      ).toBeUndefined()
+      expect(child.status, child.stdout + child.stderr).toBe(0)
+      return
+    }
+    const value = '{{{{|'.repeat(200_000)
+    const largeApp = express()
+    largeApp.use(express.json({ limit: config.jsonBodyLimit }))
+    largeApp.use(createAdminRecipesRouter(gateway as never))
+    process.stdout.write('TEMPLATE_SCAN_STARTED\n')
+    const res = await request(largeApp)
+      .post('/admin/recipes/validate')
+      .send({
+        ...VALID_RECIPE,
+        spec: {
+          workloads: [{ ...VALID_RECIPE.spec.workloads[0], env: [{ name: 'NOTE', value }] }],
+        },
+      })
+      .expect(200)
+    expect(res.body.valid).toBe(true)
+  }, 20_000)
+
   // ── CRUD happy path ──────────────────────────────────────────────────────
 
   it('POST /admin/recipes — CRD always lands in sandbox-recipes (canonical) when metadata.namespace is omitted', async () => {
@@ -246,6 +301,351 @@ describe.sequential('routes/admin/recipes', () => {
     // is still split by the reconciler (MCP → mcp-server, non-MCP →
     // sandbox-recipes), but the CRD itself lives in one place.
     expect(res.body.metadata.namespace).toBe(SANDBOX_NS)
+  })
+
+  function codexSubscriptionRecipe(name: string, connectionRef?: string) {
+    return {
+      metadata: {
+        name,
+        ...(connectionRef !== undefined
+          ? { annotations: { 'clerum.io/codex-connection-ref': connectionRef } }
+          : {}),
+      },
+      spec: {
+        agent: { provider: 'codex-subscription', model: 'gpt-5.1' },
+        triggers: { onDemand: { allowedActors: ['user'] } },
+        steps: [{ id: 'draft', instruction: 'Write', timeoutSeconds: 600 }],
+      },
+    }
+  }
+
+  it('POST /admin/recipes — stamps a named Codex grant annotation', async () => {
+    const res = await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-granted', 'team-plus'))
+      .expect(201)
+    expect(res.body.metadata.annotations).toEqual({
+      'clerum.io/codex-connection-ref': 'team-plus',
+      'clerum.io/subscription-connection-ref': 'team-plus',
+    })
+  })
+
+  it('POST /admin/recipes — dual-writes a Codex grant sent only on the canonical key', async () => {
+    const res = await api
+      .post('/admin/recipes')
+      .send({
+        metadata: {
+          name: 'codex-canonical-only',
+          annotations: { 'clerum.io/subscription-connection-ref': 'team-a' },
+        },
+        spec: {
+          agent: { provider: 'codex-subscription', model: 'gpt-5.1' },
+          triggers: { onDemand: { allowedActors: ['user'] } },
+          steps: [{ id: 'draft', instruction: 'Write', timeoutSeconds: 600 }],
+        },
+      })
+      .expect(201)
+    expect(res.body.metadata.annotations).toEqual({
+      'clerum.io/codex-connection-ref': 'team-a',
+      'clerum.io/subscription-connection-ref': 'team-a',
+    })
+  })
+
+  const ALIAS = 'clerum.io/codex-connection-ref'
+  const CANONICAL = 'clerum.io/subscription-connection-ref'
+
+  function brokerSpec(provider: 'codex-subscription' | 'grok-subscription') {
+    return {
+      agent: {
+        provider,
+        model: provider === 'grok-subscription' ? 'grok-4.6' : 'gpt-5.1',
+      },
+      triggers: { onDemand: { allowedActors: ['user'] } },
+      steps: [{ id: 'draft', instruction: 'Write', timeoutSeconds: 600 }],
+    }
+  }
+
+  const SDK_STATIC_SPEC = {
+    pluginWorkloadSdk: { promptBridge: { allowedModels: ['grok-4.6'] } },
+    workloads: [{ id: 'svc', type: 'deployment', image: 'my-image:latest' }],
+  }
+
+  async function createGrokRecipe(name: string) {
+    await api
+      .post('/admin/recipes')
+      .send({
+        metadata: { name, annotations: { [ALIAS]: '', [CANONICAL]: 'team-grok' } },
+        spec: brokerSpec('grok-subscription'),
+      })
+      .expect(201)
+  }
+
+  // Grok→Codex with the canonical-only writer shape used to validate the key
+  // and then silently persist both annotations empty. The server now treats
+  // an explicit key as the Codex choice and writes the Codex shape.
+  it('PUT /admin/recipes/:name — Grok→Codex canonical-only writes the Codex shape (no silent clear)', async () => {
+    await createGrokRecipe('grok-then-codex')
+    const res = await api
+      .put('/admin/recipes/grok-then-codex')
+      .send({
+        metadata: { annotations: { [CANONICAL]: 'team-codex' } },
+        spec: brokerSpec('codex-subscription'),
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toEqual({
+      [ALIAS]: 'team-codex',
+      [CANONICAL]: 'team-codex',
+    })
+  })
+
+  // Omitted annotations across a broker change used to clear (Grok→Codex) or
+  // retain the old broker's key (Codex→Grok). Both now fail closed.
+  it('PUT /admin/recipes/:name — Grok→Codex without annotations is 422 providerChangeRequiresGrant', async () => {
+    await createGrokRecipe('grok-then-codex-omit')
+    const res = await api
+      .put('/admin/recipes/grok-then-codex-omit')
+      .send({ spec: brokerSpec('codex-subscription') })
+      .expect(422)
+    expect(res.body.errors[0].rule).toBe('providerChangeRequiresGrant')
+    const stored = await gateway.getResource('workflowrecipes', 'grok-then-codex-omit', SANDBOX_NS)
+    expect((stored as { metadata: { annotations: unknown } }).metadata.annotations).toEqual({
+      [ALIAS]: '',
+      [CANONICAL]: 'team-grok',
+    })
+  })
+
+  it('PUT /admin/recipes/:name — Codex→Grok without annotations is 422 providerChangeRequiresGrant', async () => {
+    await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-then-grok-omit', 'team-plus'))
+      .expect(201)
+    const res = await api
+      .put('/admin/recipes/codex-then-grok-omit')
+      .send({ spec: brokerSpec('grok-subscription') })
+      .expect(422)
+    expect(res.body.errors[0].rule).toBe('providerChangeRequiresGrant')
+  })
+
+  it('PUT /admin/recipes/:name — Codex→Grok explicit canonical writes the Grok shape', async () => {
+    await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-then-grok', 'team-plus'))
+      .expect(201)
+    const res = await api
+      .put('/admin/recipes/codex-then-grok')
+      .send({
+        metadata: { annotations: { [CANONICAL]: 'team-grok' } },
+        spec: brokerSpec('grok-subscription'),
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toEqual({ [ALIAS]: '', [CANONICAL]: 'team-grok' })
+  })
+
+  it('PUT /admin/recipes/:name — static→Codex without annotations requires a grant', async () => {
+    await api.post('/admin/recipes').send(VALID_RECIPE).expect(201)
+    const res = await api
+      .put('/admin/recipes/my-recipe')
+      .send({ spec: brokerSpec('codex-subscription') })
+      .expect(422)
+    expect(res.body.errors[0].rule).toBe('codexRecipeGrantRequired')
+  })
+
+  it.each([
+    ['POST /admin/recipes', 'post', '/admin/recipes'],
+    ['POST /admin/recipes/validate', 'post', '/admin/recipes/validate'],
+    ['PUT /admin/recipes/:name', 'put', '/admin/recipes/my-recipe'],
+  ] as const)(
+    '%s — static recipe with disagreeing annotations is 422, not 500',
+    async (_label, method, path) => {
+      if (method === 'put') await api.post('/admin/recipes').send(VALID_RECIPE).expect(201)
+      const res = await api[method](path).send({
+        metadata: { name: 'my-recipe', annotations: { [ALIAS]: 'a', [CANONICAL]: 'b' } },
+        spec: VALID_RECIPE.spec,
+      })
+      expect(res.status).toBe(422)
+      expect(res.body.errors[0].rule).toBe('subscriptionAnnotationsDisagree')
+    }
+  )
+
+  it('PUT /admin/recipes/:name — Codex→static with SDK keeps the SDK-owned identity', async () => {
+    await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-then-sdk', 'team-plus'))
+      .expect(201)
+    const res = await api
+      .put('/admin/recipes/codex-then-sdk')
+      .send({
+        metadata: { annotations: { [ALIAS]: '', [CANONICAL]: '' } },
+        spec: SDK_STATIC_SPEC,
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toEqual({
+      [ALIAS]: 'team-plus',
+      [CANONICAL]: 'team-plus',
+    })
+  })
+
+  it('PUT /admin/recipes/:name — static SDK recipe keeps a Grok SDK identity when the editor sends empty annotations', async () => {
+    await api
+      .post('/admin/recipes')
+      .send({ metadata: { name: 'sdk-grok' }, spec: SDK_STATIC_SPEC })
+      .expect(201)
+    await gateway.updateResource(
+      'workflowrecipes',
+      'sdk-grok',
+      {
+        metadata: { annotations: { [ALIAS]: '', [CANONICAL]: 'team-grok' } },
+        spec: SDK_STATIC_SPEC,
+      },
+      SANDBOX_NS
+    )
+    const res = await api
+      .put('/admin/recipes/sdk-grok')
+      .send({
+        metadata: { annotations: { [ALIAS]: '', [CANONICAL]: '' } },
+        spec: SDK_STATIC_SPEC,
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toEqual({ [ALIAS]: '', [CANONICAL]: 'team-grok' })
+  })
+
+  it('POST /admin/recipes — rejects mixed oauth-broker providers on agent and steps', async () => {
+    const res = await api.post('/admin/recipes').send({
+      metadata: { name: 'mixed-broker' },
+      spec: {
+        agent: { provider: 'grok-subscription', model: 'grok-4.6' },
+        triggers: { onDemand: { allowedActors: ['user'] } },
+        steps: [
+          {
+            id: 'draft',
+            instruction: 'Write',
+            timeoutSeconds: 600,
+            agent: { provider: 'codex-subscription', model: 'gpt-5.1' },
+          },
+        ],
+      },
+    })
+    expect(res.status).toBe(422)
+    expect(res.body.errors[0].message).toMatch(/at most one oauth-broker/)
+  })
+
+  it('POST /admin/recipes — requires a Grok grant when only a step uses grok-subscription', async () => {
+    const res = await api.post('/admin/recipes').send({
+      metadata: { name: 'step-grok' },
+      spec: {
+        agent: { provider: 'openai', model: 'gpt-5.1' },
+        triggers: { onDemand: { allowedActors: ['user'] } },
+        steps: [
+          {
+            id: 'draft',
+            instruction: 'Write',
+            timeoutSeconds: 600,
+            agent: { provider: 'grok-subscription', model: 'grok-4.6' },
+          },
+        ],
+      },
+    })
+    expect(res.status).toBe(422)
+    expect(res.body.errors[0].rule).toBe('grokRecipeGrantRequired')
+  })
+
+  it('POST /admin/recipes — rejects a Codex recipe without a named grant', async () => {
+    const res = await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-missing'))
+      .expect(422)
+    expect(res.body.errors[0].rule).toBe('codexRecipeGrantRequired')
+  })
+
+  it('POST /admin/recipes/validate — rejects a Codex recipe with an unassigned grant', async () => {
+    const res = await api
+      .post('/admin/recipes/validate')
+      .send(codexSubscriptionRecipe('codex-unassigned', 'unassigned'))
+      .expect(422)
+    expect(res.body.valid).toBe(false)
+    expect(res.body.errors[0].rule).toBe('codexRecipeGrantRequired')
+  })
+
+  it('PUT /admin/recipes/:name — clears a leftover Codex grant when the agent is no longer Codex', async () => {
+    await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-then-openai', 'team-plus'))
+      .expect(201)
+    const res = await api
+      .put('/admin/recipes/codex-then-openai')
+      .send({
+        spec: { workloads: [{ id: 'svc', type: 'deployment', image: 'my-image:latest' }] },
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toEqual({
+      'clerum.io/codex-connection-ref': '',
+      'clerum.io/subscription-connection-ref': '',
+    })
+  })
+
+  it('PUT /admin/recipes/:name — keeps a recipes-only Codex grant when the annotation is omitted', async () => {
+    await api
+      .post('/admin/recipes')
+      .send(codexSubscriptionRecipe('codex-image-bump', 'team-plus'))
+      .expect(201)
+    const res = await api
+      .put('/admin/recipes/codex-image-bump')
+      .send({
+        spec: {
+          agent: { provider: 'codex-subscription', model: 'gpt-5.1' },
+          triggers: { onDemand: { allowedActors: ['user'] } },
+          steps: [{ id: 'draft', instruction: 'Write v2', timeoutSeconds: 600 }],
+        },
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toEqual({
+      'clerum.io/codex-connection-ref': 'team-plus',
+      'clerum.io/subscription-connection-ref': 'team-plus',
+    })
+    expect(res.body.spec.steps[0].instruction).toBe('Write v2')
+  })
+
+  it('PUT /admin/recipes/:name — keeps an SDK Codex grant and last-applied annotations', async () => {
+    await api
+      .post('/admin/recipes')
+      .send({
+        metadata: { name: 'sdk-python' },
+        spec: {
+          pluginWorkloadSdk: { promptBridge: { allowedModels: ['gpt-5.3-codex'] } },
+          workloads: [{ id: 'svc', type: 'deployment', image: 'my-image:latest' }],
+        },
+      })
+      .expect(201)
+    await gateway.updateResource(
+      'workflowrecipes',
+      'sdk-python',
+      {
+        metadata: {
+          annotations: {
+            'clerum.io/codex-connection-ref': 'team-plus',
+            'kubectl.kubernetes.io/last-applied-configuration': '{"kind":"WorkflowRecipe"}',
+          },
+        },
+        spec: {
+          pluginWorkloadSdk: { promptBridge: { allowedModels: ['gpt-5.3-codex'] } },
+          workloads: [{ id: 'svc', type: 'deployment', image: 'my-image:latest' }],
+        },
+      },
+      SANDBOX_NS
+    )
+    const res = await api
+      .put('/admin/recipes/sdk-python')
+      .send({
+        spec: {
+          pluginWorkloadSdk: { promptBridge: { allowedModels: ['gpt-5.3-codex'] } },
+          workloads: [{ id: 'svc', type: 'deployment', image: 'my-image:v2' }],
+        },
+      })
+      .expect(200)
+    expect(res.body.metadata.annotations).toMatchObject({
+      'clerum.io/codex-connection-ref': 'team-plus',
+      'kubectl.kubernetes.io/last-applied-configuration': '{"kind":"WorkflowRecipe"}',
+    })
   })
 
   it('POST /admin/recipes — accepts declared cluster-local sibling egressBindings', async () => {
@@ -1554,8 +1954,10 @@ describe.sequential('routes/admin/recipes', () => {
     })
     expect(JSON.stringify(res.body)).not.toContain('CG-test-secret')
     const stored = (await gateway.getSecret('coingecko-api', SANDBOX_NS)) as {
+      data?: Record<string, string>
       stringData?: Record<string, string>
     }
+    stored.stringData = decodeKubernetesData(stored)
     expect(stored.stringData?.apiKey).toBe('CG-test-secret')
     await expect(gateway.getSecret('coingecko-api', MCP_NS)).rejects.toThrow()
   })
@@ -1580,8 +1982,10 @@ describe.sequential('routes/admin/recipes', () => {
     })
     expect(JSON.stringify(res.body)).not.toContain('transport-secret')
     const stored = (await gateway.getSecret('workflow-api-credentials', MCP_NS)) as {
+      data?: Record<string, string>
       stringData?: Record<string, string>
     }
+    stored.stringData = decodeKubernetesData(stored)
     expect(stored.stringData?.apiKey).toBe('transport-secret')
     await expect(gateway.getSecret('workflow-api-credentials', SANDBOX_NS)).rejects.toThrow()
   })
@@ -1619,6 +2023,7 @@ describe.sequential('routes/admin/recipes', () => {
       data?: Record<string, string>
       stringData?: Record<string, string>
     }
+    stored.stringData = decodeKubernetesData(stored)
     expect(stored.data?.existingKey).toBe('ZXhpc3Rpbmc=')
     expect(stored.stringData?.apiKey).toBe('CG-test-secret')
   })

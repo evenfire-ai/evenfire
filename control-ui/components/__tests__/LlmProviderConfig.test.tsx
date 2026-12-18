@@ -21,6 +21,8 @@ function Harness({
   withCredentials = true,
   existingKeys,
   replacePrimaryModelWithAllowedModels = false,
+  catalog = CATALOG,
+  grokEnabled,
 }: {
   initialProvider?: LlmProvider
   initialModel?: string
@@ -29,6 +31,8 @@ function Harness({
   withCredentials?: boolean
   existingKeys?: string[]
   replacePrimaryModelWithAllowedModels?: boolean
+  catalog?: LlmModelCatalogEntry[]
+  grokEnabled?: boolean
 }) {
   const [provider, setProvider] = useState<LlmProvider>(initialProvider)
   const [model, setModel] = useState(initialModel)
@@ -47,7 +51,7 @@ function Harness({
       onPolicyChange={setPolicy}
       allowedModels={allowedModels}
       onAllowedModelsChange={setAllowedModels}
-      catalog={CATALOG}
+      catalog={catalog}
       credentials={
         withCredentials
           ? {
@@ -59,6 +63,7 @@ function Harness({
       }
       replacePrimaryModelWithAllowedModels={replacePrimaryModelWithAllowedModels}
       secretKeys={existingKeys}
+      grokEnabled={grokEnabled}
     />
   )
 }
@@ -131,6 +136,21 @@ describe('LlmProviderConfig (spec Topic 1b — domain projection + usable gate)'
     const primary = screen.getByLabelText('OpenAI credentials')
     expect(within(primary).queryByText(/Add the OpenAI credential/i)).not.toBeInTheDocument()
     expect(within(primary).getAllByLabelText('present').length).toBeGreaterThan(0)
+    expect(within(primary).getByRole('status')).toHaveTextContent(/Stored/i)
+    expect(
+      within(primary).queryByLabelText(/OpenAI API key/i, { selector: 'input' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('reveals a stored credential input only when replacement is requested', () => {
+    render(<Harness existingKeys={['openai-api-key']} />)
+    const primary = screen.getByLabelText('OpenAI credentials')
+
+    fireEvent.click(within(primary).getByRole('button', { name: 'Replace OpenAI API key' }))
+
+    expect(within(primary).getByLabelText(/OpenAI API key/i)).toBeInTheDocument()
+    expect(within(primary).getByPlaceholderText(/Enter a new openai api key/i)).toBeInTheDocument()
+    expect(within(primary).getByRole('button', { name: 'Keep stored' })).toBeInTheDocument()
   })
 
   it('starts fallbacks at ZERO and adds a same-provider fallback that reuses the primary key', () => {
@@ -172,6 +192,59 @@ describe('LlmProviderConfig (spec Topic 1b — domain projection + usable gate)'
     ).toHaveTextContent('OpenAI')
     expect(screen.getByLabelText('Model', { selector: '#llm-primary-model' })).toBeInTheDocument()
   })
+
+  // This picker chooses the CREDENTIAL PATH for an agent, so the API key and
+  // the subscription are peers and both appear. The /llm-models catalog is the
+  // surface that shows one row per family, and it collapses its own rows.
+  // Neither is a radio group: the credential path is a provider option, not a
+  // second control beside it.
+  it('offers the OpenAI API key and the OpenAI subscription as peer options', () => {
+    render(<Harness />)
+    fireEvent.click(screen.getByLabelText('Provider', { selector: '#llm-primary-provider' }))
+    expect(screen.getByRole('option', { name: /^OpenAI$/i })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /OpenAI Codex Subscription/i })).toBeInTheDocument()
+    expect(screen.queryByRole('radio', { name: /ChatGPT subscription/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('radio', { name: /API key/i })).not.toBeInTheDocument()
+  })
+})
+
+describe('LlmProviderConfig — Grok capability gate', () => {
+  it('hides Grok from the provider picker when the capability is off', () => {
+    render(<Harness />)
+    fireEvent.click(screen.getByLabelText('Provider', { selector: '#llm-primary-provider' }))
+    expect(screen.getByRole('option', { name: /^OpenAI$/ })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /xAI Grok Subscription/ })).not.toBeInTheDocument()
+  })
+
+  it('keeps a saved Grok primary visible as a (disabled) option when the capability is off', () => {
+    render(
+      <Harness
+        initialProvider="grok-subscription"
+        initialModel="grok-4.6"
+        withCredentials={false}
+      />
+    )
+    const trigger = screen.getByLabelText('Provider', { selector: '#llm-primary-provider' })
+    expect(trigger).toHaveTextContent('xAI Grok Subscription (disabled)')
+    fireEvent.click(trigger)
+    expect(
+      screen.getByRole('option', { name: 'xAI Grok Subscription (disabled)' })
+    ).toBeInTheDocument()
+  })
+
+  it('offers Grok without a (disabled) marker when the capability is on', () => {
+    render(
+      <Harness
+        initialProvider="grok-subscription"
+        initialModel="grok-4.6"
+        withCredentials={false}
+        grokEnabled
+      />
+    )
+    const trigger = screen.getByLabelText('Provider', { selector: '#llm-primary-provider' })
+    expect(trigger).toHaveTextContent('xAI Grok Subscription')
+    expect(trigger).not.toHaveTextContent('(disabled)')
+  })
 })
 
 describe('LlmProviderConfig (spec Topic 3a — per-host allowed-models subset)', () => {
@@ -207,7 +280,9 @@ describe('LlmProviderConfig (spec Topic 3a — per-host allowed-models subset)',
     // The saved model stays selectable but the operator is warned it won't be offered.
     expect(screen.getByText(/gpt-5\.4 isn.t in the models offered for OpenAI/i)).toBeInTheDocument()
     fireEvent.click(screen.getByLabelText('Model', { selector: '#llm-primary-model' }))
-    expect(screen.getByRole('option', { name: 'gpt-5.4' })).toHaveTextContent('out of allowlist')
+    expect(screen.getByRole('option', { name: 'gpt-5.4, out of allowlist' })).toHaveTextContent(
+      'out of allowlist'
+    )
   })
 
   it('shows an allowed-models control for a fallback provider on a different provider', () => {

@@ -36,20 +36,54 @@ import {
   writerDeploymentName,
   writerServiceName,
 } from './k8s/gfsFactory'
+import { hccLogger } from './logger'
 import type { GlobalFileSystemCRD, GlobalFileSystemStatus } from './types'
+import { type ResourceApplyResult, accumulateApplyResult } from './utils'
 
 /**
  * Minimal Kubernetes surface the reconciler needs. PVCs are create-if-absent
  * (their spec is immutable post-bind); everything else is create-or-replace.
  */
+/**
+ * Per-GFS apply outcomes for one reconcile. `objects` counts every apply op,
+ * including the synthetic `writer_hash_skip` and optional `scaleDeployment`
+ * calls. The reader apply is omitted when the writer never went Ready.
+ * `writes + skips === objects` holds, but `objects` is not comparable to the
+ * LlmHook per-resource count.
+ */
+export interface GfsResyncStats {
+  objects: number
+  writes: number
+  skips: number
+}
+
+function emptyGfsResyncStats(): GfsResyncStats {
+  return { objects: 0, writes: 0, skips: 0 }
+}
+
+function recordGfsApply(
+  stats: GfsResyncStats,
+  result: ResourceApplyResult | 'writer_hash_skip'
+): void {
+  if (result === 'writer_hash_skip') {
+    stats.objects += 1
+    stats.skips += 1
+    return
+  }
+  accumulateApplyResult(stats, result)
+}
+
 export interface GfsK8sApi {
-  applyPvc(pvc: k8s.V1PersistentVolumeClaim, namespace: string): Promise<void>
+  applyPvc(pvc: k8s.V1PersistentVolumeClaim, namespace: string): Promise<ResourceApplyResult>
   deploymentNeedsUpdate(dep: k8s.V1Deployment, namespace: string): Promise<boolean>
-  scaleDeployment(name: string, namespace: string, replicas: number): Promise<void>
-  applyDeployment(dep: k8s.V1Deployment, namespace: string): Promise<void>
-  applyPodDisruptionBudget(pdb: k8s.V1PodDisruptionBudget, namespace: string): Promise<void>
-  applyService(svc: k8s.V1Service, namespace: string): Promise<void>
-  applyNetworkPolicy(np: k8s.V1NetworkPolicy, namespace: string): Promise<void>
+  scaleDeployment(name: string, namespace: string, replicas: number): Promise<ResourceApplyResult>
+  applyDeployment(dep: k8s.V1Deployment, namespace: string): Promise<ResourceApplyResult>
+  applyPodDisruptionBudget(
+    pdb: k8s.V1PodDisruptionBudget,
+    namespace: string
+  ): Promise<ResourceApplyResult>
+  applyService(svc: k8s.V1Service, namespace: string): Promise<ResourceApplyResult>
+  applyNetworkPolicy(np: k8s.V1NetworkPolicy, namespace: string): Promise<ResourceApplyResult>
   /** True when the named Deployment reports at least one available replica. */
   isDeploymentAvailable(name: string, namespace: string): Promise<boolean>
   deleteDeployment(name: string, namespace: string): Promise<void>
@@ -95,29 +129,62 @@ export class GfsReconciler {
     } while (true)
   }
 
-  async reconcile(gfs: GlobalFileSystemCRD): Promise<void> {
+  private async writeStatus(
+    gfs: GlobalFileSystemCRD,
+    status: GlobalFileSystemStatus
+  ): Promise<void> {
+    // Compare against status observed on this exact LIST/watch object, not
+    // process memory keyed only by name. A local name cache could suppress the
+    // repair of a recreated object when its DELETE event was missed, or of
+    // status that another actor removed. Conversely, an identical observed
+    // status proves this is our own status-only MODIFIED event and closes the
+    // patch -> watch -> reconcile loop without another API write.
+    if (
+      gfs.status?.phase === status.phase &&
+      gfs.status?.pvcName === status.pvcName &&
+      gfs.status?.serviceName === status.serviceName &&
+      gfs.status?.serviceUrl === status.serviceUrl
+    ) {
+      return
+    }
+    await this.api.patchStatus(gfs.name, gfs.namespace, status)
+  }
+
+  async reconcile(gfs: GlobalFileSystemCRD): Promise<GfsResyncStats> {
+    const stats = emptyGfsResyncStats()
     const ns = this.config.gfsNamespace
     const writerDeployment = buildDeployment(gfs, this.config, 'writer')
     const readerDeployment = buildDeployment(gfs, this.config, 'reader')
     const writerName = writerDeploymentName(gfs)
     const readerName = readerDeploymentName(gfs)
 
-    await this.api.applyPvc(buildPvc(gfs, this.config), ns)
+    recordGfsApply(stats, await this.api.applyPvc(buildPvc(gfs, this.config), ns))
     const writerNeedsUpdate = await this.api.deploymentNeedsUpdate(writerDeployment, ns)
     if (writerNeedsUpdate) {
       // With standard-rwo, reader pods keep RO mounts on the writer's node.
       // During a writer template rollout, scale them down before applying the
       // writer so Kubernetes can attach the PVC to the writer's next node.
-      await this.api.scaleDeployment(readerName, ns, 0)
+      recordGfsApply(stats, await this.api.scaleDeployment(readerName, ns, 0))
     }
 
-    await this.api.applyPodDisruptionBudget(buildPodDisruptionBudget(gfs, this.config), ns)
-    await this.api.applyService(buildService(gfs, this.config), ns)
-    await this.api.applyService(buildWriterService(gfs, this.config), ns)
-    await this.api.applyNetworkPolicy(buildIngressNetworkPolicy(gfs, this.config), ns)
-    await this.api.applyNetworkPolicy(buildEgressNetworkPolicy(gfs, this.config), ns)
+    recordGfsApply(
+      stats,
+      await this.api.applyPodDisruptionBudget(buildPodDisruptionBudget(gfs, this.config), ns)
+    )
+    recordGfsApply(stats, await this.api.applyService(buildService(gfs, this.config), ns))
+    recordGfsApply(stats, await this.api.applyService(buildWriterService(gfs, this.config), ns))
+    recordGfsApply(
+      stats,
+      await this.api.applyNetworkPolicy(buildIngressNetworkPolicy(gfs, this.config), ns)
+    )
+    recordGfsApply(
+      stats,
+      await this.api.applyNetworkPolicy(buildEgressNetworkPolicy(gfs, this.config), ns)
+    )
     if (writerNeedsUpdate) {
-      await this.api.applyDeployment(writerDeployment, ns)
+      recordGfsApply(stats, await this.api.applyDeployment(writerDeployment, ns))
+    } else {
+      recordGfsApply(stats, 'writer_hash_skip')
     }
 
     let writerReady = writerNeedsUpdate
@@ -127,15 +194,15 @@ export class GfsReconciler {
       // A current writer template can still be unavailable after a node drain or
       // pod eviction. Readers may retain RO mounts on the old node; release them
       // so the single RWO writer can attach first, then restore readers below.
-      await this.api.scaleDeployment(readerName, ns, 0)
+      recordGfsApply(stats, await this.api.scaleDeployment(readerName, ns, 0))
       writerReady = await this.waitForWriterAvailable(gfs, ns)
     }
     if (writerReady) {
-      await this.api.applyDeployment(readerDeployment, ns)
+      recordGfsApply(stats, await this.api.applyDeployment(readerDeployment, ns))
     }
     const phase = writerReady ? 'Ready' : 'Initializing'
 
-    await this.api.patchStatus(gfs.name, gfs.namespace, {
+    await this.writeStatus(gfs, {
       phase,
       pvcName: pvcName(gfs),
       serviceName: serviceName(gfs),
@@ -147,6 +214,7 @@ export class GfsReconciler {
       await this.seedClient.seedRootDirectories(gfs)
       this.seeded.add(gfsKey(gfs))
     }
+    return stats
   }
 
   /**
@@ -156,17 +224,29 @@ export class GfsReconciler {
    * not a swallowed error: the failure is surfaced and the loop is idempotent.
    */
   async fullReconcile(gfses: GlobalFileSystemCRD[]): Promise<void> {
+    const started = Date.now()
+    const totals = emptyGfsResyncStats()
     for (const gfs of gfses) {
       try {
-        await this.reconcile(gfs)
+        const pass = await this.reconcile(gfs)
+        totals.objects += pass.objects
+        totals.writes += pass.writes
+        totals.skips += pass.skips
       } catch (err) {
-        console.error(
-          `[gfsReconciler] reconcile failed for "${gfsKey(gfs)}": ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        )
+        hccLogger.error('reconcile failed', {
+          scope: 'GFS',
+          gfs: gfsKey(gfs),
+          err,
+        })
       }
     }
+    hccLogger.info('Resync pass completed', {
+      scope: 'GFS',
+      objects: totals.objects,
+      writes: totals.writes,
+      skips: totals.skips,
+      passMs: Date.now() - started,
+    })
   }
 
   async reconcileDelete(gfs: GlobalFileSystemCRD): Promise<void> {

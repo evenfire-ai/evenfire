@@ -1,7 +1,25 @@
 import { describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { rootLogger } from '../src/observability/logger.js'
 import { createAdminSecretsRouter } from '../src/routes/admin/secrets.js'
+import { MockGateway } from './mockGateway.js'
+
+function writeSummary(body: unknown) {
+  const write = body as {
+    name: string
+    namespace?: string
+    data?: Record<string, string>
+    stringData?: Record<string, string>
+  }
+  return {
+    name: write.name,
+    namespace: write.namespace || 'default',
+    keys: [
+      ...new Set([...Object.keys(write.data ?? {}), ...Object.keys(write.stringData ?? {})]),
+    ].sort((a, b) => a.localeCompare(b)),
+  }
+}
 
 function createGateway() {
   return {
@@ -14,15 +32,16 @@ function createGateway() {
       { metadata: { name: 's3', namespace: 'ns1', labels: { 'clerum.io/host-secret': 'false' } } },
     ]),
     getSecret: vi.fn(async (_name: string, _namespace?: string): Promise<unknown> => {
-      throw new Error('not found')
+      throw Object.assign(new Error('not found'), { statusCode: 404 })
     }),
-    createSecret: vi.fn(async (body: unknown) => body),
-    updateSecret: vi.fn(async (body: unknown) => body),
+    createSecret: vi.fn(async (body: unknown) => writeSummary(body)),
+    updateSecret: vi.fn(async (body: unknown) => writeSummary(body)),
     deleteSecret: vi.fn(async (name: string, namespace?: string) => ({
       deleted: true,
       name,
       namespace: namespace || 'default',
     })),
+    listResource: vi.fn(async () => [] as unknown[]),
   }
 }
 
@@ -124,15 +143,29 @@ describe('routes/secrets', () => {
             : []
         ),
         getSecret: vi.fn(async (name: string) => {
-          if (!(name in labelledSecrets)) throw new Error('not found')
+          // Mirror the real apiserver: a missing Secret is a 404-shaped
+          // rejection. A bare Error here would only pass while the route
+          // collapsed EVERY read failure into "not found".
+          if (!(name in labelledSecrets)) {
+            throw Object.assign(new Error('not found'), { statusCode: 404 })
+          }
           const entry = labelledSecrets[name]
           return {
-            metadata: { name, namespace: 'sandbox-recipes', labels: entry.labels },
+            metadata: {
+              name,
+              namespace: 'sandbox-recipes',
+              uid: `uid-${name}`,
+              resourceVersion: '1',
+              labels: entry.labels,
+            },
             data: entry.data,
           }
         }),
-        createSecret: vi.fn(async (body: unknown) => body),
-        updateSecret: vi.fn(async (body: unknown) => body),
+        createSecret: vi.fn(async (body: unknown) => {
+          const summary = writeSummary(body)
+          return { ...summary, uid: `uid-${summary.name}`, resourceVersion: '1' }
+        }),
+        updateSecret: vi.fn(async (body: unknown) => writeSummary(body)),
         deleteSecret: vi.fn(async (name: string, namespace?: string) => ({
           deleted: true,
           name,
@@ -181,7 +214,7 @@ describe('routes/secrets', () => {
             ]
           : []
       })
-      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warnSpy = vi.spyOn(rootLogger, 'warn').mockImplementation(() => {})
       const app = express()
       app.use(express.json())
       app.use(createAdminSecretsRouter(gateway as never))
@@ -191,9 +224,12 @@ describe('routes/secrets', () => {
       expect(res.body.items).toHaveLength(1)
       expect(res.body.items[0]).toMatchObject({ name: 'r1', namespace: 'sandbox-recipes' })
       expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('"event":"recipe-secret-namespace-list-degraded"')
+        expect.objectContaining({
+          event: 'recipe-secret-namespace-list-degraded',
+          namespace: 'sandbox-ui',
+        }),
+        'Recipe Secret namespace listing degraded'
       )
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('"namespace":"sandbox-ui"'))
       warnSpy.mockRestore()
     })
 
@@ -362,6 +398,8 @@ describe('routes/secrets', () => {
             metadata: {
               name,
               namespace,
+              uid: `uid-${name}`,
+              resourceVersion: '1',
               labels: { 'clerum.io/recipe-secret': 'true', 'clerum.io/shared': 'true' },
             },
             data: {},
@@ -383,7 +421,8 @@ describe('routes/secrets', () => {
           name: 'ui-creds',
           namespace: 'sandbox-ui',
           labels: { 'clerum.io/recipe-secret': 'true', 'clerum.io/shared': 'true' },
-        })
+        }),
+        { uid: 'uid-ui-creds', resourceVersion: '1' }
       )
     })
 
@@ -449,8 +488,108 @@ describe('routes/secrets', () => {
       app.use(express.json())
       app.use(createAdminSecretsRouter(gateway as never))
 
-      await request(app).delete('/admin/recipe-secrets/r1').expect(200)
-      expect(gateway.deleteSecret).toHaveBeenCalledWith('r1', 'sandbox-recipes')
+      await request(app)
+        .delete('/admin/recipe-secrets/r1')
+        .send({ uid: 'uid-r1', resourceVersion: '1' })
+        .expect(200)
+      expect(gateway.deleteSecret).toHaveBeenCalledWith('r1', 'sandbox-recipes', {
+        uid: 'uid-r1',
+        resourceVersion: '1',
+      })
+    })
+
+    it('keeps recipe Secret DELETE identity-gated for clients without a body', async () => {
+      const gateway = createRecipeGateway()
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminSecretsRouter(gateway as never))
+
+      const res = await request(app).delete('/admin/recipe-secrets/r1').expect(428)
+
+      expect(res.body).toMatchObject({ error: 'secret_identity_precondition_required' })
+      expect(gateway.deleteSecret).not.toHaveBeenCalled()
+    })
+
+    // The request above is exactly what a browser tab still running a UI bundle
+    // from before this contract sends, and that bundle cannot map the code: its
+    // error formatter reads `message` first and otherwise renders the raw body.
+    // Without a message the operator is shown
+    // "428 Precondition Required - secret_identity_precondition_required" and is
+    // told nothing about the reload that fixes it. The remedy therefore has to
+    // travel in the response, not in the client that is too old to hold it.
+    it('tells a client too old to map the code how to recover from the 428', async () => {
+      const gateway = createRecipeGateway()
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminSecretsRouter(gateway as never))
+
+      const res = await request(app).delete('/admin/recipe-secrets/r1').expect(428)
+
+      expect(res.body.error).toBe('secret_identity_precondition_required')
+      expect(typeof res.body.message).toBe('string')
+      expect(res.body.message).toMatch(/reload the page/i)
+      // The remedy must not be the only thing this exit produced: the refusal is
+      // still fail-closed and the Secret is untouched.
+      expect(gateway.deleteSecret).not.toHaveBeenCalled()
+    })
+
+    // The 428 above only proves a body is REQUIRED; nothing proved the body is
+    // COMPARED. Replacing the comparison with `false` — deleting whatever the
+    // caller named, whoever replaced it in the meantime — left the whole suite
+    // green. The witness in each case is the live read: it proves the route
+    // reached the fence rather than bailing out earlier.
+    it.each([
+      { label: 'uid', body: { uid: 'uid-someone-elses', resourceVersion: '1' } },
+      { label: 'resourceVersion', body: { uid: 'uid-r1', resourceVersion: '2' } },
+    ])(
+      'refuses a recipe Secret DELETE whose $label no longer matches the live object',
+      async testCase => {
+        const gateway = createRecipeGateway()
+        const app = express()
+        app.use(express.json())
+        app.use(createAdminSecretsRouter(gateway as never))
+
+        const res = await request(app)
+          .delete('/admin/recipe-secrets/r1')
+          .send(testCase.body)
+          .expect(409)
+
+        expect(res.body).toMatchObject({
+          error: 'secret_identity_changed',
+          outcome: 'repair_required',
+        })
+        expect(gateway.getSecret).toHaveBeenCalled()
+        expect(gateway.deleteSecret).not.toHaveBeenCalled()
+      }
+    )
+
+    it('refuses a recipe Secret DELETE when the live object carries no identity', async () => {
+      const gateway = createRecipeGateway()
+      // A Secret that exists but whose identity the apiserver did not return:
+      // deleting it would be a name-addressed delete with no fence at all.
+      gateway.getSecret.mockResolvedValueOnce({
+        metadata: {
+          name: 'r1',
+          namespace: 'sandbox-recipes',
+          labels: { 'clerum.io/recipe-secret': 'true' },
+        },
+        data: {},
+      } as never)
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminSecretsRouter(gateway as never))
+
+      const res = await request(app)
+        .delete('/admin/recipe-secrets/r1')
+        .send({ uid: 'uid-r1', resourceVersion: '1' })
+        .expect(503)
+
+      expect(res.body).toMatchObject({
+        error: 'secret_identity_unavailable',
+        outcome: 'repair_required',
+      })
+      expect(gateway.getSecret).toHaveBeenCalled()
+      expect(gateway.deleteSecret).not.toHaveBeenCalled()
     })
 
     it('deletes a recipe secret from an allowed runtime namespace', async () => {
@@ -461,6 +600,8 @@ describe('routes/secrets', () => {
             metadata: {
               name,
               namespace,
+              uid: `uid-${name}`,
+              resourceVersion: '1',
               labels: { 'clerum.io/recipe-secret': 'true', 'clerum.io/shared': 'true' },
             },
             data: {},
@@ -474,8 +615,12 @@ describe('routes/secrets', () => {
 
       await request(app)
         .delete('/admin/recipe-secrets/ui-creds?targetNamespace=sandbox-ui')
+        .send({ uid: 'uid-ui-creds', resourceVersion: '1' })
         .expect(200)
-      expect(gateway.deleteSecret).toHaveBeenCalledWith('ui-creds', 'sandbox-ui')
+      expect(gateway.deleteSecret).toHaveBeenCalledWith('ui-creds', 'sandbox-ui', {
+        uid: 'uid-ui-creds',
+        resourceVersion: '1',
+      })
     })
 
     it('rejects recipe secret delete outside the workflow secret namespace allowlist', async () => {
@@ -551,6 +696,75 @@ describe('routes/secrets', () => {
 
       await request(app).delete('/admin/recipe-secrets/ghost').expect(404)
       expect(gateway.deleteSecret).not.toHaveBeenCalled()
+    })
+
+    // Only a 404 may become "Recipe secret not found". Any other read failure
+    // must propagate: the identity fence below cannot compare against a live
+    // object it never saw, and a 404 here would tell the caller the Secret is
+    // gone while it still exists on the cluster. The propagated error keeps
+    // its own status: a 4xx from the apiserver is forwarded as that 4xx (the
+    // Express default handler and `clerumErrorHandler` both read
+    // `.statusCode`), while a 5xx or status-less failure surfaces as 500.
+    it.each([
+      {
+        label: 'forbidden',
+        error: Object.assign(new Error('forbidden'), { statusCode: 403 }),
+        expectedStatus: 403,
+      },
+      {
+        label: 'apiserver outage',
+        error: Object.assign(new Error('boom'), { code: 500 }),
+        expectedStatus: 500,
+      },
+      {
+        label: 'status-less transport error',
+        error: new Error('socket hang up'),
+        expectedStatus: 500,
+      },
+    ])('DELETE fails loud when the live read fails with a $label', async testCase => {
+      const gateway = createRecipeGateway()
+      gateway.getSecret.mockRejectedValueOnce(testCase.error)
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminSecretsRouter(gateway as never))
+
+      const res = await request(app)
+        .delete('/admin/recipe-secrets/r1')
+        .send({ uid: 'uid-r1', resourceVersion: '1' })
+        .expect(testCase.expectedStatus)
+
+      expect(res.body).not.toMatchObject({ error: 'Recipe secret not found' })
+      // Liveness witness: the route reached the read and stopped there.
+      expect(gateway.getSecret).toHaveBeenCalledOnce()
+      expect(gateway.deleteSecret).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      {
+        label: 'forbidden',
+        error: Object.assign(new Error('forbidden'), { statusCode: 403 }),
+        expectedStatus: 403,
+      },
+      {
+        label: 'apiserver outage',
+        error: Object.assign(new Error('boom'), { code: 500 }),
+        expectedStatus: 500,
+      },
+    ])('PUT fails loud when the live read fails with a $label', async testCase => {
+      const gateway = createRecipeGateway()
+      gateway.getSecret.mockRejectedValueOnce(testCase.error)
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminSecretsRouter(gateway as never))
+
+      const res = await request(app)
+        .put('/admin/recipe-secrets')
+        .send({ name: 'r1', data: { API_KEY: 'rotated' } })
+        .expect(testCase.expectedStatus)
+
+      expect(res.body).not.toMatchObject({ error: 'Recipe secret not found' })
+      expect(gateway.getSecret).toHaveBeenCalledOnce()
+      expect(gateway.updateSecret).not.toHaveBeenCalled()
     })
   })
 
@@ -966,5 +1180,89 @@ describe('routes/secrets — PUT merge semantics', () => {
       .expect(200)
     const call = (gateway.updateSecret as any).mock.calls[0][0]
     expect(Object.keys(call.data)).toEqual(['b'])
+  })
+})
+
+describe('routes/secrets — fallback credential protection', () => {
+  const secretName = 'shared-llm'
+  const fallbackSlot = 'claude-api-key-fb1'
+  const b64 = (value: string): string => Buffer.from(value, 'utf8').toString('base64')
+
+  async function makeFallbackProtectedApp() {
+    const gateway = new MockGateway('mcp-host')
+    await gateway.createResource(
+      'hosts',
+      {
+        metadata: { name: 'agent-a' },
+        spec: {
+          secretRef: secretName,
+          model: { provider: 'openai', name: 'gpt-5.4-mini' },
+          llmPolicy: {
+            fallbacks: [
+              {
+                provider: 'claude',
+                model: 'claude-sonnet-4-6',
+                credentialSlot: fallbackSlot,
+              },
+            ],
+          },
+        },
+      },
+      'mcp-host'
+    )
+    gateway.seedSecret(secretName, 'mcp-host', {
+      labels: { 'clerum.io/host-secret': 'true' },
+      data: {
+        'openai-api-key': b64('openai-secret'),
+        [fallbackSlot]: b64('claude-secret'),
+      },
+    })
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminSecretsRouter(gateway as never))
+    return { app, gateway }
+  }
+
+  it('blocks merge removeKeys for a slot used by a producer-created Host fallback', async () => {
+    const { app, gateway } = await makeFallbackProtectedApp()
+    vi.spyOn(gateway, 'updateSecret')
+
+    const res = await request(app)
+      .put('/admin/secrets')
+      .send({ name: secretName, merge: true, removeKeys: [fallbackSlot] })
+      .expect(409)
+
+    expect(res.body.error).toContain(fallbackSlot)
+    expect(res.body.error).toContain('active fallback')
+    expect(res.body.error).toContain('agent-a')
+    expect(gateway.updateSecret).not.toHaveBeenCalled()
+  })
+
+  it('blocks full replacement when it omits a slot used by a producer-created Host fallback', async () => {
+    const { app, gateway } = await makeFallbackProtectedApp()
+    vi.spyOn(gateway, 'updateSecret')
+
+    const res = await request(app)
+      .put('/admin/secrets')
+      .send({ name: secretName, stringData: { 'openai-api-key': 'replacement' } })
+      .expect(409)
+
+    expect(res.body.error).toContain(fallbackSlot)
+    expect(res.body.error).toContain('active fallback')
+    expect(res.body.error).toContain('agent-a')
+    expect(gateway.updateSecret).not.toHaveBeenCalled()
+  })
+
+  it('blocks deleting a Secret referenced by a producer-created Host fallback', async () => {
+    const { app, gateway } = await makeFallbackProtectedApp()
+    vi.spyOn(gateway, 'deleteSecret')
+
+    const res = await request(app).delete(`/admin/secrets/${secretName}`).expect(409)
+
+    expect(res.body.error).toContain(fallbackSlot)
+    expect(res.body.error).toContain('active fallback')
+    expect(res.body.error).toContain('agent-a')
+    expect(gateway.deleteSecret).not.toHaveBeenCalled()
   })
 })

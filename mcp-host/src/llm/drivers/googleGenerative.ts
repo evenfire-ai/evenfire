@@ -16,6 +16,7 @@
  * (not even as a type) — the runtime client is injected — so the CommonJS lazy
  * require in `buildGoogleGenerativeDriver` is the only load site.
  */
+import { randomBytes } from 'node:crypto'
 import { LlmErrorCode } from '../../core/errors'
 import {
   CompletionResponse,
@@ -24,9 +25,12 @@ import {
   ToolCompletionResponse,
   ToolDefinition,
 } from '../../core/types'
+import { logger } from '../../logger'
 import type { ProviderCredentials } from '../../types'
 import { classifyUnknown } from '../errorClassification'
+import { type ProviderEnvLookup, processEnvLookup } from '../providerEnv'
 import type { LlmProvider } from '../registryCore'
+import { type ToolNameEnvelopeKey, fromWireResponse, toWireRequest } from '../toolWireNames'
 import type { ClassifiedError, SingleTurnProvider } from '../types'
 
 // ─── SDK-agnostic wire shapes ────────────────────────────────────────────────
@@ -75,7 +79,7 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
   constructor(client: GeminiGenerateClient, defaultModel: string) {
     this.client = client
     this.defaultModel = defaultModel
-    console.log(`[Vertex] Initialized with model: ${defaultModel}`)
+    logger.info({ model: defaultModel }, 'Vertex transport initialized')
   }
 
   getProviderType(): LlmProvider {
@@ -84,6 +88,10 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
 
   classifyError(err: unknown): ClassifiedError {
     return classifyGoogleError(err)
+  }
+
+  protected toolNameEnvelope(): ToolNameEnvelopeKey {
+    return 'W_v'
   }
 
   // ─── Single-Turn Methods ────────────────────────────────────────────────
@@ -124,8 +132,11 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
       signal?: AbortSignal
     }
   ): Promise<ToolCompletionResponse> {
-    const { systemInstruction, contents } = this.toGeminiContents(messages)
-    const functionDeclarations = tools.map(t => ({
+    // The history is projected before `toGeminiContents`, so a
+    // `functionResponse` takes the wire name of the `functionCall` it answers.
+    const wire = toWireRequest(messages, tools, this.toolNameEnvelope())
+    const { systemInstruction, contents } = this.toGeminiContents(wire.messages)
+    const functionDeclarations = wire.tools.map(t => ({
       name: t.name,
       description: t.description,
       parameters: t.parameters,
@@ -147,26 +158,30 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
     const parts = response.candidates?.[0]?.content?.parts ?? []
     const textContent = parts.map(p => p.text ?? '').join('') || null
 
-    // Gemini function calls carry no opaque id (it matches responses by name);
-    // synthesize a stable per-response id so the normalized ToolCall shape and
-    // the downstream tool loop keep working. On the next turn the round-trip
-    // recovers the function name from the assistant message we emit (or the
-    // tool message's own `name`), so the synthetic id never has to survive.
-    let callIndex = 0
+    // Gemini function calls carry no opaque id (it matches responses by name),
+    // so the driver mints one for the normalized ToolCall shape. Downstream
+    // the id keys spillover blobs and governed tool events, so it must be
+    // unique across responses, not only within one: `call_` plus 24 random
+    // hex characters, 29 in all, using only `[A-Za-z0-9_-]` (the spillover
+    // key rule). Gemini itself never sees the id; a failover hands it
+    // unchanged to the fallback provider.
     const toolCalls = parts
       .filter(p => p.functionCall)
       .map(p => ({
-        id: `call_${callIndex++}`,
+        id: `call_${randomBytes(12).toString('hex')}`,
         name: p.functionCall!.name,
         arguments: (p.functionCall!.args ?? {}) as Record<string, unknown>,
       }))
 
-    return {
-      content: textContent,
-      tool_calls: toolCalls.length > 0 ? toolCalls : null,
-      usage: mapUsage(response),
-      finish_reason: mapFinishReason(response.candidates?.[0]?.finishReason, parts),
-    }
+    return fromWireResponse(
+      {
+        content: textContent,
+        tool_calls: toolCalls.length > 0 ? toolCalls : null,
+        usage: mapUsage(response),
+        finish_reason: mapFinishReason(response.candidates?.[0]?.finishReason, parts),
+      },
+      wire.names
+    )
   }
 
   // ─── Message translation ─────────────────────────────────────────────────
@@ -174,20 +189,16 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
   /**
    * Convert the normalized ChatMessage[] into Gemini `contents` + a joined
    * `systemInstruction`. Tool results are matched back to their function name
-   * via the id→name map built from the assistant tool_calls in the SAME
-   * history (Gemini keys function responses by name, not by id).
+   * via the id→name map of the PRECEDING assistant turn (Gemini keys function
+   * responses by name, not by id). The map is per turn because histories
+   * stored before the driver minted random ids number the calls of every
+   * response from `call_0`.
    */
   private toGeminiContents(messages: CoreChatMessage[]): {
     systemInstruction: string
     contents: GeminiContent[]
   } {
-    const idToName = new Map<string, string>()
-    for (const m of messages) {
-      if (m.role === 'assistant' && m.tool_calls) {
-        for (const tc of m.tool_calls) idToName.set(tc.id, tc.name)
-      }
-    }
-
+    let turnIdToName = new Map<string, string>()
     const systemParts: string[] = []
     const contents: GeminiContent[] = []
 
@@ -199,14 +210,20 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
       if (m.role === 'assistant') {
         const parts: GeminiPart[] = []
         if (m.content) parts.push({ text: m.content })
+        turnIdToName = new Map()
         for (const tc of m.tool_calls ?? []) {
+          turnIdToName.set(tc.id, tc.name)
           parts.push({ functionCall: { name: tc.name, args: tc.arguments } })
         }
         contents.push({ role: 'model', parts: parts.length > 0 ? parts : [{ text: '' }] })
         continue
       }
       if (m.role === 'tool') {
-        const name = m.name ?? (m.tool_call_id ? idToName.get(m.tool_call_id) : undefined) ?? 'tool'
+        // The functionCall's own name wins: a call routed through
+        // `clerum__tool_call` produces a result named after the REAL tool, but
+        // Gemini pairs the response with the `clerum__tool_call` functionCall.
+        const name =
+          (m.tool_call_id ? turnIdToName.get(m.tool_call_id) : undefined) ?? m.name ?? 'tool'
         contents.push({
           role: 'user',
           parts: [{ functionResponse: { name, response: { result: m.content } } }],
@@ -296,30 +313,51 @@ export function classifyGoogleError(err: unknown): ClassifiedError {
     (typeof e.code === 'string' && e.code) ||
     e.error?.status ||
     undefined
+  // Additive diagnostics threaded to TaskError (spec 02, Pieza A): the numeric
+  // HTTP status and the provider-native code (the gRPC status string, e.g.
+  // NOT_FOUND / PERMISSION_DENIED, when GCP surfaced one).
+  const diag: Pick<ClassifiedError, 'httpStatus' | 'providerCode'> = {
+    httpStatus,
+    providerCode: statusString || undefined,
+  }
 
   if (httpStatus !== undefined) {
-    if (httpStatus === 429) return { code: LlmErrorCode.RateLimited, retryable: true, message }
+    if (httpStatus === 429)
+      return { code: LlmErrorCode.RateLimited, retryable: true, message, ...diag }
     if (httpStatus === 401 || httpStatus === 403)
-      return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message }
+      return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message, ...diag }
+    // Retired or inaccessible model — non-retryable, NOT a failover trigger
+    // (spec 02 §3.1). Same gap the shared classifier closes for the other arms.
+    if (httpStatus === 404)
+      return { code: LlmErrorCode.ModelNotAvailable, retryable: false, message, ...diag }
     if (httpStatus >= 500 && httpStatus < 600)
-      return { code: LlmErrorCode.ModelOverloaded, retryable: true, message }
-    if (httpStatus === 400) return { code: LlmErrorCode.ApiCallFailed, retryable: false, message }
+      return { code: LlmErrorCode.ModelOverloaded, retryable: true, message, ...diag }
+    // #1433: an HTTP 400 on the call. Either Vertex refused the request, or
+    // Google's token endpoint refused the service-account credential
+    // (`invalid_grant`) and no request reached Vertex (#1437). Both are
+    // reported as a rejected request, not retryable. Same label as the other
+    // providers' HTTP 400.
+    if (httpStatus === 400)
+      return { code: LlmErrorCode.UpstreamRejected, retryable: false, message, ...diag }
   }
 
   switch (statusString) {
     case 'RESOURCE_EXHAUSTED':
-      return { code: LlmErrorCode.RateLimited, retryable: true, message }
+      return { code: LlmErrorCode.RateLimited, retryable: true, message, ...diag }
     case 'PERMISSION_DENIED':
     case 'UNAUTHENTICATED':
-      return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message }
+      return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message, ...diag }
     case 'UNAVAILABLE':
     case 'INTERNAL':
     case 'DEADLINE_EXCEEDED':
-      return { code: LlmErrorCode.ModelOverloaded, retryable: true, message }
+      return { code: LlmErrorCode.ModelOverloaded, retryable: true, message, ...diag }
+    case 'NOT_FOUND':
+      // gRPC equivalent of a 404 — retired/inaccessible model.
+      return { code: LlmErrorCode.ModelNotAvailable, retryable: false, message, ...diag }
+    // gRPC equivalents of the HTTP 400 above (#1433).
     case 'INVALID_ARGUMENT':
     case 'FAILED_PRECONDITION':
-    case 'NOT_FOUND':
-      return { code: LlmErrorCode.ApiCallFailed, retryable: false, message }
+      return { code: LlmErrorCode.UpstreamRejected, retryable: false, message, ...diag }
   }
 
   return classifyUnknown(err)
@@ -345,7 +383,9 @@ export interface VertexClientOptions {
 }
 
 /**
- * Pure: derive the Vertex client options from the credential bag + pod env,
+ * Pure: derive the Vertex client options from the credential bag + the
+ * non-secret provider env (`env`: per-Host `host-<ref>-env` via ConfigStore in a
+ * Host pod, `process.env` by default),
  * constructing the auth credentials IN MEMORY from the service-account JSON —
  * never via a `GOOGLE_APPLICATION_CREDENTIALS` file. `VERTEX_PROJECT_ID`
  * (falling back to the JSON's `project_id`) is required; `VERTEX_LOCATION`
@@ -354,7 +394,10 @@ export interface VertexClientOptions {
  * {@link buildGoogleGenerativeDriver} so all the wiring is testable without the
  * SDK.
  */
-export function buildVertexClientOptions(credentials: ProviderCredentials): VertexClientOptions {
+export function buildVertexClientOptions(
+  credentials: ProviderCredentials,
+  env: ProviderEnvLookup = processEnvLookup
+): VertexClientOptions {
   const rawJson = credentials['vertex-service-account-json']
   if (!rawJson) throw new Error('vertex: missing service-account JSON credential')
 
@@ -369,9 +412,9 @@ export function buildVertexClientOptions(credentials: ProviderCredentials): Vert
     throw new Error('vertex: service-account JSON missing client_email/private_key')
   }
 
-  const projectId = process.env.VERTEX_PROJECT_ID || sa.project_id
+  const projectId = env('VERTEX_PROJECT_ID')?.trim() || sa.project_id
   if (!projectId) throw new Error('vertex: VERTEX_PROJECT_ID is required')
-  const location = process.env.VERTEX_LOCATION || 'us-central1'
+  const location = env('VERTEX_LOCATION')?.trim() || 'us-central1'
 
   return {
     vertexai: true,
@@ -393,9 +436,10 @@ export function buildVertexClientOptions(credentials: ProviderCredentials): Vert
  */
 export function buildGoogleGenerativeDriver(
   credentials: ProviderCredentials,
-  model: string
+  model: string,
+  env: ProviderEnvLookup = processEnvLookup
 ): SingleTurnProvider {
-  const options = buildVertexClientOptions(credentials)
+  const options = buildVertexClientOptions(credentials, env)
 
   // Lazy CommonJS require — only reached for a Vertex Host.
 

@@ -10,6 +10,8 @@ const sdkState = vi.hoisted(() => ({
   callToolQueue: [] as Array<() => unknown>,
   listToolsCalls: [] as unknown[][],
   listToolsQueue: [] as Array<() => unknown>,
+  requestCalls: [] as unknown[][],
+  requestQueue: [] as Array<() => unknown>,
   transportCloseCalls: [] as unknown[][],
   transportCloseQueue: [] as Array<() => unknown>,
 }))
@@ -31,6 +33,13 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
     async listTools(...args: unknown[]) {
       sdkState.listToolsCalls.push(args)
       const next = sdkState.listToolsQueue.shift()
+      if (next) return next()
+      return { tools: [] }
+    }
+
+    async request(...args: unknown[]) {
+      sdkState.requestCalls.push(args)
+      const next = sdkState.requestQueue.shift()
       if (next) return next()
       return { tools: [] }
     }
@@ -67,7 +76,6 @@ vi.mock('@modelcontextprotocol/sdk/client/sse.js', () => ({
 function client(): McpClient {
   return new McpClient({
     name: 'svc',
-    contextRef: 'ctx',
     transport: { type: 'streamableHttp', url: 'http://svc/mcp' },
     enabled: true,
     status: { deployed: true, ready: true },
@@ -103,6 +111,8 @@ describe('McpClient SDK request timeouts', () => {
     sdkState.callToolQueue.length = 0
     sdkState.listToolsCalls.length = 0
     sdkState.listToolsQueue.length = 0
+    sdkState.requestCalls.length = 0
+    sdkState.requestQueue.length = 0
     sdkState.transportCloseCalls.length = 0
     sdkState.transportCloseQueue.length = 0
   })
@@ -121,7 +131,7 @@ describe('McpClient SDK request timeouts', () => {
     expect(sdkState.callToolCalls[0]).toEqual([
       { name: 'read', arguments: { id: 1 } },
       undefined,
-      expect.objectContaining({ timeout: 3_600_000 }),
+      expect.objectContaining({ timeout: 1_500_000 }),
     ])
   })
 
@@ -144,7 +154,7 @@ describe('McpClient SDK request timeouts', () => {
     expect(sdkState.callToolCalls).toHaveLength(2)
     expect(sdkState.callToolCalls[0][2]).toEqual(expect.objectContaining({ timeout: 30_000 }))
     expect(sdkState.callToolCalls[1][2]).toEqual(expect.objectContaining({ timeout: 29_000 }))
-    expect(sdkState.listToolsCalls[1][1]).toEqual(expect.objectContaining({ timeout: 3_600_000 }))
+    expect(sdkState.listToolsCalls[1][1]).toEqual(expect.objectContaining({ timeout: 1_500_000 }))
   })
 
   it('lets a slower peer adopt the completed recovery of their shared session', async () => {
@@ -385,16 +395,19 @@ describe('McpClient SDK request timeouts', () => {
     expect(c.isConnected).toBe(true)
   })
 
-  it('fails closed for invalid timeout env before SDK tool discovery', async () => {
-    vi.stubEnv('CLERUM_MCP_TOOL_TIMEOUT_MS', '0')
-    const c = client()
+  it.each(['', ' ', '0', '-1', '2147483648'])(
+    'fails closed for invalid timeout env %j before SDK tool discovery',
+    async value => {
+      vi.stubEnv('CLERUM_MCP_TOOL_TIMEOUT_MS', value)
+      const c = client()
 
-    await expect(c.connect()).rejects.toThrow(
-      'CLERUM_MCP_TOOL_TIMEOUT_MS must be a positive safe integer'
-    )
-    expect(sdkState.listToolsCalls).toHaveLength(0)
-    expect(sdkState.callToolCalls).toHaveLength(0)
-  })
+      await expect(c.connect()).rejects.toThrow(
+        'CLERUM_MCP_TOOL_TIMEOUT_MS must be a positive safe integer'
+      )
+      expect(sdkState.listToolsCalls).toHaveLength(0)
+      expect(sdkState.callToolCalls).toHaveLength(0)
+    }
+  )
 
   it('allows a lower caller budget to override env max/per-call contradiction', async () => {
     vi.stubEnv('CLERUM_MCP_TOOL_TIMEOUT_MS', '3600000')
@@ -413,7 +426,7 @@ describe('McpClient SDK request timeouts', () => {
     expect(requestOptions.maxTotalTimeout).toBe(requestOptions.timeout)
   })
 
-  it('passes explicit timeout options to SDK listTools calls', async () => {
+  it('uses a raw validated SDK request for status probes without calling listTools', async () => {
     const controller = new AbortController()
     const c = client()
 
@@ -428,14 +441,16 @@ describe('McpClient SDK request timeouts', () => {
         signal: controller.signal,
       }),
     ])
-    expect(sdkState.listToolsCalls[1]).toEqual([
-      undefined,
+    expect(sdkState.requestCalls[0]).toEqual([
+      { method: 'tools/list', params: undefined },
+      expect.anything(),
       expect.objectContaining({
         timeout: 3_000,
         maxTotalTimeout: 3_000,
         signal: controller.signal,
       }),
     ])
+    expect(sdkState.listToolsCalls).toHaveLength(1)
   })
 
   it('fails connect when SDK tool discovery fails', async () => {
@@ -704,10 +719,12 @@ describe('McpClient SDK request timeouts', () => {
     const staleProbe = deferred<{
       tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
     }>()
-    sdkState.listToolsQueue.push(() => staleProbe.promise)
+    // probeTools() issues a validated raw `request(tools/list)` (not listTools),
+    // so drive the in-flight probe through the request queue.
+    sdkState.requestQueue.push(() => staleProbe.promise)
 
     const probing = c.probeTools()
-    await vi.waitFor(() => expect(sdkState.listToolsCalls).toHaveLength(2))
+    await vi.waitFor(() => expect(sdkState.requestCalls).toHaveLength(1))
     const closing = retirePermanently(c)
     staleProbe.resolve({
       tools: [{ name: 'stale-tool', description: 'stale', inputSchema: {} }],

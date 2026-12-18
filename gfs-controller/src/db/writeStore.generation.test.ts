@@ -30,6 +30,7 @@ function row(over: Record<string, unknown> = {}): Record<string, unknown> {
     blob_key: null,
     content_sha256: null,
     deleted_at: null,
+    updated_at: new Date("2026-01-01T00:00:00.000Z"),
     ...over,
   };
 }
@@ -333,6 +334,9 @@ describe("PgTransactor", () => {
           if (text === "COMMIT") throw new Error("connection lost after commit send");
           return { rows: [] };
         },
+        // The checkout error-event surface; this fake never emits.
+        on: () => undefined,
+        removeListener: () => undefined,
         release: () => undefined,
       };
     }

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { config } from '../config.js'
+import { apiErrorHandler } from '../errorHandler.js'
 import { createRpcRouter } from '../routes/rpc.js'
 
 // ── Hoisted mocks ───────────────────────────────────────────────────
@@ -76,12 +77,7 @@ function makeApp() {
   const app = express()
   app.use(express.json())
   app.use(createRpcRouter())
-  // Generic error handler to avoid unhandled rejections in tests
-  app.use(
-    (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Internal error' })
-    }
-  )
+  app.use(apiErrorHandler)
   return app
 }
 
@@ -104,6 +100,8 @@ function mockFetchResponse(
 // ── Setup / Teardown ────────────────────────────────────────────────
 const originalFetch = globalThis.fetch
 const originalArtifactDownloadMaxBytes = config.artifactDownloadMaxBytes
+const originalArtifactDownloadTimeoutMs = config.artifactDownloadTimeoutMs
+const originalUpstreamTimeoutMs = config.upstreamTimeoutMs
 
 beforeEach(() => {
   authTokenMock.verifyRpcToken.mockReset()
@@ -123,12 +121,44 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.fetch = originalFetch
   config.artifactDownloadMaxBytes = originalArtifactDownloadMaxBytes
+  config.artifactDownloadTimeoutMs = originalArtifactDownloadTimeoutMs
+  config.upstreamTimeoutMs = originalUpstreamTimeoutMs
 })
 
 // =====================================================================
 // Approval Routes
 // =====================================================================
 describe('POST /rpc/hosts/:hostRef/approvals/approve', () => {
+  // R2-M3: approve mutates state on the host. A client-side abort of the first
+  // attempt would answer 504 for an approval the host may already have applied.
+  // Real-socket coverage (slow upstream, hung retry) lives in
+  // route-upstream-deadlines.real-http.test.ts.
+  it('sends the first approval attempt without a client-side deadline', async () => {
+    config.upstreamTimeoutMs = 20
+    // The first attempt carries only the client-disconnect signal (R3-L6): it
+    // must outlive several upstream timeouts without being aborted.
+    let firstSignal: AbortSignal | undefined
+    let abortedWhenAnswered: boolean | undefined
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+      firstSignal = init.signal as AbortSignal
+      await new Promise(resolve => setTimeout(resolve, config.upstreamTimeoutMs * 3))
+      abortedWhenAnswered = firstSignal.aborted
+      return mockFetchResponse(200, JSON.stringify({ ok: true }))
+    })
+    globalThis.fetch = fetchMock
+
+    await request(makeApp())
+      .post('/rpc/hosts/chatllm/approvals/approve')
+      .set('authorization', 'Bearer token')
+      .send({ toolCallId: 'tc-no-deadline' })
+      .expect(200)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(firstSignal).toBeInstanceOf(AbortSignal)
+    expect(abortedWhenAnswered).toBe(false)
+    expect(controlApiMock.requestHostWakeFromControlApi).not.toHaveBeenCalled()
+  })
+
   it('translates toolCallId to requestId in upstream body', async () => {
     let capturedBody: string | undefined
     globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
@@ -222,7 +252,10 @@ describe('POST /rpc/hosts/:hostRef/approvals/approve', () => {
   })
 
   it('returns 403 when host is not accessible', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
 
     const app = makeApp()
     await request(app)
@@ -263,6 +296,29 @@ describe('POST /rpc/hosts/:hostRef/approvals/approve', () => {
     const parsed = JSON.parse(capturedBody!)
     expect(parsed.requestId).toBe('req-99')
   })
+
+  // mcp-host compares the exact key set of a V2 task.manage target, which always
+  // binds taskId: the upstream body must carry the caller's taskId.
+  it('forwards taskId in the exact upstream body', async () => {
+    let capturedBody: string | undefined
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+      capturedBody = init.body as string
+      return mockFetchResponse(200, JSON.stringify({ ok: true }))
+    })
+
+    await request(makeApp())
+      .post('/rpc/hosts/chatllm/approvals/approve')
+      .set('authorization', 'Bearer token')
+      .send({ taskId: 'task-1', toolCallId: 'tc-1' })
+      .expect(200)
+
+    expect(JSON.parse(capturedBody!)).toEqual({
+      userId: VALID_CLAIMS.sub,
+      taskId: 'task-1',
+      requestId: 'tc-1',
+      alwaysApprove: false,
+    })
+  })
 })
 
 describe('POST /rpc/hosts/:hostRef/approvals/deny', () => {
@@ -283,6 +339,27 @@ describe('POST /rpc/hosts/:hostRef/approvals/deny', () => {
     const parsed = JSON.parse(capturedBody!)
     expect(parsed.requestId).toBe('tc-deny-7')
     expect(parsed).not.toHaveProperty('toolCallId')
+  })
+
+  // Same exact-key-set contract as approve, without alwaysApprove.
+  it('forwards taskId in the exact upstream body', async () => {
+    let capturedBody: string | undefined
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+      capturedBody = init.body as string
+      return mockFetchResponse(200, JSON.stringify({ ok: true }))
+    })
+
+    await request(makeApp())
+      .post('/rpc/hosts/chatllm/approvals/deny')
+      .set('authorization', 'Bearer token')
+      .send({ taskId: 'task-1', toolCallId: 'tc-1' })
+      .expect(200)
+
+    expect(JSON.parse(capturedBody!)).toEqual({
+      userId: VALID_CLAIMS.sub,
+      taskId: 'task-1',
+      requestId: 'tc-1',
+    })
   })
 
   it('sets userId to auth.sub', async () => {
@@ -341,7 +418,10 @@ describe('POST /rpc/hosts/:hostRef/approvals/deny', () => {
   })
 
   it('returns 403 when host is not accessible', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
 
     const app = makeApp()
     await request(app)
@@ -370,6 +450,59 @@ describe('POST /rpc/hosts/:hostRef/approvals/deny', () => {
 // Artifact Routes
 // =====================================================================
 describe('GET /rpc/hosts/:hostRef/artifacts', () => {
+  it('forwards more than 30 mixed artifact reads', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse(200, '[]'))
+    const app = makeApp()
+
+    for (let requestNumber = 0; requestNumber < 35; requestNumber += 1) {
+      const path =
+        requestNumber % 2 === 0
+          ? '/rpc/hosts/chatllm/artifacts'
+          : `/rpc/hosts/chatllm/artifacts/report-${requestNumber}.txt/download`
+      await request(app).get(path).set('authorization', 'Bearer token').expect(200)
+    }
+
+    await request(app)
+      .get('/rpc/hosts/chatllm/artifacts/final.txt/download')
+      .set('authorization', 'Bearer token')
+      .expect(200)
+
+    expect(serviceMock.resolveHostConnectionForUser).toHaveBeenCalledTimes(36)
+    expect(globalThis.fetch).toHaveBeenCalledTimes(36)
+  })
+
+  it('preserves access for different users, Hosts, and filenames', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(mockFetchResponse(200, '[]'))
+    authTokenMock.verifyRpcToken.mockImplementation(token =>
+      token === 'other-user-token' ? { ...VALID_CLAIMS, sub: 'other-user' } : { ...VALID_CLAIMS }
+    )
+    serviceMock.resolveHostConnectionForUser.mockImplementation(
+      async (_userId: string, hostRef: string) => ({ ...HOST_CONNECTION, name: hostRef })
+    )
+    const app = makeApp()
+
+    for (let requestNumber = 0; requestNumber < 30; requestNumber += 1) {
+      await request(app)
+        .get(`/rpc/hosts/chatllm/artifacts/variant-${requestNumber}.txt/download`)
+        .set('authorization', 'Bearer token')
+        .expect(200)
+    }
+
+    await request(app)
+      .get('/rpc/hosts/chatllm/artifacts/different-filename.txt/download')
+      .set('authorization', 'Bearer token')
+      .expect(200)
+
+    await request(app)
+      .get('/rpc/hosts/otherhost/artifacts')
+      .set('authorization', 'Bearer token')
+      .expect(200)
+    await request(app)
+      .get('/rpc/hosts/chatllm/artifacts')
+      .set('authorization', 'Bearer other-user-token')
+      .expect(200)
+  })
+
   it('forwards to mcp-host /v1/runtime/artifacts and returns JSON', async () => {
     const artifacts = [
       { filename: 'report.pdf', size: 12345, createdAt: '2026-03-27T10:00:00Z' },
@@ -419,13 +552,31 @@ describe('GET /rpc/hosts/:hostRef/artifacts', () => {
   })
 
   it('returns 403 when host is not accessible', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
 
     const app = makeApp()
     await request(app)
       .get('/rpc/hosts/chatllm/artifacts')
       .set('authorization', 'Bearer token')
       .expect(403)
+  })
+
+  it('does not forward an artifact read when Host resolution fails', async () => {
+    globalThis.fetch = vi.fn()
+    serviceMock.resolveHostConnectionForUser.mockRejectedValue(
+      new Error('Host resolution unavailable')
+    )
+    const app = makeApp()
+
+    await request(app)
+      .get('/rpc/hosts/chatllm/artifacts')
+      .set('authorization', 'Bearer token')
+      .expect(500)
+
+    expect(globalThis.fetch).not.toHaveBeenCalled()
   })
 
   it('rejects invalid hostRef before resolving host access', async () => {
@@ -490,7 +641,8 @@ describe('POST /rpc/hosts/:hostRef/tasks/:taskId/cancel', () => {
     expect(serviceMock.forwardCancelToHost).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'chatllm' }),
       'abc',
-      VALID_CLAIMS.sub
+      VALID_CLAIMS.sub,
+      expect.anything()
     )
   })
 
@@ -547,13 +699,21 @@ describe('POST /rpc/hosts/:hostRef/tasks/:taskId/cancel', () => {
       ...VALID_CLAIMS,
       scopes: ['host:message:invoke'],
     })
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
 
     const app = makeApp()
     await request(app)
       .post('/rpc/hosts/chatllm/tasks/abc/cancel')
       .set('authorization', 'Bearer token')
       .expect(404)
+    // P-1 parity (merge-plan Addendum M-1): both task routes answer dev's 404
+    // on a Host denial instead of the coded 403, so the live witness is that
+    // resolution ran and no upstream call happened.
+    expect(serviceMock.resolveHostConnectionForUser).toHaveBeenCalledOnce()
+    expect(serviceMock.forwardCancelToHost).not.toHaveBeenCalled()
   })
 
   it('returns 502 when upstream fetch rejects and the host is not stateless', async () => {
@@ -614,6 +774,34 @@ describe('POST /rpc/hosts/:hostRef/tasks/:taskId/cancel', () => {
 })
 
 describe('GET /rpc/hosts/:hostRef/artifacts/:filename/download', () => {
+  it('allows the bounded body transfer to outlast the upstream header timeout', async () => {
+    config.upstreamTimeoutMs = 5
+    config.artifactDownloadTimeoutMs = 1_000
+    let signal: AbortSignal | undefined
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      signal = init.signal as AbortSignal
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/octet-stream' }),
+        arrayBuffer: async () => {
+          await new Promise(resolve => setTimeout(resolve, 25))
+          expect(signal?.aborted).toBe(false)
+          return new TextEncoder().encode('slow-artifact').buffer as ArrayBuffer
+        },
+      } as unknown as Response)
+    })
+
+    const app = makeApp()
+    const response = await request(app)
+      .get('/rpc/hosts/chatllm/artifacts/slow.bin/download')
+      .set('authorization', 'Bearer token')
+      .expect(200)
+
+    expect(Buffer.from(response.body).toString()).toBe('slow-artifact')
+    expect(signal?.aborted).toBe(false)
+  })
+
   it("rejects filename containing '..'", async () => {
     // Express normalizes "../" in paths, so use URL-encoded dots to test
     // the validation logic when the param actually contains ".."
@@ -833,7 +1021,10 @@ describe('GET /rpc/hosts/:hostRef/artifacts/:filename/download', () => {
   })
 
   it('returns 403 when host is not accessible', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
 
     const app = makeApp()
     await request(app)

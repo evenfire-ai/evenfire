@@ -2,18 +2,31 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { GfsGrantList } from '../GfsGrantList'
-import type { GfsGrantListItem, GfsShareListItem } from '../delegation.types'
+import type {
+  GfsGrantListItem,
+  GfsInheritedAccessItem,
+  GfsShareListItem,
+} from '../delegation.types'
+import { mergeInheritedAccessItem } from '../inheritedAccessMerge'
 
 /**
  * "Who has access" list (Manage modal). Rows resolve host subjects to agent
- * names, user/team subjects through the visible team directory, and fall back
- * to the raw id (a row is never hidden). A manage_acl_required list failure is
- * an expected state and renders as a quiet informational banner, not an error.
+ * names, user/team subjects through the visible team directory. A user/team
+ * outside the directory has no name this surface can act on, so its row is
+ * filtered and one muted line explains what isn't listed and why; a fully
+ * filtered list says so instead of claiming to be empty. Unresolved host ids
+ * keep their raw identifier. A manage_acl_required list failure is an
+ * expected state and renders as a quiet informational banner, not an error.
  */
 
 afterEach(cleanup)
 
+const HIDDEN_ACCESS_NOTICE_TEXT =
+  'Members outside your teams aren’t listed here. Access can also follow from parent folders you cannot see.'
+
 const agents = [{ id: '1st:mcp-host/chatllm', name: 'Chat LLM' }]
+const userInheritedRowTestId = 'gfs-access-row-inherited-user:user-2'
+const teamInheritedRowTestId = 'gfs-access-row-inherited-team:team-1'
 const subjects = [
   { type: 'user' as const, id: 'user-2', label: 'Test Two', description: 'test2@clerum.io' },
   { type: 'team' as const, id: 'team-1', label: 'Core Team' },
@@ -44,7 +57,7 @@ function shareItem(overrides: Partial<GfsShareListItem>): GfsShareListItem {
 }
 
 describe('GfsGrantList', () => {
-  it('renders resolved subject labels, permission chips, and the inherit badge', () => {
+  it('renders resolved subject labels, grouped roles, and revoke controls', () => {
     render(
       <GfsGrantList
         agents={agents}
@@ -56,6 +69,10 @@ describe('GfsGrantList', () => {
             permissions: ['read'],
           }),
           grantItem({ id: 'grant-3', subject: { type: 'host', id: '1st:mcp-host/unknown' } }),
+          grantItem({
+            id: 'grant-4',
+            subject: { type: 'host', id: '3rd:sandbox-recipes/monthly-report' },
+          }),
         ]}
         onRevoke={vi.fn()}
         subjects={subjects}
@@ -63,16 +80,110 @@ describe('GfsGrantList', () => {
     )
 
     const agentRow = screen.getByText('Chat LLM').closest('li')!
-    expect(within(agentRow).getByText('Read')).toBeTruthy()
-    expect(within(agentRow).getByText('Write')).toBeTruthy()
-    expect(within(agentRow).getByText('Includes contents')).toBeTruthy()
+    expect(agentRow.querySelector('[data-subject-kind="agent"] svg')).not.toBeNull()
+    expect(within(agentRow).queryByText(/direct grant|\bhost\b/i)).toBeNull()
+    expect(
+      within(agentRow).getByRole('button', { name: 'Access role for Chat LLM' }).textContent
+    ).toContain('Editor')
+    expect(within(agentRow).queryByText('Includes contents')).toBeNull()
+    expect(within(agentRow).queryByText('X')).toBeNull()
+    const actions = within(agentRow).getByRole('button', { name: 'Actions for Chat LLM' })
+    expect(actions.className).toContain('da-gfs-resource-menu__trigger')
+    expect(actions.querySelectorAll('circle')).toHaveLength(3)
 
     const userRow = screen.getByText('Test Two').closest('li')!
-    expect(within(userRow).getByText('Read')).toBeTruthy()
+    expect(userRow.querySelector('[data-subject-kind="user"] svg')).not.toBeNull()
+    expect(within(userRow).queryByText(/direct grant|\buser\b/i)).toBeNull()
+    expect(
+      within(userRow).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Read')
     expect(within(userRow).queryByText('Includes contents')).toBeNull()
 
     // Unresolvable subject ids stay visible as raw ids — never hidden.
     expect(screen.getByText('1st:mcp-host/unknown')).toBeTruthy()
+    const workflowRow = screen.getByText('monthly-report').closest('li')!
+    expect(workflowRow.querySelector('[data-subject-kind="workflow"] svg')).not.toBeNull()
+  })
+
+  it('filters directory-less user and team rows and explains what is not listed', () => {
+    render(
+      <GfsGrantList
+        agents={agents}
+        items={[
+          grantItem({
+            id: 'grant-hidden-user',
+            subject: { type: 'user', id: 'user-outside-directory' },
+            permissions: ['read', 'share'],
+          }),
+          grantItem({
+            id: 'grant-hidden-team',
+            subject: { type: 'team', id: 'team-outside-directory' },
+            permissions: ['read'],
+          }),
+          grantItem({
+            id: 'grant-resolved',
+            subject: { type: 'user', id: 'user-2' },
+            permissions: ['read'],
+          }),
+        ]}
+        onRevoke={vi.fn()}
+        subjects={subjects}
+      />
+    )
+
+    // Directory-less members never render — not as rows, not as raw ids.
+    expect(screen.queryByText('Hidden user')).toBeNull()
+    expect(screen.queryByText('Hidden team')).toBeNull()
+    expect(screen.queryByText('user-outside-directory')).toBeNull()
+    expect(screen.queryByText('team-outside-directory')).toBeNull()
+    expect(screen.queryByTestId('gfs-access-row-grant-grant-hidden-user')).toBeNull()
+    expect(screen.queryByTestId('gfs-access-row-grant-grant-hidden-team')).toBeNull()
+    // Resolved members stay, with no tooltip machinery.
+    expect(screen.getByText('Test Two')).toBeTruthy()
+    expect(screen.getByText('Test Two').getAttribute('title')).toBeNull()
+    // The muted line explains the filtering once.
+    expect(screen.getAllByText(HIDDEN_ACCESS_NOTICE_TEXT)).toHaveLength(1)
+  })
+
+  it('never claims an empty folder when the filter removed every row', () => {
+    render(
+      <GfsGrantList
+        agents={agents}
+        items={[
+          grantItem({
+            id: 'grant-hidden-user',
+            subject: { type: 'user', id: 'user-outside-directory' },
+            permissions: ['read'],
+          }),
+        ]}
+        onRevoke={vi.fn()}
+        subjects={subjects}
+      />
+    )
+
+    expect(screen.queryByText('No one has access yet.')).toBeNull()
+    expect(screen.getByText('Only members outside your teams have access here.')).toBeTruthy()
+    expect(screen.getAllByText(HIDDEN_ACCESS_NOTICE_TEXT)).toHaveLength(1)
+  })
+
+  it('shows no hidden-members notice when every subject resolves', () => {
+    render(
+      <GfsGrantList
+        agents={agents}
+        items={[
+          grantItem({
+            id: 'grant-resolved',
+            subject: { type: 'user', id: 'user-2' },
+            permissions: ['read'],
+          }),
+        ]}
+        onRevoke={vi.fn()}
+        subjects={subjects}
+      />
+    )
+
+    expect(screen.queryByText(HIDDEN_ACCESS_NOTICE_TEXT)).toBeNull()
+    expect(screen.getByText('Test Two')).toBeTruthy()
   })
 
   it('labels a host subject by its displayName, falling back to the identifier when blank', () => {
@@ -97,14 +208,36 @@ describe('GfsGrantList', () => {
     expect(screen.getByText('blankdisplay')).toBeTruthy()
   })
 
-  it('fires the revoke callback from the row button with an accessible name', () => {
+  it('fires the revoke callback from the three-dot menu', () => {
     const onRevoke = vi.fn()
     const item = grantItem({ id: 'grant-1' })
     render(<GfsGrantList agents={agents} items={[item]} onRevoke={onRevoke} subjects={subjects} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Revoke access for Chat LLM' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Chat LLM' }))
+    const menu = screen.getByRole('menu', { name: 'Actions for Chat LLM' })
+    expect(menu.parentElement).toBe(document.body)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Remove access' }))
 
     expect(onRevoke).toHaveBeenCalledWith(item, 'Chat LLM')
+  })
+
+  it('changes a member between the grouped Read and Editor roles', () => {
+    const onChangeRole = vi.fn()
+    const item = grantItem({ subject: { type: 'user', id: 'user-2' } })
+    render(
+      <GfsGrantList
+        agents={agents}
+        items={[item]}
+        onChangeRole={onChangeRole}
+        onRevoke={vi.fn()}
+        subjects={subjects}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Access role for Test Two' }))
+    expect(screen.getByRole('listbox').parentElement).toBe(document.body)
+    fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
+    expect(onChangeRole).toHaveBeenCalledWith(item, 'Test Two', 'editor')
   })
 
   it('combines direct shares with grants and routes share revoke separately', () => {
@@ -123,11 +256,11 @@ describe('GfsGrantList', () => {
     )
 
     const shareRow = screen.getByTestId('gfs-access-row-share-share-1')
-    expect(within(shareRow).getByText('Share · team')).toBeTruthy()
-    expect(within(shareRow).getByText('Includes contents')).toBeTruthy()
-    fireEvent.click(
-      within(shareRow).getByRole('button', { name: 'Revoke shared access for Core Team' })
-    )
+    expect(shareRow.querySelector('[data-subject-kind="team"] svg')).not.toBeNull()
+    expect(within(shareRow).queryByText('Share · team')).toBeNull()
+    expect(within(shareRow).queryByText('Includes contents')).toBeNull()
+    fireEvent.click(within(shareRow).getByRole('button', { name: 'Actions for Core Team' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
 
     expect(onRevokeShare).toHaveBeenCalledWith(share, 'Core Team')
     expect(onRevoke).not.toHaveBeenCalled()
@@ -151,7 +284,7 @@ describe('GfsGrantList', () => {
     const banner = screen.getByText('Only people with manage access can view who has access here.')
     expect(banner.closest('.status-banner')?.className).toContain('tone-info')
     expect(screen.queryByRole('list')).toBeNull()
-    expect(screen.queryByRole('button', { name: /Revoke access for/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Actions for/ })).toBeNull()
   })
 
   it('renders other list failures as an error banner', () => {
@@ -172,6 +305,280 @@ describe('GfsGrantList', () => {
   it('renders an empty notice when nothing has been granted', () => {
     render(<GfsGrantList agents={agents} items={[]} onRevoke={vi.fn()} subjects={subjects} />)
 
-    expect(screen.getByText('No direct grants or shares yet.')).toBeTruthy()
+    expect(screen.getByText('No one has access yet.')).toBeTruthy()
+  })
+
+  describe('inherited rows (file dialogs)', () => {
+    const inheritedItem = (overrides: Partial<GfsInheritedAccessItem>): GfsInheritedAccessItem => ({
+      subject: { type: 'user', id: 'user-2' },
+      permissions: ['read', 'write'],
+      inheritedFrom: ['team-docs'],
+      sources: mergeInheritedAccessItem(
+        null,
+        {
+          subject: { type: 'user', id: 'user-2' },
+          permissions: ['read', 'write'],
+          grantId: 'parent-grant-1',
+          shareIds: [],
+        },
+        { resourceId: 'folder-1', name: 'team-docs' }
+      ).sources,
+      ...overrides,
+    })
+
+    it('renders inherited members as normal toggleable rows with their strongest role', () => {
+      const onChangeInheritedRole = vi.fn()
+      const onRemoveInherited = vi.fn()
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[
+            inheritedItem({}),
+            inheritedItem({ subject: { type: 'team', id: 'team-1' }, permissions: ['read'] }),
+          ]}
+          items={[]}
+          mergeInherited
+          onChangeInheritedRole={onChangeInheritedRole}
+          onRemoveInherited={onRemoveInherited}
+          onRevoke={vi.fn()}
+          subjects={subjects}
+        />
+      )
+
+      const userRow = screen.getByTestId(userInheritedRowTestId)
+      expect(within(userRow).getByText('Test Two')).toBeTruthy()
+      expect(
+        within(userRow).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      ).toContain('Editor')
+      expect(within(userRow).getByRole('button', { name: 'Actions for Test Two' })).toBeTruthy()
+      // Normal-looking row: no inherited label, no muted duplicate.
+      expect(within(userRow).queryByText(/Inherited from/)).toBeNull()
+      expect(userRow.className).not.toContain('inherited')
+      expect(userRow.getAttribute('data-inherited')).toBe('true')
+      expect(userRow.querySelector('[data-subject-kind="user"] svg')).not.toBeNull()
+
+      const teamRow = screen.getByTestId(teamInheritedRowTestId)
+      expect(
+        within(teamRow).getByRole('button', { name: 'Access role for Core Team' }).textContent
+      ).toContain('Read')
+    })
+
+    it('dedupes a member with both a direct grant and inherited access into one row', () => {
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[inheritedItem({ permissions: ['read', 'write'] })]}
+          items={[grantItem({ subject: { type: 'user', id: 'user-2' }, permissions: ['read'] })]}
+          mergeInherited
+          onChangeInheritedRole={vi.fn()}
+          onRemoveInherited={vi.fn()}
+          onRevoke={vi.fn()}
+          subjects={subjects}
+        />
+      )
+
+      // One row per member: the direct grant row is consumed by the merge.
+      expect(screen.queryByTestId('gfs-access-row-grant-grant-1')).toBeNull()
+      const mergedRow = screen.getByTestId(userInheritedRowTestId)
+      // Effective role is the strongest across direct and inherited sources.
+      expect(
+        within(mergedRow).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      ).toContain('Editor')
+    })
+
+    it('uses the stable subject identity when two inherited subjects share a type', () => {
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[
+            inheritedItem({}),
+            inheritedItem({ subject: { type: 'user', id: 'user-3' } }),
+          ]}
+          items={[]}
+          mergeInherited
+          onChangeInheritedRole={vi.fn()}
+          onRemoveInherited={vi.fn()}
+          onRevoke={vi.fn()}
+          subjects={[
+            ...subjects,
+            { type: 'user' as const, id: 'user-3', label: 'Test Three', description: 't3' },
+          ]}
+        />
+      )
+
+      expect(screen.getByTestId('gfs-access-row-inherited-user:user-2')).toBeTruthy()
+      expect(screen.getByTestId('gfs-access-row-inherited-user:user-3')).toBeTruthy()
+    })
+
+    it('fires the inherited change and remove callbacks for merged rows', () => {
+      const onChangeInheritedRole = vi.fn()
+      const onRemoveInherited = vi.fn()
+      const item = inheritedItem({})
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[item]}
+          items={[]}
+          mergeInherited
+          onChangeInheritedRole={onChangeInheritedRole}
+          onRemoveInherited={onRemoveInherited}
+          onRevoke={vi.fn()}
+          subjects={subjects}
+        />
+      )
+
+      const row = screen.getByTestId(userInheritedRowTestId)
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
+      expect(onChangeInheritedRole).toHaveBeenCalledTimes(1)
+      const [changedRow, label, role] = onChangeInheritedRole.mock.calls[0]!
+      expect(changedRow.inherited).toBe(item)
+      expect(changedRow.permissions).toEqual(['read', 'write'])
+      expect(label).toBe('Test Two')
+      expect(role).toBe('read')
+
+      fireEvent.click(within(row).getByRole('button', { name: 'Actions for Test Two' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
+      expect(onRemoveInherited).toHaveBeenCalledWith(
+        expect.objectContaining({ inherited: item }),
+        'Test Two'
+      )
+    })
+
+    it('consumes direct share rows of a merged member', () => {
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[
+            inheritedItem({
+              subject: { type: 'team', id: 'team-1' },
+              permissions: ['read'],
+            }),
+          ]}
+          items={[]}
+          mergeInherited
+          onChangeInheritedRole={vi.fn()}
+          onRemoveInherited={vi.fn()}
+          onRevoke={vi.fn()}
+          onRevokeShare={vi.fn()}
+          shares={[shareItem({})]}
+          subjects={subjects}
+        />
+      )
+
+      expect(screen.queryByTestId('gfs-access-row-share-share-1')).toBeNull()
+      expect(screen.getByTestId(teamInheritedRowTestId)).toBeTruthy()
+    })
+
+    it('ignores inherited items without mergeInherited (folder dialogs unchanged)', () => {
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[inheritedItem({})]}
+          items={[]}
+          onRevoke={vi.fn()}
+          subjects={subjects}
+        />
+      )
+
+      expect(screen.queryByTestId(userInheritedRowTestId)).toBeNull()
+      expect(screen.getByText('No one has access yet.')).toBeTruthy()
+    })
+
+    // R1-M3 — a total derivation failure is a quiet notice, never a silent
+    // "no one has access".
+    it('renders the derivation notice and suppresses the empty claim', () => {
+      render(
+        <GfsGrantList
+          agents={agents}
+          derivationNotice="Inherited access could not be loaded. Members with access from a parent folder may be missing."
+          items={[]}
+          onRevoke={vi.fn()}
+          subjects={subjects}
+        />
+      )
+
+      const banner = screen.getByText(/Inherited access could not be loaded/)
+      expect(banner.closest('.status-banner')?.className).toContain('tone-info')
+      expect(screen.queryByText('No one has access yet.')).toBeNull()
+    })
+
+    it('keeps direct-only rows editable alongside merged rows and never the empty notice', () => {
+      const onRevoke = vi.fn()
+      const grant = grantItem({ id: 'grant-1' })
+      render(
+        <GfsGrantList
+          agents={agents}
+          inheritedItems={[
+            inheritedItem({ subject: { type: 'team', id: 'team-1' }, permissions: ['read'] }),
+          ]}
+          items={[grant]}
+          mergeInherited
+          onChangeRole={vi.fn()}
+          onRevoke={onRevoke}
+          subjects={subjects}
+        />
+      )
+
+      expect(screen.queryByText('No one has access yet.')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Access role for Chat LLM' }))
+      fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for Chat LLM' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
+      expect(onRevoke).toHaveBeenCalled()
+    })
+  })
+
+  // R4 spec §2 — grants and shares fail independently: a share-list error
+  // must not hide successful grant rows or their revoke actions, and vice
+  // versa. Regression for the early-return that swallowed grants whenever
+  // listShares failed.
+  it('keeps grants visible and revocable when only the share list fails', () => {
+    const onRevoke = vi.fn()
+    const grant = grantItem({ id: 'grant-1' })
+    render(
+      <GfsGrantList
+        agents={agents}
+        error={null}
+        items={[grant]}
+        onRevoke={onRevoke}
+        shareError={{ code: null, message: 'listShares exploded', severity: 'error' }}
+        shares={[]}
+        subjects={subjects}
+      />
+    )
+
+    // The share failure is visible…
+    const banner = screen.getByText('listShares exploded')
+    expect(banner.closest('.status-banner')?.className).toContain('tone-error')
+    // …but the grant row and its revoke action stay available and work.
+    const grantRow = screen.getByTestId('gfs-access-row-grant-grant-1')
+    expect(within(grantRow).getByText('Chat LLM')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Chat LLM' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
+    expect(onRevoke).toHaveBeenCalledWith(grant, 'Chat LLM')
+  })
+
+  it('keeps shares visible and revocable when only the grants list fails', () => {
+    const onRevokeShare = vi.fn()
+    const share = shareItem({})
+    render(
+      <GfsGrantList
+        agents={agents}
+        error={{ code: null, message: 'listGrants exploded', severity: 'error' }}
+        items={[]}
+        onRevoke={vi.fn()}
+        onRevokeShare={onRevokeShare}
+        shares={[share]}
+        subjects={subjects}
+      />
+    )
+
+    expect(screen.getByText('listGrants exploded')).toBeTruthy()
+    const shareRow = screen.getByTestId('gfs-access-row-share-share-1')
+    expect(within(shareRow).getByText('Core Team')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Core Team' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
+    expect(onRevokeShare).toHaveBeenCalledWith(share, 'Core Team')
   })
 })

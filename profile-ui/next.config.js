@@ -1,8 +1,19 @@
+const path = require('path')
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  transpilePackages: ['@clerum/frontend-components'],
+  turbopack: {
+    root: path.join(__dirname, '..'),
+  },
   experimental: {
     globalNotFound: true,
+    // Next 16.4 defaults this to 'security': when it detects a coding agent,
+    // `next build`/`next dev` check npm advisories and can block the build
+    // until the agent upgrades Next. Dependency upgrades here go through
+    // reviewed PRs, so builds must not depend on that live advisory lookup.
+    agentUpgrade: false,
   },
   async rewrites() {
     const destination =

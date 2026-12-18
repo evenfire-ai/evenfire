@@ -16,6 +16,53 @@ afterEach(() => {
   }
   delete process.env.CONTEXT_MAPPER_GFSC_IMAGE_PULL_POLICY
   delete process.env.CONTEXT_MAPPER_NODELOCAL_DNS_CIDR
+  delete process.env.CONTEXT_MAPPER_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA
+  delete process.env.CONTEXT_MAPPER_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA
+})
+
+describe('gfsDefaultFactoryConfig agent rate-limit budgets', () => {
+  it('sets the stated per-replica defaults when the variables are absent', () => {
+    const c = gfsDefaultFactoryConfig()
+    expect(c.agentReadRlPerMinPerReplica).toBe(300)
+    expect(c.agentWriteRlPerMinPerReplica).toBe(120)
+  })
+
+  it('takes explicit operator values', () => {
+    process.env.CONTEXT_MAPPER_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA = '600'
+    process.env.CONTEXT_MAPPER_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA = '60000'
+    const c = gfsDefaultFactoryConfig()
+    expect(c.agentReadRlPerMinPerReplica).toBe(600)
+    expect(c.agentWriteRlPerMinPerReplica).toBe(60000)
+  })
+
+  it.each([
+    'CONTEXT_MAPPER_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA',
+    'CONTEXT_MAPPER_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA',
+  ])('%s fails the operator at startup on a value gfsc would reject', key => {
+    for (const value of ['60001', '0', '-5', '2.5', 'lots']) {
+      process.env[key] = value
+      expect(() => gfsDefaultFactoryConfig()).toThrow(
+        `[gfs] ${key} must be an integer between 1 and 60000, got ${JSON.stringify(value)}`
+      )
+    }
+  })
+
+  it.each([
+    'CONTEXT_MAPPER_GFSC_AGENT_READ_RL_PER_MIN_PER_REPLICA',
+    'CONTEXT_MAPPER_GFSC_AGENT_WRITE_RL_PER_MIN_PER_REPLICA',
+  ])('L1: %s accepts only a canonical decimal, like gfsc', key => {
+    for (const value of ['', '0x10', '1e3', ' 45 ', '45.0', '045', '+45']) {
+      process.env[key] = value
+      expect(() => gfsDefaultFactoryConfig(), `value ${JSON.stringify(value)}`).toThrow(
+        `[gfs] ${key} must be an integer between 1 and 60000, got ${JSON.stringify(value)}`
+      )
+    }
+    // Witness: the same variable still accepts a canonical value.
+    process.env[key] = '45'
+    expect(gfsDefaultFactoryConfig()).toMatchObject({
+      [key.includes('READ') ? 'agentReadRlPerMinPerReplica' : 'agentWriteRlPerMinPerReplica']: 45,
+    })
+  })
 })
 
 describe('gfsDefaultFactoryConfig', () => {
@@ -55,8 +102,8 @@ describe('gfsDefaultFactoryConfig', () => {
     Object.assign(process.env, {
       CONTEXT_MAPPER_GFSC_UPLOAD_V2_ENABLED: 'true',
       CONTEXT_MAPPER_GFSC_UPLOAD_PROTOCOL_MAX_FILE_BYTES: '1073741824',
-      CONTEXT_MAPPER_GFSC_UPLOAD_PRODUCT_MAX_FILE_BYTES: '209715200',
-      CONTEXT_MAPPER_GFSC_UPLOAD_MAX_FILE_BYTES: '209715200',
+      CONTEXT_MAPPER_GFSC_UPLOAD_PRODUCT_MAX_FILE_BYTES: '314572800',
+      CONTEXT_MAPPER_GFSC_UPLOAD_MAX_FILE_BYTES: '314572800',
       CONTEXT_MAPPER_GFSC_UPLOAD_PREFERRED_CHUNK_BYTES: '8388608',
       CONTEXT_MAPPER_GFSC_UPLOAD_MAX_CHUNK_BYTES: '16777216',
       CONTEXT_MAPPER_GFSC_UPLOAD_MIN_PART_BYTES: '1048576',
@@ -78,8 +125,8 @@ describe('gfsDefaultFactoryConfig', () => {
     expect(c).toMatchObject({
       uploadV2Enabled: 'true',
       uploadProtocolMaxFileBytes: '1073741824',
-      uploadProductMaxFileBytes: '209715200',
-      uploadMaxFileBytes: '209715200',
+      uploadProductMaxFileBytes: '314572800',
+      uploadMaxFileBytes: '314572800',
       uploadPreferredChunkBytes: '8388608',
       uploadMaxChunkBytes: '16777216',
       uploadMinPartBytes: '1048576',
@@ -110,5 +157,37 @@ describe('gfsDefaultFactoryConfig', () => {
 
     process.env.CONTEXT_MAPPER_NODELOCAL_DNS_CIDR = '203.0.113.10/24'
     expect(() => gfsDefaultFactoryConfig()).toThrow(/expected \/32 CIDR/)
+  })
+})
+
+describe('gfsDefaultFactoryConfig drive name', () => {
+  afterEach(() => {
+    delete process.env.CONTEXT_MAPPER_GFS_DRIVE_NAME
+  })
+
+  it.each([undefined, ''])('defaults to main when absent or empty (%s)', value => {
+    if (value === undefined) delete process.env.CONTEXT_MAPPER_GFS_DRIVE_NAME
+    else process.env.CONTEXT_MAPPER_GFS_DRIVE_NAME = value
+    expect(gfsDefaultFactoryConfig().driveName).toBe('main')
+  })
+
+  it.each(['main', 'team-drive-2', '0', 'a'.repeat(63)])('accepts %s', value => {
+    process.env.CONTEXT_MAPPER_GFS_DRIVE_NAME = value
+    expect(gfsDefaultFactoryConfig().driveName).toBe(value)
+  })
+
+  it.each([
+    'Main',
+    'my_drive',
+    'drive.one',
+    'drive/x',
+    ' main',
+    'main ',
+    'main\n',
+    'dríve',
+    'a'.repeat(64),
+  ])('fails to load with %s', value => {
+    process.env.CONTEXT_MAPPER_GFS_DRIVE_NAME = value
+    expect(() => gfsDefaultFactoryConfig()).toThrow(/CONTEXT_MAPPER_GFS_DRIVE_NAME must match/)
   })
 })

@@ -3,7 +3,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+
+# The minikube overlay renders two generated, gitignored patches
+# (k8s-api-ip.yaml and profile-ui-origin.yaml). A developer's checkout may hold
+# real ones for a live profile -- possibly while a T2 run is deploying from it --
+# so this test renders a COPY of deploy/ and never writes into the checkout.
+cleanup() {
+  rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
 
 write_policy() {
   local path="$1"
@@ -62,7 +70,7 @@ write_policy "${TMP_DIR}/safe-specific.yaml" '    - ports:
           protocol: TCP
       to:
         - ipBlock:
-            cidr: 203.0.113.10/32'
+            cidr: 198.51.100.10/32'
 run_lint "${TMP_DIR}/safe-specific.yaml" >/dev/null
 echo "PASS: lint-networkpolicies allows explicit port plus specific destination"
 
@@ -135,8 +143,34 @@ ${PUBLIC_EXCEPT_BLOCK}"
 run_lint "${TMP_DIR}/public-with-excepts.yaml" >/dev/null
 echo "PASS: lint-networkpolicies allows public-only exception set with explicit ports"
 
-GCP_DEV_RENDERED="${TMP_DIR}/gcp-dev-rendered.yaml"
-kubectl kustomize "${ROOT}/deploy/overlays/gcp-dev" >"${GCP_DEV_RENDERED}"
+# The minikube overlay patches with two generated, gitignored files absent on a
+# fresh checkout, so `kubectl kustomize` would abort with an evalsymlink error
+# before reaching a lint verdict. Render a copy of deploy/ instead: k8s-api-ip
+# from its template with a placeholder CIDR (as the single-writer CI step does)
+# and profile-ui-origin through its real generator, for a shared profile and an
+# empty profile cache. The checkout's own generated files are only fingerprinted
+# to prove they are left byte for byte.
+root_generated_digest() {
+  local f
+  for f in k8s-api-ip.yaml profile-ui-origin.yaml; do
+    f="${ROOT}/deploy/overlays/minikube/patches/${f}"
+    if [[ -f "${f}" ]]; then shasum -a 256 "${f}" | awk '{print $1}'; else echo absent; fi
+  done
+}
+ROOT_GENERATED_BEFORE="$(root_generated_digest)"
+MINIKUBE_COPY="${TMP_DIR}/render-copy"
+mkdir -p "${MINIKUBE_COPY}"
+cp -R "${ROOT}/deploy" "${MINIKUBE_COPY}/deploy"
+MINIKUBE_COPY_OVERLAY="${MINIKUBE_COPY}/deploy/overlays/minikube"
+sed 's#__K8S_API_IP__#10.96.0.1#g' "${MINIKUBE_COPY_OVERLAY}/patches/k8s-api-ip.yaml.template" \
+  >"${MINIKUBE_COPY_OVERLAY}/patches/k8s-api-ip.yaml"
+CLERUM_PROFILE_CACHE_ROOT="${TMP_DIR}/profile-cache" \
+  env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+  bash "${ROOT}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context clerum-test --overlay-dir "${MINIKUBE_COPY_OVERLAY}" >/dev/null
+
+MINIKUBE_RENDERED="${TMP_DIR}/minikube-rendered.yaml"
+kubectl kustomize "${MINIKUBE_COPY_OVERLAY}" >"${MINIKUBE_RENDERED}"
 RUBYOPT=--disable=gems ruby -ryaml -e '
   forbidden = %w[allow-dns-egress-sandbox-ui deny-all-sandbox-ui]
   required = %w[sandbox-ui-static-deny-all sandbox-ui-static-dns-egress]
@@ -151,7 +185,6 @@ RUBYOPT=--disable=gems ruby -ryaml -e '
     found << name if forbidden.include?(name)
     if name == "sandbox-ui-static-dns-egress"
       saw_dns_peer = false
-      saw_dns_ipblock = false
       Array(doc.dig("spec", "egress")).each_with_index do |rule, rule_idx|
         ports = Array(rule["ports"]).map { |port| [port.fetch("protocol", "TCP"), port["port"]] }.sort
         expected_ports = [["TCP", 53], ["UDP", 53]]
@@ -164,27 +197,95 @@ RUBYOPT=--disable=gems ruby -ryaml -e '
         peers.each_with_index do |peer, peer_idx|
           ns_name = peer.dig("namespaceSelector", "matchLabels", "kubernetes.io/metadata.name")
           dns_selector = peer.dig("podSelector", "matchLabels", "k8s-app")
-          dns_ipblock = peer.dig("ipBlock", "cidr")
 
           if ns_name == "kube-system" && dns_selector == "kube-dns"
             saw_dns_peer = true
             next
           end
 
-          if dns_ipblock == "203.0.113.10/32"
-            saw_dns_ipblock = true
-            next
-          end
-
-          abort("sandbox-ui static DNS egress peer #{rule_idx}/#{peer_idx} must stay scoped to kube-system kube-dns pods or the example-dev kube-dns ClusterIP")
+          abort("sandbox-ui static DNS egress peer #{rule_idx}/#{peer_idx} must stay scoped to kube-system kube-dns pods")
         end
       end
       abort("sandbox-ui static DNS egress must include a kube-system kube-dns peer") unless saw_dns_peer
-      abort("sandbox-ui static DNS egress must include the example-dev kube-dns ClusterIP") unless saw_dns_ipblock
     end
   end
   abort("sandbox-ui static slice must not render HCC-owned policies: #{found.join(", ")}") unless found.empty?
   missing = required - names
   abort("sandbox-ui static slice must render renamed baseline policies: #{missing.join(", ")}") unless missing.empty?
-' "${GCP_DEV_RENDERED}"
-echo "PASS: gcp-dev sandbox-ui static policies do not take HCC-owned deny-all/DNS ownership and include kube-dns ClusterIP"
+' "${MINIKUBE_RENDERED}"
+echo "PASS: minikube sandbox-ui static policies do not take HCC-owned deny-all/DNS ownership and retain kube-dns-only DNS egress"
+
+RUBYOPT=--disable=gems ruby -ryaml -e '
+  ingress = nil
+  egress = nil
+  YAML.load_stream(File.read(ARGV.fetch(0))) do |doc|
+    next unless doc.is_a?(Hash) && doc["kind"] == "NetworkPolicy"
+    next unless doc.dig("metadata", "namespace") == "control-plane"
+    case doc.dig("metadata", "name")
+    when "codex-llm-proxy-ingress" then ingress = doc
+    when "codex-llm-proxy-egress" then egress = doc
+    end
+  end
+  abort("rendered overlay is missing codex-llm-proxy-ingress") unless ingress
+  abort("rendered overlay is missing codex-llm-proxy-egress") unless egress
+
+  ingress_ports = Array(ingress.dig("spec", "ingress")).flat_map { |rule| Array(rule["ports"]).map { |port| port["port"] } }
+  abort("codex-llm-proxy-ingress must expose 8080/8081/9090") unless ([8080, 8081, 9090] - ingress_ports).empty?
+
+  Array(ingress.dig("spec", "ingress")).each_with_index do |rule, rule_idx|
+    abort("codex-llm-proxy-ingress[#{rule_idx}] must declare from") if Array(rule["from"]).empty?
+    Array(rule["from"]).each do |peer|
+      abort("codex-llm-proxy-ingress must not use a namespace-wide selector") if peer == { "namespaceSelector" => {} } || peer == { "podSelector" => {} }
+    end
+  end
+
+  forbidden_apps = %w[control-api control-postgres host-context-controller workflow-recipes mcp-host]
+  saw_gateway = false
+  saw_public = false
+  Array(egress.dig("spec", "egress")).each_with_index do |rule, rule_idx|
+    Array(rule["to"]).each do |peer|
+      app = peer.dig("podSelector", "matchLabels", "app")
+      abort("codex-llm-proxy-egress[#{rule_idx}] must not allow #{app}") if forbidden_apps.include?(app)
+      saw_gateway = true if app == "control-api-rpc-gateway"
+      ip = peer.dig("ipBlock", "cidr")
+      next unless ip == "0.0.0.0/0"
+      saw_public = true
+      excepts = Array(peer.dig("ipBlock", "except"))
+      abort("codex-llm-proxy-egress public HTTPS is missing private-range exceptions") if excepts.empty?
+      abort("codex-llm-proxy-egress public HTTPS is missing metadata exception") unless excepts.include?("169.254.0.0/16")
+    end
+  end
+  abort("codex-llm-proxy-egress must allow control-api-rpc-gateway") unless saw_gateway
+  abort("codex-llm-proxy-egress must allow public HTTPS with exceptions") unless saw_public
+' "${MINIKUBE_RENDERED}"
+echo "PASS: rendered Codex proxy NetworkPolicies stay narrowly scoped"
+
+BROAD_RENDERED="${TMP_DIR}/minikube-rendered-broad-proxy.yaml"
+RUBYOPT=--disable=gems ruby -ryaml -e '
+  docs = []
+  YAML.load_stream(File.read(ARGV.fetch(0))) do |doc|
+    next unless doc.is_a?(Hash)
+    if doc["kind"] == "NetworkPolicy" && doc.dig("metadata", "name") == "codex-llm-proxy-egress"
+      doc["spec"] ||= {}
+      doc["spec"]["egress"] ||= []
+      doc["spec"]["egress"] << {
+        "ports" => [{ "port" => 443, "protocol" => "TCP" }],
+        "to" => [{ "ipBlock" => { "cidr" => "0.0.0.0/0" } }]
+      }
+    end
+    docs << doc
+  end
+  File.write(ARGV.fetch(1), docs.map { |doc| YAML.dump(doc) }.join("---\n"))
+' "${MINIKUBE_RENDERED}" "${BROAD_RENDERED}"
+if run_lint "${BROAD_RENDERED}" >/tmp/lint-netpol-codex-broad.out 2>&1; then
+  echo "FAIL: Codex proxy broad public egress without exceptions should fail" >&2
+  exit 1
+fi
+grep -q "without public-only exceptions" /tmp/lint-netpol-codex-broad.out
+echo "PASS: lint-networkpolicies rejects a broad Codex proxy egress mutation"
+
+[[ "$(root_generated_digest)" == "${ROOT_GENERATED_BEFORE}" ]] || {
+  echo "FAIL: the checkout's generated minikube patches changed during the test" >&2
+  exit 1
+}
+echo "PASS: the checkout's generated minikube patches are left byte for byte"

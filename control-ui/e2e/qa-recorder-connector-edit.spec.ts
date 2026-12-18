@@ -1,16 +1,19 @@
 // control-ui/e2e/qa-recorder-connector-edit.spec.ts
 //
-// MUTATING journey: creates a context + stdio discovery connector (reusing the
-// spec-2 creation flow inline), then edits the connector to add external CIDR
-// egress. Guarded by QA_RECORDER_CONFIRM_MUTATIONS; connector then context are
+// MUTATING journey: stages a context through the Control API, creates a stdio
+// discovery connector through the create-connector wizard (which creates no
+// Context of its own), then edits the connector to add external CIDR egress.
+// Guarded by QA_RECORDER_CONFIRM_MUTATIONS; the connector and the context are
 // deleted via the Control API in a finally.
 import { type Page, expect, test } from '@playwright/test'
+import { type SecretIdentity, requireSecretIdentity } from '../test-utils/secretIdentity'
 import {
   CONTROL_API_URL,
   CONTROL_UI_URL,
   adminCredentials,
   api,
   assertAllowedTarget,
+  directApi,
   loginThroughUi,
   requireRecorderConfirm,
   screenshotAndLog,
@@ -23,45 +26,35 @@ import {
 // or non-existent image would never converge, only time out.
 const MOCK_MCP_IMAGE = process.env.TEST_MOCK_MCP_IMAGE ?? 'clerum/mock-mcp-server:test'
 
-// The connector-form selects are not label-associated (no htmlFor/id), so scope
-// to the wrapping `.cu-field` by its visible label text and drive its <select>.
+// The connector-form's Transport Type and Managed selects are not label-associated,
+// so use their visible field label as the stable local scope for those controls.
 async function fieldSelect(page: Page, fieldLabelText: string, value: string): Promise<void> {
-  const field = page.locator('.cu-field', { hasText: fieldLabelText }).first()
-  await field.locator('select').selectOption(value)
-}
-
-async function createEmptyContext(page: Page, contextName: string): Promise<void> {
-  await page.getByRole('link', { name: 'Contexts', exact: true }).click()
-  await expect(page).toHaveURL(/\/contexts$/, { timeout: 20_000 })
-  await page.getByRole('button', { name: 'Create context', exact: true }).click()
-  await expect(page).toHaveURL(/\/contexts\/new$/, { timeout: 20_000 })
-  await page.getByPlaceholder('context1').fill(contextName)
   await page
-    .getByPlaceholder('Human-readable context description')
-    .fill('QA recorder temporary context')
-  await page.getByRole('button', { name: 'Continue', exact: true }).click()
-  await expect(
-    page
-      .getByText('No connectors found.', { exact: true })
-      .or(page.getByPlaceholder('Search connectors...'))
-  ).toBeVisible({ timeout: 20_000 })
-  await page.getByRole('button', { name: 'Create context', exact: true }).click()
-  await expect(page).toHaveURL(new RegExp(`/contexts/${contextName}$`), { timeout: 20_000 })
-  await expect(
-    page.getByText('Review details, manage connectors, agents, teams, and members.', {
-      exact: true,
-    })
-  ).toBeVisible({ timeout: 20_000 })
+    .getByText(fieldLabelText, { exact: true })
+    .locator('..')
+    .getByRole('combobox')
+    .selectOption(value)
 }
 
-async function createDiscoveryConnector(
-  page: Page,
-  connectorName: string,
-  contextName: string
-): Promise<void> {
-  await page.getByRole('link', { name: 'Installed connectors', exact: true }).click()
+// The /contexts UI is gone; stage the context out-of-band through the Control
+// API (same pattern as the rotation test below).
+async function createEmptyContext(page: Page, contextName: string): Promise<void> {
+  const res = await api(page.request, 'POST', '/api/v1/admin/contexts', {
+    metadata: { name: contextName },
+    spec: {
+      contextId: contextName,
+      description: 'QA recorder temporary context',
+      mcpServers: [],
+    },
+  })
+  expect(res.status, `create context: ${JSON.stringify(res.data)}`).toBeLessThan(300)
+}
+
+async function createDiscoveryConnector(page: Page, connectorName: string): Promise<void> {
+  await page.getByRole('link', { name: 'Installed Connectors', exact: true }).click()
   await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
-  await page.getByRole('button', { name: 'Create Connector', exact: true }).click()
+  // Creation is a header button next to "Add remote server" and the Marketplace CTA.
+  await page.getByRole('button', { name: 'Create connector', exact: true }).click()
   await expect(page).toHaveURL(/\/connectors\/new$/, { timeout: 20_000 })
 
   await page.getByPlaceholder('my-mcp-server').fill(connectorName)
@@ -72,34 +65,37 @@ async function createDiscoveryConnector(
     .getByPlaceholder('Optional description of this connector')
     .fill('QA recorder discovery-only connector')
 
-  const contextDropdown = page.locator('.cu-selection-dropdown__button')
-  await expect(contextDropdown).toBeEnabled({ timeout: 20_000 })
-  await contextDropdown.click()
-  await expect(page.getByPlaceholder('Search contexts...')).toBeVisible({ timeout: 20_000 })
-  const contextOption = page.getByRole('option', { name: contextName, exact: true })
-  await expect(contextOption).toBeVisible({ timeout: 20_000 })
-  await contextOption.click()
-
-  await page.getByRole('button', { name: 'Continue', exact: true }).click()
-
+  // Runtime settings now live behind the collapsible Advanced options on the
+  // Connector step.
+  await page.getByText('Advanced options', { exact: true }).click()
   await fieldSelect(page, 'Transport Type', 'stdio')
   await expect(page.locator('input[type="number"]')).toHaveCount(0)
   await fieldSelect(page, 'Managed', 'false')
 
   await page.getByRole('button', { name: 'Continue', exact: true }).click()
 
-  await expect(page.getByText('External Egress', { exact: true })).toBeVisible({ timeout: 20_000 })
-  await page.getByRole('button', { name: 'Continue', exact: true }).click()
-
-  await expect(
-    page.getByRole('checkbox', { name: 'Use Kubernetes Secret for credentials', exact: true })
-  ).not.toBeChecked()
+  // Secrets step: explicitly pick the keyless credential mode — the wizard
+  // keeps Create connector disabled until a credential choice is made.
+  await page.getByText('No credentials required', { exact: true }).click()
 
   await page.getByRole('button', { name: 'Create connector', exact: true }).click()
-  await expect(page.getByText('Connector created successfully.', { exact: true })).toBeVisible({
+  await expect(
+    page.getByText(
+      'Connector created. Give agents access from the Installed Connectors list whenever you’re ready.',
+      { exact: true }
+    )
+  ).toBeVisible({
     timeout: 20_000,
   })
   await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
+}
+
+async function openConnectorEditor(page: Page, connectorName: string): Promise<void> {
+  await page.getByRole('button', { name: `Expand connector ${connectorName}` }).click()
+  await page
+    .getByRole('button', { name: `Actions for connector ${connectorName}`, exact: true })
+    .click()
+  await page.getByRole('menuitem', { name: 'Edit', exact: true }).click()
 }
 
 test.describe('optional QA recorder: Control UI connector edit', () => {
@@ -121,55 +117,87 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
       await loginThroughUi(page, credentials)
 
       await createEmptyContext(page, contextName)
-      await createDiscoveryConnector(page, connectorName, contextName)
+      await createDiscoveryConnector(page, connectorName)
 
-      await page.goto(`${CONTROL_UI_URL}/connectors/${encodeURIComponent(connectorName)}/edit`)
+      const createdRes = await api(
+        page.request,
+        'GET',
+        `/api/v1/admin/mcp-servers/${encodeURIComponent(connectorName)}`
+      )
+      expect(createdRes.status, `read connector: ${JSON.stringify(createdRes.data)}`).toBe(200)
+      expect(createdRes.data.spec as Record<string, unknown>).not.toHaveProperty('contextRef')
+
+      await openConnectorEditor(page, connectorName)
       await expect(
         page.getByRole('heading', { name: `Edit Connector: ${connectorName}`, exact: true })
       ).toBeVisible({ timeout: 20_000 })
 
-      // Context is a read-only final tab. It mirrors the selected context's
-      // Users, Teams, and Agents access preview without offering a mutation.
-      await page.getByRole('tab', { name: 'Context', exact: true }).click()
+      // Access is a read-only final tab. It mirrors the agents, teams, and
+      // users that can already reach this connector without offering a
+      // mutation.
+      await page.getByRole('tab', { name: 'Access', exact: true }).click()
       await expect(page).toHaveURL(
-        new RegExp(`/connectors/${encodeURIComponent(connectorName)}/edit/context$`)
+        new RegExp(`/connectors/${encodeURIComponent(connectorName)}/edit/access$`)
       )
-      await expect(page.getByRole('heading', { name: 'Context access', exact: true })).toBeVisible({
+      await expect(page.getByRole('heading', { name: 'Agent access', exact: true })).toBeVisible({
         timeout: 20_000,
       })
-      await expect(page.getByLabel('Connector context').getByText(contextName)).toBeVisible()
-      await expect(page.getByLabel('Context access')).toBeVisible()
+      await expect(page.locator('.cu-entity-access')).toBeVisible()
+
+      // Legacy deep link: the removed Context tab's /edit/context URL must
+      // permanently redirect to the Access tab (next.config.js rewrite) so
+      // old bookmarks and shared links keep reaching the section.
+      await page.goto(
+        `${CONTROL_UI_URL}/connectors/${encodeURIComponent(connectorName)}/edit/context`
+      )
+      await expect(page).toHaveURL(
+        new RegExp(`/connectors/${encodeURIComponent(connectorName)}/edit/access$`),
+        { timeout: 20_000 }
+      )
+      await expect(page.getByRole('heading', { name: 'Agent access', exact: true })).toBeVisible({
+        timeout: 20_000,
+      })
+      await screenshotAndLog(page, testInfo, 'control-ui-connector-edit-legacy-redirect')
 
       await page.getByRole('tab', { name: 'External Egress', exact: true }).click()
 
-      // Image and Context are rendered as static read-only text (not editable inputs).
+      // Image is rendered as static read-only text (not an editable input).
       const meta = page.locator('.cu-connector-edit-meta')
       await expect(meta).toBeVisible({ timeout: 20_000 })
       await expect(meta.getByText('qa-recorder/example:dev')).toBeVisible()
-      await expect(meta.getByText(contextName)).toBeVisible()
+
+      // The connector starts closed, so the following persistence check proves a
+      // real edit rather than re-reading setup data.
+      await expect(page.getByLabel('Egress mode')).toHaveValue('none')
 
       // External Egress: switch to exact-CIDR mode and add one public CIDR + port.
       // 8.8.8.8/32 is a valid public target; the model rejects private/doc ranges.
-      await fieldSelect(page, 'Egress mode', 'exact-cidr')
-      await page
-        .locator('.cu-field', { hasText: 'Allowed CIDRs/IPs' })
-        .first()
-        .locator('textarea')
-        .fill('8.8.8.8/32')
-      await page
-        .locator('.cu-field', { hasText: 'Allowed ports' })
-        .first()
-        .locator('input')
-        .fill('443')
+      await page.getByLabel('Egress mode').selectOption('exact-cidr')
+      await page.getByLabel('Allowed CIDRs/IPs').fill('8.8.8.8/32')
+      await page.getByLabel('Allowed ports').fill('443')
 
       await page.getByRole('button', { name: 'Save egress', exact: true }).click()
       await expect(
         page.getByText(`Connector ${connectorName} updated.`, { exact: true })
       ).toBeVisible({ timeout: 20_000 })
 
+      await test.step('reopen the connector and read its persisted egress through the UI', async () => {
+        await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
+        await expect(
+          page.getByRole('button', { name: `Expand connector ${connectorName}` })
+        ).toBeVisible({ timeout: 20_000 })
+        await openConnectorEditor(page, connectorName)
+        await expect(
+          page.getByRole('heading', { name: `Edit Connector: ${connectorName}`, exact: true })
+        ).toBeVisible({ timeout: 20_000 })
+        await expect(page.getByLabel('Egress mode')).toHaveValue('exact-cidr')
+        await expect(page.getByLabel('Allowed CIDRs/IPs')).toHaveValue('8.8.8.8/32')
+        await expect(page.getByLabel('Allowed ports')).toHaveValue('443')
+      })
+
       await screenshotAndLog(page, testInfo, 'control-ui-connector-edit')
     } finally {
-      await api(
+      await directApi(
         page.request,
         'DELETE',
         `/api/v1/admin/mcp-servers/${encodeURIComponent(connectorName)}`
@@ -180,11 +208,11 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
 
   // Issue #223: rotates a connector's credential through the "Update
   // credentials" section and rides the polling out to a terminal state.
-  // Precondition-only navigation (page.goto to the edit screen) is fine, but
+  // Precondition setup stays outside the interaction under test, but
   // the rotation itself — filling the new value, confirming the restart
   // warning, saving, watching the status settle — is driven exclusively by
   // real user actions against the live control-api/HCC, never a direct PUT,
-  // never a mocked backend, never `waitForTimeout`.
+  // never a mocked backend, never a fixed delay.
   test('records rotating a connector credential and reaching a terminal rollout state', async ({
     page,
   }, testInfo) => {
@@ -201,6 +229,14 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
     const secretName = uniqueE2EName('qa-recorder-secret')
     const secretKey = 'api-key'
     const envVar = 'QA_RECORDER_API_KEY'
+    let cleanupIdentity: SecretIdentity | null = null
+    // Cleanup deletes only what this run actually created. Each flag flips
+    // right after the create succeeded, so a body that fails before a step
+    // never triggers a delete (and a spurious 404 assertion) for that object.
+    let secretCreated = false
+    let contextCreated = false
+    let connectorCreated = false
+    let primaryFailure: unknown = null
 
     try {
       await loginThroughUi(page, credentials)
@@ -217,6 +253,9 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
         data: { [secretKey]: 'initial-value-123' },
       })
       expect(secretRes.status, `create Secret: ${JSON.stringify(secretRes.data)}`).toBeLessThan(300)
+      secretCreated = true
+
+      cleanupIdentity = requireSecretIdentity(secretRes.data, 'stage cleanup identity')
 
       const ctxRes = await api(page.request, 'POST', '/api/v1/admin/contexts', {
         metadata: { name: contextName },
@@ -227,12 +266,12 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
         },
       })
       expect(ctxRes.status, `create context: ${JSON.stringify(ctxRes.data)}`).toBeLessThan(300)
+      contextCreated = true
 
       const srvRes = await api(page.request, 'POST', '/api/v1/admin/mcp-servers', {
         metadata: { name: connectorName },
         spec: {
           image: MOCK_MCP_IMAGE,
-          contextRef: contextName,
           description: 'issue #223 credential-rotation e2e connector',
           transport: {
             type: 'streamableHttp',
@@ -245,19 +284,27 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
         },
       })
       expect(srvRes.status, `create connector: ${JSON.stringify(srvRes.data)}`).toBeLessThan(300)
+      connectorCreated = true
 
-      await page.goto(`${CONTROL_UI_URL}/connectors/${encodeURIComponent(connectorName)}/edit`)
+      await page.getByRole('link', { name: 'Installed Connectors', exact: true }).click()
+      await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
+      await openConnectorEditor(page, connectorName)
       await expect(
         page.getByRole('heading', { name: `Edit Connector: ${connectorName}`, exact: true })
       ).toBeVisible({ timeout: 20_000 })
 
       // The connector edit screen is split into tabs; the rotation flow lives
-      // on the Credentials tab — navigate there via the tab link.
+      // on the Credentials tab — navigate there via the visible tab.
       await page.getByRole('tab', { name: 'Credentials', exact: true }).click()
       await expect(page).toHaveURL(
-        new RegExp(`/connectors/${encodeURIComponent(connectorName)}/edit/credentials$`),
+        new RegExp(`/connectors/${encodeURIComponent(connectorName)}/edit(/credentials)?$`),
         { timeout: 20_000 }
       )
+      await expect(
+        page.getByRole('heading', { name: 'Update credentials', exact: true })
+      ).toBeVisible({
+        timeout: 20_000,
+      })
 
       // The section names the Secret and the key -> env var mapping — names
       // only, never the stored value.
@@ -281,41 +328,97 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
       // Explicit confirmation gate before anything is sent to the server.
       const confirmDialog = page.getByRole('alertdialog', { name: 'Rotate credentials' })
       await expect(confirmDialog).toBeVisible({ timeout: 20_000 })
+      const rotateResponse = page.waitForResponse(
+        response =>
+          response.request().method() === 'PUT' &&
+          response.url().includes(encodeURIComponent(secretName)),
+        { timeout: 30_000 }
+      )
       await confirmDialog.getByRole('button', { name: 'Rotate & restart', exact: true }).click()
+      const rotated = await rotateResponse
+      expect(rotated.status()).toBe(200)
+      cleanupIdentity = requireSecretIdentity(await rotated.json(), 'rotate cleanup identity')
 
       // The PUT landing shows "rotating", never a verdict by itself — the
       // verdict only comes from the CRD poll below.
       await expect(page.getByText(/Rotating credentials/)).toBeVisible({ timeout: 20_000 })
 
       // This rotates to a VALID credential, so the connector must come back
-      // healthy: the terminal state is SUCCESS. A bounded "did not finish
-      // within" is tolerated as cluster slowness. But "Rotation failed:" is NOT
-      // an acceptable outcome here — it would mean the UI reported the normal
-      // transitory DeploymentReady=False/WaitingForReplicas as a failure (the
-      // B1 defect). Accepting it (as this spec used to) let the bug pass in
-      // green; asserting its absence makes the test catch a regression.
+      // healthy: the only acceptable terminal state is SUCCESS. A timeout or
+      // failure is diagnostic evidence, not a passing outcome.
       // Must exceed the UI's own POLL_TIMEOUT_MS (180s): the "did not finish
       // within" terminal message is only emitted at 180s, so a 150s assertion
       // timeout would expire in the dead window (150s–180s) and fail spuriously
       // on a slow-but-valid rollout. 185s clears it.
-      await expect(
-        page.getByText(/Credentials rotated\./).or(page.getByText(/did not finish within/))
-      ).toBeVisible({ timeout: 185_000 })
+      await expect(page.getByText(/Credentials rotated\./)).toBeVisible({ timeout: 185_000 })
+      await expect(page.getByText(/did not finish within/)).toHaveCount(0)
       await expect(page.getByText(/Rotation failed:/)).toHaveCount(0)
 
       await screenshotAndLog(page, testInfo, 'control-ui-connector-credential-rotation')
+    } catch (err) {
+      primaryFailure = err
+      throw err
     } finally {
-      await api(
-        page.request,
-        'DELETE',
-        `/api/v1/admin/mcp-servers/${encodeURIComponent(connectorName)}`
-      )
-      await api(
-        page.request,
-        'DELETE',
-        `/api/v1/admin/mcp-secrets/${encodeURIComponent(secretName)}`
-      )
-      await api(page.request, 'DELETE', `/api/v1/admin/contexts/${encodeURIComponent(contextName)}`)
+      // A `throw` or a failed `expect` inside `finally` REPLACES the exception
+      // the body raised, so a run that died at "create Secret" used to be
+      // reported as "cleanup connector: expected 200, received 404". Collect
+      // every cleanup problem instead, and let it fail the test only when the
+      // body itself passed; otherwise log it next to the real failure.
+      const cleanupFailures: string[] = []
+      // Order matters: the connector references the Secret, and the MCP
+      // Secret DELETE refuses a Secret a live connector still uses.
+      if (connectorCreated) {
+        const deleteConnector = await directApi(
+          page.request,
+          'DELETE',
+          `/api/v1/admin/mcp-servers/${encodeURIComponent(connectorName)}`
+        )
+        if (deleteConnector.status !== 200) {
+          cleanupFailures.push(`connector ${connectorName}: HTTP ${deleteConnector.status}`)
+        }
+      }
+      if (secretCreated) {
+        if (!cleanupIdentity) {
+          // The Secret exists but no CAS identity was captured: a bodyless
+          // delete is exactly the unfenced path these journeys exist to
+          // retire, so leave the object for a manual, identity-checked delete.
+          cleanupFailures.push(
+            `Secret ${secretName}: created without a CAS identity; delete it by hand`
+          )
+        } else {
+          const deleteSecret = await directApi(
+            page.request,
+            'DELETE',
+            `/api/v1/admin/mcp-secrets/${encodeURIComponent(secretName)}`,
+            cleanupIdentity
+          )
+          if (deleteSecret.status !== 200) {
+            cleanupFailures.push(`Secret ${secretName}: HTTP ${deleteSecret.status}`)
+          }
+        }
+      }
+      if (contextCreated) {
+        const deleteContext = await directApi(
+          page.request,
+          'DELETE',
+          `/api/v1/admin/contexts/${encodeURIComponent(contextName)}`
+        )
+        if (deleteContext.status !== 200) {
+          cleanupFailures.push(`context ${contextName}: HTTP ${deleteContext.status}`)
+        }
+      }
+      if (cleanupFailures.length > 0) {
+        const message = `cleanup failed: ${cleanupFailures.join('; ')}`
+        if (primaryFailure) {
+          console.error(
+            `${message} (after test failure: ${
+              primaryFailure instanceof Error ? primaryFailure.message : String(primaryFailure)
+            })`
+          )
+        } else {
+          throw new Error(message)
+        }
+      }
     }
   })
 })

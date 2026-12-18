@@ -1,19 +1,13 @@
-import { Request, Response } from 'express'
-import { isCurrentExternalSession } from '../../../middleware/externalSessionAuth.js'
-import { isAdminTokenRevoked } from '../../../services/adminAuthService.js'
+import { NextFunction, Request, Response } from 'express'
+import type { ExternalAuthedRequest } from '../../../middleware/externalSessionAuth.js'
+import { authenticateAdminSession } from '../../../services/adminSessionAuth.js'
 import type { WorkflowCaller } from '../../../services/workflows/types.js'
-import { verifyAdminToken } from '../../../utils/auth/adminAuthToken.js'
-import { verifyExternalSessionToken } from '../../../utils/auth/externalSessionAuthToken.js'
 import {
   type McpHostControlScope,
   verifyMcpHostControlJwt,
 } from '../../../utils/auth/mcpHostJwtToken.js'
 import { CONTROL_UI_ADMIN_SESSION_COOKIE, readCookie } from '../../../utils/auth/sessionCookies.js'
 import { extractBearerToken } from '../../../utils/extractBearerToken.js'
-
-function getUserSessionToken(req: Request): string {
-  return String(req.header('x-user-session-token') || '').trim()
-}
 
 // The admin workflow routes bypass requireAuthForControlUI (they resolve a
 // multi-kind WorkflowCaller), so they must read the same control-ui credential
@@ -29,31 +23,96 @@ function unauthorized(res: Response): null {
   return null
 }
 
+export type AdminWorkflowAuthedRequest = Request & {
+  adminWorkflowCaller?: Extract<WorkflowCaller, { kind: 'admin-ui' }>
+}
+
+export type ExternalWorkflowAuthedRequest = Request & {
+  externalWorkflowCaller?: Extract<WorkflowCaller, { kind: 'user-session' }>
+}
+
 export async function requireAdminWorkflowCaller(
   req: Request,
   res: Response
 ): Promise<Extract<WorkflowCaller, { kind: 'admin-ui' }> | null> {
   const adminToken = getAdminUiToken(req)
-  if (!adminToken || adminToken.length > 4096) return unauthorized(res)
-
-  const adminClaims = verifyAdminToken(adminToken)
-  if (!adminClaims || (await isAdminTokenRevoked(adminClaims.jti))) return unauthorized(res)
+  const adminClaims = await authenticateAdminSession(adminToken)
+  if (!adminClaims) return unauthorized(res)
   return { kind: 'admin-ui', userId: adminClaims.sub }
 }
 
-export async function requireExternalWorkflowCaller(
-  req: Request,
-  res: Response
-): Promise<Extract<WorkflowCaller, { kind: 'user-session' }> | null> {
-  const userSessionToken = getUserSessionToken(req)
-  if (!userSessionToken || userSessionToken.length > 4096) return unauthorized(res)
-
-  const claims = verifyExternalSessionToken(userSessionToken)
-  if (!claims) return unauthorized(res)
-  if (!(await isCurrentExternalSession(claims))) {
-    return unauthorized(res)
+/** Express middleware — keeps authorization out of business handlers for SAST. */
+export async function requireAdminWorkflowCallerMiddleware(
+  req: AdminWorkflowAuthedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const caller = await requireAdminWorkflowCaller(req, res)
+    if (!caller) return
+    req.adminWorkflowCaller = caller
+    next()
+  } catch (error) {
+    next(error)
   }
-  return { kind: 'user-session', claims }
+}
+
+export function adminWorkflowCaller(
+  req: Request
+): AdminWorkflowAuthedRequest['adminWorkflowCaller'] {
+  return (req as AdminWorkflowAuthedRequest).adminWorkflowCaller
+}
+
+export function requireBoundAdminWorkflowCaller(req: Request, res: Response) {
+  const caller = adminWorkflowCaller(req)
+  if (!caller) {
+    if (!res.headersSent) {
+      res.status(401).json({ error: 'Unauthorized' })
+    }
+    return null
+  }
+  return caller
+}
+
+export function bindAdminWorkflowAuth(req: Request, res: Response, next: NextFunction): void {
+  void requireAdminWorkflowCallerMiddleware(req as AdminWorkflowAuthedRequest, res, next).catch(
+    next
+  )
+}
+
+export function externalWorkflowCaller(
+  req: Request
+): ExternalWorkflowAuthedRequest['externalWorkflowCaller'] {
+  return (req as ExternalWorkflowAuthedRequest).externalWorkflowCaller
+}
+
+export function requireBoundExternalWorkflowCaller(req: Request, res: Response) {
+  const caller = externalWorkflowCaller(req)
+  if (!caller) {
+    if (!res.headersSent) {
+      res.status(401).json({ error: 'Unauthorized' })
+    }
+    return null
+  }
+  return caller
+}
+
+export function bindCompletedExternalWorkflowCaller(
+  req: ExternalWorkflowAuthedRequest & ExternalAuthedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const authentication = req.externalSessionAuthentication
+  if (!authentication) {
+    unauthorized(res)
+    return
+  }
+  req.externalWorkflowCaller = {
+    kind: 'user-session',
+    claims: authentication.claims,
+    session: authentication.authorityContext,
+  }
+  next()
 }
 
 export function requireMcpHostControlWorkflowCaller(

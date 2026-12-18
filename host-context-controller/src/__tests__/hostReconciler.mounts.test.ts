@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
 import { createHash } from 'crypto'
+import { makeStubKc } from '../../test/__fixtures__/testMocks'
 import { config as hccConfig } from '../config'
-import { HostReconciler, type ResolvedSfsMount } from '../hostReconciler'
+import {
+  HostReconciler,
+  RPC_PROXY_EDGE_PROTOCOL_LABEL,
+  RPC_PROXY_EDGE_PROTOCOL_V1,
+  type ResolvedSfsMount,
+} from '../hostReconciler'
 import { issueMcpHostRuntimeTokens } from '../mcpHostRuntimeTokenIssuerClient'
 import type { HostCRD } from '../types'
 
@@ -39,25 +45,11 @@ vi.mock('../gfsHostBinding', () => ({
     })),
 }))
 
-// Stand-in KubeConfig that returns a stub for every makeApiClient — buildDeployment
-// is a pure function that doesn't touch the API but the constructor still resolves
-// these.
-function makeStubKc(): k8s.KubeConfig {
-  const stub = new Proxy(
-    {},
-    {
-      get: () => vi.fn(),
-    }
-  )
-  return {
-    makeApiClient: () => stub,
-  } as unknown as k8s.KubeConfig
-}
-
 function makeHost(): HostCRD {
   return {
     name: 'team-mission',
     namespace: 'mcp-host',
+    uid: 'team-mission-uid',
     spec: {
       host: 'team-mission',
       contextRef: 'team-mission-ctx',
@@ -178,12 +170,15 @@ function runtimeSecretAnnotations(host = makeHost(), refreshBefore = '2999-01-01
     'clerum.io/runtime-token-host-binding-hash': helper.runtimeTokenHostBindingHash(host),
     'clerum.io/runtime-token-scope-hash': helper.runtimeTokenScopeHash(host),
     'clerum.io/runtime-token-issuer': 'control-api',
-    'clerum.io/runtime-token-audience': 'workflow-approvals',
-    'clerum.io/runtime-token-schema-version': '2',
+    'clerum.io/runtime-token-audience': 'host-context-controller,workflow-approvals',
+    'clerum.io/runtime-token-schema-version': '3',
     'clerum.io/gfs-token-expected-subject': `host:1st:${host.namespace}/${host.name}`,
     'clerum.io/gfs-token-capability-set-hash': helper.gfsCapabilitySetHash(),
+    'clerum.io/gfs-token-host-uid': host.uid!,
     'clerum.io/runtime-token-refresh-before': refreshBefore,
     'clerum.io/gfs-token-refresh-before': '2999-01-01T00:00:00.000Z',
+    'clerum.io/runtime-token-has-channel-ingress': 'false',
+    'clerum.io/runtime-token-fronts-oauth-server': 'false',
   }
 }
 
@@ -194,7 +189,18 @@ function deploymentWithRevision(
   replicas = 1
 ): k8s.V1Deployment {
   return {
-    metadata: { name: 'team-mission', namespace: 'mcp-host' },
+    metadata: {
+      name: 'team-mission',
+      namespace: 'mcp-host',
+      generation: 1,
+      uid: 'team-mission-deployment-uid',
+      resourceVersion: '1',
+      labels: {
+        'clerum.io/managed-by': 'host-context-controller',
+        'clerum.io/host': 'team-mission',
+      },
+      annotations: { 'clerum.io/host-uid': 'team-mission-uid' },
+    },
     spec: {
       replicas,
       template: {
@@ -204,7 +210,7 @@ function deploymentWithRevision(
         spec: { containers: [] },
       },
     },
-    status: { readyReplicas },
+    status: { observedGeneration: 1, replicas, updatedReplicas: replicas, readyReplicas },
   } as unknown as k8s.V1Deployment
 }
 
@@ -245,6 +251,7 @@ function runtimeSecretReconciler(opts: {
   const reconciler = new HostReconciler(makeStubKc(), {
     coreApi: coreApi as unknown as k8s.CoreV1Api,
     appsApi: appsApi as unknown as k8s.AppsV1Api,
+    isCommunicationChannelCacheSynced: () => true,
   })
   return { reconciler, coreApi, appsApi }
 }
@@ -348,7 +355,7 @@ describe('HostReconciler runtime credential Secret revision', () => {
     expect(coreApi.replaceNamespacedSecret).toHaveBeenCalledTimes(1)
     expect(result.revision).not.toBe(legacyRevision)
     expect(replacedRuntimeSecret(coreApi).metadata?.annotations).toMatchObject({
-      'clerum.io/runtime-token-schema-version': '2',
+      'clerum.io/runtime-token-schema-version': '3',
       'clerum.io/runtime-token-rollout-required': 'true',
     })
   })
@@ -380,7 +387,15 @@ describe('HostReconciler runtime credential Secret revision', () => {
 
     expect(result.revision).toBe(currentSecretRevision)
     expect(issueMcpHostRuntimeTokens).not.toHaveBeenCalled()
-    expect(coreApi.replaceNamespacedSecret).not.toHaveBeenCalled()
+    // Applied-target bookkeeping is one CAS write, with no credential change.
+    expect(coreApi.replaceNamespacedSecret).toHaveBeenCalledOnce()
+    const applied = replacedRuntimeSecret(coreApi)
+    expect(applied.metadata?.annotations?.[BOOTSTRAP_STATE_KEY]).toBe('fresh')
+    expect(applied.data).toEqual(secret.data)
+    Object.assign(secret, applied, {
+      metadata: { ...applied.metadata, resourceVersion: '20' },
+    })
+    coreApi.replaceNamespacedSecret.mockClear()
 
     deployment.status!.readyReplicas = 1
     await (
@@ -690,8 +705,8 @@ describe('HostReconciler runtime credential Secret revision', () => {
     const replaceBody = replacedRuntimeSecret(coreApi)
     expect(replaceBody.metadata?.annotations).toMatchObject({
       'clerum.io/runtime-token-issuer': 'control-api',
-      'clerum.io/runtime-token-audience': 'workflow-approvals',
-      'clerum.io/runtime-token-schema-version': '2',
+      'clerum.io/runtime-token-audience': 'host-context-controller,workflow-approvals',
+      'clerum.io/runtime-token-schema-version': '3',
     })
   })
 
@@ -982,12 +997,66 @@ describe('HostReconciler.buildDeployment — SharedFileSystem mounts', () => {
     expect(volNames).toEqual(['mcp-host-runtime-tokens', 'tmp', 'workflow-auth-state', 'workspace'])
   })
 
+  it('labels every Host Deployment with the signed-assertion edge protocol', () => {
+    expect(hccConfig.hostRpcProxyEdgeProtocol).toBe(RPC_PROXY_EDGE_PROTOCOL_V1)
+    const deployment = new HostReconciler(makeStubKc()).buildDeployment(makeHost())
+    expect(deployment.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]).toBe('signed-assertion-v1')
+    expect(deployment.spec!.template!.metadata!.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]).toBe(
+      'signed-assertion-v1'
+    )
+  })
+
   it('adds a pod-template runtime token revision annotation when HCC rotates tokens', () => {
     const reconciler = new HostReconciler(makeStubKc())
     const dep = reconciler.buildDeployment(makeHost(), [], 'runtime-token-revision-1')
     expect(dep.spec!.template!.metadata!.annotations).toMatchObject({
       'clerum.io/runtime-token-revision': 'runtime-token-revision-1',
     })
+  })
+
+  it('omits the guardrails-revision annotation when the host has no guardrails', () => {
+    const reconciler = new HostReconciler(makeStubKc())
+    const dep = reconciler.buildDeployment(makeHost())
+    expect(dep.spec!.template!.metadata!.annotations ?? {}).not.toHaveProperty(
+      'clerum.io/guardrails-revision'
+    )
+  })
+
+  it('stamps a 64-hex guardrails-revision on the pod template when guardrails are set', () => {
+    const reconciler = new HostReconciler(makeStubKc())
+    const guardrails: HostCRD['spec']['guardrails'] = {
+      hooks: { preCall: [{ id: 'h1', digest: 'sha256:abc' }] },
+    }
+    const host: HostCRD = { ...makeHost(), spec: { ...makeHost().spec, guardrails } }
+    const dep = reconciler.buildDeployment(host)
+    expect(dep.spec!.template!.metadata!.annotations?.['clerum.io/guardrails-revision']).toMatch(
+      /^[0-9a-f]{64}$/
+    )
+  })
+
+  it('guardrails-revision is nested-key-order-independent and content-sensitive', () => {
+    const reconciler = new HostReconciler(makeStubKc())
+    const revFor = (guardrails: HostCRD['spec']['guardrails']): string | undefined => {
+      const host: HostCRD = { ...makeHost(), spec: { ...makeHost().spec, guardrails } }
+      return reconciler.buildDeployment(host).spec!.template!.metadata!.annotations?.[
+        'clerum.io/guardrails-revision'
+      ]
+    }
+    // Same content, reordered keys at BOTH the top level (hooks/builtins) and the
+    // hook ref (id/digest). A shallow canonicalization would flip the hash here
+    // and roll the pod for nothing; the deep-stable hash must return the same.
+    const a = revFor({
+      hooks: { preCall: [{ id: 'h1', digest: 'sha256:abc' }] },
+      builtins: [{ type: 'token-trim' }],
+    })
+    const reordered = revFor({
+      builtins: [{ type: 'token-trim' }],
+      hooks: { preCall: [{ digest: 'sha256:abc', id: 'h1' }] },
+    })
+    const changed = revFor({ hooks: { preCall: [{ id: 'h2', digest: 'sha256:def' }] } })
+    expect(a).toBe(reordered) // reorder only → same hash → no spurious roll
+    expect(a).not.toBe(changed) // real change → new hash → rolling restart
+    expect(a).toMatch(/^[0-9a-f]{64}$/)
   })
 
   it('keeps liveness separate from runtime-auth readiness', () => {
@@ -1223,37 +1292,161 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
     const stubKc = makeStubKc()
     const reconciler = new HostReconciler(stubKc, {
       resolveContextMounts,
+      isCommunicationChannelCacheSynced: () => true,
       // Stub APIs to capture the Deployment body and ack everything.
       coreApi: {
+        listNamespacedPod: vi.fn(async () => ({
+          items: [
+            {
+              metadata: {
+                labels: { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: RPC_PROXY_EDGE_PROTOCOL_V1 },
+              },
+              status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] },
+            },
+          ],
+        })),
         readNamespacedSecret: readSecretWithChannelReaderRuntimeAuthLabels(),
-        createNamespacedServiceAccount: vi.fn(async () => ({})),
-        createNamespacedService: vi.fn(async () => ({})),
+        createNamespacedServiceAccount: vi.fn(),
+        readNamespacedServiceAccount: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+        })),
+        createNamespacedService: vi.fn(),
+        readNamespacedService: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          spec: { clusterIP: '10.0.0.1' },
+        })),
+        replaceNamespacedService: vi.fn(async ({ body }) => body),
         createNamespacedSecret: vi.fn(async () => ({})),
         replaceNamespacedSecret: vi.fn(async () => ({})),
         deleteNamespacedPersistentVolumeClaim: vi.fn(),
         createNamespacedPersistentVolumeClaim: vi.fn(async () => ({})),
-        readNamespacedPersistentVolumeClaim: vi.fn(),
+        readNamespacedPersistentVolumeClaim: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          spec: { volumeName: 'bound-context-volume' },
+        })),
       } as unknown as k8s.CoreV1Api,
       rbacApi: {
-        createNamespacedRole: vi.fn(async () => ({})),
-        createNamespacedRoleBinding: vi.fn(async () => ({})),
+        createNamespacedRole: vi.fn(),
+        readNamespacedRole: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+        })),
+        replaceNamespacedRole: vi.fn(async ({ body }) => body),
+        createNamespacedRoleBinding: vi.fn(),
+        // The API server always returns roleRef; the channel-reader binding
+        // carries its own ServiceAccount as subject.
+        readNamespacedRoleBinding: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name },
+          ...(name.startsWith('channel-reader-')
+            ? { subjects: [{ kind: 'ServiceAccount', name, namespace }] }
+            : {}),
+        })),
       } as unknown as k8s.RbacAuthorizationV1Api,
       networkingApi: {
         createNamespacedNetworkPolicy: vi.fn(async () => ({})),
-        readNamespacedNetworkPolicy: vi.fn(async () => ({})),
+        readNamespacedNetworkPolicy: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+        })),
         replaceNamespacedNetworkPolicy: vi.fn(async () => ({})),
       } as unknown as k8s.NetworkingV1Api,
       appsApi: {
-        // reconcile() now creates two Deployments (per-Host channel-reader +
+        // reconcile() now converges two Deployments (per-Host channel-reader +
         // host). Capture only the host body — the channel-reader Deployment
         // does not carry CLERUM_CONTEXT_FILES_MOUNTS.
-        createNamespacedDeployment: vi.fn(async (req: { body: k8s.V1Deployment }) => {
+        createNamespacedDeployment: vi.fn(),
+        replaceNamespacedDeployment: vi.fn(async (req: { body: k8s.V1Deployment }) => {
           if (req.body.metadata?.name === 'team-mission') {
             captured.body = req.body
           }
           return {}
         }),
-        readNamespacedDeployment: vi.fn(async () => ({ status: { readyReplicas: 1 } })),
+        readNamespacedDeployment: vi.fn(async ({ name, namespace }) =>
+          name === 'rpc-proxy'
+            ? {
+                metadata: { name, namespace, generation: 1 },
+                spec: {
+                  replicas: 1,
+                  template: {
+                    metadata: {
+                      labels: { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: RPC_PROXY_EDGE_PROTOCOL_V1 },
+                    },
+                  },
+                },
+                status: {
+                  observedGeneration: 1,
+                  updatedReplicas: 1,
+                  readyReplicas: 1,
+                  availableReplicas: 1,
+                },
+              }
+            : {
+                metadata: {
+                  name,
+                  namespace,
+                  uid: `uid-${name}`,
+                  resourceVersion: '1',
+                  labels: {
+                    'clerum.io/host': 'team-mission',
+                    'clerum.io/managed-by': 'host-context-controller',
+                  },
+                },
+                status: { readyReplicas: 1 },
+              }
+        ),
       } as unknown as k8s.AppsV1Api,
     })
     await reconciler.reconcile(makeHost())
@@ -1271,7 +1464,8 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
   it('creates host-scoped rpc-proxy ingress and egress policies', async () => {
     const networkingApi = {
       createNamespacedNetworkPolicy: vi.fn(async () => ({})),
-      readNamespacedNetworkPolicy: vi.fn(async () => ({})),
+      // This initial-provisioning case starts with no NetworkPolicies.
+      readNamespacedNetworkPolicy: vi.fn().mockRejectedValue({ code: 404 }),
       replaceNamespacedNetworkPolicy: vi.fn(async () => ({})),
     }
     const desktopHost: HostCRD = {
@@ -1284,22 +1478,104 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
     const reconciler = new HostReconciler(makeStubKc(), {
       coreApi: {
         readNamespacedSecret: readSecretWithChannelReaderRuntimeAuthLabels(desktopHost),
-        createNamespacedServiceAccount: vi.fn(async () => ({})),
-        createNamespacedService: vi.fn(async () => ({})),
+        createNamespacedServiceAccount: vi.fn(),
+        readNamespacedServiceAccount: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+        })),
+        createNamespacedService: vi.fn(),
+        readNamespacedService: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          spec: { clusterIP: '10.0.0.1' },
+        })),
+        replaceNamespacedService: vi.fn(async ({ body }) => body),
         createNamespacedSecret: vi.fn(async () => ({})),
         replaceNamespacedSecret: vi.fn(async () => ({})),
         deleteNamespacedPersistentVolumeClaim: vi.fn(),
         createNamespacedPersistentVolumeClaim: vi.fn(async () => ({})),
-        readNamespacedPersistentVolumeClaim: vi.fn(),
+        readNamespacedPersistentVolumeClaim: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          spec: { volumeName: 'bound-context-volume' },
+        })),
       } as unknown as k8s.CoreV1Api,
       rbacApi: {
-        createNamespacedRole: vi.fn(async () => ({})),
-        createNamespacedRoleBinding: vi.fn(async () => ({})),
+        createNamespacedRole: vi.fn(),
+        readNamespacedRole: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+        })),
+        replaceNamespacedRole: vi.fn(async ({ body }) => body),
+        createNamespacedRoleBinding: vi.fn(),
+        // The API server always returns roleRef; the channel-reader binding
+        // carries its own ServiceAccount as subject.
+        readNamespacedRoleBinding: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name },
+          ...(name.startsWith('channel-reader-')
+            ? { subjects: [{ kind: 'ServiceAccount', name, namespace }] }
+            : {}),
+        })),
       } as unknown as k8s.RbacAuthorizationV1Api,
       networkingApi: networkingApi as unknown as k8s.NetworkingV1Api,
       appsApi: {
-        createNamespacedDeployment: vi.fn(async () => ({})),
-        readNamespacedDeployment: vi.fn(async () => ({ status: { readyReplicas: 1 } })),
+        createNamespacedDeployment: vi.fn(),
+        replaceNamespacedDeployment: vi.fn(async ({ body }) => body),
+        readNamespacedDeployment: vi.fn(async ({ name, namespace }) => ({
+          metadata: {
+            name,
+            namespace,
+            uid: `uid-${name}`,
+            resourceVersion: '1',
+            labels: {
+              'clerum.io/host': 'team-mission',
+              'clerum.io/managed-by': 'host-context-controller',
+            },
+          },
+          status: { readyReplicas: 1 },
+        })),
       } as unknown as k8s.AppsV1Api,
     })
 

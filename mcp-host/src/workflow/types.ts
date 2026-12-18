@@ -4,6 +4,7 @@
  * Source of truth: STAGE-2-STEP-EXECUTION-ENGINE.md §4.3–§4.7
  */
 import type { LlmProvider } from '../llm/registryCore'
+import type { VisualImage, VisualInputBudget, VisualInputContext } from '../visualInput/policy'
 
 // ─── MCP Server Reference (per-step) ───────────────────────────────────
 
@@ -15,8 +16,19 @@ export interface StepMcpServerRef {
 
 // ─── Tool Scoping ───────────────────────────────────────────────────────
 
+/**
+ * Step tool allowlist (spec §3.1.2).
+ *
+ * - include absent or empty: no allowlist. A step that declares MCP servers is
+ *   offered, and may call, every registered tool (all MCP tools plus the
+ *   clerum__* internal tools; GFS tools still need their own opt-in). A step
+ *   with no MCP servers is text-only and gets no tools.
+ * - include non-empty: the complete toolset. Only listed tools are registered
+ *   (clerum__* included) and offered. A call to any other name returns a
+ *   recoverable tool-error result to the model and is never executed.
+ */
 export interface AllowedToolsConfig {
-  include?: string[] // if present and non-empty: ONLY these tools exposed
+  include?: string[] // if present and non-empty: ONLY these tools exposed AND callable
 }
 
 // ─── Execute Step ───────────────────────────────────────────────────────
@@ -103,6 +115,13 @@ export interface ConfigureRequest {
 
 export interface ConfigureResponse {
   configured: boolean
+  /**
+   * oauth-broker identity is bound in-process. This is not execute permission;
+   * spend still requires a redeemable grant (WRC + authorize).
+   */
+  identityBound?: boolean
+  /** Present only when WRC observes a live redeemable grant. mcp-host omits it. */
+  grantRedeemable?: boolean
   capabilityFamily?: 'promptBridge' | 'clientNotifications'
   provider?: string
   model?: string
@@ -111,7 +130,26 @@ export interface ConfigureResponse {
    * is intentionally present only on the SDK bootstrap response; workflow
    * `/configure` remains on its legacy response shape.
    */
-  contractVersion?: 2
+  contractVersion?: 2 | 3
+  bindingReady?: boolean
+  /**
+   * Sanitized Codex execution binding echoed on configure v3. Absent for
+   * non-Codex v2 recipes.
+   */
+  codexBinding?: {
+    connectionKey: string
+    catalogRevision: number
+    credentialRevision: number
+    model: string
+    bindingHash: string
+  }
+  subscriptionBinding?: {
+    connectionKey: string
+    catalogRevision: number
+    credentialRevision: number
+    model: string
+    bindingHash: string
+  }
   ready?: boolean
   /** Pod/protocol identity is ready even while operator policy is pending. */
   policyReady?: boolean
@@ -133,6 +171,22 @@ export interface PluginWorkloadSdkBootstrapRequest {
   capabilityFamily?: 'promptBridge' | 'clientNotifications'
   provider?: LlmProvider
   model?: string
+  /** Required for Codex; ignored by non-Codex v2 hosts that fail closed. */
+  contractVersion?: 2 | 3
+  codexBinding?: {
+    connectionKey: string
+    catalogRevision: number
+    credentialRevision: number
+    model: string
+    bindingHash: string
+  }
+  subscriptionBinding?: {
+    connectionKey: string
+    catalogRevision: number
+    credentialRevision: number
+    model: string
+    bindingHash: string
+  }
 }
 
 // ─── Internal Tools (clerum__*) ──────────────────────────────────────
@@ -148,6 +202,8 @@ export interface ArtifactMetadata {
 export interface InternalToolResult {
   success: boolean
   artifact?: ArtifactMetadata
+  /** Authorized image input for the current chat turn, never serialized as text. */
+  images?: VisualImage[]
   /**
    * Optional text payload for tools that return data instead of (or in
    * addition to) a file artifact. The native-tool adapter prefers this
@@ -156,11 +212,53 @@ export interface InternalToolResult {
    */
   content?: string
   error?: string
+  /**
+   * Text the file shows that its arguments do not spell, such as the value
+   * labels a chart image draws. The attachment check reads it with the
+   * arguments; it is never sent to the model.
+   */
+  shownText?: string[]
+  /**
+   * The SHA-256 of the bytes the generator wrote, so the attachment check
+   * delivers those bytes and not a file written under the same name since. It
+   * is never sent to the model.
+   */
+  writtenSha256?: string
+  /**
+   * Arguments the schema does not declare that the generator took under
+   * another name, or named in a note of its own, as paths ("images",
+   * "data.team[0].label"). The ignored-arguments note leaves them out. It is
+   * never sent to the model.
+   */
+  aliasedArguments?: string[]
+}
+
+/**
+ * The bounds of the tool call that runs an internal tool: the caller's cancel
+ * signal and the time left in its budget. Tools that make network calls pass
+ * both on, so a call never outlives the step or chat turn that issued it.
+ */
+export interface InternalToolCallContext {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+export interface InternalToolExecutionOptions extends InternalToolCallContext {
+  readBudget?: VisualInputBudget
+  visualInput?: VisualInputContext
 }
 
 export interface InternalToolDefinition {
   name: string
   description: string
   parameters: Record<string, unknown>
-  execute: (args: Record<string, unknown>, outputDir: string) => Promise<InternalToolResult>
+  /** In chat, the native `Tool.fileReads`: the workspace files the call reads. */
+  fileReads?: (params: Record<string, unknown>) => { paths: readonly string[] } | undefined
+  /** In chat, the native `Tool.approvalAlso`: names whose `true` override also forces a card. */
+  approvalAlso?: (params: Record<string, unknown>) => readonly string[]
+  execute: (
+    args: Record<string, unknown>,
+    outputDir: string,
+    options?: InternalToolExecutionOptions
+  ) => Promise<InternalToolResult>
 }

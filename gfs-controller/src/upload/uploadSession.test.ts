@@ -11,14 +11,23 @@ import {
   type Transactor,
   type TxClient,
 } from '../db/writeStore'
-import { GFS_UPLOAD_V2_PRODUCT_MAX_BYTES, partGeometry } from './protocol'
-import { GfsUploadSessionService, type UploadSessionServiceDeps } from './uploadSession'
+import {
+  GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES,
+  GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES,
+  partGeometry,
+} from './protocol'
+import {
+  GfsUploadSessionService,
+  type UploadSessionServiceDeps,
+  uploadCapabilities,
+} from './uploadSession'
 
 type Row = Record<string, unknown>
 
 class MemoryDb {
   sessions: Row[] = []
   parts: Row[] = []
+  idempotencyLookupCount = 0
   failReconciliationReads = false
   failSessionReconciliationReads = false
 
@@ -27,6 +36,7 @@ class MemoryDb {
     if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return { rows: [] }
     if (sql.startsWith('SELECT pg_advisory_xact_lock')) return { rows: [] }
     if (sql.startsWith('SELECT * FROM gfs_upload_sessions WHERE owner_subject')) {
+      this.idempotencyLookupCount += 1
       const [owner, drive, key] = values.map(String)
       return {
         rows: this.sessions.filter(
@@ -36,7 +46,9 @@ class MemoryDb {
     }
     if (sql.startsWith('SELECT * FROM gfs_upload_sessions WHERE upload_id')) {
       if (this.failSessionReconciliationReads) {
-        throw new CommitOutcomeUnknownError(new Error('synthetic session reconciliation read failure'))
+        throw new CommitOutcomeUnknownError(
+          new Error('synthetic session reconciliation read failure')
+        )
       }
       const [id, drive, owner] = values.map(String)
       return {
@@ -139,14 +151,17 @@ class MemoryDb {
       return { rows: [{ count: String(active) }] }
     }
     if (sql.startsWith('SELECT COUNT(*)::bigint')) {
-      if (sql.includes('FROM gfs_upload_parts WHERE upload_id = $1 AND state = \'reserved\'')) {
+      if (sql.includes("FROM gfs_upload_parts WHERE upload_id = $1 AND state = 'reserved'")) {
         const uploadId = String(values[0])
         return {
-          rows: [{
-            count: String(
-              this.parts.filter(part => part.upload_id === uploadId && part.state === 'reserved').length
-            ),
-          }],
+          rows: [
+            {
+              count: String(
+                this.parts.filter(part => part.upload_id === uploadId && part.state === 'reserved')
+                  .length
+              ),
+            },
+          ],
         }
       }
       const drive = String(values[0])
@@ -190,6 +205,7 @@ class MemoryDb {
         partCount,
         sha,
         expiresAt,
+        actionAuthority,
       ] = values
       const row: Row = {
         upload_id: String(uploadId),
@@ -221,6 +237,8 @@ class MemoryDb {
         completed_at: null,
         finalizing_started_at: null,
         cleanup_at: null,
+        action_authority:
+          typeof actionAuthority === 'string' ? JSON.parse(actionAuthority) : actionAuthority,
       }
       this.sessions.push(row)
       return { rows: [row] }
@@ -292,7 +310,8 @@ class MemoryDb {
         return { rows: [] }
       }
       row.active_part_count = sql.includes('active_part_count = (')
-        ? this.parts.filter(part => part.upload_id === row.upload_id && part.state === 'reserved').length
+        ? this.parts.filter(part => part.upload_id === row.upload_id && part.state === 'reserved')
+            .length
         : Number(row.active_part_count) + 1
       return { rows: [] }
     }
@@ -452,6 +471,43 @@ const TEST_CONFIG: GfsUploadConfig = {
 
 const principal = { drive: 'main', ownerSubject: 'user-1', primarySubject: 'user-1' }
 const key = '11111111-1111-4111-8111-111111111111'
+const authorityUser = '21111111-1111-4111-8111-111111111111'
+const authoritySession = '31111111-1111-4111-8111-111111111111'
+const authorityResource = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+
+function actionAuthority(input?: { jti?: string; accessPathId?: string; action?: string }) {
+  const now = Math.floor(Date.now() / 1000)
+  return {
+    binding: {
+      version: 2 as const,
+      userId: authorityUser,
+      sid: authoritySession,
+      sessionVersion: 1,
+      delegationJti: input?.jti ?? '41111111-1111-4111-8111-111111111111',
+      operationId: 'gfs.write' as const,
+      resource: {
+        environmentId: 'development:local-cluster',
+        type: 'gfs_resource',
+        canonicalId: `gfs_resource:${authorityResource}`,
+        logicalId: authorityResource,
+        displayName: authorityResource,
+      },
+      target: {
+        drive: 'main',
+        resourceId: authorityResource,
+        action: input?.action ?? 'upload',
+      },
+      targetHash: 'ath1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      accessPathId: input?.accessPathId ?? 'ap1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      authorizationRevision: 'ar1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      pathKind: 'direct' as const,
+      effectiveTeamId: null,
+      behaviorBindingHash: 'abh1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    },
+    sourceIssuedAt: now,
+    sourceExpiresAt: now + 300,
+  }
+}
 
 let tempRoot: string
 afterEach(async () => {
@@ -461,7 +517,7 @@ afterEach(async () => {
 function service(
   db: MemoryDb,
   config: GfsUploadConfig = TEST_CONFIG,
-  overrides: Partial<Pick<UploadSessionServiceDeps, 'now' | 'finalize' | 'tx'>> = {}
+  overrides: Partial<Pick<UploadSessionServiceDeps, 'now' | 'finalize' | 'tx' | 'authorize'>> = {}
 ): GfsUploadSessionService {
   return new GfsUploadSessionService({
     db,
@@ -559,6 +615,58 @@ async function settleWithin<T>(
 }
 
 describe('GfsUploadSessionService', () => {
+  it('persists non-bearer v2 origin provenance and rejects continuation substitution', async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-authority-'))
+    const db = new MemoryDb()
+    const uploads = service(db)
+    const initiatingAuthority = actionAuthority()
+    const v2Principal = {
+      drive: 'main',
+      ownerSubject: authorityUser,
+      primarySubject: authorityUser,
+      actionAuthority: initiatingAuthority,
+    }
+    const created = await uploads.create({
+      ...v2Principal,
+      operation: 'create',
+      parentRid: authorityResource,
+      name: 'bound.bin',
+      sizeBytes: 0,
+      idempotencyKey: '51111111-1111-4111-8111-111111111111',
+    })
+
+    expect(db.sessions[0]?.action_authority).toEqual(initiatingAuthority)
+    expect(JSON.stringify(db.sessions[0])).not.toContain('Bearer ')
+
+    await expect(
+      uploads.get(created.session.uploadId, {
+        ...v2Principal,
+        actionAuthority: actionAuthority({
+          jti: '61111111-1111-4111-8111-111111111111',
+          action: 'upload_part',
+        }),
+      })
+    ).resolves.toMatchObject({ uploadId: created.session.uploadId })
+
+    await expect(
+      uploads.get(created.session.uploadId, {
+        ...v2Principal,
+        actionAuthority: actionAuthority({
+          jti: '71111111-1111-4111-8111-111111111111',
+          accessPathId: 'ap1_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        }),
+      })
+    ).rejects.toMatchObject({ code: 'forbidden' })
+
+    await expect(
+      uploads.get(created.session.uploadId, {
+        drive: 'main',
+        ownerSubject: authorityUser,
+        primarySubject: authorityUser,
+      })
+    ).rejects.toMatchObject({ code: 'forbidden' })
+  })
+
   it('accepts exactly 200 MiB, rejects one byte over before allocation, and enforces part-count geometry', async () => {
     tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-boundary-'))
     const input = {
@@ -571,11 +679,11 @@ describe('GfsUploadSessionService', () => {
     const exactDb = new MemoryDb()
     const exact = await service(exactDb, CONFIG).create({
       ...input,
-      sizeBytes: GFS_UPLOAD_V2_PRODUCT_MAX_BYTES,
+      sizeBytes: GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES,
       idempotencyKey: '11111111-1111-4111-8111-111111111112',
     })
     expect(exact.created).toBe(true)
-    expect(exact.session.expectedBytes).toBe(GFS_UPLOAD_V2_PRODUCT_MAX_BYTES)
+    expect(exact.session.expectedBytes).toBe(GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES)
     expect(exact.session.partBytes).toBe(8 * 1024 * 1024)
     expect(exact.session.partCount).toBe(25)
     expect(exactDb.sessions).toHaveLength(1)
@@ -584,7 +692,7 @@ describe('GfsUploadSessionService', () => {
     await expect(
       service(overDb, CONFIG).create({
         ...input,
-        sizeBytes: GFS_UPLOAD_V2_PRODUCT_MAX_BYTES + 1,
+        sizeBytes: GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES + 1,
         idempotencyKey: '11111111-1111-4111-8111-111111111113',
       })
     ).rejects.toMatchObject({ code: 'payload_too_large' })
@@ -594,11 +702,88 @@ describe('GfsUploadSessionService', () => {
     await expect(
       service(partCountDb, { ...CONFIG, maxPartCount: 24 }).create({
         ...input,
-        sizeBytes: GFS_UPLOAD_V2_PRODUCT_MAX_BYTES,
+        sizeBytes: GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES,
         idempotencyKey: '11111111-1111-4111-8111-111111111114',
       })
     ).rejects.toMatchObject({ code: 'payload_too_large' })
     expect(partCountDb.sessions).toHaveLength(0)
+  })
+
+  it.each([
+    ['100 MiB', 100 * 1024 * 1024],
+    ['250 MiB', 250 * 1024 * 1024],
+    ['300 MiB', 300 * 1024 * 1024],
+  ] as const)(
+    'advertises and enforces the configured %s product policy before allocation',
+    async (_label, productMaxFileBytes) => {
+      tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-runtime-boundary-'))
+      const config = { ...CONFIG, productMaxFileBytes }
+      const capability = uploadCapabilities(true, config).resumableV2
+      expect(capability).toMatchObject({ enabled: true, maxFileBytes: productMaxFileBytes })
+
+      const input = {
+        ...principal,
+        operation: 'create' as const,
+        parentRid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        name: 'runtime-boundary.bin',
+      }
+      const exactDb = new MemoryDb()
+      const exact = await service(exactDb, config).create({
+        ...input,
+        sizeBytes: productMaxFileBytes,
+        idempotencyKey: '21111111-1111-4111-8111-111111111112',
+      })
+      expect(exact.session.expectedBytes).toBe(productMaxFileBytes)
+      expect(exactDb.sessions).toHaveLength(1)
+
+      const overDb = new MemoryDb()
+      await expect(
+        service(overDb, config).create({
+          ...input,
+          sizeBytes: productMaxFileBytes + 1,
+          idempotencyKey: '21111111-1111-4111-8111-111111111113',
+        })
+      ).rejects.toMatchObject({
+        code: 'payload_too_large',
+        message: `sizeBytes must be between 0 and ${productMaxFileBytes}`,
+      })
+      expect(overDb.sessions).toHaveLength(0)
+    }
+  )
+
+  it('admits exactly 1 GiB when product policy permits the protocol boundary', async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-protocol-boundary-'))
+    const config = { ...CONFIG, productMaxFileBytes: GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES }
+    const input = {
+      ...principal,
+      operation: 'create' as const,
+      parentRid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      name: 'protocol-boundary.bin',
+    }
+
+    const exactDb = new MemoryDb()
+    const exact = await service(exactDb, config).create({
+      ...input,
+      sizeBytes: GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES,
+      idempotencyKey: '21111111-1111-4111-8111-111111111115',
+    })
+    expect(exact.session.expectedBytes).toBe(GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES)
+    expect(exactDb.sessions).toHaveLength(1)
+  })
+
+  it('keeps zero-byte uploads valid with a positive configured product limit', async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-empty-file-'))
+    const db = new MemoryDb()
+    const created = await service(db, { ...CONFIG, productMaxFileBytes: 1 }).create({
+      ...principal,
+      operation: 'create',
+      parentRid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      name: 'empty.bin',
+      sizeBytes: 0,
+      idempotencyKey: '21111111-1111-4111-8111-111111111114',
+    })
+    expect(created.session.expectedBytes).toBe(0)
+    expect(created.session.partCount).toBe(0)
   })
 
   it(
@@ -661,6 +846,69 @@ describe('GfsUploadSessionService', () => {
       expect(duplicate.part.sha256).toBe(checksum(first))
     }
   )
+
+  it('replays an admitted create after the runtime product policy is lowered', async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-policy-replay-'))
+    const db = new MemoryDb()
+    const request = {
+      ...principal,
+      operation: 'create' as const,
+      parentRid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      name: 'admitted-before-policy-lowering.bin',
+      sizeBytes: 250 * 1024 * 1024,
+      idempotencyKey: '31111111-1111-4111-8111-111111111111',
+    }
+    const admitted = await service(db, {
+      ...CONFIG,
+      productMaxFileBytes: 300 * 1024 * 1024,
+    }).create(request)
+    expect(admitted.created).toBe(true)
+    expect(db.sessions).toHaveLength(1)
+
+    const lowered = service(db, { ...CONFIG, productMaxFileBytes: 100 * 1024 * 1024 })
+    const replay = await lowered.create(request)
+    expect(replay).toMatchObject({
+      created: false,
+      session: { uploadId: admitted.session.uploadId, expectedBytes: request.sizeBytes },
+    })
+    expect(db.sessions).toHaveLength(1)
+
+    await expect(
+      lowered.create({
+        ...request,
+        idempotencyKey: '31111111-1111-4111-8111-111111111112',
+      })
+    ).rejects.toMatchObject({ code: 'payload_too_large' })
+    expect(db.sessions).toHaveLength(1)
+
+    await expect(
+      lowered.create({ ...request, name: 'conflicting-name.bin' })
+    ).rejects.toMatchObject({
+      code: 'idempotency_conflict',
+    })
+    expect(db.sessions).toHaveLength(1)
+
+    const lookupsBeforeUnauthorizedAttempt = db.idempotencyLookupCount
+    const guarded = service(
+      db,
+      { ...CONFIG, productMaxFileBytes: 100 * 1024 * 1024 },
+      {
+        authorize: async input => {
+          if (input.ownerSubject !== principal.ownerSubject) throw new Error('not authorized')
+        },
+      }
+    )
+    await expect(
+      guarded.create({
+        ...request,
+        ownerSubject: 'user-2',
+        primarySubject: 'user-2',
+        sizeBytes: 1,
+      })
+    ).rejects.toThrow('not authorized')
+    expect(db.idempotencyLookupCount).toBe(lookupsBeforeUnauthorizedAttempt)
+    expect(db.sessions).toHaveLength(1)
+  })
 
   it('does not double-decrement active parts after an unknown commit and failed reconciliation', async () => {
     tempRoot = await mkdtemp(join(tmpdir(), 'gfsc-upload-'))
@@ -735,7 +983,10 @@ describe('GfsUploadSessionService', () => {
     const committed = await uploads.putPart(
       created.session.uploadId,
       partGeometry(
-        { expectedBytes: TEST_CONFIG.preferredPartBytes, partBytes: TEST_CONFIG.preferredPartBytes },
+        {
+          expectedBytes: TEST_CONFIG.preferredPartBytes,
+          partBytes: TEST_CONFIG.preferredPartBytes,
+        },
         0
       ),
       createSha(payload),
@@ -809,23 +1060,13 @@ describe('GfsUploadSessionService', () => {
       idempotencyKey: '70707070-7070-4070-8070-707070707070',
     })
     let publishedPath = ''
-    const tx = new ThrowOnCommitTransactor(
-      { transaction: async fn => fn(db) },
-      2,
-      () => {
-        db.failSessionReconciliationReads = true
-      }
-    )
+    const tx = new ThrowOnCommitTransactor({ transaction: async fn => fn(db) }, 2, () => {
+      db.failSessionReconciliationReads = true
+    })
     const uploads = service(db, TEST_CONFIG, {
       tx,
       finalize: async session => {
-        publishedPath = join(
-          tempRoot,
-          '.uploads',
-          session.uploadId,
-          'parts',
-          'published.part'
-        )
+        publishedPath = join(tempRoot, '.uploads', session.uploadId, 'parts', 'published.part')
         await mkdir(join(tempRoot, '.uploads', session.uploadId, 'parts'), { recursive: true })
         await writeFile(publishedPath, 'published before completion response was lost')
         return { resourceId: 'resource-ambiguous', version: 1, sha256: 'b'.repeat(64) }

@@ -1,4 +1,6 @@
 import type { ReactNode } from 'react'
+import type { ChatLocalMatch } from '../../lib/chatLocalSearch'
+import type { ChatMessageSemanticModel } from '../../lib/chatMessageSemantics'
 import type { AgentChatMessage, AgentMessageActivity, TaskProgress } from '../../uiTypes'
 
 /**
@@ -17,6 +19,27 @@ export interface ChatThreadStateContextValue {
   handleLoadOlderMessages: () => Promise<void>
   activityByMessageId: Record<string, AgentMessageActivity>
   progressByMessageId: Record<string, TaskProgress>
+  localSearchQuery: string
+  localSearchCurrentMatch: ChatLocalMatch | null
+  semanticModelsByMessageId: ReadonlyMap<string, ChatMessageSemanticModel>
+  artifactPresentationScope?: string
+  artifactPresentationRevision?: number
+  hostAuthorityRevision?: number
+  getHostAuthorityEpoch?: (agentRef: string) => number
+  isArtifactPresentationScopeCurrent?: (
+    scope: string,
+    revision: number,
+    agentRef: string,
+    epoch: number
+  ) => boolean
+  chatPresentationRevision?: number
+  isChatPresentationCurrent?: (
+    chatId: string | null,
+    agentRef: string | null,
+    revision: number
+  ) => boolean
+  semanticFailuresByMessageId?: ReadonlyMap<string, Readonly<{ messageId: string; source: string }>>
+  canShowSemanticFailure?: (messageId: string, source: string) => boolean
 }
 
 export interface ChatThreadStateProviderProps {

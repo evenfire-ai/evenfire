@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { config } from '../config'
 import { FinishReason } from '../core/types'
+import { gfscProducer } from '../internalTools/__tests__/gfscProducer'
 import { createGfscClient } from '../internalTools/gfsClient'
 import type { SingleTurnProvider } from '../llm'
 import { getMcpHostJwtStateFilePath } from './mcpHostJwtState'
@@ -88,6 +89,7 @@ describe('WorkflowService approval gating', () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     config.mcpHostRuntimeAccessToken = originalMcpHostRuntimeAccessToken
     config.mcpHostRuntimeRefreshToken = originalMcpHostRuntimeRefreshToken
     config.mcpHostGatewayUrl = originalMcpHostGatewayUrl
@@ -355,6 +357,7 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     if (originalOutputDir === undefined) delete process.env.CLERUM_OUTPUT_DIR
     else process.env.CLERUM_OUTPUT_DIR = originalOutputDir
     if (originalMounts === undefined) delete process.env.CLERUM_CONTEXT_FILES_MOUNTS
@@ -475,6 +478,22 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
     )
   })
 
+  it('does not register the workspace upload tools even when the recipe names them', async () => {
+    gfsGate.enabled = true
+    process.env.MCP_HOST_GFS_SCOPES = 'gfs.read,gfs.write'
+
+    const names = await toolNamesExposedToProvider([
+      'clerum__gfs_write',
+      'clerum__gfs_write_from_workspace',
+      'clerum__gfs_create_file_from_workspace',
+    ])
+
+    // A step has no caller root to read from.
+    expect(names).toContain('clerum__gfs_write')
+    expect(names).not.toContain('clerum__gfs_write_from_workspace')
+    expect(names).not.toContain('clerum__gfs_create_file_from_workspace')
+  })
+
   it('does not register a GFS write tool for a read-only runtime credential', async () => {
     gfsGate.enabled = true
     process.env.MCP_HOST_GFS_SCOPES = 'gfs.read'
@@ -489,23 +508,44 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
     expect(names).not.toContain('clerum__gfs_write')
   })
 
-  it('dispatches workflow GFS calls through the existing gfsc client boundary', async () => {
+  it('dispatches workflow GFS calls through the existing gfsc client boundary, bounded by the step', async () => {
     gfsGate.enabled = true
     process.env.MCP_HOST_GFS_SCOPES = 'gfs.read'
-    gfsClient.read.mockResolvedValue({ content: 'granted file content' })
+    const release = vi.fn()
+    gfsClient.read.mockResolvedValue({
+      source: {
+        kind: 'gfs',
+        drive: 'main',
+        resourceId: '0123456789abcdef0123456789abcdef',
+        gfsUri: 'gfs://main/0123456789abcdef0123456789abcdef',
+        version: 1,
+        name: 'note.txt',
+      },
+      bytes: Buffer.from('granted file content'),
+      reservation: { release },
+    })
+    // The step starts at T and the model takes 30 s before it asks for the
+    // read. The call must carry the step's own end (T + 120 s), not a fresh
+    // full timeout from the moment of the call (T + 150 s).
+    const T = 1_900_000_000_000
+    let clock = T
+    vi.spyOn(Date, 'now').mockImplementation(() => clock)
     const provider = makeProvider()
     vi.mocked(provider.completeSingleTurnWithTools)
-      .mockResolvedValueOnce({
-        content: '',
-        tool_calls: [
-          {
-            id: 'gfs-read-1',
-            name: 'clerum__gfs_read',
-            arguments: { drive: 'main', resourceId: '0123456789abcdef0123456789abcdef' },
-          },
-        ],
-        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-        finish_reason: FinishReason.ToolUse,
+      .mockImplementationOnce(async () => {
+        clock += 30_000
+        return {
+          content: '',
+          tool_calls: [
+            {
+              id: 'gfs-read-1',
+              name: 'clerum__gfs_read',
+              arguments: { drive: 'main', resourceId: '0123456789abcdef0123456789abcdef' },
+            },
+          ],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          finish_reason: FinishReason.ToolUse,
+        }
       })
       .mockResolvedValueOnce({
         content: 'Read completed.',
@@ -525,6 +565,7 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
       stepId: 'gfs-read-step',
       instruction: 'Read the granted file.',
       allowedTools: { include: ['clerum__gfs_read'] },
+      timeoutSeconds: 120,
     })
 
     expect(result.status).toBe('completed')
@@ -535,10 +576,196 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
         result: expect.objectContaining({ success: true }),
       }),
     ])
-    expect(gfsClient.read).toHaveBeenCalledWith({
-      drive: 'main',
-      resourceId: '0123456789abcdef0123456789abcdef',
+    expect(createGfscClient).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(createGfscClient).mock.calls[0]?.[1]).toEqual({ maxRetryWaitMs: 120_000 })
+    expect(gfsClient.read).toHaveBeenCalledTimes(1)
+    const [args, call] = gfsClient.read.mock.calls[0] ?? []
+    expect(args).toEqual({ drive: 'main', resourceId: '0123456789abcdef0123456789abcdef' })
+    expect(call).toMatchObject({
+      signal: expect.any(AbortSignal),
+      deadlineMs: T + 120_000,
+      timeoutMs: expect.any(Number),
+      budget: expect.any(Object),
     })
+    expect(release).toHaveBeenCalledOnce()
+  })
+
+  it('fails the step, without rejecting, when the gfsc client cannot be created', async () => {
+    gfsGate.enabled = true
+    process.env.MCP_HOST_GFS_SCOPES = 'gfs.read'
+    vi.mocked(createGfscClient).mockImplementationOnce(() => {
+      throw new Error('gfsc client maxRetryWaitMs must be a non-negative number, got NaN')
+    })
+    const provider = makeProvider()
+    const service = new WorkflowService('recipe-1', {
+      llmFactory: () => provider,
+      mcpClientFactory: () => {
+        throw new Error('mcp client must not be created in this GFS gate test')
+      },
+    })
+    service.configure({ provider: 'openai', apiKey: 'fake-api-key', model: 'gpt-4o' })
+
+    const result = await service.executeStep({
+      stepId: 'gfs-client-fails',
+      instruction: 'Read the granted file.',
+      allowedTools: { include: ['clerum__gfs_read'] },
+    })
+
+    // Witness: the step reached the client construction.
+    expect(createGfscClient).toHaveBeenCalledTimes(1)
+    expect(result).toMatchObject({ stepId: 'gfs-client-fails', status: 'failed' })
+    expect(result.error).toContain('maxRetryWaitMs')
+    expect(provider.completeSingleTurnWithTools).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['links', 'https://profile.example.com'],
+    ['leaves unlinked', null],
+  ])('%s workflow GFS results with the configured profile-ui base', async (_label, base) => {
+    gfsGate.enabled = true
+    process.env.MCP_HOST_GFS_SCOPES = 'gfs.read'
+    const savedBase = config.profileUiBaseUrl
+    config.profileUiBaseUrl = base
+    const producer = await gfscProducer()
+    const rid = '0123456789abcdef0123456789abcdef'
+    gfsClient.stat.mockResolvedValue(
+      producer.ok(
+        producer.toView({
+          resourceId: rid,
+          drive: 'main',
+          parentResourceId: null,
+          name: 'note.txt',
+          kind: 'file',
+          pathCache: '/note.txt',
+          version: 1,
+          bytes: 4,
+          blobKey: null,
+          contentSha256: null,
+          deletedAt: null,
+          updatedAt: '2026-11-01T10:00:00.000Z',
+        })
+      )
+    )
+    const provider = makeProvider()
+    vi.mocked(provider.completeSingleTurnWithTools)
+      .mockResolvedValueOnce({
+        content: '',
+        tool_calls: [
+          {
+            id: 'gfs-stat-1',
+            name: 'clerum__gfs_stat',
+            arguments: { drive: 'main', resourceId: rid },
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.ToolUse,
+      })
+      .mockResolvedValueOnce({
+        content: 'Stat completed.',
+        tool_calls: [],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.Stop,
+      })
+    const service = new WorkflowService('recipe-1', {
+      llmFactory: () => provider,
+      mcpClientFactory: () => {
+        throw new Error('mcp client must not be created in this GFS link test')
+      },
+    })
+    service.configure({ provider: 'openai', apiKey: 'fake-api-key', model: 'gpt-4o' })
+
+    try {
+      const result = await service.executeStep({
+        stepId: 'gfs-stat-step',
+        instruction: 'Stat the granted file.',
+        allowedTools: { include: ['clerum__gfs_stat'] },
+      })
+      expect(result.status).toBe('completed')
+      const [, followUp] = vi.mocked(provider.completeSingleTurnWithTools).mock.calls
+      const toolResult = JSON.stringify(followUp?.[0])
+      // Witness: the stat result reached the model.
+      expect(toolResult).toContain(`gfs://main/${rid}`)
+      if (base) expect(toolResult).toContain(`${base}/open/files?uri=`)
+      else expect(toolResult).not.toContain('webLink')
+    } finally {
+      config.profileUiBaseUrl = savedBase
+    }
+  })
+
+  it.each([
+    ['links', 'https://profile.example.com'],
+    ['leaves unlinked', null],
+  ])('%s workflow GFS write results with the configured profile-ui base', async (_label, base) => {
+    gfsGate.enabled = true
+    process.env.MCP_HOST_GFS_SCOPES = 'gfs.read,gfs.write'
+    const savedBase = config.profileUiBaseUrl
+    config.profileUiBaseUrl = base
+    const producer = await gfscProducer()
+    const rid = '0123456789abcdef0123456789abcdef'
+    // gfsc answers a write with the view of the file at its new version.
+    gfsClient.write.mockResolvedValue(
+      producer.ok(
+        producer.toView({
+          resourceId: rid,
+          drive: 'main',
+          parentResourceId: null,
+          name: 'note.txt',
+          kind: 'file',
+          pathCache: '/note.txt',
+          version: 2,
+          bytes: 5,
+          blobKey: null,
+          contentSha256: null,
+          deletedAt: null,
+          updatedAt: '2026-11-01T10:00:00.000Z',
+        })
+      )
+    )
+    const provider = makeProvider()
+    vi.mocked(provider.completeSingleTurnWithTools)
+      .mockResolvedValueOnce({
+        content: '',
+        tool_calls: [
+          {
+            id: 'gfs-write-1',
+            name: 'clerum__gfs_write',
+            arguments: { drive: 'main', resourceId: rid, content: 'hello', ifMatch: 1 },
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.ToolUse,
+      })
+      .mockResolvedValueOnce({
+        content: 'Write completed.',
+        tool_calls: [],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.Stop,
+      })
+    const service = new WorkflowService('recipe-1', {
+      llmFactory: () => provider,
+      mcpClientFactory: () => {
+        throw new Error('mcp client must not be created in this GFS link test')
+      },
+    })
+    service.configure({ provider: 'openai', apiKey: 'fake-api-key', model: 'gpt-4o' })
+
+    try {
+      const result = await service.executeStep({
+        stepId: 'gfs-write-step',
+        instruction: 'Write the granted file.',
+        allowedTools: { include: ['clerum__gfs_write'] },
+      })
+      expect(result.status).toBe('completed')
+      expect(gfsClient.write).toHaveBeenCalledTimes(1)
+      const [, followUp] = vi.mocked(provider.completeSingleTurnWithTools).mock.calls
+      const toolResult = JSON.stringify(followUp?.[0])
+      // Witness: the write result reached the model.
+      expect(toolResult).toContain(`gfs://main/${rid}`)
+      if (base) expect(toolResult).toContain(`${base}/open/files?uri=`)
+      else expect(toolResult).not.toContain('webLink')
+    } finally {
+      config.profileUiBaseUrl = savedBase
+    }
   })
 
   it('fails closed when toolChoice is required but no allowed tool is available', async () => {

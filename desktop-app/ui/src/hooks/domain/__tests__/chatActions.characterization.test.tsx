@@ -59,13 +59,18 @@ describe('handleDeleteChat', () => {
     expect(result.current.sessionStateByChatKey[key]?.state).toBe('processing')
 
     await act(async () => {
-      await result.current.handleDeleteChat(chatId)
+      const deletion = await result.current.captureChatDeleteFence('agent-x')
+      await result.current.handleDeleteChat(chatId, deletion)
     })
 
     // ack tore down the SSE subscription (no handler left) so a late terminal
     // can't resurrect the deleted chat.
     expect(clerum.hasProgressHandler('task-del')).toBe(false)
-    expect(clerum.chat.delete).toHaveBeenCalledWith('agent-x', chatId)
+    expect(clerum.chat.delete).toHaveBeenCalledWith(
+      'agent-x',
+      chatId,
+      expect.objectContaining({ version: 1, bindingGeneration: 1 })
+    )
     // D.5 review #5: the deleted chat's session-state entry is dropped.
     expect(result.current.sessionStateByChatKey[key]).toBeUndefined()
     // It was the only/active chat → a fresh chat is created and selected.
@@ -107,15 +112,17 @@ describe('cancelTask', () => {
 })
 
 describe('resetChat / clearActiveChat', () => {
-  it('resetChat wipes chat list, active chat, session-state and messages', async () => {
-    const { result } = renderController()
+  it('resetChat with the sign-out wipes chat list, active chat, session-state and messages', async () => {
+    const { result, rerender } = renderController()
     await settleMount()
     await sendLiveTask(result, 'task-reset')
     expect(result.current.chatList.length).toBeGreaterThan(0)
     expect(Object.keys(result.current.sessionStateByChatKey).length).toBeGreaterThan(0)
 
+    // resetChat runs with the sign-out; the list empties with the scope.
     await act(async () => {
       result.current.resetChat()
+      rerender({ isAuthenticated: false })
     })
 
     expect(result.current.chatList).toEqual([])

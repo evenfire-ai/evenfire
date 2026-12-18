@@ -1,12 +1,12 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useRouter } from 'next/navigation'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { SectionSearchInput } from '@components/SectionSearchInput'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { IconPluginSdk } from '@components/Sidebar/icons'
+import { SubscriptionCapabilityNotice } from '@components/SubscriptionCapabilityNotice'
 import { TablePanelHeader } from '@components/TablePanelHeader'
 import { useToast } from '@components/Toast'
 import { IconRefresh, IconX } from '@components/icons'
@@ -30,10 +30,26 @@ import {
   searchPluginWorkloadSdkInvocations,
   upsertPluginWorkloadSdkGrant,
 } from '@lib/api'
-import { useLlmAllowedModels } from '@lib/hooks/useLlmAllowedModels'
 import {
+  type CodexSubscriptionConnectionView,
+  isAssignableCodexGrant,
+  listCodexConnectionModels,
+  listCodexSubscriptionConnections,
+} from '@lib/codexSubscription'
+import { isDisabledCapabilityError } from '@lib/codexSubscriptionFeature'
+import {
+  type GrokSubscriptionConnectionView,
+  isAssignableGrokGrant,
+  listGrokConnectionModels,
+  listGrokSubscriptionConnections,
+} from '@lib/grokSubscription'
+import { useLlmAllowedModels } from '@lib/hooks/useLlmAllowedModels'
+import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilities'
+import {
+  GROK_SUBSCRIPTION_PROVIDER,
   LLM_PROVIDER_OPTIONS,
   type LlmProvider,
+  OPENAI_SUBSCRIPTION_PROVIDER,
   buildPromptBridgeTargetPolicy,
   getModelOptions,
   getPromptBridgeCredentialSlotOptions,
@@ -119,7 +135,6 @@ async function fetchUsersByRefs(userRefs: string[]): Promise<AdminUser[]> {
 }
 
 export default function PluginWorkloadSdkPage() {
-  const router = useRouter()
   const { confirm, confirmDialog } = useConfirmDialog()
   const { showToast } = useToast()
   const [view, setView] = useState<SdkView>('grants')
@@ -302,74 +317,82 @@ export default function PluginWorkloadSdkPage() {
             </>
           }
           subtitle="Per-recipe capability grants, quota, and invocation audit for promptBridge and clientNotifications."
-          actions={
-            <>
-              {view === 'grants' ? (
-                <>
-                  <SectionSearchInput
-                    value={grantSearch}
-                    onChange={setGrantSearch}
-                    placeholder="Search grants"
-                    ariaLabel="Search grants"
-                    disabled={
-                      grantsInitialLoad ||
-                      legacyInventoryLoading ||
-                      Boolean(legacyInventoryError) ||
-                      Boolean(grantsError)
-                    }
-                  />
-                  <Button
-                    type="button"
-                    className="cu-btn--icon cu-btn--toolbar"
-                    onClick={() => void loadGrants()}
-                    disabled={grantsLoading}
-                    aria-label="Refresh grants"
-                  >
-                    <IconRefresh
-                      className={grantsLoading ? 'cu-spin' : undefined}
-                      width={18}
-                      height={18}
-                    />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setView('invocations')}
-                  >
-                    Invocations
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="sm"
-                    onClick={() => setEditing('new')}
-                    disabled={
-                      grantsInitialLoad ||
-                      legacyInventoryLoading ||
-                      Boolean(legacyInventoryError) ||
-                      Boolean(grantsError)
-                    }
-                  >
-                    New grant
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  type="button"
-                  className="cu-btn--icon cu-btn--toolbar"
-                  onClick={() => void loadInvocations()}
-                  disabled={invocationsLoading}
-                  aria-label="Refresh invocations"
-                >
-                  <IconRefresh
-                    className={invocationsLoading ? 'cu-spin' : undefined}
-                    width={18}
-                    height={18}
-                  />
-                </Button>
-              )}
-            </>
+          secondaryActions={
+            view === 'grants' ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setView('invocations')}
+              >
+                Invocations
+              </Button>
+            ) : undefined
+          }
+          refreshAction={
+            view === 'grants' ? (
+              <Button
+                type="button"
+                className="cu-btn--icon cu-btn--toolbar"
+                onClick={() => void loadGrants()}
+                disabled={grantsLoading}
+                aria-label="Refresh grants"
+              >
+                <IconRefresh
+                  className={grantsLoading ? 'cu-spin' : undefined}
+                  width={18}
+                  height={18}
+                />
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                className="cu-btn--icon cu-btn--toolbar"
+                onClick={() => void loadInvocations()}
+                disabled={invocationsLoading}
+                aria-label="Refresh invocations"
+              >
+                <IconRefresh
+                  className={invocationsLoading ? 'cu-spin' : undefined}
+                  width={18}
+                  height={18}
+                />
+              </Button>
+            )
+          }
+          search={
+            view === 'grants' ? (
+              <SectionSearchInput
+                value={grantSearch}
+                onChange={setGrantSearch}
+                placeholder="Search grants"
+                ariaLabel="Search grants"
+                disabled={
+                  grantsInitialLoad ||
+                  legacyInventoryLoading ||
+                  Boolean(legacyInventoryError) ||
+                  Boolean(grantsError)
+                }
+              />
+            ) : undefined
+          }
+          primaryAction={
+            view === 'grants' ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => setEditing('new')}
+                disabled={
+                  grantsInitialLoad ||
+                  legacyInventoryLoading ||
+                  Boolean(legacyInventoryError) ||
+                  Boolean(grantsError)
+                }
+              >
+                New grant
+              </Button>
+            ) : undefined
           }
         />
 
@@ -427,6 +450,9 @@ function GrantFormModal({
   onSaved: () => void
 }) {
   const { showToast } = useToast()
+  const subscriptionCapabilities = useSubscriptionCapabilities()
+  const grokEnabled =
+    subscriptionCapabilities.capabilities?.providers['grok-subscription']?.enabled ?? false
   const isEdit = grant !== null
   const initialRecipeInfo = sdkRecipes.find(
     recipe => recipe.namespace === grant?.recipeNamespace && recipe.name === grant?.recipeName
@@ -454,6 +480,20 @@ function GrantFormModal({
   const [targetModel, setTargetModel] = useState('')
   const [credentialSlot, setCredentialSlot] = useState('')
   const [availableCredentialKeys, setAvailableCredentialKeys] = useState<string[]>([])
+  // Codex (oauth-broker) targets choose an EXISTING permitted subscription
+  // grant instead of a Secret data key. Only connected grants with a ready
+  // catalog are listed, and the model picker narrows to that grant's enabled
+  // non-stale models — the same "choose, don't create" lock Hosts follow.
+  const isCodexProvider = modelProvider === OPENAI_SUBSCRIPTION_PROVIDER
+  const isGrokProvider = modelProvider === GROK_SUBSCRIPTION_PROVIDER
+  const isBrokerProvider = isCodexProvider || isGrokProvider
+  const [codexConnectionRef, setCodexConnectionRef] = useState('')
+  const [codexConnections, setCodexConnections] = useState<CodexSubscriptionConnectionView[]>([])
+  const [grokConnections, setGrokConnections] = useState<GrokSubscriptionConnectionView[]>([])
+  const [codexModels, setCodexModels] = useState<string[]>([])
+  const [grantInventoryError, setGrantInventoryError] = useState('')
+  const [grantInventoryLoading, setGrantInventoryLoading] = useState(false)
+  const [grantInventoryRetryNonce, setGrantInventoryRetryNonce] = useState(0)
   const [allowedEventTypes, setAllowedEventTypes] = useState(
     (grant?.allowedEventTypes ?? []).join(', ')
   )
@@ -516,6 +556,73 @@ function GrantFormModal({
       cancelled = true
     }
   }, [])
+  useEffect(() => {
+    if (!isCodexProvider) return
+    const controller = new AbortController()
+    setGrantInventoryLoading(true)
+    listCodexSubscriptionConnections({ signal: controller.signal })
+      .then(connections => {
+        if (controller.signal.aborted) return
+        setCodexConnections(connections.filter(isAssignableCodexGrant))
+        setGrantInventoryError('')
+      })
+      .catch(err => {
+        if (controller.signal.aborted || isDisabledCapabilityError(err)) return
+        setGrantInventoryError(
+          err instanceof Error && err.message ? err.message : 'Could not load ChatGPT subscriptions'
+        )
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setGrantInventoryLoading(false)
+      })
+    return () => controller.abort()
+  }, [grantInventoryRetryNonce, isCodexProvider])
+  useEffect(() => {
+    if (!isGrokProvider) return
+    const controller = new AbortController()
+    setGrantInventoryLoading(true)
+    listGrokSubscriptionConnections({ signal: controller.signal })
+      .then(connections => {
+        if (controller.signal.aborted) return
+        setGrokConnections(connections.filter(isAssignableGrokGrant))
+        setGrantInventoryError('')
+      })
+      .catch(err => {
+        if (controller.signal.aborted || isDisabledCapabilityError(err)) return
+        setGrantInventoryError(
+          err instanceof Error && err.message ? err.message : 'Could not load Grok subscriptions'
+        )
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setGrantInventoryLoading(false)
+      })
+    return () => controller.abort()
+  }, [grantInventoryRetryNonce, isGrokProvider])
+  useEffect(() => {
+    if (!isBrokerProvider || !codexConnectionRef) {
+      setCodexModels([])
+      return
+    }
+    // A catalog belongs to one connection: drop the previous connection's
+    // models so they cannot be added under this connection's reference.
+    setCodexModels([])
+    const controller = new AbortController()
+    const loader = isGrokProvider ? listGrokConnectionModels : listCodexConnectionModels
+    loader(codexConnectionRef, { signal: controller.signal })
+      .then(models => {
+        if (controller.signal.aborted) return
+        setCodexModels(models.filter(row => row.enabled && !row.stale).map(row => row.model))
+      })
+      .catch(err => {
+        if (!controller.signal.aborted)
+          setGrantInventoryError(
+            err instanceof Error ? err.message : 'Could not load subscription models'
+          )
+      })
+    return () => {
+      controller.abort()
+    }
+  }, [isBrokerProvider, isGrokProvider, codexConnectionRef, grantInventoryRetryNonce])
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
 
@@ -580,17 +687,21 @@ function GrantFormModal({
   const callersList = parseList(allowedCallers)
   const wildcardPresent =
     promptTargets.some(target =>
-      [target.targetRef, target.provider, target.model, target.credentialSlot].some(value =>
-        value.includes('*')
-      )
+      [
+        target.targetRef,
+        target.provider,
+        target.model,
+        target.credentialSlot,
+        target.connectionRef ?? '',
+      ].some(value => value.includes('*'))
     ) ||
     hasWildcard(eventTypesList) ||
     hasWildcard(parseList(allowedTargetRefs)) ||
     hasWildcard(callersList)
 
   const providerModelOptions = useMemo(
-    () => getModelOptions(allowedCatalog, modelProvider),
-    [allowedCatalog, modelProvider]
+    () => (isBrokerProvider ? codexModels : getModelOptions(allowedCatalog, modelProvider)),
+    [allowedCatalog, codexModels, isBrokerProvider, modelProvider]
   )
   const credentialSlotOptions = useMemo(
     () => getPromptBridgeCredentialSlotOptions(modelProvider, availableCredentialKeys),
@@ -623,13 +734,14 @@ function GrantFormModal({
     setError('')
     // Edit mode: the upsert is a full-column overwrite, and the form does not expose
     // the quota fields. Round-trip every quota key from the original grant except the
-    // deprecated per-run keys (no longer enforced, issue #348) so editing does not
-    // silently wipe values configured outside this form.
+    // deprecated ones (per-run: issue #348; maxOutputTokens — no longer enforced)
+    // so editing does not silently wipe values configured outside this form.
     const quotaLimits: PluginWorkloadSdkGrantInput['quotaLimits'] = {}
     if (grant) {
       const {
         maxRequestsPerRun: _d1,
         maxNotificationsPerRun: _d2,
+        maxOutputTokens: _d3,
         ...keptQuotaLimits
       } = grant.quotaLimits
       Object.assign(quotaLimits, keptQuotaLimits)
@@ -674,8 +786,11 @@ function GrantFormModal({
   function addPromptTarget() {
     const model = targetModel.trim()
     const slot = credentialSlot.trim()
+    const connectionRef = codexConnectionRef.trim()
     const ref = targetRef.trim() || `${modelProvider}-${model}-${promptTargets.length + 1}`
-    if (!model || !slot || !ref) return
+    // Codex targets bind a permitted subscription grant and carry no static
+    // Secret slot; API-key targets keep requiring a provider-owned slot.
+    if (!model || !ref || (isBrokerProvider ? !connectionRef : !slot)) return
     if (
       promptTargets.some(
         target =>
@@ -687,7 +802,9 @@ function GrantFormModal({
     }
     setPromptTargets(current => [
       ...current,
-      { targetRef: ref, provider: modelProvider, model, credentialSlot: slot },
+      isBrokerProvider
+        ? { targetRef: ref, provider: modelProvider, model, credentialSlot: '', connectionRef }
+        : { targetRef: ref, provider: modelProvider, model, credentialSlot: slot },
     ])
     setTargetRef('')
     setTargetModel('')
@@ -735,6 +852,25 @@ function GrantFormModal({
         </div>
         <form onSubmit={handleSubmit}>
           <div className="cu-modal-panel__body">
+            <SubscriptionCapabilityNotice state={subscriptionCapabilities} />
+            {grantInventoryLoading ? (
+              <p className="cu-muted" role="status">
+                Loading subscription options…
+              </p>
+            ) : null}
+            {grantInventoryError ? (
+              <div className="cu-banner cu-banner--error" role="alert">
+                <span>{grantInventoryError}</span>
+                <Button
+                  type="button"
+                  className="cu-btn--sm"
+                  variant="ghost"
+                  onClick={() => setGrantInventoryRetryNonce(value => value + 1)}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : null}
             {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
 
             <FormSection title="Recipe binding">
@@ -807,9 +943,12 @@ function GrantFormModal({
                       setModelProvider(next)
                       setTargetModel('')
                       setCredentialSlot('')
+                      setCodexConnectionRef('')
                     }}
                   >
-                    {LLM_PROVIDER_OPTIONS.map(option => (
+                    {LLM_PROVIDER_OPTIONS.filter(
+                      option => option.value !== GROK_SUBSCRIPTION_PROVIDER || grokEnabled
+                    ).map(option => (
                       <option key={option.value} value={option.value}>
                         {option.label}
                       </option>
@@ -841,26 +980,58 @@ function GrantFormModal({
                     ))}
                   </SelectInput>
                 </Field>
-                <Field
-                  label="Credential slot"
-                  htmlFor="sdk-credential-slot"
-                  required
-                  description="Sanitized Secret data-key identity owned by this provider. Its value is never displayed or sent to the workload."
-                >
-                  <SelectInput
-                    id="sdk-credential-slot"
-                    compact
-                    value={credentialSlot}
-                    onChange={e => setCredentialSlot(e.target.value)}
+                {isBrokerProvider ? (
+                  <Field
+                    label={isGrokProvider ? 'Grok subscription' : 'Codex subscription'}
+                    htmlFor="sdk-codex-connection"
+                    required
+                    description={
+                      isGrokProvider
+                        ? 'Choose an existing connected Grok subscription grant. Grants are created in Secrets & Connections; this policy only selects one.'
+                        : 'Choose an existing connected ChatGPT subscription grant. Grants are created in Secrets & Connections; this policy only selects one, and only its enabled models can be added.'
+                    }
                   >
-                    <option value="">Select provider-owned slot…</option>
-                    {credentialSlotOptions.map(slot => (
-                      <option key={slot} value={slot}>
-                        {slot}
-                      </option>
-                    ))}
-                  </SelectInput>
-                </Field>
+                    <SelectInput
+                      id="sdk-codex-connection"
+                      compact
+                      value={codexConnectionRef}
+                      onChange={e => {
+                        setCodexConnectionRef(e.target.value)
+                        setTargetModel('')
+                      }}
+                    >
+                      <option value="">Select connected subscription…</option>
+                      {(isGrokProvider ? grokConnections : codexConnections).map(connection => (
+                        <option key={connection.connectionKey} value={connection.connectionKey}>
+                          {connection.displayName
+                            ? `${connection.displayName} (${connection.connectionKey})`
+                            : connection.connectionKey}
+                        </option>
+                      ))}
+                    </SelectInput>
+                  </Field>
+                ) : (
+                  <Field
+                    label="Credential slot"
+                    htmlFor="sdk-credential-slot"
+                    required
+                    description="Sanitized Secret data-key identity owned by this provider. Its value is never displayed or sent to the workload."
+                  >
+                    <SelectInput
+                      id="sdk-credential-slot"
+                      compact
+                      value={credentialSlot}
+                      onChange={e => setCredentialSlot(e.target.value)}
+                    >
+                      <option value="">Select provider-owned slot…</option>
+                      {credentialSlotOptions.map(slot => (
+                        <option key={slot} value={slot}>
+                          {slot}
+                        </option>
+                      ))}
+                    </SelectInput>
+                  </Field>
+                )}
                 <Field
                   label="Target reference"
                   htmlFor="sdk-target-ref"
@@ -880,7 +1051,10 @@ function GrantFormModal({
                       type="button"
                       size="sm"
                       onClick={addPromptTarget}
-                      disabled={!targetModel.trim() || !credentialSlot.trim()}
+                      disabled={
+                        !targetModel.trim() ||
+                        (isBrokerProvider ? !codexConnectionRef.trim() : !credentialSlot.trim())
+                      }
                     >
                       Add target
                     </Button>
@@ -893,7 +1067,10 @@ function GrantFormModal({
                         <code>
                           {index === 0 ? 'default · ' : `fallback ${index} · `}
                           {target.targetRef}: {getProviderLabel(target.provider as LlmProvider)} /{' '}
-                          {target.model} / {target.credentialSlot}
+                          {target.model} /{' '}
+                          {target.connectionRef
+                            ? `sub:${target.provider}:${target.connectionRef}`
+                            : target.credentialSlot}
                         </code>
                         <Button
                           type="button"

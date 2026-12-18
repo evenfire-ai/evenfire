@@ -4,7 +4,8 @@
 #
 # Read-only. Run this and get a clean exit BEFORE flipping enforcement — the
 # 2026-05-15 attempt was rolled back because allow-k8s-api-egress-* targeted
-# the wrong IP. See docs/deploy/gcp.md §7 for the full runbook.
+# the wrong IP. See docs/deploy/production.md (Recommended rollout order /
+# Security non-negotiables) for the surrounding production guidance.
 #
 # Checks (blockers fail the run; the label audit is a WARN):
 #   0. Current NetworkPolicy enforcement state            (informational)
@@ -12,11 +13,16 @@
 #   2. allow-k8s-api-egress-* carries the endpoint IP in all 6 namespaces
 #   3. DNS egress to kube-dns ClusterIP present in every clerum namespace
 #   4. runtime-namespace pods with K8s-API RBAC carry the opt-in label  (WARN)
+#   5. llm-hooks: no policy grants a sealed guardrail hook pod egress (N5)
 #
 # Usage:
 #   make gcp-prod-np-preflight            # sets CONTEXT for you
 #   make gcp-dev-np-preflight
 #   CONTEXT=<kube-context> deploy/scripts/np-enforce-preflight.sh
+#
+# PROBE_HOOK_DNS=1 additionally execs one `getent hosts` inside a sealed hook pod
+# (check 5) and expects it to FAIL. Off by default: every other check here reads
+# cluster state only, and that one runs a command in a workload.
 #
 # CONTEXT MUST be passed explicitly — the script never inherits the current
 # kubectl context (per CLAUDE.md: the active context is not load-bearing).
@@ -40,6 +46,9 @@ K8S_API_NAMESPACES="channels control-plane mcp-host mcp-server rpc-proxy sandbox
 ALL_NAMESPACES="channels control-plane ingress mcp-host mcp-server profiles rpc-proxy sandbox-recipes sandbox-ui webhook-ingress"
 # HCC runtime namespaces — allow-k8s-api-egress-* is opt-in here (PR #314).
 RUNTIME_NAMESPACES="mcp-server rpc-proxy sandbox-recipes sandbox-ui"
+# Guardrail hook workloads. Deliberately NOT a runtime namespace: that list also
+# emits namespace-wide DNS, which N5 forbids for a hook declaring no egress.
+HOOKS_NS="${HOOKS_NS:-llm-hooks}"
 
 blockers=0
 warns=0
@@ -68,34 +77,7 @@ if [ -n "$OVERLAY" ]; then
     exit 2
   fi
   DERIVED="$(
-    kubectl kustomize "$OVERLAY_DIR" 2>/dev/null | RUBYOPT=--disable=gems ruby -ryaml -e '
-      docs = YAML.load_stream(STDIN.read).select { |doc| doc.is_a?(Hash) }
-      quote = lambda { |value| "'"'"'" + value.gsub("'"'"'", "'"'"'\\\\'"'"''"'"'") + "'"'"'" }
-      namespaces = docs
-        .select { |doc| doc["kind"] == "Namespace" && (doc.dig("metadata", "labels") || {})["app.kubernetes.io/part-of"] == "clerum" }
-        .map { |doc| doc.dig("metadata", "name") }
-        .compact
-        .uniq
-        .sort
-      static_k8s = docs
-        .select { |doc| doc["kind"] == "NetworkPolicy" }
-        .map { |doc| [doc.dig("metadata", "namespace"), doc.dig("metadata", "name")] }
-        .select { |_ns, name| name&.start_with?("allow-k8s-api-egress-") }
-        .map(&:first)
-        .compact
-      hcc = docs.find { |doc| doc["kind"] == "Deployment" && doc.dig("metadata", "name") == "host-context-controller" }
-      env = (((hcc || {}).dig("spec", "template", "spec", "containers") || []).first || {})["env"] || []
-      env_value = lambda do |name|
-        item = env.find { |entry| entry["name"] == name }
-        (item && item["value"] || "").split(",").map(&:strip).reject(&:empty?)
-      end
-      runtime = env_value.call("CONTEXT_MAPPER_RUNTIME_NAMESPACES")
-      minimal = env_value.call("CONTEXT_MAPPER_MINIMAL_INFRA_NAMESPACES")
-      k8s_api = (static_k8s + (runtime - minimal)).uniq.sort
-      puts "ALL_NAMESPACES=#{quote.call(namespaces.join(" "))}"
-      puts "K8S_API_NAMESPACES=#{quote.call(k8s_api.join(" "))}"
-      puts "RUNTIME_NAMESPACES=#{quote.call(runtime.join(" "))}"
-    '
+    kubectl kustomize "$OVERLAY_DIR" | RUBYOPT=--disable=gems ruby -ryaml "$REPO_ROOT/deploy/scripts/np-preflight-inventory.rb"
   )"
   if [ -z "$DERIVED" ]; then
     echo "ERROR: failed to derive namespace inventory from overlay $OVERLAY" >&2
@@ -277,6 +259,80 @@ EOF
 done
 if [ "$flagged" -eq 0 ]; then
   pass "no RBAC-empowered pod is missing the label in: $RUNTIME_NAMESPACES"
+fi
+echo
+
+# ── Check 5: llm-hooks sealed-hook egress (N5) ──────────────────────────────
+# A guardrail hook that declares no egressBindings must reach NOTHING — not even
+# DNS (deploy/base/llm-hooks/networkpolicies.yaml). Two ways that breaks:
+#   - a namespace-wide Egress policy. Listing llm-hooks in
+#     CONTEXT_MAPPER_RUNTIME_NAMESPACES makes HCC emit allow-dns-egress-llm-hooks
+#     with podSelector: {}, which selects every pod in the namespace.
+#   - an Egress policy selecting clerum.io/managed-by=host-context-controller,
+#     the label every hook pod template carries.
+# `llmhook-<podKey>` policies are the per-hook ones: egress there is the DECLARED
+# kind, scoped by the reconciler to that hook's own bindings, so it is expected.
+echo "[5] llm-hooks: no policy grants a sealed hook pod egress (N5)"
+if ! kq get namespace "$HOOKS_NS" >/dev/null 2>&1; then
+  pass "namespace $HOOKS_NS not present — nothing to check"
+else
+  hook_findings=0
+  # `egress` is read LAST so a rule containing '|' cannot shift the earlier fields.
+  # policyTypes alone is not a grant: the baseline default-deny carries
+  # policyTypes [Ingress, Egress] with NO egress rules, which is what denies all
+  # outbound. Only a non-empty egress list actually opens anything.
+  while IFS='|' read -r np ptypes selector egress; do
+    [ -z "$np" ] && continue
+    case "$ptypes" in *Egress*) ;; *) continue ;; esac
+    if [ -z "$egress" ] || [ "$egress" = "[]" ]; then continue; fi
+    case "$np" in llmhook-*) continue ;; esac
+    if [ -z "$selector" ] || [ "$selector" = "{}" ]; then
+      bad "$HOOKS_NS/$np grants Egress to EVERY pod in the namespace (podSelector: {})"
+      hook_findings=$((hook_findings + 1))
+    elif printf '%s' "$selector" | grep -q 'host-context-controller'; then
+      bad "$HOOKS_NS/$np grants Egress via clerum.io/managed-by — that selects hook pods"
+      hook_findings=$((hook_findings + 1))
+    else
+      warn "$HOOKS_NS/$np grants Egress via $selector — confirm it selects no hook pod"
+      hook_findings=$((hook_findings + 1))
+    fi
+  done <<EOF
+$(kq -n "$HOOKS_NS" get networkpolicies -o jsonpath='{range .items[*]}{.metadata.name}|{.spec.policyTypes}|{.spec.podSelector.matchLabels}|{.spec.egress}{"\n"}{end}' 2>/dev/null)
+EOF
+  if [ "$hook_findings" -eq 0 ]; then
+    pass "no namespace-wide or managed-by Egress policy in $HOOKS_NS"
+  fi
+
+  # Static policy inspection cannot see a policy applied out of band, nor a CNI
+  # that fails to enforce one. The probe can: resolve from inside a hook whose
+  # own policy declares no Egress and expect it to hang/fail.
+  if [ "${PROBE_HOOK_DNS:-0}" = "1" ]; then
+    probed=0
+    while IFS='|' read -r pod podkey; do
+      if [ -z "$pod" ] || [ -z "$podkey" ]; then continue; fi
+      PTYPES="$(kq -n "$HOOKS_NS" get networkpolicy "llmhook-$podkey" \
+        -o jsonpath='{.spec.policyTypes}' 2>/dev/null)"
+      case "$PTYPES" in *Egress*) continue ;; esac
+      # A blocked lookup hangs until `timeout` kills it, which surfaces as a
+      # non-zero exit (143) plus kubectl noise on stderr — both expected here.
+      if kq -n "$HOOKS_NS" exec "$pod" -- sh -c \
+        'timeout 5 getent hosts kubernetes.default.svc.cluster.local >/dev/null 2>&1' \
+        2>/dev/null; then
+        bad "$HOOKS_NS/$pod resolved DNS — a hook declaring no egress reached kube-dns"
+      else
+        pass "$HOOKS_NS/$pod cannot resolve DNS (sealed as designed)"
+      fi
+      probed=1
+      break
+    done <<EOF
+$(kq -n "$HOOKS_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name}|{.metadata.labels.clerum\.io/hook-pod-key}{"\n"}{end}' 2>/dev/null)
+EOF
+    if [ "$probed" -eq 0 ]; then
+      printf '  ----  no sealed hook pod to probe (none running, or all declare egress)\n'
+    fi
+  else
+    printf '  ----  DNS probe skipped (PROBE_HOOK_DNS=1 execs a resolve test in a hook pod)\n'
+  fi
 fi
 echo
 

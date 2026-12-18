@@ -75,7 +75,7 @@ export interface TeamsConfig {
   confirmedAt?: string
   title?: string
   replyOnlyWhenMentioned?: boolean
-  /** Defaults to true. False posts bot responses at the conversation root. */
+  /** Defaults to true. False answers a top-level post at the conversation root; a message in a thread stays in it. */
   replyInThreads?: boolean
 }
 
@@ -122,12 +122,9 @@ export interface CommunicationChannelCRD {
 /** Optional flags for polling / draining messages from an adapter. */
 export interface FetchMessagesOptions {
   replyOnlyWhenMentioned?: boolean
-  providerWorkspaceId?: string
   telegramChatType?: TelegramProviderChatType
   allowUnlistedSender?: boolean
   providerTarget?: ProviderTargetIdentity
-  scanSlackConversations?: boolean
-  slackVerificationOnly?: boolean
 }
 
 export interface ProviderTargetIdentity {
@@ -138,6 +135,13 @@ export interface ProviderTargetIdentity {
   providerBotUsername?: string | null
 }
 
+/**
+ * Why mcp-host refused an unresolved sender: no account is linked to this
+ * provider identity, or control-api denied access to this conversation: the
+ * person has no grant for it, or the Host or channel does not serve it.
+ */
+export type UnresolvedNoticeReason = 'no_match' | 'missing_channel_grant'
+
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
@@ -146,6 +150,128 @@ export interface ProviderIdentity {
   providerChannelType?: string | null
   providerEventId: string
   providerTarget?: ProviderTargetIdentity
+}
+
+export type ProviderAttachmentDownloadRef =
+  | {
+      provider: 'telegram'
+      fileId: string
+      kindHint:
+        | 'photo'
+        | 'document'
+        | 'audio'
+        | 'video'
+        | 'voice'
+        | 'animation'
+        | 'video_note'
+        | 'sticker'
+    }
+  | {
+      provider: 'slack'
+      fileId: string
+      urlPrivateDownload?: string | null
+      urlPrivate?: string | null
+      fileAccess?: string | null
+      isExternal?: boolean
+    }
+  | {
+      provider: 'teams'
+      mode: 'file_download_info'
+      downloadUrl: string
+      uniqueId?: string | null
+    }
+  | {
+      provider: 'teams'
+      mode: 'inline_content'
+      contentUrl: string
+      serviceUrl: string
+    }
+
+export interface ProviderAttachmentDescriptorV1 {
+  providerAttachmentId: string
+  filename: string | null
+  declaredMediaType: string | null
+  reportedSizeBytes: number | null
+  downloadRef: ProviderAttachmentDownloadRef
+}
+
+export interface ChannelAttachmentIngestError {
+  filename: string | null
+  code: string
+  message: string
+}
+
+export interface ChannelAttachmentIngestMetadataV1 {
+  channelType: 'telegram' | 'slack' | 'teams'
+  channelId: string
+  sender: string
+  sessionThreadId?: string
+  messageId: string
+  providerIdentity: ProviderIdentity
+  providerAttachmentId: string
+  filename: string | null
+  declaredMediaType: string | null
+}
+
+export type ChannelAttachmentReceiptV1 =
+  | {
+      ok: true
+      attachmentId: string
+      fileReference: Record<string, unknown>
+      expiresAt: string
+      width?: number
+      height?: number
+      visualValid?: boolean
+      documentReadOverLimit?: boolean
+      deduplicated?: boolean
+    }
+  | {
+      ok: false
+      error: {
+        code: string
+        message: string
+        retryable: boolean
+      }
+    }
+
+/**
+ * Normalize channelId for per-conversation FIFO & session key derivation
+ * (mirrors mcp-host `normalizeSessionChannelId`). Raw `msg.channelId` remains
+ * intact for runtime ownership checks and provider reply delivery.
+ */
+export function normalizeSessionChannelId(
+  channelType: string | undefined,
+  channelId: string | undefined
+): string {
+  const raw = (channelId || '').trim()
+  if (!raw) return 'default'
+  if (channelType === 'teams') {
+    const stripped = raw.replace(/[;?&]messageid=[^;?&]+.*/i, '').trim()
+    return stripped || 'default'
+  }
+  return raw
+}
+
+export interface DownloadedChannelAttachment {
+  ok: true
+  bytes: Buffer
+  filename: string | null
+  declaredMediaType: string | null
+}
+
+export interface FailedChannelAttachmentDownload {
+  ok: false
+  code: string
+  message: string
+  retryable?: boolean
+}
+
+export type ChannelAttachmentDownloadResult =
+  | DownloadedChannelAttachment
+  | FailedChannelAttachmentDownload
+
+export interface DownloadAttachmentOptions {
+  maxBytes?: number
 }
 
 /**
@@ -158,9 +284,63 @@ export interface Message {
   content: string
   timestamp: Date
   messageId: string
+  /** Canonical session thread id sent to mcp-host (distinct from delivery reply target). */
   threadId?: string
+  /**
+   * Explicit provider delivery reply target (e.g. Slack `responseThreadTs`,
+   * Teams `providerReplyToMessageId`). `null` explicitly means top-level reply;
+   * `undefined` falls back to legacy `threadId`/`messageId` behavior. For Slack,
+   * `RPCClient` sends it to mcp-host as `replyThreadId` (`undefined` as `null`).
+   */
+  replyToMessageId?: string | null
+  /**
+   * Teams only: the message this one acts on, which is the pressed card for a
+   * press and the message itself for typed text. Compared with `threadId` to tell
+   * a message inside a thread from a top-level one. Absent means `messageId`.
+   * channel-reader-local, never sent to mcp-host.
+   */
+  sourceMessageId?: string
+  /** Slack handoff origin (`event_callback` vs `block_actions`). */
+  slackEventKind?: 'event_callback' | 'block_actions'
+  attachments?: ProviderAttachmentDescriptorV1[]
+  channelAttachmentIds?: string[]
+  attachmentIngestErrors?: ChannelAttachmentIngestError[]
   providerIdentity?: ProviderIdentity
   rawData?: Record<string, unknown>
+  /**
+   * Whether the message addresses the bot of the receiving CommunicationChannel.
+   * Slack: as reported by the approval reader's hand-off. Telegram groups and
+   * supergroups: set by `buildTelegramOperationalMessage` for approval commands.
+   * Kept off providerIdentity, which is forwarded verbatim to mcp-host.
+   */
+  mentionedTargetBot?: boolean
+  /**
+   * Telegram only: the forum topic the message was sent in, which is its
+   * `message_thread_id` when `is_topic_message` is true. Absent for every
+   * other message, including replies that carry a reply-chain
+   * `message_thread_id`. `threadId` keeps the raw `message_thread_id`, which
+   * mcp-host keys its session on. Set by `buildTelegramOperationalMessage`;
+   * channel-reader-local, never sent to mcp-host.
+   */
+  telegramForumTopicId?: string
+  /**
+   * Telegram only: the `message_id` of the message this one replies to
+   * (`reply_to_message`; in a forum topic, a message that replies to nothing
+   * carries the topic's root). A typed approval command sent as a reply to a
+   * prompt uses it to decide that prompt. Set by
+   * `buildTelegramOperationalMessage`; channel-reader-local, never sent to
+   * mcp-host.
+   */
+  telegramReplyToMessageId?: string
+  /**
+   * Telegram only: true when this message replies to a message the receiving
+   * bot sent (`reply_to_message.from` is the bot: its id, or its username when
+   * the id is not known), other than the root of the message's forum topic.
+   * A typed approval command sent as such a reply decides only the entry whose
+   * prompt it replies to. Set by `buildTelegramOperationalMessage`;
+   * channel-reader-local, never sent to mcp-host.
+   */
+  telegramReplyToOwnBot?: true
 }
 
 export interface TelegramInlineKeyboardButton {
@@ -227,12 +407,48 @@ export interface SendMessageOptions {
   parseMode?: 'telegram-html'
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
+  /**
+   * Slack only: the Markdown to show, exactly as it is sent (its mentions made
+   * inert, within the block limit, see `planSlackReply`). It goes out as one `markdown`
+   * block, and `content` is then the plain text Slack shows where it renders no
+   * blocks, such as a notification. Never used together with `slackBlocks`.
+   */
+  slackMarkdown?: string
+  /**
+   * The id of the work that must not treat a send that did not happen as
+   * delivered: a run's task id, a workflow notification delivery id, or a cron
+   * result id. With it the Slack and Telegram adapters throw where they would
+   * otherwise return quietly: a disconnected client, an unresolved Slack
+   * channel, or a Slack post that returns no message timestamp. Telegram and
+   * Slack still return without sending and without throwing when there is
+   * nothing to send (empty text and no attachment; Telegram also when it
+   * filters out every attachment). A failed document upload is still logged and
+   * not thrown; a failed Telegram image send throws, as on `dev`; Teams does not
+   * read it (its sends throw on every failure). The email adapter does not read
+   * it: an email send with no transporter or no known recipient returns without
+   * sending, as on `dev`. It is also stamped on Slack API error logs as
+   * `taskId`, so for a delivery or a cron result that field carries that id.
+   */
+  runId?: string
   teamsActions?: Array<{
     title: string
     value: string
     style?: 'positive' | 'destructive'
   }>
+  /**
+   * Teams only. The content goes out as an Adaptive Card whose body is one
+   * `RichTextBlock`/`TextRun`, which Teams shows as literal text: Markdown and
+   * HTML do not render, so no link label can hide its destination. Set only
+   * for Plugin Workload SDK notices, whose text a plugin author controls.
+   * Other actionless Teams sends (model answers, cron results) omit it and
+   * keep `Activity.text` Markdown; cards with `teamsActions` are already
+   * TextRun cards and need no flag.
+   */
+  teamsPlainText?: true
 }
+
+/** What `ChannelAdapter.setRunStatus` shows: the start, the text of a step, or nothing. */
+export type RunStatus = { kind: 'thinking' } | { kind: 'step'; text: string } | { kind: 'clear' }
 
 /**
  * Channel adapter interface.
@@ -270,8 +486,39 @@ export interface ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<void>
 
-  /** Slack only: post a message visible solely to `userId`. */
+  /** Slack only: post a message visible solely to `userId`. Rejects when it was not posted. */
   sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
+
+  /**
+   * Slack only: set the status Slack shows in a thread while a run works.
+   * Tried once; rejects when Slack refused it or did not answer in time.
+   */
+  setRunStatus?(channelId: string, threadTs: string, status: RunStatus): Promise<void>
+
+  /**
+   * Slack only: the workspace (`team_id`) the bot token's `auth.test` returned
+   * at connect, or null when the adapter is not connected or `auth.test`
+   * failed. A Slack workflow approval claim polls this workspace.
+   */
+  connectedTeamId?(): string | null
+
+  /**
+   * Download raw bytes for a single inbound provider attachment descriptor
+   * using snapshotted credentials safe across CRD adapter restarts.
+   */
+  downloadAttachment?(
+    descriptor: ProviderAttachmentDescriptorV1,
+    options?: DownloadAttachmentOptions
+  ): Promise<ChannelAttachmentDownloadResult>
+
+  /**
+   * Whether the adapter can send: a synchronous read of its own connection
+   * state, with no network call. Read by the Slack and Teams message
+   * hand-offs before they enqueue, and by `restart` for every medium before it
+   * keeps the connected adapters; an adapter without it counts as unable to
+   * deliver.
+   */
+  canDeliver?(): boolean
 }
 
 export interface AdapterCredentials {

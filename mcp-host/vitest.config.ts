@@ -1,9 +1,18 @@
 import { defineConfig } from 'vitest/config'
+import { fileURLToPath } from 'node:url'
 
 export default defineConfig({
   test: {
-    // Explicitly scope to this package's src/ directory so vitest does not
-    // scan sibling packages when invoked from a parent directory.
+    globalSetup: ['./test/setupRunControlApiJwtTestKeys.ts'],
+    setupFiles: [
+      '../scripts/testing/bind-loopback-in-tests.mjs',
+      './test/setupHostEdgeAssertionKey.ts',
+    ],
+    // Client construction in unit tests uses a fixture, never a live context.
+    env: {
+      KUBECONFIG: fileURLToPath(new URL('./test/fixtures/kubernetes-unit.yaml', import.meta.url)),
+    },
+    // Keep package tests independent of sibling packages.
     include: ['src/**/*.test.ts', 'src/**/__tests__/**/*.test.ts'],
     exclude: ['dist/**', 'node_modules/**'],
   },

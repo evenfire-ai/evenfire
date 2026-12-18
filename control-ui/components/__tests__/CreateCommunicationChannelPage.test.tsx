@@ -8,12 +8,12 @@
  * - API 400 (credentials-required) surfaces the specific error message via StatusBanner
  *
  * Create polish:
- * - provider setup uses a Telegram/Slack/Teams segmented selector with provider-scoped credentials
+ * - provider setup uses a Telegram/Slack/Teams icon dropdown with provider-scoped credentials
  * - route fields are absent because conversations are confirmed from Profile UI
  */
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ToastProvider } from '@components/Toast'
 import CreateCommunicationChannelPage from '../../app/communication-channels/new/page'
 import * as api from '../../lib/api'
@@ -70,18 +70,29 @@ async function fillStep1AndContinue() {
   fireEvent.change(screen.getByPlaceholderText(/channel-name/i), {
     target: { value: 'my-channel' },
   })
-  fireEvent.click(screen.getByRole('button', { name: /agent reference/i }))
+  fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
   fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-  await screen.findByRole('button', { name: 'Create channel' })
+  await screen.findByRole('button', { name: 'Communication channel provider' })
+}
+
+function submitFromProviderStep() {
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  const create = screen.queryByRole('button', { name: 'Create channel' })
+  if (create) fireEvent.click(create)
+}
+
+function selectProvider(name: string) {
+  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('option', { name }))
 }
 
 function selectTelegramAndToken() {
-  fireEvent.click(screen.getByRole('radio', { name: 'Telegram' }))
+  selectProvider('Telegram')
   fireEvent.change(screen.getByPlaceholderText('@your_bot'), {
     target: { value: '@clerum_test_bot' },
   })
-  fireEvent.change(screen.getByLabelText('Telegram Bot Token'), {
+  fireEvent.change(screen.getByLabelText('Telegram bot token'), {
     target: { value: '123456789:ABCDEF' },
   })
 }
@@ -118,7 +129,7 @@ describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
     await fillStep1AndContinue()
     selectTelegramAndToken()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
@@ -151,7 +162,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
     await fillStep1AndContinue()
     selectTelegramAndToken()
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent('Communication channel created.')
@@ -173,7 +184,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
     await fillStep1AndContinue()
     selectTelegramAndToken()
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     await waitFor(() => {
       // The cu-banner--error should contain the specific API message, not a generic one
@@ -204,27 +215,40 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     await fillStep1AndContinue()
 
     expect(
-      screen.getByRole('radiogroup', { name: 'Communication channel provider' })
+      screen.getByRole('button', { name: 'Communication channel provider' })
     ).toBeInTheDocument()
-    expect(screen.getByRole('radio', { name: 'Telegram' })).toBeInTheDocument()
-    expect(screen.getByRole('radio', { name: 'Slack' })).toBeInTheDocument()
-    expect(screen.queryByRole('radio', { name: 'Email' })).not.toBeInTheDocument()
-    expect(screen.getByLabelText('Telegram Bot Token')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+    expect(screen.getByRole('option', { name: 'Telegram' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Slack' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Email' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: 'Telegram' }))
+    expect(screen.getByLabelText('Telegram bot token')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('@your_bot')).toBeInTheDocument()
-    expect(
-      screen.getByRole('checkbox', { name: /answer only when the bot is mentioned/i })
-    ).toBeChecked()
+    expect(screen.getByRole('button', { name: 'Telegram reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
     expect(screen.queryByLabelText('Slack Signing Secret')).not.toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: /telegram chat type/i })).not.toBeInTheDocument()
     expect(screen.queryByPlaceholderText(/Telegram channel ID/i)).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Slack' }))
+    selectProvider('Slack')
+    // A new Slack channel starts with threads on and has no reply behavior.
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
+      'In threads'
+    )
+    expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
     expect(
-      screen.getByRole('checkbox', { name: /answer only when the app is mentioned/i })
-    ).toBeChecked()
+      screen.getByLabelText(/When enabled, app responses are posted in a Slack thread/)
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply location' }))
+    fireEvent.click(screen.getByRole('option', { name: 'In the conversation' }))
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
+      'In the conversation'
+    )
+
     expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toBeInTheDocument()
-    expect(screen.queryByLabelText('Telegram Bot Token')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Telegram bot token')).not.toBeInTheDocument()
   })
 
   it('shows a Teams bot create command using generated .env labels and channel endpoint', async () => {
@@ -236,10 +260,8 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
-    expect(
-      screen.getByRole('checkbox', { name: /answer only when the bot is mentioned/i })
-    ).toBeChecked()
+    selectProvider('Microsoft Teams')
+    expect(screen.queryByRole('button', { name: 'Reply behavior' })).not.toBeInTheDocument()
 
     const botNameInput = screen.getByLabelText(/^Name/)
     fireEvent.change(botNameInput, {
@@ -253,18 +275,86 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     expect(
       screen.getByText(/The command writes CLIENT_ID, TENANT_ID and CLIENT_SECRET into/i)
     ).toBeInTheDocument()
-    expect(screen.getByText('Upload and download files')).toBeInTheDocument()
+    // supportsFiles is a manifest property, not a Developer Portal toggle. The
+    // panel used to point at a checkbox the current portal does not present.
+    expect(screen.getByText(/bots\[0\]\.supportsFiles=true/)).toBeInTheDocument()
+    expect(screen.getByText(/direct chat only, not in a channel/i)).toBeInTheDocument()
 
     const command = screen.getByText(/teams app create/).closest('pre')
     expect(command).toHaveTextContent('teams app create')
     // Quoted, so a display name with a space stays one argument.
     expect(command).toHaveTextContent('--name "Evenfire Bot"')
     expect(command).toHaveTextContent('--endpoint "https://webhook.example.com/webhooks/teams/')
+    // channel-reader uses a tenant-scoped token URL, so a multi-tenant app fails
+    // with AADSTS. The CLI does not document its default, so the flag is pinned.
+    expect(command).toHaveTextContent('--sign-in-audience myOrg')
     expect(command).toHaveTextContent('--env .env')
     expect(screen.getByLabelText(/^CLIENT_ID/)).toBeInTheDocument()
     expect(screen.getByLabelText(/^TENANT_ID/)).toBeInTheDocument()
     expect(screen.getByLabelText('CLIENT_SECRET')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Copy Teams bot create command' })).toBeEnabled()
+  })
+
+  // The list used to narrate three steps and then drop both commands after it, so
+  // "run this" in step 1 pointed past step 3 at a block that was not even the
+  // command step 3 talked about. Each command now sits in the step that means it.
+  it('puts each Teams command inside the step that tells you to run it', async () => {
+    vi.stubEnv('NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL', 'https://webhook.example.com')
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Evenfire Bot' } })
+
+    const steps = screen.getByText(/Run this from any directory/i).closest('ol')
+    const items = Array.from(steps?.querySelectorAll(':scope > li') ?? [])
+    expect(items).toHaveLength(4)
+
+    expect(items[0].querySelector('pre')).toHaveTextContent('teams app create')
+    // File support comes BEFORE install: an installed app keeps the manifest it
+    // was installed with, so enabling it afterwards means reinstalling.
+    // Named placeholder, never `<appId>`: angle brackets are a redirect in sh and
+    // zsh, so pasting the command unedited fails with "no such file or directory".
+    expect(items[1].querySelector('pre')).toHaveTextContent(
+      "teams app manifest update YOUR_CLIENT_ID --set-json 'bots[0].supportsFiles=true' --yes"
+    )
+    expect(items[2].querySelector('pre')).toBeNull()
+    // The install step carries no command until both ids are filled in, at which
+    // point it renders a link rather than something to paste into a terminal.
+    expect(items[3].textContent ?? '').toMatch(/install the app in Teams/i)
+    expect(items[3].querySelector('a')).toBeNull()
+  })
+
+  // Inline <code> is not copyable, and this command is the one with the trap in it.
+  it('makes the file support command copyable and fills in CLIENT_ID once pasted', async () => {
+    vi.stubEnv('NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL', 'https://webhook.example.com')
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+
+    expect(
+      screen.getByRole('button', { name: 'Copy Teams file support command' })
+    ).toBeInTheDocument()
+
+    // On a teams-managed bot the app id IS CLIENT_ID, so the placeholder resolves
+    // to a command that can be run as copied.
+    fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), {
+      target: { value: '11111111-2222-3333-4444-555555555555' },
+    })
+    expect(
+      screen.getByText(
+        "teams app manifest update 11111111-2222-3333-4444-555555555555 --set-json 'bots[0].supportsFiles=true' --yes"
+      )
+    ).toBeInTheDocument()
   })
 
   it('warns and still renders a placeholder-origin command when the deployment has no public webhook origin', async () => {
@@ -282,12 +372,12 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
     fireEvent.change(screen.getByLabelText(/^Name/), {
       target: { value: 'Evenfire Bot' },
     })
 
-    const panel = document.querySelector('.cu-channel-provider-panel')
+    const panel = screen.getByText(/teams app create/).closest('.cu-channel-provider-panel')
     expect(panel?.textContent ?? '').toMatch(
       /NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL|no public webhook origin/i
     )
@@ -313,10 +403,10 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
     fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Evenfire Bot' } })
 
-    const panel = document.querySelector('.cu-channel-provider-panel')
+    const panel = screen.getByText(/teams app create/).closest('.cu-channel-provider-panel')
     expect(panel?.textContent ?? '').toMatch(/no public webhook origin/i)
 
     const command = screen.getByText(/teams app create/).closest('pre')
@@ -332,7 +422,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
     fireEvent.change(screen.getByLabelText(/^Name/), {
       target: { value: 'evenfire-bot' },
     })
@@ -345,7 +435,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     expect(await screen.findByText('CLIENT_ID must be a valid UUID.')).toBeInTheDocument()
     expect(api.apiSend).not.toHaveBeenCalled()
@@ -359,7 +449,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), { target: { value: 'secret' } })
     fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), {
       target: { value: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82' },
@@ -367,7 +457,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     // The name is free-form, but it is not optional: control-api rejects an
     // appName that is present and empty, and the whole setup command is built
@@ -384,7 +474,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
     fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'a'.repeat(81) } })
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), { target: { value: 'secret' } })
     fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), {
@@ -393,7 +483,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
@@ -409,7 +499,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
     fireEvent.change(screen.getByLabelText(/^Name/), {
       target: { value: 'Evenfire Bot' },
     })
@@ -422,7 +512,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), {
       target: { value: 'secret' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
     expect(api.apiSend).toHaveBeenCalledWith(
@@ -432,17 +522,50 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
         metadata: { name: 'my-channel' },
         spec: expect.objectContaining({
           hostRef: 'agent-a',
+          // Exact object: a new Teams channel stores no reply option.
           teamsSettings: {
             // Persisted exactly as typed: no kebab-casing on the way to the spec.
             appName: 'Evenfire Bot',
             appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
             tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
-            replyOnlyWhenMentioned: true,
           },
         }),
         credentials: { 'teams-app-password': 'secret' },
       })
     )
+  })
+
+  it('sends only the selected provider, not empty arrays for the other two', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Evenfire Bot' } })
+    fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), {
+      target: { value: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82' },
+    })
+    fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
+      target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
+    })
+    fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), { target: { value: 'secret' } })
+    submitFromProviderStep()
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
+    const body = vi.mocked(api.apiSend).mock.calls[0][2] as { spec: Record<string, unknown> }
+    const specKeys = Object.keys(body.spec)
+
+    // A Teams channel used to ship `telegram: []` and `slack: []` too. Those are
+    // truthy in channel-reader's provider guards, which made it treat the channel
+    // as a misconfigured Telegram channel and skip its real providers.
+    expect(specKeys).toContain('teamsSettings')
+    expect(specKeys).not.toContain('telegram')
+    expect(specKeys).not.toContain('telegramSettings')
+    expect(specKeys).not.toContain('slack')
+    expect(specKeys).not.toContain('slackSettings')
   })
 
   it('prefills copied access and agent while creating the selected provider', async () => {
@@ -495,7 +618,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
       expect(screen.queryByText('Loading agents...')).not.toBeInTheDocument()
     })
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /agent reference/i })).toHaveTextContent('agent-a')
+      expect(screen.getByRole('button', { name: /^agent\b/i })).toHaveTextContent('agent-a')
     })
     expect(screen.getByPlaceholderText(/channel-name/i)).toHaveValue('')
 
@@ -504,11 +627,10 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
-    const slackOption = await screen.findByRole('radio', { name: 'Slack' })
-    expect(slackOption).toHaveAttribute('aria-checked', 'true')
-    await waitFor(() => {
-      expect(screen.getByRole('tab', { name: 'Members (1)' })).toBeInTheDocument()
+    const providerSelector = await screen.findByRole('button', {
+      name: 'Communication channel provider',
     })
+    expect(providerSelector).toHaveTextContent('Slack')
 
     fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
       target: { value: 'Evenfire Test App' },
@@ -519,7 +641,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-token' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
 
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
@@ -545,7 +667,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 /**
  * The cold start: a Slack channel cannot be created without a bot token, and the
  * bot token does not exist until a Slack app has been installed — but installing
- * one needs the scopes, the five events, and both Request URLs, none of which the
+ * one needs the scopes, the six events, and both Request URLs, none of which the
  * create page offered. The manifest carries all of it, and the Request URL is
  * derivable from the channel name alone, so it can be handed over here rather
  * than only after the channel exists.
@@ -569,11 +691,11 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     fireEvent.change(screen.getByPlaceholderText(/channel-name/i), {
       target: { value: rawName },
     })
-    fireEvent.click(screen.getByRole('button', { name: /agent reference/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    await screen.findByRole('button', { name: 'Create channel' })
-    fireEvent.click(screen.getByRole('radio', { name: 'Slack' }))
+    await screen.findByRole('button', { name: 'Communication channel provider' })
+    selectProvider('Slack')
   }
 
   it('offers a manifest on the create page, before any channel exists', async () => {
@@ -593,6 +715,11 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     // approval buttons dead with nothing in the logs.
     expect(manifest.textContent?.match(/request_url:/g) ?? []).toHaveLength(2)
     expect(manifest.textContent).toContain('https://webhook.example.com/webhooks/slack/')
+    // Apps installed before file attachments need files:read and a reinstall (R1-L4); the
+    // hint sits in the same field as the manifest that carries the scope.
+    expect(manifest.textContent).toContain('- files:read')
+    const reinstallHint = screen.getByText(/reinstall the app to the workspace/i)
+    expect(manifest.closest('.cu-field')).toContainElement(reinstallHint)
   })
 
   it('points the Request URL at the channel the create actually writes', async () => {
@@ -624,7 +751,7 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-token' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+    submitFromProviderStep()
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
     })
@@ -710,7 +837,7 @@ describe('CreateCommunicationChannelPage — Teams CLI instruction', () => {
     )
 
     await fillStep1AndContinue()
-    fireEvent.click(screen.getByRole('radio', { name: 'Microsoft Teams' }))
+    selectProvider('Microsoft Teams')
 
     // Absence of old sentence
     expect(screen.queryByText(/project directory that has the Teams CLI project/i)).toBeNull()
@@ -720,5 +847,287 @@ describe('CreateCommunicationChannelPage — Teams CLI instruction', () => {
         /Run this from any directory. The command writes CLIENT_ID, TENANT_ID and CLIENT_SECRET into/i
       )
     ).toBeInTheDocument()
+  })
+})
+
+/**
+ * An operator without an authenticated Teams CLI, or without a tenant that
+ * permits sideloading, used to hit both assumptions unannounced, only after
+ * copying the `teams app create` command. The prerequisites block exists to
+ * surface both before that command, and to point at the full guide.
+ */
+describe('CreateCommunicationChannelPage — Teams prerequisites', () => {
+  const TEAMS_GUIDE_URL =
+    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-teams.md'
+
+  it('shows CLI install/login and the sideloading check before the Teams provider is selected', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+
+    expect(screen.getByText(/npm install -g @microsoft\/teams\.cli/)).toBeInTheDocument()
+    expect(screen.getByText('teams login')).toBeInTheDocument()
+    expect(screen.getByText('Sideloading: enabled')).toBeInTheDocument()
+    // The point of running `teams status` at all: it proves both prerequisites
+    // in one shot, and a disabled result means propagation, not breakage.
+    expect(screen.getByText(/proves both prerequisites/i)).toBeInTheDocument()
+    expect(screen.getByText(/not that anything is broken/i)).toBeInTheDocument()
+  })
+
+  it('links to the Teams setup guide', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+
+    const link = screen.getByRole('link', { name: /Teams setup guide/i })
+    expect(link).toHaveAttribute('href', TEAMS_GUIDE_URL)
+    expect(link).toHaveAttribute('target', '_blank')
+  })
+
+  it('does not show the Teams prerequisites on the Telegram provider', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+
+    expect(screen.queryByText('Sideloading: enabled')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /Teams setup guide/i })).not.toBeInTheDocument()
+  })
+})
+
+describe('CreateCommunicationChannelPage — Teams install link', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it('offers no install link until both ids are present, then builds it from them', async () => {
+    vi.stubEnv('NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL', 'https://webhook.example.com')
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Evenfire Bot' } })
+
+    // A link built from half the values fails as "app cannot be found", which is
+    // indistinguishable from catalog lag, so none is offered until both are real.
+    expect(screen.queryByRole('link', { name: 'Install in Teams' })).not.toBeInTheDocument()
+
+    const appId = '0cd0e1e6-adf7-40f4-952f-79006d320a05'
+    const tenantId = '18517e81-9d09-4c73-88f3-e84a6c90c3d9'
+    fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), { target: { value: appId } })
+    expect(screen.queryByRole('link', { name: 'Install in Teams' })).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText(/^TENANT_ID/), { target: { value: tenantId } })
+
+    const link = screen.getByRole('link', { name: 'Install in Teams' })
+    expect(link).toHaveAttribute(
+      'href',
+      `https://teams.microsoft.com/l/app/${appId}?installAppPackage=true&appTenantId=${tenantId}`
+    )
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', expect.stringContaining('noopener'))
+  })
+
+  it('keeps the package fallback collapsed, so it does not read as a step of its own', async () => {
+    vi.stubEnv('NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL', 'https://webhook.example.com')
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Evenfire Bot' } })
+    const appId = '0cd0e1e6-adf7-40f4-952f-79006d320a05'
+    fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), { target: { value: appId } })
+    fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
+      target: { value: '18517e81-9d09-4c73-88f3-e84a6c90c3d9' },
+    })
+
+    // Downloading a package is a recovery path for Teams' catalog lag, not
+    // something every operator does. Rendered as a sibling of the install link it
+    // reads as a required step and sends people to hand-upload an app the link
+    // would have installed. It stays inside a closed disclosure.
+    const command = screen.getByText(`teams app package download ${appId}`)
+    const disclosure = command.closest('details')
+    expect(disclosure).not.toBeNull()
+    expect(disclosure).not.toHaveAttribute('open')
+    expect(
+      within(disclosure as HTMLElement).getByText('Install now by uploading the package')
+    ).toBeInTheDocument()
+  })
+
+  it('warns about the catalog wait up front, outside the collapsed fallback', async () => {
+    vi.stubEnv('NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL', 'https://webhook.example.com')
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await fillStep1AndContinue()
+    selectProvider('Microsoft Teams')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Evenfire Bot' } })
+    fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), {
+      target: { value: '0cd0e1e6-adf7-40f4-952f-79006d320a05' },
+    })
+    fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
+      target: { value: '18517e81-9d09-4c73-88f3-e84a6c90c3d9' },
+    })
+
+    // Teams publishes to its catalog on its own schedule, so the link routinely
+    // 404s for the first few minutes. Stated only inside the collapsed fallback,
+    // this reaches the operator AFTER they have read "app cannot be found" as a
+    // broken setup and started debugging the wrong thing. It has to be visible
+    // before the click, so it must not sit inside the disclosure.
+    const note = screen.getByText(/not in the Teams catalog yet/)
+    expect(note.closest('details')).toBeNull()
+  })
+})
+
+it('starts creation with the provider selected from the channel list tab', async () => {
+  mockSearchParams.set('provider', 'slack')
+  render(
+    <ToastProvider>
+      <CreateCommunicationChannelPage />
+    </ToastProvider>
+  )
+  await fillStep1AndContinue()
+  expect(screen.getByRole('button', { name: 'Communication channel provider' })).toHaveTextContent(
+    'Slack'
+  )
+  expect(screen.getByLabelText('Slack Bot User OAuth Token')).toBeInTheDocument()
+  expect(screen.queryByLabelText('Telegram bot token')).not.toBeInTheDocument()
+})
+
+it('keeps access in step three and preserves provider credentials when going back', async () => {
+  render(
+    <ToastProvider>
+      <CreateCommunicationChannelPage />
+    </ToastProvider>
+  )
+  await fillStep1AndContinue()
+  expect(screen.queryByRole('tab', { name: /Members/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Create channel' })).not.toBeInTheDocument()
+  selectTelegramAndToken()
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  expect(await screen.findByRole('heading', { name: 'Communication access' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Create channel' })).toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Communication channel provider' })
+  ).not.toBeInTheDocument()
+  expect(api.apiSend).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+  expect(screen.getByLabelText('Telegram bot token')).toHaveValue('123456789:ABCDEF')
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+  await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
+})
+
+/**
+ * S11 (R44, X19): a new Slack channel starts with "reply in thread" on and
+ * sends no `replyOnlyWhenMentioned`. The page shows the mention rule instead of
+ * a reply behavior control, and no reply-to-all warning.
+ */
+describe('CreateCommunicationChannelPage — new Slack channel settings', () => {
+  const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
+
+  it('keeps the operator choice when threads are turned off before create', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await fillStep1AndContinue()
+    selectProvider('Slack')
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply location' }))
+    fireEvent.click(screen.getByRole('option', { name: 'In the conversation' }))
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fake-signing-secret' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fake-test-token' },
+    })
+    submitFromProviderStep()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+    const body = vi.mocked(api.apiSend).mock.calls[0][2] as {
+      spec: { slackSettings?: Record<string, unknown> }
+    }
+    expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: false })
+  })
+
+  it('creates a Slack channel with threads on and no reply option', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await fillStep1AndContinue()
+    selectProvider('Slack')
+
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
+      'In threads'
+    )
+    expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
+    expect(screen.getByTestId('slack-mention-rule')).toHaveTextContent(
+      'In a thread this app follows alone, a follow-up that names no other bot is answered without a mention.'
+    )
+
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    // A bot handle once made a reply-to-all channel warn; no copy of that warning remains.
+    expect(screen.queryByText(/replies to every message/i)).not.toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
+          'The workspace is detected when a user verifies a Slack conversation.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByText(WORKSPACE_SENTENCE, { exact: false })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fake-signing-secret' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fake-test-token' },
+    })
+    submitFromProviderStep()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
+      string,
+      string,
+      { spec: { slackSettings?: Record<string, unknown> } },
+    ]
+    expect(method).toBe('POST')
+    expect(path).toBe('/api/v1/admin/communication-channels')
+    // The exact object is the witness that the Slack settings were captured:
+    // threads on, and no reply option key at all.
+    expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: true })
+    expect(Object.keys(body.spec.slackSettings ?? {})).not.toContain('replyOnlyWhenMentioned')
   })
 })

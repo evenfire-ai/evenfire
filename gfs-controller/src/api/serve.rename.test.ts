@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import type { GfsVerifiedClaims } from "../auth/verify";
 import type { AuthzContext } from "../authz/permissionClient";
+import { RateLimiter } from "../quota/rateLimit";
 import { GfsServingHandler, type ServingDeps } from "./serve";
 
 const RID = "00000000-0000-4000-8000-000000000011";
@@ -36,6 +37,7 @@ function fixture(options: { allowed?: boolean } = {}) {
   const rename = vi.fn(async (_input: unknown) => ({
     resourceId: RID, drive: "main", parentResourceId: PARENT, name: "renamed", kind: "directory" as const,
     pathCache: "/docs/renamed", version: 5, bytes: 0, blobKey: null, contentSha256: null, deletedAt: null,
+    updatedAt: "2026-01-01T00:00:00.000Z",
   }));
   const deps: ServingDeps = {
     verifyToken: () => claims,
@@ -46,6 +48,10 @@ function fixture(options: { allowed?: boolean } = {}) {
     writeService: { rename } as unknown as ServingDeps["writeService"],
     audit: { record: async () => undefined },
     rename: { maxObjects: 1000, timeoutMs: 30_000 },
+    rateLimit: {
+      reads: new RateLimiter({ limit: 1_000_000, windowMs: 60_000 }),
+      writes: new RateLimiter({ limit: 1_000_000, windowMs: 60_000 }),
+    },
   };
   return { deps, handler: new GfsServingHandler(deps), rename, operations };
 }

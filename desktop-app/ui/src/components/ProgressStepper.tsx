@@ -1,18 +1,30 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useId, useRef, useState } from 'react'
 import { Button, IconButton } from '@components/Common'
 import { extractArtifactNames } from '@lib/artifacts'
 import { formatTokenBreakdown, formatTokenCount } from '@lib/format'
-import { formatToolApprovalLabel } from '@lib/toolLabels'
+import { formatToolApprovalLabel, formatToolDisplayName } from '@lib/toolLabels'
+import type { ShellAction } from '../../../src/types'
+import type { ApprovalDecisionSettlement } from '../hooks/domain/approvalDecision'
+import { desktopShellCommandOffered } from '../hooks/domain/trackerToProgress'
 import type { ProgressStep, TaskProgress } from '../uiTypes'
 import { ArtifactsBadge } from './ArtifactsBadge'
 
 interface ProgressStepperProps {
   progress: TaskProgress | undefined
   hostRef?: string
-  onApprove?: () => void
-  onDeny?: () => void
+  // A decision handler may resolve to its outcome; `'failed'` (or a rejection)
+  // re-enables the same request for a retry (see `ApprovalDecisionSettlement`).
+  onApprove?: () => void | Promise<ApprovalDecisionSettlement>
+  onAlwaysApprove?: () => void | Promise<ApprovalDecisionSettlement>
+  onShellAction?: (action: ShellAction) => void | Promise<ApprovalDecisionSettlement>
+  onDeny?: () => void | Promise<ApprovalDecisionSettlement>
   onCancel?: () => void
+  // U5 (mcp-oauth reactive consent): fired for a `connect_required` suspension —
+  // opens the provider "Connect <server>" OAuth flow instead of Approve/Deny.
+  onConnect?: () => void
 }
+
+type ApprovalAction = 'approve' | 'always' | 'deny' | ShellAction
 
 function ThinkingIndicator({ label }: { label: string }) {
   return (
@@ -85,7 +97,8 @@ function truncateStatusLabel(value: string): string {
 
 function stepSubjectLabel(step: ProgressStep): string {
   const fnName = toolFunctionName(step)
-  return truncateStatusLabel(step.displayName || fnName || step.toolName)
+  const displayName = formatToolDisplayName(step)
+  return truncateStatusLabel(displayName || fnName || step.toolName)
 }
 
 function activeProgressLabel(progress: TaskProgress): string {
@@ -108,7 +121,7 @@ function activeProgressLabel(progress: TaskProgress): string {
   if (latestStep?.state === 'error') {
     const errorSummary = compactText(latestStep.errorSummary)
     const label = errorSummary
-      ? `${latestStep.displayName}: ${errorSummary}`
+      ? `${formatToolDisplayName(latestStep)}: ${errorSummary}`
       : stepSubjectLabel(latestStep)
     return `Issue in ${truncateStatusLabel(label)}`
   }
@@ -119,14 +132,17 @@ function activeProgressLabel(progress: TaskProgress): string {
 function OutputPanel({
   preview,
   isError,
+  toolCallId,
 }: {
   preview: NonNullable<ProgressStep['outputPreview']>
   isError?: boolean
+  toolCallId: string
 }) {
   const latestLines = preview.tailLines.length > 0 ? preview.tailLines : preview.headLines
   return (
     <div
       data-testid="step-output-panel"
+      data-tool-call-id={toolCallId}
       className={`stepper-step-output${isError ? ' stepper-step-output--error' : ''}`}
     >
       <pre className="stepper-step-output-code">{latestLines.join('\n')}</pre>
@@ -191,7 +207,7 @@ function StepList({ steps }: { steps: TaskProgress['steps'] }) {
                 {stepIcon(step.state)}
               </span>
               <span className="stepper-step-name">
-                {step.displayName}
+                {formatToolDisplayName(step)}
                 {fnName && <span className="stepper-step-fn">{fnName}</span>}
               </span>
               {step.state === 'completed' && step.durationMs != null && (
@@ -240,10 +256,14 @@ function StepList({ steps }: { steps: TaskProgress['steps'] }) {
               <div className="stepper-step-error-detail">{step.errorSummary}</div>
             )}
             {isExpanded && step.state !== 'running' && step.outputPreview && (
-              <OutputPanel preview={step.outputPreview} isError={step.state === 'error'} />
+              <OutputPanel
+                preview={step.outputPreview}
+                isError={step.state === 'error'}
+                toolCallId={step.toolCallId}
+              />
             )}
             {isExpanded && step.state === 'running' && step.liveOutputPreview && (
-              <OutputPanel preview={step.liveOutputPreview} />
+              <OutputPanel preview={step.liveOutputPreview} toolCallId={step.toolCallId} />
             )}
           </React.Fragment>
         )
@@ -256,11 +276,23 @@ export function ProgressStepper({
   progress,
   hostRef,
   onApprove,
+  onAlwaysApprove,
+  onShellAction,
   onDeny,
   onCancel,
+  onConnect,
 }: ProgressStepperProps) {
   const [expanded, setExpanded] = useState(false)
-  const [approvalPending, setApprovalPending] = useState(false)
+  // The decision latch belongs to one approval request, not to the mounted card:
+  // the same card stays mounted while a resumed task suspends on a new request,
+  // which must start with active controls. Only a failed (or rejected) decision
+  // releases it. `action` scopes the pending label to the clicked button.
+  const [deciding, setDeciding] = useState<{
+    requestId: string
+    action: ApprovalAction
+  } | null>(null)
+  const alwaysApproveScopeId = useId()
+  const [connectPending, setConnectPending] = useState(false)
   const [isCancelling, setIsCancelling] = useState(false)
 
   const handleCancelClick = () => {
@@ -273,6 +305,15 @@ export function ProgressStepper({
     const timeout = setTimeout(() => setIsCancelling(false), 5000)
     return () => clearTimeout(timeout)
   }, [isCancelling])
+
+  // U5: re-enable the Connect button after a short window so a user who dismissed
+  // the browser consent (task still suspended) can retry. Once the connect
+  // completes the task resumes and the suspended block unmounts entirely.
+  useEffect(() => {
+    if (!connectPending) return
+    const timeout = setTimeout(() => setConnectPending(false), 5000)
+    return () => clearTimeout(timeout)
+  }, [connectPending])
 
   const status = progress?.status
   const stopAgentAriaLabel = isCancelling ? 'Stopping agent' : 'Stop agent'
@@ -396,17 +437,66 @@ export function ProgressStepper({
 
   if (status === 'suspended') {
     const info = progress.suspendedInfo
+    // U5: a `connect_required` suspension renders a "Connect <server>" prompt and
+    // a Connect button (opens the provider OAuth flow) — NEVER Approve/Deny.
+    // `canConnect` requires BOTH the marker and a usable `onConnect` (which the
+    // caller only wires when `mcpServerName` is present). If a connect_required
+    // ever arrives without an actionable connect (defensive — mcp-host always
+    // emits mcpServerName), it renders an explanatory suspended state with Cancel,
+    // NOT Approve/Deny: approving would resume with no grant → another 401 → a
+    // re-suspension loop (the loop sessionFsm.ts guards against).
+    const isConnect = info?.reason === 'connect_required'
+    const connectServer = info?.mcpServerName || 'the connector'
+    const canConnect = isConnect && !!onConnect
+    const pendingAction = info && deciding?.requestId === info.requestId ? deciding.action : null
+    const approvalPending = pendingAction !== null
+    // The host refuses to allowlist some suspensions (`alwaysApproveAllowed: false`).
+    const canAlwaysApprove = !!onAlwaysApprove && info?.alwaysApproveAllowed !== false
+    const showShellCard = !!info?.shellCard && !!onShellAction
+    const offerShellCommand = info
+      ? desktopShellCommandOffered(info.shellCard, info.inputPreview)
+      : false
+    // The host keeps this grant in memory only: a Host restart or a reload of
+    // the chat from storage asks again (docs/architecture/overview.md).
+    const alwaysApproveScope = info
+      ? `Allow later ${formatToolApprovalLabel({
+          displayName: info.displayName,
+          toolName: info.toolName,
+        })} calls in this conversation. Asks again if the Host restarts or reloads the chat.`
+      : undefined
+    const decide = (action: ApprovalAction, handler: () => void | Promise<unknown>) => {
+      if (!info) return
+      const requestId = info.requestId
+      setDeciding({ requestId, action })
+      // Release only this request's latch: a late settlement for an earlier
+      // request must not unlock the request the card shows now.
+      const release = () =>
+        setDeciding(current => (current?.requestId === requestId ? null : current))
+      // The executor runs `handler` synchronously; a sync throw becomes a rejection.
+      void new Promise(resolve => resolve(handler())).then(outcome => {
+        if (outcome === 'failed') release()
+      }, release)
+    }
     return (
       <div data-testid="progress-stepper" className="progress-stepper status-suspended">
         <div className="stepper-suspended-row">
           <span className="stepper-suspended-icon">&#9888;</span>
-          <span className="stepper-suspended-label">
-            {info
-              ? `${formatToolApprovalLabel({
-                  displayName: info.displayName,
-                  toolName: info.toolName,
-                })} requires approval`
-              : 'Waiting for approval...'}
+          <span
+            className="stepper-suspended-label"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {canConnect
+              ? `Connect ${connectServer} to continue`
+              : isConnect
+                ? 'A connector must be reconnected to continue. Cancel and retry if this persists.'
+                : info
+                  ? `${formatToolApprovalLabel({
+                      displayName: info.displayName,
+                      toolName: info.toolName,
+                    })} requires approval`
+                  : 'Waiting for approval...'}
           </span>
           {onCancel && (
             <IconButton
@@ -425,42 +515,139 @@ export function ProgressStepper({
             </IconButton>
           )}
         </div>
-        {info && (onApprove || onDeny) && (
+        {info?.inputPreview && !isConnect && (
+          <div data-testid="approval-input-preview" className="stepper-step-output">
+            <pre className="stepper-step-output-code">{info.inputPreview.text}</pre>
+            {info.inputPreview.truncated && (
+              <p role="note">This preview is incomplete or changed by redaction.</p>
+            )}
+          </div>
+        )}
+        {info && canConnect && (
           <div className="stepper-approval-actions">
-            {onApprove && (
+            <Button
+              data-testid="connect-mcp-btn"
+              className="stepper-btn stepper-btn-approve"
+              color="success"
+              disabled={connectPending}
+              onClick={() => {
+                setConnectPending(true)
+                onConnect()
+              }}
+              size="sm"
+              variant="soft"
+            >
+              {connectPending ? 'Connecting...' : `Connect ${connectServer}`}
+            </Button>
+          </div>
+        )}
+        {info && !canConnect && !isConnect && showShellCard && (
+          <div className="stepper-approval-actions">
+            <Button
+              data-testid="approval-shell-once-btn"
+              className="stepper-btn stepper-btn-approve"
+              color="success"
+              disabled={approvalPending}
+              onClick={() => decide('once', () => onShellAction!('once'))}
+              size="sm"
+              variant="soft"
+            >
+              {pendingAction === 'once' ? 'Allowing...' : 'Allow once'}
+            </Button>
+            {offerShellCommand && (
               <Button
-                data-testid="approval-approve-btn"
+                data-testid="approval-shell-command-btn"
                 className="stepper-btn stepper-btn-approve"
                 color="success"
                 disabled={approvalPending}
-                onClick={() => {
-                  setApprovalPending(true)
-                  onApprove()
-                }}
+                onClick={() => decide('command', () => onShellAction!('command'))}
                 size="sm"
                 variant="soft"
               >
-                {approvalPending ? 'Approving...' : 'Approve'}
+                {pendingAction === 'command' ? 'Allowing...' : 'Allow this command'}
               </Button>
             )}
+            <Button
+              data-testid="approval-shell-always-btn"
+              className="stepper-btn stepper-btn-always-approve"
+              color="success"
+              disabled={approvalPending}
+              onClick={() => decide('shell', () => onShellAction!('shell'))}
+              size="sm"
+              title="Allow later shell commands in this chat until the mode changes or the Host restarts."
+              variant="soft"
+            >
+              {pendingAction === 'shell' ? 'Allowing...' : 'Always allow shell'}
+            </Button>
             {onDeny && (
               <Button
                 data-testid="approval-deny-btn"
                 className="stepper-btn stepper-btn-deny"
                 color="danger"
                 disabled={approvalPending}
-                onClick={() => {
-                  setApprovalPending(true)
-                  onDeny()
-                }}
+                onClick={() => decide('deny', onDeny)}
                 size="sm"
                 variant="soft"
               >
-                Deny
+                {pendingAction === 'deny' ? 'Denying...' : 'Deny'}
               </Button>
             )}
           </div>
         )}
+        {info &&
+          !canConnect &&
+          !isConnect &&
+          !showShellCard &&
+          (onApprove || canAlwaysApprove || onDeny) && (
+            <div className="stepper-approval-actions">
+              {onApprove && (
+                <Button
+                  data-testid="approval-approve-btn"
+                  className="stepper-btn stepper-btn-approve"
+                  color="success"
+                  disabled={approvalPending}
+                  onClick={() => decide('approve', onApprove)}
+                  size="sm"
+                  variant="soft"
+                >
+                  {pendingAction === 'approve' ? 'Approving...' : 'Approve'}
+                </Button>
+              )}
+              {canAlwaysApprove && (
+                <>
+                  <Button
+                    data-testid="approval-always-approve-btn"
+                    className="stepper-btn stepper-btn-always-approve"
+                    color="success"
+                    disabled={approvalPending}
+                    onClick={() => decide('always', onAlwaysApprove!)}
+                    size="sm"
+                    title={alwaysApproveScope}
+                    aria-describedby={alwaysApproveScopeId}
+                    variant="soft"
+                  >
+                    {pendingAction === 'always' ? 'Approving...' : 'Always approve'}
+                  </Button>
+                  <span id={alwaysApproveScopeId} hidden>
+                    {alwaysApproveScope}
+                  </span>
+                </>
+              )}
+              {onDeny && (
+                <Button
+                  data-testid="approval-deny-btn"
+                  className="stepper-btn stepper-btn-deny"
+                  color="danger"
+                  disabled={approvalPending}
+                  onClick={() => decide('deny', onDeny)}
+                  size="sm"
+                  variant="soft"
+                >
+                  {pendingAction === 'deny' ? 'Denying...' : 'Deny'}
+                </Button>
+              )}
+            </div>
+          )}
         {steps.length > 0 && (
           <>
             <Button

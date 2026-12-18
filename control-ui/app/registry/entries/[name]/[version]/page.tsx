@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { useParams, useRouter } from 'next/navigation'
 import { AuthGate } from '@components/AuthGate'
 import { useConfirmDialog } from '@components/ConfirmDialog'
+import { ConnectorIdentity } from '@components/ConnectorIdentity'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
 import { DashboardLayout } from '@components/DashboardLayout'
@@ -20,6 +21,7 @@ import {
   getRegistryCatalog,
   installRecipeFromRegistry,
 } from '@lib/api'
+import { getConnectorPresentation } from '@lib/connectorPresentation'
 import { useRegistryCapability } from '@lib/hooks/useRegistryCapability'
 import { trustBgColor, trustColor } from '@lib/trustLevel'
 import RegistryEntryDetailLoading from './loading'
@@ -27,13 +29,11 @@ import RegistryEntryDetailLoading from './loading'
 export const dynamic = 'force-dynamic'
 
 function RegistryEntryActionsMenu({
-  onEdit,
   onRemove,
   removing,
   sourceRepoUrl,
   canManage,
 }: {
-  onEdit: () => void
   onRemove: () => void
   removing: boolean
   sourceRepoUrl: string | null
@@ -90,17 +90,6 @@ function RegistryEntryActionsMenu({
           ) : null}
           {canManage ? (
             <>
-              <button
-                type="button"
-                className="cu-kebab__item"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false)
-                  onEdit()
-                }}
-              >
-                Edit
-              </button>
               <button
                 type="button"
                 className="cu-kebab__item cu-kebab__item--danger"
@@ -215,7 +204,9 @@ function RegistryEntryDetailContent() {
       }
       return
     }
-    if (entry.entry_type === 'mcp-server') {
+    // Connectors and guardrail hooks both configure their install on the
+    // dedicated install page, which dispatches on entry_type.
+    if (entry.entry_type === 'mcp-server' || entry.entry_type === 'llm-hook') {
       const params = new URLSearchParams({ entry: entry.name, version: entry.version })
       router.push(CONTROL_ROUTES.marketplace.install(Object.fromEntries(params)))
       return
@@ -257,8 +248,20 @@ function RegistryEntryDetailContent() {
           className="cu-detail-flow-panel"
           header={
             <CreatePageHeader
-              icon={<IconStore />}
-              title={entry ? `${entry.name}` : 'Marketplace entry'}
+              icon={
+                entry?.entry_type === 'mcp-server' ? (
+                  <ConnectorIdentity name={entry.name} iconOnly />
+                ) : (
+                  <IconStore />
+                )
+              }
+              title={
+                entry
+                  ? entry.entry_type === 'mcp-server'
+                    ? getConnectorPresentation(entry.name).name
+                    : entry.name
+                  : 'Marketplace entry'
+              }
               subtitle={
                 entry
                   ? `v${entry.version} · by ${entry.author} · ${labelForType(entry.entry_type)}`
@@ -266,7 +269,7 @@ function RegistryEntryDetailContent() {
               }
               backLabel="Back to Marketplace"
               onBack={backToCatalog}
-              titleActions={
+              actions={
                 entry ? (
                   <>
                     {entry.status === 'published' ? (
@@ -285,8 +288,16 @@ function RegistryEntryDetailContent() {
                         </button>
                       )
                     ) : null}
+                    {canManageEntry ? (
+                      <button
+                        type="button"
+                        className="cu-btn cu-btn--secondary cu-btn--sm"
+                        onClick={editEntry}
+                      >
+                        Edit entry
+                      </button>
+                    ) : null}
                     <RegistryEntryActionsMenu
-                      onEdit={editEntry}
                       onRemove={() => void handleRemove()}
                       removing={removing}
                       sourceRepoUrl={sourceRepoUrl}
@@ -318,14 +329,20 @@ function RegistryEntryDetailContent() {
         ) : entry ? (
           <div className="cu-card">
             <div className="cu-card__body cu-marketplace-detail">
-              <div className="cu-expandable-detail cu-marketplace-detail__overview">
-                <div className="cu-expandable-detail__fields">
-                  <div className="cu-expandable-field">
-                    <span className="cu-expandable-field__label">Version</span>
+              <div className="cu-detail-summary cu-marketplace-detail__overview">
+                <div className="cu-marketplace-detail__description-block">
+                  <span className="cu-detail-field__label">Description</span>
+                  <p className="cu-detail-summary__description">
+                    {entry.description || 'No description provided.'}
+                  </p>
+                </div>
+                <div className="cu-detail-summary__fields">
+                  <div className="cu-detail-field">
+                    <span className="cu-detail-field__label">Version</span>
                     <span className="cu-code-text">{entry.version}</span>
                   </div>
-                  <div className="cu-expandable-field">
-                    <span className="cu-expandable-field__label">Visibility</span>
+                  <div className="cu-detail-field">
+                    <span className="cu-detail-field__label">Visibility</span>
                     {entry.visibility ? (
                       <span
                         className={`cu-registry-chip cu-registry-chip--visibility-${entry.visibility}`}
@@ -336,23 +353,19 @@ function RegistryEntryDetailContent() {
                       <span className="cu-muted">—</span>
                     )}
                   </div>
-                  <div className="cu-expandable-field">
-                    <span className="cu-expandable-field__label">Downloads</span>
-                    <span>{entry.downloads}</span>
-                  </div>
-                  <div className="cu-expandable-field">
+                  <div className="cu-detail-field">
                     <span>{entry.category || 'Uncategorized'}</span>
                   </div>
-                  <div className="cu-expandable-field">
-                    <span className="cu-expandable-field__label">Type</span>
+                  <div className="cu-detail-field">
+                    <span className="cu-detail-field__label">Type</span>
                     <span className="cu-registry-type-meta">
                       {entry.server_mode
                         ? `${entry.server_mode}${entry.transport ? ` / ${entry.transport}` : ''}`
                         : entry.recipe_type || '—'}
                     </span>
                   </div>
-                  <div className="cu-expandable-field">
-                    <span className="cu-expandable-field__label">Trust</span>
+                  <div className="cu-detail-field">
+                    <span className="cu-detail-field__label">Trust</span>
                     <span
                       className="cu-registry-chip"
                       style={{
@@ -364,8 +377,8 @@ function RegistryEntryDetailContent() {
                       {entry.trust_level.toUpperCase()}
                     </span>
                   </div>
-                  <div className="cu-expandable-field">
-                    <span className="cu-expandable-field__label">Verification</span>
+                  <div className="cu-detail-field">
+                    <span className="cu-detail-field__label">Verification</span>
                     <span
                       className={`cu-registry-chip cu-registry-chip--quality-${entry.quality_tier}`}
                     >
@@ -373,9 +386,9 @@ function RegistryEntryDetailContent() {
                     </span>
                   </div>
                   {entry.tags.length > 0 && (
-                    <div className="cu-expandable-field">
-                      <span className="cu-expandable-field__label">Tags</span>
-                      <div className="cu-expandable-tags">
+                    <div className="cu-detail-field">
+                      <span className="cu-detail-field__label">Tags</span>
+                      <div className="cu-detail-tags">
                         {entry.tags.map(tag => (
                           <span key={tag} className="cu-registry-tag">
                             {tag}
@@ -385,9 +398,6 @@ function RegistryEntryDetailContent() {
                     </div>
                   )}
                 </div>
-                <p className="cu-expandable-detail__description">
-                  {entry.description || 'No description provided.'}
-                </p>
               </div>
 
               {images.length > 0 ? (
@@ -443,6 +453,7 @@ function RegistryEntryDetailContent() {
 function labelForType(t: string): string {
   if (t === 'mcp-server') return 'Connector'
   if (t === 'recipe') return 'Recipe'
+  if (t === 'llm-hook') return 'Guardrail hook'
   return t
 }
 

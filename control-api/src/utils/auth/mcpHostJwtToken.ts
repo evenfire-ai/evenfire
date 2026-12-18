@@ -14,12 +14,50 @@ const revokedRefreshJtis = new Set<string>()
 const MAX_CACHED_JTIS = 10_000
 const EXPIRED_REFRESH_REISSUE_GRACE_SECONDS = 5 * 60
 
+export const MCP_HOST_WORKFLOW_AUDIENCE = 'workflow-approvals'
+export const MCP_HOST_HCC_AUDIENCE = 'host-context-controller'
+export const MCP_HOST_CREDENTIAL_CAPABILITY = 'mcp:credential:read'
 /**
- * jsonwebtoken normalizes a single `aud` to a string and multiple to an array.
- * Our claims model carries a single audience string, so unwrap consistently.
+ * HCC's access-token verifier accepts at most ten minutes. Keep the issuer
+ * fail-closed if an operator raises the shared workflow access TTL without
+ * first changing the HCC security contract.
  */
-function firstAudience(aud: jwt.JwtPayload['aud']): string {
-  return Array.isArray(aud) ? aud[0] : (aud as string)
+export const MCP_HOST_HCC_ACCESS_MAX_TTL_SECONDS = 600
+const HCC_HOST_NAME_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
+export const HCC_STANDALONE_RECIPE_NAME = 'standalone'
+
+/** HCC token lineage: the hosts-namespace standalone recipe and one bare Host name. */
+function isHccShape(
+  recipeNamespace: string,
+  recipeName: string,
+  hostRefs: string[],
+  hostsNamespace: string = config.hostsNamespace
+): boolean {
+  return (
+    recipeNamespace === hostsNamespace &&
+    recipeName === HCC_STANDALONE_RECIPE_NAME &&
+    hostRefs.length === 1 &&
+    hostRefs[0].length <= 63 &&
+    HCC_HOST_NAME_RE.test(hostRefs[0])
+  )
+}
+
+type McpHostCredentialLineage = {
+  hostUid: string
+}
+
+function normalizeAudienceClaim(aud: jwt.JwtPayload['aud']): string[] | null {
+  const values = typeof aud === 'string' ? [aud] : Array.isArray(aud) ? aud : null
+  if (!values || values.length === 0 || values.some(value => typeof value !== 'string')) {
+    return null
+  }
+  if (new Set(values).size !== values.length) return null
+
+  const actual = new Set(values)
+  const workflowOnly = actual.size === 1 && actual.has(MCP_HOST_WORKFLOW_AUDIENCE)
+  const hccQualified =
+    actual.size === 2 && actual.has(MCP_HOST_WORKFLOW_AUDIENCE) && actual.has(MCP_HOST_HCC_AUDIENCE)
+  return workflowOnly || hccQualified ? values : null
 }
 
 // Eviction is FIFO (Set iterator is insertion-ordered), not LRU. At
@@ -41,20 +79,7 @@ function cacheRevokedRefreshJti(jti: string): void {
   }
 }
 
-// Explicit revocation path for admin/manual invalidation flows. Refresh-token
-// rotation uses consumeRefreshJti() instead so the one-time-use path stays
-// atomic under race.
-async function revokeRefreshJti(jti: string, exp: number): Promise<void> {
-  const expiresAt = new Date(exp * 1000).toISOString()
-  // Persist to DB first (authoritative), then update cache
-  await pool.query(
-    `INSERT INTO workflow_revoked_refresh_jtis (jti, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-    [jti, expiresAt]
-  )
-  cacheRevokedRefreshJti(jti)
-}
-
-async function consumeRefreshJti(jti: string, exp: number): Promise<boolean> {
+async function insertRefreshJtiOnce(jti: string, exp: number): Promise<boolean> {
   if (revokedRefreshJtis.has(jti)) {
     return false
   }
@@ -90,8 +115,6 @@ async function isRefreshJtiRevoked(jti: string): Promise<boolean> {
   return false
 }
 
-export { revokeRefreshJti }
-
 /**
  * For 1st-party HCC-issued tokens, `hostRefs[0]` is the actual Host CRD
  * name (e.g. "trader", "chatllm") and per-event identity binding (e.g.
@@ -108,8 +131,10 @@ export type McpHostAccessClaims = {
   hostRefs: string[]
   scope: 'workflow:approval:request'
   workflowControlScopes: McpHostControlScope[]
+  mcpCapabilities: string[]
+  host_uid?: string
   iss: string
-  aud: string
+  aud: string | string[]
   jti: string
   exp: number
 }
@@ -121,8 +146,10 @@ export type McpHostRefreshClaims = {
   hostRefs: string[]
   scope: 'workflow:approval:refresh'
   workflowControlScopes: McpHostControlScope[]
+  mcpCapabilities: string[]
+  host_uid?: string
   iss: string
-  aud: string
+  aud: string | string[]
   jti: string
   exp: number
 }
@@ -148,6 +175,15 @@ export const ALL_MCP_HOST_CONTROL_SCOPES = [
   // (status.pluginWorkloadSdk) declares the SDK; SDK routes reject access
   // tokens without it via scope_denied.
   'plugin-workload-sdk',
+  // OAuth mcp-server broker (U1). Lets mcp-host exchange its control JWT for a
+  // per-connection provider access token at POST /api/v1/mcp-oauth/user-token.
+  // Provisioners request it only for hosts that front OAuth mcp-servers; the
+  // route rejects control tokens lacking it with 403 insufficient_scope.
+  'oauth:user-token',
+  // Derive-only Codex execution. HCC/WRC may request this after projecting an
+  // eligible broker target. Never add it to user-declarable Host/Recipe CRD fields.
+  'llm:codex:execute',
+  'llm:grok:execute',
 ] as const
 
 export type McpHostControlScope = (typeof ALL_MCP_HOST_CONTROL_SCOPES)[number]
@@ -164,10 +200,31 @@ export type McpHostControlClaims = {
   hostRefs: string[]
   typ: 'service'
   scopes: McpHostControlScope[]
+  host_uid?: string
   iss: string
   aud: string
   jti: string
   exp: number
+}
+
+const BROKER_USER_TOKEN_SCOPE: McpHostControlScope = 'oauth:user-token'
+
+/**
+ * Structural shape of a control token minted for a host-context-controller
+ * Host: the sentinel standalone recipe in the hosts namespace and exactly one
+ * bare Host name. `standalone` itself is rejected because it is the reserved
+ * name of the legacy shared principal, not a Host. Deliberately not part of
+ * `verifyMcpHostControlJwt`: other verifiers accept workflow-recipe tokens and
+ * a Host that happens to be called `standalone`.
+ */
+export function isHccControlLineage(
+  claims: Pick<McpHostControlClaims, 'recipeNamespace' | 'recipeName' | 'hostRefs'>,
+  hostsNamespace: string
+): boolean {
+  return (
+    isHccShape(claims.recipeNamespace, claims.recipeName, claims.hostRefs, hostsNamespace) &&
+    claims.hostRefs[0] !== HCC_STANDALONE_RECIPE_NAME
+  )
 }
 
 // Lazy memoized public key — deferred until first verification call so that
@@ -189,8 +246,16 @@ function issueToken(
   scope: 'workflow:approval:request' | 'workflow:approval:refresh',
   ttlSec: number,
   hostRefs: string[],
-  workflowControlScopes: McpHostControlScope[] = []
+  workflowControlScopes: McpHostControlScope[] = [],
+  hccCredential?: McpHostCredentialLineage
 ): { token: string; expiresInSeconds: number } {
+  if (hccCredential) {
+    assertHccCredentialLineage(recipeNamespace, recipeName, hostRefs, hccCredential)
+  }
+  const effectiveTtlSec =
+    hccCredential && scope === 'workflow:approval:request'
+      ? Math.min(ttlSec, MCP_HOST_HCC_ACCESS_MAX_TTL_SECONDS)
+      : ttlSec
   const token = jwt.sign(
     {
       sub: `${recipeNamespace}/${recipeName}`,
@@ -199,24 +264,35 @@ function issueToken(
       hostRefs,
       scope,
       workflowControlScopes,
+      ...(hccCredential
+        ? {
+            host_uid: hccCredential.hostUid,
+            mcpCapabilities: [MCP_HOST_CREDENTIAL_CAPABILITY],
+          }
+        : {}),
     },
     config.adminJwtPrivateKey,
     {
       algorithm: 'RS256',
       issuer: config.adminJwtIssuer,
-      audience: 'workflow-approvals',
+      audience: hccCredential
+        ? [MCP_HOST_WORKFLOW_AUDIENCE, MCP_HOST_HCC_AUDIENCE]
+        : MCP_HOST_WORKFLOW_AUDIENCE,
       jwtid: randomUUID(),
-      expiresIn: ttlSec,
+      expiresIn: effectiveTtlSec,
     }
   )
-  return { token, expiresInSeconds: ttlSec }
+  return { token, expiresInSeconds: effectiveTtlSec }
 }
 
 export function issueMcpHostAccessJwt(
   recipeNamespace: string,
   recipeName: string,
   hostRefs?: string[],
-  options: { workflowControlScopes?: McpHostControlScope[] } = {}
+  options: {
+    workflowControlScopes?: McpHostControlScope[]
+    hccCredential?: McpHostCredentialLineage
+  } = {}
 ): { token: string; expiresInSeconds: number } {
   const refs = normalizeIssuedMcpHostHostRefs(recipeNamespace, recipeName, hostRefs)
   const workflowControlScopes = normalizeMcpHostControlScopes(options.workflowControlScopes ?? [])
@@ -227,7 +303,8 @@ export function issueMcpHostAccessJwt(
     'workflow:approval:request',
     config.mcpHostJwtAccessTtlSec,
     refs,
-    workflowControlScopes
+    workflowControlScopes,
+    options.hccCredential
   )
   mcpHostJwtIssueTotal.inc({ kind: 'access' }, 1)
   return out
@@ -237,7 +314,10 @@ export function issueMcpHostRefreshJwt(
   recipeNamespace: string,
   recipeName: string,
   hostRefs?: string[],
-  options: { workflowControlScopes?: McpHostControlScope[] } = {}
+  options: {
+    workflowControlScopes?: McpHostControlScope[]
+    hccCredential?: McpHostCredentialLineage
+  } = {}
 ): { token: string; expiresInSeconds: number } {
   const refs = normalizeIssuedMcpHostHostRefs(recipeNamespace, recipeName, hostRefs)
   const workflowControlScopes = normalizeMcpHostControlScopes(options.workflowControlScopes ?? [])
@@ -248,7 +328,8 @@ export function issueMcpHostRefreshJwt(
     'workflow:approval:refresh',
     config.mcpHostJwtRefreshTtlSec,
     refs,
-    workflowControlScopes
+    workflowControlScopes,
+    options.hccCredential
   )
   mcpHostJwtIssueTotal.inc({ kind: 'refresh' }, 1)
   return out
@@ -258,11 +339,27 @@ export function issueMcpHostControlJwt(
   recipeNamespace: string,
   recipeName: string,
   hostRefs?: string[],
-  options: { scopes?: McpHostControlScope[] } = {}
-): { token: string; expiresInSeconds: number } {
+  options: { scopes?: McpHostControlScope[]; hccCredential?: McpHostCredentialLineage } = {}
+): { token: string; expiresInSeconds: number; scopeStripped: boolean } {
   const refs = normalizeIssuedMcpHostHostRefs(recipeNamespace, recipeName, hostRefs)
-  const scopes = normalizeMcpHostControlScopes(options.scopes ?? [])
-  if (!scopes) throw new Error('invalid mcp-host control scopes')
+  const requestedScopes = normalizeMcpHostControlScopes(options.scopes ?? [])
+  if (!requestedScopes) throw new Error('invalid mcp-host control scopes')
+  const { hccCredential } = options
+  if (hccCredential) {
+    assertHccCredentialLineage(recipeNamespace, recipeName, refs, hccCredential)
+  }
+  // The OAuth broker binds a control token to a live Host through host_uid, so
+  // only HCC-lineage tokens may carry the broker scope. Filtering here (not in
+  // each route) also covers refresh/reissue of older chains that still list the
+  // scope. Access and refresh keep it because they never authorize at the
+  // broker. workflow-recipes compares the scopes of all three tokens, control
+  // included, against what it requested and re-mints on any difference: if it
+  // ever requests oauth:user-token, this strip turns into a permanent re-mint
+  // loop. Today only host-context-controller requests that scope.
+  const scopeStripped = !hccCredential && requestedScopes.includes(BROKER_USER_TOKEN_SCOPE)
+  const scopes = scopeStripped
+    ? requestedScopes.filter(scope => scope !== BROKER_USER_TOKEN_SCOPE)
+    : requestedScopes
   const token = jwt.sign(
     {
       sub: `${recipeNamespace}/${recipeName}`,
@@ -271,6 +368,9 @@ export function issueMcpHostControlJwt(
       hostRefs: refs,
       typ: 'service',
       scopes,
+      // host_uid only. mcpCapabilities would let this token act as an HCC
+      // credential reader; that authority stays on access/refresh.
+      ...(hccCredential ? { host_uid: hccCredential.hostUid } : {}),
     },
     config.adminJwtPrivateKey,
     {
@@ -282,7 +382,7 @@ export function issueMcpHostControlJwt(
     }
   )
   mcpHostJwtIssueTotal.inc({ kind: 'control' }, 1)
-  return { token, expiresInSeconds: config.mcpHostJwtControlTtlSec }
+  return { token, expiresInSeconds: config.mcpHostJwtControlTtlSec, scopeStripped }
 }
 
 function normalizeMcpHostControlScopes(value: unknown): McpHostControlScope[] | null {
@@ -315,6 +415,52 @@ function normalizeMcpHostHostRefs(value: unknown): string[] | null {
   return hostRefs
 }
 
+function normalizeHostUid(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim()
+  if (!normalized || normalized !== value || normalized.length > 128) return null
+  if (/[^A-Za-z0-9._:-]/.test(normalized)) return null
+  return normalized
+}
+
+function assertHccCredentialLineage(
+  recipeNamespace: string,
+  recipeName: string,
+  hostRefs: string[],
+  lineage: McpHostCredentialLineage
+): void {
+  if (!isHccShape(recipeNamespace, recipeName, hostRefs) || !normalizeHostUid(lineage.hostUid)) {
+    throw new Error('invalid HCC mcp-host credential lineage')
+  }
+}
+
+function validateMcpCredentialLineage(
+  payload: jwt.JwtPayload,
+  audiences: string[],
+  recipeNamespace: string,
+  recipeName: string,
+  hostRefs: string[]
+): { hostUid?: string; capabilities: string[] } | null {
+  const hccQualified = audiences.includes(MCP_HOST_HCC_AUDIENCE)
+  if (!hccQualified) {
+    if (payload.host_uid !== undefined || payload.mcpCapabilities !== undefined) return null
+    return { capabilities: [] }
+  }
+
+  const hostUid = normalizeHostUid(payload.host_uid)
+  const capabilities = payload.mcpCapabilities
+  if (
+    !isHccShape(recipeNamespace, recipeName, hostRefs) ||
+    !hostUid ||
+    !Array.isArray(capabilities) ||
+    capabilities.length !== 1 ||
+    capabilities[0] !== MCP_HOST_CREDENTIAL_CAPABILITY
+  ) {
+    return null
+  }
+  return { hostUid, capabilities: [MCP_HOST_CREDENTIAL_CAPABILITY] }
+}
+
 function normalizeIssuedMcpHostHostRefs(
   recipeNamespace: string,
   recipeName: string,
@@ -331,18 +477,33 @@ function validateClaims(
 ): McpHostAccessClaims | McpHostRefreshClaims | null {
   const hostRefs = normalizeMcpHostHostRefs(payload?.hostRefs)
   const workflowControlScopes = normalizeMcpHostControlScopes(payload?.workflowControlScopes ?? [])
+  const audiences = normalizeAudienceClaim(payload?.aud)
   if (
     typeof payload?.sub !== 'string' ||
     typeof payload?.recipeNamespace !== 'string' ||
     typeof payload?.recipeName !== 'string' ||
+    payload.recipeNamespace.trim() !== payload.recipeNamespace ||
+    payload.recipeName.trim() !== payload.recipeName ||
+    !payload.recipeNamespace ||
+    !payload.recipeName ||
+    payload.sub !== `${payload.recipeNamespace}/${payload.recipeName}` ||
     !hostRefs ||
     !workflowControlScopes ||
+    !audiences ||
     payload?.scope !== expectedScope ||
     typeof payload?.jti !== 'string' ||
     typeof payload?.exp !== 'number'
   ) {
     return null
   }
+  const lineage = validateMcpCredentialLineage(
+    payload,
+    audiences,
+    payload.recipeNamespace,
+    payload.recipeName,
+    hostRefs
+  )
+  if (!lineage) return null
   return {
     sub: payload.sub,
     recipeNamespace: payload.recipeNamespace,
@@ -350,8 +511,10 @@ function validateClaims(
     hostRefs,
     scope: expectedScope as 'workflow:approval:request' | 'workflow:approval:refresh',
     workflowControlScopes,
+    mcpCapabilities: lineage.capabilities,
+    ...(lineage.hostUid ? { host_uid: lineage.hostUid } : {}),
     iss: payload.iss as string,
-    aud: firstAudience(payload.aud),
+    aud: audiences.length === 1 ? audiences[0] : audiences,
     jti: payload.jti,
     exp: payload.exp,
   }
@@ -362,7 +525,7 @@ export function verifyMcpHostAccessJwt(token: string): McpHostAccessClaims | nul
     const payload = jwt.verify(token, getWorkflowJwtPublicKey(), {
       algorithms: ['RS256'],
       issuer: config.adminJwtIssuer,
-      audience: 'workflow-approvals',
+      audience: MCP_HOST_WORKFLOW_AUDIENCE,
     }) as jwt.JwtPayload
     return validateClaims(payload, 'workflow:approval:request') as McpHostAccessClaims
   } catch {
@@ -400,6 +563,13 @@ export function verifyMcpHostControlJwt(token: string): McpHostControlClaims | n
       return null
     }
 
+    let hostUid: string | undefined
+    if (payload.host_uid !== undefined) {
+      const normalized = normalizeHostUid(payload.host_uid)
+      if (!normalized) return null
+      hostUid = normalized
+    }
+
     return {
       sub,
       recipeNamespace,
@@ -407,14 +577,49 @@ export function verifyMcpHostControlJwt(token: string): McpHostControlClaims | n
       hostRefs,
       typ: 'service',
       scopes,
+      ...(hostUid ? { host_uid: hostUid } : {}),
       iss: payload.iss as string,
-      aud: firstAudience(payload.aud),
+      aud: 'mcp-host',
       jti,
       exp,
     }
   } catch {
     return null
   }
+}
+
+/**
+ * Verified-claims identity for mcp-host rate-limit buckets.
+ * Standalone 1st-party tokens share `sub = <hostsNamespace>/standalone`;
+ * per-host isolation lives in `hostRefs[0]`, matching the refresh limiter.
+ */
+export function mcpHostVerifiedRateLimitPrincipal(
+  claims:
+    | Pick<McpHostAccessClaims, 'recipeNamespace' | 'recipeName' | 'hostRefs'>
+    | Pick<McpHostRefreshClaims, 'recipeNamespace' | 'recipeName' | 'hostRefs'>
+    | null
+    | undefined
+): string | null {
+  if (!claims) return null
+  if (claims.recipeNamespace === config.hostsNamespace) {
+    const primaryHostRef = claims.hostRefs[0]?.trim()
+    if (!primaryHostRef) return null
+    return `${claims.recipeNamespace}/host/${primaryHostRef}`
+  }
+  const recipeName = claims.recipeName.trim()
+  if (!recipeName) return null
+  return `${claims.recipeNamespace}/${recipeName}`
+}
+
+/** Prefix a verified mcp-host principal for a PG/edge rate-limit bucket. */
+export function mcpHostRateLimitBucketKey(
+  prefix: string,
+  claims: Parameters<typeof mcpHostVerifiedRateLimitPrincipal>[0],
+  missing: string | null = null
+): string | null {
+  const principal = mcpHostVerifiedRateLimitPrincipal(claims)
+  if (!principal) return missing
+  return `${prefix}:${principal}`
 }
 
 export function getMcpHostRefreshRateLimitKey(
@@ -426,7 +631,7 @@ export function getMcpHostRefreshRateLimitKey(
     const payload = jwt.verify(token, getWorkflowJwtPublicKey(), {
       algorithms: ['RS256'],
       issuer: config.adminJwtIssuer,
-      audience: 'workflow-approvals',
+      audience: MCP_HOST_WORKFLOW_AUDIENCE,
       ignoreExpiration: expiredGraceSeconds > 0,
     }) as jwt.JwtPayload
 
@@ -445,13 +650,7 @@ export function getMcpHostRefreshRateLimitKey(
       return null
     }
 
-    if (claims.recipeNamespace === config.hostsNamespace) {
-      const primaryHostRef = claims.hostRefs[0]?.trim()
-      if (!primaryHostRef) return null
-      return `${claims.recipeNamespace}/host/${primaryHostRef}`
-    }
-
-    return `${claims.recipeNamespace}/${claims.recipeName}`
+    return mcpHostVerifiedRateLimitPrincipal(claims)
   } catch {
     return null
   }
@@ -468,7 +667,7 @@ export async function verifyMcpHostRefreshJwt(token: string): Promise<McpHostRef
     const payload = jwt.verify(token, getWorkflowJwtPublicKey(), {
       algorithms: ['RS256'],
       issuer: config.adminJwtIssuer,
-      audience: 'workflow-approvals',
+      audience: MCP_HOST_WORKFLOW_AUDIENCE,
     }) as jwt.JwtPayload
 
     const claims = validateClaims(
@@ -503,7 +702,7 @@ export async function verifyMcpHostRefreshJwt(token: string): Promise<McpHostRef
  * (the caller surfaces an opaque 401 to avoid leaking which check failed).
  *
  * Does NOT consume the jti — callers that want one-shot semantics must
- * invoke `consumeRevokedRefreshJti` separately (see route handler).
+ * invoke `consumeRefreshJti` separately (see route handler).
  */
 export async function verifyExpiredMcpHostRefreshJwt(
   token: string
@@ -520,7 +719,7 @@ export async function verifyExpiredMcpHostRefreshJwtDetailed(
     payload = jwt.verify(token, getWorkflowJwtPublicKey(), {
       algorithms: ['RS256'],
       issuer: config.adminJwtIssuer,
-      audience: 'workflow-approvals',
+      audience: MCP_HOST_WORKFLOW_AUDIENCE,
       // Critical: do NOT let jsonwebtoken reject expiration here. This route
       // applies its own bounded grace window after normal claim validation.
       ignoreExpiration: true,
@@ -547,52 +746,23 @@ export async function verifyExpiredMcpHostRefreshJwtDetailed(
 }
 
 /**
- * Atomic single-use consumption of an expired refresh jti on the recovery
- * path. Same contract as `consumeRefreshJti` but exported so the
- * reissue route can close the race between "verify" and "emit new pair":
- * if two mcp-host replicas both hold the same expired refresh and both
- * hit /reissue simultaneously, only one wins the INSERT and only one
- * receives fresh tokens.
+ * Atomic single-use consumption of a refresh jti. Callers verify first
+ * (`verifyMcpHostRefreshJwt` / `verifyExpiredMcpHostRefreshJwtDetailed`),
+ * run every check that can fail transiently, and only then consume: a
+ * consumed jti cannot be retried, so consuming before a check that answers
+ * 503 would burn the caller's rotation chain. When two requests race on the
+ * same jti only one wins the INSERT.
  */
-export async function consumeExpiredRefreshJti(jti: string, exp: number): Promise<boolean> {
-  // The expiry cron removes rows where `expires_at < now()`. An expired
-  // refresh jti (exp in the past) would be reclaimed almost immediately,
-  // which defeats replay prevention during the short window after reissue.
-  // Floor the stored expiry at the reissue grace window so the revocation record
-  // survives long enough to block a replayed token issued in the same
-  // minute.
-  const minExp = Math.floor(Date.now() / 1000) + EXPIRED_REFRESH_REISSUE_GRACE_SECONDS
-  const effectiveExp = Math.max(exp, minExp)
-  return consumeRefreshJti(jti, effectiveExp)
-}
-
-export async function consumeMcpHostRefreshJwt(
-  token: string
-): Promise<McpHostRefreshClaims | null> {
-  try {
-    const payload = jwt.verify(token, getWorkflowJwtPublicKey(), {
-      algorithms: ['RS256'],
-      issuer: config.adminJwtIssuer,
-      audience: 'workflow-approvals',
-    }) as jwt.JwtPayload
-
-    const claims = validateClaims(
-      payload,
-      'workflow:approval:refresh'
-    ) as McpHostRefreshClaims | null
-    if (!claims) {
-      return null
-    }
-
-    const consumed = await consumeRefreshJti(claims.jti, claims.exp)
-    if (!consumed) {
-      return null
-    }
-
-    return claims
-  } catch {
-    return null
-  }
+export async function consumeRefreshJti(jti: string, exp: number): Promise<boolean> {
+  // Reissue accepts a refresh until `exp + grace`, and the expiry cron deletes
+  // rows once `expires_at` passes. The row must therefore outlive the whole
+  // reissue window: stored at plain `exp`, the cron could drop it while the
+  // consumed token is still reissuable, and after a restart (cold in-memory
+  // cache) reissue would accept it a second time. `now + grace` covers a jti
+  // consumed on reissue after its exp.
+  const now = Math.floor(Date.now() / 1000)
+  const replayableUntil = Math.max(exp, now) + EXPIRED_REFRESH_REISSUE_GRACE_SECONDS
+  return insertRefreshJtiOnce(jti, replayableUntil)
 }
 
 export function getMcpHostCallerKey(

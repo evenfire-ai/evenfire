@@ -1,3 +1,5 @@
+import type { CeilingDenyReason } from "../authz/tokenCeiling";
+
 /**
  * gfsc error-code table. The CODE is the spec's contract (clients key off it);
  * the HTTP status is the transport mapping. The spec pins these numbers
@@ -17,6 +19,7 @@ export type GfsErrorCode =
   | "precondition_failed"
   | "payload_too_large"
   | "quota_exceeded"
+  | "rate_limited"
   | "conflict"
   | "idempotency_conflict"
   | "upload_incomplete"
@@ -43,6 +46,7 @@ export const HTTP_STATUS: Record<GfsErrorCode, number> = {
   precondition_failed: 412, // spec-pinned
   payload_too_large: 413, // spec-pinned
   quota_exceeded: 429,
+  rate_limited: 429,
   conflict: 409,
   idempotency_conflict: 409,
   upload_incomplete: 409,
@@ -62,6 +66,11 @@ export const HTTP_STATUS: Record<GfsErrorCode, number> = {
 /** Reason discriminator for a `gone` (410): a tombstoned resource vs. an
  * expired published artifact reference. */
 export type GoneReason = "resource_deleted" | "artifact_expired";
+
+/** Reason discriminator for a `forbidden` (403). `principal_denied` means the
+ * caller cannot use GFS at all; a ceiling reason means the token does not cover
+ * the operation. Without a reason, only the requested operation is denied. */
+export type ForbiddenReason = CeilingDenyReason | "principal_denied";
 
 export class GfsError extends Error {
   readonly code: GfsErrorCode;
@@ -91,5 +100,9 @@ export class GfsError extends Error {
 
   static gone(message: string, reason: GoneReason): GfsError {
     return new GfsError("gone", message, reason);
+  }
+
+  static forbidden(message: string, reason: ForbiddenReason): GfsError {
+    return new GfsError("forbidden", message, reason);
   }
 }

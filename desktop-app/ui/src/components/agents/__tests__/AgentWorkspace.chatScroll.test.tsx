@@ -11,6 +11,7 @@ import { NotificationsContext } from '@contexts/NotificationsContext'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { createRoot } from 'react-dom/client'
 import { useChatScroll } from '@hooks/domain/useChatScroll'
+import { buildLoadedChatSemanticModels } from '@lib/chatMessageSemantics'
 import type { AgentChatMessage } from '../../../uiTypes'
 import { AgentWorkspace } from '../AgentWorkspace'
 
@@ -18,7 +19,19 @@ vi.mock('@hooks/domain/useAgentsDataController', () => ({
   useAgentsDataController: () => ({ agentNames: ['agent-x'] }),
 }))
 vi.mock('@hooks/domain/useContextsDataController', () => ({
-  useContextsDataController: () => ({ contextIds: [], loading: false, error: null }),
+  useContextsDataController: () => ({ accessCatalog: null }),
+}))
+vi.mock('@hooks/domain/useTeamsDataController', () => ({
+  useTeamsDataController: () => ({
+    teams: [],
+    currentTeamId: '',
+    teamMembers: [],
+    teamDirectory: {},
+    ensureHydrated: vi.fn(async () => undefined),
+  }),
+}))
+vi.mock('@contexts/AuthContext', () => ({
+  useAuthContext: () => ({ me: null }),
 }))
 vi.mock('@hooks/domain/useMcpServersDataController', () => ({
   useMcpServersDataController: () => ({
@@ -30,7 +43,30 @@ vi.mock('@hooks/domain/useMcpServersDataController', () => ({
     selectedAgentMcpServers: [],
   }),
 }))
+// AgentWorkspace now mounts useConnectorsController (Connectors tab OAuth
+// actions). Its useQuery needs a QueryClientProvider this test does not set up;
+// stub the hook while keeping the real pure helpers (isActionableConnector).
+vi.mock('@hooks/domain/useConnectorsController', async importActual => ({
+  ...(await importActual<typeof import('@hooks/domain/useConnectorsController')>()),
+  useConnectorsController: () => ({
+    loading: false,
+    error: null,
+    agents: [],
+    pendingKey: null,
+    refresh: vi.fn(),
+    reset: vi.fn(),
+    authorize: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+  }),
+}))
 vi.mock('../ComposerPanel', () => ({ ComposerPanel: () => null }))
+vi.mock('@contexts/ChatComposerStateContext', () => ({
+  useChatComposerStateContext: () => ({
+    composerImageAttachments: [],
+    composerReferenceAttachments: [],
+    requestComposerFocus: vi.fn(),
+  }),
+}))
 vi.mock('../ContextWindowIndicator', () => ({ ContextWindowIndicator: () => null }))
 vi.mock('../InFlightAssistantPlaceholder', () => ({ InFlightAssistantPlaceholder: () => null }))
 vi.mock('../NudgeArea', () => ({ NudgeArea: () => null }))
@@ -117,17 +153,11 @@ function WorkspaceHarness({
         {
           navItem: 'agents',
           selectedAgent: 'agent-x',
-          selectedAgentRoute: 'details',
-          selectedContext: null,
-          selectedTeam: null,
+          selectedAgentRoute: 'mcp-servers',
           handleNavSelect: vi.fn(),
           handleOpenAgentWorkspace: vi.fn(),
           handleSelectChatAgent: vi.fn(),
           handleBackToAgents: vi.fn(),
-          handleOpenContextDetails: vi.fn(),
-          handleBackToContexts: vi.fn(),
-          handleOpenTeamDetails: vi.fn(),
-          handleBackToTeams: vi.fn(),
         } as never
       }
     >
@@ -155,6 +185,7 @@ function WorkspaceHarness({
               pendingApprovalsLoading: false,
               pendingApprovalActionId: null,
               toasts: [],
+              pushToast: vi.fn(),
               markNotificationsRead: vi.fn(),
               clearNotifications: vi.fn(),
               removeNotification: vi.fn(),
@@ -175,6 +206,10 @@ function WorkspaceHarness({
               chatListLoading: false,
               latestChatSessions: [],
               latestChatSessionsLoading: false,
+              sessionUnion: [],
+              sessionsTableFeed: null,
+              heldAgentRefs: [],
+              mountSessionsTableFeed: () => () => undefined,
               sessionStateByChatId: {},
               sessionStateByChatKey: {},
             }}
@@ -190,6 +225,11 @@ function WorkspaceHarness({
                 handleLoadOlderMessages: vi.fn(),
                 activityByMessageId: {},
                 progressByMessageId: {},
+                localSearchQuery: '',
+                localSearchCurrentMatch: null,
+                semanticModelsByMessageId: new Map(
+                  buildLoadedChatSemanticModels(messages).map(model => [model.messageId, model])
+                ),
               }}
             >
               <ChatActionsProvider

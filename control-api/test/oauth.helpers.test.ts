@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildAuthorizeUrl } from '../src/oauth/authorizeUrlHelper.js'
 import {
-  RecipeNotFoundError,
   type RecipeReader,
   type RecipeWithOAuthClients,
   SecretNotFoundError,
@@ -212,6 +211,7 @@ describe('getAccessToken (O5.1)', () => {
     /** Use `noRefresh: true` to omit the refresh token entirely. */
     noRefresh?: boolean
     accessTokenExpiresAt?: Date | null
+    provider?: string
   }) {
     return {
       query: vi.fn(async () => ({
@@ -221,7 +221,7 @@ describe('getAccessToken (O5.1)', () => {
             recipe_name: 'crm',
             user_id: 'user-1',
             oauth_client_id: 'salesforce',
-            provider: 'salesforce',
+            provider: opts.provider ?? 'salesforce',
             access_token_encrypted: opts.accessTokenEncrypted ?? encryptValue('AT_FROM_DB'),
             refresh_token_encrypted: opts.noRefresh
               ? null
@@ -247,7 +247,7 @@ describe('getAccessToken (O5.1)', () => {
   }
 
   it('returns no_grant when no row exists', async () => {
-    const { recipeReader, secretReader } = buildReaders({})
+    const { recipeReader, secretReader } = buildReaders({ recipe: recipeWithSalesforce() })
     const db = emptyDb()
     const result = await getAccessToken(
       {
@@ -269,7 +269,7 @@ describe('getAccessToken (O5.1)', () => {
   })
 
   it('returns the cached access token when still valid', async () => {
-    const { recipeReader, secretReader } = buildReaders({})
+    const { recipeReader, secretReader } = buildReaders({ recipe: recipeWithSalesforce() })
     const db = dbWithGrant({})
     const result = await getAccessToken(
       {
@@ -288,6 +288,43 @@ describe('getAccessToken (O5.1)', () => {
       }
     )
     expect(result).toMatchObject({ kind: 'ok', accessToken: 'AT_FROM_DB' })
+  })
+
+  it('does not return a cached token after the current recipe client is removed', async () => {
+    const { recipeReader, secretReader } = buildReaders({ recipe: { spec: { oauthClients: [] } } })
+    const db = dbWithGrant({})
+    const fetchFn = vi.fn() as unknown as typeof fetch
+    const result = await getAccessToken(
+      {
+        grantKind: 'user',
+        recipeNamespace: 'sandbox-recipes',
+        recipeName: 'crm',
+        oauthClientId: 'salesforce',
+        userId: 'user-1',
+      },
+      { db, recipeReader, secretReader, fetchFn, encryptionKey: KEY }
+    )
+    expect(result.kind).toBe('unknown_oauth_client')
+    expect(db.query).not.toHaveBeenCalled()
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('does not return a cached token for a grant whose provider no longer matches', async () => {
+    const { recipeReader, secretReader } = buildReaders({ recipe: recipeWithSalesforce() })
+    const db = dbWithGrant({ provider: 'attacker-provider' })
+    const fetchFn = vi.fn() as unknown as typeof fetch
+    const result = await getAccessToken(
+      {
+        grantKind: 'user',
+        recipeNamespace: 'sandbox-recipes',
+        recipeName: 'crm',
+        oauthClientId: 'salesforce',
+        userId: 'user-1',
+      },
+      { db, recipeReader, secretReader, fetchFn, encryptionKey: KEY }
+    )
+    expect(result.kind).toBe('no_grant')
+    expect(fetchFn).not.toHaveBeenCalled()
   })
 
   it('refreshes when the access token is expired and persists the new value', async () => {
@@ -331,15 +368,16 @@ describe('getAccessToken (O5.1)', () => {
     )
 
     expect(result).toMatchObject({ kind: 'ok', accessToken: 'AT_REFRESHED' })
-    // SELECT + INSERT (upsert).
+    // SELECT + UPDATE-by-key (R1-B1: refresh never re-inserts, so a concurrently
+    // deleted grant is not resurrected).
     expect(db.query).toHaveBeenCalledTimes(2)
-    expect((db.query.mock.calls[1] as unknown as [string, unknown[]])[0]).toContain(
-      'INSERT INTO oauth_grants'
-    )
+    const refreshSql = (db.query.mock.calls[1] as unknown as [string, unknown[]])[0]
+    expect(refreshSql).toContain('UPDATE oauth_grants')
+    expect(refreshSql).not.toContain('INSERT INTO oauth_grants')
   })
 
   it('returns no_grant when the access token is expired and there is no refresh token', async () => {
-    const { recipeReader, secretReader } = buildReaders({})
+    const { recipeReader, secretReader } = buildReaders({ recipe: recipeWithSalesforce() })
     const db = dbWithGrant({
       accessTokenExpiresAt: new Date(Date.now() - 60_000),
       noRefresh: true,
@@ -454,7 +492,7 @@ describe('getAccessToken (O5.1)', () => {
   })
 
   it('reads a service grant via the user_id IS NULL path (Path B)', async () => {
-    const { recipeReader, secretReader } = buildReaders({})
+    const { recipeReader, secretReader } = buildReaders({ recipe: recipeWithSalesforce() })
     const db = {
       query: vi.fn(async () => ({
         rows: [
@@ -493,8 +531,8 @@ describe('getAccessToken (O5.1)', () => {
     const [sql, params] = db.query.mock.calls[0] as unknown as [string, unknown[]]
     expect(sql).toContain('user_id IS NULL')
     expect(sql).toContain("grant_kind = 'service'")
-    // No userId param — the service key is (ns, name, oauthClientId).
-    expect(params).toEqual(['sandbox-recipes', 'crm', 'salesforce'])
+    // No userId param — the service key is (owner_kind, ns, name, oauthClientId).
+    expect(params).toEqual(['recipe', 'sandbox-recipes', 'crm', 'salesforce'])
   })
 
   it('refreshes a service grant and re-upserts via the service path (Path B)', async () => {
@@ -550,12 +588,17 @@ describe('getAccessToken (O5.1)', () => {
       }
     )
     expect(result).toMatchObject({ kind: 'ok', accessToken: 'AT_REFRESHED' })
-    const [upsertSql, upsertParams] = db.query.mock.calls[1] as unknown as [string, unknown[]]
-    expect(upsertSql).toContain(
-      "ON CONFLICT (recipe_namespace, recipe_name, oauth_client_id) WHERE grant_kind = 'service'"
-    )
-    // Service INSERT carries 7 params (no user_id); the user INSERT carries 8.
-    expect(upsertParams).toHaveLength(7)
+    const [refreshSql, refreshParams] = db.query.mock.calls[1] as unknown as [string, unknown[]]
+    // R1-B1: service refresh is an UPDATE by key (user_id IS NULL, grant_kind
+    // 'service'), never an INSERT/ON CONFLICT — a deleted service grant is not
+    // resurrected.
+    expect(refreshSql).toContain('UPDATE oauth_grants')
+    expect(refreshSql).toContain('user_id IS NULL')
+    expect(refreshSql).toContain("grant_kind = 'service'")
+    expect(refreshSql).not.toContain('ON CONFLICT')
+    // Service refresh carries 8 params (owner_kind, ns, name, oauthClientId,
+    // provider, accessToken, refreshToken, expiresAt) — no user_id.
+    expect(refreshParams).toHaveLength(8)
   })
 
   // Suppresses unused-import warnings for helpers we kept exported

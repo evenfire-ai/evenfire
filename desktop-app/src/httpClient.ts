@@ -1,4 +1,5 @@
 import { config } from './config.js'
+import { boundedErrorExcerpt, hostAccessDenialMessage } from './upstreamErrors.js'
 
 export class ApiError extends Error {
   status: number
@@ -88,6 +89,28 @@ async function sleep(ms: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, ms))
 }
 
+/**
+ * Stringify an API error value for the ApiError message. Enveloped errors are
+ * objects like `{ code: 'forbidden', message: 'not authorized…' }` — plain
+ * `String()` on those yields "[object Object]", hiding the actual reason.
+ */
+function errorMessageFrom(error: unknown): string {
+  if (typeof error === 'string') return error
+  if (error && typeof error === 'object') {
+    const { code, message } = error as { code?: unknown; message?: unknown }
+    const parts = [code, message].filter(
+      (value): value is string => typeof value === 'string' && value.length > 0
+    )
+    if (parts.length > 0) return parts.join(': ')
+    try {
+      return JSON.stringify(error)
+    } catch {
+      return '[object Object]'
+    }
+  }
+  return String(error)
+}
+
 export async function requestJson<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'HEAD' | 'DELETE',
   url: string,
@@ -99,6 +122,10 @@ export async function requestJson<T>(
     /** Per-call deadline override (ms); defaults to config.requestTimeoutMs. */
     timeoutMs?: number
     retryTransientOnce?: boolean
+    /** Editor operations must retain original-route response evidence. */
+    redirect?: 'error'
+    /** Optional Main-only provenance for the existing request; does not change its redirect policy. */
+    observeResponse?: (originalRoute: boolean, status: number) => void
   }
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -115,23 +142,35 @@ export async function requestJson<T>(
       headers,
       body: options?.body === undefined ? undefined : JSON.stringify(options.body),
       signal: withTimeout(options?.signal, options?.timeoutMs),
+      ...(options?.redirect ? { redirect: options.redirect } : {}),
     })
+
+    options?.observeResponse?.(
+      !response.redirected && response.url === new URL(url).href,
+      response.status
+    )
 
     const raw = await response.text()
     if (!response.ok) {
+      const retryAfter = response.headers.get('retry-after')
+      const hostAccessMessage = hostAccessDenialMessage(response.status, raw)
+      if (hostAccessMessage) {
+        throw new ApiError(hostAccessMessage, response.status, raw, retryAfter)
+      }
       let msg = raw || response.statusText
       try {
         const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown }
-        if (parsed.error) msg = String(parsed.error)
+        if (parsed.error) msg = errorMessageFrom(parsed.error)
         if (parsed.message) msg = `${msg} - ${String(parsed.message)}`
       } catch {
         // Keep raw text as message.
       }
+      // The full body stays on `bodyText`; the message carries a bounded excerpt.
       throw new ApiError(
-        `${response.status} ${response.statusText}: ${msg}`,
+        `${response.status} ${response.statusText}: ${boundedErrorExcerpt(msg)}`,
         response.status,
         raw,
-        response.headers.get('retry-after')
+        retryAfter
       )
     }
 

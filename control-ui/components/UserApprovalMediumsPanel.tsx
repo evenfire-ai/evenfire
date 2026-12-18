@@ -1,47 +1,71 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
+import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
 import {
+  type ExternalChannelIdentityWithoutConversation,
   type WorkflowApprovalMediumAccount,
   getAdminUserWorkflowApprovalMediums,
   preferAdminUserWorkflowApprovalMedium,
+  removeAdminUserExternalChannelIdentity,
   revokeAdminUserWorkflowApprovalMedium,
 } from '../lib/workflowApprovalMediums'
 import { useConfirmDialog } from './ConfirmDialog'
 import { useToast } from './Toast'
 import { UserApprovalMediumsTable } from './UserApprovalMediumsTable'
-import { IconRefresh } from './icons'
 
 type Props = {
   userId: string
   legacySlackHandles: string[]
   legacyTelegramIds: string[]
+  onRefreshDisabledChange?: (disabled: boolean) => void
+  onRefreshHandlerChange?: (refresh: (() => void) | null) => void
 }
 
-export function UserApprovalMediumsPanel({ userId, legacySlackHandles, legacyTelegramIds }: Props) {
+export function UserApprovalMediumsPanel({
+  userId,
+  legacySlackHandles,
+  legacyTelegramIds,
+  onRefreshDisabledChange,
+  onRefreshHandlerChange,
+}: Props) {
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
   const [items, setItems] = useState<WorkflowApprovalMediumAccount[]>([])
+  const [identities, setIdentities] = useState<ExternalChannelIdentityWithoutConversation[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  async function load() {
+  /** Reads the list; resolves false after it has shown its own load error. */
+  const load = useCallback(async (): Promise<boolean> => {
     setLoading(true)
     setError('')
     try {
       const media = await getAdminUserWorkflowApprovalMediums(userId)
-      setItems(media.items ?? [])
+      setItems(media.items)
+      setIdentities(media.identities)
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
+      return false
     } finally {
       setLoading(false)
     }
-  }
+  }, [userId])
 
   useEffect(() => {
     void load()
-  }, [userId])
+  }, [load])
+
+  useEffect(() => {
+    onRefreshHandlerChange?.(() => void load())
+    return () => onRefreshHandlerChange?.(null)
+  }, [load, onRefreshHandlerChange])
+
+  useEffect(() => {
+    onRefreshDisabledChange?.(loading || busy)
+  }, [busy, loading, onRefreshDisabledChange])
 
   async function prefer(accountId: string) {
     setBusy(true)
@@ -80,35 +104,41 @@ export function UserApprovalMediumsPanel({ userId, legacySlackHandles, legacyTel
     }
   }
 
+  async function removeIdentity(identity: ExternalChannelIdentityWithoutConversation) {
+    const shouldRemove = await confirm({
+      title: 'Remove Identity',
+      message: `Remove the ${identity.medium} identity in workspace ${identity.providerWorkspaceId}?`,
+      confirmLabel: 'Remove',
+      tone: 'danger',
+    })
+    if (!shouldRemove) return
+
+    setBusy(true)
+    setError('')
+    try {
+      await removeAdminUserExternalChannelIdentity(userId, identity.id)
+      await load()
+      showToast('Identity removed.', { tone: 'success' })
+    } catch (e) {
+      // 404 and 409 mean the listed row is stale: reload the list before showing the delete
+      // error. A failed reload has already shown its own error, which is kept.
+      const status = (e as { status?: unknown } | null | undefined)?.status
+      if ((status === 404 || status === 409) && !(await load())) return
+      setError(e instanceof Error ? e.message : 'Failed to remove identity')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="cu-form-stack">
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: '0.5rem',
-        }}
-      >
-        <div>
-          <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
-            Verified approval DMs
-          </p>
-          <p className="cu-muted" style={{ fontSize: '0.875rem', margin: 0 }}>
-            Telegram and Slack bindings are verified by the user through the approval reader.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="cu-btn cu-btn--icon cu-btn--ghost"
-          onClick={() => void load()}
-          disabled={loading || busy}
-          aria-label="Reload approval DMs"
-          title="Reload"
-        >
-          <IconRefresh width={16} height={16} />
-        </button>
+      <div>
+        <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
+          Verified approval DMs
+        </p>
+        <p className="cu-muted" style={{ fontSize: '0.875rem', margin: 0 }}>
+          Telegram and Slack bindings are verified by the user through the approval reader.
+        </p>
       </div>
 
       {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
@@ -127,6 +157,47 @@ export function UserApprovalMediumsPanel({ userId, legacySlackHandles, legacyTel
         onPrefer={accountId => void prefer(accountId)}
         onRevoke={accountId => void revoke(accountId)}
       />
+
+      {identities.length > 0 && (
+        <div>
+          <p className="cu-section-title">Identities without a conversation</p>
+          <TableViewport className="cu-table-wrap">
+            <DataTable className="eft-table cu-table">
+              <thead>
+                <tr>
+                  <th>Medium</th>
+                  <th>Workspace</th>
+                  <th>Created</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {identities.map(identity => (
+                  <tr key={identity.id}>
+                    <td>{identity.medium}</td>
+                    <td>{identity.providerWorkspaceId}</td>
+                    <td>{new Date(identity.createdAt).toLocaleDateString()}</td>
+                    <td className="cu-table__cell-actions">
+                      <RowActionMenu
+                        ariaLabel={`Actions for ${identity.medium} identity in workspace ${identity.providerWorkspaceId}`}
+                        actions={[
+                          {
+                            key: 'remove',
+                            label: 'Remove',
+                            danger: true,
+                            disabled: busy,
+                            onSelect: () => void removeIdentity(identity),
+                          },
+                        ]}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </DataTable>
+          </TableViewport>
+        </div>
+      )}
       {confirmDialog}
     </div>
   )

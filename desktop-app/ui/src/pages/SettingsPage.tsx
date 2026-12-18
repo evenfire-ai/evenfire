@@ -24,17 +24,30 @@ import type {
   ThemeMode,
   Tone,
 } from '@/uiTypes'
+import {
+  DESKTOP_COMMANDS,
+  formatDesktopShortcut,
+  platformFromNavigator,
+} from '../../../src/desktopCommands'
 import type {
   DependencyHealth,
   DesktopAppInfo,
   DesktopReleaseStatus,
   ExternalChannelsSummary,
+  NotificationPreferenceMedium,
   ProfileSettingsOpenOptions,
 } from '../../../src/types'
 import type { SettingsPageProps } from './SettingsPage.types'
 
 type NotificationPreferenceSection = 'inApp' | 'desktop'
-type SettingsTab = 'account' | 'appearance' | 'notifications' | 'plugins' | 'social' | 'information'
+type SettingsTab =
+  | 'account'
+  | 'appearance'
+  | 'notifications'
+  | 'plugins'
+  | 'shortcuts'
+  | 'social'
+  | 'information'
 
 type EndpointDiagnostics = {
   appInfo: DesktopAppInfo | null
@@ -279,6 +292,7 @@ function socialChannelLabel(medium: string): string {
 }
 
 export function SettingsPage({
+  shortcutsFocusRequestId = 0,
   notificationSettings,
   desktopNotificationPermission,
   themeMode,
@@ -305,9 +319,8 @@ export function SettingsPage({
     checkedAt: null,
     loading: false,
   })
-  const [draftPreferredMedium, setDraftPreferredMedium] = useState<'telegram' | 'slack' | null>(
-    channelNotificationPreferences.preferredMedium
-  )
+  const [draftPreferredMedium, setDraftPreferredMedium] =
+    useState<NotificationPreferenceMedium | null>(channelNotificationPreferences.preferredMedium)
   const [draftChannelFallbackEnabled, setDraftChannelFallbackEnabled] = useState(
     channelNotificationPreferences.channelFallbackEnabled
   )
@@ -316,6 +329,14 @@ export function SettingsPage({
     accounts: [],
   })
   const [socialChannelsLoading, setSocialChannelsLoading] = useState(true)
+  const shortcutPlatform = platformFromNavigator(navigator.platform)
+  const shortcutCommands = DESKTOP_COMMANDS.filter(
+    command => command.visibleInSettings && command.defaultBinding
+  ).sort((left, right) => left.order - right.order)
+
+  useEffect(() => {
+    if (shortcutsFocusRequestId > 0) setActiveSettingsTab('shortcuts')
+  }, [shortcutsFocusRequestId])
 
   const runtimeConfigOptions = runtimeConfigState?.options || []
   const activeRuntimeConfigId = runtimeConfigState?.activeOptionId ?? ''
@@ -428,9 +449,11 @@ export function SettingsPage({
 
   const hasInAppChanges = draftSettings.inApp !== notificationSettings.inApp
   const hasDesktopChanges = draftSettings.desktop !== notificationSettings.desktop
-  const hasChannelPreferenceChanges =
-    draftPreferredMedium !== channelNotificationPreferences.preferredMedium ||
+  const preferredMediumChanged =
+    draftPreferredMedium !== channelNotificationPreferences.preferredMedium
+  const channelFallbackChanged =
     draftChannelFallbackEnabled !== channelNotificationPreferences.channelFallbackEnabled
+  const hasChannelPreferenceChanges = preferredMediumChanged || channelFallbackChanged
 
   useEffect(() => {
     setDraftPreferredMedium(channelNotificationPreferences.preferredMedium)
@@ -551,6 +574,16 @@ export function SettingsPage({
           </TabButton>
         ) : null}
         <TabButton
+          active={activeSettingsTab === 'shortcuts'}
+          className="page-tab"
+          id="settings-tab-shortcuts"
+          role="tab"
+          aria-controls="settings-panel-shortcuts"
+          onClick={() => setActiveSettingsTab('shortcuts')}
+        >
+          Shortcuts
+        </TabButton>
+        <TabButton
           active={activeSettingsTab === 'information'}
           className="page-tab"
           id="settings-tab-information"
@@ -563,6 +596,66 @@ export function SettingsPage({
       </div>
 
       <div className="page-layout settings-layout">
+        {activeSettingsTab === 'shortcuts' ? (
+          <section
+            className="settings-tab-panel"
+            id="settings-panel-shortcuts"
+            role="tabpanel"
+            aria-labelledby="settings-tab-shortcuts"
+          >
+            <section
+              className="page-card settings-card"
+              aria-labelledby="settings-shortcuts-heading"
+            >
+              <div className="page-card__header">
+                <div className="settings-card-title-row">
+                  <span className="settings-card-title-icon" aria-hidden="true">
+                    <IconSettings />
+                  </span>
+                  <div>
+                    <h3 id="settings-shortcuts-heading">Keyboard shortcuts</h3>
+                    <p className="muted">Desktop commands available from the keyboard.</p>
+                  </div>
+                </div>
+              </div>
+              <div
+                aria-label="Keyboard shortcuts"
+                className="da-grid settings-shortcuts-grid"
+                role="table"
+                style={
+                  {
+                    '--da-grid-cols': 'minmax(12ch, 0.55fr) minmax(0, 1.45fr)',
+                  } as React.CSSProperties
+                }
+              >
+                <div className="da-grid__head" role="row">
+                  <span className="da-grid__col-header" role="columnheader">
+                    Shortcut
+                  </span>
+                  <span className="da-grid__col-header" role="columnheader">
+                    Action
+                  </span>
+                </div>
+                <div className="da-grid__body" role="rowgroup">
+                  {shortcutCommands.map(command => (
+                    <div className="da-grid__row da-grid__row--compact" key={command.id} role="row">
+                      <span className="da-grid__cell" role="cell">
+                        <kbd>
+                          {formatDesktopShortcut(command.defaultBinding!, shortcutPlatform)}
+                        </kbd>
+                      </span>
+                      <span className="da-grid__cell settings-shortcuts-action" role="cell">
+                        <strong>{command.label}</strong>
+                        <span>{command.description}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+          </section>
+        ) : null}
+
         {activeSettingsTab === 'account' ? (
           <section
             className="settings-tab-panel"
@@ -743,8 +836,8 @@ export function SettingsPage({
                     <h3 id="settings-channel-fallback-heading">Channel fallback</h3>
                     <p className="muted">
                       SDK workflow notifications are delivered to the desktop app first. Choose
-                      whether Telegram or Slack should receive them if the desktop app does not
-                      acknowledge in time.
+                      whether Telegram, Slack or Teams should receive them if the desktop app does
+                      not acknowledge in time.
                     </p>
                   </div>
                 </div>
@@ -760,8 +853,12 @@ export function SettingsPage({
                     }
                     onChange={event => {
                       const value = event.target.value
+                      // The picked value is one of the options rendered below; the
+                      // empty option is the only other value and means automatic.
                       setDraftPreferredMedium(
-                        value === 'telegram' || value === 'slack' ? value : null
+                        channelNotificationPreferences.verifiedMedia.find(
+                          medium => medium === value
+                        ) ?? null
                       )
                     }}
                   >
@@ -772,7 +869,7 @@ export function SettingsPage({
                     </option>
                     {channelNotificationPreferences.verifiedMedia.map(medium => (
                       <option key={medium} value={medium}>
-                        {medium === 'telegram' ? 'Telegram' : 'Slack'}
+                        {socialChannelLabel(medium)}
                       </option>
                     ))}
                   </SelectInput>
@@ -784,7 +881,9 @@ export function SettingsPage({
                     disabled={channelNotificationPreferencesLoading}
                     onChange={event => setDraftChannelFallbackEnabled(event.target.checked)}
                   />
-                  <span>Allow Telegram/Slack fallback when desktop delivery is unavailable</span>
+                  <span>
+                    Allow Telegram, Slack or Teams fallback when desktop delivery is unavailable
+                  </span>
                 </label>
                 {hasChannelPreferenceChanges ? (
                   <div className="settings-actions">
@@ -793,8 +892,19 @@ export function SettingsPage({
                       disabled={channelNotificationPreferencesSaving}
                       onClick={() =>
                         void onSaveChannelNotificationPreferences({
-                          preferredMedium: draftPreferredMedium,
-                          channelFallbackEnabled: draftChannelFallbackEnabled,
+                          // Only the fields the user changed are sent; an absent field
+                          // keeps its stored value, so a held copy that another surface
+                          // has since changed is not written back.
+                          ...(preferredMediumChanged
+                            ? { preferredMedium: draftPreferredMedium }
+                            : {}),
+                          // The server turns the fallback on only with the opt-in
+                          // marker, so turning it on always carries it.
+                          ...(channelFallbackChanged
+                            ? draftChannelFallbackEnabled
+                              ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+                              : { channelFallbackEnabled: false }
+                            : {}),
                         })
                       }
                     >

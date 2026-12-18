@@ -39,6 +39,8 @@ SERVICES := \
 	rpc-proxy \
 	mcp-proxy \
 	webhook-proxy \
+	codex-llm-proxy \
+	grok-llm-proxy \
 	webhook-gateway \
 	stdio-bridge \
 	profile-ui \
@@ -46,11 +48,18 @@ SERVICES := \
 	profile-ui \
 	mcp-servers \
 	packages/desktop-app-links \
+	packages/gfs-interaction-policy \
 	packages/workflow-runtime-core \
-	packages/workflow-sdk
+	packages/workflow-sdk \
+	packages/llm-provider-attempt-contract \
+	packages/llm-providers \
+	packages/grok-provider-attempt-contract
 
 # Services that have unit tests
 TEST_SERVICES := \
+	channel-reader \
+	gfs-controller \
+	workspace-files-controller \
 	workflow-approval-request-reader \
 	mcp-host \
 	host-context-controller \
@@ -60,15 +69,27 @@ TEST_SERVICES := \
 	rpc-proxy \
 	mcp-proxy \
 	webhook-proxy \
+	codex-llm-proxy \
+	grok-llm-proxy \
 	webhook-gateway \
 	stdio-bridge \
 	profile-ui \
 	desktop-app \
 	mcp-servers \
+	mcp-servers/web-search \
 	packages/desktop-app-links \
+	packages/gfs-interaction-policy \
 	packages/workflow-runtime-core \
 	packages/workflow-sdk \
-	packages/network-policy-core
+	packages/network-policy-core \
+	packages/jwt-key-policy \
+	packages/codex-catalog-projection \
+	packages/llm-provider-attempt-contract \
+	packages/action-context-contracts \
+	packages/session-catalog-contract \
+	packages/llm-providers \
+	packages/grok-provider-attempt-contract \
+	packages/external-channel-contracts
 
 # ── Optional private infra (gcp-*, promotion) ──────────────────────────────
 -include Makefile.infra
@@ -104,7 +125,7 @@ install-all: ## npm install in all services (parallel)
 
 # ── Unit Tests ───────────────────────────────────────────────────────
 .PHONY: test-unit-all
-test-unit-all: ## Run unit tests across all services
+test-unit-all: test-service-matrix ## Run unit tests across all services
 	@echo "Running unit tests..."
 	@failed=""; \
 	for svc in $(TEST_SERVICES); do \
@@ -116,6 +137,26 @@ test-unit-all: ## Run unit tests across all services
 	fi
 	@echo "All unit tests passed."
 
+.PHONY: test-service-matrix
+test-service-matrix: ## Check local test coverage against the CI service matrix and sharded test jobs
+	@node scripts/dev/check-test-services.cjs $(TEST_SERVICES)
+
+.PHONY: autoresearch-checks
+autoresearch-checks: ## Run the local checks used by AutoResearch hard gates
+	@bash scripts/dev/autoresearch-checks.sh
+
+.PHONY: test-codex-subscription-t0
+test-codex-subscription-t0: ## Run the Codex subscription T0 aggregator (counts, no skips)
+	@bash scripts/tests/test-codex-subscription-t0.sh
+
+.PHONY: test-llm-subscription-extract-t0
+test-llm-subscription-extract-t0: ## Run the wave-1 oauth-broker extract T0 aggregator
+	@bash scripts/tests/test-llm-subscription-extract-t0.sh
+
+.PHONY: test-grok-subscription-t0
+test-grok-subscription-t0: ## Run the Grok subscription T0 aggregator (counts, no skips)
+	@bash scripts/tests/test-grok-subscription-t0.sh
+
 # ── Build Preflight ──────────────────────────────────────────────────
 .PHONY: build-preflight
 build-preflight: ## Run local build preflight across deployable packages
@@ -123,6 +164,10 @@ build-preflight: ## Run local build preflight across deployable packages
 
 # ── Minikube Cluster ─────────────────────────────────────────────────
 MINIKUBE_PROFILE ?= clerum-test
+# Startup supports the documented shared local profile before a branch-owned
+# T2 lease exists. The mode is passed only by minikube-start; standalone auth
+# sync remains lease-protected.
+MINIKUBE_STARTUP_AUTH_SYNC_MODE ?= locked
 MINIKUBE_MULTI_NODE ?= false
 MINIKUBE_NODES ?=
 MINIKUBE_MEMORY ?= 10240
@@ -131,21 +176,33 @@ SKIP_UIS ?= false
 E2E_KUBECONTEXT ?= $(MINIKUBE_PROFILE)
 KC := kubectl --context=$(MINIKUBE_PROFILE)
 LOCAL_KUBE_CONTEXT ?=
-minikube_deployment = $(if $(filter mcp-host,$(1)),chatllm,$(1))
-MINIKUBE_DEPLOYMENT = $(or $(DEPLOYMENT),$(call minikube_deployment,$(SVC)))
+# Exact selectors with an established deployment route in scripts/minikube/dev.sh.
+# Keep this public Make boundary aligned with build-images.sh so typos fail
+# before a lock is acquired or any image/deployment mutation begins.
+MINIKUBE_DEPLOY_SERVICE_SELECTORS := control-api control-ui external-rest-api hcc mcp-host profile-ui rpc-proxy
+MINIKUBE_DEPLOY_SERVICE := $(strip $(SVC))
+MINIKUBE_DEPLOY_SERVICE_SUPPORTED := $(and $(filter 1,$(words $(MINIKUBE_DEPLOY_SERVICE))),$(filter $(MINIKUBE_DEPLOY_SERVICE_SELECTORS),$(MINIKUBE_DEPLOY_SERVICE)))
+MINIKUBE_DEPLOY_NAMESPACE := $(strip $(NS))
+minikube_deployment = $(if $(filter mcp-host,$(strip $(1))),chatllm,$(strip $(1)))
+DEPLOYMENT ?= $(call minikube_deployment,$(MINIKUBE_DEPLOY_SERVICE))
+MINIKUBE_EFFECTIVE_DEPLOYMENT := $(or $(strip $(DEPLOYMENT)),$(call minikube_deployment,$(MINIKUBE_DEPLOY_SERVICE)))
 
 .PHONY: minikube-start
 minikube-start: ## Start minikube cluster (starts Docker Desktop if needed)
-	@if ! docker info >/dev/null 2>&1; then \
+	@if ! scripts/minikube/docker-cli-env.sh --check-info; then \
 		echo "Starting Docker Desktop..."; \
 		open -a "Docker Desktop" 2>/dev/null || open -a Docker 2>/dev/null || true; \
 		echo "Waiting for Docker daemon..."; \
-		for i in $$(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done; \
-		docker info >/dev/null 2>&1 || { echo "ERROR: Docker not available after 60s"; exit 1; }; \
+		docker_start_timeout="$${MINIKUBE_DOCKER_START_TIMEOUT_SECONDS:-60}"; \
+		MINIKUBE_DOCKER_START_TIMEOUT_SECONDS="$$docker_start_timeout" \
+			scripts/minikube/docker-cli-env.sh --wait-for-info || { \
+				echo "ERROR: Docker not available after $${docker_start_timeout}s"; \
+				exit 1; \
+			}; \
 		echo "Docker ready."; \
 	fi
 	MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" MINIKUBE_MULTI_NODE="$(MINIKUBE_MULTI_NODE)" MINIKUBE_NODES="$(MINIKUBE_NODES)" MINIKUBE_MEMORY="$(MINIKUBE_MEMORY)" MINIKUBE_CPUS="$(MINIKUBE_CPUS)" scripts/minikube/start.sh
-	@$(MAKE) --no-print-directory minikube-sync-auth-key-if-present
+	@$(MAKE) --no-print-directory MINIKUBE_STARTUP_AUTH_SYNC_MODE=shared-profile-mcp minikube-sync-auth-key-if-present
 
 .PHONY: minikube-stop
 minikube-stop: ## Stop minikube cluster
@@ -155,11 +212,17 @@ minikube-stop: ## Stop minikube cluster
 # pulls ~25 published images instead of building 28 from source. Build
 # everything locally with `make minikube-setup-local` (or IMAGE_SOURCE=local).
 IMAGE_SOURCE ?= ghcr
+# GFS Secret/role mutation is owned by the canonical T2 lease. Callers that
+# intentionally run the full T2 transition set this to true and pass the
+# inherited opaque T2_LOCK_TOKEN; ordinary deploys render/filter GFS resources.
+MINIKUBE_GFS_MUTATION ?= false
 
 .PHONY: minikube-setup
 minikube-setup: ## Clean install from scratch, PULLING published images (IMAGE_SOURCE=local or `make minikube-setup-local` builds instead). Rebuilds the DB; REUSE_DB=true keeps it. SKIP_UIS=true omits Control/Profile UI. Runs 'prereqs' first (SKIP_PREREQS=true to bypass). Needs ADMIN_PASSWORD in .env.
 	@if [ "$(SKIP_PREREQS)" != "true" ]; then $(MAKE) --no-print-directory prereqs; fi
-	@MINIKUBE_SKIP_UIS="$(SKIP_UIS)" MINIKUBE_SEED_PROFILE="$(SEED_PROFILE)" REUSE_DB="$(REUSE_DB)" \
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		MINIKUBE_SKIP_UIS="$(SKIP_UIS)" MINIKUBE_SEED_PROFILE="$(SEED_PROFILE)" REUSE_DB="$(REUSE_DB)" \
 		IMAGE_SOURCE="$(IMAGE_SOURCE)" MINIKUBE_IMAGE_TAG="$(MINIKUBE_IMAGE_TAG)" \
 		scripts/minikube/full-setup.sh $(ARGS)
 
@@ -168,30 +231,163 @@ minikube-setup-local: ## Clean install building every image from source (the pre
 	@$(MAKE) --no-print-directory minikube-setup IMAGE_SOURCE=local
 
 .PHONY: minikube-setup-e2e
-minikube-setup-e2e: ## Full setup + E2E fixtures (test user, e2e-* recipes, demo MCP servers). Pulls published images, then builds the two unpublished E2E coordinator fixtures.
+minikube-setup-e2e: ## Full setup + E2E fixtures. Existing context1 connector selections are preserved. Pulls published images, then builds the two unpublished E2E coordinator fixtures.
 	@$(MAKE) --no-print-directory minikube-setup SEED_PROFILE=e2e
 	@if [ "$(IMAGE_SOURCE)" = "ghcr" ]; then \
 		echo "Building the two unpublished E2E coordinator fixtures..."; \
-		MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=workflow-custom-sdk-e2e; \
-		MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=workflow-plugin-sdk-e2e; \
+		$(MAKE) --no-print-directory minikube-build-e2e-fixtures; \
 	fi
 
 .PHONY: minikube-teardown
 minikube-teardown: ## Remove deployments (keep namespaces/CRDs)
 	@scripts/minikube/teardown.sh
 
-.PHONY: minikube-pull-images
+.PHONY: minikube-pull-images minikube-pull-images-body
 minikube-pull-images: ## Pull ALL published images into minikube at the pinned release tag (MINIKUBE_IMAGE_TAG=<tag> overrides the pin for this run only)
-	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" MINIKUBE_IMAGE_TAG="$(MINIKUBE_IMAGE_TAG)" \
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-pull-images-body
+
+minikube-pull-images-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" MINIKUBE_IMAGE_TAG="$(MINIKUBE_IMAGE_TAG)" \
+		CONTROL_API_REAL_PG_CONTEXT="$(MINIKUBE_PROFILE)" \
 		scripts/minikube/pull-images.sh
 
-.PHONY: minikube-build-images
+.PHONY: minikube-build-images minikube-build-images-body
 minikube-build-images: ## Build and load ALL Docker images into minikube (with SHA verification)
-	@scripts/minikube/build-images.sh
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-build-images-body
 
-.PHONY: minikube-build-custom-coordinator-fixture
+minikube-build-images-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh $(MINIKUBE_BUILD_IMAGE_ARGS)
+
+.PHONY: minikube-build-custom-coordinator-fixture minikube-build-custom-coordinator-fixture-body
 minikube-build-custom-coordinator-fixture: ## Build only the custom coordinator E2E fixture image in minikube
-	@scripts/minikube/build-images.sh --only=workflow-custom-sdk-e2e
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-build-custom-coordinator-fixture-body
+
+minikube-build-custom-coordinator-fixture-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=workflow-custom-sdk-e2e
+
+.PHONY: minikube-build-e2e-fixtures minikube-build-e2e-fixtures-body
+
+.PHONY: minikube-install-627-real-tools
+minikube-install-627-real-tools: ## Install real Worktracker and Wikipedia baseline under the owned profile lease
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/install-627-real-tools.mjs
+
+.PHONY: minikube-build-627-worktracker
+minikube-build-627-worktracker: ## Build the reviewed Worktracker sources locally without registry credentials or publication
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/e2e/build-627-worktracker.sh
+
+.PHONY: minikube-build-image-capabilities-fixture minikube-build-image-capabilities-fixture-body
+minikube-build-image-capabilities-fixture: ## Build the unpublished image-input provider fixture under the owned profile lease
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-build-image-capabilities-fixture-body
+
+minikube-build-image-capabilities-fixture-body:
+	@bash scripts/minikube/require-t2-mutation-lock.sh
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=mcp-host
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=image-capabilities-mcp-host
+
+.PHONY: minikube-run-image-capabilities minikube-restore-image-capabilities
+minikube-run-image-capabilities: ## Run the visible image journey with an isolated external-provider fixture and restore the Host
+	@npm --prefix desktop-app run verify:electron
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		IMAGE_CAPABILITIES_LANE=image \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/image-capabilities-fixture.mjs run
+
+.PHONY: minikube-run-document-upload
+minikube-run-document-upload: ## Run the visible Desktop document-upload journey (issue #678) with the isolated external-provider fixture and restore the Host
+	@npm --prefix desktop-app run verify:electron
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		IMAGE_CAPABILITIES_LANE=document-upload \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/image-capabilities-fixture.mjs run
+
+.PHONY: minikube-run-attachment-gfs-save
+minikube-run-attachment-gfs-save: ## Run the visible Desktop attachment GFS-save journey with the isolated external-provider fixture and restore the Host
+	@npm --prefix desktop-app run verify:electron
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		IMAGE_CAPABILITIES_LANE=attachment-gfs-save \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/image-capabilities-fixture.mjs run
+
+minikube-restore-image-capabilities: ## Resume restoration of a recorded image fixture run (IMAGE_CAPABILITIES_RUN_DIR=<dir printed by minikube-run-image-capabilities>)
+	@test -n "$(IMAGE_CAPABILITIES_RUN_DIR)" || { echo "IMAGE_CAPABILITIES_RUN_DIR is required: the run directory printed by 'make minikube-run-image-capabilities'"; exit 1; }
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		IMAGE_CAPABILITIES_RUN_DIR="$(IMAGE_CAPABILITIES_RUN_DIR)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/image-capabilities-fixture.mjs restore
+
+.PHONY: minikube-build-codex-approved-tools-fixtures minikube-build-codex-approved-tools-fixtures-body
+minikube-build-codex-approved-tools-fixtures: ## Acquire optional Codex tools fixture images before T2 reconcile
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-build-codex-approved-tools-fixtures-body
+
+minikube-build-codex-approved-tools-fixtures-body:
+	@bash scripts/minikube/require-t2-mutation-lock.sh
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=control-api
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=codex-approved-tools-control-api-e2e
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=codex-llm-proxy
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=codex-approved-tools-proxy-e2e
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=codex-approved-tools-mcp-e2e
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=workflow-custom-sdk-e2e
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=codex-approved-tools-workflow-e2e
+
+.PHONY: minikube-prepare-codex-approved-tools minikube-run-codex-approved-tools minikube-restore-codex-approved-tools
+minikube-prepare-codex-approved-tools: ## Prepare isolated deterministic tools fixtures; requires prior image acquisition and fresh run directory
+	@npm --prefix desktop-app run verify:electron
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/prepare-codex-approved-tools.mjs prepare
+
+minikube-run-codex-approved-tools: ## Prepare, run visible deterministic E2E and restore production proxy image in owned Minikube
+	@npm --prefix desktop-app run verify:electron
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/prepare-codex-approved-tools.mjs run
+
+minikube-restore-codex-approved-tools: ## Restore recorded proxy image/env and close only this fixture run's owned forwards
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- node scripts/e2e/prepare-codex-approved-tools.mjs restore
+
+minikube-build-e2e-fixtures: ## Build the two unpublished coordinator E2E fixtures under one mutation lease
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-build-e2e-fixtures-body
+
+minikube-build-e2e-fixtures-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=workflow-custom-sdk-e2e
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=workflow-plugin-sdk-e2e
 
 .PHONY: minikube-verify-images
 minikube-verify-images: ## Verify every image the cluster runs is present. The mode comes from deploy/minikube/.image-manifest.json (what was actually built/pulled), not from IMAGE_SOURCE; SEED_PROFILE=e2e also checks the two E2E fixtures.
@@ -213,28 +409,50 @@ minikube-verify-gfs: ## Verify gfs permission-store wiring (Secret DSN populated
 # only applied ConfigMaps, not actual deployments, and were misleading.
 
 .PHONY: minikube-deploy-instances
-minikube-deploy-instances: ## Apply CRD test instances (context, host, channel)
-	$(KC) apply -f deploy/overlays/minikube/instances/
+minikube-deploy-instances: ## Apply CRD test instances on an initialized branch-owned profile
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		bash -c '. deploy/scripts/lib/bootstrap-instances.sh; apply_bootstrap_instances "$$1" "$$2"' -- \
+		"$(MINIKUBE_PROFILE)" deploy/overlays/minikube/instances/
 
 .PHONY: minikube-detect-k8s-api-ip
 minikube-detect-k8s-api-ip: ## Patch overlays/minikube/patches/k8s-api-ip.yaml with current node IP
 	@CONTEXT=$(MINIKUBE_PROFILE) deploy/scripts/minikube-detect-k8s-api-ip.sh
 
-.PHONY: minikube-deploy-all
+.PHONY: minikube-deploy-all minikube-deploy-all-body
 minikube-deploy-all: ## Deploy ALL services via Kustomize minikube overlay
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		MINIKUBE_GFS_MUTATION="$(MINIKUBE_GFS_MUTATION)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-deploy-all-body
+
+minikube-deploy-all-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@case "$(MINIKUBE_REAPPLY_INSTANCES)" in ""|true|false) ;; *) echo "MINIKUBE_REAPPLY_INSTANCES must be true or false" >&2; exit 1 ;; esac
 	@$(MAKE) --no-print-directory minikube-detect-k8s-api-ip
-	@CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/apply-gfs-writer-secret.sh
+	@# The overlay renders the profile's Profile UI origin from a generated
+	@# patch; write it for THIS profile before image-mode.sh copies deploy/.
+	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
-	@writer_dsn="$$(kubectl --context=$(MINIKUBE_PROFILE) -n gfs get secret gfs-controller-db -o 'jsonpath={.data.connection-string}')" || { \
-		echo "[minikube-deploy-all] failed to classify the existing GFS writer Secret; refusing HCC cutover" >&2; exit 1; \
-	}; \
-	if [ -n "$$writer_dsn" ]; then \
-		kubectl --context=$(MINIKUBE_PROFILE) -n control-plane rollout status deployment/control-api --timeout=5s >/dev/null 2>&1 || { \
-			echo "[minikube-deploy-all] existing GFS writer detected but control-api is not Ready; refusing HCC cutover" >&2; exit 1; \
+	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
+	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
+		CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/apply-gfs-writer-secret.sh; \
+		writer_dsn="$$(kubectl --context=$(MINIKUBE_PROFILE) -n gfs get secret gfs-controller-db -o 'jsonpath={.data.connection-string}')" || { \
+			echo "[minikube-deploy-all] failed to classify the existing GFS writer Secret; refusing HCC cutover" >&2; exit 1; \
 		}; \
-		CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/reconcile-gfs-deploy-credentials.sh; \
-	else \
-		echo "[minikube-deploy-all] fresh bootstrap: reader staging deferred until post-migration full-setup (GFSC fail-closed)"; \
+		if [[ -n "$$writer_dsn" ]]; then \
+			kubectl --context=$(MINIKUBE_PROFILE) -n control-plane rollout status deployment/control-api --timeout=5s >/dev/null 2>&1 || { \
+				echo "[minikube-deploy-all] existing GFS writer detected but control-api is not Ready; refusing HCC cutover" >&2; exit 1; \
+			}; \
+			T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" CONTEXT=$(MINIKUBE_PROFILE) T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" bash deploy/scripts/reconcile-gfs-deploy-credentials.sh; \
+		else \
+			echo "[minikube-deploy-all] fresh bootstrap: reader staging deferred until post-migration full-setup (GFSC fail-closed)"; \
+		fi; \
 	fi
 	@# THE OVERLAY FOLLOWS THE CLUSTER, NOT THIS SHELL. Hardcoding
 	@# deploy/overlays/minikube applied clerum/*:test image refs to a cluster
@@ -243,17 +461,60 @@ minikube-deploy-all: ## Deploy ALL services via Kustomize minikube overlay
 	@# pre-gate full-deployment silently flipped a ghcr cluster to local refs
 	@# with no record. image-mode.sh resolves it from what the last image
 	@# acquisition recorded. It runs HERE, after minikube-detect-k8s-api-ip
-	@# above, because an overridden tag renders from a copy of deploy/ that must
-	@# already contain the generated k8s-api-ip.yaml.
+	@# and the profile-ui-origin ensure above, because an overridden tag
+	@# renders from a copy of deploy/ that must already contain both generated
+	@# patches. The check reads the copy that is about to be applied.
+	@set -o pipefail; \
 	render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
-		kubectl --context=$(MINIKUBE_PROFILE) kustomize "$$render_dir" | kubectl --context=$(MINIKUBE_PROFILE) apply -f -
+	bash scripts/minikube/render-profile-ui-origin-patch.sh check \
+		--context $(MINIKUBE_PROFILE) --overlay-dir "$$render_dir/../minikube" && \
+	RUBYOPT=--disable=gems ruby scripts/minikube/assert-rpc-proxy-edge-apply-safe.rb \
+		--context "$(MINIKUBE_PROFILE)" --overlay "$$render_dir" && \
+	if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
+		kubectl --context=$(MINIKUBE_PROFILE) kustomize "$$render_dir" | kubectl --context=$(MINIKUBE_PROFILE) apply -f -; \
+	else \
+		filtered_manifest="$$(mktemp "$${TMPDIR:-/tmp}/evenfire-gfs-filter.XXXXXX")"; \
+		trap 'rm -f -- "$$filtered_manifest"' EXIT; \
+		if ! kubectl --context=$(MINIKUBE_PROFILE) kustomize "$$render_dir" | python3 scripts/minikube/filter-gfs-resources.py >"$$filtered_manifest"; then \
+			echo "[minikube-deploy-all] failed to render or filter the non-GFS overlay" >&2; exit 1; \
+		fi; \
+		if [ -s "$$filtered_manifest" ]; then \
+			kubectl --context=$(MINIKUBE_PROFILE) apply -f "$$filtered_manifest"; \
+		else \
+			echo "[minikube-deploy-all] filtered overlay contains no non-GFS resources; skipping apply"; \
+		fi; \
+	fi
+	@# The apply above merged profiles/external-rest-api back to the overlay's
+	@# literal Profile UI origin (port 3001). Rewrite it to the branch
+	@# profile's own ports at once, so a deploy that stops later still leaves
+	@# it equal to control-api-config. No-op without a branch profile
+	@# ports.env. Plain bash, not $(MAKE), so a dry run never executes it.
+	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE) --write-era-only
 	CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/apply-inter-service-tokens.sh
-	$(KC) apply -f deploy/overlays/minikube/instances/
+	@# Bootstrap instances contain defaults, not the user's current Host configuration.
+	@if [ "$(MINIKUBE_REAPPLY_INSTANCES)" = "false" ]; then \
+		echo "[minikube-deploy-all] Preserving existing instance configuration"; \
+	elif [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
+		. deploy/scripts/lib/bootstrap-instances.sh; \
+		apply_bootstrap_instances "$(MINIKUBE_PROFILE)" deploy/overlays/minikube/instances/; \
+	else \
+		filtered_manifest="$$(mktemp "$${TMPDIR:-/tmp}/evenfire-gfs-instances-filter.XXXXXX")"; \
+		trap 'rm -f -- "$$filtered_manifest"' EXIT; \
+		if ! python3 scripts/minikube/filter-gfs-resources.py deploy/overlays/minikube/instances/*.yaml >"$$filtered_manifest"; then \
+			echo "[minikube-deploy-all] failed to filter the non-GFS instance resources" >&2; exit 1; \
+		fi; \
+		if [ -s "$$filtered_manifest" ]; then \
+			. deploy/scripts/lib/bootstrap-instances.sh; \
+			apply_bootstrap_instances "$(MINIKUBE_PROFILE)" "$$filtered_manifest"; \
+		else \
+			echo "[minikube-deploy-all] filtered instances contain no non-GFS resources; skipping apply"; \
+		fi; \
+	fi
 	@# Kustomize reapplies the persisted mcp-host ConfigMap, which can overwrite
 	@# CLERUM_AUTH_JWT_PUBLIC_KEY with an older repo value. Always re-sync from
 	@# rpc-proxy-secrets after each full overlay apply so Desktop/rpc-proxy/mcp-host
 	@# stay on the same JWT validation key.
-	@$(MAKE) --no-print-directory minikube-sync-auth-key
+	@MINIKUBE_GFS_MUTATION="$(MINIKUBE_GFS_MUTATION)" $(MAKE) --no-print-directory minikube-sync-auth-key
 	@# The pre-overlay helper migrates legacy last-applied ownership without
 	@# removing the provisioning-owned connection-string. When the GFS stack is
 	@# deployed AND control-api is Ready (migration 0048 applied), re-provision
@@ -262,14 +523,31 @@ minikube-deploy-all: ## Deploy ALL services via Kustomize minikube overlay
 	@# control-api is not Ready yet (fresh cluster mid-setup), provisioning is
 	@# deferred LOUDLY to the full-setup/pre-gate-sync flow that already orders
 	@# it after control-api migrations.
-	@if kubectl --context=$(MINIKUBE_PROFILE) get configmap gfs-config -n gfs >/dev/null 2>&1; then \
-		if kubectl --context=$(MINIKUBE_PROFILE) -n control-plane rollout status deployment/control-api --timeout=5s >/dev/null 2>&1; then \
-			CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/wait-gfsc-secret-references.sh; \
-			CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/reconcile-gfs-deploy-credentials.sh; \
-		else \
-			echo "[minikube-deploy-all] control-api not Ready — gfs DSN provisioning DEFERRED to full-setup/pre-gate-sync ordering (gfsc stays fail-closed until then)"; \
+	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
+		gfs_config_probe="$$(kubectl --context=$(MINIKUBE_PROFILE) get configmap gfs-config -n gfs 2>&1)" || { \
+			if [[ "$$gfs_config_probe" == *NotFound* || "$$gfs_config_probe" == *"not found"* ]]; then \
+				echo "[minikube-deploy-all] GFS is not deployed; skipping post-overlay credential reconciliation"; \
+				gfs_config_probe=""; \
+			else \
+				echo "[minikube-deploy-all] unable to inspect GFS configmap; refusing to continue: $$gfs_config_probe" >&2; exit 1; \
+			fi; \
+		}; \
+		if [ -n "$$gfs_config_probe" ]; then \
+			if kubectl --context=$(MINIKUBE_PROFILE) -n control-plane rollout status deployment/control-api --timeout=5s >/dev/null 2>&1; then \
+				CONTEXT=$(MINIKUBE_PROFILE) T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" bash deploy/scripts/wait-gfsc-secret-references.sh; \
+				T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" CONTEXT=$(MINIKUBE_PROFILE) T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" bash deploy/scripts/reconcile-gfs-deploy-credentials.sh; \
+			else \
+				echo "[minikube-deploy-all] control-api not Ready — gfs DSN provisioning DEFERRED to full-setup/pre-gate-sync ordering (gfsc stays fail-closed until then)"; \
+			fi; \
 		fi; \
+	else \
+		echo "[minikube-deploy-all] skipping post-overlay GFS credential reconciliation"; \
 	fi
+	@# Read-only, and last so a failure here never skips the GFS steps above:
+	@# control-api-config, the channel-reader config and the three origin
+	@# annotations must carry the branch profile's Profile UI origin.
+	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE) \
+		--verify-cluster-origin --overlay-dir deploy/overlays/minikube
 
 .PHONY: minikube-verify-networkpolicies
 minikube-verify-networkpolicies: ## Verify rendered minikube NetworkPolicies exist in cluster
@@ -279,38 +557,121 @@ minikube-verify-networkpolicies: ## Verify rendered minikube NetworkPolicies exi
 		bash "$$profile_cache/deploy/scripts/verify-networkpolicies.sh" --overlay minikube --context $(MINIKUBE_PROFILE); \
 	else \
 		echo "Using worktree overlay: deploy"; \
+		bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+			--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube && \
 		bash deploy/scripts/verify-networkpolicies.sh --overlay minikube --context $(MINIKUBE_PROFILE); \
 	fi
 
 .PHONY: minikube-restart-all
 minikube-restart-all: ## Restart all Clerum deployments
-	@for ns in control-plane mcp-host mcp-server profiles rpc-proxy channels; do \
-		$(KC) rollout restart deploy -n $$ns 2>/dev/null || true; \
-	done
-	@echo "All deployments restarted."
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		T2_GATE_ID="minikube-restart-all" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
+			--context "$(MINIKUBE_PROFILE)" --restart-all-non-edge --restart-proxy \
+			--restart-hcc --restart-all-hosts
 
-.PHONY: minikube-deploy-crds
+.PHONY: minikube-rollback-rpc-proxy
+minikube-rollback-rpc-proxy: ## Roll HCC-managed Hosts back before RPC Proxy
+	@test -n "$(MINIKUBE_PROFILE)" || { echo "MINIKUBE_PROFILE is required" >&2; exit 2; }
+	@test -n "$(HCC_TO_REVISION)" || { echo "HCC_TO_REVISION is required" >&2; exit 2; }
+	@test -n "$(RPC_PROXY_TO_REVISION)" || { echo "RPC_PROXY_TO_REVISION is required" >&2; exit 2; }
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		T2_GATE_ID="minikube-rpc-proxy-rollback" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh rollback-proxy \
+			--context "$(MINIKUBE_PROFILE)" --to-hcc-revision "$(HCC_TO_REVISION)" \
+			--to-proxy-revision "$(RPC_PROXY_TO_REVISION)"
+
+.PHONY: minikube-deploy-crds minikube-deploy-crds-body
 minikube-deploy-crds: ## Install/upgrade CRDs via Helm chart + apply CRD YAML (idempotent)
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		MINIKUBE_GFS_MUTATION="$(MINIKUBE_GFS_MUTATION)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-deploy-crds-body
+
+minikube-deploy-crds-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
 	kubectl --context=$(MINIKUBE_PROFILE) apply -f deploy/base/namespaces.yaml
-	helm upgrade --install --kube-context=$(MINIKUBE_PROFILE) clerum-crds ./charts/clerum-crds
-	kubectl --context=$(MINIKUBE_PROFILE) apply -f ./charts/clerum-crds/crds/
+	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then \
+		echo "[minikube-deploy-crds] GFS CRD mutation disabled for this non-T2 gate"; \
+		helm upgrade --install --skip-crds --kube-context=$(MINIKUBE_PROFILE) clerum-crds ./charts/clerum-crds; \
+		for crd in ./charts/clerum-crds/crds/*.yaml; do \
+			case "$$crd" in *globalfilesystem.yaml) continue ;; esac; \
+			kubectl --context=$(MINIKUBE_PROFILE) apply -f "$$crd"; \
+		done; \
+	else \
+		helm upgrade --install --kube-context=$(MINIKUBE_PROFILE) clerum-crds ./charts/clerum-crds; \
+		kubectl --context=$(MINIKUBE_PROFILE) apply -f ./charts/clerum-crds/crds/; \
+	fi
 
-.PHONY: minikube-deploy-service
+.PHONY: minikube-deploy-service minikube-deploy-service-body
 minikube-deploy-service: ## Rebuild single image + rollout restart deployment (usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm])
-	@if [ -z "$(SVC)" ]; then echo "ERROR: SVC required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1; fi
-	@if [ -z "$(NS)" ]; then echo "ERROR: NS required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1; fi
-	@echo "Deploying image selector $(SVC) to deployment/$(MINIKUBE_DEPLOYMENT) in namespace $(NS)"
-	@scripts/minikube/build-images.sh --only=$(SVC)
-	kubectl --context=$(MINIKUBE_PROFILE) -n $(NS) rollout restart deployment/$(MINIKUBE_DEPLOYMENT)
-	kubectl --context=$(MINIKUBE_PROFILE) -n $(NS) rollout status deployment/$(MINIKUBE_DEPLOYMENT) --timeout=180s
+	@$(if $(MINIKUBE_DEPLOY_SERVICE),:,echo "ERROR: SVC required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_SERVICE_SUPPORTED),:,echo "ERROR: unsupported SVC selector. Supported: $(MINIKUBE_DEPLOY_SERVICE_SELECTORS)"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_NAMESPACE),:,echo "ERROR: NS required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_EFFECTIVE_DEPLOYMENT),:,echo "ERROR: effective DEPLOYMENT could not be resolved from SVC"; exit 1)
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-deploy-service-body
 
-.PHONY: minikube-restart-deploy
+minikube-deploy-service-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@$(if $(MINIKUBE_DEPLOY_SERVICE),:,echo "ERROR: SVC required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_SERVICE_SUPPORTED),:,echo "ERROR: unsupported SVC selector. Supported: $(MINIKUBE_DEPLOY_SERVICE_SELECTORS)"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_NAMESPACE),:,echo "ERROR: NS required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_EFFECTIVE_DEPLOYMENT),:,echo "ERROR: effective DEPLOYMENT could not be resolved from SVC"; exit 1)
+	@echo "Deploying image selector $(MINIKUBE_DEPLOY_SERVICE) to deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) in namespace $(MINIKUBE_DEPLOY_NAMESPACE)"
+	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=$(MINIKUBE_DEPLOY_SERVICE)
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "rpc-proxy" ]; then \
+		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
+			--context "$(MINIKUBE_PROFILE)" --restart-proxy; \
+	elif [ "$(MINIKUBE_DEPLOY_SERVICE)" = "mcp-host" ]; then \
+		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
+			--context "$(MINIKUBE_PROFILE)" --restart-host "$(MINIKUBE_EFFECTIVE_DEPLOYMENT)"; \
+	else \
+		kubectl --context=$(MINIKUBE_PROFILE) -n $(MINIKUBE_DEPLOY_NAMESPACE) rollout restart deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) && \
+		kubectl --context=$(MINIKUBE_PROFILE) -n $(MINIKUBE_DEPLOY_NAMESPACE) rollout status deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) --timeout=180s; \
+	fi
+
+.PHONY: minikube-restart-deploy minikube-restart-deploy-body
 minikube-restart-deploy: ## Restart a single deployment without rebuilding (usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm])
-	@if [ -z "$(SVC)" ]; then echo "ERROR: SVC required. Usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1; fi
-	@if [ -z "$(NS)" ]; then echo "ERROR: NS required. Usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1; fi
-	@echo "Restarting deployment/$(MINIKUBE_DEPLOYMENT) in namespace $(NS)"
-	kubectl --context=$(MINIKUBE_PROFILE) -n $(NS) rollout restart deployment/$(MINIKUBE_DEPLOYMENT)
-	kubectl --context=$(MINIKUBE_PROFILE) -n $(NS) rollout status deployment/$(MINIKUBE_DEPLOYMENT) --timeout=180s
+	@$(if $(MINIKUBE_DEPLOY_SERVICE),:,echo "ERROR: SVC required. Usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_SERVICE_SUPPORTED),:,echo "ERROR: unsupported SVC selector. Supported: $(MINIKUBE_DEPLOY_SERVICE_SELECTORS)"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_NAMESPACE),:,echo "ERROR: NS required. Usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_EFFECTIVE_DEPLOYMENT),:,echo "ERROR: effective DEPLOYMENT could not be resolved from SVC"; exit 1)
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-restart-deploy-body
+
+minikube-restart-deploy-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@$(if $(MINIKUBE_DEPLOY_SERVICE),:,echo "ERROR: SVC required. Usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_SERVICE_SUPPORTED),:,echo "ERROR: unsupported SVC selector. Supported: $(MINIKUBE_DEPLOY_SERVICE_SELECTORS)"; exit 1)
+	@$(if $(MINIKUBE_DEPLOY_NAMESPACE),:,echo "ERROR: NS required. Usage: make minikube-restart-deploy SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
+	@$(if $(MINIKUBE_EFFECTIVE_DEPLOYMENT),:,echo "ERROR: effective DEPLOYMENT could not be resolved from SVC"; exit 1)
+	@echo "Restarting deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) in namespace $(MINIKUBE_DEPLOY_NAMESPACE)"
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "rpc-proxy" ]; then \
+		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
+			--context "$(MINIKUBE_PROFILE)" --restart-proxy; \
+	elif [ "$(MINIKUBE_DEPLOY_SERVICE)" = "mcp-host" ]; then \
+		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
+			--context "$(MINIKUBE_PROFILE)" --restart-host "$(MINIKUBE_EFFECTIVE_DEPLOYMENT)"; \
+	else \
+		kubectl --context=$(MINIKUBE_PROFILE) -n $(MINIKUBE_DEPLOY_NAMESPACE) rollout restart deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) && \
+		kubectl --context=$(MINIKUBE_PROFILE) -n $(MINIKUBE_DEPLOY_NAMESPACE) rollout status deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) --timeout=180s; \
+	fi
 
 # ── Minikube Secrets & Keys ─────────────────────────────────────────
 #
@@ -323,8 +684,17 @@ minikube-restart-deploy: ## Restart a single deployment without rebuilding (usag
 # Use `make minikube-sync-auth-key` to copy the public key automatically
 # from rpc-proxy-secrets into both runtime ConfigMaps after key regeneration.
 #
-.PHONY: minikube-gen-keys
+.PHONY: minikube-gen-keys minikube-gen-keys-body
 minikube-gen-keys: ## Generate JWT signing keys + auto-sync to mcp-host-config
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-gen-keys-body
+
+minikube-gen-keys-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
 	@scripts/minikube/generate-keys.sh
 	@if [ -f deploy/minikube/secrets/jwt-signing-keys.yaml ]; then \
 	  $(KC) apply -f deploy/minikube/secrets/jwt-signing-keys.yaml; \
@@ -354,7 +724,7 @@ minikube-apply-secrets: ## Apply all secrets to cluster (LLM keys read from .env
 	else \
 	  echo "Channel file not present; per-Host channel values are managed through Control UI/control-api."; \
 	fi
-	@# LLM API keys — all 21 providers from the registry; reads the main checkout
+	@# LLM API keys — all 22 providers from the registry; reads the main checkout
 	@# .env when running from a worktree. Original four keep placeholder fallbacks.
 	@CONTEXT=$(MINIKUBE_PROFILE) bash scripts/minikube/apply-llm-secret.sh
 
@@ -362,19 +732,76 @@ minikube-apply-secrets: ## Apply all secrets to cluster (LLM keys read from .env
 minikube-apply-namespaces: ## Create all namespaces
 	$(KC) apply -f deploy/base/namespaces.yaml
 
-.PHONY: minikube-sync-auth-key
+.PHONY: minikube-sync-auth-key minikube-sync-auth-key-body minikube-sync-auth-key-shared-profile
 minikube-sync-auth-key: ## Sync JWT public key from rpc-proxy-secrets into runtime ConfigMaps when drift exists
-	@bash scripts/minikube/sync-auth-key.sh --context=$(MINIKUBE_PROFILE)
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		MINIKUBE_GFS_MUTATION="$(MINIKUBE_GFS_MUTATION)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-sync-auth-key-body
+
+minikube-sync-auth-key-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
+		T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/sync-auth-key.sh --context=$(MINIKUBE_PROFILE); \
+	else \
+		T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/sync-auth-key.sh --context=$(MINIKUBE_PROFILE) --skip-gfs --require-mcp; \
+	fi
+
+minikube-sync-auth-key-shared-profile: ## Sync only MCP auth on the documented shared profile during startup
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		bash scripts/minikube/sync-auth-key.sh --context=$(MINIKUBE_PROFILE) --shared-profile-bootstrap --skip-gfs --require-mcp
 
 .PHONY: minikube-sync-auth-key-if-present
 minikube-sync-auth-key-if-present: ## Sync JWT public key only when minikube auth resources already exist
-	@if ! $(KC) get secret rpc-proxy-secrets -n rpc-proxy >/dev/null 2>&1; then \
-	  echo "Skipping auth key sync (rpc-proxy-secrets not found yet)."; \
-	elif ! $(KC) get configmap mcp-host-config -n mcp-host >/dev/null 2>&1; then \
-	  echo "Skipping auth key sync (mcp-host-config not found yet)."; \
+	@kubectl_probe_is_not_found() { \
+	  probe_output="$$1"; \
+	  probe_kind="$$2"; \
+	  probe_name="$$3"; \
+	  [[ "$$probe_output" =~ ^Error[[:space:]]+from[[:space:]]+server[[:space:]]+\(NotFound\):[[:space:]] ]] || return 1; \
+	  probe_detail="$${probe_output#*): }"; \
+	  case "$$probe_kind" in \
+	    secret) case "$$probe_detail" in secret\ *|secrets\ *) ;; *) return 1 ;; esac ;; \
+	    configmap) case "$$probe_detail" in configmap\ *|configmaps\ *) ;; *) return 1 ;; esac ;; \
+	    *) return 1 ;; \
+	  esac; \
+	  [[ "$$probe_detail" == *"\"$$probe_name\""* ]] || return 1; \
+	}; \
+	rpc_probe_status=0; \
+	rpc_probe_output="$$( $(KC) get secret rpc-proxy-secrets -n rpc-proxy 2>&1 )" || rpc_probe_status=$$?; \
+	if [ "$$rpc_probe_status" -ne 0 ]; then \
+	  if kubectl_probe_is_not_found "$$rpc_probe_output" secret rpc-proxy-secrets; then \
+	    echo "Skipping auth key sync (rpc-proxy-secrets not found yet)."; exit 0; \
+	  fi; \
+	  printf '%s\n' "$$rpc_probe_output" >&2; exit "$$rpc_probe_status"; \
+	fi; \
+	mcp_probe_status=0; \
+	mcp_probe_output="$$( $(KC) get configmap mcp-host-config -n mcp-host 2>&1 )" || mcp_probe_status=$$?; \
+	if [ "$$mcp_probe_status" -ne 0 ]; then \
+	  if kubectl_probe_is_not_found "$$mcp_probe_output" configmap mcp-host-config; then \
+	    echo "Skipping auth key sync (mcp-host-config not found yet)."; exit 0; \
+	  fi; \
+	  printf '%s\n' "$$mcp_probe_output" >&2; exit "$$mcp_probe_status"; \
+	fi; \
+	if [ "$(MINIKUBE_STARTUP_AUTH_SYNC_MODE)" = "shared-profile-mcp" ]; then \
+		$(MAKE) --no-print-directory minikube-sync-auth-key-shared-profile; \
+	elif [ "$(T2_MUTATION_LOCK_WRAPPED)" = "true" ]; then \
+		$(MAKE) --no-print-directory minikube-sync-auth-key-body; \
 	else \
 	  $(MAKE) --no-print-directory minikube-sync-auth-key; \
 	fi
+
+.PHONY: minikube-sync-codex-subscription-url
+minikube-sync-codex-subscription-url: ## Resolve branch Control UI URL and sync CONTROL_API_CONTROL_UI_BASE_URL for Codex OAuth
+	@bash scripts/minikube/sync-codex-subscription-control-ui-url.sh --context=$(MINIKUBE_PROFILE)
+
+.PHONY: minikube-sync-external-rest-api-cors-origin
+minikube-sync-external-rest-api-cors-origin: ## Verify the branch profile's Profile UI origin in control-plane (read-only), then align profiles/external-rest-api CORS origin and desktop discovery URLs with its ports
+	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE)
 
 # ── Minikube Port Forwards ──────────────────────────────────────────
 .PHONY: minikube-pf-control-ui
@@ -425,13 +852,72 @@ test-gfs-real-postgres-minikube: ## Run GFS T1 real-Postgres suites against a va
 	@CONTEXT="$(MINIKUBE_PROFILE)" bash scripts/e2e/gfs-real-pg-minikube-gate.sh
 
 .PHONY: minikube-t2-preflight
-minikube-t2-preflight: ## Read-only, fail-loud T0/T1/T2 preflight for the explicit branch-owned Minikube profile
+minikube-t2-preflight: ## Read-only readiness planner (not T0/T1/T2); fail-loud on an unbootstrapped profile
 	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" CONTROL_API_REAL_PG_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
 		scripts/minikube/t2-preflight.sh
 
 .PHONY: minikube-t2
-minikube-t2: ## Run the local development T0, Real PostgreSQL T1, and exact-head T2 contract
+minikube-t2: ## Full orchestrator: T0, Real PostgreSQL T1, then exact-head T2
 	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" CONTROL_API_REAL_PG_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
+		scripts/minikube/t2.sh
+
+.PHONY: minikube-t2-np08-hcc-authorization
+minikube-t2-np08-hcc-authorization: minikube-t2 ## Run canonical T2 including the required deployed NP-08 Host-to-HCC authorization journey
+# Dedicated #604 certification: the bounded health lane runs the real
+# policy lifecycle, business invocation and three watch reconnections.
+.PHONY: minikube-t2-hcc-networkpolicy-lifecycle
+minikube-t2-hcc-networkpolicy-lifecycle: ## Run canonical T2 with the HCC NetworkPolicy lifecycle and watch-reconnection health gate
+	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-hcc-networkpolicy-lifecycle.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
+
+# Per-Host channel-reader RBAC isolation on a fresh profile: each reader
+# ServiceAccount reads only its own Host's Secrets, and the CommunicationChannel
+# SecretResolved condition follows a Secret delete and restore.
+.PHONY: minikube-t2-channel-reader-rbac
+minikube-t2-channel-reader-rbac: ## Run canonical T2 with the per-Host channel-reader RBAC isolation health gate
+	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-channel-reader-rbac-isolation.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
+
+.PHONY: minikube-t2-hcc-watch-recovery
+minikube-t2-hcc-watch-recovery: ## Certify PR A recovery omission, runtime repair and API-gate recovery in owned Minikube
+	@bash scripts/tests/test-hcc-watch-api-proxy.sh
+	@bash scripts/tests/test-hcc-watch-pr-a.sh
+	@E2E_HCC_PR_A=1 $(MAKE) minikube-t2-hcc-networkpolicy-lifecycle
+
+.PHONY: minikube-t2-hcc-stateless-cache-containment
+minikube-t2-hcc-stateless-cache-containment: ## Opt-in branch-owned T2 cache-containment journey; requires matching profile/context and refreshed user-facing forwards
+	@bash scripts/tests/test-hcc-stateless-cache-containment.sh
+	@context='$(CONTROL_API_REAL_PG_CONTEXT)'; \
+		[ -n "$$context" ] || { echo 'Set CONTROL_API_REAL_PG_CONTEXT to the verified branch-owned context' >&2; exit 1; }; \
+		[ "$(MINIKUBE_PROFILE)" = "$$context" ] || { echo 'MINIKUBE_PROFILE and CONTROL_API_REAL_PG_CONTEXT must select the same branch-owned profile/context' >&2; exit 1; }; \
+		printf '%s\n' "$$context" | grep -Eq '^clerum-[a-z0-9][a-z0-9-]*-[0-9a-f]{8}$$' || { echo 'The selected context must be generated and branch-scoped' >&2; exit 1; }
+	@E2E_HCC_WATCH_FAULT_INJECTION=1 \
+		T2_GATE_ID=minikube-t2 \
+		T2_HEALTHCHECK_COMMAND='KUBECONTEXT="$$T2_CONTEXT" MINIKUBE_PROFILE="$$T2_PROFILE" E2E_BRANCH_PROFILE_ENV="$$T2_PROFILE_ENV" E2E_PROFILE_PORTS_ENV="$$T2_PORTS_ENV" E2E_EXPECTED_PRE_GATE_GATE=minikube-t2 bash scripts/e2e/e2e-hcc-stateless-cache-containment.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
+		$(MAKE) minikube-t2
+
+# Two Slack agent apps on one Host: a fake Slack provider replays recorded
+# envelopes to the approval reader and the lane checks which bot each message
+# reaches. For the run, control-api and the Host's channel-reader call the fake
+# provider instead of Slack. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute
+# directory. Run `npm ci` in control-api and channel-reader first: the lane's
+# Node suite loads `yaml` and `@slack/web-api` from their node_modules.
+.PHONY: minikube-t2-slack-bot-identity
+minikube-t2-slack-bot-identity: ## Run canonical T2 with the Slack bot identity lane as its health command (fake Slack provider, two bots on one Host)
+	@bash scripts/tests/test-slack-bot-identity-lane.sh
+	@node --test scripts/tests/slack-bot-identity-lane.test.mjs
+	@context='$(CONTROL_API_REAL_PG_CONTEXT)'; \
+		[ -n "$$context" ] || { echo 'Set CONTROL_API_REAL_PG_CONTEXT to the verified branch-owned context' >&2; exit 1; }; \
+		[ "$(MINIKUBE_PROFILE)" = "$$context" ] || { echo 'MINIKUBE_PROFILE and CONTROL_API_REAL_PG_CONTEXT must select the same branch-owned profile/context' >&2; exit 1; }; \
+		KUBECONTEXT="$$context" MINIKUBE_PROFILE='$(MINIKUBE_PROFILE)' T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 bash scripts/e2e/e2e-slack-bot-identity.sh --dry-run >/dev/null
+	@T2_HEALTHCHECK_COMMAND='KUBECONTEXT="$$T2_CONTEXT" MINIKUBE_PROFILE="$$T2_PROFILE" bash scripts/e2e/e2e-slack-bot-identity.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
+
+.PHONY: minikube-t2-runtime
+minikube-t2-runtime: ## Exact-head T2 after T0 and T1 already passed on this HEAD and profile
+	@T2_RUN_T0=false T2_RUN_T1=false \
+		MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" CONTROL_API_REAL_PG_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
 		scripts/minikube/t2.sh
 
 .PHONY: minikube-t2-real-postgres
@@ -552,8 +1038,12 @@ local-web: ## Run Control UI locally against minikube control-api port-forward
 	wait_for_port control-api 8090 "$$api_pid" http://127.0.0.1:8090/health; \
 	CONTROL_API_INTERNAL_URL=http://localhost:8090 npm --prefix control-ui run dev
 
+.PHONY: local-app-onboarding
+local-app-onboarding: ## Run Desktop App showing the first-run onboarding flow (isolated; real environments untouched)
+	@$(MAKE) --no-print-directory EVENFIRE_ONBOARDING_PREVIEW=true local-app
+
 .PHONY: local-app
-local-app: ## Run Desktop App locally against minikube API port-forwards
+local-app: ## Run Desktop App locally against minikube API port-forwards (EVENFIRE_ONBOARDING_PREVIEW=true previews onboarding)
 	@set -euo pipefail; \
 	cleanup() { \
 		local pids; \
@@ -623,7 +1113,7 @@ local-app: ## Run Desktop App locally against minikube API port-forwards
 	wait_for_port control-api 8090 "$$control_api_pid" http://127.0.0.1:8090/health; \
 	wait_for_port external-rest-api 8091 "$$external_api_pid" http://127.0.0.1:8091/health; \
 	wait_for_port rpc-proxy 8094 "$$rpc_proxy_pid" http://127.0.0.1:8094/health; \
-	env -u ELECTRON_RUN_AS_NODE EXTERNAL_REST_API_BASE_URL=http://127.0.0.1:8091 RPC_PROXY_BASE_URL=http://127.0.0.1:8094 CONTROL_API_BASE_URL=http://127.0.0.1:8090 npm --prefix desktop-app run dev
+	env -u ELECTRON_RUN_AS_NODE EXTERNAL_REST_API_BASE_URL=http://127.0.0.1:8091 RPC_PROXY_BASE_URL=http://127.0.0.1:8094 CONTROL_API_BASE_URL=http://127.0.0.1:8090 EVENFIRE_ONBOARDING_PREVIEW="$(EVENFIRE_ONBOARDING_PREVIEW)" npm --prefix desktop-app run dev
 
 .PHONY: local-ui
 local-ui: ## Run Control UI, Profile UI, and Desktop App locally against minikube port-forwards
@@ -742,9 +1232,23 @@ minikube-status: ## Show status of all Clerum services in minikube
 minikube-logs: ## Show logs for a service (usage: make minikube-logs SVC=control-api NS=control-plane)
 	$(KC) logs -n $(NS) deploy/$(SVC) --tail=50
 
-.PHONY: minikube-db-reset
+.PHONY: minikube-db-reset minikube-db-reset-body
 minikube-db-reset: ## Reset control-api postgres (re-enables first-time admin setup)
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		CONTROL_DB_RESET_PVC_UID="$(CONTROL_DB_RESET_PVC_UID)" CONTROL_DB_RESET_RESUME="$(CONTROL_DB_RESET_RESUME)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-db-reset-body
+
+minikube-db-reset-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
 	@if [ -z "$(CONTROL_DB_RESET_PVC_UID)" ]; then echo "ERROR: CONTROL_DB_RESET_PVC_UID=<approved UID|none> is required"; exit 1; fi
+	@# Before the destructive step: a profile whose origin cannot be resolved
+	@# stops here, with its PVC intact, instead of after the reset.
+	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
 	@reset_args="--expected-pvc-uid $(CONTROL_DB_RESET_PVC_UID)"; \
 	 if [ "$(CONTROL_DB_RESET_PVC_UID)" = "none" ]; then reset_args="--expect-no-pvc"; fi; \
 	 if [ "$(CONTROL_DB_RESET_RESUME)" = "true" ]; then reset_args="$$reset_args --resume"; fi; \
@@ -753,8 +1257,10 @@ minikube-db-reset: ## Reset control-api postgres (re-enables first-time admin se
 	@echo "Scaling up postgres..."
 	@$(KC) scale deploy/control-postgres --replicas=1 -n control-plane
 	@$(KC) wait --for=condition=Available deploy/control-postgres -n control-plane --timeout=90s
-	@CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/converge-control-db-after-reset.sh \
-	  --overlay deploy/overlays/minikube --job-name control-api-db-migrate-reset
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" CONTEXT=$(MINIKUBE_PROFILE) \
+		bash deploy/scripts/converge-control-db-after-reset.sh \
+		  --overlay deploy/overlays/minikube --job-name control-api-db-migrate-reset
 	@echo "DB reset complete. First-time admin setup is available again."
 
 .PHONY: minikube-seed-test-data
@@ -824,7 +1330,7 @@ test-contracts: test-e2e-deps ## Run contract tests only
 test-e2e-bash: ## Run bash-based E2E suites (scripts/e2e/*.sh)
 	@echo "Running bash E2E suites..."
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-workflow-runtime-gate.sh
-	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-wrc-internal-dependency-networkpolicy.sh
+	KUBECONTEXT="$(E2E_KUBECONTEXT)" MINIKUBE_PROFILE="$(E2E_KUBECONTEXT)" CONTROL_API_REAL_PG_CONTEXT="$(E2E_KUBECONTEXT)" bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/e2e/e2e-wrc-networkpolicy-live-convergence.sh
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-workflow-backend-compat.sh
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-sfs-legacy-job-cleanup.sh
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-sfs-security.sh
@@ -837,7 +1343,38 @@ test-e2e-workflow-runtime: ## Run workflow runtime E2E gate
 .PHONY: test-e2e-wrc-internal-dependency-networkpolicy
 test-e2e-wrc-internal-dependency-networkpolicy: ## Run issue #485 WRC internal-dependency NetworkPolicy E2E gate
 	@echo "Running WRC internal-dependency NetworkPolicy E2E gate..."
-	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-wrc-internal-dependency-networkpolicy.sh
+	KUBECONTEXT="$(E2E_KUBECONTEXT)" MINIKUBE_PROFILE="$(E2E_KUBECONTEXT)" CONTROL_API_REAL_PG_CONTEXT="$(E2E_KUBECONTEXT)" bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/e2e/e2e-wrc-internal-dependency-networkpolicy.sh
+
+.PHONY: test-e2e-wrc-networkpolicy-live-convergence
+test-e2e-wrc-networkpolicy-live-convergence: ## Run all PR #580 WRC NetworkPolicy family, route, repair, owner, and no-churn E2E gates
+	@echo "Running WRC NetworkPolicy live-convergence E2E gate..."
+	KUBECONTEXT="$(E2E_KUBECONTEXT)" MINIKUBE_PROFILE="$(E2E_KUBECONTEXT)" CONTROL_API_REAL_PG_CONTEXT="$(E2E_KUBECONTEXT)" bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/e2e/e2e-wrc-networkpolicy-live-convergence.sh
+
+.PHONY: test-wrc-networkpolicy-contracts
+test-wrc-networkpolicy-contracts: ## Run hermetic WRC NetworkPolicy runner, probe, observation, and fixture contracts
+	bash scripts/tests/test-wrc-networkpolicy-live-convergence-e2e.sh
+	bash scripts/tests/test-wrc-networkpolicy-probe-contract.sh
+	bash scripts/tests/test-wrc-fixtures.sh
+	bash scripts/tests/test-wrc-fixtures-parent-ownership.sh
+
+.PHONY: test-e2e-codex-subscription-network-boundary
+test-e2e-codex-subscription-network-boundary: ## Codex LLM proxy NetworkPolicy boundary (exit 3 before deploy)
+	@echo "Running Codex subscription network-boundary gate..."
+	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-codex-subscription-network-boundary.sh
+
+.PHONY: test-e2e-codex-subscription-runtime
+test-e2e-codex-subscription-runtime: ## Codex subscription runtime acceptance (RED until HCC/WRC/mcp-host wiring)
+	@echo "Running Codex subscription runtime acceptance..."
+	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-codex-subscription-runtime.sh
+
+.PHONY: test-e2e-codex-subscription-playwright
+test-e2e-codex-subscription-playwright: ## Codex subscription Control UI guardians (5 tests; Desktop deferred until connected subscription)
+	@echo "Running Codex subscription Control UI Playwright guardians..."
+	@if [ -z "$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}" ]; then \
+		echo "Refusing Codex subscription Playwright: explicit Kubernetes context is required" >&2; \
+		exit 1; \
+	fi
+	MINIKUBE_PROFILE="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}" KUBECONTEXT="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}" bash scripts/e2e/e2e-codex-subscription-playwright.sh
 
 .PHONY: test-e2e-plugin-workload-sdk
 test-e2e-plugin-workload-sdk: ## Run Plugin Workload SDK E2E gate (minikube only; requires E2E_PLUGIN_SDK_WRITE_CONFIRM=1)
@@ -858,11 +1395,57 @@ test-e2e-plugin-workload-sdk-desktop: ## Run the explicit opt-in Electron/WebCon
 	test -n "$${CONTROL_API_BASE_URL:-}" || { echo "CONTROL_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
 	test -n "$${EXTERNAL_REST_API_BASE_URL:-}" || { echo "EXTERNAL_REST_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
 	test -n "$${RPC_PROXY_BASE_URL:-}" || { echo "RPC_PROXY_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${E2E_PLUGIN_SDK_EXPECT_PROVIDER:-}" || { echo "Refusing Desktop Plugin Workload SDK E2E: set E2E_PLUGIN_SDK_EXPECT_PROVIDER to the provider this run must exercise (openai | claude | codex-subscription)" >&2; exit 1; }; \
 	. scripts/e2e/e2e-lib.sh; \
 	require_branch_profile_urls "$$ctx" "$${CLERUM_PROFILE_PORTS_ENV:-$${E2E_PROFILE_PORTS_ENV:-}}"; \
-	echo "[E2E-GUARD] Desktop Plugin Workload SDK gate: context=$$ctx; URLs supplied by the branch profile"; \
+	echo "[E2E-GUARD] Desktop Plugin Workload SDK gate: context=$$ctx; expected provider=$${E2E_PLUGIN_SDK_EXPECT_PROVIDER}; URLs supplied by the branch profile"; \
 	cd desktop-app && KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 npm run build && \
-	KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 ./node_modules/.bin/playwright test --config test/e2e-playwright/playwright.config.ts plugin-workload-sdk-sandbox-ui.spec.ts
+	KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 E2E_PLUGIN_SDK_EXPECT_PROVIDER="$$E2E_PLUGIN_SDK_EXPECT_PROVIDER" ./node_modules/.bin/playwright test --config test/e2e-playwright/playwright.config.ts plugin-workload-sdk-sandbox-ui.spec.ts
+
+.PHONY: test-e2e-plugin-workload-sdk-desktop-no-grant
+test-e2e-plugin-workload-sdk-desktop-no-grant: ## Run the no-grant Codex guard (#533 regression) against its own ungranted SDK-only recipe
+	@set -eu; \
+	ctx="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}"; \
+	test -n "$$ctx" || { echo "Refusing Desktop Plugin Workload SDK no-grant guard: explicit Kubernetes context is required" >&2; exit 1; }; \
+	test "$${E2E_PLUGIN_SDK_WRITE_CONFIRM:-}" = 1 || { echo "Refusing Desktop Plugin Workload SDK no-grant guard: set E2E_PLUGIN_SDK_WRITE_CONFIRM=1" >&2; exit 1; }; \
+	test -n "$${CONTROL_UI_BASE_URL:-}" || { echo "CONTROL_UI_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${CONTROL_API_BASE_URL:-}" || { echo "CONTROL_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${EXTERNAL_REST_API_BASE_URL:-}" || { echo "EXTERNAL_REST_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${RPC_PROXY_BASE_URL:-}" || { echo "RPC_PROXY_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAME:-}" || { echo "Refusing Desktop Plugin Workload SDK no-grant guard: set E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAME to a Codex SDK-only recipe whose execution binding is missing (never the granted happy-path recipe)" >&2; exit 1; }; \
+	test -n "$${E2E_PLUGIN_SDK_NO_GRANT_APP_TITLE:-}" || { echo "Refusing Desktop Plugin Workload SDK no-grant guard: set E2E_PLUGIN_SDK_NO_GRANT_APP_TITLE to the ungranted app's Desktop catalog title" >&2; exit 1; }; \
+	. scripts/e2e/e2e-lib.sh; \
+	require_branch_profile_urls "$$ctx" "$${CLERUM_PROFILE_PORTS_ENV:-$${E2E_PROFILE_PORTS_ENV:-}}"; \
+	echo "[E2E-GUARD] Desktop Plugin Workload SDK no-grant guard: context=$$ctx; recipe=$${E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAMESPACE:-sandbox-recipes}/$${E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAME}; URLs supplied by the branch profile"; \
+	cd desktop-app && KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 E2E_PLUGIN_SDK_NO_GRANT=1 npm run build && \
+	KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 E2E_PLUGIN_SDK_NO_GRANT=1 \
+		E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAME="$$E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAME" \
+		E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAMESPACE="$${E2E_PLUGIN_SDK_NO_GRANT_RECIPE_NAMESPACE:-sandbox-recipes}" \
+		E2E_PLUGIN_SDK_NO_GRANT_APP_TITLE="$$E2E_PLUGIN_SDK_NO_GRANT_APP_TITLE" \
+		./node_modules/.bin/playwright test --config test/e2e-playwright/playwright.config.ts plugin-workload-sdk-no-grant-guard.spec.ts
+
+.PHONY: test-e2e-plugin-workload-sdk-desktop-codex-fallback
+test-e2e-plugin-workload-sdk-desktop-codex-fallback: ## Run the Codex -> authorized fallback journey (#533 acceptance criterion 8); stops codex-llm-proxy and restores it
+	@set -eu; \
+	ctx="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}"; \
+	test -n "$$ctx" || { echo "Refusing Desktop Plugin Workload SDK fallback journey: explicit Kubernetes context is required" >&2; exit 1; }; \
+	test "$${E2E_PLUGIN_SDK_WRITE_CONFIRM:-}" = 1 || { echo "Refusing Desktop Plugin Workload SDK fallback journey: set E2E_PLUGIN_SDK_WRITE_CONFIRM=1" >&2; exit 1; }; \
+	test -n "$${CONTROL_UI_BASE_URL:-}" || { echo "CONTROL_UI_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${CONTROL_API_BASE_URL:-}" || { echo "CONTROL_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${EXTERNAL_REST_API_BASE_URL:-}" || { echo "EXTERNAL_REST_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${RPC_PROXY_BASE_URL:-}" || { echo "RPC_PROXY_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test "$${E2E_PLUGIN_SDK_EXPECT_PROVIDER:-}" = codex-subscription || { echo "Refusing Desktop Plugin Workload SDK fallback journey: set E2E_PLUGIN_SDK_EXPECT_PROVIDER=codex-subscription; this journey exists only for the Codex primary" >&2; exit 1; }; \
+	. scripts/e2e/e2e-lib.sh; \
+	require_branch_profile_urls "$$ctx" "$${CLERUM_PROFILE_PORTS_ENV:-$${E2E_PROFILE_PORTS_ENV:-}}"; \
+	echo "[E2E-GUARD] Desktop Plugin Workload SDK fallback journey: context=$$ctx; recipe=$${E2E_PLUGIN_SDK_RECIPE_NAMESPACE:-sandbox-recipes}/$${E2E_PLUGIN_SDK_RECIPE_NAME:-evenfire-prompt-notify-app}; codex-llm-proxy will be stopped and restored"; \
+	trap 'kubectl --context "$$ctx" -n control-plane scale deployment/codex-llm-proxy --replicas=1 >/dev/null || echo "[E2E-GUARD] FAILED to restore control-plane/codex-llm-proxy to replicas=1 — restore it before running any other lane on this profile" >&2' EXIT; \
+	cd desktop-app && KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 E2E_PLUGIN_SDK_CODEX_FALLBACK=1 npm run build && \
+	KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_PLUGIN_SDK_DESKTOP=1 E2E_PLUGIN_SDK_CODEX_FALLBACK=1 \
+		E2E_PLUGIN_SDK_EXPECT_PROVIDER="$$E2E_PLUGIN_SDK_EXPECT_PROVIDER" \
+		E2E_PLUGIN_SDK_RECIPE_NAME="$${E2E_PLUGIN_SDK_RECIPE_NAME:-evenfire-prompt-notify-app}" \
+		E2E_PLUGIN_SDK_RECIPE_NAMESPACE="$${E2E_PLUGIN_SDK_RECIPE_NAMESPACE:-sandbox-recipes}" \
+		E2E_PLUGIN_SDK_APP_TITLE="$${E2E_PLUGIN_SDK_APP_TITLE:-Prompt & Notify}" \
+		./node_modules/.bin/playwright test --config test/e2e-playwright/playwright.config.ts plugin-workload-sdk-codex-fallback.spec.ts
 
 .PHONY: test-e2e-cron-tab-validation
 test-e2e-cron-tab-validation: ## Run recipe cron tab E2E (set E2E_CRON_TAB_FIX_REQUIRED=1 when the fix must be present)
@@ -924,17 +1507,104 @@ test-e2e-stateless-durability: ## Run stateless host durability E2E gate (Phase 
 .PHONY: test-e2e-stateless-suspend-wake
 test-e2e-stateless-suspend-wake: ## Run stateless suspend/wake E2E gate (Phase 1 API + Phase 2 Desktop Playwright; needs port-forwards + seeded chatllm-stateless)
 	@echo "Running stateless suspend/wake E2E gate..."
-	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-stateless-suspend-wake.sh
+	E2E_ALLOW_STATELESS_CADENCE_ACCELERATION=1 KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-stateless-suspend-wake.sh
+
+.PHONY: test-e2e-hcc-storage-layout-switch
+test-e2e-hcc-storage-layout-switch: ## Run the #825 storage-layout gate across lifecycle switches (needs an owned branch profile, E2E_PROFILE_PORTS_ENV, E2E_DEV_LOGIN_EMAIL, forwards held)
+	@echo "Running HCC storage-layout switch E2E gate..."
+	E2E_ALLOW_STATELESS_CADENCE_ACCELERATION=1 KUBECONTEXT="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}" bash scripts/e2e/e2e-hcc-storage-layout-switch.sh
+
+.PHONY: test-e2e-hcc-layout-upgrade
+test-e2e-hcc-layout-upgrade: ## Run the #825 upgrade lane from v0.11.0 to this head (UPGRADE_MODE=main|control; fresh owned branch profile, E2E_PROFILE_PORTS_ENV, E2E_DEV_LOGIN_EMAIL, E2E_UPGRADE_EVIDENCE_DIR)
+	@echo "Running HCC layout upgrade E2E lane ($(UPGRADE_MODE))..."
+	E2E_ALLOW_STATELESS_CADENCE_ACCELERATION=1 KUBECONTEXT="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}" bash scripts/e2e/e2e-hcc-layout-upgrade.sh "$(UPGRADE_MODE)"
+
+.PHONY: test-e2e-825-desktop-continuity
+test-e2e-825-desktop-continuity: ## Run the #825 Desktop journey across stateful/stateless switches (owned branch profile, forwards held, real model turns)
+	@set -eu; \
+	ctx="$${KUBECONTEXT:-$(E2E_KUBECONTEXT)}"; \
+	. scripts/e2e/e2e-lib.sh; \
+	is_branch_scoped_e2e_context "$$ctx" || { echo "Refusing #825 Desktop E2E: context '$$ctx' is not a branch-scoped Minikube profile (KUBECONTEXT=<profile>)" >&2; exit 1; }; \
+	test -n "$${E2E_DEV_LOGIN_EMAIL:-}" || { echo "Set E2E_DEV_LOGIN_EMAIL to the seeded Desktop login (admin@evenfire.local on a T2 profile)" >&2; exit 1; }; \
+	test -n "$${CONTROL_API_BASE_URL:-}" || { echo "CONTROL_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${EXTERNAL_REST_API_BASE_URL:-}" || { echo "EXTERNAL_REST_API_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	test -n "$${RPC_PROXY_BASE_URL:-}" || { echo "RPC_PROXY_BASE_URL must be set to the branch-owned random port" >&2; exit 1; }; \
+	require_branch_profile_urls "$$ctx" "$${CLERUM_PROFILE_PORTS_ENV:-$${E2E_PROFILE_PORTS_ENV:-}}"; \
+	report="$${E2E_825_DESKTOP_REPORT:-$(CURDIR)/desktop-app/test-results/e2e-825-desktop-continuity.json}"; \
+	mkdir -p "$$(dirname "$$report")"; rm -f "$$report"; \
+	cd desktop-app && npm run verify:electron && npm run build; \
+	status=0; \
+	env -u ELECTRON_RUN_AS_NODE KUBECONTEXT="$$ctx" E2E_K8S_CONTEXT="$$ctx" E2E_825_DESKTOP_CONTINUITY=1 \
+		PLAYWRIGHT_JSON_OUTPUT_NAME="$$report" ./node_modules/.bin/playwright test \
+		--config test/e2e-playwright/playwright.config.ts --reporter=list,json --retries=0 \
+		stateful-stateless-switch-continuity.spec.ts || status=$$?; \
+	echo "E2E_825_DESKTOP_PLAYWRIGHT_EXIT=$$status"; \
+	node "$(CURDIR)/scripts/e2e/playwright-report-gate.mjs" E2E_825_DESKTOP_STATS "$$report" || status=1; \
+	if [ "$$status" = 0 ]; then echo E2E_825_DESKTOP_RESULT=PASS; else echo E2E_825_DESKTOP_RESULT=FAIL; fi; \
+	exit $$status
 
 .PHONY: test-e2e-stateless-wake-recovery
 test-e2e-stateless-wake-recovery: ## Run stateless wake-recovery latency gate (R1 warm draining / R2 cold suspended / R3 drained-window p95 budgets; needs port-forwards + seeded chatllm-stateless)
 	@echo "Running stateless wake-recovery latency gate..."
-	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-stateless-wake-recovery.sh
+	E2E_ALLOW_STATELESS_CADENCE_ACCELERATION=1 KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-stateless-wake-recovery.sh
 
 .PHONY: test-e2e-hcc-communicationchannel-watch-recovery
 test-e2e-hcc-communicationchannel-watch-recovery: ## Run isolated minikube HCC watch-recovery fault-injection gate
 	@echo "Running HCC CommunicationChannel watch-recovery gate..."
-	E2E_HCC_WATCH_FAULT_INJECTION=1 KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-hcc-communicationchannel-watch-recovery.sh
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	E2E_HCC_WATCH_FAULT_INJECTION=1 E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" MINIKUBE_PROFILE=$(E2E_KUBECONTEXT) KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-hcc-communicationchannel-watch-recovery.sh
+
+.PHONY: test-e2e-wrc-egress-degradation
+test-e2e-wrc-egress-degradation: ## Prove valid UI/workload services survive transient DNS while removed/raced egress is contracted
+	@echo "Running WRC external-egress degradation gate..."
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(E2E_KUBECONTEXT)" T2_CONTEXT="$(E2E_KUBECONTEXT)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		E2E_WRC_EGRESS_FAULT_INJECTION=1 E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" \
+		MINIKUBE_PROFILE="$(E2E_KUBECONTEXT)" KUBECONTEXT="$(E2E_KUBECONTEXT)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/e2e/e2e-wrc-egress-degradation.sh
+
+.PHONY: test-e2e-wrc-egress-recover
+test-e2e-wrc-egress-recover: ## Restore only the recorded, owned WRC DNS fault intervention; never certify the interrupted gate
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(E2E_KUBECONTEXT)" T2_CONTEXT="$(E2E_KUBECONTEXT)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		MINIKUBE_PROFILE="$(E2E_KUBECONTEXT)" KUBECONTEXT="$(E2E_KUBECONTEXT)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh --recover-wrc-egress
+
+.PHONY: test-e2e-hcc-readiness-bootstrap
+test-e2e-hcc-readiness-bootstrap: ## Prove HCC readiness while its initial Host fleet pass remains active
+	@echo "Running HCC initial-fleet readiness gate..."
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	E2E_HCC_READINESS_FAULT_INJECTION=1 E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" MINIKUBE_PROFILE=$(E2E_KUBECONTEXT) KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-hcc-readiness-bootstrap.sh
+
+.PHONY: test-e2e-hcc-watch-churn-readiness
+test-e2e-hcc-watch-churn-readiness: ## Prove HCC readiness CONVERGES under sustained apiserver watch churn (PR #205 GKE livelock). Positive-only; the livelock RED lives in host-context-controller/src/k8sClient.test.ts. EXPECT_LIVELOCK=1 is refused.
+	@echo "Running HCC watch-churn readiness gate..."
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	E2E_HCC_WATCH_FAULT_INJECTION=1 EXPECT_LIVELOCK=$(EXPECT_LIVELOCK) E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" MINIKUBE_PROFILE=$(E2E_KUBECONTEXT) KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-hcc-watch-churn-readiness.sh
+
+.PHONY: test-e2e-hcc-mcp-context-readiness
+test-e2e-hcc-mcp-context-readiness: ## Prove HCC readiness during exact MCP/Context/NetworkPolicy initial convergence
+	@echo "Running HCC MCP/Context/NetworkPolicy readiness gate..."
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	E2E_HCC_MCP_READINESS_FAULT_INJECTION=1 E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" MINIKUBE_PROFILE=$(E2E_KUBECONTEXT) KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-hcc-mcp-context-readiness.sh
+
+.PHONY: test-e2e-wrc-hcc-context-noop-resync
+test-e2e-wrc-hcc-context-noop-resync: ## Prove WRC Context no-op plus HCC periodic policy self-heal (PR #568 T14)
+	@echo "Running WRC/HCC Context no-op and periodic NetworkPolicy resync gate..."
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	E2E_WRC_HCC_CONTEXT_FAULT_INJECTION=1 E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" \
+	  MINIKUBE_PROFILE=$(E2E_KUBECONTEXT) KUBECONTEXT=$(E2E_KUBECONTEXT) \
+	  bash scripts/e2e/e2e-wrc-hcc-context-noop-resync.sh
+
+.PHONY: test-e2e-hcc-rollout-readiness
+test-e2e-hcc-rollout-readiness: ## Measure the HCC Recreate rollout window (D1/c4). EXPECT_STUCK=1 reproduces the D1b outage; EXPECT_RECOVERY=1 proves the evenfire#391 rollout-undo path. The two flags are EXCLUSIVE; default both 0 = healthy measurement.
+	@echo "Running HCC rollout readiness gate..."
+	@test -n "$(E2E_EXPECTED_PRE_GATE_GATE)" || { echo "Set E2E_EXPECTED_PRE_GATE_GATE to the gate recorded by the branch-owned pre-gate sync" >&2; exit 1; }
+	E2E_HCC_ROLLOUT_FAULT_INJECTION=1 E2E_EXPECTED_PRE_GATE_GATE="$(E2E_EXPECTED_PRE_GATE_GATE)" \
+	  MINIKUBE_PROFILE=$(E2E_KUBECONTEXT) KUBECONTEXT=$(E2E_KUBECONTEXT) \
+	  EXPECT_STUCK=$(EXPECT_STUCK) EXPECT_RECOVERY=$(EXPECT_RECOVERY) \
+	  bash scripts/e2e/e2e-hcc-rollout-readiness.sh
 
 .PHONY: test-e2e-stateless-multinode
 test-e2e-stateless-multinode: ## Run stateless multi-node lane (opt-in: STATELESS_MULTINODE_GATE=1; needs >=2 schedulable nodes; exit 3 = cross-node UNVERIFIED)
@@ -947,11 +1617,8 @@ test-e2e-stateless-idle-calibration: ## Run stateless T_idle calibration sweep (
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-stateless-idle-calibration.sh
 
 .PHONY: test-e2e-deps
-test-e2e-deps: ## Install tests/e2e dependencies when missing
-	@if [ ! -x tests/e2e/node_modules/.bin/vitest ]; then \
-		echo "Installing tests/e2e dependencies with npm ci..."; \
-		cd tests/e2e && npm ci --no-audit --no-fund; \
-	fi
+test-e2e-deps: ## Install tests/e2e dependencies when missing or stale against the lockfile
+	@bash scripts/e2e/ensure-e2e-deps.sh tests/e2e
 
 .PHONY: test-e2e-vitest
 test-e2e-vitest: test-e2e-deps ## Run vitest-based E2E suites (tests/e2e/)
@@ -981,6 +1648,14 @@ test-playwright-control-ui: ## Run Playwright tests for Control UI only (require
 test-playwright-desktop: ## Run Playwright tests for Desktop App only (requires: cd desktop-app && npm run build)
 	@echo "Running Playwright Desktop App tests..."
 	cd tests/e2e/playwright && npx playwright test --project=desktop
+
+.PHONY: test-playwright-profile-ui-recovery
+test-playwright-profile-ui-recovery: ## Audit and run the Profile UI password-recovery browser journey
+	@for spec in tests/e2e/playwright/profile-ui-recovery/*.spec.ts; do \
+		python3 tools/e2e_static_audit.py "$$spec" || exit $$?; \
+	done
+	@npm --prefix external-rest-api run build
+	@cd tests/e2e/playwright && node run-profile-ui-recovery.mjs
 
 .PHONY: test-playwright-headed
 test-playwright-headed: ## Run Control UI Playwright tests in headed mode (visible browser)
@@ -1028,3 +1703,73 @@ run-platform-security-gates: ## Execute the revised platform security gate runne
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-24s\033[0m %s\n", $$1, $$2}'
+
+.PHONY: test-web-search-image
+test-web-search-image: ## Build and test the fetch_page image locally under its branch lease
+	@bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/tests/test-web-search-image.sh
+.PHONY: minikube-build-627-github
+minikube-build-627-github: ## Build the reviewed GitHub MCP locally for the owned profile architecture
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- bash scripts/e2e/build-627-github.sh
+
+# Experimental Control API calibration owns temporary NODE_OPTIONS and restores it
+# under the same branch-profile mutation lease. It produces no T2 verdict.
+export CONTROL_API_MEMORY_CONFIG CONTROL_API_MEMORY_READ_ONLY
+.PHONY: minikube-control-api-authorize-memory minikube-control-api-authorize-memory-body
+minikube-control-api-authorize-memory:
+	@test -n "$${CONTROL_API_MEMORY_CONFIG:-}" || { echo "CONTROL_API_MEMORY_CONFIG required"; exit 1; }
+	@if [ "$${CONTROL_API_MEMORY_READ_ONLY:-false}" = "true" ]; then \
+		node scripts/tests/measure-control-api-authorize-memory.mjs --config "$$CONTROL_API_MEMORY_CONFIG" --inspect-plan; \
+	else \
+		T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		$(MAKE) --no-print-directory minikube-control-api-authorize-memory-body; \
+	fi
+minikube-control-api-authorize-memory-body:
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
+		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/require-t2-mutation-lock.sh
+	@T2_SKIP_LOCK=true node scripts/tests/measure-control-api-authorize-memory.mjs --config "$$CONTROL_API_MEMORY_CONFIG"
+
+# Isolated subscription image journeys use the existing branch-profile mutation lease.
+.PHONY: minikube-subscription-image-coordinated
+minikube-subscription-image-coordinated:
+	@test -n "$${SUBSCRIPTION_IMAGE_MEMORY_CONFIG:-}" || { echo "SUBSCRIPTION_IMAGE_MEMORY_CONFIG required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_RUN_ID:-}" || { echo "SUBSCRIPTION_IMAGE_RUN_ID required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_SUITE:-}" || { echo "SUBSCRIPTION_IMAGE_SUITE required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_SCRATCH:-}" || { echo "SUBSCRIPTION_IMAGE_SCRATCH required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_RED_DETECTOR:-}" || { echo "SUBSCRIPTION_IMAGE_RED_DETECTOR required"; exit 1; }
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		node scripts/e2e/coordinate-subscription-image-journeys.mjs \
+			--memory-config "$$SUBSCRIPTION_IMAGE_MEMORY_CONFIG" \
+			--suite "$$SUBSCRIPTION_IMAGE_SUITE" --mode fixture \
+			--profile "$$MINIKUBE_PROFILE" --run-id "$$SUBSCRIPTION_IMAGE_RUN_ID" \
+			--scratch "$$SUBSCRIPTION_IMAGE_SCRATCH" --frames - \
+			--red-detector "$$SUBSCRIPTION_IMAGE_RED_DETECTOR" \
+			$${SUBSCRIPTION_IMAGE_SFW_ARTIFACT:+--sfw-artifact "$$SUBSCRIPTION_IMAGE_SFW_ARTIFACT"}
+
+.PHONY: minikube-subscription-image-journeys
+minikube-subscription-image-journeys:
+	@test -n "$${MINIKUBE_PROFILE:-}" || { echo "MINIKUBE_PROFILE required"; exit 1; }
+	@test -n "$${CONTROL_API_REAL_PG_CONTEXT:-}" || { echo "CONTROL_API_REAL_PG_CONTEXT required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_SUITE:-}" || { echo "SUBSCRIPTION_IMAGE_SUITE required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_MODE:-}" || { echo "SUBSCRIPTION_IMAGE_MODE required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_SCRATCH:-}" || { echo "SUBSCRIPTION_IMAGE_SCRATCH required"; exit 1; }
+	@test "$${SUBSCRIPTION_IMAGE_FRAMES:-}" = "-" || { echo "SUBSCRIPTION_IMAGE_FRAMES must be - for live private stdin"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_BINDINGS:-}" || { echo "SUBSCRIPTION_IMAGE_BINDINGS required"; exit 1; }
+	@test -n "$${SUBSCRIPTION_IMAGE_RED_DETECTOR:-}" || { echo "SUBSCRIPTION_IMAGE_RED_DETECTOR required"; exit 1; }
+	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(CONTROL_API_REAL_PG_CONTEXT)" \
+		T2_SKIP_LOCK="$(T2_SKIP_LOCK)" T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
+		bash scripts/minikube/with-t2-mutation-lock.sh -- \
+		node scripts/e2e/prepare-subscription-image-admission.mjs \
+			--suite "$$SUBSCRIPTION_IMAGE_SUITE" \
+			--mode "$$SUBSCRIPTION_IMAGE_MODE" \
+			--profile "$$MINIKUBE_PROFILE" \
+			--scratch "$$SUBSCRIPTION_IMAGE_SCRATCH" \
+			--frames "$$SUBSCRIPTION_IMAGE_FRAMES" \
+			--bindings "$$SUBSCRIPTION_IMAGE_BINDINGS" \
+			--red-detector "$$SUBSCRIPTION_IMAGE_RED_DETECTOR"

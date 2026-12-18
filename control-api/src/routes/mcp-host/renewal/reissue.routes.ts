@@ -4,7 +4,7 @@ import { mcpHostHttpMetrics } from '../../../middleware/mcpHostHttpMetrics.js'
 import { rateLimitMiddleware } from '../../../middleware/rateLimitMiddleware.js'
 import { mcpHostJwtReissueTotal } from '../../../observability/metrics.js'
 import {
-  consumeExpiredRefreshJti,
+  consumeRefreshJti,
   getMcpHostExpiredRefreshRateLimitKey,
   issueMcpHostAccessJwt,
   issueMcpHostControlJwt,
@@ -12,8 +12,9 @@ import {
   verifyExpiredMcpHostRefreshJwtDetailed,
 } from '../../../utils/auth/mcpHostJwtToken.js'
 import { extractBearerToken } from '../../../utils/extractBearerToken.js'
+import { type RenewalHostGateway, resolveRenewalHostBinding } from './hostBinding.js'
 
-export function createMcpHostReissueRoutes(): Router {
+export function createMcpHostReissueRoutes(gateway: RenewalHostGateway): Router {
   const router = Router()
 
   function bodyString(body: unknown, snakeKey: string, camelKey: string): string | undefined {
@@ -36,6 +37,7 @@ export function createMcpHostReissueRoutes(): Router {
         const key = getMcpHostExpiredRefreshRateLimitKey(token)
         return key ? `reissue:${key}` : null
       },
+      onBackendUnavailable: 'process-memory',
     }),
     (req, res, next) => {
       void (async () => {
@@ -47,6 +49,9 @@ export function createMcpHostReissueRoutes(): Router {
           | 'revoked'
           | 'mismatch'
           | 'bad_request'
+          | 'host_mismatch'
+          | 'host_unavailable'
+          | 'lineage_without_audience'
         let resultLabel: ResultLabel = 'invalid_sig'
         try {
           const token = extractBearerToken(req)
@@ -101,7 +106,6 @@ export function createMcpHostReissueRoutes(): Router {
                   reason: 'recipe_name_mismatch',
                   route: 'workflow_auth_reissue',
                   mode,
-                  jwtRecipe: claims.recipeName,
                 },
                 'auth denied'
               )
@@ -119,7 +123,6 @@ export function createMcpHostReissueRoutes(): Router {
                   reason: 'missing_host_ref',
                   route: 'workflow_auth_reissue',
                   mode,
-                  recipeNamespace: claims.recipeNamespace,
                 },
                 'auth denied'
               )
@@ -133,8 +136,6 @@ export function createMcpHostReissueRoutes(): Router {
                   reason: 'host_ref_mismatch',
                   route: 'workflow_auth_reissue',
                   mode,
-                  hostRef,
-                  recipeNamespace: claims.recipeNamespace,
                 },
                 'auth denied'
               )
@@ -147,14 +148,39 @@ export function createMcpHostReissueRoutes(): Router {
                 event: 'auth_denied',
                 reason: 'unsupported_reissue_namespace',
                 route: 'workflow_auth_reissue',
-                recipeNamespace: claims.recipeNamespace,
               },
               'auth denied'
             )
             return res.status(401).json({ error: 'Unauthorized' })
           }
 
-          const consumed = await consumeExpiredRefreshJti(claims.jti, claims.exp)
+          const binding = await resolveRenewalHostBinding(gateway, claims)
+          if (binding.kind === 'unavailable') {
+            resultLabel = 'host_unavailable'
+            req.log?.warn(
+              { event: 'host_state_unavailable', route: 'workflow_auth_reissue', mode },
+              'host lookup failed; refresh token left unconsumed'
+            )
+            return res.status(503).json({ error: 'host_state_unavailable' })
+          }
+          if (binding.kind === 'denied') {
+            resultLabel =
+              binding.reason === 'hcc_lineage_without_audience'
+                ? 'lineage_without_audience'
+                : 'host_mismatch'
+            req.log?.info(
+              {
+                event: 'auth_denied',
+                reason: binding.reason,
+                route: 'workflow_auth_reissue',
+                mode,
+              },
+              'auth denied'
+            )
+            return res.status(401).json({ error: 'Unauthorized' })
+          }
+
+          const consumed = await consumeRefreshJti(claims.jti, claims.exp)
           if (!consumed) {
             resultLabel = 'revoked'
             req.log?.info(
@@ -164,35 +190,41 @@ export function createMcpHostReissueRoutes(): Router {
             return res.status(401).json({ error: 'Unauthorized' })
           }
 
+          const { hccCredential } = binding
+
           // Preserve hostRefs from the incoming (expired) refresh token so
           // the host identity binding survives the recovery re-issue.
           const access = issueMcpHostAccessJwt(
             claims.recipeNamespace,
             claims.recipeName,
             claims.hostRefs,
-            { workflowControlScopes: claims.workflowControlScopes }
+            { workflowControlScopes: claims.workflowControlScopes, hccCredential }
           )
           const refresh = issueMcpHostRefreshJwt(
             claims.recipeNamespace,
             claims.recipeName,
             claims.hostRefs,
-            { workflowControlScopes: claims.workflowControlScopes }
+            { workflowControlScopes: claims.workflowControlScopes, hccCredential }
           )
           const control = issueMcpHostControlJwt(
             claims.recipeNamespace,
             claims.recipeName,
             claims.hostRefs,
-            { scopes: claims.workflowControlScopes }
+            { scopes: claims.workflowControlScopes, hccCredential }
           )
+          if (control.scopeStripped) {
+            req.log?.warn(
+              { event: 'oauth_user_token_scope_stripped', route: 'reissue' },
+              'oauth:user-token dropped from a non-HCC control token'
+            )
+          }
           resultLabel = 'ok'
 
           req.log?.info(
             {
               event: 'workflow_auth_reissued',
               mode,
-              recipeNamespace: claims.recipeNamespace,
-              recipeName: claims.recipeName,
-              hostRef,
+              hccQualified: hccCredential !== undefined,
             },
             'workflow auth re-issued'
           )

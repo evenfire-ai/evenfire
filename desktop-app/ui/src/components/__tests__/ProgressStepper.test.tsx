@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { ProgressStep, TaskProgress } from '../../uiTypes'
 import { ProgressStepper } from '../ProgressStepper'
 
 // ── CSS import stub ───────────────────────────────────────────────────────────
 
-vi.mock('../ProgressStepper.css', () => ({}))
 vi.mock('../ArtifactsBadge.css', () => ({}))
 
 afterEach(() => {
@@ -53,6 +52,82 @@ function makeProgress(overrides: Partial<TaskProgress> = {}): TaskProgress {
 function expandDetails() {
   fireEvent.click(screen.getByText('More details'))
 }
+
+describe('ProgressStepper approval input preview', () => {
+  it('shows the pending command as text before approval and does not decide automatically', () => {
+    const onApprove = vi.fn()
+    const onDeny = vi.fn()
+    const command = `node -e 'console.log("<img src=x onerror=alert(1)>")'`
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          status: 'suspended',
+          suspendedInfo: {
+            requestId: 'preview-request',
+            displayName: 'Shell',
+            inputPreview: { text: command, truncated: false },
+          },
+        })}
+        onApprove={onApprove}
+        onDeny={onDeny}
+      />
+    )
+    const preview = screen.getByTestId('approval-input-preview')
+    expect(preview.textContent).toBe(command)
+    expect(preview.querySelector('img')).toBeNull()
+    expect(onApprove).not.toHaveBeenCalled()
+    expect(onDeny).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('approval-approve-btn'))
+    expect(onApprove).toHaveBeenCalledTimes(1)
+    expect(onDeny).not.toHaveBeenCalled()
+  })
+
+  it('labels a shortened or redacted command as an incomplete preview', () => {
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          status: 'suspended',
+          suspendedInfo: {
+            requestId: 'preview-request',
+            displayName: 'Shell',
+            inputPreview: { text: 'node', truncated: true },
+          },
+        })}
+        onDeny={vi.fn()}
+      />
+    )
+    expect(screen.getByTestId('approval-input-preview').textContent).toContain(
+      'incomplete or changed by redaction'
+    )
+  })
+
+  it('associates completed and live output panels with their own tool call', () => {
+    const preview = {
+      headLines: ['bounded-output'],
+      tailLines: [],
+      totalLines: 1,
+      truncated: false,
+    }
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          steps: [
+            makeStep({ toolCallId: 'completed-call', outputPreview: preview }),
+            makeStep({ toolCallId: 'live-call', state: 'running', liveOutputPreview: preview }),
+          ],
+        })}
+      />
+    )
+    expandDetails()
+    fireEvent.click(screen.getByTestId('step-row-completed-call'))
+    fireEvent.click(screen.getByTestId('step-row-live-call'))
+    expect(
+      screen
+        .getAllByTestId('step-output-panel')
+        .map(panel => panel.getAttribute('data-tool-call-id'))
+    ).toEqual(['completed-call', 'live-call'])
+  })
+})
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
@@ -167,6 +242,59 @@ describe('ProgressStepper — active status with steps', () => {
   })
 })
 
+describe('ProgressStepper — internal tool progress labels', () => {
+  it.each<{
+    state: ProgressStep['state']
+    llmElapsedMs?: number
+    errorSummary?: string
+    label: string
+  }>([
+    { state: 'running', label: 'Using Evenfire' },
+    { state: 'completed', llmElapsedMs: 9000, label: 'Thinking after Evenfire (9s)' },
+    { state: 'completed', label: 'Finished Evenfire' },
+    { state: 'error', label: 'Issue in Evenfire' },
+    {
+      state: 'error',
+      errorSummary: 'Connection refused',
+      label: 'Issue in Evenfire: Connection refused',
+    },
+  ])('renders $label for an internal tool', ({ state, llmElapsedMs, errorSummary, label }) => {
+    const step = makeStep({
+      toolName: 'clerum__tool_search',
+      displayName: 'Clerum',
+      state,
+      errorSummary,
+    })
+    render(<ProgressStepper progress={makeProgress({ steps: [step], llmElapsedMs })} />)
+    expect(screen.getByText(label)).toBeDefined()
+  })
+
+  it.each(['active', 'completed'] as const)(
+    'rebrands the expanded tool label in %s progress without changing the function name',
+    status => {
+      const step = Object.freeze(
+        makeStep({ toolName: 'clerum__tool_search', displayName: 'Clerum' })
+      )
+      render(<ProgressStepper progress={makeProgress({ status, steps: [step] })} />)
+      fireEvent.click(screen.getByRole('button', { name: /More details/ }))
+      expect(screen.getByText('Evenfire')).toBeDefined()
+      expect(screen.getByText('tool_search')).toBeDefined()
+      expect(screen.queryByText('Clerum')).toBeNull()
+    }
+  )
+
+  it.each([
+    { toolName: 'airtable__getRecords', displayName: 'Airtable' },
+    { toolName: 'shell_exec', displayName: 'Shell' },
+  ])('preserves the supplied label $displayName for $toolName', ({ toolName, displayName }) => {
+    const step = makeStep({ toolName, displayName, state: 'running' })
+    render(<ProgressStepper progress={makeProgress({ steps: [step] })} />)
+    expect(screen.getByText(`Using ${displayName}`)).toBeDefined()
+    expandDetails()
+    expect(screen.getByText(displayName)).toBeDefined()
+  })
+})
+
 describe('ProgressStepper — completed status', () => {
   it('shows summary with tool count and expand button', () => {
     const steps = [
@@ -239,6 +367,23 @@ describe('ProgressStepper — suspended status (approval flow)', () => {
   it("shows 'Waiting for approval...' when suspended without suspendedInfo", () => {
     render(<ProgressStepper progress={makeProgress({ status: 'suspended' })} />)
     expect(screen.getByText('Waiting for approval...')).toBeDefined()
+  })
+
+  it('announces the suspended state to assistive tech via a polite live region (R4-L8c)', () => {
+    // The label that changes when a task parks on approval/connect/OAuth must be a
+    // live region so a screen reader announces the transition without stealing focus.
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          status: 'suspended',
+          suspendedInfo: { requestId: 'req-1', displayName: 'Tool X' },
+        })}
+      />
+    )
+    const status = screen.getByRole('status')
+    expect(status.textContent).toBe('Tool X requires approval')
+    expect(status.getAttribute('aria-live')).toBe('polite')
+    expect(status.getAttribute('aria-atomic')).toBe('true')
   })
 
   it('shows tool display name when suspendedInfo is populated', () => {
@@ -389,6 +534,302 @@ describe('ProgressStepper — suspended status (approval flow)', () => {
     expect(denyBtn.hasAttribute('disabled')).toBe(true)
   })
 
+  // A plain approval covers one tool for the task, so another tool in the same task
+  // suspends again (shell_exec approved, then http_request). The stepper stays mounted.
+  it.each([
+    ['after the task resumed', true],
+    ['directly from the previous suspension', false],
+  ])('enables the buttons of a later suspension in the same task (%s)', (_label, resumed) => {
+    const onApprove = vi.fn()
+    const onDeny = vi.fn()
+    const suspended = (requestId: string, displayName: string) =>
+      makeProgress({ status: 'suspended', suspendedInfo: { requestId, displayName } })
+    const { rerender } = render(
+      <ProgressStepper
+        progress={suspended('req-1', 'Shell')}
+        onApprove={onApprove}
+        onDeny={onDeny}
+      />
+    )
+
+    fireEvent.click(screen.getByTestId('approval-approve-btn'))
+    expect(onApprove).toHaveBeenCalledOnce()
+    // Witness: the decided card is locked against a second submission.
+    expect(screen.getByTestId('approval-approve-btn').hasAttribute('disabled')).toBe(true)
+    rerender(
+      <ProgressStepper
+        progress={suspended('req-1', 'Shell')}
+        onApprove={onApprove}
+        onDeny={onDeny}
+      />
+    )
+    expect(screen.getByTestId('approval-deny-btn').hasAttribute('disabled')).toBe(true)
+
+    if (resumed) {
+      rerender(
+        <ProgressStepper
+          progress={makeProgress({ status: 'active' })}
+          onApprove={onApprove}
+          onDeny={onDeny}
+        />
+      )
+    }
+    rerender(
+      <ProgressStepper
+        progress={suspended('req-2', 'HTTP')}
+        onApprove={onApprove}
+        onDeny={onDeny}
+      />
+    )
+
+    expect(screen.getByText('HTTP requires approval')).toBeDefined()
+    const approveBtn = screen.getByTestId('approval-approve-btn')
+    const denyBtn = screen.getByTestId('approval-deny-btn')
+    expect(approveBtn.hasAttribute('disabled')).toBe(false)
+    expect(approveBtn.textContent).toBe('Approve')
+    expect(denyBtn.hasAttribute('disabled')).toBe(false)
+    fireEvent.click(denyBtn)
+    expect(onDeny).toHaveBeenCalledOnce()
+  })
+
+  describe('decision latch is bound to the current request', () => {
+    function suspendedOn(requestId: string, displayName: string) {
+      return makeProgress({ status: 'suspended', suspendedInfo: { requestId, displayName } })
+    }
+
+    function controls() {
+      return ['approval-approve-btn', 'approval-always-approve-btn', 'approval-deny-btn'].map(id =>
+        screen.getByTestId(id)
+      )
+    }
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(r => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+
+    it('enables every control for a second request on the same mounted card', async () => {
+      const first = deferred<string>()
+      const onApprove = vi.fn().mockReturnValueOnce(first.promise)
+      const { rerender } = render(
+        <ProgressStepper
+          progress={suspendedOn('req-A', 'Tool A')}
+          onApprove={onApprove}
+          onAlwaysApprove={vi.fn()}
+          onDeny={vi.fn()}
+        />
+      )
+
+      fireEvent.click(screen.getByTestId('approval-approve-btn'))
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(true)
+
+      rerender(
+        <ProgressStepper
+          progress={suspendedOn('req-B', 'Tool B')}
+          onApprove={onApprove}
+          onAlwaysApprove={vi.fn()}
+          onDeny={vi.fn()}
+        />
+      )
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(false)
+      expect(screen.getByTestId('approval-approve-btn').textContent).toBe('Approve')
+
+      // A late settlement for request A must not touch request B's controls.
+      await act(async () => {
+        first.resolve('failed')
+        await first.promise
+      })
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(false)
+
+      fireEvent.click(screen.getByTestId('approval-deny-btn'))
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(true)
+    })
+
+    it('re-enables the same request for a retry when its decision failed', async () => {
+      const onApprove = vi.fn().mockResolvedValueOnce('failed')
+      render(<ProgressStepper progress={suspendedOn('req-A', 'Tool A')} onApprove={onApprove} />)
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('approval-approve-btn'))
+      })
+      const btn = screen.getByTestId('approval-approve-btn')
+      expect(btn.hasAttribute('disabled')).toBe(false)
+      expect(btn.textContent).toBe('Approve')
+    })
+
+    it('keeps the request locked once its decision was accepted', async () => {
+      const onApprove = vi.fn().mockResolvedValueOnce('ok')
+      render(<ProgressStepper progress={suspendedOn('req-A', 'Tool A')} onApprove={onApprove} />)
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('approval-approve-btn'))
+      })
+      const btn = screen.getByTestId('approval-approve-btn')
+      expect(btn.hasAttribute('disabled')).toBe(true)
+      expect(btn.textContent).toBe('Approving...')
+    })
+
+    it('keeps the request locked when the decision took effect but was not saved', async () => {
+      const onDeny = vi.fn().mockResolvedValueOnce('decided_not_saved')
+      render(
+        <ProgressStepper
+          progress={suspendedOn('req-A', 'Tool A')}
+          onApprove={vi.fn()}
+          onDeny={onDeny}
+        />
+      )
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('approval-deny-btn'))
+      })
+      expect(screen.getByTestId('approval-deny-btn').hasAttribute('disabled')).toBe(true)
+      expect(screen.getByTestId('approval-approve-btn').hasAttribute('disabled')).toBe(true)
+    })
+
+    it('re-enables the same request for a retry when its decision handler rejected', async () => {
+      const onApprove = vi.fn().mockRejectedValueOnce(new Error('ipc down'))
+      render(<ProgressStepper progress={suspendedOn('req-A', 'Tool A')} onApprove={onApprove} />)
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('approval-approve-btn'))
+      })
+      const btn = screen.getByTestId('approval-approve-btn')
+      expect(btn.hasAttribute('disabled')).toBe(false)
+      expect(btn.textContent).toBe('Approve')
+    })
+
+    it('labels only the clicked control as pending', () => {
+      render(
+        <ProgressStepper
+          progress={suspendedOn('req-A', 'Tool A')}
+          onApprove={vi.fn()}
+          onAlwaysApprove={vi.fn()}
+          onDeny={vi.fn()}
+        />
+      )
+
+      fireEvent.click(screen.getByTestId('approval-deny-btn'))
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(true)
+      expect(screen.getByTestId('approval-deny-btn').textContent).toBe('Denying...')
+      expect(screen.getByTestId('approval-approve-btn').textContent).toBe('Approve')
+      expect(screen.getByTestId('approval-always-approve-btn').textContent).toBe('Always approve')
+    })
+
+    it('labels only Always approve as pending when it was clicked', () => {
+      render(
+        <ProgressStepper
+          progress={suspendedOn('req-A', 'Tool A')}
+          onApprove={vi.fn()}
+          onAlwaysApprove={vi.fn()}
+          onDeny={vi.fn()}
+        />
+      )
+
+      fireEvent.click(screen.getByTestId('approval-always-approve-btn'))
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(true)
+      expect(screen.getByTestId('approval-always-approve-btn').textContent).toBe('Approving...')
+      expect(screen.getByTestId('approval-approve-btn').textContent).toBe('Approve')
+      expect(screen.getByTestId('approval-deny-btn').textContent).toBe('Deny')
+    })
+
+    it("a late failure for request A does not release request B's pending decision", async () => {
+      const first = deferred<string>()
+      const second = deferred<string>()
+      const onApprove = vi.fn().mockReturnValueOnce(first.promise)
+      const onDeny = vi.fn().mockReturnValueOnce(second.promise)
+      const { rerender } = render(
+        <ProgressStepper
+          progress={suspendedOn('req-A', 'Tool A')}
+          onApprove={onApprove}
+          onAlwaysApprove={vi.fn()}
+          onDeny={onDeny}
+        />
+      )
+
+      fireEvent.click(screen.getByTestId('approval-approve-btn'))
+      rerender(
+        <ProgressStepper
+          progress={suspendedOn('req-B', 'Tool B')}
+          onApprove={onApprove}
+          onAlwaysApprove={vi.fn()}
+          onDeny={onDeny}
+        />
+      )
+      fireEvent.click(screen.getByTestId('approval-deny-btn'))
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(true)
+
+      await act(async () => {
+        first.resolve('failed')
+        await first.promise
+      })
+      for (const btn of controls()) expect(btn.hasAttribute('disabled')).toBe(true)
+      expect(screen.getByTestId('approval-deny-btn').textContent).toBe('Denying...')
+    })
+  })
+
+  describe('Always approve availability and scope', () => {
+    it('hides Always approve when the suspension disallows it', () => {
+      render(
+        <ProgressStepper
+          progress={makeProgress({
+            status: 'suspended',
+            suspendedInfo: {
+              requestId: 'req-1',
+              displayName: 'Shell',
+              alwaysApproveAllowed: false,
+            },
+          })}
+          onApprove={vi.fn()}
+          onAlwaysApprove={vi.fn()}
+          onDeny={vi.fn()}
+        />
+      )
+
+      expect(screen.queryByTestId('approval-always-approve-btn')).toBeNull()
+      expect(screen.getByTestId('approval-approve-btn')).not.toBeNull()
+      expect(screen.getByTestId('approval-deny-btn')).not.toBeNull()
+    })
+
+    it('shows Always approve when the suspension omits the flag', () => {
+      render(
+        <ProgressStepper
+          progress={makeProgress({
+            status: 'suspended',
+            suspendedInfo: { requestId: 'req-1', displayName: 'Shell' },
+          })}
+          onApprove={vi.fn()}
+          onAlwaysApprove={vi.fn()}
+          onDeny={vi.fn()}
+        />
+      )
+
+      expect(screen.getByTestId('approval-always-approve-btn')).not.toBeNull()
+    })
+
+    it('describes what Always approve allows', () => {
+      render(
+        <ProgressStepper
+          progress={makeProgress({
+            status: 'suspended',
+            suspendedInfo: { requestId: 'req-1', displayName: 'Shell' },
+          })}
+          onAlwaysApprove={vi.fn()}
+        />
+      )
+
+      const btn = screen.getByTestId('approval-always-approve-btn')
+      const scope =
+        'Allow later Shell calls in this conversation. Asks again if the Host restarts or reloads the chat.'
+      expect(btn.getAttribute('title')).toBe(scope)
+      const describedBy = btn.getAttribute('aria-describedby')
+      expect(describedBy).toBeTruthy()
+      expect(document.getElementById(describedBy!)?.textContent).toBe(scope)
+    })
+  })
+
   it('renders step list when suspended with existing steps after expanding details', () => {
     const steps = [makeStep({ toolCallId: 'tc-1', state: 'completed', displayName: 'MongoDB' })]
     render(
@@ -407,6 +848,99 @@ describe('ProgressStepper — suspended status (approval flow)', () => {
     expect(screen.getByTestId('approval-approve-btn')).toBeDefined()
     expandDetails()
     expect(screen.getByText('MongoDB')).toBeDefined()
+  })
+})
+
+describe('ProgressStepper — connect_required suspension (U5, T5 invariant c)', () => {
+  const connectProgress = () =>
+    makeProgress({
+      status: 'suspended',
+      suspendedInfo: {
+        requestId: 'req-1',
+        displayName: 'monday tool',
+        reason: 'connect_required',
+        mcpServerName: 'monday',
+      },
+    })
+
+  it('renders a "Connect <server>" prompt, NOT the generic approval prompt', () => {
+    render(<ProgressStepper progress={connectProgress()} onConnect={vi.fn()} />)
+    expect(screen.getByText('Connect monday to continue')).toBeDefined()
+    // The generic approval label / buttons must NOT appear for a connect suspension.
+    expect(screen.queryByText(/requires approval/)).toBeNull()
+    expect(screen.queryByTestId('approval-approve-btn')).toBeNull()
+    expect(screen.queryByTestId('approval-deny-btn')).toBeNull()
+  })
+
+  it('renders a Connect button that fires onConnect and shows "Connecting..." on click', () => {
+    const onConnect = vi.fn()
+    render(<ProgressStepper progress={connectProgress()} onConnect={onConnect} />)
+    const btn = screen.getByTestId('connect-mcp-btn')
+    expect(btn.textContent).toBe('Connect monday')
+    fireEvent.click(btn)
+    expect(onConnect).toHaveBeenCalledOnce()
+    expect(btn.textContent).toBe('Connecting...')
+  })
+
+  it('does NOT render Approve/Deny even when those callbacks are supplied (connect wins)', () => {
+    render(
+      <ProgressStepper
+        progress={connectProgress()}
+        onApprove={vi.fn()}
+        onDeny={vi.fn()}
+        onConnect={vi.fn()}
+      />
+    )
+    expect(screen.getByTestId('connect-mcp-btn')).toBeDefined()
+    expect(screen.queryByTestId('approval-approve-btn')).toBeNull()
+    expect(screen.queryByTestId('approval-deny-btn')).toBeNull()
+  })
+
+  it('a generic approval suspension still renders Approve/Deny (connect branch is scoped)', () => {
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          status: 'suspended',
+          suspendedInfo: { requestId: 'req-1', displayName: 'Tool X' },
+        })}
+        onApprove={vi.fn()}
+        onDeny={vi.fn()}
+        onConnect={vi.fn()}
+      />
+    )
+    expect(screen.getByTestId('approval-approve-btn')).toBeDefined()
+    expect(screen.queryByTestId('connect-mcp-btn')).toBeNull()
+  })
+
+  it('connect_required WITHOUT an actionable onConnect never renders Approve/Deny (R3-L2)', () => {
+    // Defensive: if mcpServerName were ever empty the caller leaves onConnect
+    // undefined. This must NOT fall back to Approve/Deny — approving would resume
+    // with no grant → another 401 → a re-suspension loop. It renders an
+    // explanatory suspended state instead; Cancel remains available.
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          status: 'suspended',
+          suspendedInfo: {
+            requestId: 'req-1',
+            displayName: 'monday tool',
+            reason: 'connect_required',
+            mcpServerName: '',
+          },
+        })}
+        onApprove={vi.fn()}
+        onDeny={vi.fn()}
+        onCancel={vi.fn()}
+        // onConnect intentionally omitted
+      />
+    )
+    // Nothing to connect to, and — the fix — no Approve/Deny loop trap either.
+    expect(screen.queryByTestId('connect-mcp-btn')).toBeNull()
+    expect(screen.queryByTestId('approval-approve-btn')).toBeNull()
+    expect(screen.queryByTestId('approval-deny-btn')).toBeNull()
+    // An explanatory suspended state, with Cancel still available.
+    expect(screen.getByText(/must be reconnected to continue/)).toBeDefined()
+    expect(screen.getByTestId('progress-cancel-btn')).toBeDefined()
   })
 })
 

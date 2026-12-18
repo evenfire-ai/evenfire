@@ -69,8 +69,17 @@ require_command() {
 }
 
 start_wrc_port_forward() {
-  WRC_PF_LOG="$(mktemp "${TMPDIR:-/tmp}/wrc-port-forward.XXXXXX.log")"
-  kctl -n "$CONTROL_NS" port-forward svc/workflow-recipes :8082 >"$WRC_PF_LOG" 2>&1 &
+  WRC_PF_LOG="$(mktemp "${TMPDIR:-/tmp}/wrc-port-forward.XXXXXX")"
+  # Start kubectl itself, not the kctl function: a backgrounded function runs in
+  # a subshell, so $! would be that subshell and stop_wrc_port_forward would leave
+  # kubectl running as an orphan with no ownership record.
+  if [ -n "$E2E_KUBECONTEXT" ]; then
+    "$KUBECTL_BIN" --context "$E2E_KUBECONTEXT" -n "$CONTROL_NS" \
+      port-forward svc/workflow-recipes :8082 >"$WRC_PF_LOG" 2>&1 &
+  else
+    "$KUBECTL_BIN" -n "$CONTROL_NS" \
+      port-forward svc/workflow-recipes :8082 >"$WRC_PF_LOG" 2>&1 &
+  fi
   WRC_PF_PID=$!
 
   for _ in $(seq 1 80); do
@@ -271,6 +280,8 @@ spec:
   agent:
     provider: zai
     model: glm-4.7
+  triggers:
+    onDemand: {}
   steps:
     - id: tool-step
       instruction: "Synthetic status-contract step for toolsCalled args validation."
@@ -281,7 +292,7 @@ ok "synthetic WorkflowRecipe applied"
 start_wrc_port_forward
 token="$(sign_wrc_status_token)"
 
-running_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-running-response.XXXXXX.json")"
+running_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-running-response.XXXXXX")"
 running_http_status="$(curl -sS -o "$running_response_file" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${WRC_PORT}/api/v1/workflow/${WRC_RECIPE_NAME}/status" \
   -H "Authorization: Bearer ${token}" \
@@ -296,7 +307,7 @@ else
 fi
 rm -f "$running_response_file"
 
-if running_status_json="$(wait_for_running_workflowrecipe_status)"; then
+if wait_for_running_workflowrecipe_status >/dev/null; then
   ok "WorkflowRecipe becomes active when workflow execution is running"
 else
   fail "WorkflowRecipe did not become active on running workflow execution"
@@ -304,7 +315,7 @@ else
   exit 1
 fi
 
-step_running_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-step-running-response.XXXXXX.json")"
+step_running_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-step-running-response.XXXXXX")"
 step_running_payload='{"stepId":"tool-step","phase":"running","executor":"agentic"}'
 step_running_http_status="$(curl -sS -o "$step_running_response_file" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${WRC_PORT}/api/v1/workflow/${WRC_RECIPE_NAME}/status" \
@@ -320,7 +331,7 @@ else
 fi
 rm -f "$step_running_response_file"
 
-premature_completed_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-premature-completed-response.XXXXXX.json")"
+premature_completed_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-premature-completed-response.XXXXXX")"
 premature_completed_http_status="$(curl -sS -o "$premature_completed_response_file" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${WRC_PORT}/api/v1/workflow/${WRC_RECIPE_NAME}/status" \
   -H "Authorization: Bearer ${token}" \
@@ -389,7 +400,7 @@ console.log(JSON.stringify({
 }))
 NODE
 )"
-response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-status-response.XXXXXX.json")"
+response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-status-response.XXXXXX")"
 http_status="$(curl -sS -o "$response_file" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${WRC_PORT}/api/v1/workflow/${WRC_RECIPE_NAME}/status" \
   -H "Authorization: Bearer ${token}" \
@@ -412,7 +423,7 @@ else
   exit 1
 fi
 
-pending_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-pending-response.XXXXXX.json")"
+pending_response_file="$(mktemp "${TMPDIR:-/tmp}/wrc-pending-response.XXXXXX")"
 pending_http_status="$(curl -sS -o "$pending_response_file" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${WRC_PORT}/api/v1/workflow/${WRC_RECIPE_NAME}/status" \
   -H "Authorization: Bearer ${token}" \
@@ -427,7 +438,7 @@ else
 fi
 rm -f "$pending_response_file"
 
-if pending_status_json="$(wait_for_pending_preserves_non_terminal_recipe_status)"; then
+if wait_for_pending_preserves_non_terminal_recipe_status >/dev/null; then
   ok "WorkflowRecipe stays non-terminal when workflow execution is pending"
 else
   fail "WorkflowRecipe did not stay non-terminal on pending workflow execution"
@@ -445,7 +456,6 @@ metadata:
   labels:
     e2e.clerum.io/suite: wrc-hcc-contracts
 spec:
-  contextRef: ${CONTEXT_NAME}
   image: clerum/nginx-egress-proxy:0.1.0
   transport:
     type: streamableHttp
@@ -478,10 +488,27 @@ else
   exit 1
 fi
 
-if printf '%s\n' "$nginx_conf" | grep -Fq 'proxy_pass https://mcp.api.coingecko.com/mcp;'; then
+if printf '%s\n' "$nginx_conf" | grep -Fq 'server mcp.api.coingecko.com:443 resolve;'; then
+  ok "remote proxy re-resolves the upstream host at runtime (TTL-driven)"
+else
+  fail "remote proxy is missing upstream host re-resolution"
+  printf '%s\n' "$nginx_conf"
+  exit 1
+fi
+
+if printf '%s\n' "$nginx_conf" | grep -Fq 'proxy_pass https://remote_upstream/mcp;'; then
   ok "remote proxy keeps upstream CoinGecko /mcp baseUrl"
 else
   fail "remote proxy is missing upstream CoinGecko /mcp proxy_pass"
+  printf '%s\n' "$nginx_conf"
+  exit 1
+fi
+
+# shellcheck disable=SC2016  # NGINX_LOCAL_RESOLVERS is an unbraced envsubst name.
+if printf '%s\n' "$nginx_conf" | grep -Fq 'resolver $NGINX_LOCAL_RESOLVERS ipv6=off;'; then
+  ok "remote proxy uses the platform resolver literal"
+else
+  fail "remote proxy is missing the platform resolver literal"
   printf '%s\n' "$nginx_conf"
   exit 1
 fi

@@ -21,7 +21,9 @@ import { v4 as uuidv4 } from 'uuid'
 import type { CronJob } from '../agent/types'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import type { TransitionEvent } from '../lifecycle/types'
+import { logger } from '../logger'
 import { IncomingMessage } from '../server'
+import { isExternalChannelType } from '../workflow/channelIdentity'
 import {
   AdmissionOutcome,
   QueueEvent,
@@ -57,7 +59,8 @@ export class MessageQueue extends EventEmitter {
 
   /**
    * Delivery-identity index for cross-delivery duplicate suppression:
-   * deliveryKey (channelType:channelId:sender:messageId) → admitted task id.
+   * deliveryKey (see deliveryKeyOf: the receiving channel when the message
+   * names one, then channelType:channelId:sender:messageId) → admitted task id.
    * Entries live exactly as long as the lifecycle record: purged eagerly on
    * 'record:evicted' and lazily when admit() hits a stale mapping.
    */
@@ -120,6 +123,9 @@ export class MessageQueue extends EventEmitter {
       ],
       createdAt: new Date(),
       responseCallback,
+      ...(message.admittedLinkedUserId
+        ? { admittedLinkedUserId: message.admittedLinkedUserId }
+        : {}),
     }
     this.taskInstanceIndex.set(task.id, task)
     return task
@@ -144,6 +150,9 @@ export class MessageQueue extends EventEmitter {
             timestamp: new Date().toISOString(),
             messageId: `cron-${cronJobId}-${Date.now()}`,
             hostRef: '',
+            // The origin's provider target alone (no `providerIdentity`, so the
+            // identity gates stay off): `resolveCronTaskSessionKey` reads it.
+            ...(origin.providerTarget ? { providerTarget: origin.providerTarget } : {}),
           }
         : undefined,
       priority,
@@ -201,13 +210,49 @@ export class MessageQueue extends EventEmitter {
    * Delivery identity for cross-delivery duplicate suppression. Only tasks
    * carrying a non-empty client-supplied messageId participate — tasks
    * without a sourceMessage (internal) or with an empty messageId never dedupe.
+   *
+   * Two CommunicationChannels on one Host can receive the same provider
+   * message (two bots in one Slack channel, Teams chat or Telegram group), so
+   * the key names the receiving channel (`<namespace>/<name>` of
+   * `providerIdentity.providerTarget`) when both parts are non-empty strings,
+   * for every medium: one channel's delivery never joins another channel's
+   * run. Without them (Control UI, cron, a message without a target) the key
+   * is the base key. The top-level `providerTarget` a cron task carries is
+   * not read.
    */
-  private static deliveryKeyOf(task: Task): string | null {
-    const msg = task.sourceMessage
+  static deliveryKeyOf(msg: IncomingMessage | undefined): string | null {
     if (!msg) return null
     const messageId = msg.messageId?.trim()
     if (!messageId) return null
-    return `${msg.channelType}:${msg.channelId}:${msg.sender}:${messageId}`
+    const base =
+      isExternalChannelType(msg.channelType) && msg.admittedLinkedUserId?.trim()
+        ? `${msg.channelType}:${msg.channelId}:${msg.sender}:${msg.admittedLinkedUserId.trim()}:${messageId}`
+        : `${msg.channelType}:${msg.channelId}:${msg.sender}:${messageId}`
+    const receivingChannel = MessageQueue.receivingChannelOf(msg)
+    return receivingChannel ? `${receivingChannel}|${base}` : base
+  }
+
+  /**
+   * `<namespace>/<name>` of the channel that received the message, or null
+   * when either part is missing or not a non-empty string. The message body is
+   * not schema-validated, so both parts are checked at runtime.
+   */
+  private static receivingChannelOf(msg: IncomingMessage): string | null {
+    const target: unknown = msg.providerIdentity?.providerTarget
+    if (!target || typeof target !== 'object') return null
+    const { communicationChannelNamespace: namespace, communicationChannelName: name } =
+      target as Record<string, unknown>
+    if (typeof namespace !== 'string' || typeof name !== 'string') return null
+    if (namespace.trim().length === 0 || name.trim().length === 0) return null
+    return `${namespace.trim()}/${name.trim()}`
+  }
+
+  /** Read-only replay check before model-selection side effects. */
+  hasAdmittedDelivery(message: IncomingMessage): boolean {
+    const key = MessageQueue.deliveryKeyOf(message)
+    if (!key || !this.lifecycle) return false
+    const id = this.deliveryIndex.get(key)
+    return id !== undefined && this.lifecycle.getStatus(id) !== null
   }
 
   /**
@@ -215,8 +260,8 @@ export class MessageQueue extends EventEmitter {
    *
    * Rejects duplicates BEFORE any registration or queueing:
    *   1. duplicate_task_id — the id already has a lifecycle record.
-   *   2. duplicate_delivery — the same delivery identity
-   *      (channelType:channelId:sender:messageId) was already admitted under a
+   *   2. duplicate_delivery — the same delivery identity (deliveryKeyOf:
+   *      receiving channel, channelType:channelId:sender:messageId) was already admitted under a
    *      different task id whose lifecycle record is still live.
    * Then applies the legacy queue-full bound, and finally admits: mirrors
    * task.status, pushes to the ordering queue, registers the lifecycle record
@@ -227,24 +272,33 @@ export class MessageQueue extends EventEmitter {
    * prior state — duplicates are never silently swallowed and never re-run.
    */
   admit(task: Task): AdmissionOutcome {
-    const deliveryKey = MessageQueue.deliveryKeyOf(task)
+    const deliveryKey = MessageQueue.deliveryKeyOf(task.sourceMessage)
 
     if (this.lifecycle) {
-      const priorStatus = this.lifecycle.getStatus(task.id)
-      if (priorStatus !== null) {
-        console.warn(
-          `[Queue] duplicate delivery suppressed — task ${task.id} is already registered (status=${priorStatus}); admission rejected, no new execution`
+      // Each prior record is read once and handed to the caller, which answers
+      // the duplicate from it without a second lifecycle read.
+      const prior = this.lifecycle.get(task.id)
+      if (prior !== null) {
+        logger.warn(
+          { taskId: task.id, priorStatus: prior.status },
+          'duplicate delivery suppressed: task already registered'
         )
-        return { admitted: false, reason: 'duplicate_task_id', priorTaskId: task.id, priorStatus }
+        return {
+          admitted: false,
+          reason: 'duplicate_task_id',
+          priorTaskId: task.id,
+          prior,
+        }
       }
 
       if (deliveryKey) {
         const priorTaskId = this.deliveryIndex.get(deliveryKey)
         if (priorTaskId && priorTaskId !== task.id) {
-          const priorDeliveryStatus = this.lifecycle.getStatus(priorTaskId)
-          if (priorDeliveryStatus !== null) {
-            console.warn(
-              `[Queue] duplicate delivery suppressed — ${deliveryKey} already admitted as task ${priorTaskId} (status=${priorDeliveryStatus}); rejected duplicate task ${task.id}, no new execution`
+          const priorDelivery = this.lifecycle.get(priorTaskId)
+          if (priorDelivery !== null) {
+            logger.warn(
+              { taskId: task.id, priorTaskId, priorStatus: priorDelivery.status },
+              'duplicate delivery suppressed: delivery already admitted'
             )
             // The duplicate Task object will never run — drop its instance-index
             // entry (it has no lifecycle record, so eviction would never reap it).
@@ -253,7 +307,7 @@ export class MessageQueue extends EventEmitter {
               admitted: false,
               reason: 'duplicate_delivery',
               priorTaskId,
-              priorStatus: priorDeliveryStatus,
+              prior: priorDelivery,
             }
           }
           // The prior record was TTL-evicted — the mapping is stale. Purge it
@@ -265,7 +319,7 @@ export class MessageQueue extends EventEmitter {
     }
 
     if (this.pendingQueue.length >= this.maxQueueSize) {
-      console.warn(`[Queue] Task ${task.id} rejected: queue full (${this.maxQueueSize})`)
+      logger.warn({ taskId: task.id, maxQueueSize: this.maxQueueSize }, 'Task rejected: queue full')
       this.emitEvent('queue:full', task)
       // C1: queue_full is NOT a no-op — the caller (messageHandler) still
       // registers this task's lifecycle record and dispatches it via
@@ -300,9 +354,7 @@ export class MessageQueue extends EventEmitter {
       this.deliveryKeyByTaskId.set(task.id, deliveryKey)
     }
 
-    console.log(
-      `[Queue] Task ${task.id} added (source: ${task.source}, priority: ${task.priority})`
-    )
+    logger.info({ taskId: task.id, source: task.source, priority: task.priority }, 'Task admitted')
     // task:added is forwarded from lifecycle transition (null→pending) via handleLifecycleTransition.
     // Emit it directly here too for callers that set up lifecycle AFTER enqueue (e.g. tests).
     if (!this.lifecycle) {
@@ -333,7 +385,7 @@ export class MessageQueue extends EventEmitter {
     task.startedAt = new Date()
     this.lifecycle?.transition(task.id, 'processing', 'dispatched')
 
-    console.log(`[Queue] Task ${task.id} dequeued for processing`)
+    logger.info({ taskId: task.id }, 'Task dequeued for processing')
     // task:started is forwarded from lifecycle transition via handleLifecycleTransition.
     if (!this.lifecycle) {
       this.emitEvent('task:started', task)
@@ -358,7 +410,7 @@ export class MessageQueue extends EventEmitter {
       response: task.result?.response,
     })
 
-    console.log(`[Queue] Task ${task.id} completed`)
+    logger.info({ taskId: task.id }, 'Task completed')
     // task:completed forwarded via handleLifecycleTransition.
     if (!this.lifecycle) {
       this.emitEvent('task:completed', task)
@@ -380,7 +432,7 @@ export class MessageQueue extends EventEmitter {
     task.completedAt = new Date()
     this.lifecycle?.transition(task.id, 'failed', `error:${error.code}`, { error })
 
-    console.log(`[Queue] Task ${task.id} failed: ${error.code}`)
+    logger.info({ taskId: task.id, code: error.code }, 'Task failed')
     // task:failed forwarded via handleLifecycleTransition.
     if (!this.lifecycle) {
       this.emitEvent('task:failed', task)
@@ -408,6 +460,25 @@ export class MessageQueue extends EventEmitter {
    */
   getTask(taskId: string): Task | null {
     return this.taskInstanceIndex.get(taskId) ?? null
+  }
+
+  /**
+   * Immediately purge a task from `pendingQueue`, `taskInstanceIndex`,
+   * `deliveryIndex`, and `deliveryKeyByTaskId` (`X11`, `R82`, `R88`).
+   */
+  purgeTask(taskId: string): void {
+    const idx = this.pendingQueue.findIndex(t => t.id === taskId)
+    if (idx >= 0) {
+      this.pendingQueue.splice(idx, 1)
+    }
+    this.taskInstanceIndex.delete(taskId)
+    const deliveryKey = this.deliveryKeyByTaskId.get(taskId)
+    if (deliveryKey !== undefined) {
+      this.deliveryKeyByTaskId.delete(taskId)
+      if (this.deliveryIndex.get(deliveryKey) === taskId) {
+        this.deliveryIndex.delete(deliveryKey)
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------

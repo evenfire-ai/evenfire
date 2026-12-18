@@ -3,8 +3,9 @@
  * Regression tests for opening a chat session while coming from ANOTHER route
  * (the Apps embed, the agent workspace, settings…).
  *
- * The agent-selection effect in `useAgentChatController` depends on `navItem`
- * (deps `[currentTeamId, navItem, selectedAgent]`), so a route change re-runs it.
+ * The agent-selection effect in `useAgentChatController` depends on whether the
+ * route is chat (deps `[currentTeamId, isChatRoute, selectedAgent]`), so a route
+ * change that enters or leaves chat re-runs it.
  * When it re-runs with no pending selection it takes its reset branch
  * (`activeChatId -> null`, messages cleared, spinner off) — which `AgentWorkspace`
  * renders as the "New chat with <agent>" empty state — and then auto-selects
@@ -14,9 +15,9 @@
  * `switchToChat` fast path while already on the chat route; from any other route
  * it must go through the pending-selection path, which survives the re-run. The
  * two affected entry points are the sidebar session list
- * (`SidebarNav` -> `onSelectChatAgent`) and "back to conversation"
- * (`App.handleSandboxUiBackToConversation`); both funnel through the same
- * selector, so these tests pin the mechanism both rely on.
+ * (`SidebarNav` -> `onSelectChatAgent`) and the deep-link team restore that
+ * re-selects the originating chat (`App.restoreSandboxUiDeepLinkTeam`); both
+ * funnel through the same selector, so these tests pin the mechanism both rely on.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
@@ -27,6 +28,7 @@ import {
   extendMockClerumForAppController,
   renderAppController,
 } from './__fixtures__/appControllerHarness'
+import { catalogRows } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -41,6 +43,13 @@ beforeEach(() => {
     () => `uuid-${++uuidCounter}` as `${string}-${string}-${string}-${string}-${string}`
   )
   clerum = installMockClerum()
+  // The chats of the index are server sessions: the catalog lists them too.
+  clerum.catalogServer.setRows(
+    catalogRows([
+      { agent: 'agent-x', chatId: 'c-newest', lastActivityAt: '2026-05-03T00:00:00Z' },
+      { agent: 'agent-x', chatId: 'c-old', lastActivityAt: '2026-05-01T00:00:00Z' },
+    ])
+  )
 })
 
 afterEach(() => {
@@ -177,12 +186,16 @@ describe('selecting a chat session across a route change', () => {
 
     await waitFor(() => expect(result.current.chatMessagesLoading).toBe(false))
     expect(result.current.activeChatId).toBe('c-old')
-    expect(clerum.rpc.loadSessionMessages).toHaveBeenCalledWith(
-      'agent-x',
-      'agent-x',
-      'c-old',
-      undefined,
-      { limit: 40 }
+    // Cached messages can hide the spinner before background reconciliation
+    // reaches the RPC. Wait for that observable call independently.
+    await waitFor(() =>
+      expect(clerum.rpc.loadSessionMessages).toHaveBeenCalledWith(
+        'agent-x',
+        'agent-x',
+        'c-old',
+        undefined,
+        { limit: 40 }
+      )
     )
   })
 
@@ -229,7 +242,7 @@ describe('selecting a chat session across a route change', () => {
   it('characterization: an imperative switch alone does NOT survive a route change', async () => {
     // Why the selector must not use `switchToChat` when arriving from another
     // route. This pins the effect behaviour the fix routes around — if the effect
-    // ever stops resetting on a bare route change, revisit the guard in
+    // ever stops resetting when the route enters chat, revisit the guard in
     // `useAppController.handleSelectChatAgent` (the fast path could widen again).
     clerum.chat.getIndex.mockResolvedValue(indexWith(TWO_CHATS))
     const { result, rerender } = renderController({ navItem: 'chat' })

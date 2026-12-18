@@ -1,9 +1,18 @@
-import { Router } from 'express'
+import { type Request, type Response, Router } from 'express'
+import type { ControlApiQuery } from '../controlApiClient.js'
+import { ControlApiError } from '../controlApiClient.js'
+import {
+  isControlApiRateLimited,
+  relayControlApiQuotaHeaders,
+  sendControlApiRateLimited,
+} from '../http/controlApiRetry.js'
+import { sendPasswordAuthorityError } from '../http/passwordAdmissionError.js'
 import {
   type AuthedRequest,
   extractAuthToken,
   requireAuth,
   requireSelf,
+  requireSessionAuth,
 } from '../middleware/auth.js'
 import { createRateLimiter } from '../middleware/rateLimit.js'
 import {
@@ -11,11 +20,15 @@ import {
   getMyAgents,
   getMyContexts,
   getMyTeamDirectory,
+  hideMySessions,
+  listMySessions,
   listTeams,
   switchTeam,
   updatePassword,
   updateProfile,
 } from '../services/meService.js'
+import { setProfileSessionCookie } from '../sessionCookie.js'
+import { PASSWORD_CREDENTIAL_CHANGED_PUBLIC_RESPONSE } from './mePasswordErrors.js'
 
 const teamDirectoryRateLimit = createRateLimiter({
   windowMs: 60_000,
@@ -25,6 +38,44 @@ const teamDirectoryRateLimit = createRateLimiter({
     return userId ? `team-directory:${userId}` : 'team-directory:unknown'
   },
 })
+
+const SESSION_LIST_QUERY_KEYS = ['agent', 'limit', 'cursor'] as const
+
+// control-api limits the catalog twice: its edge limiter answers 429 with a
+// text body (relayed as is it would become a 502 non-JSON error) and the
+// per-user hide limiter with a JSON body of its own. The desktop backs off
+// only on a 429 with Retry-After, so both reach it in the edge's one shape.
+const SESSION_CATALOG_WINDOW_SECONDS = 60
+
+/**
+ * The catalog query relayed to control-api, which validates it. A repeated
+ * parameter is relayed with every value so control-api rejects it; a bracketed
+ * one has no wire form and is rejected here. Other parameters are not relayed.
+ * A present but empty value is relayed as a one-element list: the client drops
+ * empty strings, and control-api must see it to answer its 400.
+ */
+function sessionListQuery(req: Request): ControlApiQuery | { invalid: string } {
+  const query: ControlApiQuery = {}
+  for (const key of SESSION_LIST_QUERY_KEYS) {
+    const value = req.query[key]
+    if (value === undefined) continue
+    if (typeof value === 'string') query[key] = value === '' ? [value] : value
+    else if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
+      query[key] = value as string[]
+    } else return { invalid: key }
+  }
+  return query
+}
+
+function relaySessionCatalogRateLimit(error: unknown, res: Response): boolean {
+  if (!(error instanceof ControlApiError)) return false
+  if (error.status !== 429 && !isControlApiRateLimited(error)) return false
+  // The quota control-api reported reaches the client as the global relay
+  // would send it; sendControlApiRateLimited then reports nothing left.
+  relayControlApiQuotaHeaders(error, res)
+  sendControlApiRateLimited(error, res, SESSION_CATALOG_WINDOW_SECONDS)
+  return true
+}
 
 export function createMeRouter(): Router {
   const router = Router()
@@ -69,13 +120,18 @@ export function createMeRouter(): Router {
         res.status(403).json({ error: 'You are not a member of this team' })
         return
       }
-      res.status(200).json(result)
+      const browserRequest = Boolean(req.header('origin') || req.header('sec-fetch-site'))
+      if (browserRequest) setProfileSessionCookie(req, res, result.token)
+      res.status(200).json(browserRequest ? { team: result.team } : result)
     } catch (error) {
       next(error)
     }
   })
 
-  router.get('/me', requireAuth, async (req: AuthedRequest, res, next) => {
+  // The session probe: an ended session leaves this route as a 401 with the
+  // `invalid_session` envelope, from this edge's token check or forwarded from
+  // control-api. Clients decide by the status, not by the envelope.
+  router.get('/me', requireSessionAuth, async (req: AuthedRequest, res, next) => {
     try {
       const auth = req.auth!
       const sessionToken = extractAuthToken(req)
@@ -106,6 +162,33 @@ export function createMeRouter(): Router {
       const sessionToken = extractAuthToken(req)
       res.status(200).json(await getMyAgents(auth.userId, sessionToken))
     } catch (error) {
+      next(error)
+    }
+  })
+
+  router.get('/me/sessions', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const query = sessionListQuery(req)
+      if ('invalid' in query) {
+        res.status(400).json({ error: 'invalid_query', field: query.invalid })
+        return
+      }
+      const auth = req.auth!
+      res.status(200).json(await listMySessions(auth.userId, query, extractAuthToken(req)))
+    } catch (error) {
+      if (relaySessionCatalogRateLimit(error, res)) return
+      next(error)
+    }
+  })
+
+  router.post('/me/sessions/hidden', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const auth = req.auth!
+      res
+        .status(200)
+        .json(await hideMySessions(auth.userId, req.body?.items, extractAuthToken(req)))
+    } catch (error) {
+      if (relaySessionCatalogRateLimit(error, res)) return
       next(error)
     }
   })
@@ -148,6 +231,13 @@ export function createMeRouter(): Router {
         return
       }
       if (message.includes('(409)')) {
+        const upstreamError = error instanceof ControlApiError ? error.code : null
+        if (upstreamError === 'credential_changed') {
+          res
+            .status(PASSWORD_CREDENTIAL_CHANGED_PUBLIC_RESPONSE.status)
+            .json(PASSWORD_CREDENTIAL_CHANGED_PUBLIC_RESPONSE.body)
+          return
+        }
         res.status(409).json({ error: 'Password is not set' })
         return
       }
@@ -155,6 +245,7 @@ export function createMeRouter(): Router {
         res.status(400).json({ error: 'Password must be between 8 and 256 characters' })
         return
       }
+      if (sendPasswordAuthorityError(error, res)) return
       next(error)
     }
   })

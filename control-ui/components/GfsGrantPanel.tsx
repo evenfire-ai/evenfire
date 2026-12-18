@@ -1,18 +1,28 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { RecordList, RecordListRow, RowActionMenu } from '@clerum/frontend-components'
+import { planGfsInheritedRoleChange } from '@clerum/gfs-interaction-policy'
 import { useConfirmDialog } from '@components/ConfirmDialog'
-import { GfsPermissionDropdown } from '@components/GfsPermissionDropdown'
+import { GfsInheritedAccessDialog } from '@components/GfsInheritedAccessDialog'
 import { GfsSubjectPicker } from '@components/GfsSubjectPicker'
+import { SelectionDropdown } from '@components/SelectionDropdown'
 import type { SelectionDropdownOption } from '@components/SelectionDropdown/types'
+import {
+  IconFolder,
+  IconRobot,
+  IconShield,
+  IconUser,
+  IconUsers,
+  IconWorkflow,
+} from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
-import { IconTrash } from '@components/icons'
 import { Button, CheckboxField } from '@components/ui'
 import { GFS_MAX_BULK_SUBJECTS } from '@constants/gfsGrantSubjects'
 import {
   type AdminUser,
-  type GfsBulkShareSubjectInput,
   type GfsGrantError,
+  type GfsSubjectInput,
   type HostResource,
   type TeamListItem,
   type WorkflowRecipeResource,
@@ -24,30 +34,163 @@ import {
   getGfsShares,
   getHosts,
   getRecipes,
-  postGfsShare,
   putGfsGrant,
 } from '@lib/api'
-import type { GfsExistingAccessItem, GfsGrantPanelProps } from './GfsGrantPanel.types'
+import type {
+  GfsExistingAccessItem,
+  GfsFileAccessRow,
+  GfsGrantPanelProps,
+  GfsGrantShareEntry,
+  GfsInheritedAccessCoverage,
+  GfsInheritedAccessItem,
+  GfsInheritedAccessSource,
+} from './GfsGrantPanel.types'
 import { buildGfsBulkSubjectOptions, toGfsBulkSubjectInputs } from './gfsGrantSubjectOptions'
+import { loadGfsInheritedAccess } from './gfsInheritedAccess'
+import { isEditorPermissions } from './gfsInheritedAccessMerge'
 
 /**
  * P4-S07 — Operator delegation panel for the Global File System. The operator
- * (Control UI / Admin-JWT plane) seeds Layer-1/2 grants and creates URI shares
- * on a selected resource. Bulk actions accept users, teams, and canonical host
- * subjects; the intrinsic operator remains a singular request. The existing
- * server-side authority and no-escalation policies remain authoritative.
+ * (Control UI / Admin-JWT plane) seeds Layer-1/2 grants on a selected resource.
+ * Bulk actions accept users, teams, and canonical host subjects; the intrinsic
+ * operator remains a singular request. Existing URI shares remain visible and
+ * revocable, while share creation is intentionally unavailable in this UI.
+ * The existing server-side authority and no-escalation policies remain
+ * authoritative.
  */
 
-const PERMISSION_BITS = ['read', 'write', 'delete', 'manage_acl', 'share'] as const
-const HOST_PERMISSION_BITS = ['read', 'write'] as const
 const OPERATOR_VALUE = 'operator'
 const DRIVE = 'main'
+type AccessRole = 'read' | 'editor'
+type AccessSubjectKind = 'agent' | 'context' | 'operator' | 'team' | 'user' | 'workflow'
+
+function AccessSubjectIcon({ kind }: { kind: AccessSubjectKind }): React.JSX.Element {
+  if (kind === 'agent') return <IconRobot />
+  if (kind === 'context') return <IconFolder />
+  if (kind === 'operator') return <IconShield />
+  if (kind === 'team') return <IconUsers />
+  if (kind === 'workflow') return <IconWorkflow />
+  return <IconUser />
+}
+
+function rolePermissions(role: AccessRole, hostOnly: boolean): string[] {
+  if (hostOnly) return role === 'editor' ? ['read', 'write'] : ['read']
+  return role === 'editor' ? ['read', 'write', 'delete', 'manage_acl', 'share'] : ['read', 'share']
+}
+
+function roleForPermissions(permissions: string[]): AccessRole {
+  return permissions.some(permission => ['write', 'delete', 'manage_acl'].includes(permission))
+    ? 'editor'
+    : 'read'
+}
+
+function hostOnlySubject(subject: { type: string }): boolean {
+  return subject.type === 'host'
+}
+
+/** ["a", "b", "c"] → "a, b and c" — folder names for honest outcome toasts. */
+function joinFolderNames(names: string[]): string {
+  if (names.length <= 1) return names[0] ?? ''
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
+/** Stable per-subject merge key. The operator variant carries no id. */
+function subjectKey(subject: GfsSubjectInput): string {
+  return `${subject.type}:${'id' in subject ? subject.id : ''}`
+}
 
 const OPERATOR_OPTION: SelectionDropdownOption = {
   value: OPERATOR_VALUE,
   label: 'Operator',
   description: 'Intrinsic cluster operator',
   badge: 'Operator',
+}
+
+const ROLE_OPTIONS: SelectionDropdownOption[] = [
+  { value: 'read', label: 'Read' },
+  { value: 'editor', label: 'Editor' },
+]
+
+/**
+ * Folders whose SHARING entries still grant Editor after a role change
+ * (R1-M5): the change rewrites the folder's GRANT row, so a share row
+ * survives it and the member keeps Editor through it. RP-032 revokes the
+ * sharing entries that CONFLICT with the requested role, so what survives is
+ * exactly the share-only ancestors this panel cannot rewrite. The
+ * confirmation discloses these BEFORE the operator approves; the post-change
+ * toast repeats the disclosure.
+ */
+function collectResidualEditorFolderNames(sources: readonly GfsInheritedAccessSource[]): string[] {
+  return [
+    ...new Set(
+      sources
+        .filter(source => source.shareEntries.some(entry => isEditorPermissions(entry.permissions)))
+        .map(source => source.name)
+    ),
+  ]
+}
+
+/**
+ * The sharing entries that CONFLICT with the requested role (RP-032): a
+ * Read-only downgrade must not leave effective Editor access through a link,
+ * so every sharing entry on a rewritten resource that still grants Editor
+ * bits is revoked with the role write. A sharing entry that already matches
+ * the target role is not a conflict and survives the change.
+ */
+function conflictingShareEntries(
+  entries: readonly GfsGrantShareEntry[],
+  nextRole: AccessRole
+): GfsGrantShareEntry[] {
+  if (nextRole !== 'read') return []
+  return entries.filter(entry => isEditorPermissions(entry.permissions))
+}
+
+/** Honest outcome copy for the sharing entries a role change revoked. */
+function revokedSharesCopy(folderNames: string[]): string {
+  if (folderNames.length === 1) {
+    return `The sharing entry on ${folderNames[0]} was revoked.`
+  }
+  return `The sharing entries on ${joinFolderNames(folderNames)} were revoked.`
+}
+
+/**
+ * The item's OWN surviving Editor access.
+ *
+ * A share-only direct row has no grant to rewrite, and a role change never
+ * converts one into a grant (R1-M5) — so an Editor sharing entry on the item
+ * itself SURVIVES the downgrade and the member keeps Editor access through
+ * it. The operator must be told: in the confirmation BEFORE the write (the
+ * consent) and in the outcome after it (the feedback).
+ *
+ * A direct GRANT is different: the change rewrites it, and RP-032 revokes the
+ * conflicting sharing entries together with it, so nothing of it survives.
+ */
+function collectResidualDirectShareNames(
+  direct: GfsExistingAccessItem | null,
+  itemName: string
+): string[] {
+  if (!direct || direct.grantId !== null) return []
+  return direct.shareEntries.some(entry => isEditorPermissions(entry.permissions)) ? [itemName] : []
+}
+
+/**
+ * A role promise is only as good as the coverage it was made under: when the
+ * inherited walk did not complete, an ancestor the operator cannot see may
+ * still grant a stronger role. The success copy then states what was NOT
+ * verified instead of promising an effective role the client never proved.
+ *
+ * The Control UI's role copy ends with a period, so the qualifier brings only
+ * its own leading space.
+ */
+function inheritedCoverageCaveat(coverage: GfsInheritedAccessCoverage, loading: boolean): string {
+  if (!loading && coverage === 'complete') return ''
+  if (coverage === 'read-boundary') {
+    return ' Access through parent folders you cannot see was not verified.'
+  }
+  if (coverage === 'acl-limited') {
+    return ' Access through some parent folders was not verified because their sharing details are not visible to you.'
+  }
+  return ' Inherited access could not be verified, so access through parent folders you cannot see may still be stronger.'
 }
 
 export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Element {
@@ -61,16 +204,57 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
   const [directoryError, setDirectoryError] = useState('')
   const [selectedValues, setSelectedValues] = useState<string[]>([])
   const [selectionError, setSelectionError] = useState('')
-  const [bits, setBits] = useState<string[]>([])
+  const [role, setRole] = useState<AccessRole>('read')
   const [includeDescendants, setIncludeDescendants] = useState(resource.kind === 'directory')
   const [busy, setBusy] = useState(false)
-  const [confirming, setConfirming] = useState(false)
   const [error, setError] = useState('')
   const [existingAccess, setExistingAccess] = useState<GfsExistingAccessItem[]>([])
   const [existingAccessLoading, setExistingAccessLoading] = useState(true)
   const [existingAccessError, setExistingAccessError] = useState('')
   const existingAccessRequest = useRef(0)
   const existingAccessController = useRef<AbortController | null>(null)
+  // Inherited access is derived separately: it comes from ancestor folders,
+  // not from this resource's direct grant/share rows. Files and folders use
+  // the same retaining walk, with explicit incomplete-coverage feedback.
+  const [inheritedAccess, setInheritedAccess] = useState<GfsInheritedAccessItem[]>([])
+  const [inheritedAccessLoading, setInheritedAccessLoading] = useState(true)
+  const [inheritedAccessCoverage, setInheritedAccessCoverage] =
+    useState<GfsInheritedAccessCoverage>('complete')
+  const inheritedAccessFailed = inheritedAccessCoverage !== 'complete'
+  const inheritedAccessNotice =
+    inheritedAccessCoverage === 'read-boundary'
+      ? 'There may be access from parent folders you cannot see.'
+      : inheritedAccessCoverage === 'acl-limited'
+        ? 'Sharing details on some parent folders are not visible to you.'
+        : 'Inherited access could not be loaded. Members with access from a parent folder may be missing.'
+  // Native tooltip explaining the read-boundary notice in plain language.
+  const inheritedAccessNoticeTitle =
+    inheritedAccessCoverage === 'read-boundary'
+      ? 'Some folders above this one are not visible to you. People may still have access through them, but we cannot show who.'
+      : undefined
+  const inheritedAccessRequest = useRef(0)
+  const inheritedAccessController = useRef<AbortController | null>(null)
+  // Pending parent-folder confirmation (role change or removal) for a member
+  // whose access is inherited from ancestor folders. change-role carries the
+  // affected folders from the R1-H1 plan (downgrade: every folder above the
+  // target role; upgrade: the single strongest folder).
+  const [parentUpdate, setParentUpdate] = useState<
+    | {
+        row: GfsFileAccessRow
+        mode: 'change-role'
+        nextRole: AccessRole
+        affected: Array<{ source: GfsInheritedAccessSource; permissions: string[] }>
+        /** Editor share-only sources excluded from writes (residual access). */
+        residualSources: GfsInheritedAccessSource[]
+        /** Grant-backed folders skipped because their own scope flag was
+         * unknown — never written with a defaulted scope (R1-M5). */
+        skippedFolderNames: string[]
+        /** Folders whose sharing entries still grant Editor after the change. */
+        residualEditorFolderNames: string[]
+      }
+    | { row: GfsFileAccessRow; mode: 'remove' }
+    | null
+  >(null)
   const canIncludeDescendants = resource.kind === 'directory'
 
   const loadExistingAccess = useCallback(async () => {
@@ -86,10 +270,51 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
         getGfsShares(resource.resourceId, DRIVE, controller.signal),
       ])
       if (requestId !== existingAccessRequest.current) return
-      setExistingAccess([
-        ...grantResult.items.map(item => ({ ...item, kind: 'grant' as const })),
-        ...shareResult.items.map(item => ({ ...item, kind: 'share' as const })),
-      ])
+      // Merge per subject: legacy flows could leave the same principal with
+      // BOTH a grant and a URI share (rendered as duplicate rows with
+      // different toggle semantics). One row per subject, permissions and
+      // descendant coverage unioned, both row ids retained for revoke.
+      const bySubject = new Map<string, GfsExistingAccessItem>()
+      const entryFor = (subject: GfsSubjectInput): GfsExistingAccessItem => {
+        const key = subjectKey(subject)
+        let entry = bySubject.get(key)
+        if (!entry) {
+          entry = {
+            subject,
+            permissions: [],
+            inherit: false,
+            grantInherit: false,
+            grantId: null,
+            shareIds: [],
+            shareEntries: [],
+          }
+          bySubject.set(key, entry)
+        }
+        return entry
+      }
+      for (const grant of grantResult.items) {
+        const entry = entryFor(grant.subject)
+        entry.grantId = grant.id
+        entry.inherit = entry.inherit || grant.inherit
+        // R1-M5: the GRANT row's own scope flag, never OR'd with share
+        // coverage — a role write preserves exactly this.
+        entry.grantInherit = grant.inherit
+        entry.permissions = [...new Set([...entry.permissions, ...grant.permissions])]
+      }
+      for (const share of shareResult.items) {
+        const entry = entryFor(share.subject)
+        entry.shareIds.push(share.id)
+        entry.inherit = entry.inherit || share.includeDescendants
+        // R1-M5: each share row's own bits/scope survive the merge so role
+        // edits can disclose residual access truthfully.
+        entry.shareEntries.push({
+          rowId: share.id,
+          permissions: [...share.permissions],
+          includeDescendants: share.includeDescendants,
+        })
+        entry.permissions = [...new Set([...entry.permissions, ...share.permissions])]
+      }
+      setExistingAccess([...bySubject.values()])
     } catch (caught) {
       if (requestId !== existingAccessRequest.current) return
       setExistingAccessError(
@@ -111,6 +336,48 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
       existingAccessRequest.current += 1
     }
   }, [loadExistingAccess])
+
+  const loadInheritedAccess = useCallback(async () => {
+    inheritedAccessController.current?.abort()
+    const requestId = ++inheritedAccessRequest.current
+    setInheritedAccessCoverage('complete')
+    // Inherited access is derived for FILES AND FOLDERS: a folder dialog must
+    // show the identities its ancestors grant, not an empty list. The walk
+    // resolves the canonical path itself when the target carries none.
+    const controller = new AbortController()
+    inheritedAccessController.current = controller
+    setInheritedAccessLoading(true)
+    try {
+      const result = await loadGfsInheritedAccess(
+        { path: resource.path, gfsUri: resource.gfsUri },
+        DRIVE,
+        controller.signal
+      )
+      if (requestId !== inheritedAccessRequest.current) return
+      setInheritedAccess(result.items)
+      setInheritedAccessCoverage(result.coverage)
+    } catch {
+      if (requestId !== inheritedAccessRequest.current) return
+      setInheritedAccess([])
+      // Session expiry and cancellation still reject through the existing
+      // API/request boundary; never keep protected rows from a failed session.
+      setInheritedAccessCoverage('unavailable')
+    } finally {
+      if (requestId === inheritedAccessRequest.current) {
+        inheritedAccessController.current = null
+        setInheritedAccessLoading(false)
+      }
+    }
+  }, [resource.gfsUri, resource.path, resource.resourceId])
+
+  useEffect(() => {
+    void loadInheritedAccess()
+    return () => {
+      inheritedAccessController.current?.abort()
+      inheritedAccessController.current = null
+      inheritedAccessRequest.current += 1
+    }
+  }, [loadInheritedAccess])
 
   useEffect(() => {
     let active = true
@@ -162,10 +429,17 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     () => buildGfsBulkSubjectOptions({ users, teams, hosts, recipes }),
     [hosts, recipes, teams, users]
   )
-  const subjectOptions = useMemo<SelectionDropdownOption[]>(
-    () => [...bulkSubjectOptions, OPERATOR_OPTION],
-    [bulkSubjectOptions]
-  )
+  const subjectOptions = useMemo<SelectionDropdownOption[]>(() => {
+    const activeUserIds = new Set(
+      users.filter(user => user.lifecycleState === 'active').map(user => user.id)
+    )
+    return [
+      ...bulkSubjectOptions.filter(
+        option => option.subject.type !== 'user' || activeUserIds.has(option.subject.id)
+      ),
+      OPERATOR_OPTION,
+    ]
+  }, [bulkSubjectOptions, users])
   const operatorSelected = selectedValues.includes(OPERATOR_VALUE)
   const selectedBulkOptions = useMemo(
     () =>
@@ -179,11 +453,9 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     [selectedBulkOptions]
   )
   const hasHost = selectedSubjects.some(subject => subject.type === 'host')
-  const visiblePermissionBits = hasHost ? HOST_PERMISSION_BITS : PERMISSION_BITS
   const subjectValid = operatorSelected || selectedSubjects.length > 0
-  const canCreateShare =
-    operatorSelected || selectedSubjects.every(subject => subject.type !== 'host')
-  const actionPending = busy || confirming
+  const actionPending = busy
+  const bits = rolePermissions(role, hasHost)
   const canSubmit = subjectValid && bits.length > 0 && !actionPending
 
   function changeSelectedSubjects(nextValues: string[]) {
@@ -203,47 +475,16 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     const nextOptions = bulkValues
       .map(value => bulkSubjectOptions.find(option => option.value === value))
       .filter(option => option !== undefined)
-    if (nextOptions.some(option => option.subject.type === 'host')) {
-      setBits(current =>
-        current.filter(bit => HOST_PERMISSION_BITS.includes(bit as 'read' | 'write'))
-      )
-    }
     setSelectionError('')
     setSelectedValues(bulkValues)
   }
 
-  async function submit(kind: 'grant' | 'share') {
+  async function submit() {
     setError('')
     if (!subjectValid || bits.length === 0) {
       setError('subject_and_permissions_required')
       return
     }
-
-    const recipientSummary = operatorSelected
-      ? 'the cluster operator'
-      : (() => {
-          const counts = selectedSubjects.reduce<Record<string, number>>((result, subject) => {
-            result[subject.type] = (result[subject.type] ?? 0) + 1
-            return result
-          }, {})
-          const types = Object.entries(counts)
-            .map(([type, count]) => `${count} ${type}${count === 1 ? '' : 's'}`)
-            .join(', ')
-          return `${selectedSubjects.length} recipient${selectedSubjects.length === 1 ? '' : 's'} (${types})`
-        })()
-    const scope =
-      canIncludeDescendants && includeDescendants
-        ? 'this resource and all descendants'
-        : 'this resource only'
-
-    setConfirming(true)
-    const confirmed = await confirm({
-      title: kind === 'grant' ? 'Grant access?' : 'Create share?',
-      message: `${kind === 'grant' ? 'Grant access' : 'Create a share'} for ${recipientSummary} on "${resource.name}". Permissions: ${bits.join(', ')}. Scope: ${scope}.`,
-      confirmLabel: kind === 'grant' ? 'Grant access' : 'Create share',
-    })
-    setConfirming(false)
-    if (!confirmed) return
 
     setBusy(true)
     try {
@@ -254,8 +495,7 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
           subject: { type: 'operator' as const },
           permissions: bits,
         }
-        if (kind === 'grant') await putGfsGrant({ ...body, inherit: includeDescendants })
-        else await postGfsShare({ ...body, includeDescendants })
+        await putGfsGrant({ ...body, inherit: includeDescendants })
       } else {
         const body = {
           drive: DRIVE,
@@ -263,20 +503,12 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
           subjects: selectedSubjects,
           permissions: bits,
         }
-        if (kind === 'grant') {
-          await putGfsGrant({ ...body, inherit: includeDescendants })
-        } else {
-          const shareSubjects = selectedSubjects.filter(
-            (subject): subject is GfsBulkShareSubjectInput => subject.type !== 'host'
-          )
-          if (shareSubjects.length !== selectedSubjects.length) throw new Error('subjects_invalid')
-          await postGfsShare({ ...body, subjects: shareSubjects, includeDescendants })
-        }
+        await putGfsGrant({ ...body, inherit: includeDescendants })
       }
-      showToast(kind === 'grant' ? 'Grant saved.' : 'Share created.', { tone: 'success' })
+      showToast('Access shared.', { tone: 'success' })
       await loadExistingAccess()
-      setBits([])
       setSelectedValues([])
+      setRole('read')
       setSelectionError('')
       setIncludeDescendants(resource.kind === 'directory')
     } catch (e) {
@@ -299,25 +531,85 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     }
   }
 
-  function subjectLabel(item: GfsExistingAccessItem): string {
-    if (item.subject.type === 'operator') return 'Operator'
-    const option = bulkSubjectOptions.find(
-      candidate =>
-        candidate.subject.type === item.subject.type && candidate.subject.id === item.subject.id
-    )
-    if (option) return option.label
-    const typeLabel =
-      item.subject.type === 'host'
-        ? 'Agent or workflow'
-        : item.subject.type.charAt(0).toUpperCase() + item.subject.type.slice(1)
-    return item.subject.id ? `${typeLabel} · ${item.subject.id}` : typeLabel
-  }
+  const subjectLabel = useCallback(
+    (item: { subject: GfsSubjectInput }): string => {
+      if (item.subject.type === 'operator') return 'Operator'
+      const option = bulkSubjectOptions.find(
+        candidate =>
+          candidate.subject.type === item.subject.type && candidate.subject.id === item.subject.id
+      )
+      if (option) return option.label
+      if (item.subject.type === 'host') {
+        return item.subject.id?.split('/').at(-1) || 'Agent or workflow'
+      }
+      const typeLabel = item.subject.type.charAt(0).toUpperCase() + item.subject.type.slice(1)
+      return item.subject.id ? `${typeLabel} · ${item.subject.id}` : typeLabel
+    },
+    [bulkSubjectOptions]
+  )
+
+  const subjectKind = useCallback(
+    (item: { subject: GfsSubjectInput }): AccessSubjectKind => {
+      if (item.subject.type !== 'host') return item.subject.type
+      const option = bulkSubjectOptions.find(
+        candidate =>
+          candidate.subject.type === item.subject.type && candidate.subject.id === item.subject.id
+      )
+      return option?.badge.toLowerCase() === 'workflow' || item.subject.id?.startsWith('3rd:')
+        ? 'workflow'
+        : 'agent'
+    },
+    [bulkSubjectOptions]
+  )
+
+  const bySubjectLabel = useCallback(
+    (left: { subject: GfsSubjectInput }, right: { subject: GfsSubjectInput }): number =>
+      subjectLabel(left).localeCompare(subjectLabel(right), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      }) || subjectKey(left.subject).localeCompare(subjectKey(right.subject)),
+    [subjectLabel]
+  )
+
+  // Every dialog — file AND folder — dedupes to exactly one row per member
+  // across direct grants/shares and inherited ancestor rows; the effective
+  // role is the strongest. Folders previously rendered direct-only, which hid
+  // the identities their ancestors grant.
+  const sortedAccessRows = useMemo<GfsFileAccessRow[]>(() => {
+    const bySubjectRow = new Map<string, GfsFileAccessRow>()
+    for (const direct of existingAccess) {
+      bySubjectRow.set(subjectKey(direct.subject), {
+        subject: direct.subject,
+        permissions: [...direct.permissions],
+        direct,
+        inherited: null,
+      })
+    }
+    for (const inherited of inheritedAccess) {
+      const key = subjectKey(inherited.subject)
+      const existingRow = bySubjectRow.get(key)
+      if (existingRow) {
+        existingRow.inherited = inherited
+        existingRow.permissions = [
+          ...new Set([...existingRow.permissions, ...inherited.permissions]),
+        ]
+      } else {
+        bySubjectRow.set(key, {
+          subject: inherited.subject,
+          permissions: [...inherited.permissions],
+          direct: null,
+          inherited,
+        })
+      }
+    }
+    return [...bySubjectRow.values()].sort(bySubjectLabel)
+  }, [bySubjectLabel, existingAccess, inheritedAccess])
 
   async function revokeAccess(item: GfsExistingAccessItem) {
     const label = subjectLabel(item)
     const confirmed = await confirm({
       title: 'Remove access?',
-      message: `Remove ${item.kind} access for ${label} from "${resource.name}"?`,
+      message: `Remove access for ${label} from "${resource.name}"?`,
       confirmLabel: 'Remove access',
       tone: 'danger',
     })
@@ -325,8 +617,8 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     setBusy(true)
     setError('')
     try {
-      if (item.kind === 'grant') await deleteGfsGrant(item.id)
-      else await deleteGfsShare(item.id)
+      if (item.grantId) await deleteGfsGrant(item.grantId)
+      for (const shareId of item.shareIds) await deleteGfsShare(shareId)
       showToast('Access removed.', { tone: 'success' })
       await loadExistingAccess()
     } catch (caught) {
@@ -345,9 +637,425 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     }
   }
 
+  /**
+   * RP-032 — revoke the sharing entries that CONFLICT with the requested role
+   * on a resource whose grant this change rewrote. The server has no
+   * share-update surface, so the client deletes them; a Read-only downgrade
+   * must not leave effective Editor access through a link. Returns the
+   * revoked row ids; a failure is thrown to the caller so the outcome stays
+   * honest instead of silently claiming the member lost the access.
+   */
+  async function revokeConflictingShares(
+    entries: readonly GfsGrantShareEntry[],
+    nextRole: AccessRole
+  ): Promise<string[]> {
+    const revoked: string[] = []
+    for (const entry of conflictingShareEntries(entries, nextRole)) {
+      try {
+        await deleteGfsShare(entry.rowId)
+      } catch (caught) {
+        // The row is already gone: the sharing entry grants nothing, so the
+        // outcome is the one a successful delete would have produced. Calling
+        // it a failure would claim residual Editor access that cannot exist.
+        if (!isAlreadyMissing(caught)) throw caught
+      }
+      revoked.push(entry.rowId)
+    }
+    return revoked
+  }
+
+  async function updateAccessRole(
+    item: GfsExistingAccessItem,
+    nextRole: AccessRole,
+    inheritedSources: GfsInheritedAccessSource[] = [],
+    skippedFolderNames: string[] = []
+  ) {
+    // R1-M5: role editing never creates a grant. A share-only direct row has
+    // no grant to rewrite and there is no share-update surface — refuse with
+    // honest feedback instead of converting the share into a grant.
+    if (item.grantId === null) {
+      showToast(
+        `${subjectLabel(item)}'s access comes from a sharing entry that can only be removed, not changed here.`,
+        { tone: 'error' }
+      )
+      return
+    }
+    const permissions = rolePermissions(nextRole, hostOnlySubject(item.subject))
+    setBusy(true)
+    setError('')
+    try {
+      await putGfsGrant({
+        drive: DRIVE,
+        resourceId: resource.resourceId,
+        subject: item.subject,
+        permissions,
+        // R1-M5: the grant row's OWN scope flag — share coverage is never
+        // OR'd into a role write.
+        inherit: item.grantInherit,
+      })
+      // RP-032: the rewritten grant is the member's access on this item, so a
+      // sharing entry that still grants Editor goes with it — otherwise a
+      // Read downgrade leaves effective Editor access through the link.
+      let revokedNames: string[] = []
+      try {
+        const revoked = await revokeConflictingShares(item.shareEntries, nextRole)
+        revokedNames = revoked.length > 0 ? [resource.name] : []
+      } catch (caught) {
+        if (!isAlreadyMissing(caught)) {
+          setError(caught instanceof Error ? caught.message : 'Failed to revoke a sharing entry')
+        }
+        showToast(
+          `Changed grant access to ${nextRole === 'editor' ? 'Editor' : 'Read-only'} on ${resource.name}. A sharing entry could not be revoked, so Editor access may remain.`,
+          { tone: 'error' }
+        )
+        await loadExistingAccess()
+        return
+      }
+      // What survives the change: the share-only ancestors this panel cannot
+      // rewrite still grant Editor through their own sharing entries.
+      const residualNames =
+        nextRole === 'read' ? collectResidualEditorFolderNames(inheritedSources) : []
+      const details: string[] = []
+      if (skippedFolderNames.length > 0) {
+        details.push(
+          `Sharing details on ${joinFolderNames(skippedFolderNames)} could not be verified; existing access was kept.`
+        )
+      }
+      if (revokedNames.length > 0) {
+        details.push(revokedSharesCopy(revokedNames))
+      }
+      if (residualNames.length > 0) {
+        details.push(
+          `Sharing entries on ${joinFolderNames(residualNames)} still grant Editor access.`
+        )
+      }
+      if (details.length > 0) {
+        showToast(
+          `Changed grant access to ${nextRole === 'editor' ? 'Editor' : 'Read-only'} on ${resource.name}. ${details.join(' ')}`,
+          { tone: skippedFolderNames.length > 0 ? 'error' : 'info' }
+        )
+      } else {
+        showToast(
+          `${subjectLabel(item)} is now ${nextRole === 'editor' ? 'an Editor' : 'Read-only'}.${inheritedCoverageCaveat(inheritedAccessCoverage, inheritedAccessLoading)}`,
+          { tone: 'success' }
+        )
+      }
+      await loadExistingAccess()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Failed to update access')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** Concurrent removal already did the work — treat those verdicts as success. */
+  function isAlreadyMissing(caught: unknown): boolean {
+    const accessError = caught as GfsGrantError
+    return (
+      accessError.status === 404 &&
+      (accessError.code === 'grant_not_found' || accessError.code === 'share_not_found')
+    )
+  }
+
+  /**
+   * Control UI is the operator plane. The backend remains authoritative for
+   * ACL enforcement, so this client plans the affected ancestor mutations from
+   * the access rows it can already read and lets the server accept or reject
+   * each mutation. Per-folder affordance preflight is deferred to the backend
+   * contract tracked separately from this PR.
+   *
+   * R1-M5: the shared split planner separates grant-backed sources (rewritten
+   * with their OWN scope flag) from share-only sources (never converted into
+   * grants, never deleted — residual access survives and is disclosed).
+   */
+  async function prepareParentRoleChange(row: GfsFileAccessRow, nextRole: AccessRole) {
+    const inherited = row.inherited
+    if (!inherited) return
+    if (nextRole === roleForPermissions(row.permissions)) return
+    const plan = planGfsInheritedRoleChange(inherited, nextRole === 'editor')
+    // Unknown own-scope folders are never written (no `?? true` default);
+    // they surface through the partial summary at confirm time.
+    const writable = plan.grantSources.filter(
+      (source): source is GfsInheritedAccessSource & { grantInherit: boolean } =>
+        typeof source.grantInherit === 'boolean'
+    )
+    const skippedFolderNames = plan.grantSources
+      .filter(source => typeof source.grantInherit !== 'boolean')
+      .map(source => source.name)
+    if (writable.length === 0) {
+      if (row.direct && row.direct.grantId !== null) {
+        // Only this item's own grant can be rewritten, but the member also
+        // inherits Editor through share rows this panel cannot edit. The
+        // operator approves the change in the SAME confirmation every other
+        // role change uses, so the access those shares keep is disclosed
+        // BEFORE the write instead of only in the post-change feedback
+        // (RP-011). With nothing left granting Editor, the direct write
+        // needs no confirmation.
+        const residualEditorFolderNames =
+          nextRole === 'read' ? collectResidualEditorFolderNames(plan.shareOnlySources) : []
+        if (residualEditorFolderNames.length > 0) {
+          setParentUpdate({
+            row,
+            mode: 'change-role',
+            nextRole,
+            affected: [],
+            residualSources: plan.shareOnlySources,
+            skippedFolderNames,
+            residualEditorFolderNames,
+          })
+          return
+        }
+        await updateAccessRole(row.direct, nextRole, plan.shareOnlySources, skippedFolderNames)
+        return
+      }
+      // Unknown scope and non-editable shares are different reasons to keep access.
+      if (skippedFolderNames.length > 0) {
+        showToast(
+          `Sharing details on ${joinFolderNames(skippedFolderNames)} could not be verified; existing access was kept.`,
+          { tone: 'error' }
+        )
+        return
+      }
+      // Nothing writable anywhere: explain why nothing changed.
+      showToast(
+        `${subjectLabel(row)} still has ${roleForPermissions(row.permissions) === 'editor' ? 'Editor' : 'Read-only'} access from sharing entries that can't be edited here.`,
+        { tone: 'info' }
+      )
+      return
+    }
+
+    const permissions = rolePermissions(nextRole, hostOnlySubject(row.subject))
+    const updates = writable.map(source => ({ source, permissions }))
+    setParentUpdate({
+      row,
+      mode: 'change-role',
+      nextRole,
+      affected: updates,
+      residualSources: plan.shareOnlySources,
+      skippedFolderNames,
+      // The surviving Editor shares are disclosed IN the confirmation, before
+      // the operator approves a role that will not remove them. The folders
+      // this change rewrites lose their conflicting sharing entries
+      // (RP-032), so what remains is the share-only ancestors this panel
+      // cannot rewrite — plus a share-only Editor entry on the item ITSELF,
+      // which no rewrite touches and therefore survives.
+      residualEditorFolderNames:
+        nextRole === 'read'
+          ? [
+              ...collectResidualEditorFolderNames(plan.shareOnlySources),
+              ...collectResidualDirectShareNames(row.direct, resource.name),
+            ]
+          : [],
+    })
+  }
+
+  /**
+   * Confirmed edit of an inherited row (R1-H1 semantics, verified against
+   * Google Drive): a removal revokes the member's rows on EVERY contributing
+   * ancestor folder; a downgrade lowers every ancestor above the target role;
+   * an upgrade raises the strongest ancestor. The file's own direct rows are
+   * aligned in every case so they cannot mask the outcome. The confirm issues
+   * several sequential calls — on the first failure it stops, refreshes both
+   * lists so the dialog shows the TRUE partial state, and the toast says
+   * exactly how far the change got. Full success is never claimed on partial
+   * completion. Cancel never reaches this path — the dropdown reverts.
+   */
+  async function confirmParentUpdate() {
+    const request = parentUpdate
+    if (!request) return
+    const row = request.row
+    const inherited = row.inherited
+    if (!inherited) {
+      setParentUpdate(null)
+      return
+    }
+    const sources = inherited.sources
+    setParentUpdate(null)
+    setBusy(true)
+    setError('')
+    const reload = async () => {
+      await Promise.all([loadExistingAccess(), loadInheritedAccess()])
+    }
+    /** Partial-failure honesty: state the true outcome, show the server error, reload. */
+    const failPartially = async (caught: unknown, summary: string) => {
+      if (!isAlreadyMissing(caught)) {
+        setError(caught instanceof Error ? caught.message : 'Failed to update access')
+      }
+      showToast(summary, { tone: 'error' })
+      await reload()
+    }
+    try {
+      if (request.mode === 'remove') {
+        let removed = 0
+        for (const source of sources) {
+          try {
+            if (source.grantId) await deleteGfsGrant(source.grantId)
+            for (const shareId of source.shareIds) await deleteGfsShare(shareId)
+            removed += 1
+          } catch (caught) {
+            if (isAlreadyMissing(caught)) {
+              removed += 1
+              continue
+            }
+            await failPartially(
+              caught,
+              `Removed from ${removed} of ${sources.length} folders — ${source.name} still grants access.`
+            )
+            return
+          }
+        }
+        if (row.direct) {
+          try {
+            if (row.direct.grantId) await deleteGfsGrant(row.direct.grantId)
+            for (const shareId of row.direct.shareIds) await deleteGfsShare(shareId)
+          } catch (caught) {
+            if (!isAlreadyMissing(caught)) {
+              await failPartially(
+                caught,
+                `Removed from ${sources.length} of ${sources.length} folders — direct access on ${resource.name} could not be removed.`
+              )
+              return
+            }
+          }
+        }
+        showToast(
+          sources.length === 1
+            ? `Access removed on ${sources[0].name} and everything inside it.`
+            : `Access removed on ${sources.length} folders and everything inside them.`,
+          { tone: 'success' }
+        )
+        await reload()
+        return
+      }
+      const affected = request.affected
+      const affectedNames = affected.map(update => update.source.name)
+      const revokedFolderNames = new Set<string>()
+      let updated = 0
+      for (const { source, permissions } of affected) {
+        try {
+          await putGfsGrant({
+            drive: DRIVE,
+            resourceId: source.resourceId,
+            subject: row.subject,
+            permissions,
+            // R1-M5: the folder grant's OWN scope flag (prepare guaranteed a
+            // known boolean) — share coverage is never OR'd in.
+            inherit: source.grantInherit === true,
+          })
+          updated += 1
+        } catch (caught) {
+          if (!isAlreadyMissing(caught)) {
+            await failPartially(
+              caught,
+              `Updated ${updated} of ${affected.length} folders — ${source.name} still grants access.`
+            )
+            return
+          }
+          // The grant row is already gone, but the folder's sharing entries
+          // still grant access: they are revoked below.
+          updated += 1
+        }
+        // RP-032: the rewritten grant is the member's access on this folder,
+        // so a sharing entry that still grants Editor goes with it.
+        try {
+          const revoked = await revokeConflictingShares(source.shareEntries, request.nextRole)
+          if (revoked.length > 0) revokedFolderNames.add(source.name)
+        } catch (caught) {
+          if (!isAlreadyMissing(caught)) {
+            setError(caught instanceof Error ? caught.message : 'Failed to revoke a sharing entry')
+          }
+          await failPartially(
+            caught,
+            `Updated ${updated} of ${affected.length} folders — a sharing entry on ${source.name} could not be revoked, so Editor access may remain.`
+          )
+          return
+        }
+      }
+      if (row.direct && row.direct.grantId !== null) {
+        try {
+          const permissions = rolePermissions(request.nextRole, hostOnlySubject(row.subject))
+          await putGfsGrant({
+            drive: DRIVE,
+            resourceId: resource.resourceId,
+            subject: row.subject,
+            permissions,
+            // The direct GRANT's own scope flag; a share-only direct row
+            // never gains a grant (R1-M5).
+            inherit: row.direct.grantInherit,
+          })
+        } catch (caught) {
+          await failPartially(
+            caught,
+            `Updated ${affected.length} of ${affected.length} folders — direct access on ${resource.name} still shows the old role.`
+          )
+          return
+        }
+        // RP-032: the same revocation applies to this item's own sharing
+        // entries — a Read downgrade must not leave effective Editor access
+        // through a link on the item itself.
+        try {
+          const revoked = await revokeConflictingShares(row.direct.shareEntries, request.nextRole)
+          if (revoked.length > 0) revokedFolderNames.add(resource.name)
+        } catch (caught) {
+          if (!isAlreadyMissing(caught)) {
+            setError(caught instanceof Error ? caught.message : 'Failed to revoke a sharing entry')
+          }
+          await failPartially(
+            caught,
+            `Updated ${affected.length} of ${affected.length} folders — a sharing entry on ${resource.name} could not be revoked, so Editor access may remain.`
+          )
+          return
+        }
+      }
+      // Residual honesty (RP-032): the conflicting sharing entries are revoked
+      // with the change, so what can still grant Editor is the share-only
+      // ancestor this panel cannot rewrite — and a share-only Editor entry on
+      // the item itself, which this change never touches.
+      const residualNames =
+        request.nextRole === 'read'
+          ? [
+              ...collectResidualEditorFolderNames(request.residualSources),
+              ...collectResidualDirectShareNames(row.direct, resource.name),
+            ]
+          : []
+      const details: string[] = []
+      if (request.skippedFolderNames.length > 0) {
+        details.push(
+          `Updated ${updated} of ${affected.length + request.skippedFolderNames.length} folders. Sharing details on ${joinFolderNames(request.skippedFolderNames)} could not be verified; existing access was kept.`
+        )
+      }
+      if (revokedFolderNames.size > 0) {
+        details.push(revokedSharesCopy([...revokedFolderNames]))
+      }
+      if (residualNames.length > 0) {
+        details.push(
+          `Sharing entries on ${joinFolderNames(residualNames)} still grant Editor access.`
+        )
+      }
+      if (details.length > 0) {
+        showToast(
+          `Changed grant access to ${request.nextRole === 'editor' ? 'Editor' : 'Read-only'} on ${affectedNames.length > 0 ? joinFolderNames(affectedNames) : resource.name}. ${details.join(' ')}`,
+          { tone: request.skippedFolderNames.length > 0 ? 'error' : 'info' }
+        )
+      } else {
+        showToast(
+          affectedNames.length > 0
+            ? `${subjectLabel(row)} is now ${request.nextRole === 'editor' ? 'an Editor' : 'Read-only'} on ${joinFolderNames(affectedNames)} and everything inside ${affectedNames.length > 1 ? 'them' : 'it'}.${inheritedCoverageCaveat(inheritedAccessCoverage, inheritedAccessLoading)}`
+            : `${subjectLabel(row)} is now ${request.nextRole === 'editor' ? 'an Editor' : 'Read-only'} on ${resource.name}.${inheritedCoverageCaveat(inheritedAccessCoverage, inheritedAccessLoading)}`,
+          { tone: 'success' }
+        )
+      }
+      await reload()
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="cu-gfs-grant-panel">
-      <div className="cu-gfs-grant__composer">
+      <div
+        className={`cu-gfs-grant__composer${subjectValid ? ' cu-gfs-grant__composer--details' : ''}`}
+      >
         <GfsSubjectPicker
           disabled={actionPending}
           loading={directoryLoading}
@@ -355,12 +1063,20 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
           options={subjectOptions}
           value={selectedValues}
         />
-        <GfsPermissionDropdown
-          disabled={actionPending}
-          onChange={setBits}
-          permissions={visiblePermissionBits}
-          value={bits}
-        />
+        {subjectValid ? (
+          <SelectionDropdown
+            ariaLabel="Access role for selected recipients"
+            className="cu-gfs-role-select"
+            disabled={actionPending}
+            multiple={false}
+            onChange={next => setRole((next[0] ?? 'read') as AccessRole)}
+            options={ROLE_OPTIONS}
+            placeholder="Role"
+            searchable={false}
+            showSelectedChips={false}
+            value={[role]}
+          />
+        ) : null}
       </div>
       {selectionError ? (
         <p role="alert" className="cu-field__error">
@@ -372,87 +1088,187 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
           {directoryError}
         </p>
       ) : null}
-      {hasHost ? (
-        <p className="cu-field__hint">
-          Host selections are limited to read and write in Control UI. Incompatible permissions were
-          removed.
-        </p>
+      {subjectValid && hasHost ? (
+        <p className="cu-field__hint">Agents, workflows, and plugins use read/write access only.</p>
       ) : null}
-      <section className="cu-gfs-existing-access" aria-label="Existing access">
-        <div className="cu-gfs-existing-access__header">
-          <h3>Existing access</h3>
-          <p>Direct grants and shares configured on this resource.</p>
-        </div>
-        {existingAccessLoading ? (
-          <p className="cu-gfs-existing-access__empty" role="status">
-            Loading existing access…
-          </p>
-        ) : existingAccessError ? (
-          <div className="cu-gfs-existing-access__error">
-            <p role="alert" className="cu-field__error">
-              {existingAccessError}
-            </p>
-            <Button size="sm" disabled={actionPending} onClick={() => void loadExistingAccess()}>
-              Retry
+      {subjectValid ? (
+        <div className="cu-gfs-grant__scope-actions">
+          {canIncludeDescendants ? (
+            <CheckboxField
+              className="cu-gfs-grant__scope"
+              label="Include contents of this folder"
+              checked={includeDescendants}
+              onChange={() => setIncludeDescendants(current => !current)}
+              disabled={actionPending}
+            />
+          ) : null}
+          <div className="cu-gfs-grant__actions">
+            <Button
+              disabled={actionPending}
+              onClick={() => {
+                setSelectedValues([])
+                setRole('read')
+                setSelectionError('')
+              }}
+              variant="ghost"
+            >
+              Back
+            </Button>
+            <Button variant="primary" disabled={!canSubmit} onClick={() => submit()}>
+              Share
             </Button>
           </div>
-        ) : existingAccess.length === 0 ? (
-          <p className="cu-gfs-existing-access__empty">No direct access configured.</p>
-        ) : (
-          <ul className="cu-gfs-existing-access__list">
-            {existingAccess.map(item => {
-              const label = subjectLabel(item)
-              const coversDescendants =
-                item.kind === 'grant' ? item.inherit : item.includeDescendants
-              return (
-                <li className="cu-gfs-existing-access__item" key={`${item.kind}:${item.id}`}>
-                  <div className="cu-gfs-existing-access__copy">
-                    <span className="cu-gfs-existing-access__subject">{label}</span>
-                    <span className="cu-gfs-existing-access__detail">
-                      {item.kind === 'grant' ? 'Grant' : 'Share'} · {item.permissions.join(', ')} ·{' '}
-                      {coversDescendants ? 'resource and descendants' : 'resource only'}
-                    </span>
-                  </div>
-                  <Button
-                    aria-label={`Remove ${item.kind} access for ${label}`}
-                    title={`Remove ${item.kind} access for ${label}`}
-                    variant="danger"
-                    size="sm"
-                    disabled={actionPending}
-                    onClick={() => void revokeAccess(item)}
-                  >
-                    <IconTrash width={15} height={15} />
-                    Remove
-                  </Button>
-                </li>
-              )
-            })}
-          </ul>
-        )}
-      </section>
-      {canIncludeDescendants ? (
-        <CheckboxField
-          className="cu-gfs-grant__scope"
-          label="Include descendants"
-          description="Apply this grant or share to the full folder tree."
-          checked={includeDescendants}
-          onChange={() => setIncludeDescendants(current => !current)}
-          disabled={actionPending}
-        />
+        </div>
       ) : null}
-      <div className="cu-gfs-grant__actions">
-        <Button variant="primary" disabled={!canSubmit} onClick={() => submit('grant')}>
-          Grant access
-        </Button>
-        <Button disabled={!canSubmit || !canCreateShare} onClick={() => submit('share')}>
-          Create share
-        </Button>
-      </div>
       {error ? (
         <p role="alert" className="cu-field__error">
           {error}
         </p>
       ) : null}
+      {!subjectValid ? (
+        <section className="cu-gfs-existing-access" aria-label="People with access">
+          <div className="cu-gfs-existing-access__header">
+            <h4>People with access</h4>
+          </div>
+          {inheritedAccessFailed ? (
+            <p
+              role="status"
+              className="cu-gfs-existing-access__notice"
+              title={inheritedAccessNoticeTitle}
+            >
+              {inheritedAccessNotice}
+            </p>
+          ) : null}
+          {existingAccessLoading || inheritedAccessLoading ? (
+            <p className="cu-gfs-existing-access__empty" role="status">
+              Loading access…
+            </p>
+          ) : existingAccessError ? (
+            <div className="cu-gfs-existing-access__error">
+              <p role="alert" className="cu-field__error">
+                {existingAccessError}
+              </p>
+              <Button size="sm" disabled={actionPending} onClick={() => void loadExistingAccess()}>
+                Retry
+              </Button>
+            </div>
+          ) : existingAccess.length === 0 &&
+            inheritedAccess.length === 0 &&
+            !inheritedAccessFailed ? (
+            <p className="cu-gfs-existing-access__empty">No one has access yet.</p>
+          ) : (
+            <RecordList className="cu-gfs-existing-access__list" aria-label="Resource access">
+              {sortedAccessRows.map(row => {
+                const label = subjectLabel(row)
+                const kind = subjectKind(row)
+                const inherited = row.inherited !== null
+                // R1-M5: a share-only direct row has no grant to rewrite and
+                // no share-edit surface — the role control stays disabled
+                // instead of offering a change that would create a grant.
+                const shareOnlyDirect =
+                  !inherited && row.direct !== null && row.direct.grantId === null
+                return (
+                  <RecordListRow
+                    className="cu-gfs-existing-access__item"
+                    data-testid={`gfs-access-row-${subjectKey(row.subject)}`}
+                    data-access-id={row.direct?.grantId ?? row.direct?.shareIds[0]}
+                    data-inherited={inherited ? 'true' : undefined}
+                    key={`access:${subjectKey(row.subject)}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`cu-gfs-existing-access__avatar cu-gfs-existing-access__avatar--${kind}`}
+                      data-subject-kind={kind}
+                    >
+                      <AccessSubjectIcon kind={kind} />
+                    </span>
+                    <span className="cu-gfs-existing-access__identity">
+                      <span className="cu-gfs-existing-access__subject">{label}</span>
+                    </span>
+                    <span className="cu-gfs-existing-access__meta">
+                      <SelectionDropdown
+                        ariaLabel={`Access role for ${label}`}
+                        className="cu-gfs-existing-access__role"
+                        disabled={actionPending || shareOnlyDirect}
+                        multiple={false}
+                        onChange={next => {
+                          if (!inherited) {
+                            void updateAccessRole(
+                              row.direct as GfsExistingAccessItem,
+                              (next[0] ?? 'read') as AccessRole
+                            )
+                            return
+                          }
+                          const nextRole = (next[0] ?? 'read') as AccessRole
+                          void prepareParentRoleChange(row, nextRole)
+                        }}
+                        menuClassName="cu-gfs-existing-access__role-menu"
+                        options={ROLE_OPTIONS}
+                        placeholder="Role"
+                        portal
+                        searchable={false}
+                        showSelectedChips={false}
+                        value={[roleForPermissions(row.permissions)]}
+                      />
+                    </span>
+                    <RowActionMenu
+                      actions={[
+                        {
+                          key: 'remove',
+                          label: 'Remove access',
+                          danger: true,
+                          disabled: actionPending,
+                          onSelect: () =>
+                            inherited
+                              ? setParentUpdate({ row, mode: 'remove' })
+                              : void revokeAccess(row.direct as GfsExistingAccessItem),
+                        },
+                      ]}
+                      ariaLabel={`Actions for ${label}`}
+                    />
+                  </RecordListRow>
+                )
+              })}
+            </RecordList>
+          )}
+        </section>
+      ) : null}
+      <GfsInheritedAccessDialog
+        busy={busy}
+        request={
+          parentUpdate?.row.inherited
+            ? {
+                mode: parentUpdate.mode,
+                memberLabel: subjectLabel(parentUpdate.row),
+                fileName: resource.name,
+                // Removal touches every contributing folder; a role change
+                // touches only the R1-H1 plan's affected folders.
+                folders:
+                  parentUpdate.mode === 'remove'
+                    ? parentUpdate.row.inherited.sources.map(source => ({
+                        name: source.name,
+                        currentRole: roleForPermissions(source.permissions),
+                      }))
+                    : parentUpdate.affected.map(({ source }) => ({
+                        name: source.name,
+                        currentRole: roleForPermissions(source.permissions),
+                      })),
+                fileCurrentRole: roleForPermissions(parentUpdate.row.permissions),
+                nextRole: parentUpdate.mode === 'change-role' ? parentUpdate.nextRole : undefined,
+                // The surviving Editor shares are disclosed BEFORE the
+                // operator approves: the effective role this dialog shows is
+                // not the whole truth, and only the post-change toast used to
+                // say so.
+                ...(parentUpdate.mode === 'change-role' &&
+                parentUpdate.residualEditorFolderNames.length > 0
+                  ? { residualEditorFolderNames: parentUpdate.residualEditorFolderNames }
+                  : {}),
+              }
+            : null
+        }
+        onCancel={() => setParentUpdate(null)}
+        onConfirm={() => void confirmParentUpdate()}
+      />
       {confirmDialog}
     </div>
   )

@@ -1,6 +1,14 @@
 import { type Locator, type Page, expect, test } from '@playwright/test'
-import { getGfsChildResourceSummary, uniqueGfsFixtureName } from '../../../tests/e2e/gfsUiFixtures'
-import { GFS_RESOURCE_NAME_MAX_LENGTH, normalizeGfsResourceName } from '../../lib/gfsResourceName'
+import {
+  GFS_RESOURCE_NAME_MAX_LENGTH,
+  normalizeGfsResourceName,
+} from '@clerum/gfs-interaction-policy'
+import { buildGfsResourceLinks } from '../../../packages/desktop-app-links'
+import {
+  getGfsChildResourceSummary,
+  kubectlOut,
+  uniqueGfsFixtureName,
+} from '../../../tests/e2e/gfsUiFixtures'
 
 type GfsCrudFixture = {
   childName: string
@@ -16,6 +24,25 @@ type GfsResourceCrudJourneyInput = {
   page: Page
 }
 
+/**
+ * The Profile UI base the running control-api mints share links from. Read
+ * from the live container rather than the overlay so the expectation follows
+ * whatever the cluster under test was actually deployed with.
+ */
+function controlApiProfileUiBase(): string {
+  return kubectlOut([
+    '-n',
+    'control-plane',
+    'exec',
+    'deploy/control-api',
+    '-c',
+    'control-api',
+    '--',
+    'printenv',
+    'CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL',
+  ]).trim()
+}
+
 export async function exerciseGfsResourceCrudJourney({
   baseUi,
   fixture,
@@ -27,22 +54,30 @@ export async function exerciseGfsResourceCrudJourney({
     await expect(row).toBeVisible({ timeout: 20_000 })
     const actionsButton = row.getByRole('button', { name: `Actions for ${fixture.name}` })
     await actionsButton.click()
-    const copyButton = page.getByRole('menuitem', { name: 'Copy GFS link' })
+    await page.getByRole('menuitem', { name: 'Share' }).hover()
+    const shareMenu = page.getByRole('menu', { name: `Share options for ${fixture.name}` })
+    const copyButton = shareMenu.getByRole('menuitem', { name: 'Copy link' })
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {
       origin: new URL(baseUi).origin,
     })
-    await expect(copyButton).toHaveAttribute('title', fixture.uri)
+    await expect(copyButton).toHaveAttribute('title', 'Copies a shareable EvenDrive link')
+    const { webLink } = buildGfsResourceLinks(controlApiProfileUiBase(), fixture.uri)
     await copyButton.click()
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(fixture.uri)
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(webLink)
+    await expect(page.getByText('EvenDrive link copied.').last()).toBeVisible()
     await actionsButton.click()
-    await page.getByRole('menuitem', { name: 'Manage access' }).click()
+    await page.getByRole('menuitem', { name: 'Share' }).hover()
+    await page
+      .getByRole('menu', { name: `Share options for ${fixture.name}` })
+      .getByRole('menuitem', { name: 'Share' })
+      .click()
     await expect(
-      page.getByRole('dialog', { name: `Manage folder ${fixture.name}`, exact: true })
+      page.getByRole('dialog', { name: `Share folder ${fixture.name}`, exact: true })
     ).toBeVisible()
   })
 
   await test.step('operator creates, uploads, renames, replaces, and deletes resources from the folder UI', async () => {
-    await page.getByRole('button', { name: 'Close manage dialog' }).click()
+    await page.getByRole('button', { name: 'Close share dialog' }).click()
     await folderRow(fixture.name).getByRole('button', { name: fixture.name, exact: true }).click()
     const currentResources = page.getByRole('list', { name: 'Current folder resources' })
     await expect(
@@ -105,7 +140,11 @@ export async function exerciseGfsResourceCrudJourney({
       .toMatchObject({ name: uploadName, kind: 'file', bytes: 18, deleted: false })
 
     const renamedName = uploadName.replace('.txt', '-renamed.txt')
-    const uploadRow = currentResources.getByRole('listitem').filter({ hasText: uploadName }).first()
+    // .txt files are previewable, so their rows render as role="button"
+    // labelled "Open <name>" instead of exposing the listitem role.
+    const openableRow = (name: string) =>
+      currentResources.getByRole('button', { name: `Open ${name}`, exact: true })
+    const uploadRow = openableRow(uploadName)
     await expect(uploadRow).toBeVisible({ timeout: 15_000 })
     await uploadRow.getByRole('button', { name: `Actions for ${uploadName}` }).click()
     await page.getByRole('menuitem', { name: 'Rename' }).click()
@@ -124,10 +163,7 @@ export async function exerciseGfsResourceCrudJourney({
       )
       .toMatchObject({ name: renamedName, kind: 'file', deleted: false })
 
-    const renamedRow = currentResources
-      .getByRole('listitem')
-      .filter({ hasText: renamedName })
-      .first()
+    const renamedRow = openableRow(renamedName)
     await renamedRow.getByRole('button', { name: `Actions for ${renamedName}` }).click()
     await page.getByLabel(`Replace ${renamedName}`).setInputFiles({
       name: renamedName,
@@ -146,10 +182,7 @@ export async function exerciseGfsResourceCrudJourney({
       )
       .toMatchObject({ bytes: 27, deleted: false })
 
-    const deleteRow = currentResources
-      .getByRole('listitem')
-      .filter({ hasText: renamedName })
-      .first()
+    const deleteRow = openableRow(renamedName)
     await deleteRow.getByRole('button', { name: `Actions for ${renamedName}` }).click()
     await page.getByRole('menuitem', { name: 'Delete' }).click()
     await page
@@ -170,9 +203,7 @@ export async function exerciseGfsResourceCrudJourney({
         { timeout: 15_000, intervals: [250, 500, 1_000] }
       )
       .toMatchObject({ deleted: true })
-    await expect(
-      currentResources.getByRole('listitem').filter({ hasText: renamedName })
-    ).toHaveCount(0)
+    await expect(openableRow(renamedName)).toHaveCount(0)
 
     await page
       .getByRole('navigation', { name: 'Breadcrumb' })
@@ -182,9 +213,13 @@ export async function exerciseGfsResourceCrudJourney({
     await folderRow(fixture.name)
       .getByRole('button', { name: `Actions for ${fixture.name}` })
       .click()
-    await page.getByRole('menuitem', { name: 'Manage access' }).click()
+    await page.getByRole('menuitem', { name: 'Share' }).hover()
+    await page
+      .getByRole('menu', { name: `Share options for ${fixture.name}` })
+      .getByRole('menuitem', { name: 'Share' })
+      .click()
     await expect(
-      page.getByRole('dialog', { name: `Manage folder ${fixture.name}`, exact: true })
+      page.getByRole('dialog', { name: `Share folder ${fixture.name}`, exact: true })
     ).toBeVisible()
   })
 }

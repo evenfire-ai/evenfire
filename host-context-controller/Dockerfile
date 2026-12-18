@@ -1,4 +1,4 @@
-FROM node:24-alpine AS builder
+FROM node:24.22.3-alpine AS builder
 
 WORKDIR /app
 
@@ -12,6 +12,8 @@ COPY packages/network-policy-core ./packages/network-policy-core
 # host-context-controller's npm ci because it resolves the provider set from it
 # (R4).
 COPY packages/llm-providers ./packages/llm-providers
+COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY host-context-controller/package*.json ./host-context-controller/
 WORKDIR /app/host-context-controller
 
@@ -26,7 +28,7 @@ COPY host-context-controller/src ./src
 RUN npm run build
 
 # Production stage
-FROM node:24-alpine
+FROM node:24.22.3-alpine
 
 WORKDIR /app
 
@@ -39,6 +41,8 @@ COPY packages/network-policy-core ./packages/network-policy-core
 # Shared prebuilt data-only providers package (no build step) — same file:
 # dependency the production npm ci below resolves against (R4).
 COPY packages/llm-providers ./packages/llm-providers
+COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY host-context-controller/package*.json ./host-context-controller/
 WORKDIR /app/host-context-controller
 RUN npm ci --omit=dev

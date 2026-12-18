@@ -2,8 +2,8 @@
 //
 // Shared primitives for the optional Desktop App QA recorder journeys.
 //
-// Contract: see docs/testing/optional-playwright-qa-recorder.md ("Extending the
-// recorder"). Every recorder journey is self-contained: it launches the real
+// Contract: see docs/testing/desktop-headful-journeys.md. Every recorder
+// journey is self-contained: it launches the real
 // Electron app headfully with video, signs in with the exact identity from
 // .env.qa-recorder, guards non-local targets, and requires an explicit opt-in
 // confirmation variable for any write, message, or paid provider call.
@@ -21,9 +21,20 @@ import {
 } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
+import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
 
 export const DESKTOP_APP_ROOT = path.resolve(__dirname, '../..')
 export const MAIN_ENTRY = path.join(DESKTOP_APP_ROOT, 'dist/main.js')
+
+export function validateMainEntry(mainEntry: string): void {
+  if (!path.isAbsolute(mainEntry) || !mainEntry.endsWith(`${path.sep}dist${path.sep}main.js`)) {
+    throw new Error('Desktop mainEntry must be an absolute path ending in dist/main.js.')
+  }
+  if (!fs.existsSync(mainEntry) || !fs.statSync(mainEntry).isFile()) {
+    throw new Error(`Desktop app build missing at ${mainEntry}. Run npm run build first.`)
+  }
+}
+
 export const EXTERNAL_REST_API_BASE_URL =
   process.env.EXTERNAL_REST_API_BASE_URL ||
   process.env.EXTERNAL_REST_API_URL ||
@@ -121,16 +132,27 @@ export function configuredHostRef(): string {
  * 1280x720 WebM. Returns the app handle and its first window page. Caller owns
  * closing the app (use finalizeRecording in a finally block) so the video file
  * is finalized on disk.
+ * `launch.executablePath` pins the Electron binary; `launch.beforeFirstWindow`
+ * receives the app before its first window opens (to attach output streams).
  */
-export async function launchDesktopApp(testInfo: TestInfo): Promise<{
+export async function launchDesktopApp(
+  testInfo: TestInfo,
+  isolationTarget?: string,
+  mainEntry: string = MAIN_ENTRY,
+  launch: {
+    executablePath?: string
+    beforeFirstWindow?: (app: ElectronApplication) => void
+  } = {}
+): Promise<{
   app: ElectronApplication
   page: Page
 }> {
-  if (!fs.existsSync(MAIN_ENTRY)) {
-    throw new Error(`Desktop app build missing at ${MAIN_ENTRY}. Run npm run build first.`)
-  }
+  validateMainEntry(mainEntry)
 
-  const userDataDir = testInfo.outputPath('electron-user-data')
+  const isolationRunDir = testInfo.outputPath('electron-isolation')
+  const userDataDir = isolationTarget
+    ? path.join(isolationRunDir, 'user-data')
+    : testInfo.outputPath('electron-user-data')
   const videoDir = testInfo.outputPath('video')
   fs.mkdirSync(userDataDir, { recursive: true })
   fs.mkdirSync(videoDir, { recursive: true })
@@ -138,13 +160,27 @@ export async function launchDesktopApp(testInfo: TestInfo): Promise<{
   const slowMo = Number(process.env.QA_RECORDER_SLOW_MO_MS ?? 75)
 
   const app = await electron.launch({
-    args: [`--user-data-dir=${userDataDir}`, MAIN_ENTRY],
+    executablePath: launch.executablePath,
+    args: [`--user-data-dir=${userDataDir}`, mainEntry],
     env: {
       ...process.env,
       ELECTRON_RENDERER_URL: '',
       EXTERNAL_REST_API_BASE_URL,
       RPC_PROXY_BASE_URL,
-      CLERUM_DESKTOP_CONFIG_PATH: path.join(userDataDir, 'runtime-config.json'),
+      CLERUM_DESKTOP_CONFIG_PATH: path.join(
+        isolationTarget ? isolationRunDir : userDataDir,
+        'runtime-config.json'
+      ),
+      ...(isolationTarget
+        ? {
+            EVENFIRE_DEV_ISOLATION: '1',
+            EVENFIRE_DEV_ISOLATION_RUN_DIR: isolationRunDir,
+            EVENFIRE_DEV_ISOLATION_TARGET: isolationTarget,
+            EVENFIRE_DEV_ISOLATION_REST_URL: EXTERNAL_REST_API_BASE_URL,
+            EVENFIRE_DEV_ISOLATION_RPC_URL: RPC_PROXY_BASE_URL,
+            EVENFIRE_DEV_ISOLATION_APP_PATH: path.dirname(mainEntry),
+          }
+        : {}),
     },
     recordVideo:
       process.env.QA_RECORDER_VIDEO === '0'
@@ -160,6 +196,7 @@ export async function launchDesktopApp(testInfo: TestInfo): Promise<{
     slowMo: Number.isFinite(slowMo) ? slowMo : 75,
   })
 
+  launch.beforeFirstWindow?.(app)
   const actualUserDataDir = await app.evaluate(({ app: electronApp }) =>
     electronApp.getPath('userData')
   )
@@ -228,9 +265,11 @@ export async function visitSettingsTab(
   await expect(page.getByRole('tabpanel')).toContainText(expectedContent)
 }
 
-/** Expand footer Resources submenu and click one of its items by test id. */
+/** Open a footer data item (Agents / Connectors / Plugins) by test id. */
 export async function openResourcesNavItem(page: Page, itemTestId: string): Promise<void> {
   const item = page.getByTestId(itemTestId)
+  // Top-level items (e.g. nav-files) are always visible; the data items now
+  // hang directly off the footer Settings popover — no "Resources" submenu.
   if (!(await item.isVisible().catch(() => false))) {
     const settingsMenu = page.getByTestId('nav-settings-menu')
     await expect(settingsMenu).toBeVisible({ timeout: 15_000 })
@@ -238,12 +277,6 @@ export async function openResourcesNavItem(page: Page, itemTestId: string): Prom
       await settingsMenu.click()
     }
     await expect(settingsMenu).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 })
-
-    const resourcesMenu = page.getByTestId('nav-data-menu')
-    await expect(resourcesMenu).toBeVisible({ timeout: 15_000 })
-    if (!(await item.isVisible().catch(() => false))) {
-      await resourcesMenu.click()
-    }
   }
   await expect(item).toBeVisible({ timeout: 15_000 })
   await item.click()
@@ -259,47 +292,8 @@ export async function openAgentsPage(page: Page): Promise<void> {
  * Uses exact identity (no first-available fallback), per the recorder contract.
  */
 export async function openExactAgentChat(page: Page, hostRef: string): Promise<void> {
-  const settingsMenu = page.getByTestId('nav-settings-menu')
-  if ((await settingsMenu.getAttribute('aria-expanded')) !== 'true') {
-    await settingsMenu.click()
-  }
-
-  const resourcesMenu = page.getByTestId('nav-data-menu')
-  await expect(resourcesMenu).toBeVisible()
-  if ((await resourcesMenu.getAttribute('aria-expanded')) !== 'true') {
-    await resourcesMenu.click()
-  }
-
-  await page.getByTestId('nav-agents').click()
-  const chatInput = page.getByRole('textbox', { name: 'Agent message composer' })
-  const exactAgent = page.locator('.agents-table-row-clickable', { hasText: hostRef }).first()
-  const emptyState = page.getByText('No agents available')
-  await expect(chatInput.or(exactAgent).or(emptyState)).toBeVisible({ timeout: 20_000 })
-
-  if (await emptyState.isVisible().catch(() => false)) {
-    throw new Error(`No agents are available for the configured Desktop test user.`)
-  }
-  if (await exactAgent.isVisible().catch(() => false)) {
-    await exactAgent.click()
-  }
-
-  await page.getByTestId('nav-chat').click()
-  const switchAgent = page.getByRole('button', { name: /^Switch chat agent$/ })
-  await expect(switchAgent).toBeVisible({ timeout: 20_000 })
-
-  if (
-    !(await chatInput.isVisible().catch(() => false)) ||
-    !(await switchAgent
-      .getByText(hostRef, { exact: true })
-      .isVisible()
-      .catch(() => false))
-  ) {
-    await switchAgent.click()
-    await page.getByRole('menuitem', { name: hostRef, exact: true }).click()
-  }
-
-  await expect(chatInput).toBeVisible({ timeout: 20_000 })
-  await expect(switchAgent).toContainText(hostRef)
+  await openAgentsPage(page)
+  await startAgentChatFromFleet(page, hostRef)
 }
 
 /** Send a chat message and wait for a non-empty assistant response. */

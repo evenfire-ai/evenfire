@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { SPEC_HASH_ANNOTATION, computeSpecHash, specHashUnchanged, stampSpecHash } from './specHash'
+import { PRE_DEPLOY_ANNOTATION } from './mcpDelegation'
+import {
+  HASH_EXCLUDED_ANNOTATIONS,
+  SPEC_HASH_ANNOTATION,
+  computeSpecHash,
+  controllerOwnerUidMatches,
+  specHashUnchanged,
+  stampSpecHash,
+} from './specHash'
 
 describe('computeSpecHash', () => {
   it('is stable across object key ordering (canonical)', () => {
@@ -40,8 +48,12 @@ describe('computeSpecHash', () => {
   })
 
   it('changes when the spec changes', () => {
-    const a = { spec: { replicas: 1, template: { spec: { containers: [{ image: 'nginx:1' }] } } } }
-    const b = { spec: { replicas: 1, template: { spec: { containers: [{ image: 'nginx:2' }] } } } }
+    const a = {
+      spec: { replicas: 1, template: { spec: { containers: [{ image: 'nginx:1.30.7-alpine' }] } } },
+    }
+    const b = {
+      spec: { replicas: 1, template: { spec: { containers: [{ image: 'nginx:1.31.9-alpine' }] } } },
+    }
     expect(computeSpecHash(a)).not.toBe(computeSpecHash(b))
   })
 
@@ -49,6 +61,31 @@ describe('computeSpecHash', () => {
     const a = { metadata: { labels: { 'clerum.io/recipe': 'r1' } }, spec: { replicas: 1 } }
     const b = { metadata: { labels: { 'clerum.io/recipe': 'r2' } }, spec: { replicas: 1 } }
     expect(computeSpecHash(a)).not.toBe(computeSpecHash(b))
+  })
+
+  // Issue #413: WRC step 7b injects `pre-deploy: "true"` and step 9a omits it, for
+  // the SAME McpServer in the SAME pass. If the hash counted this annotation the two
+  // manifests would never converge and the idempotency gate would fire a replace
+  // twice every pass forever. Excluding it makes 7b and 9a hash identically.
+  it('ignores the pre-deploy handshake annotation (7b/9a convergence)', () => {
+    const nineA = {
+      metadata: { name: 'srv', namespace: 'mcp-server', labels: { 'clerum.io/recipe': 'r1' } },
+      spec: { transport: 'stdio' },
+    }
+    const sevenB = {
+      metadata: {
+        name: 'srv',
+        namespace: 'mcp-server',
+        labels: { 'clerum.io/recipe': 'r1' },
+        annotations: { [PRE_DEPLOY_ANNOTATION]: 'true' },
+      },
+      spec: { transport: 'stdio' },
+    }
+    expect(computeSpecHash(sevenB)).toBe(computeSpecHash(nineA))
+  })
+
+  it('keeps HASH_EXCLUDED_ANNOTATIONS in sync with PRE_DEPLOY_ANNOTATION', () => {
+    expect(HASH_EXCLUDED_ANNOTATIONS).toContain(PRE_DEPLOY_ANNOTATION)
   })
 })
 
@@ -98,5 +135,29 @@ describe('specHashUnchanged', () => {
     stampSpecHash(desired)
     expect(specHashUnchanged(desired, { metadata: {} })).toBe(false)
     expect(specHashUnchanged(desired, null)).toBe(false)
+  })
+})
+
+describe('controllerOwnerUidMatches', () => {
+  const owned = (uid: string, controller = true) => ({
+    metadata: { ownerReferences: [{ controller, uid }] },
+  })
+
+  it('matches when both sides name the same controller owner uid', () => {
+    expect(controllerOwnerUidMatches(owned('uid-a'), owned('uid-a'))).toBe(true)
+  })
+
+  it('does not match when the controller owner uid differs', () => {
+    expect(controllerOwnerUidMatches(owned('uid-new'), owned('uid-old'))).toBe(false)
+  })
+
+  it('does not match when only one side has a controller owner', () => {
+    expect(controllerOwnerUidMatches(owned('uid-a'), { metadata: {} })).toBe(false)
+    expect(controllerOwnerUidMatches({ metadata: {} }, owned('uid-a'))).toBe(false)
+  })
+
+  it('matches when neither side has a controller owner', () => {
+    expect(controllerOwnerUidMatches({ metadata: {} }, { metadata: {} })).toBe(true)
+    expect(controllerOwnerUidMatches(owned('uid-a', false), owned('uid-b', false))).toBe(true)
   })
 })

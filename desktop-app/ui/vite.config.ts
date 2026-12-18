@@ -29,6 +29,10 @@ export default defineConfig({
       '@types': path.resolve(__dirname, 'src/types'),
     },
   },
+  optimizeDeps: {
+    // These linked workspace packages are CommonJS; prebundle them for Vite's dev server.
+    include: ['@clerum/gfs-interaction-policy', '@clerum/desktop-app-links'],
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,

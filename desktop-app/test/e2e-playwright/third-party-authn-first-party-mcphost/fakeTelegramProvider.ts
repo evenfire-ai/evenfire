@@ -2,6 +2,7 @@ import { expect } from '@playwright/test'
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import net from 'node:net'
 import { K8S_CONTEXT } from '../workflowUi'
+import { classifyTelegramAuthorizationSignal } from './telegramAuthorizationSignal'
 
 export const CHANNELS_NS = 'channels'
 export const TELEGRAM_PROVIDER_DEPLOYMENT = 'e2e-telegram-provider'
@@ -1110,29 +1111,7 @@ export function channelReaderProviderMessageAuthorizationSignal(params: {
     undefined,
     15_000
   )
-  const providerEventId = `telegram:${params.providerChannelId}:${params.messageId}`
-  const providerEventMarker = `[Main]   Provider Event: ${providerEventId}`
-  const providerEventOffset = logs.lastIndexOf(providerEventMarker)
-  if (providerEventOffset >= 0) {
-    const controlPlaneDenial =
-      `[Main] Ignoring unauthorized telegram message from ${params.providerUserId} ` +
-      `in ${params.providerChannelId}`
-    return logs.slice(providerEventOffset).includes(controlPlaneDenial)
-      ? `control-plane-denied:${providerEventId}`
-      : `control-plane-pending:${providerEventId}`
-  }
-
-  const adapterDenial = logs
-    .split('\n')
-    .find(
-      line =>
-        line.includes('[Telegram] Ignoring message') &&
-        line.includes(params.providerChannelId) &&
-        (line.includes(params.providerUserId) || !line.includes('unauthorized user'))
-    )
-  return adapterDenial
-    ? `adapter-denied:${params.providerChannelId}:${params.providerUserId}`
-    : 'pending'
+  return classifyTelegramAuthorizationSignal(logs, params)
 }
 
 export function expectChannelReaderHasNoProviderHttpIngress(hostName = 'chatllm'): void {

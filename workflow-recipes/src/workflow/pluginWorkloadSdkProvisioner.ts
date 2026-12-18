@@ -2,9 +2,11 @@ import * as k8s from '@kubernetes/client-node'
 import { randomBytes } from 'node:crypto'
 import { type Logger, createLogger } from '../observability/logger'
 import { getErrorCode } from '../reconciler/k8sErrors'
+import type { NetworkPolicyConflictReason } from '../reconciler/networkPolicyConvergence'
 import { effectiveWorkflowContextRefForSpec } from '../reconciler/workflowContext'
 import type { WorkflowRecipeSpec } from '../types'
 import { resolveEagerSdkMcpHostAgent } from './agentResolution'
+import type { CodexRecipeVerdict } from './codexRecipeVerdict'
 import {
   deletePodIfExists,
   getContainerWaitingReason,
@@ -24,6 +26,7 @@ import {
   buildMcpHostPod,
   declaredPluginWorkloadSdkCapabilities,
   pluginWorkloadSdkRuntimeContractHash,
+  recipeDeclaresGrokSubscription,
 } from './podFactory'
 import {
   PLUGIN_WORKLOAD_SDK_LEGACY_TOKEN_DATA_KEY,
@@ -31,6 +34,11 @@ import {
   buildPluginWorkloadSdkTokenSecretName,
 } from './resourceNames'
 import type { WorkflowRuntimePlan } from './runtimePlan'
+import {
+  type PluginWorkloadSdkCodexBindingProof,
+  readVerifiedSdkOnlyCodexBinding,
+} from './sdkOnlyCodexBinding'
+import { readVerifiedSdkOnlyGrokBinding } from './sdkOnlyGrokBinding'
 import { buildPluginWorkloadSdkTokenSecret } from './secretFactory'
 import type { WorkflowConfig } from './types'
 
@@ -41,10 +49,90 @@ export type EagerSdkMcpHostStatus =
   | 'failed'
   | 'provider_unavailable'
 
+/**
+ * What one policy apply could not converge. A conflict names a live policy
+ * another controller owns; WRC leaves it untouched. A pending retry means a
+ * policy was left unwritten for a later pass: it was terminating, or still
+ * contended after the bounded apply rounds. An apply prunes nothing, so it
+ * says nothing about the prune or the legacy policy.
+ */
+export type WorkflowNetworkPolicyApplySummary = {
+  conflicts: { policy: string; reason: NetworkPolicyConflictReason }[]
+  retryPending: boolean
+}
+
+/**
+ * What a prune pass established about the run-lane policies the spec no
+ * longer wants: `converged` when every DELETE it owed landed (2xx or 404),
+ * `pending` when one did not (a non-404 DELETE), and `unevaluated` when its
+ * LIST failed, so it could not tell which policies were owed a DELETE at all.
+ */
+export type NetworkPolicyPruneFact = 'converged' | 'pending' | 'unevaluated'
+
+/**
+ * What a pass established about the legacy
+ * `<recipe>-mcp-servers-egress-internet` policy, deleted by name because it
+ * may carry no labels: `removed` when its DELETE landed (2xx or 404) or an
+ * earlier DELETE already did, `pending` when it did not.
+ */
+export type NetworkPolicyLegacyFact = 'removed' | 'pending'
+
+/**
+ * What one full `applyWorkflowNetworkPolicies` pass (apply, prune and legacy
+ * delete) established. Every field is required: an absent fact is never
+ * read as "carry the published one".
+ */
+export type NetworkPolicyPassSummary = WorkflowNetworkPolicyApplySummary & {
+  prune: NetworkPolicyPruneFact
+  legacy: NetworkPolicyLegacyFact
+}
+
+export type EagerSdkMcpHostResult = {
+  status: EagerSdkMcpHostStatus
+  /**
+   * Undefined when the pass returned before applying the policies. An empty
+   * summary would claim every policy converged and clear a published conflict.
+   */
+  networkPolicies?: NetworkPolicyPassSummary
+}
+
+/** Why the mcp-host runtime JWT Secret was reminted. */
+export type McpHostRuntimeTokenRefreshReason = 'scope' | 'binding' | 'ttl'
+
+export type McpHostRuntimeTokenRefreshResult = {
+  reminted: boolean
+  reason?: McpHostRuntimeTokenRefreshReason
+  /** Secret annotation; eager pods must match or they still carry a stale env JWT. */
+  tokenGeneration?: string
+}
+
+export const NO_MCP_HOST_RUNTIME_TOKEN_REFRESH: McpHostRuntimeTokenRefreshResult = {
+  reminted: false,
+}
+
+/** Env-injected access/refresh JWTs only update on a new process. */
+export function eagerMcpHostRequiresTokenRoll(
+  result: McpHostRuntimeTokenRefreshResult | void
+): boolean {
+  return result?.reminted === true && (result.reason === 'scope' || result.reason === 'binding')
+}
+
+/** Prior remint patched the Secret; the running process may still have the old JWT. */
+export function eagerMcpHostPodTokenGenerationDrift(
+  result: McpHostRuntimeTokenRefreshResult | void,
+  podGeneration?: string
+): boolean {
+  const expected = result?.tokenGeneration
+  if (!expected) return false
+  return podGeneration !== expected
+}
+
 export interface EagerSdkBootstrapProof {
   ready: true
-  contractVersion: 2
+  contractVersion: 2 | 3
   podUid: string
+  codexBinding?: PluginWorkloadSdkCodexBindingProof
+  subscriptionBinding?: PluginWorkloadSdkCodexBindingProof
   provider?: string
   model?: string
   policyReady?: boolean
@@ -86,16 +174,20 @@ export type PluginWorkloadSdkProvisionerDeps = {
     namespace: string,
     recipeName: string,
     runtimeScopeRecipeName: string,
-    spec: WorkflowRecipeSpec
-  ) => Promise<void>
+    spec: WorkflowRecipeSpec,
+    recipeUid: string | undefined,
+    codexVerdict: CodexRecipeVerdict
+  ) => Promise<McpHostRuntimeTokenRefreshResult | void>
   applyWorkflowNetworkPolicies: (
     recipeName: string,
     recipeUid: string,
     spec: WorkflowRecipeSpec,
     runtime: WorkflowRuntimePlan,
     awaitsTriggeredRun: boolean,
-    eagerSdkMcpHost: boolean
-  ) => Promise<void>
+    codexProjection: CodexRecipeVerdict['projection'],
+    eagerSdkMcpHost: boolean,
+    grokProjection?: CodexRecipeVerdict['grokProjection']
+  ) => Promise<NetworkPolicyPassSummary>
   ensureMcpHostHeadlessService: (recipeName: string) => Promise<void>
   createIfNotExists: (createFn: () => Promise<unknown>, label: string) => Promise<boolean>
   safeDelete: (deleteFn: () => Promise<unknown>) => Promise<void>
@@ -164,6 +256,11 @@ export class PluginWorkloadSdkProvisioner {
    * Idempotent: safe to call on every reconcile. The mcp-host bootstrap is an
    * identity-only handshake, so re-delivering the same provider/model after a
    * pod restart simply re-arms the SDK LLM binding.
+   *
+   * Known limit: the NetworkPolicy apply summary is returned only when the
+   * function returns. If the pod half throws after the apply, the summary is
+   * discarded: ownership conflicts the apply already evaluated are not
+   * published, and its `retryPending` is lost for that pass.
    */
   async ensureEagerSdkMcpHost(
     recipeName: string,
@@ -174,8 +271,16 @@ export class PluginWorkloadSdkProvisioner {
     runtime: WorkflowRuntimePlan,
     opts: {
       mcpHostPhase: string | undefined
+      /**
+       * The caller's ONE Codex verdict for this pass. Required, and
+       * deliberately not a pair of optional derived fields: an optional
+       * `codexBindingUndecidable` defaulting to false is a flag a future
+       * caller can silently omit, which is precisely how a binding-less v3
+       * configure reached a live host.
+       */
+      codexVerdict: CodexRecipeVerdict
     }
-  ): Promise<EagerSdkMcpHostStatus> {
+  ): Promise<EagerSdkMcpHostResult> {
     const log = createLogger('wrc', recipeName)
     const capabilities = declaredPluginWorkloadSdkCapabilities(spec.pluginWorkloadSdk)
     const requiresPromptBridge = capabilities.includes('promptBridge')
@@ -186,19 +291,56 @@ export class PluginWorkloadSdkProvisioner {
         'Plugin Workload SDK promptBridge declared but no agent is resolvable; ' +
           'declare spec.agent with provider+model to bind the eager mcp-host'
       )
-      return 'failed'
+      return { status: 'failed' }
     }
 
-    await this.deps.ensureMcpHostSecrets(namespace, recipeName, runtimeScopeRecipeName, spec)
+    const tokenRefresh = await this.deps.ensureMcpHostSecrets(
+      namespace,
+      recipeName,
+      runtimeScopeRecipeName,
+      spec,
+      recipeUid,
+      opts.codexVerdict
+    )
 
-    await this.deps.applyWorkflowNetworkPolicies(
+    const networkPolicies = await this.deps.applyWorkflowNetworkPolicies(
       recipeName,
       recipeUid,
       spec,
       runtime,
       /* awaitsTriggeredRun */ true,
-      /* eagerSdkMcpHost */ true
+      opts.codexVerdict.projection,
+      /* eagerSdkMcpHost */ true,
+      opts.codexVerdict.grokProjection
     )
+
+    const status = await this.provisionEagerSdkMcpHostPod(
+      recipeName,
+      namespace,
+      runtimeScopeRecipeName,
+      spec,
+      opts,
+      { log, capabilities, requiresPromptBridge, mcpHostAgent, tokenRefresh }
+    )
+    return { status, networkPolicies }
+  }
+
+  /** Pod lifecycle and bootstrap half of `ensureEagerSdkMcpHost`, after the policy apply. */
+  private async provisionEagerSdkMcpHostPod(
+    recipeName: string,
+    namespace: string,
+    runtimeScopeRecipeName: string,
+    spec: WorkflowRecipeSpec,
+    opts: { mcpHostPhase: string | undefined; codexVerdict: CodexRecipeVerdict },
+    pass: {
+      log: Logger
+      capabilities: ReturnType<typeof declaredPluginWorkloadSdkCapabilities>
+      requiresPromptBridge: boolean
+      mcpHostAgent: ReturnType<typeof resolveEagerSdkMcpHostAgent>
+      tokenRefresh: McpHostRuntimeTokenRefreshResult | void
+    }
+  ): Promise<EagerSdkMcpHostStatus> {
+    const { log, capabilities, requiresPromptBridge, mcpHostAgent, tokenRefresh } = pass
 
     await this.deps.ensureMcpHostHeadlessService(recipeName)
 
@@ -218,6 +360,12 @@ export class PluginWorkloadSdkProvisioner {
         mountWorkflowOutput: false,
         pluginWorkloadSdkCapabilities: capabilities,
         pluginWorkloadSdkRuntimeMode: 'sdk-only',
+        grokSubscriptionEnabled: this.deps.config.grokSubscriptionEnabled === true,
+        recipeAgentProvider: mcpHostAgent?.provider,
+        recipeDeclaresGrok: recipeDeclaresGrokSubscription(spec),
+        ...(tokenRefresh?.tokenGeneration
+          ? { runtimeTokenGeneration: tokenRefresh.tokenGeneration }
+          : {}),
       }
     )
     const desiredRuntimeContractHash = pluginWorkloadSdkRuntimeContractHash(desiredMcpHostPod)
@@ -239,16 +387,10 @@ export class PluginWorkloadSdkProvisioner {
       }
     }
 
-    // Image-drift roll. The eager SDK mcp-host is a bare Pod (no Deployment),
-    // so a platform mcp-host image bump never reaches a long-lived recipe on
-    // its own: createIfNotExists is a no-op while the stale pod stays healthy,
-    // and there is no owning controller to perform a rolling update. A recipe
-    // deployed before an mcp-host release therefore keeps serving SDK routes
-    // from the old image (e.g. a pre-recipients-endpoint pod returns 404 for
-    // GET /sdk/v1/client-notifications/recipients). Roll the pod so the next
-    // reconcile recreates it from config.mcpHostImage. Safe on this path: the
-    // eager pod hosts only the always-on SDK server and produces no run
-    // artifacts, and no triggered run is in flight (see ensureEagerSdkMcpHost).
+    // Runtime JWT scope/binding remint, plus a Secret/Pod generation residue
+    // when a prior remint patched the Secret but the roll failed. Access/refresh
+    // tokens are env-injected on a bare Pod; Secret scopes matching is not proof
+    // that process.env was refreshed.
     if (mcpHostPhase === 'Running' || mcpHostPhase === 'Pending') {
       const runningPod = await readMcpHostPodDriftStateIfExists(
         this.deps.coreApi,
@@ -258,6 +400,22 @@ export class PluginWorkloadSdkProvisioner {
       if (runningPod?.deleting) {
         return 'deploying'
       }
+      const tokenRoll =
+        eagerMcpHostRequiresTokenRoll(tokenRefresh) ||
+        eagerMcpHostPodTokenGenerationDrift(tokenRefresh, runningPod?.tokenGeneration)
+      if (tokenRoll) {
+        log.info('Plugin Workload SDK eager mcp-host runtime token drift; rolling Pod', {
+          reason: tokenRefresh?.reason,
+          secretTokenGeneration: tokenRefresh?.tokenGeneration,
+          podTokenGeneration: runningPod?.tokenGeneration,
+        })
+        await this.rollEagerSdkMcpHostPod(recipeName)
+        return 'deploying'
+      }
+      // Image-drift roll. The eager SDK mcp-host is a bare Pod (no Deployment),
+      // so a platform mcp-host image bump never reaches a long-lived recipe on
+      // its own: createIfNotExists is a no-op while the stale pod stays healthy,
+      // and there is no owning controller to perform a rolling update.
       const imageDrift = runningPod?.image !== this.deps.config.mcpHostImage
       const runtimeContractDrift = runningPod?.runtimeContractHash !== desiredRuntimeContractHash
       if (runningPod && (imageDrift || runtimeContractDrift)) {
@@ -323,8 +481,50 @@ export class PluginWorkloadSdkProvisioner {
     }
 
     if (promptBridge && !mcpHostAgent) return 'failed'
+    const brokerProjectionUncertain =
+      mcpHostAgent?.provider === 'codex-subscription'
+        ? opts.codexVerdict.projection.eligibility === 'uncertain'
+        : mcpHostAgent?.provider === 'grok-subscription'
+          ? opts.codexVerdict.grokProjection.eligibility === 'uncertain'
+          : false
+    if (brokerProjectionUncertain && promptBridge) {
+      const existing = this.eagerSdkBootstrapProofByRecipe.get(recipeName)
+      if (existing && existing.podUid !== readiness.uid) {
+        // Proof of a pod that has since been replaced. The new pod has never
+        // been configured, so its cached predecessor's proof must not be read
+        // as "this host already holds a Codex binding".
+        log.info('Plugin Workload SDK bootstrap proof belongs to a replaced pod; discarding', {
+          proofPodUid: existing.podUid,
+          podUid: readiness.uid,
+        })
+        this.eagerSdkBootstrapProofByRecipe.delete(recipeName)
+        return 'awaiting_policy'
+      }
+      if (
+        !existing ||
+        existing.policyReady === false ||
+        existing.contractVersion !== 3 ||
+        // The agent's own slot only: a proof holding the other broker's
+        // binding says nothing about this host's grant.
+        !(mcpHostAgent?.provider === 'grok-subscription'
+          ? existing.subscriptionBinding
+          : existing.codexBinding) ||
+        existing.policyReason === 'codex_execution_binding_missing' ||
+        existing.policyReason === 'execution_binding_missing'
+      ) {
+        return 'awaiting_policy'
+      }
+      return 'ready'
+    }
+    // Both the skip decision above and this binding are fields of the SAME
+    // verdict the caller computed once for this pass. The provisioner never
+    // re-derives either after its own awaits.
+    const resolvedCodexBinding = opts.codexVerdict.hostBinding
+    const resolvedGrokBinding = opts.codexVerdict.grokBinding
+    const resolvedBrokerBinding =
+      mcpHostAgent?.provider === 'grok-subscription' ? resolvedGrokBinding : resolvedCodexBinding
     const capabilityFamily = promptBridge ? 'promptBridge' : 'clientNotifications'
-    const configureKey = `${readiness.uid}:${capabilityFamily}:${mcpHostAgent?.provider ?? 'none'}:${mcpHostAgent?.model ?? 'none'}`
+    const configureKey = `${readiness.uid}:${capabilityFamily}:${mcpHostAgent?.provider ?? 'none'}:${mcpHostAgent?.model ?? 'none'}:${resolvedBrokerBinding?.bindingHash ?? 'none'}`
     try {
       const wrcConfigureToken = await this.deps.tokenFactory.signWrcConfigureToken(
         recipeName,
@@ -337,7 +537,9 @@ export class PluginWorkloadSdkProvisioner {
               mcpHostAgent!.provider,
               mcpHostAgent!.model,
               mcpHostEndpoint,
-              wrcConfigureToken
+              wrcConfigureToken,
+              'promptBridge',
+              resolvedBrokerBinding
             )
           : await modelConfigHandler.configurePluginWorkloadSdkBootstrap(
               undefined,
@@ -347,13 +549,42 @@ export class PluginWorkloadSdkProvisioner {
               'clientNotifications'
             )
       if (result.status >= 400) {
+        // A pre-v3 mcp-host image answers the Codex bootstrap with a v2
+        // identity, which the broker rejects. That is a stale workload image,
+        // not a broker outage: charging it to the configure budget renders as
+        // "the configured provider is unavailable" and sends the operator
+        // looking for a credential problem. Record the stale contract as the
+        // pending policy reason instead.
+        if (
+          promptBridge &&
+          (mcpHostAgent?.provider === 'codex-subscription' ||
+            mcpHostAgent?.provider === 'grok-subscription') &&
+          result.body?.policyReason === 'codex_bootstrap_contract_stale'
+        ) {
+          log.warn(
+            'Plugin Workload SDK eager mcp-host answered the Codex bootstrap with a pre-v3 contract',
+            { status: result.status, podUid: readiness.uid }
+          )
+          this.eagerSdkBootstrapProofByRecipe.set(recipeName, {
+            ready: true,
+            contractVersion: 2,
+            podUid: readiness.uid,
+            provider: mcpHostAgent.provider,
+            model: mcpHostAgent.model,
+            policyReady: false,
+            policyState: 'contract_stale',
+            policyReason: 'codex_bootstrap_contract_stale',
+            verifiedAt: new Date().toISOString(),
+          })
+          return 'awaiting_policy'
+        }
         this.eagerSdkBootstrapProofByRecipe.delete(recipeName)
         return this.recordEagerConfigureFailure(recipeName, configureKey, log, {
           reason: 'Plugin Workload SDK eager mcp-host bootstrap returned an error',
           detail: { status: result.status },
         })
       }
-      const proof = parseEagerSdkBootstrapProof(result.body, readiness.uid)
+      const proof = parseEagerSdkBootstrapProof(result.body, readiness.uid, mcpHostAgent?.model)
       if (!proof) {
         this.eagerSdkBootstrapProofByRecipe.delete(recipeName)
         return this.recordEagerConfigureFailure(recipeName, configureKey, log, {
@@ -361,9 +592,72 @@ export class PluginWorkloadSdkProvisioner {
           detail: { status: result.status },
         })
       }
+      // The host must echo back exactly the binding WRC minted. A different
+      // binding is a broken host (or a mixed-up pod), not a pending policy:
+      // accepting it would let the recipe execute under a policy WRC never
+      // authorized. The hash covers all five binding fields.
+      //
+      // ORDER IS LOAD-BEARING: this check must stay BELOW the stale-contract
+      // arm in the `status >= 400` branch above. A pre-v3 host answers with no
+      // codexBinding at all, so against a non-null minted binding it compares
+      // `null !== <hash>` and would be charged here as a mismatched echo —
+      // converging on `provider_unavailable` and burying the stale-image reason
+      // under the very symptom that arm exists to replace. Moving this earlier
+      // silently reopens that.
+      if (
+        promptBridge &&
+        mcpHostAgent?.provider === 'codex-subscription' &&
+        (proof.codexBinding?.bindingHash ?? null) !== (resolvedCodexBinding?.bindingHash ?? null)
+      ) {
+        this.eagerSdkBootstrapProofByRecipe.delete(recipeName)
+        return this.recordEagerConfigureFailure(recipeName, configureKey, log, {
+          reason:
+            'Plugin Workload SDK bootstrap echoed a Codex binding that does not match the minted binding',
+          detail: {
+            status: result.status,
+            mintedBindingHash: resolvedCodexBinding?.bindingHash ?? null,
+            echoedBindingHash: proof.codexBinding?.bindingHash ?? null,
+          },
+        })
+      }
+      if (
+        promptBridge &&
+        mcpHostAgent?.provider === 'grok-subscription' &&
+        (proof.subscriptionBinding?.bindingHash ?? null) !==
+          (resolvedGrokBinding?.bindingHash ?? null)
+      ) {
+        this.eagerSdkBootstrapProofByRecipe.delete(recipeName)
+        return this.recordEagerConfigureFailure(recipeName, configureKey, log, {
+          reason:
+            'Plugin Workload SDK bootstrap echoed a Grok binding that does not match the minted binding',
+          detail: {
+            status: result.status,
+            mintedBindingHash: resolvedGrokBinding?.bindingHash ?? null,
+            echoedBindingHash: proof.subscriptionBinding?.bindingHash ?? null,
+          },
+        })
+      }
       this.eagerSdkBootstrapProofByRecipe.set(recipeName, proof)
       this.eagerSdkConfigureFailuresByRecipe.delete(recipeName)
       if (promptBridge && proof.policyReady === false) {
+        return 'awaiting_policy'
+      }
+      if (
+        promptBridge &&
+        mcpHostAgent?.provider === 'codex-subscription' &&
+        (proof.contractVersion !== 3 ||
+          !proof.codexBinding ||
+          proof.policyReason === 'codex_execution_binding_missing')
+      ) {
+        return 'awaiting_policy'
+      }
+      if (
+        promptBridge &&
+        mcpHostAgent?.provider === 'grok-subscription' &&
+        (proof.contractVersion !== 3 ||
+          !proof.subscriptionBinding ||
+          proof.policyReason === 'execution_binding_missing')
+      ) {
         return 'awaiting_policy'
       }
       if (clientNotifications && proof.clientNotificationsPolicyReady === false) {
@@ -530,7 +824,9 @@ export class PluginWorkloadSdkProvisioner {
 
 function parseEagerSdkBootstrapProof(
   body: Record<string, unknown>,
-  podUid: string
+  podUid: string,
+  /** Agent model WRC bootstrapped; a binding for another model is not ours. */
+  expectedModel: string | undefined
 ): EagerSdkBootstrapProof | null {
   if (body.capabilityFamily === 'clientNotifications') {
     if (
@@ -558,12 +854,64 @@ function parseEagerSdkBootstrapProof(
   if (
     body.configured !== true ||
     body.ready !== true ||
-    body.contractVersion !== 2 ||
+    (body.contractVersion !== 2 && body.contractVersion !== 3) ||
     typeof body.provider !== 'string' ||
     typeof body.model !== 'string' ||
     body.provider.length === 0 ||
     body.model.length === 0
   ) {
+    return null
+  }
+  if (
+    (body.provider === 'codex-subscription' || body.provider === 'grok-subscription') &&
+    body.contractVersion !== 3
+  ) {
+    return null
+  }
+  // Strict slots, matching mcp-host's bootstrap identity: Codex proof lives
+  // only in `codexBinding`, Grok proof only in `subscriptionBinding`. Neither
+  // provider's proof ever carries the other slot.
+  const codexBinding =
+    body.provider === 'codex-subscription'
+      ? parseCodexBindingProof(body.codexBinding, expectedModel)
+      : undefined
+  const subscriptionBinding =
+    body.provider === 'grok-subscription'
+      ? parseGrokBindingProof(body.subscriptionBinding, expectedModel)
+      : undefined
+  if (
+    body.provider === 'codex-subscription' &&
+    body.policyReason === 'codex_execution_binding_missing'
+  ) {
+    return {
+      ready: true,
+      contractVersion: 3,
+      podUid,
+      provider: body.provider,
+      model: body.model,
+      policyReady: false,
+      policyState: typeof body.policyState === 'string' ? body.policyState : 'binding_missing',
+      policyReason: 'codex_execution_binding_missing',
+      verifiedAt: new Date().toISOString(),
+    }
+  }
+  if (body.provider === 'grok-subscription' && body.policyReason === 'execution_binding_missing') {
+    return {
+      ready: true,
+      contractVersion: 3,
+      podUid,
+      provider: body.provider,
+      model: body.model,
+      policyReady: false,
+      policyState: typeof body.policyState === 'string' ? body.policyState : 'binding_missing',
+      policyReason: 'execution_binding_missing',
+      verifiedAt: new Date().toISOString(),
+    }
+  }
+  if (body.provider === 'codex-subscription' && !codexBinding) {
+    return null
+  }
+  if (body.provider === 'grok-subscription' && !subscriptionBinding) {
     return null
   }
   const hasPolicyProof =
@@ -579,11 +927,17 @@ function parseEagerSdkBootstrapProof(
     body.defaultModel === body.model
   return {
     ready: true,
-    contractVersion: 2,
+    contractVersion: body.contractVersion === 3 ? 3 : 2,
     podUid,
     provider: body.provider,
     model: body.model,
-    policyReady: body.policyReady !== false && hasPolicyProof,
+    ...(codexBinding ? { codexBinding } : {}),
+    ...(subscriptionBinding ? { subscriptionBinding } : {}),
+    policyReady:
+      body.policyReady !== false &&
+      hasPolicyProof &&
+      (body.provider !== 'codex-subscription' || Boolean(codexBinding)) &&
+      (body.provider !== 'grok-subscription' || Boolean(subscriptionBinding)),
     policyState: typeof body.policyState === 'string' ? body.policyState : 'unknown',
     ...(typeof body.policyReason === 'string' ? { policyReason: body.policyReason } : {}),
     verifiedAt: new Date().toISOString(),
@@ -606,4 +960,22 @@ function parseEagerSdkBootstrapProof(
       ? { clientNotificationsPolicyReason: body.clientNotificationsPolicyReason }
       : {}),
   }
+}
+
+function parseCodexBindingProof(
+  value: unknown,
+  expectedModel: string | undefined
+): PluginWorkloadSdkCodexBindingProof | undefined {
+  // No expected model means no pin is possible, and an unpinned binding could
+  // be for another model. Refuse the proof instead of accepting it blind.
+  if (!expectedModel) return undefined
+  return readVerifiedSdkOnlyCodexBinding(value, expectedModel) ?? undefined
+}
+
+function parseGrokBindingProof(
+  value: unknown,
+  expectedModel: string | undefined
+): PluginWorkloadSdkCodexBindingProof | undefined {
+  if (!expectedModel) return undefined
+  return readVerifiedSdkOnlyGrokBinding(value, expectedModel) ?? undefined
 }

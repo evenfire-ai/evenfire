@@ -14,6 +14,24 @@ import type { AddressInfo } from 'net'
 import * as os from 'os'
 import * as path from 'path'
 
+/**
+ * What console.log or console.error received, each line as the service wrote
+ * it. Once the logger loads, as it does first in the Host, it writes each such
+ * line as the msg of a JSON entry of its own; that msg is the line.
+ */
+function loggedLines(spy: { mock: { calls: unknown[][] } }): string[] {
+  return spy.mock.calls.map(call => {
+    const line = String(call[0])
+    try {
+      const entry = JSON.parse(line) as { msg?: unknown }
+      if (typeof entry?.msg === 'string' && entry.msg.startsWith('{')) return entry.msg
+    } catch {
+      // Not JSON: the line as written.
+    }
+    return line
+  })
+}
+
 // ─── RSA keypair for test tokens ─────────────────────────────────────────────
 
 let publicKeyPem: string
@@ -136,6 +154,17 @@ function setupArtifactSandbox(recipeName: string): string {
   return dir
 }
 
+function createOutsideTempFile(contents: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clerum-outside-'))
+  const file = path.join(dir, 'outside.txt')
+  fs.writeFileSync(file, contents)
+  return file
+}
+
+function removeOutsideTempFile(file: string): void {
+  fs.rmSync(path.dirname(file), { recursive: true, force: true })
+}
+
 function teardownArtifactSandbox(dir: string): void {
   if (ORIGINAL_OUTPUT_DIR === undefined) delete process.env.CLERUM_OUTPUT_DIR
   else process.env.CLERUM_OUTPUT_DIR = ORIGINAL_OUTPUT_DIR
@@ -249,16 +278,22 @@ describe('workflowRouter — JWT auth middleware', () => {
     }
   })
 
-  it('POST /execute with valid token + execute scope passes to handler (200 or 400)', async () => {
+  it.each([
+    { instruction: 'do it', status: 200 },
+    { instruction: null, status: 400 },
+    { instruction: 42, status: 400 },
+    { instruction: {}, status: 400 },
+    { instruction: [], status: 400 },
+  ])('validates the text instruction before executing: %j', async ({ instruction, status }) => {
     const token = await signWorkflowToken({ scopes: ['execute'] })
     const { baseUrl, server } = await createTestApp(publicKeyPem)
     try {
       const res = await fetch(`${baseUrl}/api/v1/workflow/execute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ stepId: 's1', instruction: 'do it' }),
+        body: JSON.stringify({ stepId: 's1', instruction }),
       })
-      expect([200, 400]).toContain(res.status)
+      expect(res.status).toBe(status)
     } finally {
       server.close()
     }
@@ -348,7 +383,26 @@ describe('workflowRouter — JWT auth middleware', () => {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({}),
       })
-      expect([200, 400]).toContain(res.status)
+      expect(res.status).toBe(200)
+    } finally {
+      server.close()
+    }
+  })
+
+  it('POST /configure maps configured:false to HTTP 400', async () => {
+    const token = await signWorkflowToken({ sub: 'wrc', scopes: ['configure'] })
+    const { baseUrl, server } = await createTestApp(publicKeyPem, true, {
+      configure: vi.fn().mockReturnValue({ configured: false, message: 'apiKey is required' }),
+    })
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/workflow/configure`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ provider: 'openai' }),
+      })
+      expect(res.status).toBe(400)
+      const body = (await res.json()) as { configured: boolean }
+      expect(body.configured).toBe(false)
     } finally {
       server.close()
     }
@@ -692,8 +746,7 @@ describe('workflowRouter — GET /artifacts/:filename', () => {
 
   it('returns 403 when the artifact path is a symlink', async () => {
     sandboxDir = setupArtifactSandbox('recipe-a')
-    const outsideFile = path.join(os.tmpdir(), `clerum-outside-${process.pid}-${Date.now()}.txt`)
-    fs.writeFileSync(outsideFile, 'secret outside output')
+    const outsideFile = createOutsideTempFile('secret outside output')
     fs.symlinkSync(outsideFile, path.join(sandboxDir, 'leak.md'))
     const token = await signWorkflowToken({
       sub: 'wrc',
@@ -710,7 +763,7 @@ describe('workflowRouter — GET /artifacts/:filename', () => {
       const body = (await res.json()) as { error: string }
       expect(body.error).toMatch(/symlink/i)
     } finally {
-      fs.rmSync(outsideFile, { force: true })
+      removeOutsideTempFile(outsideFile)
       server.close()
     }
   })
@@ -785,9 +838,9 @@ describe('workflowRouter — GET /artifacts/:filename', () => {
       const body = await res.text()
       expect(body).toBe(content)
 
-      const auditLine = logSpy.mock.calls
-        .map(c => String(c[0]))
-        .find(line => line.includes('"event":"artifact_download"'))
+      const auditLine = loggedLines(logSpy).find(line =>
+        line.includes('"event":"artifact_download"')
+      )
       expect(auditLine).toBeDefined()
       const parsed = JSON.parse(auditLine!)
       expect(parsed).toMatchObject({
@@ -942,9 +995,9 @@ describe('workflowRouter — DELETE /artifacts', () => {
       expect(fs.existsSync(sandboxDir)).toBe(true)
       expect(fs.readdirSync(sandboxDir)).toHaveLength(0)
 
-      const auditLine = logSpy.mock.calls
-        .map(c => String(c[0]))
-        .find(line => line.includes('"event":"artifact_cleanup"'))
+      const auditLine = loggedLines(logSpy).find(line =>
+        line.includes('"event":"artifact_cleanup"')
+      )
       expect(auditLine).toBeDefined()
       const parsed = JSON.parse(auditLine!)
       expect(parsed).toMatchObject({
@@ -961,9 +1014,8 @@ describe('workflowRouter — DELETE /artifacts', () => {
 
   it('removes symlink artifacts without deleting their external target during bulk cleanup', async () => {
     sandboxDir = setupArtifactSandbox('recipe-a')
-    const outsideFile = path.join(os.tmpdir(), `clerum-outside-${process.pid}-${Date.now()}.txt`)
+    const outsideFile = createOutsideTempFile('secret outside output')
     fs.writeFileSync(path.join(sandboxDir, 'report.md'), 'ok')
-    fs.writeFileSync(outsideFile, 'secret outside output')
     fs.symlinkSync(outsideFile, path.join(sandboxDir, 'leak.md'))
     const token = await signWorkflowToken({
       sub: 'wrc',
@@ -981,7 +1033,7 @@ describe('workflowRouter — DELETE /artifacts', () => {
       expect(fs.readFileSync(outsideFile, 'utf8')).toBe('secret outside output')
       expect(fs.readdirSync(sandboxDir)).toHaveLength(0)
     } finally {
-      fs.rmSync(outsideFile, { force: true })
+      removeOutsideTempFile(outsideFile)
       server.close()
     }
   })
@@ -1041,9 +1093,9 @@ describe('workflowRouter — DELETE /artifacts', () => {
       const body = (await res.json()) as { error: string }
       expect(body.error).toMatch(/Cleanup failed/)
 
-      const auditLine = errSpy.mock.calls
-        .map(c => String(c[0]))
-        .find(line => line.includes('"event":"artifact_cleanup_failed"'))
+      const auditLine = loggedLines(errSpy).find(line =>
+        line.includes('"event":"artifact_cleanup_failed"')
+      )
       expect(auditLine).toBeDefined()
       const parsed = JSON.parse(auditLine!)
       expect(parsed).toMatchObject({
@@ -1198,8 +1250,7 @@ describe('workflowRouter — DELETE /artifacts/:filename', () => {
 
   it('returns 403 when deleting an artifact path that is a symlink', async () => {
     sandboxDir = setupArtifactSandbox('recipe-a')
-    const outsideFile = path.join(os.tmpdir(), `clerum-outside-${process.pid}-${Date.now()}.txt`)
-    fs.writeFileSync(outsideFile, 'secret outside output')
+    const outsideFile = createOutsideTempFile('secret outside output')
     fs.symlinkSync(outsideFile, path.join(sandboxDir, 'leak.md'))
     const token = await signWorkflowToken({
       sub: 'wrc',
@@ -1218,7 +1269,7 @@ describe('workflowRouter — DELETE /artifacts/:filename', () => {
       const body = (await res.json()) as { error: string }
       expect(body.error).toMatch(/symlink/i)
     } finally {
-      fs.rmSync(outsideFile, { force: true })
+      removeOutsideTempFile(outsideFile)
       server.close()
     }
   })
@@ -1361,9 +1412,9 @@ describe('workflowRouter — DELETE /artifacts/:filename', () => {
       })
       expect(res.status).toBe(204)
 
-      const auditLine = logSpy.mock.calls
-        .map(c => String(c[0]))
-        .find(line => line.includes('"event":"artifact_file_deleted"'))
+      const auditLine = loggedLines(logSpy).find(line =>
+        line.includes('"event":"artifact_file_deleted"')
+      )
       expect(auditLine).toBeDefined()
       const parsed = JSON.parse(auditLine!)
       expect(parsed).toMatchObject({

@@ -16,14 +16,29 @@ import {
   ToolCompletionResponse,
   ToolDefinition,
 } from '../core/types'
+import { logger } from '../logger'
+import { resolveOfficialVisualDeliveryLimits } from '../visualInput/deliveryLimits'
+import { assertVisualRequestFits } from '../visualInput/requestPolicy'
 import { convertToClaudeMessages, separateSystemMessage } from './claude/messageTranslate'
 import { classifyByHttpStatus, classifyUnknown } from './errorClassification'
+import type { ImageTransportOperation } from './imageInput'
 import type { LlmProvider } from './registryCore'
+import { type ToolNameEnvelopeKey, fromWireResponse, toWireRequest } from './toolWireNames'
 import type { ClassifiedError, SingleTurnProvider } from './types'
+
+// Tool-call arguments (e.g. inline file content for a workspace write) are
+// generated as output tokens, so a low ceiling truncates them mid-JSON with
+// stop_reason=max_tokens. Requests are non-streaming, so the ceiling also has
+// to keep worst-case generation under the SDK's 10-minute request timeout.
+const DEFAULT_MAX_OUTPUT_TOKENS = 16384
 
 export class ClaudeProvider implements SingleTurnProvider {
   private client: Anthropic
   private defaultModel: string
+
+  getVisualDeliveryLimits(operation: ImageTransportOperation) {
+    return resolveOfficialVisualDeliveryLimits('claude', this.client.baseURL, operation)
+  }
 
   constructor(apiKeyOrClient: string | Anthropic, defaultModel: string = 'claude-sonnet-4-6') {
     if (typeof apiKeyOrClient === 'string') {
@@ -32,7 +47,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       this.client = apiKeyOrClient
     }
     this.defaultModel = defaultModel
-    console.log(`[Claude] Initialized with model: ${defaultModel}`)
+    logger.info({ model: defaultModel }, 'Claude transport initialized')
   }
 
   /**
@@ -49,25 +64,99 @@ export class ClaudeProvider implements SingleTurnProvider {
    * provider also brings a fresh counter for free.
    */
   createTokenCounter(modelName: string, options?: AnthropicTokenCounterOptions): TokenCounter {
-    return new AnthropicTokenCounter(this.client, modelName, options)
+    return new AnthropicTokenCounter(this.client, modelName, {
+      ...options,
+      toolNameEnvelope: this.toolNameEnvelope(),
+    })
+  }
+
+  /**
+   * The counter takes it from here so it counts the names that are sent. Only a
+   * name with lone surrogates differs: the counter sees it before
+   * `withWellFormedRequestText` repairs the request.
+   */
+  protected toolNameEnvelope(): ToolNameEnvelopeKey {
+    return 'W_c'
   }
 
   classifyError(err: unknown): ClassifiedError {
+    // Anthropic surfaces a modeled `error.type` that is more precise than the
+    // HTTP status (a live model can still 404 with `not_found_error`). Classify
+    // by type FIRST; the set is open by contract, so unmatched types fall
+    // through to the status-based classifier below. (spec 02 §3.1)
+    //
+    // Nesting note: on `Anthropic.APIError`, `.error` is the FULL response
+    // envelope `{ type:'error', error:{ type, message } }`, so the modeled type
+    // lives at `.error.error.type` (`.error.type` is the constant 'error'). Read
+    // the inner level first, with the outer level as a defensive fallback for
+    // any non-enveloped shape.
+    const anthropicErr = err as {
+      status?: unknown
+      message?: string
+      error?: { type?: string; message?: string; error?: { type?: string; message?: string } }
+    }
+    const bodyType = anthropicErr?.error?.error?.type ?? anthropicErr?.error?.type
+    const httpStatus = typeof anthropicErr?.status === 'number' ? anthropicErr.status : undefined
+    const rawMsg =
+      anthropicErr?.error?.error?.message ??
+      anthropicErr?.error?.message ??
+      anthropicErr?.message ??
+      'Unknown Claude error'
+    if (bodyType) {
+      const byType = ((): ClassifiedError | null => {
+        switch (bodyType) {
+          case 'not_found_error':
+            // Retired or inaccessible model — ambiguous by design; non-retryable
+            // and NOT a failover trigger.
+            return { code: LlmErrorCode.ModelNotAvailable, retryable: false, message: rawMsg }
+          case 'overloaded_error':
+            return { code: LlmErrorCode.ModelOverloaded, retryable: true, message: rawMsg }
+          case 'billing_error':
+            // Genuine billing / credit exhaustion — Anthropic's dedicated quota
+            // channel (like body `insufficient_quota`). Stays on InsufficientQuota.
+            return { code: LlmErrorCode.InsufficientQuota, retryable: false, message: rawMsg }
+          case 'permission_error':
+            // A 403: account access / IAM permission — an identity/authorization
+            // failure, not billing. Classify as AuthenticationFailed so it lands
+            // on the `auth` failover class uniformly with the other arms (R1-M1).
+            return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message: rawMsg }
+          default:
+            return null
+        }
+      })()
+      if (byType) return { ...byType, httpStatus, providerCode: bodyType }
+    }
+
     const httpClassification = classifyByHttpStatus(err)
     if (httpClassification) {
+      // The shared classifier recovers providerCode from the OUTER envelope,
+      // where Anthropic's modeled type is the constant 'error'. When the SDK gave
+      // us the inner modeled type, prefer it so an unmapped Anthropic error (e.g.
+      // invalid_request_error / authentication_error) surfaces its real code
+      // instead of 'error' (R1-L1). No-op on non-enveloped shapes, where bodyType
+      // already equals the shared classifier's providerCode.
+      const classified =
+        bodyType && httpClassification.providerCode !== bodyType
+          ? { ...httpClassification, providerCode: bodyType }
+          : httpClassification
       // Anthropic quirk: insufficient credit is reported as HTTP 400
       // (not 402), detectable only by message substring.
-      if (
-        httpClassification.code === LlmErrorCode.ApiCallFailed &&
-        /credit balance is too low/i.test(httpClassification.message)
-      ) {
+      if (classified.httpStatus === 400 && /credit balance is too low/i.test(classified.message)) {
         return {
-          ...httpClassification,
+          ...classified,
           code: LlmErrorCode.InsufficientQuota,
           retryable: false,
+          // Prefer the inner-level message: on a real Anthropic envelope the
+          // shared classifier only sees the outer `${status} {json}` string.
+          message: rawMsg,
         }
       }
-      return httpClassification
+      if (classified.code === LlmErrorCode.UpstreamRejected) {
+        // #1433: a refused request shows Anthropic's own text. Same reason as
+        // above: the shared classifier only sees the outer `${status} {json}`.
+        return { ...classified, message: rawMsg }
+      }
+      return classified
     }
     return classifyUnknown(err)
   }
@@ -78,17 +167,20 @@ export class ClaudeProvider implements SingleTurnProvider {
     messages: CoreChatMessage[],
     options?: { max_tokens?: number; temperature?: number; signal?: AbortSignal }
   ): Promise<CompletionResponse> {
+    assertVisualRequestFits(messages, messages, false, this.getVisualDeliveryLimits('complete'))
     const { systemPrompt, claudeMessages } = this.separateSystemMessage(messages)
 
     const response = await this.client.messages.create(
       {
         model: this.defaultModel,
         system: systemPrompt || undefined,
-        messages: claudeMessages.map(m => ({
-          role: m.role as 'user' | 'assistant',
-          content: m.content,
-        })),
-        max_tokens: options?.max_tokens ?? 4096,
+        messages: claudeMessages.map(m => {
+          return {
+            role: m.role as 'user' | 'assistant',
+            content: m.content,
+          }
+        }),
+        max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
         temperature: options?.temperature,
       },
       { signal: options?.signal }
@@ -126,28 +218,34 @@ export class ClaudeProvider implements SingleTurnProvider {
       temperature?: number
       tool_choice?: string
       signal?: AbortSignal
+      verifyImageInput?: boolean
     }
   ): Promise<ToolCompletionResponse> {
-    const { systemPrompt, claudeMessages } = this.separateSystemMessage(messages)
+    const wire = toWireRequest(messages, tools, this.toolNameEnvelope())
+    const { systemPrompt, claudeMessages } = this.separateSystemMessage(wire.messages)
     const formattedMessages = this.convertToClaudeMessages(claudeMessages)
 
-    const claudeTools = tools.map(t => ({
+    const claudeTools = wire.tools.map(t => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters as Anthropic.Tool['input_schema'],
     }))
 
-    const response = await this.client.messages.create(
-      {
-        model: this.defaultModel,
-        system: systemPrompt || undefined,
-        messages: formattedMessages,
-        tools: claudeTools.length > 0 ? claudeTools : undefined,
-        max_tokens: options?.max_tokens ?? 4096,
-        temperature: options?.temperature,
-      },
-      { signal: options?.signal }
+    const request: Anthropic.MessageCreateParamsNonStreaming = {
+      model: this.defaultModel,
+      system: systemPrompt || undefined,
+      messages: formattedMessages,
+      tools: claudeTools.length > 0 ? claudeTools : undefined,
+      max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      temperature: options?.temperature,
+    }
+    assertVisualRequestFits(
+      messages,
+      request,
+      options?.verifyImageInput === true,
+      this.getVisualDeliveryLimits('completeWithTools')
     )
+    const response = await this.client.messages.create(request, { signal: options?.signal })
 
     const textContent =
       response.content
@@ -167,16 +265,19 @@ export class ClaudeProvider implements SingleTurnProvider {
           }))
         : null
 
-    return {
-      content: textContent,
-      tool_calls: toolCalls,
-      usage: {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        total_tokens: response.usage.input_tokens + response.usage.output_tokens,
+    return fromWireResponse(
+      {
+        content: textContent,
+        tool_calls: toolCalls,
+        usage: {
+          input_tokens: response.usage.input_tokens,
+          output_tokens: response.usage.output_tokens,
+          total_tokens: response.usage.input_tokens + response.usage.output_tokens,
+        },
+        finish_reason: this.mapStopReason(response.stop_reason),
       },
-      finish_reason: this.mapStopReason(response.stop_reason),
-    }
+      wire.names
+    )
   }
 
   // ─── T2.2 Cache-aware single-turn methods ─────────────────────────
@@ -198,17 +299,22 @@ export class ClaudeProvider implements SingleTurnProvider {
       temperature?: number
       tool_choice?: string
       signal?: AbortSignal
+      verifyImageInput?: boolean
     }
   ): Promise<ToolCompletionResponse> {
-    const formattedMessages = this.convertToClaudeMessages(messages)
-    const claudeTools = tools
-      .slice()
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map(t => ({
-        name: t.name,
-        description: t.description,
-        input_schema: t.parameters as Anthropic.Tool['input_schema'],
-      }))
+    // Sorted by canonical name before projecting, so the tools cache slot
+    // keeps the order it has today.
+    const wire = toWireRequest(
+      messages,
+      tools.slice().sort((a, b) => a.name.localeCompare(b.name)),
+      this.toolNameEnvelope()
+    )
+    const formattedMessages = this.convertToClaudeMessages(wire.messages)
+    const claudeTools = wire.tools.map(t => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.parameters as Anthropic.Tool['input_schema'],
+    }))
 
     const systemBlocks: Array<Anthropic.TextBlockParam> = []
     if (parts.stable) {
@@ -226,17 +332,21 @@ export class ClaudeProvider implements SingleTurnProvider {
       } as Anthropic.TextBlockParam)
     }
 
-    const response = await this.client.messages.create(
-      {
-        model: this.defaultModel,
-        system: systemBlocks.length > 0 ? systemBlocks : undefined,
-        messages: formattedMessages,
-        tools: claudeTools.length > 0 ? claudeTools : undefined,
-        max_tokens: options?.max_tokens ?? 4096,
-        temperature: options?.temperature,
-      },
-      { signal: options?.signal }
+    const request: Anthropic.MessageCreateParamsNonStreaming = {
+      model: this.defaultModel,
+      system: systemBlocks.length > 0 ? systemBlocks : undefined,
+      messages: formattedMessages,
+      tools: claudeTools.length > 0 ? claudeTools : undefined,
+      max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      temperature: options?.temperature,
+    }
+    assertVisualRequestFits(
+      messages,
+      request,
+      options?.verifyImageInput === true,
+      this.getVisualDeliveryLimits('completeWithToolsAndCache')
     )
+    const response = await this.client.messages.create(request, { signal: options?.signal })
 
     const textContent =
       response.content
@@ -261,18 +371,21 @@ export class ClaudeProvider implements SingleTurnProvider {
       cache_read_input_tokens?: number | null
       cache_creation_input_tokens?: number | null
     }
-    return {
-      content: textContent,
-      tool_calls: toolCalls,
-      usage: {
-        input_tokens: u.input_tokens,
-        output_tokens: u.output_tokens,
-        total_tokens: u.input_tokens + u.output_tokens,
-        cache_read_tokens: u.cache_read_input_tokens ?? 0,
-        cache_write_tokens: u.cache_creation_input_tokens ?? 0,
+    return fromWireResponse(
+      {
+        content: textContent,
+        tool_calls: toolCalls,
+        usage: {
+          input_tokens: u.input_tokens,
+          output_tokens: u.output_tokens,
+          total_tokens: u.input_tokens + u.output_tokens,
+          cache_read_tokens: u.cache_read_input_tokens ?? 0,
+          cache_write_tokens: u.cache_creation_input_tokens ?? 0,
+        },
+        finish_reason: this.mapStopReason(response.stop_reason),
       },
-      finish_reason: this.mapStopReason(response.stop_reason),
-    }
+      wire.names
+    )
   }
 
   /**
@@ -303,16 +416,20 @@ export class ClaudeProvider implements SingleTurnProvider {
       } as Anthropic.TextBlockParam)
     }
 
-    const response = await this.client.messages.create(
-      {
-        model: this.defaultModel,
-        system: systemBlocks.length > 0 ? systemBlocks : undefined,
-        messages: claudeMessages,
-        max_tokens: options?.max_tokens ?? 4096,
-        temperature: options?.temperature,
-      },
-      { signal: options?.signal }
+    const request: Anthropic.MessageCreateParamsNonStreaming = {
+      model: this.defaultModel,
+      system: systemBlocks.length > 0 ? systemBlocks : undefined,
+      messages: claudeMessages,
+      max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      temperature: options?.temperature,
+    }
+    assertVisualRequestFits(
+      messages,
+      request,
+      false,
+      this.getVisualDeliveryLimits('completeAndCache')
     )
+    const response = await this.client.messages.create(request, { signal: options?.signal })
 
     const textContent = response.content
       .filter((b): b is Anthropic.TextBlock => b.type === 'text')

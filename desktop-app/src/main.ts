@@ -1,13 +1,54 @@
-import { BrowserWindow, app, ipcMain, nativeTheme, powerMonitor } from 'electron'
+import {
+  BrowserWindow,
+  IpcMainEvent,
+  app,
+  ipcMain,
+  nativeTheme,
+  powerMonitor,
+  session,
+} from 'electron'
+import fs from 'node:fs'
 import path from 'node:path'
+import { GFS_RESOURCE_DEEP_LINK_HOST, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
 import { AppService } from './appService.js'
-import { config } from './config.js'
+import { createDesktopLoginLinkHandler } from './browserSignIn.js'
+import { routeClerumOauthCompleted } from './clerumDeepLink.js'
+import {
+  config,
+  getActiveEnvKey,
+  getDesktopRuntimeConfigState,
+  hydrateDesktopRuntimeConfig,
+} from './config.js'
+import { installDesktopTextContextMenus } from './desktopTextContextMenu.js'
+import {
+  type DevIsolationPlan,
+  devIsolationRuntimePolicy,
+  formatDevIsolationLogLine,
+  publicDevIsolationRecord,
+  resolveDevIsolation,
+  verifyDevIsolationRuntime,
+} from './devIsolation.js'
 import { createEvenfireDeepLinkRouter } from './evenfireDeepLinkRouter.js'
-import { assertTrustedSender, registerIpcHandlers } from './ipc.js'
+import { installFileHostRequestGuard } from './fileHostRequestGuard.js'
+import {
+  GfsResourceDeepLinkQueue,
+  GfsUserNavigationGeneration,
+  createLogoutWithGfsResourceDeepLinkClear,
+} from './gfsResourceDeepLinkQueue.js'
+import {
+  assertTrustedSender,
+  registerDeepLinkAcknowledgmentHandlers,
+  registerEditorIpcHandlers,
+  registerGfsDeepLinkListHandler,
+  registerIpcHandlers,
+} from './ipc.js'
+import { mainWindowRoundedCorners } from './mainWindowChrome.js'
 import { createMainWindowCoordinator, createRetryableInitializer } from './mainWindowCoordinator.js'
+import { wireMainWindowNavigationGuard } from './mainWindowNavigationGuard.js'
 import { wireMainWindowRendererReadiness } from './mainWindowReadiness.js'
+import { McpOauthCompletionQueue } from './mcpOauthCompletionQueue.js'
 import { initPluginSdkRuntime } from './pluginSdkRuntime.js'
-import { collectInitialProtocolUrls } from './protocolLaunchArgs.js'
+import { collectInitialProtocolUrls, shouldRegisterOsProtocols } from './protocolLaunchArgs.js'
 import { SandboxUiDeepLinkQueue } from './sandboxUiDeepLinkQueue.js'
 import {
   CLERUM_OAUTH_PROTOCOL,
@@ -15,14 +56,36 @@ import {
   SANDBOX_UI_DEEP_LINK_PROTOCOL,
   parseSandboxUiDeepLink,
 } from './sandboxUiDeepLinks.js'
-import { shouldAcceptSandboxUiProtocolLink } from './sandboxUiProtocolWindowPolicy.js'
+import { notifySandboxUiHostResumed } from './sandboxUiSessionRefresh.js'
+import { wireHostDesktopShortcutRouting } from './shortcutRouter.js'
 import { installAdaptiveSystemIcon, resolveSystemIconPath } from './systemIcon.js'
+import {
+  TokenStore,
+  closeTokenStoreAdmission,
+  openTokenStoreAdmission,
+  waitForTokenStoreOperations,
+} from './tokenStore.js'
 
 const EVENFIRE_APP_NAME = 'Evenfire'
 const EVENFIRE_APP_ID = 'ai.evenfire.desktop'
 
-process.title = EVENFIRE_APP_NAME
-app.setName(EVENFIRE_APP_NAME)
+/**
+ * Dev isolation is opt-in and fail-closed. A launch that asked for an isolated
+ * instance must never continue into the shared user profile or the machine-wide
+ * OS protocol handler, so an unhonourable request aborts here — before
+ * `registerCustomProtocols()` can touch the default handler.
+ */
+const devIsolation = resolveDevIsolation(process.env, process.argv, app.isPackaged)
+if (devIsolation.mode === 'refused') {
+  console.error(`[Desktop] Dev isolation refused: ${devIsolation.code}: ${devIsolation.message}`)
+  process.exit(1)
+}
+const devIsolationPlan: DevIsolationPlan | null =
+  devIsolation.mode === 'isolated' ? devIsolation.plan : null
+const devIsolationPolicy = devIsolationRuntimePolicy(devIsolationPlan)
+
+process.title = devIsolationPolicy.appName ?? EVENFIRE_APP_NAME
+app.setName(devIsolationPolicy.appName ?? EVENFIRE_APP_NAME)
 app.setAppUserModelId(EVENFIRE_APP_ID)
 
 // Prevent crash on EPIPE when stdout/stderr pipe is broken (e.g., parent terminal closed)
@@ -30,8 +93,57 @@ process.stdout?.on?.('error', () => {})
 process.stderr?.on?.('error', () => {})
 
 let mainWindow: BrowserWindow | null = null
-const appService = new AppService()
 const sandboxUiDeepLinkQueue = new SandboxUiDeepLinkQueue()
+const appService = new AppService({
+  ...(devIsolationPlan
+    ? { tokenStore: new TokenStore({ isolatedUserDataPath: devIsolationPlan.userDataDir }) }
+    : {}),
+  onSandboxUiSessionInvalidated: () => {
+    const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear()
+    const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear()
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('sandboxUi:sessionInvalidated', {
+        sessionGeneration: appService.getSessionGeneration(),
+        appDeepLinkMinimumId,
+        gfsDeepLinkMinimumId,
+      })
+    }
+  },
+  onSessionCleared: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('auth:sessionCleared')
+    }
+  },
+  // C-1: the snapshot crosses as the service built it. With no window nothing is sent; the
+  // snapshot stays in the service, where auth:getBrowserSignInState returns it (D13).
+  onBrowserSignInChanged: snapshot => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('auth:browserSignInResult', snapshot)
+    }
+  },
+  // An instance that routes no deep links never receives the `desktop-login` link (D16).
+  browserSignInLinksAvailable: devIsolationPolicy.acceptDeepLinks,
+})
+const gfsResourceDeepLinkQueue = new GfsResourceDeepLinkQueue()
+const gfsUserNavigationGeneration = new GfsUserNavigationGeneration()
+const logoutAndClearGfsResourceDeepLinks = createLogoutWithGfsResourceDeepLinkClear(
+  gfsResourceDeepLinkQueue,
+  () => appService.logout()
+)
+registerDeepLinkAcknowledgmentHandlers(appService, () => mainWindow, {
+  appQueue: sandboxUiDeepLinkQueue,
+  gfsQueue: gfsResourceDeepLinkQueue,
+  navigation: gfsUserNavigationGeneration,
+})
+// U5: deliver mcp-oauth completions to the renderer, or queue them when the
+// renderer is not yet ready (cold start), draining after `app:rendererReady`.
+const mcpOauthCompletionQueue = new McpOauthCompletionQueue(completion => {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindowRendererReady) {
+    mainWindow.webContents.send('rpc:mcpOauthCompleted', completion)
+    return true
+  }
+  return false
+})
 let mainWindowLifecycleReady = false
 let mainWindowRendererReady = false
 let appWindowVisibilityWired = false
@@ -80,6 +192,17 @@ function windowState(win: BrowserWindow | null): { visible: boolean; focused: bo
   return { visible: isWindowVisible(win), focused: isAppFocused() }
 }
 
+type WindowControlsState = { maximized: boolean; fullscreen: boolean }
+
+function windowControlsState(win: BrowserWindow | null): WindowControlsState {
+  return { maximized: Boolean(win?.isMaximized()), fullscreen: Boolean(win?.isFullScreen()) }
+}
+
+function emitWindowControlsState(win: BrowserWindow): void {
+  if (win.isDestroyed()) return
+  win.webContents.send('window:controlsState', windowControlsState(win))
+}
+
 /**
  * GAP-D1 (spec-v2 §4.5-4): after the OS sleeps/resumes (or the screen locks and
  * unlocks), open SSE sockets are typically dead but neither the tracker watchdog
@@ -88,6 +211,10 @@ function windowState(win: BrowserWindow | null): { visible: boolean; focused: bo
  * streams — the 30s watchdog stays as a slower safety net. No payload: the
  * renderer decides which chats to reconcile from its own FSM. Registered once,
  * app-wide (not per-window); `send` is a no-op when the webContents is gone.
+ * The sandbox UI session loop gets the same tick: a cookie that expired during
+ * sleep is re-minted now instead of whenever its timer catches up.
+ * The browser sign-in deadline is checked first (D12): a sleep may have kept its
+ * timer from firing, and a throwing listener ahead of it would skip the check.
  */
 function wirePowerMonitor(): void {
   const emit = () => {
@@ -95,8 +222,13 @@ function wirePowerMonitor(): void {
       mainWindow.webContents.send('system:resume')
     }
   }
+  const checkBrowserSignInDeadline = () => appService.checkBrowserSignInDeadline()
+  powerMonitor.on('resume', checkBrowserSignInDeadline)
+  powerMonitor.on('unlock-screen', checkBrowserSignInDeadline)
   powerMonitor.on('resume', emit)
   powerMonitor.on('unlock-screen', emit)
+  powerMonitor.on('resume', notifySandboxUiHostResumed)
+  powerMonitor.on('unlock-screen', notifySandboxUiHostResumed)
 }
 
 /** Push native window state to the renderer on every visibility/focus change. */
@@ -108,6 +240,15 @@ function wireWindowVisibility(win: BrowserWindow): void {
   win.on('show', emit)
   win.on('hide', emit)
   win.on('minimize', emit)
+  win.on('restore', emit)
+}
+
+function wireWindowControls(win: BrowserWindow): void {
+  const emit = () => emitWindowControlsState(win)
+  win.on('maximize', emit)
+  win.on('unmaximize', emit)
+  win.on('enter-full-screen', emit)
+  win.on('leave-full-screen', emit)
   win.on('restore', emit)
 }
 
@@ -134,11 +275,45 @@ ipcMain.handle('window:getVisibility', event => {
   return windowState(mainWindow)
 })
 
+ipcMain.handle('window:getControlsState', event => {
+  assertTrustedSender(event)
+  return windowControlsState(mainWindow)
+})
+
+ipcMain.handle('window:minimize', event => {
+  assertTrustedSender(event)
+  mainWindow?.minimize()
+})
+
+ipcMain.handle('window:toggleMaximize', event => {
+  assertTrustedSender(event)
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isFullScreen()) {
+    mainWindow.setFullScreen(false)
+  } else if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize()
+  } else {
+    mainWindow.maximize()
+  }
+  emitWindowControlsState(mainWindow)
+})
+
+ipcMain.handle('window:close', event => {
+  assertTrustedSender(event)
+  mainWindow?.close()
+})
+
 ipcMain.handle('app:rendererReady', event => {
   assertTrustedSender(event)
   if (!mainWindow || event.sender !== mainWindow.webContents) return
   mainWindowRendererReady = true
+  emitWindowControlsState(mainWindow)
   evenfireDeepLinkRouter.drainPending()
+  // U5: flush mcp-oauth completions that arrived before the renderer installed
+  // its listener (cold start). The onMcpOauthCompleted listener is registered by
+  // useAppController's effect, which runs before App's rendererReady effect, so
+  // it is guaranteed installed by the time this handshake fires.
+  mcpOauthCompletionQueue.drain()
 })
 
 ipcMain.handle('sandboxUi:listPendingDeepLinks', event => {
@@ -151,12 +326,38 @@ ipcMain.handle('sandboxUi:clearPendingDeepLinks', event => {
   sandboxUiDeepLinkQueue.clear()
 })
 
-ipcMain.handle('sandboxUi:acknowledgeDeepLink', (event, payload: { id?: unknown }) => {
-  assertTrustedSender(event)
-  const id = Number(payload?.id)
-  if (!Number.isInteger(id) || id <= 0) throw new Error('Invalid app deep-link id')
-  sandboxUiDeepLinkQueue.acknowledge(id)
+registerGfsDeepLinkListHandler(gfsResourceDeepLinkQueue)
+
+function isTrustedGfsNavigationSender(event: IpcMainEvent): boolean {
+  try {
+    assertTrustedSender(event)
+  } catch {
+    return false
+  }
+  return Boolean(mainWindow && event.sender === mainWindow.webContents)
+}
+
+ipcMain.on('gfs:getUserNavigationGeneration', event => {
+  if (!isTrustedGfsNavigationSender(event)) {
+    event.returnValue = null
+    return
+  }
+  event.returnValue = gfsUserNavigationGeneration.current()
 })
+
+ipcMain.on('gfs:advanceUserNavigationGeneration', event => {
+  if (!isTrustedGfsNavigationSender(event)) {
+    event.returnValue = null
+    return
+  }
+  event.returnValue = gfsUserNavigationGeneration.advance()
+})
+
+ipcMain.handle('gfs:clearPendingDeepLinks', event => {
+  assertTrustedSender(event)
+  return gfsResourceDeepLinkQueue.clear()
+})
+
 function focusMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (mainWindow.isMinimized()) mainWindow.restore()
@@ -170,8 +371,39 @@ const mainWindowCoordinator = createMainWindowCoordinator<BrowserWindow>({
   getWindow: () => mainWindow,
 })
 
+let pendingQuitDrain: object | null = null
+
+function cancelPendingQuitDrain(): void {
+  if (!pendingQuitDrain) return
+  pendingQuitDrain = null
+  openTokenStoreAdmission()
+}
+
+app.on('browser-window-created', () => cancelPendingQuitDrain())
+app.on('will-quit', event => {
+  if (process.platform !== 'darwin') return
+  const operationsPending = closeTokenStoreAdmission()
+  if (!operationsPending) {
+    queueMicrotask(() => {
+      if (event.defaultPrevented) openTokenStoreAdmission()
+    })
+    return
+  }
+
+  event.preventDefault()
+  if (pendingQuitDrain) return
+  const attempt = {}
+  pendingQuitDrain = attempt
+  void waitForTokenStoreOperations().then(() => {
+    if (pendingQuitDrain !== attempt) return
+    pendingQuitDrain = null
+    app.quit()
+  })
+})
+
 function requestMainWindow(): void {
   if (!mainWindowLifecycleReady || !app.isReady()) return
+  cancelPendingQuitDrain()
   void mainWindowCoordinator.ensureWindow().catch(error => {
     console.error('[Desktop] Could not create the main window for a deep link:', error)
   })
@@ -184,7 +416,7 @@ function handleSandboxUiDeepLink(rawUrl: string): boolean {
   // Coalesce only while the same semantic target is awaiting renderer
   // acknowledgement. Query-parameter order cannot bypass this check, and once
   // acknowledged, an immediate user re-click creates a fresh envelope.
-  const envelope = sandboxUiDeepLinkQueue.enqueue(target)
+  const envelope = sandboxUiDeepLinkQueue.enqueue(target, gfsUserNavigationGeneration.current())
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('sandboxUi:deepLink', envelope)
   }
@@ -192,16 +424,53 @@ function handleSandboxUiDeepLink(rawUrl: string): boolean {
   return true
 }
 
+function handleGfsResourceDeepLink(rawUrl: string): boolean {
+  const target = parseGfsResourceDeepLink(rawUrl)
+  if (!target) return false
+  const envelope = gfsResourceDeepLinkQueue.enqueue(target, gfsUserNavigationGeneration.current())
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('gfs:deepLink', envelope)
+  }
+  requestMainWindow()
+  return true
+}
+
+// D8: only a link that matches the waiting attempt requests the window, and on macOS that request
+// also cancels a deferred quit (A3-70).
+const handOffDesktopLoginLink = createDesktopLoginLinkHandler({
+  accept: rawUrl => appService.acceptDesktopLoginLink(rawUrl),
+  requestMainWindow,
+})
+
+function handleDesktopLoginLink(rawUrl: string): void {
+  try {
+    handOffDesktopLoginLink(rawUrl)
+  } catch (error) {
+    // Acceptance never throws by contract. If the hand-off throws anyway, the link is dropped
+    // here, so the throw cannot leave the `open-url` or `second-instance` handler and stop the
+    // links after it. Only the error's class is logged: its message may carry the link (D18).
+    console.warn(
+      '[Desktop] A desktop-login link could not be handled:',
+      error instanceof Error ? error.name : typeof error
+    )
+  }
+}
+
 const evenfireDeepLinkRouter = createEvenfireDeepLinkRouter<BrowserWindow>({
   appProtocol: DESKTOP_SETUP_PROTOCOL,
   focusMainWindow,
   getWindow: () => mainWindow,
-  handleSandboxUiDeepLink,
+  handleDesktopLoginLink,
   isRendererReady: () => mainWindowRendererReady,
-  logout: () => appService.logout(),
+  logout: logoutAndClearGfsResourceDeepLinks,
+  onPendingUrlDropped: host => {
+    console.warn('[Desktop] Dropped a pending deep link (queue full):', host)
+  },
   requestMainWindow,
-  sandboxUiDeepLinkHost: SANDBOX_UI_DEEP_LINK_HOST,
-  shouldAcceptSandboxUiProtocolLink,
+  routes: {
+    [SANDBOX_UI_DEEP_LINK_HOST]: handleSandboxUiDeepLink,
+    [GFS_RESOURCE_DEEP_LINK_HOST]: handleGfsResourceDeepLink,
+  },
 })
 
 function registerCustomProtocols(): void {
@@ -228,50 +497,130 @@ function registerCustomProtocols(): void {
  * the OS-protocol-handler level.
  */
 function handleClerumUrl(rawUrl: string): void {
-  let parsed: URL
-  try {
-    parsed = new URL(rawUrl)
-  } catch {
+  // U5 (mcp-oauth reactive consent): the routing decision — which producer this
+  // deep link came from — lives in the pure, unit-tested `routeClerumOauthCompleted`.
+  // The sandbox-ui path (source absent / !== 'mcp') is byte-identical to before.
+  const route = routeClerumOauthCompleted(rawUrl, CLERUM_PROTOCOL)
+  if (route.kind === 'ignore') return
+
+  if (route.kind === 'mcp') {
+    // An mcp-server OAuth completion resumes the suspended conversation: forward
+    // `mcpServerName` (the correlation key, self-describing on the deep-link) to
+    // the renderer, which matches it against its suspended entries and re-fires
+    // the approval/resume RPC. It does NOT dispatch to the sandbox-ui embed.
+    // Queued when the renderer is not yet ready (cold start) so it is never
+    // swallowed before `onMcpOauthCompleted` is installed.
+    mcpOauthCompletionQueue.submit({
+      mcpServerName: route.mcpServerName,
+      provider: route.provider,
+    })
+    focusMainWindow()
     return
   }
-  if (parsed.protocol !== `${CLERUM_PROTOCOL}:`) return
-  if (parsed.hostname.toLowerCase() !== 'oauth-completed') return
-
-  const oauthClientId = parsed.searchParams.get('clientId') || ''
-  const provider = parsed.searchParams.get('provider') || ''
-  if (!oauthClientId) return
 
   void (async () => {
     const driver = await import('./sandboxUiDriver.js')
-    driver.dispatchSandboxUiOauthCompleted({ oauthClientId, provider })
+    driver.dispatchSandboxUiOauthCompleted({
+      oauthClientId: route.oauthClientId,
+      provider: route.provider,
+    })
   })()
 
   focusMainWindow()
 }
 
-registerCustomProtocols()
+// An isolated run leaves the machine-wide default handler exactly as it is: the
+// normal app keeps owning `evenfire:`/`clerum:` deep links.
+let registerOsProtocols = false
+try {
+  registerOsProtocols =
+    devIsolationPolicy.registerOsProtocols &&
+    shouldRegisterOsProtocols(process.argv, app.isPackaged)
+} catch (error) {
+  console.error(
+    `[Desktop] ${error instanceof Error ? error.message : 'Protocol registration refused'}`
+  )
+  process.exit(1)
+}
+if (registerOsProtocols) {
+  registerCustomProtocols()
+}
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
 if (!gotSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', (_event, argv) => {
-    const protocolUrls = collectInitialProtocolUrls(argv)
-    protocolUrls.evenfireUrls.forEach(evenfireDeepLinkRouter.handle)
-    protocolUrls.clerumUrls.forEach(handleClerumUrl)
+    // An isolated instance never routes deep links: a URL delivered here belongs
+    // to the session that owns the OS handler, not to this one. A relaunch still
+    // brings this instance's window forward.
+    if (devIsolationPolicy.acceptDeepLinks) {
+      const protocolUrls = collectInitialProtocolUrls(argv)
+      protocolUrls.evenfireUrls.forEach(evenfireDeepLinkRouter.handle)
+      protocolUrls.clerumUrls.forEach(handleClerumUrl)
+    }
     requestMainWindow()
   })
 }
 
-app.on('open-url', (event, rawUrl) => {
-  event.preventDefault()
-  const lowerUrl = rawUrl.toLowerCase()
-  if (lowerUrl.startsWith(`${DESKTOP_SETUP_PROTOCOL}:`)) {
-    evenfireDeepLinkRouter.handle(rawUrl)
-  } else if (lowerUrl.startsWith(`${CLERUM_PROTOCOL}:`)) {
-    handleClerumUrl(rawUrl)
+if (devIsolationPolicy.acceptDeepLinks) {
+  app.on('open-url', (event, rawUrl) => {
+    event.preventDefault()
+    const lowerUrl = rawUrl.toLowerCase()
+    if (lowerUrl.startsWith(`${DESKTOP_SETUP_PROTOCOL}:`)) {
+      evenfireDeepLinkRouter.handle(rawUrl)
+    } else if (lowerUrl.startsWith(`${CLERUM_PROTOCOL}:`)) {
+      handleClerumUrl(rawUrl)
+    }
+  })
+}
+
+/**
+ * Verify the effective runtime against the launcher's declaration and log the
+ * public metadata for this run. Returns false when the process must abort:
+ * continuing would use a profile the operator did not ask for.
+ *
+ * Paths are compared after `realpath`, so a symlinked parent cannot fake a
+ * match, and the config storage path is compared exactly — it is the proof that
+ * the runtime-config layer pointed at the isolated file rather than the shared
+ * `runtime-configs` directory.
+ */
+function verifyDevIsolationBeforeServices(plan: DevIsolationPlan): boolean {
+  hydrateDesktopRuntimeConfig()
+  const runtimeState = getDesktopRuntimeConfigState()
+  const realPath = (value: string): string => {
+    try {
+      return fs.realpathSync.native(value)
+    } catch {
+      return path.resolve(value)
+    }
   }
-})
+  const observed = {
+    pid: process.pid,
+    userDataDir: realPath(app.getPath('userData')),
+    appPath: realPath(app.getAppPath()),
+    restUrl: config.externalRestApiBaseUrl,
+    rpcUrl: config.rpcProxyBaseUrl,
+    configStoragePath: runtimeState.storagePath,
+    envKey: getActiveEnvKey(),
+  }
+  const expected: DevIsolationPlan = {
+    ...plan,
+    userDataDir: realPath(plan.userDataDir),
+    appPath: plan.appPath ? realPath(plan.appPath) : null,
+  }
+  const verdict = verifyDevIsolationRuntime(expected, observed)
+  if (verdict.ok) {
+    console.log(formatDevIsolationLogLine(publicDevIsolationRecord(expected, observed)))
+    return true
+  }
+  const detail = verdict.mismatches.map(mismatch => mismatch.field).join(', ')
+  console.error(
+    `[Desktop] Dev isolation refused: the effective runtime diverges from the launcher: ${detail}`
+  )
+  app.exit(1)
+  return false
+}
 
 async function createWindow(): Promise<void> {
   try {
@@ -288,10 +637,13 @@ async function createWindow(): Promise<void> {
     width: 1240,
     height: 860,
     show: false,
+    frame: false,
+    roundedCorners: mainWindowRoundedCorners(),
     title:
-      config.appName === EVENFIRE_APP_NAME
+      devIsolationPolicy.windowTitle ??
+      (config.appName === EVENFIRE_APP_NAME
         ? EVENFIRE_APP_NAME
-        : `${EVENFIRE_APP_NAME} — ${config.appName}`,
+        : `${EVENFIRE_APP_NAME} — ${config.appName}`),
     icon: resolveSystemIconPath(systemIconAssetsDirectory(), nativeTheme.shouldUseDarkColors),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -301,6 +653,21 @@ async function createWindow(): Promise<void> {
     },
   })
   mainWindow = window
+  window.webContents.on('will-prevent-unload', () => {
+    // Electron has accepted the renderer's synchronous close veto. Keep its
+    // native prompt behavior intact, but restore the current main window so a
+    // resolution left behind the native prompt remains reachable.
+    if (mainWindow === window) focusMainWindow()
+  })
+  if (devIsolationPolicy.pinWindowTitle) {
+    // Keep the isolated identity in the window title after the renderer updates
+    // document.title: window/app automation resolves this instance by it.
+    window.webContents.on('page-title-updated', event => {
+      event.preventDefault()
+      window.setTitle(devIsolationPolicy.windowTitle ?? window.getTitle())
+    })
+  }
+  wireHostDesktopShortcutRouting(window)
   mainWindowRendererReady = false
   window.on('closed', () => {
     if (mainWindow === window) {
@@ -314,19 +681,15 @@ async function createWindow(): Promise<void> {
     markNotReady: () => {
       mainWindowRendererReady = false
     },
+    sandboxUi: appService,
   })
 
   wireWindowVisibility(window)
+  wireWindowControls(window)
   wireAppWindowVisibility()
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  window.webContents.on('will-navigate', (event, url) => {
-    const allowFile = url.startsWith('file://')
-    const allowDev = Boolean(devUrl) && url.startsWith(devUrl)
-    if (!allowFile && !allowDev) {
-      event.preventDefault()
-    }
-  })
+  wireMainWindowNavigationGuard(window.webContents, devUrl)
 
   try {
     if (devUrl) {
@@ -358,12 +721,26 @@ if (gotSingleInstanceLock) {
   app
     .whenReady()
     .then(async () => {
+      // Before anything loads into the default session (every app window's
+      // renderer): a `file:` request that names a host is UNC/SMB on Windows,
+      // and CSP 'self' under file:// does not stop it (spec 140 R15). The app
+      // root keeps the app's own bundle loadable when Windows runs it from a
+      // network share (`file://server/share/…`, spec 140 r4 D6).
+      installFileHostRequestGuard(session.defaultSession, app.getAppPath(), () => {
+        console.warn('[Desktop] Blocked a renderer request to a file: URL with a host')
+      })
+      // Before any service initializes: an isolated run that cannot prove its
+      // own userData, app path, endpoints and config storage is the declared
+      // isolated ones aborts instead of reading a shared profile.
+      if (devIsolationPlan && !verifyDevIsolationBeforeServices(devIsolationPlan)) return
+      installDesktopTextContextMenus()
       wireAdaptiveSystemIcon()
       // Must precede registerIpcHandlers: the SDK IPC handlers resolve the
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService)
+      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks, () => mainWindow)
+      registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()
       app.on('activate', () => {
@@ -374,10 +751,14 @@ if (gotSingleInstanceLock) {
       // Collect startup argv once. The renderer-ready handshake drains queued
       // Evenfire URLs after its listeners are installed; rescanning argv would
       // dispatch setup links twice on Windows/Linux.
-      const initialProtocolUrls = collectInitialProtocolUrls(process.argv)
+      // An isolated run collects nothing: its argv cannot contain a deep link
+      // that belongs to this session.
+      const initialProtocolUrls = devIsolationPolicy.acceptDeepLinks
+        ? collectInitialProtocolUrls(process.argv)
+        : { evenfireUrls: [], clerumUrls: [] }
       initialProtocolUrls.evenfireUrls.forEach(evenfireDeepLinkRouter.enqueuePending)
       await mainWindowCoordinator.ensureWindow()
-      if (process.platform !== 'darwin') {
+      if (devIsolationPolicy.acceptDeepLinks && process.platform !== 'darwin') {
         initialProtocolUrls.clerumUrls.forEach(handleClerumUrl)
       }
     })

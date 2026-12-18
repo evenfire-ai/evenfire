@@ -74,9 +74,22 @@ describe('migration 008 — active trace context', () => {
         '010-materialized-session-summaries',
         '011-session-summary-user-activity-index',
         '012-session-ownership-backfill',
+        '013-pending-approval-connect',
+        '014-pending-approval-task-budget',
+        '015-session-model-selection-revision',
+        '016-pending-approval-authorization-scope',
+        '017-session-parent-index',
+        '018-session-denied-tools',
+        '019-sessions-approval-mode',
+        '020-conversation-attachments',
+        '021-clear-cancelled-end-stamps',
+        '022-session-catalog-outbox',
       ],
       pending: [],
     })
+    expect(
+      db.prepare('SELECT name FROM migrations_meta WHERE name = ?').get('007-active-trace-context')
+    ).toEqual({ name: '007-active-trace-context' })
     const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all() as Array<{
       name: string
     }>

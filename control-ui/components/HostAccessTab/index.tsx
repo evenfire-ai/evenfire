@@ -2,21 +2,28 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { DataTable, DialogShell, TableViewport } from '@clerum/frontend-components'
 import { useConfirmDialog } from '@components/ConfirmDialog'
+import { RowActionsMenu } from '@components/RowActionsMenu'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TabBar } from '@components/TabBar'
 import { useToast } from '@components/Toast'
-import { IconX } from '@components/icons'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { applyAgentAccessCompatibilityUpdate } from '@lib/agentAccessCompatibility'
 import {
   getAdminTeamAgents,
+  getAdminTeamContexts,
   getAdminTeams,
   getAdminUserAgents,
+  getAdminUserContexts,
   getAdminUsers,
   getAgentTeams,
   getAgentUsers,
+  getHosts,
   updateAdminTeamAgents,
+  updateAdminTeamContexts,
   updateAdminUserAgents,
+  updateAdminUserContexts,
 } from '@lib/api'
 import type {
   AccessSubTab,
@@ -31,7 +38,7 @@ const ACCESS_SUB_TABS: { key: AccessSubTab; label: string }[] = [
   { key: 'teams', label: 'Teams' },
 ]
 
-export function HostAccessTab({ hostName }: HostAccessTabProps) {
+export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps) {
   const router = useRouter()
   const { confirm, confirmDialog } = useConfirmDialog()
   const { showToast } = useToast()
@@ -112,7 +119,7 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
         .map(user => ({
           value: user.id,
           label: user.displayName || user.name || user.email || user.id,
-          description: user.email || user.id,
+          badge: user.email || user.id,
         })),
     [allUsers, userIdsWithAccess]
   )
@@ -128,35 +135,53 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
     [allTeams, teamIdsWithAccess]
   )
 
+  async function loadCompatibilityResources() {
+    const hostsData = await getHosts()
+    return { hosts: Array.isArray(hostsData.items) ? hostsData.items : [] }
+  }
+
   async function grantUserAccess() {
-    if (selectedUserIdsToGrant.length === 0) return
+    if (selectedUserIdsToGrant.length === 0) return false
     setBusy(true)
     setError('')
     try {
+      const compatibility = await loadCompatibilityResources()
       await Promise.all(
         selectedUserIdsToGrant.map(async userId => {
           const current = await getAdminUserAgents(userId)
           const next = Array.from(new Set([...(current.agentNames || []), hostName]))
-          await updateAdminUserAgents(userId, next, [
-            ...(current.agentNames || []),
-            ...(current.deletedAgentNames || []),
-          ])
+          await applyAgentAccessCompatibilityUpdate({
+            ...compatibility,
+            loadCurrentContextIds: async () => {
+              const contexts = await getAdminUserContexts(userId)
+              return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
+            },
+            nextGrantedAgentNames: next,
+            updateAgents: agentNames =>
+              updateAdminUserAgents(userId, agentNames, [
+                ...(current.agentNames || []),
+                ...(current.deletedAgentNames || []),
+              ]),
+            updateContexts: contextIds => updateAdminUserContexts(userId, contextIds),
+          })
         })
       )
       const grantedUserIds = selectedUserIdsToGrant
       const grantedUser = allUsers.find(u => u.id === grantedUserIds[0])
-      setSelectedUserIdsToGrant([])
       const refreshed = await getAgentUsers(hostName)
-      if (!mountedRef.current) return
+      if (!mountedRef.current) return false
       setUsersWithAccess(Array.isArray(refreshed.items) ? refreshed.items : [])
+      setSelectedUserIdsToGrant([])
       showToast(
         grantedUserIds.length === 1
           ? `${grantedUser?.displayName || grantedUser?.name || grantedUserIds[0]} can now use this agent.`
           : `${grantedUserIds.length} members can now use this agent.`,
         { tone: 'success' }
       )
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to grant member access')
+      return false
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -175,12 +200,23 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
     setBusy(true)
     setError('')
     try {
+      const compatibility = await loadCompatibilityResources()
       const current = await getAdminUserAgents(userId)
       const next = (current.agentNames || []).filter(name => name !== hostName)
-      await updateAdminUserAgents(userId, next, [
-        ...(current.agentNames || []),
-        ...(current.deletedAgentNames || []),
-      ])
+      await applyAgentAccessCompatibilityUpdate({
+        ...compatibility,
+        loadCurrentContextIds: async () => {
+          const contexts = await getAdminUserContexts(userId)
+          return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
+        },
+        nextGrantedAgentNames: next,
+        updateAgents: agentNames =>
+          updateAdminUserAgents(userId, agentNames, [
+            ...(current.agentNames || []),
+            ...(current.deletedAgentNames || []),
+          ]),
+        updateContexts: contextIds => updateAdminUserContexts(userId, contextIds),
+      })
       if (!mountedRef.current) return
       const removedUser = usersWithAccess.find(u => u.id === userId)
       setUsersWithAccess(prev => prev.filter(u => u.id !== userId))
@@ -196,34 +232,47 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
   }
 
   async function grantTeamAccess() {
-    if (selectedTeamIdsToGrant.length === 0) return
+    if (selectedTeamIdsToGrant.length === 0) return false
     setBusy(true)
     setError('')
     try {
+      const compatibility = await loadCompatibilityResources()
       await Promise.all(
         selectedTeamIdsToGrant.map(async teamId => {
           const current = await getAdminTeamAgents(teamId)
           const next = Array.from(new Set([...(current.agentNames || []), hostName]))
-          await updateAdminTeamAgents(teamId, next, [
-            ...(current.agentNames || []),
-            ...(current.deletedAgentNames || []),
-          ])
+          await applyAgentAccessCompatibilityUpdate({
+            ...compatibility,
+            loadCurrentContextIds: async () => {
+              const contexts = await getAdminTeamContexts(teamId)
+              return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
+            },
+            nextGrantedAgentNames: next,
+            updateAgents: agentNames =>
+              updateAdminTeamAgents(teamId, agentNames, [
+                ...(current.agentNames || []),
+                ...(current.deletedAgentNames || []),
+              ]),
+            updateContexts: contextIds => updateAdminTeamContexts(teamId, contextIds),
+          })
         })
       )
       const grantedTeamIds = selectedTeamIdsToGrant
       const grantedTeam = allTeams.find(t => t.id === grantedTeamIds[0])
-      setSelectedTeamIdsToGrant([])
       const refreshed = await getAgentTeams(hostName)
-      if (!mountedRef.current) return
+      if (!mountedRef.current) return false
       setTeamsWithAccess(Array.isArray(refreshed.items) ? refreshed.items : [])
+      setSelectedTeamIdsToGrant([])
       showToast(
         grantedTeamIds.length === 1
           ? `${grantedTeam?.name || grantedTeamIds[0]} can now use this agent.`
           : `${grantedTeamIds.length} teams can now use this agent.`,
         { tone: 'success' }
       )
+      return true
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to grant team access')
+      return false
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -242,12 +291,23 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
     setBusy(true)
     setError('')
     try {
+      const compatibility = await loadCompatibilityResources()
       const current = await getAdminTeamAgents(teamId)
       const next = (current.agentNames || []).filter(name => name !== hostName)
-      await updateAdminTeamAgents(teamId, next, [
-        ...(current.agentNames || []),
-        ...(current.deletedAgentNames || []),
-      ])
+      await applyAgentAccessCompatibilityUpdate({
+        ...compatibility,
+        loadCurrentContextIds: async () => {
+          const contexts = await getAdminTeamContexts(teamId)
+          return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
+        },
+        nextGrantedAgentNames: next,
+        updateAgents: agentNames =>
+          updateAdminTeamAgents(teamId, agentNames, [
+            ...(current.agentNames || []),
+            ...(current.deletedAgentNames || []),
+          ]),
+        updateContexts: contextIds => updateAdminTeamContexts(teamId, contextIds),
+      })
       if (!mountedRef.current) return
       const removedTeam = teamsWithAccess.find(t => t.id === teamId)
       setTeamsWithAccess(prev => prev.filter(team => team.id !== teamId))
@@ -261,10 +321,49 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
     }
   }
 
+  function closeAddAccessDialog() {
+    setShowAddUser(false)
+    setShowAddTeam(false)
+    setSelectedUserIdsToGrant([])
+    setSelectedTeamIdsToGrant([])
+    setError('')
+  }
+
+  function openAddAccessDialog() {
+    setError('')
+    if (subTab === 'members') {
+      setSelectedUserIdsToGrant([])
+      setShowAddUser(true)
+    } else {
+      setSelectedTeamIdsToGrant([])
+      setShowAddTeam(true)
+    }
+  }
+
+  async function submitAddAccessDialog() {
+    const granted = showAddUser ? await grantUserAccess() : await grantTeamAccess()
+    if (granted) closeAddAccessDialog()
+  }
+
   const subTabDescription =
     subTab === 'members'
       ? 'Grant or revoke which members can use this agent.'
       : 'Grant or revoke team-level access to this agent.'
+
+  useEffect(() => {
+    if (!onActionsChange) return
+    onActionsChange(
+      <button
+        type="button"
+        className="cu-btn cu-btn--primary cu-btn--sm"
+        onClick={openAddAccessDialog}
+        disabled={busy || initialLoading}
+      >
+        {subTab === 'members' ? 'Add member' : 'Add team'}
+      </button>
+    )
+    return () => onActionsChange(null)
+  }, [busy, onActionsChange, subTab])
 
   return (
     <section className="cu-access-tab" aria-label="Access">
@@ -285,29 +384,20 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
       <div className="cu-access-section">
         <div className="cu-access-section__header">
           <p className="cu-muted cu-access-section__description">{subTabDescription}</p>
-          {subTab === 'members' ? (
+          {!onActionsChange ? (
             <button
               type="button"
               className="cu-btn cu-btn--primary cu-btn--sm"
-              onClick={() => setShowAddUser(true)}
-              disabled={busy}
+              onClick={openAddAccessDialog}
+              disabled={busy || initialLoading}
             >
-              Add member
+              {subTab === 'members' ? 'Add member' : 'Add team'}
             </button>
-          ) : (
-            <button
-              type="button"
-              className="cu-btn cu-btn--primary cu-btn--sm"
-              onClick={() => setShowAddTeam(true)}
-              disabled={busy}
-            >
-              Add team
-            </button>
-          )}
+          ) : null}
         </div>
 
-        <div className="cu-table-wrap">
-          <table className="cu-table cu-table--header-band">
+        <TableViewport className="cu-table-wrap">
+          <DataTable className="eft-table cu-table cu-table--header-band">
             <thead>
               <tr>
                 <th>{subTab === 'members' ? 'Member' : 'Team'}</th>
@@ -347,18 +437,24 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
                         </button>
                       </td>
                       <td className="cu-table__cell-actions">
-                        <div className="cu-row-actions">
-                          <button
-                            type="button"
-                            className="cu-btn cu-btn--icon cu-btn--danger-icon"
-                            onClick={() => void revokeUserAccess(user.id)}
-                            disabled={busy}
-                            title="Revoke"
-                            aria-label="Revoke member access"
-                          >
-                            <IconX width={16} height={16} />
-                          </button>
-                        </div>
+                        <RowActionsMenu
+                          ariaLabel={`Actions for member ${user.displayName || user.name || user.email}`}
+                          actions={[
+                            {
+                              key: 'view',
+                              label: 'View details',
+                              onClick: () =>
+                                router.push(CONTROL_ROUTES.usersAndTeams.user(user.id)),
+                            },
+                            {
+                              key: 'revoke',
+                              label: 'Revoke access',
+                              onClick: () => void revokeUserAccess(user.id),
+                              disabled: busy,
+                              danger: true,
+                            },
+                          ]}
+                        />
                       </td>
                     </tr>
                   ))
@@ -382,186 +478,95 @@ export function HostAccessTab({ hostName }: HostAccessTabProps) {
                       </button>
                     </td>
                     <td className="cu-table__cell-actions">
-                      <div className="cu-row-actions">
-                        <button
-                          type="button"
-                          className="cu-btn cu-btn--icon cu-btn--danger-icon"
-                          onClick={() => void revokeTeamAccess(team.id)}
-                          disabled={busy}
-                          title="Revoke"
-                          aria-label="Revoke team access"
-                        >
-                          <IconX width={16} height={16} />
-                        </button>
-                      </div>
+                      <RowActionsMenu
+                        ariaLabel={`Actions for team ${team.name}`}
+                        actions={[
+                          {
+                            key: 'view',
+                            label: 'View details',
+                            onClick: () => router.push(CONTROL_ROUTES.usersAndTeams.team(team.id)),
+                          },
+                          {
+                            key: 'revoke',
+                            label: 'Revoke access',
+                            onClick: () => void revokeTeamAccess(team.id),
+                            disabled: busy,
+                            danger: true,
+                          },
+                        ]}
+                      />
                     </td>
                   </tr>
                 ))
               )}
             </tbody>
-          </table>
-        </div>
+          </DataTable>
+        </TableViewport>
       </div>
 
-      {showAddUser ? (
-        <AccessGrantModal
-          busy={busy}
-          emptyLabel="No available members."
-          id="agent-member-picker"
-          label="Members"
-          onClose={() => setShowAddUser(false)}
-          onConfirm={async () => {
-            await grantUserAccess()
-            setShowAddUser(false)
-          }}
-          options={memberGrantOptions}
-          placeholder="Select members"
-          searchPlaceholder="Search members..."
-          selectionLabel="Selected members"
-          submitLabel={selectedUserIdsToGrant.length > 1 ? 'Add members' : 'Add member'}
-          title="Add member"
-          titleId="add-user-title"
-          value={selectedUserIdsToGrant}
-          onChange={setSelectedUserIdsToGrant}
-        />
-      ) : null}
-
-      {showAddTeam ? (
-        <AccessGrantModal
-          busy={busy}
-          emptyLabel="No available teams."
-          id="agent-team-picker"
-          label="Teams"
-          onClose={() => setShowAddTeam(false)}
-          onConfirm={async () => {
-            await grantTeamAccess()
-            setShowAddTeam(false)
-          }}
-          options={teamGrantOptions}
-          placeholder="Select teams"
-          searchPlaceholder="Search teams..."
-          selectionLabel="Selected teams"
-          submitLabel={selectedTeamIdsToGrant.length > 1 ? 'Add teams' : 'Add team'}
-          title="Add team"
-          titleId="add-team-title"
-          value={selectedTeamIdsToGrant}
-          onChange={setSelectedTeamIdsToGrant}
-        />
-      ) : null}
+      <DialogShell
+        open={showAddUser || showAddTeam}
+        title={showAddUser ? 'Add members' : 'Add teams'}
+        description={
+          showAddUser
+            ? 'Select the members who can use this agent.'
+            : 'Select the teams that can use this agent.'
+        }
+        size="large"
+        busy={busy}
+        error={error || undefined}
+        onDismiss={closeAddAccessDialog}
+        footer={
+          <>
+            <button
+              className="eft-dialog__button eft-dialog__button--secondary"
+              disabled={busy}
+              onClick={closeAddAccessDialog}
+              type="button"
+            >
+              Cancel
+            </button>
+            <button
+              className="eft-dialog__button eft-dialog__button--primary"
+              disabled={
+                busy || (showAddUser ? selectedUserIdsToGrant : selectedTeamIdsToGrant).length === 0
+              }
+              onClick={() => void submitAddAccessDialog()}
+              type="button"
+            >
+              {busy
+                ? 'Adding…'
+                : showAddUser
+                  ? selectedUserIdsToGrant.length > 1
+                    ? 'Add members'
+                    : 'Add member'
+                  : selectedTeamIdsToGrant.length > 1
+                    ? 'Add teams'
+                    : 'Add team'}
+            </button>
+          </>
+        }
+      >
+        <div className="cu-field">
+          <label htmlFor={showAddUser ? 'agent-member-picker' : 'agent-team-picker'}>
+            {showAddUser ? 'Members' : 'Teams'}
+          </label>
+          <SelectionDropdown
+            id={showAddUser ? 'agent-member-picker' : 'agent-team-picker'}
+            inline
+            value={showAddUser ? selectedUserIdsToGrant : selectedTeamIdsToGrant}
+            onChange={showAddUser ? setSelectedUserIdsToGrant : setSelectedTeamIdsToGrant}
+            options={showAddUser ? memberGrantOptions : teamGrantOptions}
+            placeholder={showAddUser ? 'Select members' : 'Select teams'}
+            searchPlaceholder={showAddUser ? 'Search members...' : 'Search teams...'}
+            selectionLabel={showAddUser ? 'Selected members' : 'Selected teams'}
+            emptyLabel={showAddUser ? 'No available members.' : 'No available teams.'}
+            disabled={busy}
+          />
+        </div>
+      </DialogShell>
 
       {confirmDialog}
     </section>
-  )
-}
-
-type AccessGrantModalProps = {
-  busy: boolean
-  emptyLabel: string
-  id: string
-  label: string
-  onChange: (next: string[]) => void
-  onClose: () => void
-  onConfirm: () => Promise<void>
-  options: { value: string; label: string; description?: string; badge?: string }[]
-  placeholder: string
-  searchPlaceholder: string
-  selectionLabel: string
-  submitLabel: string
-  title: string
-  titleId: string
-  value: string[]
-}
-
-function AccessGrantModal({
-  busy,
-  emptyLabel,
-  id,
-  label,
-  onChange,
-  onClose,
-  onConfirm,
-  options,
-  placeholder,
-  searchPlaceholder,
-  selectionLabel,
-  submitLabel,
-  title,
-  titleId,
-  value,
-}: AccessGrantModalProps) {
-  return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'var(--cu-overlay)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        zIndex: 1000,
-        padding: '1rem',
-      }}
-      role="presentation"
-      onClick={e => {
-        if (e.target === e.currentTarget && !busy) onClose()
-      }}
-    >
-      <div
-        className="cu-modal-panel cu-modal-panel--selection"
-        role="dialog"
-        aria-labelledby={titleId}
-        onClick={e => e.stopPropagation()}
-      >
-        <div className="cu-modal-panel__head">
-          <strong id={titleId} style={{ fontSize: '1rem', lineHeight: 1.35 }}>
-            {title}
-          </strong>
-          <button
-            type="button"
-            className="cu-btn cu-btn--icon cu-btn--ghost"
-            onClick={onClose}
-            disabled={busy}
-            aria-label="Close"
-          >
-            <IconX width={18} height={18} />
-          </button>
-        </div>
-
-        <div className="cu-field">
-          <label htmlFor={id}>{label}</label>
-          <SelectionDropdown
-            emptyLabel={emptyLabel}
-            id={id}
-            inline
-            disabled={busy}
-            onChange={onChange}
-            options={options}
-            placeholder={placeholder}
-            searchPlaceholder={searchPlaceholder}
-            selectionLabel={selectionLabel}
-            value={value}
-          />
-        </div>
-
-        <div className="cu-modal-panel__foot">
-          <button
-            type="button"
-            className="cu-btn cu-btn--ghost cu-btn--sm"
-            onClick={onClose}
-            disabled={busy}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="cu-btn cu-btn--primary"
-            onClick={() => void onConfirm()}
-            disabled={busy || value.length === 0}
-          >
-            {submitLabel}
-          </button>
-        </div>
-      </div>
-    </div>
   )
 }

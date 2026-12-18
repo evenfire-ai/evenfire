@@ -22,10 +22,12 @@ function Harness({
   initial,
   secretKeys,
   onLatest,
+  grokEnabled,
 }: {
   initial?: LlmPolicy
   secretKeys?: string[]
   onLatest?: (p: LlmPolicy | undefined) => void
+  grokEnabled?: boolean
 }) {
   const [policy, setPolicy] = useState<LlmPolicy | undefined>(initial)
   return (
@@ -38,6 +40,7 @@ function Harness({
       catalog={CATALOG}
       secretKeys={secretKeys}
       defaultProvider="claude"
+      grokEnabled={grokEnabled}
     />
   )
 }
@@ -72,7 +75,7 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
     // Row 1 model + slot come from the spec.
     const model0 = screen.getByLabelText('Model', { selector: '#llm-fallback-0-model' })
     expect((model0 as HTMLSelectElement).value).toBe('claude-haiku-4-5')
-    const slot0 = screen.getByLabelText('Credential slot', { selector: '#llm-fallback-0-slot' })
+    const slot0 = screen.getByLabelText('Credential source', { selector: '#llm-fallback-0-slot' })
     expect((slot0 as HTMLSelectElement).value).toBe('claude-api-key-fb1')
   })
 
@@ -128,7 +131,7 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
         secretKeys={['claude-api-key', 'claude-api-key-fb1', 'openai-api-key']}
       />
     )
-    const slot = screen.getByLabelText('Credential slot', {
+    const slot = screen.getByLabelText('Credential source', {
       selector: '#llm-fallback-0-slot',
     }) as HTMLSelectElement
     // It's a <select>, not a text input — the anti-typo guarantee (R4.5.6).
@@ -154,10 +157,10 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
     // The slot <select> is suppressed — a single dataKey can't express the pair;
     // the backend rejects any credentialSlot on Bedrock (422). A reuse note shows.
     expect(
-      screen.queryByLabelText('Credential slot', { selector: '#llm-fallback-0-slot' })
+      screen.queryByLabelText('Credential source', { selector: '#llm-fallback-0-slot' })
     ).toBeNull()
     expect(
-      screen.getByText(/Amazon Bedrock fallbacks reuse the primary credentials/i)
+      screen.getByText(/Amazon Bedrock fallbacks reuse the primary credential/i)
     ).toBeInTheDocument()
   })
 
@@ -169,10 +172,10 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
       />
     )
     expect(
-      screen.queryByLabelText('Credential slot', { selector: '#llm-fallback-0-slot' })
+      screen.queryByLabelText('Credential source', { selector: '#llm-fallback-0-slot' })
     ).toBeNull()
     expect(
-      screen.getByText(/Google Vertex AI fallbacks reuse the primary credentials/i)
+      screen.getByText(/Google Vertex AI fallbacks reuse the primary credential/i)
     ).toBeInTheDocument()
   })
 
@@ -201,7 +204,7 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
   it('still offers the credentialSlot dropdown for a single-key provider (Anthropic)', () => {
     render(<Harness initial={{ fallbacks: [{ provider: 'claude', model: 'claude-opus-4-8' }] }} />)
     expect(
-      screen.getByLabelText('Credential slot', { selector: '#llm-fallback-0-slot' })
+      screen.getByLabelText('Credential source', { selector: '#llm-fallback-0-slot' })
     ).toBeInTheDocument()
   })
 
@@ -222,7 +225,7 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
       target: { value: 'claude-haiku-4-5' },
     })
     fireEvent.change(
-      screen.getByLabelText('Credential slot', { selector: '#llm-fallback-0-slot' }),
+      screen.getByLabelText('Credential source', { selector: '#llm-fallback-0-slot' }),
       {
         target: { value: 'claude-api-key-fb1' },
       }
@@ -254,5 +257,40 @@ describe('LlmPolicyEditor (spec §3-R5 / R4.5.6)', () => {
     expect(latest?.fallbacks[0].provider).toBe('openai')
     expect(['gpt-5.4', 'gpt-5.4-mini']).toContain(latest?.fallbacks[0].model)
     expect(latest?.fallbacks[0].credentialSlot).toBeUndefined()
+  })
+})
+
+describe('LlmPolicyEditor — Grok capability gate', () => {
+  function providerOptionLabels(): string[] {
+    const select = screen.getByLabelText('Provider', { selector: '#llm-fallback-0-provider' })
+    return Array.from((select as HTMLSelectElement).options).map(option => option.textContent ?? '')
+  }
+
+  it('omits Grok from the fallback provider options when the capability is off', () => {
+    render(<Harness initial={{ fallbacks: [{ provider: 'claude', model: 'claude-opus-4-8' }] }} />)
+    const labels = providerOptionLabels()
+    expect(labels).toContain('OpenAI')
+    expect(labels.some(label => /Grok Subscription/.test(label))).toBe(false)
+  })
+
+  it('offers Grok as a fallback provider when the capability is on', () => {
+    render(
+      <Harness
+        initial={{ fallbacks: [{ provider: 'claude', model: 'claude-opus-4-8' }] }}
+        grokEnabled
+      />
+    )
+    expect(providerOptionLabels()).toContain('xAI Grok Subscription')
+  })
+
+  it('keeps a saved Grok fallback as a (disabled) option when the capability is off', () => {
+    render(
+      <Harness initial={{ fallbacks: [{ provider: 'grok-subscription', model: 'grok-4.6' }] }} />
+    )
+    const select = screen.getByLabelText('Provider', {
+      selector: '#llm-fallback-0-provider',
+    }) as HTMLSelectElement
+    expect(select.value).toBe('grok-subscription')
+    expect(select.selectedOptions[0]?.textContent).toBe('xAI Grok Subscription (disabled)')
   })
 })

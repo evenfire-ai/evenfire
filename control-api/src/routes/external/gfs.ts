@@ -1,6 +1,7 @@
 import { type Response as ExpressResponse, type NextFunction, type Request, Router } from 'express'
-import { ipKeyGenerator, rateLimit } from 'express-rate-limit'
+import { MemoryStore, type RateLimitInfo, ipKeyGenerator, rateLimit } from 'express-rate-limit'
 import { createHash, randomUUID } from 'node:crypto'
+import type { ActionOperationId, CanonicalActionTarget } from '@clerum/action-context-contracts'
 import {
   GFS_DELETE_SCOPE,
   GFS_READ_SCOPE,
@@ -11,10 +12,14 @@ import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import {
   type ExternalGfsAuthority,
+  ExternalGfsAuthorityError,
+  type ExternalGfsUserTokenInput,
   type RequestWithExternalGfsAuthority,
   attachExternalGfsAuthority,
   attachExternalGfsUserLifecycle,
+  signCurrentExternalGfsUserToken,
 } from '../../gfs/externalAuthority.js'
+import { mintExternalGfsReadToken } from '../../gfs/externalGfsRead.js'
 import { isValidHostSubjectId, makeHostSubjectId } from '../../gfs/hostSubject.js'
 import { DbResolveStore } from '../../gfs/resolve.js'
 import {
@@ -26,10 +31,16 @@ import {
   listChildrenPaged,
 } from '../../gfs/tree.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import type { K8sGateway } from '../../k8s.js'
 import {
+  type ExternalGfsOperationClass,
+  externalGfsClassRlPerMin,
   externalGfsPreResolutionRateLimit,
+  externalGfsResolvedActorBucketKey,
   externalGfsResolvedOperationRateLimit,
   externalGfsSourceIp,
+  externalGfsTokenUserBucketKey,
+  reportEdgeBackstopDenial,
 } from '../../middleware/externalGfsRateLimit.js'
 import {
   type ExternalAuthedRequest,
@@ -43,6 +54,10 @@ import {
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
 import { getUserAgents } from '../../services/directory/index.js'
+import {
+  WorkflowAuthorityError,
+  requireWorkflowActionAuthority,
+} from '../../services/workflows/workflowAuthorityBindingService.js'
 import {
   GfsGrantError,
   UUID_RE,
@@ -89,9 +104,12 @@ type ExternalGfsRequest = ExternalAuthedRequest & {
   gfsAuthority?: ExternalGfsAuthority
 }
 
+/** Served by the watch router, which is mounted ahead of this one. */
+export const EXTERNAL_GFS_WATCH_PATH = '/external/gfs/watch'
+
 const UUID_ANY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
-function attachExternalGfsRequestId(
+export function attachExternalGfsRequestId(
   req: import('express').Request,
   res: import('express').Response,
   next: NextFunction
@@ -106,6 +124,18 @@ function attachExternalGfsRequestId(
   next()
 }
 
+/** Name of each in-process edge backstop, reported as the `guard` log field. */
+type ExternalGfsEdgeGuard =
+  | 'ingress'
+  | 'token'
+  | 'resource'
+  | 'proxy-read'
+  | 'resource-mutation'
+  | 'grants-read'
+  | 'grants-mutation'
+  | 'shares-read'
+  | 'shares-mutation'
+
 function externalGfsRateKey(value: string): string {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -116,24 +146,33 @@ function externalGfsRateKey(value: string): string {
  * the public quota headers. These guards are deliberately direct
  * express-rate-limit middleware so CodeQL can prove every external GFS route
  * is bounded before auth, authority resolution, or route-specific work.
+ *
+ * The token and actor guards count under the same key as their Postgres
+ * bucket, so both limiters log one hashedKey for one actor. The ingress guard
+ * has no Postgres twin: it masks IPv6 to a /56 with ipKeyGenerator, while the
+ * Postgres per-IP buckets key on the full address.
  */
 function externalGfsIngressRateKey(req: import('express').Request): string {
   return `external-gfs:ingress:${externalGfsRateKey(ipKeyGenerator(externalGfsSourceIp(req)))}`
 }
 
+// Mounted after requireValidExternalSessionToken and the pre-resolution gate,
+// which answers 401 without a user; a missing user here is a routing defect.
 function externalGfsTokenRateKey(req: import('express').Request): string {
-  const userId = (req as ExternalGfsRequest).externalAuth?.userId ?? '__missing_user__'
-  return `external-gfs:token:user:${externalGfsRateKey(userId)}`
+  const userId = (req as ExternalGfsRequest).externalAuth?.userId
+  if (!userId) throw new Error('external GFS token backstop ran without an authenticated user')
+  return externalGfsTokenUserBucketKey(userId)
 }
 
-function externalGfsActorRateKey(operationClass: string) {
+// Mounted after attachExternalGfsAuthority and the resolved-operation gate,
+// which answers 401 without an authority; a missing one is a routing defect.
+function externalGfsActorRateKey(operationClass: Exclude<ExternalGfsOperationClass, 'token'>) {
   return (req: import('express').Request): string => {
-    const externalReq = req as ExternalGfsRequest
-    const authority = externalReq.gfsAuthority
-    const actor = authority
-      ? `${authority.kind}:${authority.tokenSubject}`
-      : `session:${externalReq.externalAuth?.userId ?? '__missing_user__'}`
-    return `external-gfs:${operationClass}:actor:${externalGfsRateKey(actor)}`
+    const authority = (req as ExternalGfsRequest).gfsAuthority
+    if (!authority) {
+      throw new Error(`external GFS ${operationClass} backstop ran without a resolved authority`)
+    }
+    return externalGfsResolvedActorBucketKey(operationClass, authority)
   }
 }
 
@@ -141,6 +180,25 @@ function authorityOf(req: ExternalGfsRequest): ExternalGfsAuthority {
   const authority = req.gfsAuthority
   if (!authority) throw new GfsGrantError(401, 'unauthenticated')
   return authority
+}
+
+async function signCurrentUserToken(
+  req: ExternalAuthedRequest,
+  res: import('express').Response,
+  input: ExternalGfsUserTokenInput
+): Promise<{ token: string; expiresInSeconds: number } | null> {
+  try {
+    const issued = await signCurrentExternalGfsUserToken(req.externalSessionAuthentication, input)
+    if (issued) return issued
+    res.status(401).json({ error: 'Unauthorized' })
+    return null
+  } catch (error) {
+    if (error instanceof ExternalGfsAuthorityError) {
+      res.status(error.status).json({ error: error.code })
+      return null
+    }
+    throw error
+  }
 }
 
 type ExternalGfsUploadRequest = GfsUploadAdmissionRequest & {
@@ -179,6 +237,15 @@ function ridOf(resourceId: string): string {
   return resourceId.replace(/-/g, '').toLowerCase()
 }
 
+function toIsoTimestamp(value: unknown): string {
+  if (value instanceof Date) return value.toISOString()
+  if (typeof value === 'string' && value.length > 0) {
+    const parsed = new Date(value)
+    return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString()
+  }
+  throw new Error('gfs_resources.updated_at is required')
+}
+
 function subjectColumns(subjects: Set<string>): { types: string[]; ids: string[] } {
   const types: string[] = []
   const ids: string[] = []
@@ -196,7 +263,6 @@ async function externalCallerSubjects(req: ExternalAuthedRequest): Promise<Set<s
   if (authority.kind === 'linked-admin') return new Set(['operator:'])
   const claims = req.externalAuth!
   const subjects = new Set<string>([`user:${claims.userId}`])
-  if (claims.teamId) subjects.add(`team:${claims.teamId}`)
   const result = await pool.query(
     `SELECT team_id FROM team_members WHERE user_id = $1 AND status = 'active'`,
     [claims.userId]
@@ -292,6 +358,70 @@ async function assertHostTargetsWithinCallerAgents(
   next()
 }
 
+// The express-rate-limit MemoryStore window starts at the first hit for a
+// key, while the Postgres limiters in externalGfsRateLimit.ts use windows
+// aligned to floor(now / 60_000). A burst that straddles a minute boundary
+// can stay under the limit in each clock window and still exceed this one,
+// so a backstop can be the first, and sometimes the only, denier for such a
+// burst. That is why its denials report here rather than via reportDecision.
+//
+// express-rate-limit sets req.rateLimit before it calls the handler, with
+// the key it counted and the window's reset time. `used` includes denied
+// requests, so `used === limit + 1` is the first denial in the window.
+export const edgeRateLimitHandler =
+  (guard: ExternalGfsEdgeGuard) =>
+  (req: Request, res: ExpressResponse): void => {
+    const info = (req as Request & { rateLimit?: RateLimitInfo }).rateLimit
+    if (info === undefined || info.resetTime === undefined) {
+      throw new Error(`external GFS ${guard} backstop denied without rate limit state`)
+    }
+    const retryAfterSeconds = Math.max(1, Math.ceil((info.resetTime.getTime() - Date.now()) / 1000))
+    reportEdgeBackstopDenial({
+      req,
+      guard,
+      key: info.key,
+      retryAfterSeconds,
+      // Only the ingress and token backstops are mounted before
+      // attachExternalGfsAuthority; the other seven run after it.
+      authorityResolutionAvoided: guard === 'ingress' || guard === 'token',
+      firstDenialInWindow: info.used === info.limit + 1,
+    })
+    // The declared route, not req.path: the watch route also matches a
+    // trailing slash and any letter case. Only the watch router mounts this
+    // limiter on a route; the GFS router's router.use leaves req.route unset.
+    if (req.route?.path === EXTERNAL_GFS_WATCH_PATH) {
+      // The watch client reads the error code from this header without
+      // awaiting the body; every non-2xx response of the watch carries it.
+      res.setHeader('x-watch-error', 'rate_limited')
+      res.status(429).json({ error: 'rate_limited', retryAfterSeconds })
+      return
+    }
+    res.status(429).json({ error: 'Too Many Requests', retryAfterSeconds })
+  }
+
+const externalGfsIngressRateLimitStore = new MemoryStore()
+
+/**
+ * The all-route source-IP backstop, one instance per process. Every router that
+ * serves `/external/gfs/*` mounts this same instance: a second instance would
+ * grant each source IP a second, independent budget. The limit is read per
+ * request so it follows `config` the way a per-router instance read it.
+ */
+export const externalGfsIngressRateLimit = rateLimit({
+  windowMs: 60_000,
+  limit: () => config.externalGfsIngressRlPerMin,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: externalGfsIngressRateKey,
+  handler: edgeRateLimitHandler('ingress'),
+  store: externalGfsIngressRateLimitStore,
+})
+
+/** The ingress counter outlives any one router; tests reset it between cases. */
+export function __resetExternalGfsIngressRateLimitForTests(): void {
+  externalGfsIngressRateLimitStore.resetAll()
+}
+
 /**
  * End-user (folder-owner) gfs surface on the `/external` plane — the Session-JWT
  * plane (external-rest-api ← desktop-app / profile-ui) of the platform's defined
@@ -307,7 +437,9 @@ async function assertHostTargetsWithinCallerAgents(
  * This mirrors `routes/external/sharedFilesystems.ts` (user-session-gated proxy)
  * and `routes/external/auth.ts` `/external/rpc/token` (session → downstream token).
  */
-export function createExternalGfsRouter(): Router {
+export function createExternalGfsRouter(
+  gateway?: Pick<K8sGateway, 'getResourceExact' | 'listResourcePage'>
+): Router {
   const router = Router()
 
   // The durable externalGfs* guards below are the authoritative distributed
@@ -318,87 +450,77 @@ export function createExternalGfsRouter(): Router {
   // distributed buckets retain the narrower security budgets. Edge rejects
   // still expose a bounded Retry-After body/header so Desktop can recover
   // without treating the backstop as an opaque 500.
-  const edgeRateLimitHandler = (_req: Request, res: ExpressResponse): void => {
-    const raw = res.getHeader('Retry-After')
-    const retryAfterSeconds =
-      typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0
-        ? raw
-        : typeof raw === 'string' && /^\d+$/.test(raw)
-          ? Math.max(1, Number(raw))
-          : 60
-    res.status(429).json({ error: 'Too Many Requests', retryAfterSeconds })
-  }
-  const externalGfsIngressRateLimit = rateLimit({
-    windowMs: 60_000,
-    limit: config.externalGfsIngressRlPerMin,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    keyGenerator: externalGfsIngressRateKey,
-    handler: edgeRateLimitHandler,
-  })
+  //
+  const resourceRateKey = externalGfsActorRateKey('resource')
+  const proxyReadRateKey = externalGfsActorRateKey('proxy-read')
+  const resourceMutationRateKey = externalGfsActorRateKey('resource-mutation')
+  const grantsReadRateKey = externalGfsActorRateKey('grants-read')
+  const grantsMutationRateKey = externalGfsActorRateKey('grants-mutation')
+  const sharesReadRateKey = externalGfsActorRateKey('shares-read')
+  const sharesMutationRateKey = externalGfsActorRateKey('shares-mutation')
   const externalGfsTokenRouteRateLimit = rateLimit({
     windowMs: 60_000,
     limit: config.externalGfsTokenUserRlPerMin,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     keyGenerator: externalGfsTokenRateKey,
-    handler: edgeRateLimitHandler,
+    handler: edgeRateLimitHandler('token'),
   })
   const externalGfsResourceRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsReadRlPerMin,
+    limit: externalGfsClassRlPerMin('resource'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('resource'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: resourceRateKey,
+    handler: edgeRateLimitHandler('resource'),
   })
   const externalGfsProxyReadRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsReadRlPerMin,
+    limit: externalGfsClassRlPerMin('proxy-read'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('proxy-read'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: proxyReadRateKey,
+    handler: edgeRateLimitHandler('proxy-read'),
   })
   const externalGfsMutationRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsOperationRlPerMin,
+    limit: externalGfsClassRlPerMin('resource-mutation'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('resource-mutation'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: resourceMutationRateKey,
+    handler: edgeRateLimitHandler('resource-mutation'),
   })
   const externalGfsGrantsReadRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsReadRlPerMin,
+    limit: externalGfsClassRlPerMin('grants-read'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('grants-read'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: grantsReadRateKey,
+    handler: edgeRateLimitHandler('grants-read'),
   })
   const externalGfsGrantsMutationRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsOperationRlPerMin,
+    limit: externalGfsClassRlPerMin('grants-mutation'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('grants-mutation'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: grantsMutationRateKey,
+    handler: edgeRateLimitHandler('grants-mutation'),
   })
   const externalGfsSharesReadRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsReadRlPerMin,
+    limit: externalGfsClassRlPerMin('shares-read'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('shares-read'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: sharesReadRateKey,
+    handler: edgeRateLimitHandler('shares-read'),
   })
   const externalGfsSharesMutationRouteRateLimit = rateLimit({
     windowMs: 60_000,
-    limit: config.externalGfsOperationRlPerMin,
+    limit: externalGfsClassRlPerMin('shares-mutation'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    keyGenerator: externalGfsActorRateKey('shares-mutation'),
-    handler: edgeRateLimitHandler,
+    keyGenerator: sharesMutationRateKey,
+    handler: edgeRateLimitHandler('shares-mutation'),
   })
 
   // The source-IP guard intentionally precedes authentication and authority
@@ -420,11 +542,13 @@ export function createExternalGfsRouter(): Router {
   // ACL listing is still a privileged manage_acl operation, but it must not
   // consume the smaller mutation budget: opening the Manage dialog performs
   // several list/refetch reads before one visible grant/share action. Keep
-  // those reads in the existing bounded GFS read budget and in a distinct
-  // actor bucket from mutations.
+  // those reads in a distinct actor bucket from mutations. GET /grants and
+  // GET /shares share this one bucket, so its limit is the sum of the two
+  // read budgets; the per-class Postgres buckets and express backstops still
+  // cap each route at its own budget.
   const externalGrantsReadRateLimit = rateLimitMiddleware({
     bucketType: 'gfs_grants_external_read',
-    maxPerMinute: config.externalGfsReadRlPerMin,
+    maxPerMinute: config.externalGfsGrantsReadRlPerMin + config.externalGfsSharesReadRlPerMin,
     getBucketKey: req => {
       const authority = (req as RequestWithExternalGfsAuthority).gfsAuthority
       if (authority?.kind === 'linked-admin') {
@@ -435,10 +559,14 @@ export function createExternalGfsRouter(): Router {
       }
       return 'gfsgrants-ext-read:__no_authority__'
     },
+    // Like the Postgres buckets above, an uncountable request is refused
+    // rather than admitted unmetered (#764).
+    onBackendUnavailable: 'closed',
   })
 
-  // Keep the existing mutation bucket identity and 30/min budget for
-  // compatibility with telemetry and abuse controls; only read/list calls
+  // Keep the existing mutation bucket identity for compatibility with
+  // telemetry and abuse controls; its budget is the shared mutation budget
+  // (externalGfsOperationRlPerMin, 90/min by default). Only read/list calls
   // move to the separate read bucket above.
   const externalGrantsMutationRateLimit = rateLimitMiddleware({
     bucketType: 'gfs_grants_external',
@@ -453,6 +581,7 @@ export function createExternalGfsRouter(): Router {
       }
       return 'gfsgrants-ext:__no_authority__'
     },
+    onBackendUnavailable: 'closed',
   })
 
   // ── token mint (mirror /external/rpc/token, but a gfs token sub=users.id) ──
@@ -462,7 +591,13 @@ export function createExternalGfsRouter(): Router {
     asyncHandler(attachExternalGfsUserLifecycle),
     asyncHandler(async (req: ExternalAuthedRequest, res) => {
       const claims = req.externalAuth!
-      const body = (req.body ?? {}) as { drive?: unknown; scopes?: unknown }
+      const body = (req.body ?? {}) as {
+        drive?: unknown
+        scopes?: unknown
+        operationId?: unknown
+        resourceId?: unknown
+        target?: unknown
+      }
       const drive =
         typeof body.drive === 'string' && body.drive.length > 0 ? body.drive : GFS_DEFAULT_DRIVE
       const scopes = parseRequestedGfsScopes(body.scopes)
@@ -470,19 +605,80 @@ export function createExternalGfsRouter(): Router {
         res.status(400).json({ error: 'invalid_gfs_scopes' })
         return
       }
+      let actionAuthority
+      if (req.externalSessionAuthentication?.authorityContext.contract === 'v2') {
+        if (!gateway) {
+          res.status(503).json({ error: 'authority_unavailable' })
+          return
+        }
+        const operationId = String(body.operationId || '') as ActionOperationId
+        const resourceId = String(body.resourceId || '').trim()
+        const target = body.target as CanonicalActionTarget
+        if (
+          !['gfs.read', 'gfs.write', 'gfs.delete', 'gfs.manage_acl', 'gfs.share'].includes(
+            operationId
+          ) ||
+          !resourceId ||
+          !target
+        ) {
+          res.status(400).json({ error: 'invalid_action_delegation' })
+          return
+        }
+        try {
+          actionAuthority = await requireWorkflowActionAuthority({
+            req,
+            caller: {
+              kind: 'user-session',
+              claims,
+              session: req.externalSessionAuthentication?.authorityContext,
+            },
+            operationId,
+            resourceType: 'gfs_resource',
+            resourceLogicalId: resourceId,
+            target,
+            gateway,
+          })
+        } catch (error) {
+          if (!(error instanceof WorkflowAuthorityError)) throw error
+          res.status(error.status).json({ error: error.code })
+          return
+        }
+      }
       // pathBindings: [] — the permission store is the source of truth; gfsc
       // re-checks it on every op (same as the operator/human mint).
-      const { token, expiresInSeconds } = signGfsToken({
+      const issued = await signCurrentUserToken(req, res, {
         subject: claims.userId,
         drive,
         scopes,
         pathBindings: [],
-        ...(claims.authGeneration === undefined ? {} : { authGeneration: claims.authGeneration }),
-        principalType: 'user',
+        ...(actionAuthority
+          ? {
+              actionAuthority: {
+                binding: actionAuthority.binding,
+                sourceIssuedAt: actionAuthority.sourceIssuedAt,
+                sourceExpiresAt: actionAuthority.sourceExpiresAt,
+              },
+            }
+          : {}),
       })
-      res.status(200).json({ token, expiresInSeconds })
+      if (!issued) return
+      res.status(200).json(issued)
     })
   )
+
+  // Only the token-mint route currently carries a selected filesystem action
+  // through delegation verification and into the signed GFSC token. Do not let
+  // V2 sessions use other mediated routes that mint unbound legacy child tokens
+  // or mutate grants/shares directly. This includes the capabilities relay,
+  // which currently mints an unbound GFS write token even though GFSC only
+  // returns protocol metadata. V1 remains on its existing path.
+  router.use('/external/gfs', (req: ExternalAuthedRequest, res, next) => {
+    if (req.externalSessionAuthentication?.authorityContext.contract !== 'v2') {
+      next()
+      return
+    }
+    res.status(403).json({ error: 'action_delegation_required' })
+  })
 
   // Indexed upload-v2 relay. Part PUTs stay a Node stream all the way from
   // external-rest-api to the writer GFSC; lifecycle requests use the same
@@ -836,6 +1032,7 @@ export function createExternalGfsRouter(): Router {
                 r.path_cache,
                 r.version,
                 r.bytes,
+                r.updated_at,
                 array_remove(array_agg(DISTINCT a.source), NULL) AS sources,
                 array_remove(array_agg(DISTINCT p.permission), NULL) AS permissions,
                 bool_or(a.covers_descendants) AS covers_descendants
@@ -844,7 +1041,7 @@ export function createExternalGfsRouter(): Router {
              ON r.drive = $1 AND r.resource_id = a.resource_id AND r.deleted_at IS NULL
            LEFT JOIN LATERAL unnest(a.permissions) AS p(permission) ON true
           WHERE ($4::text IS NULL OR (r.name, r.resource_id) > ($4, $5::uuid))
-          GROUP BY r.resource_id, r.drive, r.parent_resource_id, r.name, r.kind, r.path_cache, r.version, r.bytes
+          GROUP BY r.resource_id, r.drive, r.parent_resource_id, r.name, r.kind, r.path_cache, r.version, r.bytes, r.updated_at
           ORDER BY r.name, r.resource_id
           LIMIT $6`,
         [drive, types, ids, after?.n ?? null, after?.i ?? null, limit + 1]
@@ -858,6 +1055,7 @@ export function createExternalGfsRouter(): Router {
         path_cache: string | null
         version: number
         bytes: number
+        updated_at: unknown
         sources: string[]
         permissions: string[]
         covers_descendants: boolean
@@ -880,6 +1078,7 @@ export function createExternalGfsRouter(): Router {
               path: row.path_cache,
               version: Number(row.version ?? 0),
               bytes: Number(row.bytes ?? 0),
+              updatedAt: toIsoTimestamp(row.updated_at),
               sources: row.sources ?? [],
               permissions: row.permissions ?? [],
               coversDescendants: Boolean(row.covers_descendants),
@@ -953,7 +1152,8 @@ export function createExternalGfsRouter(): Router {
         req,
         res,
         driveOf(req.query.drive),
-        `/v1/resources/${encodeURIComponent(rid)}/content`
+        `/v1/resources/${encodeURIComponent(rid)}/content`,
+        true
       )
     })
   )
@@ -971,28 +1171,25 @@ async function proxyReadToGfsc(
   req: ExternalAuthedRequest,
   res: import('express').Response,
   drive: string,
-  gfscPath: string
+  gfscPath: string,
+  forwardContentVersion = false
 ): Promise<void> {
   const authority = authorityOf(req as ExternalGfsRequest)
-  const { token } = signGfsToken({
-    subject: authority.tokenSubject,
-    drive,
-    scopes: [GFS_READ_SCOPE],
-    ...(authority.authGeneration === undefined ? {} : { authGeneration: authority.authGeneration }),
-    principalType: authority.kind === 'linked-admin' ? 'control-admin' : 'user',
-    ...(authority.kind === 'linked-admin'
-      ? {
-          brokeredAuthority: {
-            desktopUserId: authority.desktopUserId,
-            controlAdminId: authority.controlAdminId,
-            authoritySource: authority.authoritySource,
-            linkLineageId: authority.linkLineageId,
-            linkGeneration: authority.linkGeneration,
-            desktopUserGeneration: authority.desktopUserGeneration,
-          },
-        }
-      : {}),
-  })
+  let issued: { token: string } | null
+  try {
+    issued = await mintExternalGfsReadToken(req.externalSessionAuthentication, authority, drive)
+  } catch (error) {
+    if (error instanceof ExternalGfsAuthorityError) {
+      res.status(error.status).json({ error: error.code })
+      return
+    }
+    throw error
+  }
+  if (!issued) {
+    res.status(401).json({ error: 'Unauthorized' })
+    return
+  }
+  const token = issued.token
   const target = `${config.gfscBaseUrl.replace(/\/+$/, '')}${gfscPath}`
   let upstream: Response
   // Header-only deadline: bound the wait for gfsc to START responding, but never
@@ -1040,6 +1237,10 @@ async function proxyReadToGfsc(
     return
   }
   res.status(upstream.status)
+  if (forwardContentVersion && upstream.status >= 200 && upstream.status < 300) {
+    const version = upstream.headers.get('x-gfs-version')
+    if (version) res.setHeader('x-gfs-version', version)
+  }
   for (const h of ['content-type', 'content-disposition', 'content-length']) {
     const v = upstream.headers.get(h)
     if (v) res.setHeader(h, v)
@@ -1061,8 +1262,10 @@ async function proxyReadToGfsc(
     // never swallow silently. If headers are already committed we can only end
     // the (now-truncated) response; the logged error is the operator's trace.
     rootLogger.error({ err, gfscPath }, 'gfs external read proxy: gfsc upstream stream error')
-    if (!res.headersSent) res.status(502).json({ error: 'gfsc upstream error' })
-    else res.end()
+    if (!res.headersSent) {
+      if (forwardContentVersion) res.removeHeader('x-gfs-version')
+      res.status(502).json({ error: 'gfsc upstream error' })
+    } else res.end()
   }
 }
 
@@ -1075,25 +1278,34 @@ async function proxyMutationToGfsc(
   scope: typeof GFS_WRITE_SCOPE | typeof GFS_DELETE_SCOPE
 ): Promise<void> {
   const authority = authorityOf(req as ExternalGfsRequest)
-  const { token } = signGfsToken({
-    subject: authority.tokenSubject,
-    drive,
-    scopes: [scope],
-    ...(authority.authGeneration === undefined ? {} : { authGeneration: authority.authGeneration }),
-    principalType: authority.kind === 'linked-admin' ? 'control-admin' : 'user',
-    ...(authority.kind === 'linked-admin'
-      ? {
-          brokeredAuthority: {
-            desktopUserId: authority.desktopUserId,
-            controlAdminId: authority.controlAdminId,
-            authoritySource: authority.authoritySource,
-            linkLineageId: authority.linkLineageId,
-            linkGeneration: authority.linkGeneration,
-            desktopUserGeneration: authority.desktopUserGeneration,
-          },
-        }
-      : {}),
-  })
+  let token: string
+  if (authority.kind === 'linked-admin') {
+    token = signGfsToken({
+      subject: authority.tokenSubject,
+      drive,
+      scopes: [scope],
+      ...(authority.authGeneration === undefined
+        ? {}
+        : { authGeneration: authority.authGeneration }),
+      principalType: 'control-admin',
+      brokeredAuthority: {
+        desktopUserId: authority.desktopUserId,
+        controlAdminId: authority.controlAdminId,
+        authoritySource: authority.authoritySource,
+        linkLineageId: authority.linkLineageId,
+        linkGeneration: authority.linkGeneration,
+        desktopUserGeneration: authority.desktopUserGeneration,
+      },
+    }).token
+  } else {
+    const issued = await signCurrentUserToken(req, res, {
+      subject: authority.tokenSubject,
+      drive,
+      scopes: [scope],
+    })
+    if (!issued) return
+    token = issued.token
+  }
   const target = `${config.gfscWriteBaseUrl.replace(/\/+$/, '')}${gfscPath}`
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   headers['author' + 'ization'] = ['Bearer', token].join(' ')
@@ -1169,16 +1381,13 @@ async function proxyUploadToGfsc(
   query?: Record<string, string | undefined>
 ): Promise<void> {
   const claims = req.externalAuth!
-  const { token } = signGfsToken({
+  const issued = await signCurrentUserToken(req, res, {
     subject: claims.userId,
     drive,
     scopes: [GFS_WRITE_SCOPE],
-    // GFSC resolves user authority against users.lifecycle_version on every
-    // request.  The session generation must cross this relay boundary or a
-    // valid external session is rejected as an un-fenced user token.
-    authGeneration: claims.authGeneration,
-    principalType: 'user',
   })
+  if (!issued) return
+  const { token } = issued
   const targetUrl = new URL(`${config.gfscWriteBaseUrl.replace(/\/+$/, '')}${gfscPath}`)
   for (const [key, value] of Object.entries(query ?? {})) {
     if (value !== undefined && value !== '') targetUrl.searchParams.set(key, value)

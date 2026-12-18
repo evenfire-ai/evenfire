@@ -26,10 +26,12 @@
 import { z } from 'zod'
 import { type DbClient, pool } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
+import { resolveCanonicalBudgetTeamsForContexts } from './contextTeams.js'
 import { type TokenBudget, listBudgets, toNumber } from './definitions.js'
 import { type BudgetScopeDimension, scopeMatches } from './dimensions.js'
 import {
   type ReservationConnector,
+  type ReservationTxClient,
   releaseReservation,
   reserveInDangerZone,
 } from './reservations.js'
@@ -94,6 +96,15 @@ export type BudgetCheckMatched = {
   enforcement: string
 }
 
+export type BudgetCheckOptions = {
+  /** Codex attempts may only consume token budgets; a matching cost cap denies. */
+  requiredUnit?: 'tokens'
+  /** When set, danger-zone reservations join this already-open transaction. */
+  transactionClient?: ReservationTxClient
+  /** Danger-zone reservation TTL in seconds; absent keeps the config TTL. */
+  reservationTtlSeconds?: number
+}
+
 export type BudgetCheckResult = {
   allowed: boolean
   reason?: string
@@ -145,20 +156,7 @@ async function getEnabledBudgetsCached(db: DbClient): Promise<TokenBudget[]> {
  * team than the spend it reads.
  */
 async function resolveTeamForContext(contextRef: string, db: DbClient): Promise<string | null> {
-  const result = await db.query(
-    `SELECT tc.team_id::text AS team_id
-       FROM (
-         SELECT DISTINCT ON (context_id) context_id, team_id
-           FROM team_contexts
-          ORDER BY context_id, created_at ASC, team_id ASC
-       ) tc
-      WHERE tc.context_id = $1
-      LIMIT 1`,
-    [contextRef]
-  )
-  const row = result.rows[0] as { team_id?: unknown } | undefined
-  const teamId = row?.team_id
-  return typeof teamId === 'string' && teamId.length > 0 ? teamId : null
+  return (await resolveCanonicalBudgetTeamsForContexts([contextRef], db)).get(contextRef) ?? null
 }
 
 /** Active price for (provider, model), per 1M tokens, or null if unpriced. */
@@ -210,7 +208,8 @@ function normalize(value: string | null | undefined): string | null {
 export async function evaluateBudgetCheck(
   req: BudgetCheckRequest,
   db: DbClient = pool,
-  connector: ReservationConnector = pool
+  connector: ReservationConnector = pool,
+  options: BudgetCheckOptions = {}
 ): Promise<BudgetCheckResult> {
   // 1. Resolve identity — team_id binding (SECURITY, §4.1).
   //
@@ -308,6 +307,13 @@ export async function evaluateBudgetCheck(
   const unpricedByKey = new Map<string, UnpricedModel>()
 
   for (const budget of matching) {
+    if (options.requiredUnit === 'tokens' && budget.unit !== 'tokens') {
+      if (budget.enforcement === 'block' && budget.unit === 'cost') {
+        allowed = false
+        if (!reason) reason = 'cost_unit_rejected'
+      }
+      continue
+    }
     let spent: number
     let remaining: number
     try {
@@ -397,8 +403,10 @@ export async function evaluateBudgetCheck(
               // free this host's own reservations (§5.4). Already normalized
               // above and bound to claims.hostRefs[0] by the route's claim-binding.
               hostRef: dimensions.host_ref ?? null,
+              ttlSeconds: options.reservationTtlSeconds,
             },
-            connector
+            connector,
+            options.transactionClient
           )
           if (r.decision === 'deny') {
             // effective_remaining (incl. concurrent pending) < min_start → the

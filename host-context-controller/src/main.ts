@@ -11,13 +11,23 @@
  */
 import { config } from './config'
 import { HeartbeatPoller } from './heartbeatPoller'
-import { SecretInformer } from './informers/secretInformer'
+import { type McpServerInformers, startMcpServerInformers } from './informers/mcpServerInformers'
 import {
   McpServerProvider,
   McpServerWatcher,
+  createMcpAuthorizationStore,
   createMcpServerProvider,
   getKubeConfig,
 } from './k8sClient'
+import { hccLogger } from './logger'
+import { McpApiAuthenticator } from './mcpApiAuthentication'
+import { McpAuthorizationService } from './mcpAuthorization'
+import {
+  resolveHostAuthoritativeFn,
+  resolveProbeAuthoritativeFn,
+  resolveProviderAuthoritativeFn,
+  resolveReadinessDetailFn,
+} from './readinessGate'
 import { ContextMapperServer } from './server'
 import { StatelessLifecycleTracker } from './statelessLifecycleTracker'
 import {
@@ -27,8 +37,7 @@ import {
 
 let provider: McpServerProvider | null = null
 let server: ContextMapperServer | null = null
-let secretInformer: SecretInformer | null = null
-let channelSecretInformer: SecretInformer | null = null
+let informers: McpServerInformers | null = null
 let lifecycleTracker: StatelessLifecycleTracker | null = null
 let heartbeatPoller: HeartbeatPoller | null = null
 let isShuttingDown = false
@@ -38,15 +47,14 @@ let isShuttingDown = false
  */
 async function shutdown(signal: string): Promise<void> {
   if (isShuttingDown) {
-    console.log('[Main] Shutdown already in progress...')
+    hccLogger.info('[Main] Shutdown already in progress...')
     return
   }
   isShuttingDown = true
 
-  console.log(`[Main] Received ${signal}, shutting down`)
+  hccLogger.info('[Main] Received signal, shutting down', { signal })
 
-  secretInformer?.stop()
-  channelSecretInformer?.stop()
+  informers?.stop()
   heartbeatPoller?.stop()
   lifecycleTracker?.stop()
   await provider?.stop()
@@ -59,14 +67,13 @@ async function shutdown(signal: string): Promise<void> {
  * Main entry point.
  */
 async function main(): Promise<void> {
-  console.log('='.repeat(50))
-  console.log('Host Context Controller - Starting')
-  console.log('='.repeat(50))
-  console.log(`[Main] Mode: ${config.devMode ? 'DEV' : 'PRODUCTION'}`)
-  console.log(`[Main] Port: ${config.port}`)
+  hccLogger.info('[Main] Host Context Controller starting', {
+    mode: config.devMode ? 'DEV' : 'PRODUCTION',
+    port: config.port,
+  })
 
   if (!config.devMode && !config.desktopApiToken) {
-    console.warn(
+    hccLogger.warn(
       '[HCC] WARNING: CONTEXT_MAPPER_DESKTOP_API_TOKEN is empty in production mode — ' +
         'desktop API endpoints have no service-token auth. Set this to match RPC_PROXY_DESKTOP_API_TOKEN.'
     )
@@ -79,31 +86,48 @@ async function main(): Promise<void> {
     try {
       assertInternalControlJwtHmacSecret(config.internalControlJwtHccHmacSecret)
     } catch (err) {
-      console.error(`[HCC] FATAL: ${err instanceof Error ? err.message : String(err)}`)
+      hccLogger.error('[Main] FATAL: InternalControl JWT HMAC secret is invalid', { err })
       process.exit(1)
     }
   }
 
   if (!config.hccTargetNamespace.trim()) {
-    console.error('[HCC] FATAL: HCC_TARGET_NAMESPACE must not be empty')
+    hccLogger.error('[Main] FATAL: HCC_TARGET_NAMESPACE must not be empty')
     process.exit(1)
   }
-  if (!['mcp-host', 'sandbox-recipes'].includes(config.hccTargetNamespace)) {
-    console.warn(
-      `[HCC] WARNING: HCC_TARGET_NAMESPACE=${config.hccTargetNamespace} is outside the default issuance namespaces`
+  if (config.hccTargetNamespace !== config.hostNamespace) {
+    hccLogger.error(
+      '[Main] FATAL: HCC_TARGET_NAMESPACE must equal CONTEXT_MAPPER_HOST_NAMESPACE for caller-bound Host credentials'
     )
+    process.exit(1)
   }
 
+  let mcpAuthenticator: McpApiAuthenticator
+  try {
+    mcpAuthenticator = new McpApiAuthenticator({
+      publicKey: config.mcpHostJwtPublicKey,
+      issuer: config.mcpHostJwtIssuer,
+      hostNamespace: config.hostNamespace,
+      maxTokenLifetimeSeconds: config.mcpHostJwtMaxTtlSeconds,
+    })
+  } catch (err) {
+    hccLogger.error('[Main] FATAL: MCP JWT verifier configuration failed', { err })
+    process.exit(1)
+    return
+  }
   if (!config.devMode) {
-    console.log(`[Main] Namespace: ${config.namespace}`)
-    console.log(`[Main] Reconciler: ENABLED (will manage Deployments + Services)`)
+    hccLogger.info('[Main] Reconciler enabled (will manage Deployments + Services)', {
+      namespace: config.namespace,
+    })
   }
 
   // Create and start the provider (K8s watcher + reconciler, or dev provider)
   provider = createMcpServerProvider()
 
   provider.onChange(() => {
-    console.log(`[Main] McpServer cache updated, total: ${provider?.getAllServers().length || 0}`)
+    hccLogger.info('[Main] McpServer cache updated', {
+      total: provider?.getAllServers().length || 0,
+    })
   })
 
   // Create and start the REST API server
@@ -113,6 +137,22 @@ async function main(): Promise<void> {
   const hasDesktopFn = hostReconciler
     ? (hostRef: string) => hostReconciler.hasDesktop(hostRef)
     : undefined
+  // Dev (no watcher) gets an explicit always-authoritative gate: no inventory
+  // to certify there, and the server's fail-closed default would otherwise pin
+  // /ready at 503 forever (R3-B1). See resolveProviderAuthoritativeFn.
+  const providerAuthoritativeFn = resolveProviderAuthoritativeFn(watcher)
+  // Desktop status gates on Host inventory authority alone (not full readiness).
+  // Dev (no watcher) mirrors the provider gate above: there is no Host inventory
+  // to certify, so authority is unconditional (permissive) — otherwise the
+  // server's fail-closed default would pin /api/v1/desktop/* at 503 forever in
+  // dev (R2-M1). See resolveHostAuthoritativeFn.
+  const hostAuthoritativeFn = resolveHostAuthoritativeFn(watcher)
+  const readinessDetailFn = resolveReadinessDetailFn(watcher)
+  // /ready uses watch freshness only. Phase-2 certification stays on the
+  // per-request gate (providerAuthoritativeFn). Omitting this 10th argument
+  // would keep /ready on the 6-clause predicate and kubelet would evict
+  // during an uncertified safety window.
+  const probeAuthoritativeFn = resolveProbeAuthoritativeFn(watcher)
 
   // Stateless heartbeat consumption — mcp-host pods authenticate their
   // heartbeats toward control-api's /mcp-host facade (control-api is the
@@ -140,21 +180,33 @@ async function main(): Promise<void> {
       signInternalControlJwt: () => signInternalControlJwt(),
     })
     heartbeatPoller.start()
-    console.log(
-      `[Main] Stateless heartbeat poller started (interval=${config.heartbeatPollMs}ms, ` +
-        `target=${config.controlApiBaseUrl})`
-    )
+    hccLogger.info('[Main] Stateless heartbeat poller started', {
+      intervalMs: config.heartbeatPollMs,
+      target: config.controlApiBaseUrl,
+    })
   }
-  server = new ContextMapperServer(provider, config.port, hostReconciler, hasDesktopFn)
+  const mcpAuthorization = new McpAuthorizationService(createMcpAuthorizationStore(provider))
+  server = new ContextMapperServer(
+    provider,
+    config.port,
+    hostReconciler,
+    hasDesktopFn,
+    providerAuthoritativeFn,
+    hostAuthoritativeFn,
+    mcpAuthenticator,
+    mcpAuthorization,
+    readinessDetailFn,
+    probeAuthoritativeFn
+  )
   await server.start()
 
   // One-shot legacy sweep: delete the static `clerum-channel-reader`
   // Deployment if it still exists in the channels namespace. MUST run
-  // BEFORE provider.start(): provider.start() invokes fullReconcile on
-  // the initial Host list, which creates per-Host channel-reader Deployments
-  // that immediately try to long-poll Telegram. If the static is still
-  // alive at that moment, both pods compete on the same bot's getUpdates
-  // and Telegram 409s one of them. Sweeping first guarantees zero overlap.
+  // BEFORE provider.start(): provider startup establishes the Host inventory
+  // watch and schedules its initial fleet convergence, which creates per-Host
+  // channel-reader Deployments in the background. If the static is still alive
+  // when that work begins, both pods compete on the same bot's getUpdates and
+  // Telegram 409s one of them. Sweeping first guarantees zero overlap.
   // Idempotent; 404 (already gone) is the steady state. See issue #273
   // for the empirical reproduction.
   if (!config.devMode && hostReconciler) {
@@ -162,64 +214,17 @@ async function main(): Promise<void> {
   }
 
   await provider.start()
-  console.log(`[Main] Provider started, loaded ${provider.getAllServers().length} McpServer(s)`)
+  hccLogger.info('[Main] Provider started', { mcpServers: provider.getAllServers().length })
   server.setReady(true)
 
-  // Start SecretInformer (production only) — reacts to Secret lifecycle events
-  // so McpServers referencing a missing Secret reconcile once the Secret
-  // appears (or disappears).
+  // Informers (production only): the managed Deployment informer and the
+  // Secret informers on the McpServer, channels and llm-hooks namespaces.
   if (!config.devMode && provider instanceof McpServerWatcher) {
     const kc = getKubeConfig()
-    if (kc) {
-      const watcher = provider
-      secretInformer = new SecretInformer(kc, config.namespace, evt => {
-        watcher.reconcileByEnvSecret(evt.name, evt.namespace).catch(err => {
-          console.error('[Main] reconcileByEnvSecret failed:', err)
-        })
-      })
-      try {
-        const running = await secretInformer.start()
-        if (running) {
-          console.log(`[Main] SecretInformer started on namespace ${config.namespace}`)
-        } else {
-          console.warn(
-            `[Main] SecretInformer degraded on namespace ${config.namespace}; reconnect will continue in background`
-          )
-        }
-      } catch (err) {
-        console.error('[Main] SecretInformer failed to start:', err)
-      }
-    }
+    if (kc) informers = await startMcpServerInformers(kc, provider)
   }
 
-  // Second SecretInformer: per-host channel-reader credentials Secrets in
-  // the channels namespace. Events drive rolling restarts of channel-reader
-  // pods via the credentials-revision annotation.
-  //
-  // reconcileChannelReaderRevision is self-contained (does not throw), so
-  // the .catch here is defensive — it catches any unexpected runtime error
-  // in the SecretInformer's own callback path.
-  if (!config.devMode && hostReconciler) {
-    const kc = getKubeConfig()
-    if (kc) {
-      const reconciler = hostReconciler
-      channelSecretInformer = new SecretInformer(kc, config.channelsNamespace, evt => {
-        reconciler.reconcileChannelReaderRevision(evt.name, evt.namespace).catch(err => {
-          console.error('[Main] reconcileChannelReaderRevision failed:', err)
-        })
-      })
-      try {
-        await channelSecretInformer.start()
-        console.log(
-          `[Main] channels SecretInformer started on namespace ${config.channelsNamespace}`
-        )
-      } catch (err) {
-        console.error('[Main] channels SecretInformer failed to start:', err)
-      }
-    }
-  }
-
-  console.log('\n[Main] Host Context Controller running. Press Ctrl+C to exit.\n')
+  hccLogger.info('[Main] Host Context Controller running. Press Ctrl+C to exit.')
 
   // Handle graceful shutdown (use 'once' to prevent multiple handlers)
   process.once('SIGTERM', () => shutdown('SIGTERM'))
@@ -228,6 +233,6 @@ async function main(): Promise<void> {
 
 // Run main
 main().catch(error => {
-  console.error('[Main] Fatal error:', error)
+  hccLogger.error('[Main] Fatal error', { err: error })
   process.exit(1)
 })

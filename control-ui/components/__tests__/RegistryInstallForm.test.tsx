@@ -2,35 +2,26 @@ import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
 import * as api from '../../lib/api'
+import type { InstallFromRegistryResponse } from '../../lib/api'
 import { RegistryInstallForm } from '../RegistryInstallForm'
 import { ToastProvider } from '../Toast'
 
-vi.mock('../../lib/api', async () => {
-  const { buildContextList, buildContextResource } =
-    await import('../../test/fixtures/contextResource')
-  const mod: Record<string, unknown> = {}
-  mod.getRegistryCredentialSchema = vi.fn().mockResolvedValue({
+vi.mock('../../lib/api', () => ({
+  apiSend: vi.fn().mockResolvedValue({}),
+  getRegistryCredentialSchema: vi.fn().mockResolvedValue({
     required: false,
     authType: 'none',
     keys: [],
-  })
-  mod.getContexts = vi
-    .fn()
-    .mockResolvedValue(buildContextList([buildContextResource({ metadata: { name: 'context1' } })]))
-  mod.getContextUsers = vi.fn().mockResolvedValue({ items: [] })
-  mod.getContextTeams = vi.fn().mockResolvedValue({ items: [] })
-  mod.getHosts = vi.fn().mockResolvedValue({ items: [] })
-  mod.installFromRegistry = vi.fn().mockResolvedValue({
+  }),
+  installFromRegistry: vi.fn().mockResolvedValue({
     serverName: 'brave-search',
     namespace: 'mcp-server',
-    contextRef: 'context1',
-    contextUpdated: true,
     registryEntry: 'brave-search',
     registryVersion: '1.0.0',
     correlationId: 'test-corr-id',
-  })
-  return mod
-})
+    pendingCredentials: [],
+  } satisfies InstallFromRegistryResponse),
+}))
 
 const MOCK_ENTRY: api.RegistryEntry = {
   id: '1',
@@ -99,7 +90,7 @@ describe('RegistryInstallForm -- pending connector credentials', () => {
     await waitForContinue()
     fireEvent.click(screen.getByText('Configuration'))
     expect(screen.queryByLabelText('API Key')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    // Package → Credentials: a single Continue now that the Context step is gone.
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
     expect(
@@ -134,7 +125,7 @@ describe('RegistryInstallForm -- server name default', () => {
     expect(screen.queryByText(/Must be a valid K8s name/i)).toBeNull()
   })
 
-  it('keeps configuration collapsed and shows Package, Context, Credentials, and Install flow steps', async () => {
+  it('keeps configuration collapsed and shows Package, Credentials, and Install flow steps', async () => {
     const { container } = render(
       <RegistryInstallForm entry={MOCK_ENTRY} onCancel={vi.fn()} onInstalled={vi.fn()} />
     )
@@ -145,61 +136,61 @@ describe('RegistryInstallForm -- server name default', () => {
     expect(configuration).not.toBeNull()
     expect(configuration).not.toHaveAttribute('open')
     expect(screen.getByRole('button', { name: /Package/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Context/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Credentials/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Install/ })).toBeInTheDocument()
+    // The Context step no longer exists in the flow.
+    expect(screen.queryByRole('button', { name: /Context/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Configure/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Network/ })).not.toBeInTheDocument()
     expect(screen.queryByText('high')).not.toBeInTheDocument()
   })
 
-  it('shows the install details as a stacked summary', async () => {
+  it('shows the install details as a stacked summary without a Context row', async () => {
     render(<RegistryInstallForm entry={MOCK_ENTRY} onCancel={vi.fn()} onInstalled={vi.fn()} />)
 
     await waitForContinue()
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
     const summary = screen.getByLabelText('Install summary')
     expect(summary).toHaveTextContent('Connector')
     expect(summary).toHaveTextContent('brave-search')
-    expect(summary).toHaveTextContent('Context')
-    expect(summary).toHaveTextContent('context1')
     expect(summary).toHaveTextContent('Marketplace package')
     expect(summary).toHaveTextContent('Version')
-    expect(screen.getByRole('region', { name: 'Connector access' })).toBeInTheDocument()
-    expect(screen.getByRole('region', { name: 'Connector access principals' })).toBeInTheDocument()
+    expect(summary).not.toHaveTextContent('Context')
+
+    const access = screen.getByRole('region', { name: 'Connector access' })
+    expect(access).toHaveTextContent(
+      /After installing, choose which agents can use this connector from the Installed Connectors list\./
+    )
+    expect(
+      screen.queryByRole('region', { name: 'Connector access principals' })
+    ).not.toBeInTheDocument()
   })
+})
 
-  it('lists the users, teams, and agents that can access the selected context', async () => {
-    vi.mocked(api.getContextUsers).mockResolvedValueOnce({
-      items: [{ id: 'user-1', email: 'ada@example.com', name: 'Ada', displayName: 'Ada Lovelace' }],
-    })
-    vi.mocked(api.getContextTeams).mockResolvedValueOnce({
-      items: [{ id: 'team-1', name: 'Platform' }],
-    })
-    vi.mocked(api.getHosts).mockResolvedValueOnce({
-      items: [{ metadata: { name: 'research-agent' }, spec: { contextRef: 'context1' } }],
-    })
-
+describe('RegistryInstallForm -- install', () => {
+  it('installs without creating a Context or sending a contextRef', async () => {
     render(<RegistryInstallForm entry={MOCK_ENTRY} onCancel={vi.fn()} onInstalled={vi.fn()} />)
 
     await waitForContinue()
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-
-    const access = await screen.findByLabelText('Context access')
-    expect(access).toHaveTextContent('Ada Lovelace')
-    expect(access).toHaveTextContent('Platform')
-    expect(access).toHaveTextContent('research-agent')
-
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }))
 
-    const reviewAccess = screen.getByRole('region', { name: 'Connector access' })
-    expect(reviewAccess).toHaveTextContent('Ada Lovelace')
-    expect(reviewAccess).toHaveTextContent('Platform')
-    expect(reviewAccess).toHaveTextContent('research-agent')
+    await waitFor(() => {
+      expect(api.installFromRegistry).toHaveBeenCalledTimes(1)
+    })
+    const installCall = vi.mocked(api.installFromRegistry).mock.calls[0][0]
+    expect(installCall).not.toHaveProperty('contextRef')
+    expect(installCall.serverName).toBe('brave-search')
+    expect(installCall.registryEntryName).toBe('brave-search')
+    expect(installCall.registryEntryVersion).toBe('1.0.0')
+    expect(api.apiSend).not.toHaveBeenCalledWith(
+      'POST',
+      '/api/v1/admin/contexts',
+      expect.anything()
+    )
   })
 
   it('shows a success card and lets the user open Connectors after installation', async () => {
@@ -216,11 +207,13 @@ describe('RegistryInstallForm -- server name default', () => {
     await waitForContinue()
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
     fireEvent.click(screen.getByRole('button', { name: 'Install' }))
 
     expect(
       await screen.findByRole('heading', { name: "Congratulations — you're ready to go" })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/is installed\. Give agents access from the Installed Connectors list/)
     ).toBeInTheDocument()
     expect(screen.queryByText(/was installed and added to context/)).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Go to Connectors' }))

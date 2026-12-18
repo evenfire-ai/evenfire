@@ -1,32 +1,21 @@
 import type { NextFunction, Response } from 'express'
 import { Router } from 'express'
-import { ControlApiError } from '../controlApiClient.js'
 import { type AuthedRequest, extractAuthToken, requireAuth } from '../middleware/auth.js'
 import {
   confirmWorkflowApprovalMediumChallenge,
   createWorkflowApprovalMediumChallenge,
   createWorkflowApprovalMediumLinkSession,
   disableWorkflowApprovalMedium,
+  disableWorkflowApprovalMediumIdentity,
   listApprovalChannelTargets,
   listWorkflowApprovalMediums,
   preferWorkflowApprovalMedium,
   updateWorkflowApprovalMediumDisplayName,
 } from '../services/workflowApprovalMediumsService.js'
 
-const PROPAGATED_STATUSES = new Set([400, 401, 403, 404, 409, 422])
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CODE_RE = /^\d{6}$/
 const DISPLAY_NAME_MAX_LENGTH = 120
-
-function forwardControlApiError(error: unknown, res: Response, next: NextFunction): void {
-  if (error instanceof ControlApiError && PROPAGATED_STATUSES.has(error.status)) {
-    const body =
-      error.body && typeof error.body === 'object' ? error.body : { error: String(error.message) }
-    res.status(error.status).json(body)
-    return
-  }
-  next(error)
-}
 
 function optionalString(value: unknown): string | null {
   if (value === undefined || value === null) return null
@@ -64,12 +53,11 @@ export function createWorkflowApprovalMediumsRouter(): Router {
         }
         const result = await createWorkflowApprovalMediumLinkSession(sessionToken, {
           medium,
-          providerWorkspaceId: optionalString(body.providerWorkspaceId),
           targetId: optionalString(body.targetId),
         })
         res.status(202).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -119,7 +107,7 @@ export function createWorkflowApprovalMediumsRouter(): Router {
         })
         res.status(202).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -146,7 +134,7 @@ export function createWorkflowApprovalMediumsRouter(): Router {
           .status(200)
           .json(await confirmWorkflowApprovalMediumChallenge(sessionToken, challengeId, code))
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -158,7 +146,7 @@ export function createWorkflowApprovalMediumsRouter(): Router {
         .status(200)
         .json(await listWorkflowApprovalMediums(extractAuthToken(req), { includeDisabled }))
     } catch (error) {
-      forwardControlApiError(error, res, next)
+      next(error)
     }
   })
 
@@ -169,7 +157,7 @@ export function createWorkflowApprovalMediumsRouter(): Router {
       try {
         res.status(200).json(await listApprovalChannelTargets(extractAuthToken(req)))
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -186,7 +174,7 @@ export function createWorkflowApprovalMediumsRouter(): Router {
         }
         res.status(200).json(await preferWorkflowApprovalMedium(extractAuthToken(req), accountId))
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -221,7 +209,27 @@ export function createWorkflowApprovalMediumsRouter(): Router {
           res.status(400).json({ error: error.message })
           return
         }
-        forwardControlApiError(error, res, next)
+        next(error)
+      }
+    }
+  )
+
+  // Ends one of the person's identities that no active account row stands
+  // for. Registered before the account delete.
+  router.delete(
+    '/workflow-approval-mediums/identities/:identityId',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const identityId = String(req.params.identityId || '').trim()
+        if (!UUID_RE.test(identityId)) {
+          res.status(400).json({ error: 'invalid_identity_id' })
+          return
+        }
+        await disableWorkflowApprovalMediumIdentity(extractAuthToken(req), identityId)
+        res.status(204).send()
+      } catch (error) {
+        next(error)
       }
     }
   )
@@ -239,7 +247,7 @@ export function createWorkflowApprovalMediumsRouter(): Router {
         await disableWorkflowApprovalMedium(extractAuthToken(req), accountId)
         res.status(204).send()
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )

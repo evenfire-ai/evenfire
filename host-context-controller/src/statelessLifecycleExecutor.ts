@@ -11,6 +11,7 @@ import { config } from './config'
 import { isHeartbeatManagedLifecycleReason } from './constants'
 import type { ResolvedSfsMount } from './hostReconciler'
 import { SFS_LABEL, SFS_NAMESPACE_LABEL, WFC_APP_LABEL } from './k8s/sharedFileSystemFactory'
+import { hccLogger } from './logger'
 import {
   STATELESS_PULL_POLICY_REJECTED_CONDITION_TYPE,
   pullPolicyNotApplicableCondition,
@@ -21,17 +22,24 @@ import {
   HostLifecycleAssessment,
   SuspendFromHeartbeatOutcome,
 } from './statelessLifecycle.types'
-import { HostCRD, HostCondition, HostCrdStatus, HostLifecycleStatus } from './types'
+import {
+  HostCRD,
+  HostCondition,
+  HostCrdStatus,
+  HostLifecycleState,
+  HostLifecycleStatus,
+} from './types'
 import { getErrorCode } from './utils'
 
 // ─── Stateless lifecycle (Stage 2) ─────────────────────────────────────────
+const log = hccLogger.child({ module: 'stateless-lifecycle' })
 const GROUP = 'clerum.io'
 const VERSION = 'v1alpha1'
 const PLURAL_HOSTS = 'hosts'
 const STATELESS_REJECTED_CONDITION_TYPE = 'StatelessEnableRejected'
 const COMMUNICATION_CHANNEL_CACHE_UNSYNCED_REASON = 'CommunicationChannelCacheUnsynced'
 const COMMUNICATION_CHANNEL_CACHE_UNSYNCED_MESSAGE =
-  'CommunicationChannel cache is not synchronized; stateless lifecycle is held active'
+  'CommunicationChannel cache is not synchronized; stateless lifecycle transitions are held'
 const ACTIVE_COMMUNICATION_CHANNELS_REASON = 'ActiveCommunicationChannels'
 /**
  * Host CR annotation carrying the monotonic wake generation (Stage 4.3).
@@ -41,6 +49,21 @@ const ACTIVE_COMMUNICATION_CHANNELS_REASON = 'ActiveCommunicationChannels'
  * status.lifecycle.wakeHandledGeneration to detect pending wakes.
  */
 const WAKE_REQUESTED_ANNOTATION = 'clerum.io/wake-requested'
+
+/**
+ * H2: reflect a committed lifecycle outcome onto the CURRENT canonical cache
+ * entry for `name` — but only if that entry still has the admitted `uid`.
+ * The receiver (McpServerWatcher) owns the lookup and the uid guard; the
+ * executor never touches the cache directly. A same-name recreation with a
+ * different uid MUST be skipped silently (the mutation already committed
+ * server-side under the old uid; corrupting the new object would be worse
+ * than staleness, which the watch/resync repairs).
+ */
+export type ReflectHostOutcomeFn = (
+  name: string,
+  uid: string | undefined,
+  apply: (target: HostCRD) => void
+) => void
 
 /** Constructor-injected seams from HostReconciler (late-bound where needed). */
 export interface StatelessLifecycleExecutorDeps {
@@ -71,7 +94,16 @@ export interface StatelessLifecycleExecutorDeps {
    * serialization slot, so re-entering the per-host chain would
    * self-deadlock.
    */
-  reconcileCore: (host: HostCRD) => Promise<void>
+  reconcileCore: (host: HostCRD, revalidate?: () => HostCRD) => Promise<void>
+  /**
+   * Capture Host inventory authority at heartbeat dispatch time and return an
+   * admission closure that revalidates that authority and resolves the current
+   * same-identity Host inside this executor's per-Host serializer. The two-step
+   * shape is intentional: capturing only after the queue drains cannot detect
+   * an authority generation change that happened while the work was waiting.
+   */
+  prepareHostMutationAdmission?: (action: string, host: HostCRD) => () => HostCRD
+  reflectHostOutcome?: ReflectHostOutcomeFn
   onLifecycleStatusCommitted?: (host: HostCRD, lifecycle: HostLifecycleStatus) => void
 }
 
@@ -82,7 +114,9 @@ export class StatelessLifecycleExecutor {
   private readonly now: () => Date
   private readonly countCommunicationChannels: (hostName: string) => number
   private readonly isCommunicationChannelCacheSynced: () => boolean
-  private readonly reconcileCore: (host: HostCRD) => Promise<void>
+  private readonly reconcileCore: (host: HostCRD, revalidate?: () => HostCRD) => Promise<void>
+  private readonly prepareHostMutationAdmission: (action: string, host: HostCRD) => () => HostCRD
+  private readonly reflectHostOutcome: ReflectHostOutcomeFn
   private readonly onLifecycleStatusCommitted: (
     host: HostCRD,
     lifecycle: HostLifecycleStatus
@@ -132,6 +166,9 @@ export class StatelessLifecycleExecutor {
     this.countCommunicationChannels = deps.countCommunicationChannels
     this.isCommunicationChannelCacheSynced = deps.isCommunicationChannelCacheSynced
     this.reconcileCore = deps.reconcileCore
+    this.prepareHostMutationAdmission =
+      deps.prepareHostMutationAdmission ?? ((_action, host) => () => host)
+    this.reflectHostOutcome = deps.reflectHostOutcome ?? (() => {})
     this.onLifecycleStatusCommitted = deps.onLifecycleStatusCommitted ?? (() => {})
     StatelessLifecycleExecutor.warnSingleReplicaInvariantOnce()
   }
@@ -156,7 +193,7 @@ export class StatelessLifecycleExecutor {
       return
     }
     StatelessLifecycleExecutor.singleReplicaInvariantWarned = true
-    console.warn(
+    log.warn(
       '[HostReconciler] Stateless lifecycle status writes assume HCC runs replicas:1 WITHOUT leader election. serializeByHost orders writers within this process; the resourceVersion precondition + 409-retry closes the cross-writer window — but neither elects a leader. Running >1 replica risks two controllers racing (safe against corruption, but can livelock).'
     )
   }
@@ -188,13 +225,17 @@ export class StatelessLifecycleExecutor {
     if (host.spec.lifecycle?.stateless !== true) {
       return { stateless: false, state: 'active' }
     }
-    const hasCommunicationChannels = this.countCommunicationChannels(host.name) > 0
-    if (
-      !this.isCommunicationChannelCacheSynced() ||
-      host.spec.desktop !== undefined ||
-      hasCommunicationChannels
-    ) {
+    const hasCommunicationChannels =
+      this.isCommunicationChannelCacheSynced() && this.countCommunicationChannels(host.name) > 0
+    if (host.spec.desktop !== undefined || hasCommunicationChannels) {
       return { stateless: false, state: 'active' }
+    }
+    if (!this.isCommunicationChannelCacheSynced()) {
+      return {
+        stateless: true,
+        state: host.status?.lifecycle?.state ?? 'active',
+        suspensionBlocked: true,
+      }
     }
     return { stateless: true, state: host.status?.lifecycle?.state ?? 'active' }
   }
@@ -205,11 +246,10 @@ export class StatelessLifecycleExecutor {
   } {
     const reasons: string[] = []
     const messages: string[] = []
-    if (!this.isCommunicationChannelCacheSynced()) {
-      reasons.push(COMMUNICATION_CHANNEL_CACHE_UNSYNCED_REASON)
-      messages.push(COMMUNICATION_CHANNEL_CACHE_UNSYNCED_MESSAGE)
-    }
-    const ccCount = this.countCommunicationChannels(hostName)
+    // A retained positive entry is no more authoritative than an empty cache.
+    const ccCount = this.isCommunicationChannelCacheSynced()
+      ? this.countCommunicationChannels(hostName)
+      : 0
     if (ccCount > 0) {
       // Addendum 6 (operator visibility): the rejection message names both the
       // associated channel count AND the recovery action, because control-ui
@@ -292,6 +332,13 @@ export class StatelessLifecycleExecutor {
       }
     }
 
+    if (!this.isCommunicationChannelCacheSynced()) {
+      return this.holdDurableStateDuringChannelCacheRecovery(
+        wakeHandledGeneration,
+        host.status?.lifecycle?.state ?? 'active'
+      )
+    }
+
     // Accepted: preserve the durable state from the CRD status — a suspended
     // Host must survive HCC restarts and periodic resyncs.
     const state = host.status?.lifecycle?.state ?? 'active'
@@ -322,13 +369,34 @@ export class StatelessLifecycleExecutor {
     }
   }
 
+  /** Unknown channel inventory requires preserving the applied Deployment. */
+  private holdDurableStateDuringChannelCacheRecovery(
+    wakeHandledGeneration: number,
+    state: HostLifecycleState = 'active'
+  ): HostLifecycleAssessment {
+    return {
+      effective: { stateless: true, state, suspensionBlocked: true },
+      lifecycle: {
+        state,
+        wakeHandledGeneration,
+        reason: COMMUNICATION_CHANNEL_CACHE_UNSYNCED_MESSAGE,
+      },
+      condition: {
+        type: STATELESS_REJECTED_CONDITION_TYPE,
+        status: 'False',
+        reason: COMMUNICATION_CHANNEL_CACHE_UNSYNCED_REASON,
+        message: COMMUNICATION_CHANNEL_CACHE_UNSYNCED_MESSAGE,
+      },
+      pullPolicyCondition: statelessPullPolicyCondition(config.hostImage),
+    }
+  }
+
   /**
    * Close the interval between the initial lifecycle assessment and the
    * Deployment write. Reconciliation performs several Kubernetes operations
-   * in between; if the CommunicationChannel watch ends or a channel starts
-   * referencing this Host during that interval, an assessment that was safe
-   * when computed must not still scale the Host to zero or leave it on the
-   * stateless runtime template.
+   * in between; if the CommunicationChannel watch ends, retain the applied
+   * template, whose mode may be stateful. A confirmed channel still applies the
+   * established incompatible-mode policy.
    *
    * This synchronous cache check adds no Kubernetes API calls to steady state.
    */
@@ -337,11 +405,28 @@ export class StatelessLifecycleExecutor {
     assessment: HostLifecycleAssessment
   ): HostLifecycleAssessment {
     if (!assessment.effective.stateless) {
+      // Independent desktop/SFS incompatibilities retain their policy. A
+      // channel-only rejection cannot choose a runtime after authority is lost.
+      if (
+        !this.isCommunicationChannelCacheSynced() &&
+        assessment.condition.reason === ACTIVE_COMMUNICATION_CHANNELS_REASON
+      ) {
+        return this.holdDurableStateDuringChannelCacheRecovery(
+          assessment.lifecycle.wakeHandledGeneration,
+          assessment.effective.state
+        )
+      }
       return assessment
     }
 
     const { reasons, messages } = this.communicationChannelPolicyRejection(hostName)
     if (reasons.length === 0) {
+      if (!this.isCommunicationChannelCacheSynced() && !assessment.effective.suspensionBlocked) {
+        return this.holdDurableStateDuringChannelCacheRecovery(
+          assessment.lifecycle.wakeHandledGeneration,
+          assessment.effective.state
+        )
+      }
       return assessment
     }
     const message = messages.join('; ')
@@ -390,9 +475,9 @@ export class StatelessLifecycleExecutor {
           }
         }
       } catch (err) {
-        console.warn(
+        log.warn(
           `[HostReconciler] Could not resolve wfc node placement for SFS "${m.namespace}/${m.name}" (host "${host.name}"); skipping the co-location rejection check:`,
-          err
+          { err }
         )
         return null
       }
@@ -546,44 +631,17 @@ export class StatelessLifecycleExecutor {
           freshLifecycle?.wakeHandledGeneration ?? 0
         )
         const cachedState = host.status?.lifecycle?.state ?? 'active'
-        // A rejection is an INTENDED reason override even when it does not
-        // change state. The reject/kill-switch path sets
-        // assessment.lifecycle = { state:'active', reason:<rejection message> }
-        // with condition.status='True' (StatelessEnableRejected). When the
-        // Host is ALREADY active a first-ever/steady rejection has
-        // assessment.state ('active') === cachedState ('active'), so the plain
-        // state-diff discriminator would route it to the ECHO branch, which
-        // re-sources reason via isHeartbeatManagedLifecycleReason and DROPS the
-        // rejection message (not heartbeat-managed) — silently losing the
-        // rejection explanation the CRD documents. Detect it via the condition
-        // transitioning to Rejected:True so the rejection reason is stamped on
-        // the fresh state instead of folded into the heartbeat-managed-only
-        // echo. (StatelessDisabled kill-switch carries status:'False' and no
-        // lifecycle reason, so it never trips this branch.)
-        const assessmentIsRejection = assessment.condition.status === 'True'
+        // Confirmed rejection requires active even when the cached state was
+        // already active. Cache uncertainty is different: preserve the fresh
+        // durable state and block scale/template transitions until authority
+        // returns.
+        const assessmentForcesActive = assessment.condition.status === 'True'
         const assessmentIntendsStateOverride = assessment.lifecycle.state !== cachedState
         let lifecycle: HostLifecycleStatus
-        if (assessmentIntendsStateOverride) {
-          // The assessment DIFFERS from the cached snapshot's state: it
-          // INTENDED a transition (kill-switch/rejection forcing active over a
-          // suspended snapshot, or a resolveWakeBeforeScaleDown wake
-          // transition). That override wins; only wakeHandledGeneration stays
-          // monotonic against fresh.
+        if (assessmentIntendsStateOverride || assessmentForcesActive) {
+          // The assessment requires a transition or forces active by policy.
+          // Only wakeHandledGeneration is sourced monotonically from fresh.
           lifecycle = { ...assessment.lifecycle, wakeHandledGeneration }
-        } else if (assessmentIsRejection) {
-          // Reject-while-active: state does not change, but the assessment's
-          // rejection reason is an INTENDED override. Keep state from FRESH
-          // (never reintroduce the 8th costume — a heartbeat suspend/wake that
-          // landed since the snapshot must still be preserved) and stamp the
-          // rejection reason onto it instead of dropping it into the
-          // heartbeat-managed-only echo.
-          lifecycle = {
-            state: freshLifecycle?.state ?? 'active',
-            wakeHandledGeneration,
-            ...(assessment.lifecycle.reason !== undefined
-              ? { reason: assessment.lifecycle.reason }
-              : {}),
-          }
         } else {
           // The assessment's state was a pass-through ECHO of the cached
           // snapshot — prefer the FRESH durable state and the heartbeat-managed
@@ -624,9 +682,9 @@ export class StatelessLifecycleExecutor {
     } catch (err) {
       // Best-effort: a status-write failure (including 409-retry exhaustion)
       // is logged, not thrown — status writes must not block reconciliation.
-      console.error(
+      log.error(
         `[HostReconciler] Failed to write lifecycle status for "${host.name}" (${getErrorCode(err) ?? 'no code'}):`,
-        err
+        { err }
       )
       return false
     }
@@ -641,6 +699,11 @@ export class StatelessLifecycleExecutor {
   /** Public view of the synchronous effective-lifecycle derivation. */
   getEffectiveLifecycle(host: HostCRD): EffectiveHostLifecycle {
     return this.effectiveLifecycleFromCache(host)
+  }
+
+  private canSuspendFromCache(host: HostCRD): boolean {
+    const lifecycle = this.effectiveLifecycleFromCache(host)
+    return lifecycle.stateless && !lifecycle.suspensionBlocked
   }
 
   /** Public view of the clerum.io/wake-requested generation parser. */
@@ -671,15 +734,19 @@ export class StatelessLifecycleExecutor {
       metadata: {
         name: string
         namespace?: string
+        uid?: string
+        generation?: number
         resourceVersion?: string
         annotations?: Record<string, string>
       }
       spec: HostCRD['spec']
       status?: HostCRD['status']
     }
-    return {
+    const fresh: HostCRD = {
       name: obj.metadata.name,
       namespace: obj.metadata.namespace ?? host.namespace,
+      uid: obj.metadata.uid,
+      generation: obj.metadata.generation,
       // Preserve resourceVersion so heartbeat-path status writers can pass it
       // back as an optimistic-concurrency precondition (D3). Dropping it here
       // would force every write to be an unconditioned last-write-wins patch.
@@ -688,6 +755,8 @@ export class StatelessLifecycleExecutor {
       spec: obj.spec,
       status: obj.status,
     }
+    this.requireSameHostIdentity(host, fresh)
+    return fresh
   }
 
   /**
@@ -716,17 +785,24 @@ export class StatelessLifecycleExecutor {
     reason: string,
     entryWakeHandledGeneration: number
   ): Promise<SuspendFromHeartbeatOutcome> {
-    // L2: serialize on the host chain so a tracker-driven suspend never
-    // interleaves with a watch-driven wake reconcile for the same host.
-    return this.serializeByHost(host.name, () =>
-      this.suspendHostFromHeartbeatCore(host, reason, entryWakeHandledGeneration)
+    return this.serializeHeartbeatMutation(
+      'heartbeat suspension',
+      host,
+      (admittedHost, revalidate) =>
+        this.suspendHostFromHeartbeatCore(
+          admittedHost,
+          reason,
+          entryWakeHandledGeneration,
+          revalidate
+        )
     )
   }
 
   private async suspendHostFromHeartbeatCore(
     host: HostCRD,
     reason: string,
-    entryWakeHandledGeneration: number
+    entryWakeHandledGeneration: number,
+    revalidate?: () => HostCRD
   ): Promise<SuspendFromHeartbeatOutcome> {
     // FRESH GET (see readFreshHost): guard against the CURRENT server-side
     // lifecycle, not the caller's watch-cache snapshot. The guard is re-run
@@ -741,6 +817,14 @@ export class StatelessLifecycleExecutor {
     const result = await this.patchStatusWithPrecondition(
       host,
       fresh => {
+        // UID proves object identity, not decision freshness. A same-identity
+        // Host may have advanced from stateless to stateful while the watch
+        // cache trails the API. Re-evaluate the complete effective stateless
+        // policy from every fresh read/retry before honoring old heartbeat
+        // evidence.
+        if (!this.sameHostSpecRevision(host, fresh) || !this.canSuspendFromCache(fresh)) {
+          return { skip: true }
+        }
         const freshLifecycle = fresh.status?.lifecycle
         if (freshLifecycle?.state !== 'draining') {
           // Every legitimate suspend follows a durable `draining` write (the
@@ -751,7 +835,7 @@ export class StatelessLifecycleExecutor {
           // newer evidence. A fresh `suspended` returns as a SILENT idempotent
           // no-op: the drained-report retry path relies on exactly that.
           if (freshLifecycle?.state !== 'suspended') {
-            console.log(
+            log.info(
               `[HostReconciler] Suspend of stateless Host "${host.name}" skipped — fresh state "${freshLifecycle?.state ?? 'active'}" is not draining (drain decision overturned)`
             )
           }
@@ -775,7 +859,7 @@ export class StatelessLifecycleExecutor {
         // with no reviver.
         const freshHandled = freshLifecycle.wakeHandledGeneration ?? 0
         if (freshHandled > entryWakeHandledGeneration) {
-          console.log(
+          log.info(
             `[StatelessSuspend] host=${host.name} phase=drained_report_stale reason=wake_handled_since entryGeneration=${entryWakeHandledGeneration} freshGeneration=${freshHandled} ts=${this.now().getTime()}`
           )
           return { skip: true }
@@ -787,7 +871,7 @@ export class StatelessLifecycleExecutor {
         // suspended state that must immediately be overturned.
         const freshRequested = this.wakeRequestedGeneration(fresh)
         if (freshRequested > freshHandled) {
-          console.log(
+          log.info(
             `[StatelessSuspend] host=${host.name} phase=drained_report_stale reason=wake_pending requestedGeneration=${freshRequested} handledGeneration=${freshHandled} ts=${this.now().getTime()}`
           )
           return { skip: true }
@@ -802,32 +886,70 @@ export class StatelessLifecycleExecutor {
         writtenStatus = { ...(fresh.status ?? {}), lifecycle }
         return this.fullStatusOps(writtenStatus)
       },
-      initialFresh
+      initialFresh,
+      revalidate
     )
     if ('skipped' in result || writtenStatus === undefined) {
       return skipOutcome
     }
-    host.status = writtenStatus
+    // Revalidate authority/UID immediately before follow-on effects, then read
+    // once more from the API. The successful PATCH attempt's fresh object is
+    // the exact spec on which the status write committed, but a wake/spec
+    // update can land immediately AFTER that commit and BEFORE runtime
+    // reconciliation. A linearizable follow-on GET observes both our durable
+    // suspended write and any such newer same-UID update; the watch cache can
+    // legitimately trail either one.
+    const currentAtFollowOn = revalidate?.()
+    if (currentAtFollowOn) this.requireSameHostIdentity(host, currentAtFollowOn)
+    this.reflectOutcome(host, target => {
+      target.status = writtenStatus
+    })
+    const reconcileHost = await this.readFreshHost(result.fresh)
+    if (!this.sameHostSpecRevision(host, reconcileHost)) {
+      const error = new Error(
+        `Host spec generation changed before heartbeat suspension follow-on for "${host.name}"`
+      )
+      error.name = 'HostMutationSpecRevisionChangedError'
+      throw error
+    }
+    const currentAfterFollowOnRead = revalidate?.()
+    if (currentAfterFollowOnRead) {
+      this.requireSameHostIdentity(host, currentAfterFollowOnRead)
+    }
     this.lastWrittenLifecycleStatus.delete(host.name)
     this.logSuspendedApplied(host.name)
-    console.log(
+    log.info(
       `[HostReconciler] Suspending stateless Host "${host.name}" (reason: ${reason}) — reconciling to replicas=0`
     )
     // L2: call reconcileCore (not the serialized reconcile) — this method
     // already runs inside this host's serialization slot, so re-entering the
     // per-host chain here would self-deadlock.
-    await this.reconcileCore(host)
+    await this.reconcileCore(reconcileHost, revalidate)
+    // Preserve the historical caller-visible reflection contract even when
+    // follow-on work correctly used a fresher API object. The tracker may hold
+    // the originally admitted instance until the watch delivers the next
+    // MODIFIED event; reflect the final authoritative outcome immediately so
+    // it cannot make a second decision from the pre-follow-on status.
+    this.reflectOutcome(host, target => {
+      target.uid = reconcileHost.uid
+      target.generation = reconcileHost.generation
+      target.resourceVersion = reconcileHost.resourceVersion
+      target.annotations = reconcileHost.annotations
+      target.spec = reconcileHost.spec
+      target.status = reconcileHost.status
+    })
     // The wake fast-path / drained-pre-scale guard inside reconcile() may
     // have flipped the host back to active (a wake raced the suspension) —
     // in that case no scale-down happened, so no phase/metric is emitted.
     const wakePending =
-      this.wakeRequestedGeneration(host) > (host.status?.lifecycle?.wakeHandledGeneration ?? 0)
-    if (host.status?.lifecycle?.state !== 'suspended' || wakePending) {
+      this.wakeRequestedGeneration(reconcileHost) >
+      (reconcileHost.status?.lifecycle?.wakeHandledGeneration ?? 0)
+    if (reconcileHost.status?.lifecycle?.state !== 'suspended' || wakePending) {
       // The durable suspended write DID commit (a racing wake revived the
       // host afterwards), so the drained evidence was honored: 'suspended'.
       return 'suspended'
     }
-    this.recordSuspendedApplied(host.name)
+    this.recordSuspendedApplied(reconcileHost.name)
     return 'suspended'
   }
 
@@ -838,12 +960,19 @@ export class StatelessLifecycleExecutor {
    * Throws on API failure — the tracker logs it loudly.
    */
   async publishSuspendBlockedReason(host: HostCRD, reason: string): Promise<void> {
-    // L2: serialize on the host chain (see serializeByHost) so this status
-    // write never interleaves with a concurrent reconcile for the same host.
-    return this.serializeByHost(host.name, () => this.publishSuspendBlockedReasonCore(host, reason))
+    return this.serializeHeartbeatMutation(
+      'heartbeat suspend-blocked reason publication',
+      host,
+      (admittedHost, revalidate) =>
+        this.publishSuspendBlockedReasonCore(admittedHost, reason, revalidate)
+    )
   }
 
-  private async publishSuspendBlockedReasonCore(host: HostCRD, reason: string): Promise<void> {
+  private async publishSuspendBlockedReasonCore(
+    host: HostCRD,
+    reason: string,
+    revalidate?: () => HostCRD
+  ): Promise<void> {
     // FRESH GET (see readFreshHost): this is a suspend-BLOCKED reason
     // ANNOTATOR, not a state writer — it must NEVER change state, only stamp
     // the reason on top of the CURRENT server-side state. AP-1 (the 9th
@@ -866,6 +995,12 @@ export class StatelessLifecycleExecutor {
     const result = await this.patchStatusWithPrecondition(
       host,
       fresh => {
+        if (
+          !this.sameHostSpecRevision(host, fresh) ||
+          !this.effectiveLifecycleFromCache(fresh).stateless
+        ) {
+          return { skip: true }
+        }
         const freshLifecycle = fresh.status?.lifecycle
         const freshState = freshLifecycle?.state ?? 'active'
         if (freshState !== 'active') {
@@ -889,12 +1024,16 @@ export class StatelessLifecycleExecutor {
         writtenLifecycle = lifecycle
         return [{ op: 'add', path: '/status/lifecycle', value: lifecycle }]
       },
-      initialFresh
+      initialFresh,
+      revalidate
     )
     if ('skipped' in result || writtenLifecycle === undefined) {
       return
     }
-    host.status = { ...(host.status ?? {}), lifecycle: writtenLifecycle }
+    const reflectedStatus = { ...(host.status ?? {}), lifecycle: writtenLifecycle }
+    this.reflectOutcome(host, target => {
+      target.status = reflectedStatus
+    })
     this.lastWrittenLifecycleStatus.delete(host.name)
   }
 
@@ -926,17 +1065,18 @@ export class StatelessLifecycleExecutor {
     host: HostCRD,
     entryWakeHandledGeneration: number
   ): Promise<void> {
-    // L2: serialize on the host chain (see serializeByHost) so the drain
-    // status write never interleaves with a concurrent reconcile for the
-    // same host.
-    return this.serializeByHost(host.name, () =>
-      this.markHostDrainingFromHeartbeatCore(host, entryWakeHandledGeneration)
+    return this.serializeHeartbeatMutation(
+      'heartbeat draining transition',
+      host,
+      (admittedHost, revalidate) =>
+        this.markHostDrainingFromHeartbeatCore(admittedHost, entryWakeHandledGeneration, revalidate)
     )
   }
 
   private async markHostDrainingFromHeartbeatCore(
     host: HostCRD,
-    entryWakeHandledGeneration: number
+    entryWakeHandledGeneration: number,
+    revalidate?: () => HostCRD
   ): Promise<void> {
     // FRESH GET (see readFreshHost): a stale `active` snapshot over an
     // actually-`suspended` CR would write `draining` (a running state) and
@@ -948,6 +1088,9 @@ export class StatelessLifecycleExecutor {
     const result = await this.patchStatusWithPrecondition(
       host,
       fresh => {
+        if (!this.sameHostSpecRevision(host, fresh) || !this.canSuspendFromCache(fresh)) {
+          return { skip: true }
+        }
         const freshLifecycle = fresh.status?.lifecycle
         if ((freshLifecycle?.state ?? 'active') !== 'active') {
           return { skip: true }
@@ -962,7 +1105,7 @@ export class StatelessLifecycleExecutor {
         // evidence.
         const freshHandled = freshLifecycle?.wakeHandledGeneration ?? 0
         if (freshHandled > entryWakeHandledGeneration) {
-          console.log(
+          log.info(
             `[StatelessSuspend] host=${host.name} phase=draining_write_stale reason=wake_handled_since entryGeneration=${entryWakeHandledGeneration} freshGeneration=${freshHandled} ts=${this.now().getTime()}`
           )
           return { skip: true }
@@ -971,7 +1114,7 @@ export class StatelessLifecycleExecutor {
         // by definition ("pending wake wins") — never fence over it.
         const freshRequested = this.wakeRequestedGeneration(fresh)
         if (freshRequested > freshHandled) {
-          console.log(
+          log.info(
             `[StatelessSuspend] host=${host.name} phase=draining_write_stale reason=wake_pending requestedGeneration=${freshRequested} handledGeneration=${freshHandled} ts=${this.now().getTime()}`
           )
           return { skip: true }
@@ -983,14 +1126,17 @@ export class StatelessLifecycleExecutor {
         writtenStatus = { ...(fresh.status ?? {}), lifecycle }
         return this.fullStatusOps(writtenStatus)
       },
-      initialFresh
+      initialFresh,
+      revalidate
     )
     if ('skipped' in result || writtenStatus === undefined) {
       return
     }
-    host.status = writtenStatus
+    this.reflectOutcome(host, target => {
+      target.status = writtenStatus
+    })
     this.lastWrittenLifecycleStatus.delete(host.name)
-    console.log(
+    log.info(
       `[HostReconciler] Marked stateless Host "${host.name}" draining — control-api now answers {drain:true} from Host.status`
     )
   }
@@ -1010,13 +1156,17 @@ export class StatelessLifecycleExecutor {
    * heartbeat retries.
    */
   async markHostActiveFromHeartbeat(host: HostCRD): Promise<void> {
-    // L2: serialize on the host chain (see serializeByHost) so the
-    // cancel-drain status write never interleaves with a concurrent
-    // reconcile for the same host.
-    return this.serializeByHost(host.name, () => this.markHostActiveFromHeartbeatCore(host))
+    return this.serializeHeartbeatMutation(
+      'heartbeat cancel-drain transition',
+      host,
+      (admittedHost, revalidate) => this.markHostActiveFromHeartbeatCore(admittedHost, revalidate)
+    )
   }
 
-  private async markHostActiveFromHeartbeatCore(host: HostCRD): Promise<void> {
+  private async markHostActiveFromHeartbeatCore(
+    host: HostCRD,
+    revalidate?: () => HostCRD
+  ): Promise<void> {
     // FRESH GET (see readFreshHost): a stale `draining` snapshot over an
     // actually-`suspended` CR must never resurrect it (and would regress
     // wakeHandledGeneration). Proceed only when the CURRENT server-side
@@ -1029,6 +1179,12 @@ export class StatelessLifecycleExecutor {
     const result = await this.patchStatusWithPrecondition(
       host,
       fresh => {
+        if (
+          !this.sameHostSpecRevision(host, fresh) ||
+          !this.effectiveLifecycleFromCache(fresh).stateless
+        ) {
+          return { skip: true }
+        }
         const freshLifecycle = fresh.status?.lifecycle
         if (freshLifecycle?.state !== 'draining') {
           skippedNotDraining = freshLifecycle?.state ?? 'active'
@@ -1041,17 +1197,20 @@ export class StatelessLifecycleExecutor {
         writtenStatus = { ...(fresh.status ?? {}), lifecycle }
         return this.fullStatusOps(writtenStatus)
       },
-      initialFresh
+      initialFresh,
+      revalidate
     )
     if ('skipped' in result || writtenStatus === undefined) {
-      console.log(
+      log.info(
         `[StatelessLifecycle] host=${host.name} cancel-drain skipped — fresh state "${skippedNotDraining ?? 'active'}" is not draining`
       )
       return
     }
-    host.status = writtenStatus
+    this.reflectOutcome(host, target => {
+      target.status = writtenStatus
+    })
     this.lastWrittenLifecycleStatus.delete(host.name)
-    console.log(
+    log.info(
       `[StatelessLifecycle] host=${host.name} cancel-drain: activity evidence while draining — reverting status to active`
     )
   }
@@ -1092,7 +1251,7 @@ export class StatelessLifecycleExecutor {
     if (Number.isNaN(parsed)) {
       if (this.malformedWakeAnnotationLogged.get(host.name) !== raw) {
         this.malformedWakeAnnotationLogged.set(host.name, raw)
-        console.error(
+        log.error(
           `[HostReconciler] Malformed ${WAKE_REQUESTED_ANNOTATION} annotation on Host "${host.name}": ${JSON.stringify(
             raw
           )} is not an integer; treating it as no wake intent`
@@ -1150,9 +1309,9 @@ export class StatelessLifecycleExecutor {
     try {
       initialFresh = await this.readFreshHost(host)
     } catch (err) {
-      console.error(
+      log.error(
         `[HostReconciler] Wake fast-path fresh Host read failed for "${host.name}" (${getErrorCode(err) ?? 'no code'}):`,
-        err
+        { err }
       )
       return false
     }
@@ -1165,18 +1324,20 @@ export class StatelessLifecycleExecutor {
       // Reflect the fresh truth on the in-memory object so the heavy
       // reconcile body derives replicas from the current durable state
       // instead of the stale event payload.
-      host.annotations = initialFresh.annotations
-      host.status = initialFresh.status
+      this.reflectOutcome(host, target => {
+        target.annotations = initialFresh.annotations
+        target.status = initialFresh.status
+      })
       return false
     }
 
     const currentState = initialFresh.status?.lifecycle?.state ?? 'active'
-    console.log(
+    log.info(
       `[HostReconciler] Wake fast-path for "${host.name}": generation ${freshWakeRequested} > handled ${freshWakeHandled} while ${currentState}`
     )
     // Stage 6 (W2): machine-parseable wake-phase timestamps for the
     // wake-budget script. One line per phase, correlated by generation.
-    console.log(
+    log.info(
       `[StatelessWake] host=${host.name} generation=${freshWakeRequested} phase=wake_observed ts=${this.now().getTime()}`
     )
 
@@ -1225,8 +1386,10 @@ export class StatelessLifecycleExecutor {
         initialFresh
       )
       if ('skipped' in result || writtenLifecycle === undefined) {
-        host.annotations = latestFresh.annotations
-        host.status = latestFresh.status
+        this.reflectOutcome(host, target => {
+          target.annotations = latestFresh.annotations
+          target.status = latestFresh.status
+        })
         return false
       }
     } catch (err) {
@@ -1235,9 +1398,9 @@ export class StatelessLifecycleExecutor {
       // lost — the annotation is durable and the drained-pre-scale guard in
       // reconcile() re-checks it before any replicas:0 apply, so a pending
       // wake can never be raced away by the suspension.
-      console.error(
+      log.error(
         `[HostReconciler] Wake fast-path status write failed for "${host.name}" (${getErrorCode(err) ?? 'no code'}):`,
-        err
+        { err }
       )
       return false
     }
@@ -1245,9 +1408,12 @@ export class StatelessLifecycleExecutor {
     // (assessLifecycle reads host.status) derives replicas from the woken
     // state instead of re-suspending from the stale event payload. The base
     // is the FRESH status the write committed over, never the cached spread.
-    host.annotations = latestFresh.annotations
-    host.status = { ...(latestFresh.status ?? {}), lifecycle: writtenLifecycle }
-    console.log(
+    const reflectedStatus = { ...(latestFresh.status ?? {}), lifecycle: writtenLifecycle }
+    this.reflectOutcome(host, target => {
+      target.annotations = latestFresh.annotations
+      target.status = reflectedStatus
+    })
+    log.info(
       `[StatelessWake] host=${host.name} generation=${writtenLifecycle.wakeHandledGeneration} phase=status_flipped ts=${this.now().getTime()}`
     )
 
@@ -1256,6 +1422,10 @@ export class StatelessLifecycleExecutor {
       // never dropped — no scale call.
       return false
     }
+
+    // Cache recovery uses the full reconcile's owned, resource-version-fenced
+    // replica-only update. Do not send the unfenced wake scale patch here.
+    if (!this.isCommunicationChannelCacheSynced()) return true
 
     // Minimal scale patch — NOT the full buildDeployment replace. It also
     // starts the pod even when the heavy body aborts early (e.g. on a
@@ -1269,8 +1439,8 @@ export class StatelessLifecycleExecutor {
           ],
         }
       )
-      console.log(`[HostReconciler] Wake fast-path scaled Deployment "${host.name}" to replicas=1`)
-      console.log(
+      log.info(`[HostReconciler] Wake fast-path scaled Deployment "${host.name}" to replicas=1`)
+      log.info(
         `[StatelessWake] host=${host.name} generation=${writtenLifecycle.wakeHandledGeneration} phase=replicas_patched ts=${this.now().getTime()}`
       )
       this.markHostNotSuspended(host.name)
@@ -1280,7 +1450,7 @@ export class StatelessLifecycleExecutor {
       if (getErrorCode(err) === 404) {
         // Deployment missing (e.g. deleted while suspended): fall through —
         // the full reconcile below builds it with replicas=1.
-        console.log(
+        log.info(
           `[HostReconciler] Wake fast-path: Deployment "${host.name}" not found; the full reconcile will create it`
         )
         return true
@@ -1303,29 +1473,27 @@ export class StatelessLifecycleExecutor {
             namespace: host.namespace,
             body: deployment,
           })
-          console.warn(
+          log.warn(
             `[HostReconciler] Wake fast-path scale patch forbidden for "${host.name}"; used deployment update fallback`
           )
-          console.log(
-            `[HostReconciler] Wake fast-path scaled Deployment "${host.name}" to replicas=1`
-          )
-          console.log(
+          log.info(`[HostReconciler] Wake fast-path scaled Deployment "${host.name}" to replicas=1`)
+          log.info(
             `[StatelessWake] host=${host.name} generation=${writtenLifecycle.wakeHandledGeneration} phase=replicas_patched ts=${this.now().getTime()}`
           )
           this.markHostNotSuspended(host.name)
           this.recordScaleTransition(host.name, 'up')
           return true
         } catch (fallbackErr) {
-          console.error(
+          log.error(
             `[HostReconciler] Wake fast-path deployment update fallback failed for "${host.name}":`,
-            fallbackErr
+            { err: fallbackErr }
           )
           return true
         }
       }
       // Surfaced loudly; ensureDeployment in this same reconcile pass
       // replaces the Deployment with replicas=1, so nothing is masked.
-      console.error(`[HostReconciler] Wake fast-path scale patch failed for "${host.name}":`, err)
+      log.error(`[HostReconciler] Wake fast-path scale patch failed for "${host.name}":`, { err })
       return true
     }
   }
@@ -1339,7 +1507,7 @@ export class StatelessLifecycleExecutor {
   private recordScaleTransition(hostName: string, direction: 'up' | 'down'): void {
     const total = (this.scaleTransitionsByHost.get(hostName) ?? 0) + 1
     this.scaleTransitionsByHost.set(hostName, total)
-    console.log(
+    log.info(
       `[StatelessMetric] scale_transition host=${hostName} direction=${direction} total=${total}`
     )
   }
@@ -1358,7 +1526,7 @@ export class StatelessLifecycleExecutor {
       return
     }
     this.suspendedAppliedLoggedByHost.add(hostName)
-    console.log(
+    log.info(
       `[StatelessSuspend] host=${hostName} phase=suspended_applied ts=${this.now().getTime()}`
     )
   }
@@ -1417,19 +1585,31 @@ export class StatelessLifecycleExecutor {
   private async patchStatusWithPrecondition(
     host: HostCRD,
     build: (fresh: HostCRD) => Array<{ op: 'add'; path: string; value: unknown }> | { skip: true },
-    initialFresh?: HostCRD
+    initialFresh?: HostCRD,
+    revalidate?: () => HostCRD
   ): Promise<{ fresh: HostCRD } | { skipped: true }> {
     const maxAttempts = 5
     let fresh = initialFresh
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const currentAtAttempt = revalidate?.()
+      if (currentAtAttempt) this.requireSameHostIdentity(host, currentAtAttempt)
       if (fresh === undefined) {
         fresh = await this.readFreshHost(host)
+      }
+      if (host.uid !== undefined && fresh.resourceVersion === undefined) {
+        const error = new Error(
+          `Host status mutation for "${host.name}" has no fresh resourceVersion; refusing an unconditioned write`
+        )
+        error.name = 'HostMutationPreconditionUnavailableError'
+        throw error
       }
       const built = build(fresh)
       if ('skip' in built) {
         return { skipped: true }
       }
       try {
+        const currentBeforePatch = revalidate?.()
+        if (currentBeforePatch) this.requireSameHostIdentity(host, currentBeforePatch)
         await this.customApi.patchNamespacedCustomObjectStatus({
           group: GROUP,
           version: VERSION,
@@ -1445,7 +1625,7 @@ export class StatelessLifecycleExecutor {
             // The CR changed under us (a concurrent lifecycle writer or an
             // unrelated metadata write). Re-read fresh and re-evaluate the
             // guard so a decision the racing writer just made is respected.
-            console.warn(
+            log.warn(
               `[HostReconciler] Status write for "${host.name}" hit 409 (stale resourceVersion); re-reading fresh and retrying (attempt ${attempt}/${maxAttempts})`
             )
             fresh = undefined
@@ -1500,6 +1680,79 @@ export class StatelessLifecycleExecutor {
   }
 
   /**
+   * Capture admission before enqueueing, then resolve the current Host only
+   * after this mutation reaches the front of its own serializer. Keeping the
+   * check here avoids wrapping a lifecycle call in HostReconciler's serializer,
+   * which would recursively acquire the same Host chain and deadlock.
+   */
+  private serializeHeartbeatMutation<T>(
+    action: string,
+    host: HostCRD,
+    work: (admittedHost: HostCRD, revalidate: () => HostCRD) => Promise<T>
+  ): Promise<T> {
+    const revalidate = this.prepareHostMutationAdmission(action, host)
+    return this.serializeByHost(host.name, () => work(revalidate(), revalidate))
+  }
+
+  /**
+   * A resourceVersion conflict can be caused by ordinary writes or by a
+   * delete/recreate. Every fresh read, including every bounded 409 retry, must
+   * remain on the Kubernetes UID that was admitted. Name equality is not an
+   * identity fence. Production watch snapshots always carry UID; if only one
+   * side carries it, fail closed rather than guessing.
+   */
+  /**
+   * H2: apply a committed outcome to BOTH visible surfaces:
+   *  1. the local working object (`host`) — with a resolver wired this is the
+   *     admitted CLONE (serializeHeartbeatMutation), so this keeps same-pass
+   *     logic (assessLifecycle, drained-pre-scale guard, follow-on reconcile)
+   *     reading the outcome exactly as before; standalone callers (no resolver)
+   *     get the legacy caller-visible reflection unchanged;
+   *  2. the CURRENT cache entry, via the uid-guarded reflector (no-op unless
+   *     McpServerWatcher wired it).
+   * `host.uid` is the admitted identity (admission proved requested.uid ===
+   * current.uid; readFreshHost re-proves it), so passing it after mutate() ran
+   * is equivalent to passing it before.
+   *
+   * `mutate` closures MUST only ASSIGN precomputed values — never derive from
+   * `target` — so both surfaces receive the identical outcome.
+   */
+  private reflectOutcome(host: HostCRD, mutate: (target: HostCRD) => void): void {
+    mutate(host)
+    this.reflectHostOutcome(host.name, host.uid, mutate)
+  }
+
+  private requireSameHostIdentity(expected: HostCRD, current: HostCRD): void {
+    if (expected.uid === undefined && current.uid === undefined) return
+    if (expected.uid === undefined || current.uid === undefined || expected.uid !== current.uid) {
+      const error = new Error(
+        `Host identity changed while mutating "${expected.name}"; refusing to cross a same-name recreation`
+      )
+      error.name = 'HostMutationIdentityChangedError'
+      throw error
+    }
+  }
+
+  /**
+   * Heartbeat evidence belongs to one Host spec epoch. UID equality allows
+   * status-only updates and retries, but a generation change can replace the
+   * runtime inputs (context, Secret, image, lifecycle policy, etc.) while
+   * remaining stateless. Never apply an older runtime's heartbeat decision to
+   * that new spec. UID-less standalone fixtures retain their legacy behavior;
+   * production objects (which carry UID) fail closed on a missing generation.
+   */
+  private sameHostSpecRevision(expected: HostCRD, current: HostCRD): boolean {
+    if (expected.generation === undefined && current.generation === undefined) {
+      return expected.uid === undefined && current.uid === undefined
+    }
+    return (
+      expected.generation !== undefined &&
+      current.generation !== undefined &&
+      expected.generation === current.generation
+    )
+  }
+
+  /**
    * Drained-pre-scale guard (Stage 4.3): a pending wake must abort the
    * suspension IMMEDIATELY before replicas:0 derives from the assessment.
    * Normally the wake fast-path already flipped the state, but when its
@@ -1540,6 +1793,11 @@ export class StatelessLifecycleExecutor {
     host: HostCRD,
     assessment: HostLifecycleAssessment
   ): Promise<HostLifecycleAssessment | null> {
+    if (assessment.effective.suspensionBlocked) {
+      // Cache authority loss blocks lifecycle-driven scale-down; preserve the
+      // durable state for accurate reporting without mutating the Deployment.
+      return assessment
+    }
     if (!assessment.effective.stateless) {
       // Kill-switch/rejection assessments INTEND active+replicas:1 regardless
       // of the durable state — never second-guess them from fresh.
@@ -1554,16 +1812,16 @@ export class StatelessLifecycleExecutor {
         // Fail loud and skip the scale-down this pass: a suspend derived from
         // a possibly-stale cache must NOT strand a racing wake at replicas:0.
         // The periodic resync re-runs this reconcile with a fresh cache.
-        console.error(
+        log.error(
           `[HostReconciler] Drained-pre-scale guard for "${host.name}": fresh Host read failed; skipping replicas=0 this pass (resync will retry):`,
-          err
+          { err }
         )
       } else {
         // Same posture in the mirror direction: never commit replicas from a
         // possibly-stale cached state when the fresh read is unavailable.
-        console.error(
+        log.error(
           `[HostReconciler] Stateless replicas guard for "${host.name}": fresh Host read failed; skipping the Deployment scale this pass (resync will retry):`,
-          err
+          { err }
         )
       }
       return null
@@ -1573,14 +1831,16 @@ export class StatelessLifecycleExecutor {
     const freshState = fresh.status?.lifecycle?.state ?? 'active'
     if (freshWakeRequested > freshWakeHandled) {
       if (cachedState === 'suspended') {
-        console.log(
+        log.info(
           `[HostReconciler] Drained-pre-scale guard for "${host.name}": aborting replicas=0 — fresh wake generation ${freshWakeRequested} > handled ${freshWakeHandled}`
         )
         // A wake is pending in the fresh read — run the wake transition
         // instead of the scale-down. Reflect the fresh wake generation on the
         // in-memory object so downstream writes preserve it.
-        host.annotations = fresh.annotations
-        host.status = fresh.status
+        this.reflectOutcome(host, target => {
+          target.annotations = fresh.annotations
+          target.status = fresh.status
+        })
         return {
           effective: { stateless: true, state: 'active' },
           lifecycle: { state: 'active', wakeHandledGeneration: freshWakeRequested },
@@ -1600,14 +1860,16 @@ export class StatelessLifecycleExecutor {
     if ((cachedState === 'suspended') === freshSuspended) {
       return assessment
     }
-    console.log(
+    log.info(
       `[HostReconciler] Stateless replicas guard for "${host.name}": cached lifecycle state "${cachedState}" disagrees with fresh "${freshState}" — deriving replicas from FRESH state`
     )
     // Reflect fresh onto the in-memory host (mirroring the wake fast-path's
     // epoch guard) so every downstream write derives from the current
     // server-side truth instead of the stale event payload.
-    host.annotations = fresh.annotations
-    host.status = fresh.status
+    this.reflectOutcome(host, target => {
+      target.annotations = fresh.annotations
+      target.status = fresh.status
+    })
     const freshReason = fresh.status?.lifecycle?.reason
     const preservedReason = isHeartbeatManagedLifecycleReason(freshReason) ? freshReason : undefined
     return {

@@ -10,6 +10,8 @@ import { CreatePageHeader } from '@components/CreatePageHeader'
 import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { EgressEditor } from '@components/EgressEditor'
+import { HookInstallForm } from '@components/HookInstallForm'
+import { OAuthInstallForm } from '@components/OAuthInstallForm'
 import { RegistryInstallForm } from '@components/RegistryInstallForm'
 import { IconStore } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
@@ -22,6 +24,7 @@ import type { LlmAllowedModel, RegistryEntry } from '@lib/api'
 import { analyzeWorkflowRecipeEgress } from '@lib/egressModel'
 import type { EgressBinding, EgressEditorStatus } from '@lib/egressModel'
 import { useLlmAllowedModels } from '@lib/hooks/useLlmAllowedModels'
+import { getCatalogOAuthBlock } from '@lib/oauthInstall'
 import { validateRecipe } from '@lib/recipeValidator'
 
 type TransportWorkloadEditorTarget = {
@@ -128,7 +131,7 @@ export function providerForModel(model: string, catalog: LlmAllowedModel[]): str
 
 // Distinct providers the operator has enabled, for the override dropdown. Keeps
 // the picker honest — only providers with configured credentials are offered,
-// instead of a static enum of all 21.
+// instead of a static enum of all 22.
 export function enabledProviders(catalog: LlmAllowedModel[]): string[] {
   const seen = new Set<string>()
   for (const row of catalog) {
@@ -610,16 +613,24 @@ function RegistryInstallPageContent() {
     void loadEntry()
   }, [entryName, entryVersion])
 
+  // An mcp-server entry that declares OAuth routes to the OAuth install wizard
+  // instead of the ordinary connector form (S1-U4).
+  const catalogOAuth = useMemo(() => getCatalogOAuthBlock(entry), [entry])
   const isPrivate = entry?.visibility === 'private'
-  const kindLabel = entry?.entry_type === 'recipe' ? 'plugin' : 'connector'
+  const kindLabel =
+    entry?.entry_type === 'recipe'
+      ? 'plugin'
+      : entry?.entry_type === 'llm-hook'
+        ? 'guardrail hook'
+        : 'connector'
   // Scoped names are stored as `@org/name`; surface the org for a private entry.
   const orgScope = entry ? (entry.name.match(/^(@[^/]+)\//)?.[1] ?? null) : null
   const headerTitle = isPrivate ? `Install a private ${kindLabel}` : 'Install from Marketplace'
   const headerSubtitle = isPrivate
     ? `Install ${entry?.name}, a private ${kindLabel} from your organization${
         orgScope ? ` ${orgScope}` : ''
-      }, into your cluster and bind it to a context.`
-    : 'Install a Marketplace entry into your cluster and bind it to a context.'
+      }, into your cluster.`
+    : 'Install a Marketplace entry into your cluster.'
 
   return (
     <AuthGate>
@@ -652,6 +663,20 @@ function RegistryInstallPageContent() {
                     CONTROL_ROUTES.plugins.detail(DEFAULT_WORKFLOW_RECIPE_NAMESPACE, recipeName)
                   )
                 }
+              />
+            ) : entry?.entry_type === 'llm-hook' ? (
+              <HookInstallForm
+                entry={entry}
+                onCancel={() => router.push(CONTROL_ROUTES.marketplace.root)}
+                onInstalled={() => router.push(CONTROL_ROUTES.guardrails.root)}
+              />
+            ) : entry && catalogOAuth ? (
+              <OAuthInstallForm
+                entry={entry}
+                catalogOAuth={catalogOAuth}
+                onCancel={() => router.push(CONTROL_ROUTES.marketplace.root)}
+                onInstalled={() => undefined}
+                onViewConnectors={() => router.push(CONTROL_ROUTES.connectors.root)}
               />
             ) : entry ? (
               <RegistryInstallForm

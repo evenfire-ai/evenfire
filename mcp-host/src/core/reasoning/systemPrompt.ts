@@ -76,12 +76,25 @@ export interface BuilderInput {
    */
   toolDiscoveryGuidance: string
   /**
+   * Governed GFS workspace-file guidance. Empty when `clerum__gfs_download`
+   * is not registered. The per-tool `usage` receipt remains authoritative.
+   */
+  gfsWorkspaceGuidance?: string
+  /**
    * Memory guidance (P.4). Empty string when the session does not have
    * `memory_*` tools registered (P1-009): if memory tools light up
    * mid-session the cache stays valid — the guidance is best-effort and not
    * load-bearing for correctness.
    */
   memoryGuidance: string
+  /**
+   * When to start helpers (`HELPERS_TEXT`). Empty or absent unless
+   * `clerum__spawn_agent` is in the turn's tool list; absent gives the same
+   * `context` tier, byte for byte, as a prompt built without it. Part of the
+   * executor's cache identity, so a Host switch change rebuilds the parts on
+   * the next turn.
+   */
+  helpersGuidance?: string
 }
 
 export interface IdentityFiles {

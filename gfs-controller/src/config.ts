@@ -12,17 +12,17 @@
  */
 import {
   GFS_UPLOAD_V2_DEFAULT_CONCURRENCY,
+  GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES,
   GFS_UPLOAD_V2_FALLBACK_CONCURRENCY,
+  GFS_UPLOAD_V2_FINALIZE_TIMEOUT_MS,
   GFS_UPLOAD_V2_INSTABILITY_FAILURE_THRESHOLD,
   GFS_UPLOAD_V2_MAX_PART_BYTES,
   GFS_UPLOAD_V2_MIN_PART_BYTES,
   GFS_UPLOAD_V2_PART_TIMEOUT_MS,
-  GFS_UPLOAD_V2_FINALIZE_TIMEOUT_MS,
-  GFS_UPLOAD_V2_STALE_PART_LEASE_MS,
   GFS_UPLOAD_V2_PREFERRED_PART_BYTES,
-  GFS_UPLOAD_V2_PRODUCT_MAX_BYTES,
   GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES,
   GFS_UPLOAD_V2_SESSION_TTL_SECONDS,
+  GFS_UPLOAD_V2_STALE_PART_LEASE_MS,
 } from './upload/protocol'
 
 export interface GfsUploadConfig {
@@ -81,6 +81,10 @@ export interface GfsConfig {
   blobCleanupSafetyWindowMs: number
   blobCleanupIntervalMs: number
   blobCleanupBatchSize: number
+  /** Per-subject agent (host principal) read budget per minute, per replica. */
+  agentReadRlPerMinPerReplica: number
+  /** Per-subject agent (host principal) write budget per minute, per replica. */
+  agentWriteRlPerMinPerReplica: number
   /** Maximum source objects admitted by one synchronous Copy request. */
   syncCopyMaxObjects: number
   /** Maximum observed source bytes admitted by one synchronous Copy request. */
@@ -93,6 +97,9 @@ export interface GfsConfig {
   syncRenameTimeoutMs: number
   uploadV2: GfsUploadConfig
   devMode: boolean
+  controlApiBaseUrl?: string
+  controlApiServiceToken?: string
+  authorityCheckpointTimeoutMs: number
 }
 
 function required(name: string, devMode: boolean, devDefault?: string): string {
@@ -100,6 +107,20 @@ function required(name: string, devMode: boolean, devDefault?: string): string {
   if (value !== undefined && value !== '') return value
   if (devMode && devDefault !== undefined) return devDefault
   throw new Error(`[gfsc] required environment variable ${name} is not set`)
+}
+
+// HCC injects this value and seeds it as the drive of the root-directory rows, which puts it
+// in canonical URIs (gfs://<drive>/<rid>) and watch keys. gfsc itself only reports it (boot
+// log, /ready), so this is fail-fast config validation: a hand-deployed gfsc with a name the
+// watch-key parsers reject fails at boot instead of running against an unwatchable drive.
+const DRIVE_NAME_PATTERN = /^[a-z0-9-]{1,63}$/
+
+function driveName(): string {
+  const value = process.env.GFS_DRIVE_NAME || 'main'
+  if (DRIVE_NAME_PATTERN.test(value)) return value
+  throw new Error(
+    `[gfsc] GFS_DRIVE_NAME must match ${DRIVE_NAME_PATTERN.source}, got: ${JSON.stringify(value)}`
+  )
 }
 
 function tuningMs(name: string, defaultMs: number): number {
@@ -112,6 +133,11 @@ function tuningMs(name: string, defaultMs: number): number {
   return value
 }
 
+export const AGENT_READ_RL_PER_MIN_DEFAULT = 300
+export const AGENT_WRITE_RL_PER_MIN_DEFAULT = 120
+/** 1000 requests per second per replica; a larger value is a typo, not a budget. */
+export const AGENT_RL_PER_MIN_MAX = 60000
+
 function positiveInteger(name: string, defaultValue: number, maximum: number): number {
   const raw = process.env[name]
   if (raw === undefined || raw === '') return defaultValue
@@ -123,17 +149,22 @@ function positiveInteger(name: string, defaultValue: number, maximum: number): n
 }
 
 /**
- * Copy admission limits intentionally have no compiled product ceiling. Only
- * an absent variable selects the documented default; an explicitly empty or
- * non-canonical positive decimal fails startup instead of falling back.
+ * Canonical positive decimal, optionally bounded. Only an absent variable
+ * selects the documented default; an explicitly empty or non-canonical value
+ * (`0x10`, `1e3`, ` 45 `, `45.0`, `045`, `+45`) fails startup instead of
+ * falling back. Copy admission limits pass no maximum: they intentionally have
+ * no compiled product ceiling.
  */
-function syncCopyPositiveInteger(name: string, defaultValue: number): number {
+function strictPositiveInteger(name: string, defaultValue: number, maximum?: number): number {
   const raw = process.env[name]
   if (raw === undefined) return defaultValue
-  if (!/^[1-9]\d*$/.test(raw)) {
-    throw new Error(`[gfsc] ${name} must be a positive safe integer, got: ${JSON.stringify(raw)}`)
+  const value = /^[1-9]\d*$/.test(raw) ? Number(raw) : Number.NaN
+  if (maximum !== undefined) {
+    if (!Number.isSafeInteger(value) || value > maximum) {
+      throw new Error(`[gfsc] ${name} must be an integer between 1 and ${maximum}, got: ${JSON.stringify(raw)}`)
+    }
+    return value
   }
-  const value = Number(raw)
   if (!Number.isSafeInteger(value)) {
     throw new Error(`[gfsc] ${name} must be a positive safe integer, got: ${JSON.stringify(raw)}`)
   }
@@ -143,7 +174,9 @@ function syncCopyPositiveInteger(name: string, defaultValue: number): number {
 function storageRole(): GfsConfig['storageRole'] {
   const value = process.env.GFS_STORAGE_ROLE
   if (value === 'reader' || value === 'writer') return value
-  throw new Error(`[gfsc] GFS_STORAGE_ROLE must be explicitly set to 'reader' or 'writer', got: ${JSON.stringify(value)}`)
+  throw new Error(
+    `[gfsc] GFS_STORAGE_ROLE must be explicitly set to 'reader' or 'writer', got: ${JSON.stringify(value)}`
+  )
 }
 
 function strictBoolean(name: string, defaultValue: boolean): boolean {
@@ -158,7 +191,9 @@ function uploadInteger(name: string, defaultValue: number, min: number, max: num
   const raw = process.env[name]
   if (raw === undefined) return defaultValue
   if (!/^[0-9]+$/.test(raw)) {
-    throw new Error(`[gfsc] ${name} must be an integer from ${min} through ${max}, got: ${JSON.stringify(raw)}`)
+    throw new Error(
+      `[gfsc] ${name} must be an integer from ${min} through ${max}, got: ${JSON.stringify(raw)}`
+    )
   }
   const value = Number(raw)
   if (!Number.isSafeInteger(value) || value < min || value > max) {
@@ -167,10 +202,18 @@ function uploadInteger(name: string, defaultValue: number, min: number, max: num
   return value
 }
 
+function requireCanonicalUploadInteger(name: string): void {
+  const raw = process.env[name]
+  if (raw !== undefined && !/^(?:0|[1-9][0-9]*)$/.test(raw)) {
+    throw new Error(`[gfsc] ${name} must use canonical unsigned decimal integer syntax`)
+  }
+}
+
 function uploadDurationMs(name: string, defaultValue: number, max: number): number {
   const raw = process.env[name]
   if (raw === undefined) return defaultValue
-  if (!/^[0-9]+$/.test(raw)) throw new Error(`[gfsc] ${name} must be a positive integer number of milliseconds`)
+  if (!/^[0-9]+$/.test(raw))
+    throw new Error(`[gfsc] ${name} must be a positive integer number of milliseconds`)
   const value = Number(raw)
   if (!Number.isSafeInteger(value) || value <= 0 || value > max) {
     throw new Error(`[gfsc] ${name} must be a positive integer number of milliseconds`)
@@ -183,16 +226,21 @@ function uploadDurationMsWithAlias(
   aliasName: string,
   defaultValue: number,
   max: number,
-  aliasMultiplier: number,
+  aliasMultiplier: number
 ): number {
   const canonicalRaw = process.env[canonicalName]
   const aliasRaw = process.env[aliasName]
-  const canonical = canonicalRaw === undefined
-    ? undefined
-    : uploadDurationMs(canonicalName, defaultValue, max)
-  const alias = aliasRaw === undefined
-    ? undefined
-    : uploadInteger(aliasName, Math.round(defaultValue / aliasMultiplier), 1, Math.floor(max / aliasMultiplier)) * aliasMultiplier
+  const canonical =
+    canonicalRaw === undefined ? undefined : uploadDurationMs(canonicalName, defaultValue, max)
+  const alias =
+    aliasRaw === undefined
+      ? undefined
+      : uploadInteger(
+          aliasName,
+          Math.round(defaultValue / aliasMultiplier),
+          1,
+          Math.floor(max / aliasMultiplier)
+        ) * aliasMultiplier
   if (canonical !== undefined && alias !== undefined && canonical !== alias) {
     throw new Error(`[gfsc] ${canonicalName} and deprecated ${aliasName} must match`)
   }
@@ -204,7 +252,7 @@ function uploadIntegerWithAlias(
   aliasName: string,
   defaultValue: number,
   min: number,
-  max: number,
+  max: number
 ): number {
   const canonicalRaw = process.env[canonicalName]
   const aliasRaw = process.env[aliasName]
@@ -214,16 +262,22 @@ function uploadIntegerWithAlias(
   if (canonicalRaw !== undefined && aliasRaw !== undefined) {
     const canonicalNumber = Number(canonicalRaw)
     const aliasNumber = Number(aliasRaw)
-    if (Number.isFinite(canonicalNumber) && Number.isFinite(aliasNumber) && canonicalNumber !== aliasNumber) {
+    if (
+      Number.isFinite(canonicalNumber) &&
+      Number.isFinite(aliasNumber) &&
+      canonicalNumber !== aliasNumber
+    ) {
       throw new Error(`[gfsc] ${canonicalName} and deprecated ${aliasName} must match`)
     }
   }
-  const canonical = process.env[canonicalName] === undefined
-    ? undefined
-    : uploadInteger(canonicalName, defaultValue, min, max)
-  const alias = process.env[aliasName] === undefined
-    ? undefined
-    : uploadInteger(aliasName, defaultValue, min, max)
+  const canonical =
+    process.env[canonicalName] === undefined
+      ? undefined
+      : uploadInteger(canonicalName, defaultValue, min, max)
+  const alias =
+    process.env[aliasName] === undefined
+      ? undefined
+      : uploadInteger(aliasName, defaultValue, min, max)
   if (canonical !== undefined && alias !== undefined && canonical !== alias) {
     throw new Error(`[gfsc] ${canonicalName} and deprecated ${aliasName} must match`)
   }
@@ -235,15 +289,18 @@ function uploadConfig(): GfsUploadConfig {
   const protocolMaxFileBytes = uploadInteger(
     'GFS_UPLOAD_PROTOCOL_MAX_FILE_BYTES',
     GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES,
-    GFS_UPLOAD_V2_PRODUCT_MAX_BYTES,
+    GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES,
     GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES
   )
+  requireCanonicalUploadInteger('GFS_UPLOAD_PROTOCOL_MAX_FILE_BYTES')
+  requireCanonicalUploadInteger('GFS_UPLOAD_PRODUCT_MAX_FILE_BYTES')
+  requireCanonicalUploadInteger('GFS_UPLOAD_MAX_FILE_BYTES')
   const productMaxFileBytes = uploadIntegerWithAlias(
     'GFS_UPLOAD_PRODUCT_MAX_FILE_BYTES',
     'GFS_UPLOAD_MAX_FILE_BYTES',
-    GFS_UPLOAD_V2_PRODUCT_MAX_BYTES,
-    GFS_UPLOAD_V2_PRODUCT_MAX_BYTES,
-    GFS_UPLOAD_V2_PRODUCT_MAX_BYTES
+    GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES,
+    1,
+    protocolMaxFileBytes
   )
   const preferredPartBytes = uploadIntegerWithAlias(
     'GFS_UPLOAD_PREFERRED_CHUNK_BYTES',
@@ -268,13 +325,15 @@ function uploadConfig(): GfsUploadConfig {
     'GFS_UPLOAD_MIN_PART_BYTES',
     GFS_UPLOAD_V2_MIN_PART_BYTES,
     GFS_UPLOAD_V2_MIN_PART_BYTES,
-    maxPartBytes,
+    maxPartBytes
   )
   if (minPartBytes > maxPartBytes) {
     throw new Error(`[gfsc] GFS_UPLOAD_MIN_PART_BYTES cannot exceed GFS_UPLOAD_MAX_CHUNK_BYTES`)
   }
   if (preferredPartBytes < minPartBytes) {
-    throw new Error(`[gfsc] GFS_UPLOAD_PREFERRED_CHUNK_BYTES cannot be below GFS_UPLOAD_MIN_PART_BYTES`)
+    throw new Error(
+      `[gfsc] GFS_UPLOAD_PREFERRED_CHUNK_BYTES cannot be below GFS_UPLOAD_MIN_PART_BYTES`
+    )
   }
   const maxPartCount = uploadInteger('GFS_UPLOAD_MAX_PART_COUNT', 1024, 1, 1024)
   const maxConcurrentPartsPerSession = uploadInteger(
@@ -302,8 +361,18 @@ function uploadConfig(): GfsUploadConfig {
   )
   const maxActivePerSubject = uploadInteger('GFS_UPLOAD_MAX_ACTIVE_PER_SUBJECT', 2, 1, 100)
   const maxActiveGlobal = uploadInteger('GFS_UPLOAD_MAX_ACTIVE_GLOBAL', 8, 1, 1000)
-  const maxConcurrentFinalizations = uploadInteger('GFS_UPLOAD_MAX_CONCURRENT_FINALIZATIONS', 1, 1, 100)
-  const minFreeBytes = uploadInteger('GFS_UPLOAD_MIN_FREE_BYTES', 10 * 1024 * 1024 * 1024, 0, Number.MAX_SAFE_INTEGER)
+  const maxConcurrentFinalizations = uploadInteger(
+    'GFS_UPLOAD_MAX_CONCURRENT_FINALIZATIONS',
+    1,
+    1,
+    100
+  )
+  const minFreeBytes = uploadInteger(
+    'GFS_UPLOAD_MIN_FREE_BYTES',
+    10 * 1024 * 1024 * 1024,
+    0,
+    Number.MAX_SAFE_INTEGER
+  )
   const instabilityFailureThreshold = uploadInteger(
     'GFS_UPLOAD_INSTABILITY_FAILURE_THRESHOLD',
     GFS_UPLOAD_V2_INSTABILITY_FAILURE_THRESHOLD,
@@ -315,11 +384,23 @@ function uploadConfig(): GfsUploadConfig {
     'GFS_UPLOAD_SESSION_TTL_SECONDS',
     GFS_UPLOAD_V2_SESSION_TTL_SECONDS * 1000,
     7 * 24 * 60 * 60 * 1000,
-    1000,
+    1000
   )
-  const partTimeoutMs = uploadDurationMs('GFS_UPLOAD_PART_TIMEOUT_MS', GFS_UPLOAD_V2_PART_TIMEOUT_MS, 24 * 60 * 60 * 1000)
-  const finalizeTimeoutMs = uploadDurationMs('GFS_UPLOAD_FINALIZE_TIMEOUT_MS', GFS_UPLOAD_V2_FINALIZE_TIMEOUT_MS, 24 * 60 * 60 * 1000)
-  const stalePartLeaseMs = uploadDurationMs('GFS_UPLOAD_STALE_PART_LEASE_MS', GFS_UPLOAD_V2_STALE_PART_LEASE_MS, 24 * 60 * 60 * 1000)
+  const partTimeoutMs = uploadDurationMs(
+    'GFS_UPLOAD_PART_TIMEOUT_MS',
+    GFS_UPLOAD_V2_PART_TIMEOUT_MS,
+    24 * 60 * 60 * 1000
+  )
+  const finalizeTimeoutMs = uploadDurationMs(
+    'GFS_UPLOAD_FINALIZE_TIMEOUT_MS',
+    GFS_UPLOAD_V2_FINALIZE_TIMEOUT_MS,
+    24 * 60 * 60 * 1000
+  )
+  const stalePartLeaseMs = uploadDurationMs(
+    'GFS_UPLOAD_STALE_PART_LEASE_MS',
+    GFS_UPLOAD_V2_STALE_PART_LEASE_MS,
+    24 * 60 * 60 * 1000
+  )
   if (stalePartLeaseMs <= partTimeoutMs) {
     throw new Error(
       '[gfsc] GFS_UPLOAD_STALE_PART_LEASE_MS must be greater than GFS_UPLOAD_PART_TIMEOUT_MS'
@@ -330,7 +411,7 @@ function uploadConfig(): GfsUploadConfig {
     'GFS_UPLOAD_RECEIPT_RETENTION_SECONDS',
     24 * 60 * 60 * 1000,
     7 * 24 * 60 * 60 * 1000,
-    1000,
+    1000
   )
   return {
     productMaxFileBytes,
@@ -364,7 +445,7 @@ export function loadConfig(): GfsConfig {
     pgConnectionString: required('GFS_PG_CONNECTION_STRING', devMode, ''),
     tokenAudience: process.env.GFS_TOKEN_AUDIENCE || 'gfs-controller',
     publicKey: process.env.GFS_JWT_PUBLIC_KEY || '',
-    driveName: process.env.GFS_DRIVE_NAME || 'main',
+    driveName: driveName(),
     decisionCacheTtlMs: Number(process.env.GFS_DECISION_CACHE_TTL_MS || 5000),
     credentialProbeIntervalMs: tuningMs('GFS_CREDENTIAL_PROBE_INTERVAL_MS', 60000),
     blobCleanupSafetyWindowMs: positiveInteger(
@@ -372,18 +453,36 @@ export function loadConfig(): GfsConfig {
       3600000,
       31536000000
     ),
-    blobCleanupIntervalMs: positiveInteger(
-      'GFS_BLOB_CLEANUP_INTERVAL_MS',
-      60000,
-      2147483647
-    ),
+    blobCleanupIntervalMs: positiveInteger('GFS_BLOB_CLEANUP_INTERVAL_MS', 60000, 2147483647),
     blobCleanupBatchSize: positiveInteger('GFS_BLOB_CLEANUP_BATCH_SIZE', 100, 10000),
-    syncCopyMaxObjects: syncCopyPositiveInteger('GFS_SYNC_COPY_MAX_OBJECTS', 1000),
-    syncCopyMaxBytes: syncCopyPositiveInteger('GFS_SYNC_COPY_MAX_BYTES', 1073741824),
-    syncCopyTimeoutMs: syncCopyPositiveInteger('GFS_SYNC_COPY_TIMEOUT_MS', 30000),
-    syncRenameMaxObjects: syncCopyPositiveInteger('GFS_SYNC_RENAME_MAX_OBJECTS', 1000),
-    syncRenameTimeoutMs: syncCopyPositiveInteger('GFS_SYNC_RENAME_TIMEOUT_MS', 30000),
+    // The operator sets both explicitly (host-context-controller gfscEnv); the
+    // defaults cover a gfsc image that rolls out before the operator's env.
+    agentReadRlPerMinPerReplica: strictPositiveInteger(
+      'GFS_AGENT_READ_RL_PER_MIN_PER_REPLICA',
+      AGENT_READ_RL_PER_MIN_DEFAULT,
+      AGENT_RL_PER_MIN_MAX
+    ),
+    agentWriteRlPerMinPerReplica: strictPositiveInteger(
+      'GFS_AGENT_WRITE_RL_PER_MIN_PER_REPLICA',
+      AGENT_WRITE_RL_PER_MIN_DEFAULT,
+      AGENT_RL_PER_MIN_MAX
+    ),
+    syncCopyMaxObjects: strictPositiveInteger('GFS_SYNC_COPY_MAX_OBJECTS', 1000),
+    syncCopyMaxBytes: strictPositiveInteger('GFS_SYNC_COPY_MAX_BYTES', 1073741824),
+    syncCopyTimeoutMs: strictPositiveInteger('GFS_SYNC_COPY_TIMEOUT_MS', 30000),
+    syncRenameMaxObjects: strictPositiveInteger('GFS_SYNC_RENAME_MAX_OBJECTS', 1000),
+    syncRenameTimeoutMs: strictPositiveInteger('GFS_SYNC_RENAME_TIMEOUT_MS', 30000),
     uploadV2: uploadConfig(),
     devMode,
+    controlApiBaseUrl: process.env.GFS_CONTROL_API_BASE_URL?.trim() || undefined,
+    // Older HCC replicas do not project the checkpoint credential. Keep
+    // legacy GFS serving available, while callers with V2 authority still
+    // fail closed when no checkpoint client can be constructed.
+    controlApiServiceToken: process.env.GFS_CONTROL_API_SERVICE_TOKEN?.trim() || undefined,
+    authorityCheckpointTimeoutMs: positiveInteger(
+      'GFS_AUTHORITY_CHECKPOINT_TIMEOUT_MS',
+      5000,
+      60000
+    ),
   }
 }

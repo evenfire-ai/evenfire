@@ -23,9 +23,12 @@ import {
   ToolCompletionResponse,
   ToolDefinition,
 } from '../../core/types'
+import { logger } from '../../logger'
 import type { ProviderCredentials } from '../../types'
 import { classifyByHttpStatus, classifyUnknown } from '../errorClassification'
+import { type ProviderEnvLookup, processEnvLookup } from '../providerEnv'
 import type { LlmProvider } from '../registryCore'
+import { type ToolNameEnvelopeKey, fromWireResponse, toWireRequest } from '../toolWireNames'
 import type { ClassifiedError, SingleTurnProvider } from '../types'
 
 // ─── SDK-agnostic wire shapes (Converse API) ─────────────────────────────────
@@ -80,7 +83,7 @@ export class BedrockConverseDriver implements SingleTurnProvider {
   constructor(client: BedrockConverseClient, defaultModel: string) {
     this.client = client
     this.defaultModel = defaultModel
-    console.log(`[Bedrock] Initialized with model: ${defaultModel}`)
+    logger.info({ model: defaultModel }, 'Bedrock transport initialized')
   }
 
   getProviderType(): LlmProvider {
@@ -89,6 +92,13 @@ export class BedrockConverseDriver implements SingleTurnProvider {
 
   classifyError(err: unknown): ClassifiedError {
     return classifyBedrockError(err)
+  }
+
+  // AWS's Converse API reference caps a tool name at 64 characters whatever the
+  // model, so Claude on Bedrock does not get Anthropic's 128. The SDK's types do
+  // not encode the limit.
+  protected toolNameEnvelope(): ToolNameEnvelopeKey {
+    return 'W'
   }
 
   // ─── Single-Turn Methods ────────────────────────────────────────────────
@@ -126,11 +136,12 @@ export class BedrockConverseDriver implements SingleTurnProvider {
       signal?: AbortSignal
     }
   ): Promise<ToolCompletionResponse> {
-    const { system, converseMessages } = this.toBedrockMessages(messages)
+    const wire = toWireRequest(messages, tools, this.toolNameEnvelope())
+    const { system, converseMessages } = this.toBedrockMessages(wire.messages)
     const toolConfig =
-      tools.length > 0
+      wire.tools.length > 0
         ? {
-            tools: tools.map(t => ({
+            tools: wire.tools.map(t => ({
               toolSpec: {
                 name: t.name,
                 description: t.description,
@@ -160,12 +171,15 @@ export class BedrockConverseDriver implements SingleTurnProvider {
         arguments: (b.toolUse!.input ?? {}) as Record<string, unknown>,
       }))
 
-    return {
-      content: extractText(response),
-      tool_calls: toolCalls.length > 0 ? toolCalls : null,
-      usage: mapUsage(response),
-      finish_reason: mapStopReason(response.stopReason),
-    }
+    return fromWireResponse(
+      {
+        content: extractText(response),
+        tool_calls: toolCalls.length > 0 ? toolCalls : null,
+        usage: mapUsage(response),
+        finish_reason: mapStopReason(response.stopReason),
+      },
+      wire.names
+    )
   }
 
   // ─── Message translation ─────────────────────────────────────────────────
@@ -311,31 +325,46 @@ export function classifyBedrockError(err: unknown): ClassifiedError {
     $metadata?: { httpStatusCode?: number }
   }
   const message = e.message ?? 'Unknown Bedrock error'
+  // Additive diagnostics threaded to TaskError (spec 02, Pieza A): the HTTP
+  // status from $metadata and the modeled exception name as the provider code.
+  const diag: Pick<ClassifiedError, 'httpStatus' | 'providerCode'> = {
+    httpStatus: e.$metadata?.httpStatusCode,
+    providerCode: e.name,
+  }
 
   switch (e.name) {
     case 'ThrottlingException':
     case 'TooManyRequestsException':
-      return { code: LlmErrorCode.RateLimited, retryable: true, message }
+      return { code: LlmErrorCode.RateLimited, retryable: true, message, ...diag }
     case 'AccessDeniedException':
     case 'UnrecognizedClientException':
     case 'IncompleteSignatureException':
     case 'InvalidSignatureException':
-      return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message }
+      return { code: LlmErrorCode.AuthenticationFailed, retryable: false, message, ...diag }
     case 'ServiceQuotaExceededException':
-      return { code: LlmErrorCode.InsufficientQuota, retryable: false, message }
+      return { code: LlmErrorCode.InsufficientQuota, retryable: false, message, ...diag }
+    case 'ResourceNotFoundException':
+      // Invalid / retired model identifier — non-retryable, NOT a failover
+      // trigger (spec 02 §3.1). The $metadata 404 fallback below covers the
+      // same case when the modeled name is absent.
+      return { code: LlmErrorCode.ModelNotAvailable, retryable: false, message, ...diag }
+    // #1433: Bedrock's HTTP 400 for a request it refuses; the same request
+    // gets the same answer. Same label as the other providers' HTTP 400.
     case 'ValidationException':
-      return { code: LlmErrorCode.ApiCallFailed, retryable: false, message }
+      return { code: LlmErrorCode.UpstreamRejected, retryable: false, message, ...diag }
     case 'ModelTimeoutException':
     case 'ModelNotReadyException':
     case 'ServiceUnavailableException':
     case 'InternalServerException':
-      return { code: LlmErrorCode.ModelOverloaded, retryable: true, message }
+      return { code: LlmErrorCode.ModelOverloaded, retryable: true, message, ...diag }
   }
 
   const status = e.$metadata?.httpStatusCode
   if (status !== undefined) {
+    // Attach the modeled name as providerCode; classifyByHttpStatus already
+    // fills httpStatus from the status we pass.
     const byStatus = classifyByHttpStatus({ status, message })
-    if (byStatus) return byStatus
+    if (byStatus) return { ...byStatus, providerCode: e.name ?? byStatus.providerCode }
   }
   return classifyUnknown(err)
 }
@@ -349,19 +378,23 @@ export interface BedrockClientConfig {
 }
 
 /**
- * Pure: derive the Bedrock client config from the credential bag + pod env.
- * Both AWS key slots are required (also validated upstream in
- * `createLLMProvider`); `AWS_REGION` is required non-secret pod env
- * (`host-<ref>-env`). Throws on a missing region / key. Separated from
+ * Pure: derive the Bedrock client config from the credential bag + the
+ * non-secret provider env. Both AWS key slots are required (also validated
+ * upstream in `createLLMProvider`); `AWS_REGION` is required non-secret env,
+ * resolved through `env` (the per-Host `host-<ref>-env` via ConfigStore in a
+ * Host pod, `process.env` by default). Throws on a missing region / key. Separated from
  * {@link buildBedrockConverseDriver} so the wiring is testable without the SDK.
  */
-export function buildBedrockClientConfig(credentials: ProviderCredentials): BedrockClientConfig {
+export function buildBedrockClientConfig(
+  credentials: ProviderCredentials,
+  env: ProviderEnvLookup = processEnvLookup
+): BedrockClientConfig {
   const accessKeyId = credentials['aws-access-key-id']
   const secretAccessKey = credentials['aws-secret-access-key']
   if (!accessKeyId || !secretAccessKey) {
     throw new Error('bedrock: missing AWS access-key-id / secret-access-key')
   }
-  const region = process.env.AWS_REGION
+  const region = env('AWS_REGION')?.trim()
   if (!region) throw new Error('bedrock: AWS_REGION is required')
   return { region, credentials: { accessKeyId, secretAccessKey } }
 }
@@ -375,9 +408,10 @@ export function buildBedrockClientConfig(credentials: ProviderCredentials): Bedr
  */
 export function buildBedrockConverseDriver(
   credentials: ProviderCredentials,
-  model: string
+  model: string,
+  env: ProviderEnvLookup = processEnvLookup
 ): SingleTurnProvider {
-  const clientConfig = buildBedrockClientConfig(credentials)
+  const clientConfig = buildBedrockClientConfig(credentials, env)
 
   // Lazy CommonJS require — only reached for a Bedrock Host.
 

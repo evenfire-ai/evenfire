@@ -1,12 +1,96 @@
 'use client'
 
 import {
+  CONTROL_UI_SESSION_INVALIDATION_EVENT,
+  METADATA_READ_CACHE_MAX_ENTRIES,
+  METADATA_READ_TTL_MS,
+} from '@constants/readRequests'
+import type {
+  ApiRequestError,
+  ApiRequestOptions,
+  LlmDiscoverySyncOutcome,
+  LlmProviderCatalogPolicy,
+} from './api.types'
+import type { GenericDiscoveryPrefill } from './oauthGeneric.types'
+import type {
+  McpSecretSummary,
+  OAuthCallbackConfig,
+  OAuthCredentialManifest,
+  OAuthInstallSubmit,
+} from './oauthInstall.types'
+import {
+  clearReadRequestPrincipal,
+  completeReadRequestRecovery,
+  getReadRequestCacheEntry,
+  getReadRequestCacheGeneration,
+  getReadRequestCooldown,
+  getReadRequestPrincipal,
+  getReadRequestRecovery,
+  invalidateReadRequestCacheEntry,
+  joinReadRequestRecovery,
+  reserveReadRequestRecovery,
+  setReadRequestCacheEntry,
+  setReadRequestCooldown,
+  setReadRequestInvalidationHandler,
+  setReadRequestPrincipal,
+} from './readRequestCache'
+import {
   DEFAULT_MCP_SERVER_SECRET_NAMESPACE,
   DEFAULT_SANDBOX_SECRET_NAMESPACE,
   type RecipeSecretNamespaces,
 } from './recipeSecretNamespaces'
 
 export type AnyRecord = Record<string, unknown>
+
+export type SecretIdentity = {
+  uid: string
+  resourceVersion: string
+}
+
+function readSecretIdentity(raw: unknown, operation: string): SecretIdentity | undefined {
+  const value = (raw ?? {}) as {
+    name?: unknown
+    namespace?: unknown
+    uid?: unknown
+    resourceVersion?: unknown
+  }
+  const hasUid = value.uid !== undefined
+  const hasResourceVersion = value.resourceVersion !== undefined
+  if (!hasUid && !hasResourceVersion) return undefined
+  if (
+    typeof value.uid !== 'string' ||
+    !value.uid.trim() ||
+    typeof value.resourceVersion !== 'string' ||
+    !value.resourceVersion.trim()
+  ) {
+    // This error is the operator's only pointer to the object that now needs
+    // manual repair: the Secret WAS created, but without a complete CAS
+    // identity the UI refuses to roll it back. Name it so "repair" is actionable.
+    const subject =
+      typeof value.name === 'string' && value.name
+        ? ` for Secret "${value.name}"${
+            typeof value.namespace === 'string' && value.namespace ? ` in ${value.namespace}` : ''
+          }`
+        : ''
+    throw new Error(
+      `${operation} returned an incomplete Secret identity${subject}; repair is required`
+    )
+  }
+  return { uid: value.uid, resourceVersion: value.resourceVersion }
+}
+
+const SECRET_ERROR_MESSAGES: Record<string, string> = {
+  secret_identity_precondition_required:
+    'A current Secret identity is required before it can be deleted. Refresh the page and review the latest state before taking further action.',
+  secret_identity_unavailable:
+    'The server could not verify the current Secret identity. Refresh the page and review the Secret before taking further action.',
+  secret_identity_changed:
+    'This Secret changed since it was loaded. Refresh the page and review the latest state before taking further action.',
+  mcp_secret_in_use:
+    'This Secret is still in use by one or more connectors. Remove or update its references before deleting it.',
+  mcp_secret_reference_check_unavailable:
+    'The server could not verify whether this Secret is in use. Refresh the page and review its references before taking further action.',
+}
 
 // Global error handler for 401s - managed by AuthContext
 let globalHandleAuthError: (() => void) | null = null
@@ -33,10 +117,14 @@ export function isSilentApiError(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && (error as { silent?: unknown }).silent)
 }
 
-function handleUnauthorized(): never {
+/** Route non-JSON authenticated transports through the same session-expiry handler as API calls. */
+export function handleControlUIUnauthorized(): void {
   clearAdminAuthToken()
-  const handler = getGlobalAuthErrorHandler()
-  handler?.()
+  getGlobalAuthErrorHandler()?.()
+}
+
+function handleUnauthorized(): never {
+  handleControlUIUnauthorized()
   throw new AuthExpiredError()
 }
 
@@ -50,6 +138,12 @@ export type Metadata = {
    * optimistic-concurrency precondition (docs/architecture/stateless-invariants.md).
    */
   resourceVersion?: string
+  generation?: number
+  /** K8s-standard creation timestamp (RFC3339). Not in the type for older
+   *  endpoints but carried by the new admin payloads. */
+  creationTimestamp?: string
+  /** K8s-standard resource UID. Same caveat as creationTimestamp. */
+  uid?: string
 }
 
 const API_BASE = process.env.NEXT_PUBLIC_CONTROL_API_BASE_URL || '/control-api'
@@ -60,11 +154,17 @@ const API_REQUEST_TIMEOUT_MS = 30000
 // this constant remains only for the compatibility helper and old API callers.
 export const GFS_UPLOAD_TIMEOUT_MS = 300000
 const inFlightGetRequests = new Map<string, Promise<unknown>>()
-let sessionEpoch = 0
-type ApiRequestOptions = {
-  silentUnauthorized?: boolean
-  signal?: AbortSignal
+type SharedMetadataRead = {
+  promise: Promise<unknown>
+  controller: AbortController
+  consumers: Set<{ signal?: AbortSignal }>
+  settled: boolean
 }
+const inFlightMetadataReads = new Map<string, SharedMetadataRead>()
+const activeGetControllers = new Set<AbortController>()
+let sessionEpoch = 0
+
+setReadRequestInvalidationHandler(abortActiveGetRequests)
 
 function qs(params: Record<string, string | undefined>) {
   const search = new URLSearchParams()
@@ -79,6 +179,31 @@ function authHeaders(): HeadersInit {
   return {}
 }
 
+/** Build a Control API URL using the same configured base as API requests. */
+export function controlApiUrl(path: string): string {
+  return `${API_BASE}${path}`
+}
+
+export function retryAfterSeconds(
+  headers: Headers,
+  body: Record<string, unknown> | null,
+  nowMs = Date.now()
+): number | undefined {
+  const raw = headers.get('retry-after')?.trim()
+  if (raw && /^\d+$/.test(raw)) {
+    const seconds = Number(raw)
+    if (Number.isSafeInteger(seconds) && seconds > 0) return seconds
+  }
+  if (raw) {
+    const at = Date.parse(raw)
+    if (Number.isFinite(at) && at > nowMs) return Math.ceil((at - nowMs) / 1000)
+  }
+  const seconds = body?.retryAfterSeconds
+  return typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds > 0
+    ? seconds
+    : undefined
+}
+
 async function parseJsonResponse(res: Response): Promise<unknown> {
   const text = await res.text()
   if (!text.trim()) return undefined
@@ -86,17 +211,27 @@ async function parseJsonResponse(res: Response): Promise<unknown> {
 }
 
 export function formatApiError(res: Response, text: string): Error {
-  let detail = text
+  let detail: string
   let parsedBody: Record<string, unknown> | null = null
   try {
     const parsed = JSON.parse(text) as { error?: unknown; message?: unknown }
     if (parsed && typeof parsed === 'object') parsedBody = parsed as Record<string, unknown>
-    detail = String(parsed.message || parsed.error || text)
+    const nestedError =
+      parsed.error && typeof parsed.error === 'object'
+        ? (parsed.error as Record<string, unknown>)
+        : null
+    detail =
+      (typeof parsed.message === 'string' && parsed.message) ||
+      (typeof nestedError?.message === 'string' && nestedError.message) ||
+      (typeof parsed.error === 'string' && parsed.error) ||
+      text
   } catch {
     detail = text
   }
+  const errorCode = typeof parsedBody?.error === 'string' ? parsedBody.error : undefined
   const friendlyDetail =
-    detail === 'duplicate_username'
+    (errorCode ? SECRET_ERROR_MESSAGES[errorCode] : undefined) ??
+    (detail === 'duplicate_username'
       ? 'That username is already taken.'
       : detail === 'duplicate_email'
         ? 'That email is already registered.'
@@ -121,18 +256,104 @@ export function formatApiError(res: Response, text: string): Error {
                       ? "Invitations are unavailable — the member-registration service isn't configured or can't be reached. Check the server logs for details."
                       : detail === 'member_registration_misconfigured'
                         ? 'Invitations are unavailable — member registration is misconfigured. Check the server logs for details.'
-                        : detail
-  const error = new Error(`${res.status} ${res.statusText} - ${friendlyDetail}`)
-  ;(error as Error & { status?: number }).status = res.status
+                        : detail)
+  const hasServerMessage =
+    typeof parsedBody?.message === 'string' && Boolean(parsedBody.message.trim())
+  const throttleSeconds =
+    res.status === 429 ? retryAfterSeconds(res.headers, parsedBody) : undefined
+  let throttleDetail: string
+  if (res.status === 429) {
+    throttleDetail = hasServerMessage
+      ? friendlyDetail
+      : throttleSeconds !== undefined
+        ? `Too many requests. Try again in ${throttleSeconds} seconds.`
+        : 'Too many requests. Try again later.'
+  } else {
+    throttleDetail = `${res.status} ${res.statusText} - ${friendlyDetail}`
+  }
+  const error = new Error(throttleDetail) as ApiRequestError
+  error.status = res.status
   // Preserve the machine-readable error code and full JSON body so callers can
   // render structured, actionable errors (e.g. unpriced_models, price_in_use_by_budget)
   // instead of the generic message string.
   if (parsedBody) {
-    ;(error as Error & { code?: string }).code =
-      typeof parsedBody.error === 'string' ? (parsedBody.error as string) : undefined
-    ;(error as Error & { body?: Record<string, unknown> }).body = parsedBody
+    const nestedError =
+      parsedBody.error && typeof parsedBody.error === 'object'
+        ? (parsedBody.error as Record<string, unknown>)
+        : null
+    error.code =
+      typeof parsedBody.code === 'string'
+        ? parsedBody.code
+        : typeof parsedBody.error === 'string'
+          ? parsedBody.error
+          : typeof nestedError?.code === 'string'
+            ? nestedError.code
+            : undefined
+    error.body = parsedBody
+  }
+  if (throttleSeconds !== undefined) {
+    error.retryAfterSeconds = throttleSeconds
+    error.retryAtMs = Date.now() + throttleSeconds * 1000
   }
   return error
+}
+
+function abortActiveGetRequests(remote = false): void {
+  sessionEpoch += 1
+  for (const controller of activeGetControllers) controller.abort()
+  activeGetControllers.clear()
+  inFlightGetRequests.clear()
+  inFlightMetadataReads.clear()
+  if (remote && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(CONTROL_UI_SESSION_INVALIDATION_EVENT))
+  }
+}
+
+function readPrincipalKey(): string | null {
+  const current = getReadRequestPrincipal()
+  return current ? JSON.stringify([current.principalId, current.scope]) : null
+}
+
+function sameReadContext(epoch: number, principalContext: string | null): boolean {
+  if (typeof window === 'undefined') return true
+  return epoch === sessionEpoch && readPrincipalKey() === principalContext
+}
+
+function readRequestCacheKey(url: string, epoch: number): string | null {
+  if (typeof window === 'undefined') return null
+  const principalContext = getReadRequestPrincipal()
+  if (!principalContext) return null
+  const absoluteUrl = new URL(url, window.location.origin).href
+  return JSON.stringify([absoluteUrl, epoch, principalContext.principalId, principalContext.scope])
+}
+
+function waitForRead<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return request
+  if (signal.aborted)
+    return Promise.reject(new DOMException('The read was cancelled', 'AbortError'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('The read was cancelled', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    request.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
+function subscribeMetadataRead(shared: SharedMetadataRead, signal?: AbortSignal): Promise<unknown> {
+  const consumer = { signal }
+  shared.consumers.add(consumer)
+  const release = () => {
+    shared.consumers.delete(consumer)
+    if (!shared.settled && shared.consumers.size === 0) shared.controller.abort()
+  }
+  // Release synchronously on abort so an immediate remount cannot join a
+  // request whose last previous subscriber has already left.
+  signal?.addEventListener('abort', release, { once: true })
+  return waitForRead(shared.promise, signal)
+    .then(value => structuredClone(value))
+    .finally(() => {
+      signal?.removeEventListener('abort', release)
+      release()
+    })
 }
 
 async function apiPublicPost<T>(path: string, body: unknown): Promise<T> {
@@ -163,6 +384,13 @@ async function apiPublicPost<T>(path: string, body: unknown): Promise<T> {
   }
 }
 
+/**
+ * What a request ended by its client-side timeout reports: `fetchWithTimeout`'s
+ * own timeout, and callers that time requests out on their own clock
+ * (lib/hostApprovalSave.ts).
+ */
+export const REQUEST_TIMED_OUT_MESSAGE = 'Request timed out. Check that Control API is reachable.'
+
 async function fetchWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -173,7 +401,7 @@ async function fetchWithTimeout(
   // immediately" — this matches the server proxy's resolveProxyTimeoutMs semantics.
   const effectiveTimeoutMs =
     Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : API_REQUEST_TIMEOUT_MS
-  const timeoutId = window.setTimeout(() => controller.abort(), effectiveTimeoutMs)
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), effectiveTimeoutMs)
   const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
   try {
     return await fetch(input, {
@@ -184,73 +412,232 @@ async function fetchWithTimeout(
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       if (init.signal?.aborted) throw error
-      throw new Error('Request timed out. Check that Control API is reachable.')
+      throw new Error(REQUEST_TIMED_OUT_MESSAGE)
     }
     throw error
   } finally {
-    window.clearTimeout(timeoutId)
+    globalThis.clearTimeout(timeoutId)
   }
 }
 
-export async function apiGet(
+export function apiGet(
   path: string,
   query: Record<string, string | undefined> = {},
   options: ApiRequestOptions = {}
 ) {
-  const url = `${API_BASE}${path}${qs(query)}`
-  const headers = { ...authHeaders() }
-  const cacheKey = `${url}|${sessionEpoch}`
-  const existing = options.signal ? undefined : inFlightGetRequests.get(cacheKey)
-  if (existing) return existing
+  return apiRead(path, query, options)
+}
 
-  const request = (async () => {
-    const res = await fetchWithTimeout(url, {
-      cache: 'no-store',
-      headers,
-      signal: options.signal,
-    })
-    if (!res.ok) {
-      if (res.status === 401) {
-        if (options.silentUnauthorized) {
-          clearAdminAuthToken()
-          throw new AuthExpiredError()
-        }
-        handleUnauthorized()
-      }
-      // Prefer a server-provided human-safe `message` (e.g. the 503
-      // registry_unavailable body) so callers surface the clear text instead of
-      // a bare "<status> <statusText>". Bodies carrying only a machine `error`
-      // code (or no JSON) keep the existing status-text message. Also attach the
-      // machine code, mirroring how registryCodedRequest surfaces `.code`.
-      const text = await res.text().catch(() => '')
-      let message = `${res.status} ${res.statusText}`
-      let code: string | undefined
-      try {
-        const parsed = JSON.parse(text) as { error?: unknown; message?: unknown }
-        if (parsed && typeof parsed === 'object') {
-          if (typeof parsed.message === 'string' && parsed.message.trim()) {
-            message = parsed.message
-          }
-          if (typeof parsed.error === 'string') code = parsed.error
-        }
-      } catch {
-        /* non-JSON error body: keep the status-text message */
-      }
-      const error = new Error(message) as Error & { status?: number; code?: string }
-      error.status = res.status
-      if (code) error.code = code
-      throw error
+async function apiRead(
+  path: string,
+  query: Record<string, string | undefined>,
+  options: ApiRequestOptions,
+  recoveringFamily = false
+) {
+  const url = `${controlApiUrl(path)}${qs(query)}`
+  const headers = { ...authHeaders() }
+  const requestEpoch = sessionEpoch
+  const requestPrincipalKey = readPrincipalKey()
+  const requestGeneration = getReadRequestCacheGeneration()
+  const cacheKey = `${url}|${requestEpoch}`
+  const metadataKey = options.metadataRead ? readRequestCacheKey(url, requestEpoch) : null
+  // Capabilities, connection lists and model catalogs share one server quota.
+  // Coordinate its cooldown across URLs without combining their result caches.
+  const familyKey = metadataKey
+    ? readRequestCacheKey(`${API_BASE}/#admin-subscription-read`, requestEpoch)
+    : null
+  const assertCurrent = () => {
+    if (!sameReadContext(requestEpoch, requestPrincipalKey)) throw new AuthExpiredError()
+    if (metadataKey && requestGeneration !== getReadRequestCacheGeneration()) {
+      throw new DOMException('The metadata read was invalidated', 'AbortError')
     }
-    return parseJsonResponse(res)
-  })()
-  if (!options.signal) {
-    inFlightGetRequests.set(cacheKey, request)
-    request.then(
-      () => inFlightGetRequests.delete(cacheKey),
-      () => inFlightGetRequests.delete(cacheKey)
-    )
+    if (options.signal?.aborted) throw new DOMException('The read was cancelled', 'AbortError')
   }
-  return request
+  assertCurrent()
+  if (metadataKey && !options.refresh) {
+    const cached = getReadRequestCacheEntry(metadataKey)
+    if (cached !== undefined) {
+      const value = await Promise.resolve(cached)
+      assertCurrent()
+      return value
+    }
+  }
+  if (familyKey) {
+    const cooldown = getReadRequestCooldown(familyKey)
+    if (cooldown) {
+      joinReadRequestRecovery(familyKey, options.signal)
+      throw cooldown
+    }
+    if (!recoveringFamily) {
+      const recovery = getReadRequestRecovery(familyKey)
+      if (recovery) {
+        joinReadRequestRecovery(familyKey, options.signal)
+        try {
+          await waitForRead(recovery, options.signal)
+        } catch (error) {
+          assertCurrent()
+          // The recovery rejects with its first failing member. Members reread
+          // before that failure are cached; their waiters get their own result,
+          // not a sibling's denial.
+          const own = metadataKey ? getReadRequestCacheEntry(metadataKey) : undefined
+          if (own !== undefined) return own
+          // Every registered interest left and the recovery was cancelled. A
+          // waiter without a signal cannot be registered, yet it still wants
+          // the result: read for itself now that the deadline has passed.
+          if (error instanceof DOMException && error.name === 'AbortError') {
+            return apiRead(path, query, options)
+          }
+          throw error
+        }
+        assertCurrent()
+        return apiRead(path, query, options)
+      }
+    }
+  }
+  const metadataFlightKey = metadataKey ? `${metadataKey}|generation:${requestGeneration}` : null
+  if (metadataFlightKey) {
+    const existing = inFlightMetadataReads.get(metadataFlightKey)
+    if (existing && !existing.controller.signal.aborted) {
+      const value = await subscribeMetadataRead(existing, options.signal)
+      assertCurrent()
+      return value
+    }
+    if (options.refresh) invalidateReadRequestCacheEntry(metadataKey!)
+  } else if (typeof window !== 'undefined' && !options.signal) {
+    const existing = inFlightGetRequests.get(cacheKey)
+    if (existing) {
+      const value = await existing
+      assertCurrent()
+      return value
+    }
+  }
+
+  const controller = new AbortController()
+  const consumers = new Set<{ signal?: AbortSignal }>()
+  const assertNetworkCurrent = () => {
+    if (!sameReadContext(requestEpoch, requestPrincipalKey)) throw new AuthExpiredError()
+    if (metadataKey && requestGeneration !== getReadRequestCacheGeneration()) {
+      throw new DOMException('The metadata read was invalidated', 'AbortError')
+    }
+    if (controller.signal.aborted) throw new DOMException('The read was cancelled', 'AbortError')
+  }
+  const request = (async () => {
+    if (typeof window !== 'undefined') activeGetControllers.add(controller)
+    try {
+      const res = await fetchWithTimeout(url, {
+        cache: 'no-store',
+        headers,
+        signal:
+          !metadataKey && options.signal
+            ? AbortSignal.any([options.signal, controller.signal])
+            : controller.signal,
+      })
+      assertNetworkCurrent()
+      if (!res.ok) {
+        if (res.status === 401) {
+          if (options.silentUnauthorized) {
+            clearAdminAuthToken()
+            throw new AuthExpiredError()
+          }
+          handleUnauthorized()
+        }
+        // Prefer a server-provided human-safe message while preserving the
+        // existing non-429 GET status-text contract and structured error data.
+        const text = await res.text().catch(() => '')
+        assertNetworkCurrent()
+        let message = `${res.status} ${res.statusText}`
+        let code: string | undefined
+        let body: Record<string, unknown> | undefined
+        try {
+          const parsed = JSON.parse(text) as unknown
+          if (parsed && typeof parsed === 'object') {
+            body = parsed as Record<string, unknown>
+            if (typeof body.message === 'string' && body.message.trim()) {
+              message = body.message
+            }
+            if (typeof body.code === 'string') code = body.code
+            else if (typeof body.error === 'string') code = body.error
+          }
+        } catch {
+          /* non-JSON error body: keep the status-text message */
+        }
+        const seconds =
+          res.status === 429 ? retryAfterSeconds(res.headers, body ?? null) : undefined
+        if (res.status === 429) {
+          if (typeof body?.message !== 'string' || !body.message.trim()) {
+            message =
+              seconds !== undefined
+                ? `Too many requests. Try again in ${seconds} seconds.`
+                : 'Too many requests. Try again later.'
+          }
+        }
+        const error = new Error(message) as ApiRequestError
+        error.status = res.status
+        if (code) error.code = code
+        if (body) error.body = body
+        if (seconds !== undefined) {
+          error.retryAfterSeconds = seconds
+          error.retryAtMs = Date.now() + seconds * 1000
+        }
+        if (familyKey && res.status === 429) {
+          // One clock reading, so the recovery deadline equals the cooldown's
+          // retry time and a consumer released by one is never refused by the other.
+          const deniedAtMs = Date.now()
+          const delayMs = setReadRequestCooldown(familyKey, error, seconds, deniedAtMs)
+          reserveReadRequestRecovery(
+            familyKey,
+            deniedAtMs + delayMs,
+            metadataKey ?? url,
+            signal =>
+              sameReadContext(requestEpoch, requestPrincipalKey)
+                ? apiRead(path, query, { ...options, signal, refresh: false }, true)
+                : Promise.reject(new AuthExpiredError()),
+            metadataKey ? Array.from(consumers, consumer => consumer.signal) : [options.signal]
+          )
+        }
+        throw error
+      }
+      const parsed = await parseJsonResponse(res)
+      assertNetworkCurrent()
+      if (metadataKey) setReadRequestCacheEntry(metadataKey, parsed, METADATA_READ_TTL_MS)
+      if (familyKey && metadataKey && !getReadRequestCooldown(familyKey)) {
+        completeReadRequestRecovery(familyKey, metadataKey)
+      }
+      return parsed
+    } catch (error) {
+      assertNetworkCurrent()
+      throw error
+    } finally {
+      activeGetControllers.delete(controller)
+    }
+  })()
+  const shared: SharedMetadataRead = { promise: request, controller, consumers, settled: false }
+  const settled = () => {
+    shared.settled = true
+    if (metadataFlightKey && inFlightMetadataReads.get(metadataFlightKey) === shared) {
+      inFlightMetadataReads.delete(metadataFlightKey)
+    }
+    if (inFlightGetRequests.get(cacheKey) === request) inFlightGetRequests.delete(cacheKey)
+  }
+  request.then(settled, settled)
+  if (metadataFlightKey) {
+    while (inFlightMetadataReads.size >= METADATA_READ_CACHE_MAX_ENTRIES) {
+      const oldest = inFlightMetadataReads.keys().next().value
+      if (oldest === undefined) break
+      inFlightMetadataReads.get(oldest)?.controller.abort()
+      inFlightMetadataReads.delete(oldest)
+    }
+    inFlightMetadataReads.set(metadataFlightKey, shared)
+    const value = await subscribeMetadataRead(shared, options.signal)
+    assertCurrent()
+    return value
+  }
+  if (typeof window !== 'undefined' && !options.signal) {
+    inFlightGetRequests.set(cacheKey, request)
+  }
+  const value = await request
+  assertCurrent()
+  return value
 }
 
 export async function apiSend(
@@ -259,7 +646,7 @@ export async function apiSend(
   body?: unknown,
   query: Record<string, string | undefined> = {},
   extraHeaders: Record<string, string> = {},
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ) {
   const res = await fetchWithTimeout(
     `${API_BASE}${path}${qs(query)}`,
@@ -271,6 +658,7 @@ export async function apiSend(
         ...extraHeaders,
       },
       body: body ? JSON.stringify(body) : undefined,
+      signal: options.signal,
     },
     options.timeoutMs
   )
@@ -454,23 +842,49 @@ export async function deleteGfsShare(id: string): Promise<void> {
   await gfsMutate('DELETE', `/api/v1/gfs/shares/${encodeURIComponent(id)}`)
 }
 
+export type GfsResourceByPathView = {
+  resourceId: string
+  rid: string
+  gfsUri: string
+  drive: string
+  name: string
+  kind: string
+  path: string | null
+  /** Authoritative GFS version used as the mutation `ifMatch` precondition. */
+  version: number
+  updatedAt: string
+}
+
+/** Resolves one drive path to its canonical resource view (GET /api/v1/gfs/by-path). */
+export async function getGfsResourceByPath(
+  drive: string,
+  path: string,
+  signal?: AbortSignal
+): Promise<GfsResourceByPathView> {
+  return (await apiGet('/api/v1/gfs/by-path', { drive, path }, { signal })) as GfsResourceByPathView
+}
+
 export type AdminLoginResponse = {
   me: { id: string; username?: string; email?: string | null; role: 'admin' }
 }
 
-export function clearAdminAuthToken(): void {
-  sessionEpoch += 1
-  inFlightGetRequests.clear()
+export function clearAdminAuthToken(options: { sessionChanged?: boolean } = {}): void {
+  clearReadRequestPrincipal(options)
   if (typeof window === 'undefined') return
   // Remove the legacy browser-readable admin JWT if it exists. Active admin
   // sessions now live in an HttpOnly cookie set by control-api.
   window.localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY)
 }
 
+export function setControlUIReadPrincipal(principalId: string, scope: string): void {
+  setReadRequestPrincipal(principalId, scope)
+}
+
 export async function loginControlUI(
   username: string,
   password: string
 ): Promise<AdminLoginResponse> {
+  clearAdminAuthToken()
   const res = await fetch(`${API_BASE}/api/v1/admin/auth/login`, {
     method: 'POST',
     credentials: 'include',
@@ -482,18 +896,20 @@ export async function loginControlUI(
     throw new Error(`${res.status} ${res.statusText} - ${text}`)
   }
   const data = (await res.json()) as AdminLoginResponse
-  clearAdminAuthToken()
+  // The shared cookie now belongs to the new session; tell every peer tab.
+  clearAdminAuthToken({ sessionChanged: true })
   return data
 }
 
 export async function logoutControlUI(): Promise<void> {
+  clearAdminAuthToken()
   try {
     await apiSend('POST', '/api/v1/admin/auth/logout')
   } catch {
     // Logout is best-effort: a stale token or backend revoke failure should not
     // keep the local admin session alive or surface a dev/runtime overlay.
   } finally {
-    clearAdminAuthToken()
+    clearAdminAuthToken({ sessionChanged: true })
   }
 }
 
@@ -542,6 +958,8 @@ export type ControlAdminListItem = {
   status: 'active' | 'disabled' | 'pending_password'
   passwordPending?: boolean
   invitationId?: string
+  replaceInviter?: boolean
+  invitedByAdminId?: string | null
   gfsOperatorLink?: {
     desktopUserId: string
     controlAdminId: string
@@ -879,6 +1297,7 @@ export type HostResource = {
  * Fase 3 requisito 6).
  */
 export type McpServerCondition = {
+  observedGeneration?: number
   type: string
   status: 'True' | 'False' | 'Unknown'
   reason: string
@@ -890,6 +1309,27 @@ export type McpServerResource = {
   metadata?: Metadata
   spec?: AnyRecord
   status?: { conditions?: McpServerCondition[] }
+}
+
+// Installed guardrail hook CRs (LlmHook). Reconciler-written status follows the
+// same conditions[] convention as McpServer, plus hook-specific fields.
+export type LlmHookCondition = {
+  type: string
+  status: 'True' | 'False' | 'Unknown'
+  reason?: string
+  message?: string
+  lastTransitionTime?: string
+}
+export type LlmHookStatus = {
+  conditions?: LlmHookCondition[]
+  observedDigest?: string
+  readyReplicas?: number
+  lastReconciled?: string
+}
+export type LlmHookResource = {
+  metadata?: Metadata
+  spec?: AnyRecord
+  status?: LlmHookStatus
 }
 export type ContextUser = {
   id: string
@@ -960,6 +1400,8 @@ export type AdminUser = {
   activeTeamCount: number
   teams?: Array<{ id: string; name: string; role: TeamRole }>
   passwordPendingFromAcceptedInvitation?: boolean
+  /** Optional for older payloads; a removed member is 'retired'. */
+  lifecycleState?: 'active' | 'retired'
 }
 // `keys` are the Secret's data-key NAMES only (never values); the detail bundle
 // populates them via listHostSecrets. Optional for compat with older payloads.
@@ -1008,9 +1450,11 @@ export async function getAdminUsers(q = '') {
   return apiGet('/api/v1/admin/users', { q }) as Promise<{ items?: AdminUser[] }>
 }
 
-export async function getHostDetailBundle(name: string) {
+export async function getHostDetailBundle(name: string, options?: ApiRequestOptions) {
   return apiGet(
-    `/api/v1/admin/hosts/${encodeURIComponent(name)}/detail`
+    `/api/v1/admin/hosts/${encodeURIComponent(name)}/detail`,
+    undefined,
+    options
   ) as Promise<HostDetailBundle>
 }
 
@@ -1034,8 +1478,12 @@ export async function getHosts() {
   return apiGet('/api/v1/admin/hosts') as Promise<{ items?: HostResource[] }>
 }
 
-export async function getHost(name: string) {
-  return apiGet(`/api/v1/admin/hosts/${encodeURIComponent(name)}`) as Promise<HostResource>
+export async function getHost(name: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/hosts/${encodeURIComponent(name)}`,
+    undefined,
+    options
+  ) as Promise<HostResource>
 }
 
 export type HostPersonalization = {
@@ -1094,6 +1542,20 @@ export async function deleteContext(name: string) {
 
 export async function getMcpServers() {
   return apiGet('/api/v1/admin/mcp-servers') as Promise<{ items?: McpServerResource[] }>
+}
+
+// ── Installed guardrail hooks (LlmHook CRDs) — read + uninstall ─────────────
+// Creation is via the org-scoped registry install-hook saga, not a raw write.
+export async function getLlmHooks() {
+  return apiGet('/api/v1/admin/llm-hooks') as Promise<{ items?: LlmHookResource[] }>
+}
+
+export async function getLlmHook(name: string) {
+  return apiGet(`/api/v1/admin/llm-hooks/${encodeURIComponent(name)}`) as Promise<LlmHookResource>
+}
+
+export async function deleteLlmHook(name: string) {
+  return apiSend('DELETE', `/api/v1/admin/llm-hooks/${encodeURIComponent(name)}`)
 }
 
 // ── SharedFileSystem CRD admin + per-SFS file browsing ──────────────────
@@ -1320,7 +1782,7 @@ export async function sfsUpload(
       handler?.()
       throw new Error('401 Unauthorized - session expired, please sign in again')
     }
-    let detail = text
+    let detail: string
     try {
       const parsed = JSON.parse(text) as { error?: { message?: string; code?: string } }
       detail = parsed.error?.message || parsed.error?.code || text
@@ -1372,7 +1834,6 @@ export async function createMcpServer(payload: {
   metadata: { name: string }
   spec: {
     image: string
-    contextRef: string
     description?: string
     enabled?: boolean
     managed?: boolean
@@ -1391,13 +1852,104 @@ export async function createMcpServer(payload: {
   return apiSend('POST', '/api/v1/admin/mcp-servers', payload) as Promise<McpServerResource>
 }
 
+/** Cleanup stages control-api reports as `pending` when an mcp-server uninstall stops. */
+export type McpServerUninstallStage =
+  | 'contexts'
+  | 'dynamic_client'
+  | 'oauth_grants'
+  | 'secrets'
+  | 'mcp_server'
+
+const MCP_SERVER_UNINSTALL_STAGE_LABELS: Record<McpServerUninstallStage, string> = {
+  contexts: 'agent access',
+  dynamic_client: 'OAuth client registration',
+  oauth_grants: 'OAuth grants',
+  secrets: 'connector Secrets',
+  mcp_server: 'connector resource',
+}
+
+export function isMcpServerUninstallStage(value: unknown): value is McpServerUninstallStage {
+  return typeof value === 'string' && Object.hasOwn(MCP_SERVER_UNINSTALL_STAGE_LABELS, value)
+}
+
+/**
+ * The uninstall stopped at a failing cleanup step; repeating the same DELETE
+ * resumes it. Keeps `status`/`code`/`body` so generic error handling that
+ * inspects them still works. Stages this client does not know are dropped from
+ * `pending` (the message then names only the known ones).
+ */
+export class McpServerUninstallIncompleteError extends Error {
+  readonly status = 503
+  readonly code = 'mcp_server_uninstall_incomplete'
+  /** Human-readable `pending`, e.g. " (pending cleanup: OAuth grants)"; empty when none is known. */
+  readonly pendingSummary: string
+  /**
+   * "is still installed", or "may still be installed" when the CR delete itself
+   * failed: that error does not tell whether the API server already accepted it.
+   */
+  readonly installState: string
+
+  constructor(
+    readonly pending: McpServerUninstallStage[],
+    readonly deleted: string[],
+    readonly body: Record<string, unknown>
+  ) {
+    const labels = pending.map(stage => MCP_SERVER_UNINSTALL_STAGE_LABELS[stage])
+    const pendingSummary = labels.length > 0 ? ` (pending cleanup: ${labels.join(', ')})` : ''
+    const installState = pending.includes('mcp_server')
+      ? 'may still be installed'
+      : 'is still installed'
+    super(
+      `Connector uninstall is incomplete${pendingSummary}. The connector ${installState}; retry the delete to finish.`
+    )
+    this.name = 'McpServerUninstallIncompleteError'
+    this.pendingSummary = pendingSummary
+    this.installState = installState
+  }
+}
+
+function toMcpServerUninstallIncompleteError(
+  err: unknown
+): McpServerUninstallIncompleteError | null {
+  if (!(err instanceof Error) || (err as Error & { status?: unknown }).status !== 503) {
+    return null
+  }
+  const body = apiErrorBody(err)
+  if (
+    !body ||
+    body.error !== 'mcp_server_uninstall_incomplete' ||
+    body.outcome !== 'repair_required'
+  ) {
+    return null
+  }
+  const pending = Array.isArray(body.pending) ? body.pending.filter(isMcpServerUninstallStage) : []
+  const deleted = Array.isArray(body.deleted)
+    ? body.deleted.filter((item): item is string => typeof item === 'string')
+    : []
+  return new McpServerUninstallIncompleteError(pending, deleted, body)
+}
+
+export async function deleteMcpServer(name: string) {
+  try {
+    return (await apiSend('DELETE', `/api/v1/admin/mcp-servers/${encodeURIComponent(name)}`)) as {
+      name: string
+      namespace?: string
+    }
+  } catch (err) {
+    throw toMcpServerUninstallIncompleteError(err) ?? err
+  }
+}
+
 export async function getMcpServer(name: string) {
   return apiGet(
     `/api/v1/admin/mcp-servers/${encodeURIComponent(name)}`
   ) as Promise<McpServerResource>
 }
 
-export async function updateMcpServer(name: string, payload: { spec: Record<string, unknown> }) {
+export async function updateMcpServer(
+  name: string,
+  payload: { spec: Record<string, unknown>; metadata?: { uid?: string; resourceVersion?: string } }
+) {
   return apiSend(
     'PUT',
     `/api/v1/admin/mcp-servers/${encodeURIComponent(name)}`,
@@ -1405,21 +1957,51 @@ export async function updateMcpServer(name: string, payload: { spec: Record<stri
   ) as Promise<McpServerResource>
 }
 
-export async function createMcpSecret(name: string, data: Record<string, string>) {
-  return apiSend('POST', '/api/v1/admin/mcp-secrets', { name, data }) as Promise<{
+export type McpSecretCreateResult =
+  | ({
+      name: string
+      namespace: string
+    } & SecretIdentity)
+  | {
+      name: string
+      namespace: string
+      uid?: undefined
+      resourceVersion?: undefined
+    }
+
+export type McpSecretRollbackRepairIdentity = {
+  name: string
+  namespace: string
+} & SecretIdentity
+
+export async function createMcpSecret(
+  name: string,
+  data: Record<string, string>
+): Promise<McpSecretCreateResult> {
+  const response = (await apiSend('POST', '/api/v1/admin/mcp-secrets', { name, data })) as {
     name: string
     namespace: string
-  }>
+  }
+  const identity = readSecretIdentity(response, 'createMcpSecret')
+  return identity ? { ...response, ...identity } : response
 }
 
 /**
  * Deletes a Secret in the MCP-servers namespace (hardcoded server-side to
  * `config.mcpServersNamespace`). Used by the Create MCP Server flow to roll
- * back a just-created Secret when the subsequent McpServer CRD creation fails,
- * so we never leave orphan Secrets behind.
+ * back a just-created Secret when the subsequent McpServer CRD creation fails.
+ *
+ * Current API versions require the server-issued identity. `undefined` is a
+ * narrow compatibility path for that rollback only: older create endpoints
+ * succeeded without returning identity and accepted the original bodyless
+ * DELETE. Primary delete flows must keep their identity precondition.
  */
-export async function deleteMcpSecret(name: string) {
-  return apiSend('DELETE', `/api/v1/admin/mcp-secrets/${encodeURIComponent(name)}`) as Promise<{
+export async function deleteMcpSecret(name: string, identity: SecretIdentity | undefined) {
+  return apiSend(
+    'DELETE',
+    `/api/v1/admin/mcp-secrets/${encodeURIComponent(name)}`,
+    identity
+  ) as Promise<{
     name: string
     namespace: string
   }>
@@ -1458,6 +2040,8 @@ export type RecipeSecretItem = {
   namespace: string
   keys: string[]
   ownership: RecipeSecretOwnership
+  uid?: string
+  resourceVersion?: string
 }
 
 export async function getRecipeSecrets() {
@@ -1475,12 +2059,14 @@ export async function createRecipeSecret(
     data,
     ownership,
     ...(targetNamespace ? { targetNamespace } : {}),
-  }) as Promise<{
-    name: string
-    namespace: string
-    ownership: RecipeSecretOwnership
-    created: boolean
-  }>
+  }) as Promise<
+    {
+      name: string
+      namespace: string
+      ownership: RecipeSecretOwnership
+      created: boolean
+    } & SecretIdentity
+  >
 }
 
 export async function updateRecipeSecret(
@@ -1497,9 +2083,17 @@ export async function updateRecipeSecret(
   })
 }
 
-export async function deleteRecipeSecret(name: string, targetNamespace?: string) {
+export async function deleteRecipeSecret(
+  name: string,
+  targetNamespace: string | undefined,
+  identity: SecretIdentity
+) {
   const qs = targetNamespace ? `?targetNamespace=${encodeURIComponent(targetNamespace)}` : ''
-  return apiSend('DELETE', `/api/v1/admin/recipe-secrets/${encodeURIComponent(name)}${qs}`)
+  return apiSend(
+    'DELETE',
+    `/api/v1/admin/recipe-secrets/${encodeURIComponent(name)}${qs}`,
+    identity
+  )
 }
 
 // ── LLM model prices (token-budgets P0b) ──────────────────────────────────
@@ -1539,6 +2133,54 @@ function apiErrorBody(err: unknown): Record<string, unknown> | null {
   if (!(err instanceof Error)) return null
   const body = (err as Error & { body?: unknown }).body
   return body && typeof body === 'object' ? (body as Record<string, unknown>) : null
+}
+
+function readMcpSecretRollbackRepairIdentity(raw: unknown): McpSecretRollbackRepairIdentity | null {
+  if (!raw || typeof raw !== 'object') return null
+  const created = raw as Record<string, unknown>
+  if (
+    typeof created.name !== 'string' ||
+    !created.name.trim() ||
+    typeof created.namespace !== 'string' ||
+    !created.namespace.trim() ||
+    typeof created.uid !== 'string' ||
+    !created.uid.trim() ||
+    typeof created.resourceVersion !== 'string' ||
+    !created.resourceVersion.trim()
+  ) {
+    return null
+  }
+  return {
+    name: created.name,
+    namespace: created.namespace,
+    uid: created.uid,
+    resourceVersion: created.resourceVersion,
+  }
+}
+
+/**
+ * Returns the CAS identity only from the exact MCP Secret repair response.
+ * A rejected create can still have persisted the Secret when the server could
+ * not record its rollback permit; partial or unrelated errors must not unlock
+ * the legacy bodyless-delete compatibility path.
+ */
+export function getMcpSecretRollbackRepairIdentity(
+  err: unknown,
+  expectedName: string
+): McpSecretRollbackRepairIdentity | null {
+  if (!(err instanceof Error) || (err as Error & { status?: unknown }).status !== 503) {
+    return null
+  }
+  const body = apiErrorBody(err)
+  if (
+    !body ||
+    body.error !== 'mcp_secret_rollback_permit_unavailable' ||
+    body.outcome !== 'repair_required'
+  ) {
+    return null
+  }
+  const identity = readMcpSecretRollbackRepairIdentity(body.created)
+  return identity?.name === expectedName ? identity : null
 }
 
 function coerceUnpricedModels(raw: unknown): UnpricedModel[] {
@@ -1659,6 +2301,9 @@ export type LlmAllowedModel = {
   stale: boolean
   discovered_at?: string | null
   last_seen_at?: string | null
+  // Set while the catalog sync keeps the row off for having no consumers after
+  // it went stale; null otherwise. An older control-api omits it (→ null).
+  auto_disabled_at: string | null
   created_at: string
   updated_at: string
 }
@@ -1670,13 +2315,14 @@ export type LlmAllowedModel = {
  * same before and after the backend change. Defensive on the wire value too —
  * any non-'discovery' source collapses to 'manual'.
  */
-function normalizeLlmAllowedModel(row: LlmAllowedModel): LlmAllowedModel {
+export function normalizeLlmAllowedModel(row: LlmAllowedModel): LlmAllowedModel {
   return {
     ...row,
     source: row.source === 'discovery' ? 'discovery' : 'manual',
     stale: row.stale === true,
     discovered_at: row.discovered_at ?? null,
     last_seen_at: row.last_seen_at ?? null,
+    auto_disabled_at: typeof row.auto_disabled_at === 'string' ? row.auto_disabled_at : null,
   }
 }
 
@@ -1690,7 +2336,12 @@ export type CreateLlmModelInput = {
   enabled?: boolean
 }
 
-export type UpdateLlmModelInput = Partial<CreateLlmModelInput>
+export type UpdateLlmModelInput = Partial<CreateLlmModelInput> & {
+  // Makes the operator the authority over `enabled` even when the value sent
+  // equals the stored one, so the catalog sync stops turning the row on or off.
+  // control-api rejects it (400) unless `enabled` is sent too.
+  pinEnabled?: true
+}
 
 /**
  * True when a create/update/delete was rejected with 503 `configmap_write_failed`.
@@ -1722,22 +2373,296 @@ export async function createLlmModel(input: CreateLlmModelInput) {
   return apiSend('POST', '/api/v1/admin/llm-models', input) as Promise<LlmAllowedModel>
 }
 
-export async function updateLlmModel(id: string, input: UpdateLlmModelInput) {
+// A disable (PUT enabled→false) or delete of a referenced model is gated by
+// control-api (Fase 3): without `?force` it answers 409 `model_in_use` with the
+// impact. Passing `{ force: true }` appends `?force=true`, which the operator
+// confirms only after seeing that impact — never automatically.
+export async function updateLlmModel(
+  id: string,
+  input: UpdateLlmModelInput,
+  opts: { force?: boolean } = {}
+) {
   return apiSend(
     'PUT',
     `/api/v1/admin/llm-models/${encodeURIComponent(id)}`,
-    input
+    input,
+    opts.force ? { force: 'true' } : {}
   ) as Promise<LlmAllowedModel>
 }
 
-export async function deleteLlmModel(id: string) {
-  return apiSend('DELETE', `/api/v1/admin/llm-models/${encodeURIComponent(id)}`)
+export async function deleteLlmModel(id: string, opts: { force?: boolean } = {}) {
+  return apiSend(
+    'DELETE',
+    `/api/v1/admin/llm-models/${encodeURIComponent(id)}`,
+    undefined,
+    opts.force ? { force: 'true' } : {}
+  )
+}
+
+// ── Model references, 409 impact + operator attention feed ─────────────────
+// See control-api/src/services/llmAttention.ts and llmModelImpact.ts. The 409
+// `model_in_use` impact body (Fase 3) and each `stale_model_referenced` attention
+// item (Fase 5, Pieza C) carry the SAME `hostsAffected`/`grantsAffected` shape,
+// so both surfaces render the references identically.
+
+/** A Host CR that references a (provider, model) pair, with the matched roles. */
+export type ModelHostReference = {
+  namespace: string
+  name: string
+  // 'primary' | 'allowedModels' | 'fallback', plus 'implicit' (an all-models
+  // Host) in the attention feed — kept as string[] so an unknown role from a
+  // newer backend renders rather than being dropped.
+  roles: string[]
+}
+
+/** A capability grant that references a (provider, model) pair. */
+export type ModelGrantReference = {
+  id: string
+  recipeNamespace: string
+  recipeName: string
+  capabilityFamily: string
+}
+
+/** Live references to a (provider, model) pair, shared by both surfaces. */
+export type ModelReferences = {
+  hostsAffected: ModelHostReference[]
+  grantsAffected: ModelGrantReference[]
+}
+
+/** A WorkflowRecipe that names a (provider, model) pair. */
+export type ModelRecipeReference = {
+  namespace: string
+  name: string
+}
+
+/** The kinds an operator can acknowledge (`POST /admin/attention/ack`). */
+export type AdminAckableAttentionKind = 'stale_model_referenced' | 'deprecated_model_enabled'
+
+/**
+ * An enabled model somebody uses that needs a decision: the catalog no longer
+ * lists it (`stale_model_referenced`) or tags it deprecated
+ * (`deprecated_model_enabled`). A Host role `implicit` means an all-models Host
+ * offers it without naming it. `episode` and `consumerKeys` are sent back
+ * verbatim on acknowledge; `episode` is null only from a control-api that
+ * predates acknowledgements, and such an item cannot be acknowledged.
+ */
+export type AdminModelAttentionItem = ModelReferences & {
+  kind: AdminAckableAttentionKind
+  provider: string
+  model: string
+  displayName?: string
+  recipesAffected: ModelRecipeReference[]
+  episode: number | null
+  consumerKeys: string[]
+  /** True only for an item an acknowledgement still covers (`includeAcknowledged`). */
+  acknowledged: boolean
+}
+
+/**
+ * A discovered model the latest catalog no longer lists. Only an older
+ * control-api emits it; it carries no references and cannot be acknowledged.
+ */
+export type AdminStaleDiscoveryAttentionItem = {
+  kind: 'stale_discovery_enabled'
+  provider: string
+  model: string
+  displayName?: string
+}
+
+/**
+ * One operator-attention item, discriminated on `kind`. The backend's `kind` is
+ * an open union: kinds this client does not know are dropped while parsing, so
+ * this union only holds what the banner can render.
+ */
+export type AdminAttentionItem = AdminModelAttentionItem | AdminStaleDiscoveryAttentionItem
+
+/** The `GET /admin/attention` response contract consumed by the banner. */
+export type AdminAttentionReport = {
+  items: AdminAttentionItem[]
+  generatedAt: string
+}
+
+/** The 409 `model_in_use` impact body (Fase 3): the model plus its references. */
+export type ModelInUseImpact = ModelReferences & {
+  provider: string
+  model: string
+}
+
+function coerceModelHostReferences(raw: unknown): ModelHostReference[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap(entry => {
+    if (!entry || typeof entry !== 'object') return []
+    const rec = entry as Record<string, unknown>
+    if (typeof rec.namespace !== 'string' || typeof rec.name !== 'string') return []
+    const roles = Array.isArray(rec.roles)
+      ? rec.roles.filter((r): r is string => typeof r === 'string')
+      : []
+    return [{ namespace: rec.namespace, name: rec.name, roles }]
+  })
+}
+
+function coerceModelGrantReferences(raw: unknown): ModelGrantReference[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap(entry => {
+    if (!entry || typeof entry !== 'object') return []
+    const rec = entry as Record<string, unknown>
+    if (
+      typeof rec.id !== 'string' ||
+      typeof rec.recipeNamespace !== 'string' ||
+      typeof rec.recipeName !== 'string' ||
+      typeof rec.capabilityFamily !== 'string'
+    ) {
+      return []
+    }
+    return [
+      {
+        id: rec.id,
+        recipeNamespace: rec.recipeNamespace,
+        recipeName: rec.recipeName,
+        capabilityFamily: rec.capabilityFamily,
+      },
+    ]
+  })
+}
+
+function coerceModelRecipeReferences(raw: unknown): ModelRecipeReference[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap(entry => {
+    if (!entry || typeof entry !== 'object') return []
+    const rec = entry as Record<string, unknown>
+    if (typeof rec.namespace !== 'string' || typeof rec.name !== 'string') return []
+    return [{ namespace: rec.namespace, name: rec.name }]
+  })
+}
+
+function coerceAttentionEpisode(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null
+}
+
+// Malformed items and kinds a newer backend added are dropped rather than
+// tumbling the whole feed.
+function coerceAttentionItem(raw: unknown): AdminAttentionItem[] {
+  if (!raw || typeof raw !== 'object') return []
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.provider !== 'string' || typeof rec.model !== 'string') return []
+  const displayName = typeof rec.displayName === 'string' ? { displayName: rec.displayName } : {}
+  switch (rec.kind) {
+    case 'stale_model_referenced':
+    case 'deprecated_model_enabled':
+      return [
+        {
+          kind: rec.kind,
+          provider: rec.provider,
+          model: rec.model,
+          hostsAffected: coerceModelHostReferences(rec.hostsAffected),
+          grantsAffected: coerceModelGrantReferences(rec.grantsAffected),
+          recipesAffected: coerceModelRecipeReferences(rec.recipesAffected),
+          episode: coerceAttentionEpisode(rec.episode),
+          consumerKeys: Array.isArray(rec.consumerKeys)
+            ? rec.consumerKeys.filter((key): key is string => typeof key === 'string')
+            : [],
+          acknowledged: rec.acknowledged === true,
+          ...displayName,
+        },
+      ]
+    case 'stale_discovery_enabled':
+      return [{ kind: rec.kind, provider: rec.provider, model: rec.model, ...displayName }]
+    default:
+      return []
+  }
+}
+
+/** Normalize a raw `GET /admin/attention` body into the typed report. */
+export function parseAdminAttentionReport(raw: unknown): AdminAttentionReport {
+  const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  return {
+    items: Array.isArray(rec.items) ? rec.items.flatMap(coerceAttentionItem) : [],
+    generatedAt: typeof rec.generatedAt === 'string' ? rec.generatedAt : '',
+  }
+}
+
+/**
+ * Reads the attention feed. `includeAcknowledged` also returns the items an
+ * acknowledgement covers, flagged `acknowledged: true`. A `signal` keeps the
+ * read out of the client's in-flight GET dedup, so a read issued after a
+ * mutation never resolves with a response fetched before it.
+ */
+export async function getAdminAttention(
+  opts: { includeAcknowledged?: boolean; signal?: AbortSignal } = {}
+): Promise<AdminAttentionReport> {
+  const query = opts.includeAcknowledged ? { includeAcknowledged: '1' } : {}
+  const options = opts.signal ? { signal: opts.signal } : {}
+  return parseAdminAttentionReport(await apiGet('/api/v1/admin/attention', query, options))
+}
+
+/** An item the operator can acknowledge: an ackable kind with a known episode. */
+export type AdminAckableAttentionItem = AdminModelAttentionItem & { episode: number }
+
+/**
+ * Marks an attention item as reviewed with the `episode` and `consumerKeys` the
+ * feed returned for it. A 409 `attention_episode_changed` means the item changed
+ * since the feed was read (see `isAttentionEpisodeChanged`); reload the feed.
+ */
+export async function ackAdminAttention(item: AdminAckableAttentionItem): Promise<void> {
+  await apiSend('POST', '/api/v1/admin/attention/ack', {
+    provider: item.provider,
+    model: item.model,
+    kind: item.kind,
+    episode: item.episode,
+    consumerKeys: item.consumerKeys,
+  })
+}
+
+/** Undoes an acknowledgement. Idempotent on the server (204 either way). */
+export async function unackAdminAttention(
+  item: Pick<AdminModelAttentionItem, 'provider' | 'model' | 'kind'>
+): Promise<void> {
+  await apiSend('DELETE', '/api/v1/admin/attention/ack', {
+    provider: item.provider,
+    model: item.model,
+    kind: item.kind,
+  })
+}
+
+/** True when an acknowledge was rejected because the item changed since it was read. */
+export function isAttentionEpisodeChanged(err: unknown): boolean {
+  if ((err as { status?: number })?.status !== 409) return false
+  return apiErrorBody(err)?.error === 'attention_episode_changed'
+}
+
+/**
+ * When a disable (PUT enabled→false) or delete is rejected with 409
+ * `model_in_use` — the model is still referenced and `?force` was not sent —
+ * returns the impact so the caller can show it and offer a forced retry. Returns
+ * null for any other error. Mirrors `getBudgetsUsingPrice`: reads the structured
+ * `.body` `formatApiError` preserves.
+ */
+export function getModelInUseImpact(err: unknown): ModelInUseImpact | null {
+  if ((err as { status?: number })?.status !== 409) return null
+  const body = apiErrorBody(err)
+  if (!body || body.error !== 'model_in_use') return null
+  const impact = body.impact
+  if (!impact || typeof impact !== 'object') return null
+  const rec = impact as Record<string, unknown>
+  const hostsAffected = coerceModelHostReferences(rec.hostsAffected)
+  const grantsAffected = coerceModelGrantReferences(rec.grantsAffected)
+  // A matched code with an empty/malformed impact would open the "still in use"
+  // confirm with no references to show — fall through to the generic error
+  // banner instead, matching getBudgetsUsingPrice/getUnpricedModelsError.
+  if (hostsAffected.length === 0 && grantsAffected.length === 0) return null
+  return {
+    provider: typeof rec.provider === 'string' ? rec.provider : '',
+    model: typeof rec.model === 'string' ? rec.model : '',
+    hostsAffected,
+    grantsAffected,
+  }
 }
 
 // ── Catalog discovery (spec 09 §7, F2) ────────────────────────────────────
 // Discovery pulls the public models.dev catalog into `llm_allowed_models` as
-// `source='discovery', enabled=false`. The operator reviews and enables from a
-// fresh catalog. These wrappers drive the Discovery Review section on the
+// `source='discovery'`. A new row starts enabled only when its provider's
+// auto-enable policy is on and the model qualifies; the operator reviews and
+// enables the rest. These wrappers drive the Discovery Review section on the
 // unified /llm-models surface; enable/disable/delete of discovered rows reuse
 // the existing update/delete routes above (no dedicated discovery mutation
 // endpoint).
@@ -1754,9 +2679,15 @@ export type LlmDiscoverySyncResult = {
   // DB commit time of this run — matches the status endpoint's `ranAt`, so the
   // "last synced" label is stable across a reload.
   ranAt: string
+  // Includes the rows inserted enabled (`outcome.autoEnabled`).
   added: number
   updated: number
   staled: number
+  // Whether the run could decide which new models to enable (live, plausible
+  // catalog). `null` when the control-api predates the field.
+  decidable: boolean | null
+  // Summed per-provider breakdown; `null` when the control-api predates it.
+  outcome: LlmDiscoverySyncOutcome | null
 }
 
 // Last-run summary from the optional status endpoint. `null` when discovery has
@@ -1769,13 +2700,61 @@ export type LlmDiscoveryStatus = {
   staled: number
 }
 
-// Runs the catalog sync. Rows are inserted disabled — this never changes what
-// the runtime serves; it only refreshes the review queue.
-export async function syncDiscovery() {
-  return apiSend(
-    'POST',
-    '/api/v1/admin/llm-models/discovery/sync'
-  ) as Promise<LlmDiscoverySyncResult>
+// Runs the catalog sync. New rows start disabled; only eligible models from a
+// live catalog, for a provider whose auto-enable policy is on, start enabled,
+// up to a per-run cap. Existing rows keep `enabled`, except catalog-managed
+// ones: the run's prune turns off a long-stale row nothing uses, and a pruned
+// row the catalog lists again is decided like a new one. The body is parsed,
+// not cast: the auto-enable fields are absent on older control-api.
+export async function syncDiscovery(): Promise<LlmDiscoverySyncResult> {
+  return parseDiscoverySyncResult(await apiSend('POST', '/api/v1/admin/llm-models/discovery/sync'))
+}
+
+function syncCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function sumSyncOutcome(providerCounts: unknown): LlmDiscoverySyncOutcome | null {
+  if (!providerCounts || typeof providerCounts !== 'object' || Array.isArray(providerCounts)) {
+    return null
+  }
+  const outcome: LlmDiscoverySyncOutcome = {
+    autoEnabled: 0,
+    heldUndecidable: 0,
+    deferredByCap: 0,
+    reEnabled: 0,
+    reEnableDeferredByCap: 0,
+  }
+  for (const entry of Object.values(providerCounts)) {
+    if (!entry || typeof entry !== 'object') continue
+    const count = entry as Record<string, unknown>
+    outcome.autoEnabled += syncCount(count.autoEnabled)
+    outcome.heldUndecidable += syncCount(count.skippedUndecidable)
+    outcome.deferredByCap += syncCount(count.deferredByCap)
+    outcome.reEnabled += syncCount(count.reEnabled)
+    outcome.reEnableDeferredByCap += syncCount(count.reEnableDeferredByCap)
+  }
+  return outcome
+}
+
+/**
+ * Normalize a raw sync body. `decidable` and `providerCounts` were added to the
+ * producer after the counters, so their absence maps to `null` (an older
+ * control-api), never to "nothing happened". An unknown `source` is read as
+ * `vendored`: the fallback is the claim that promises less about the data.
+ */
+export function parseDiscoverySyncResult(raw: unknown): LlmDiscoverySyncResult {
+  const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  return {
+    source: rec.source === 'live' ? 'live' : 'vendored',
+    fetchedAt: typeof rec.fetchedAt === 'string' ? rec.fetchedAt : '',
+    ranAt: typeof rec.ranAt === 'string' ? rec.ranAt : '',
+    added: syncCount(rec.added),
+    updated: syncCount(rec.updated),
+    staled: syncCount(rec.staled),
+    decidable: typeof rec.decidable === 'boolean' ? rec.decidable : null,
+    outcome: sumSyncOutcome(rec.providerCounts),
+  }
 }
 
 // Reads the last sync run. The endpoint is optional (spec 09 §7 F2): a missing
@@ -1793,6 +2772,45 @@ export async function getDiscoveryStatus(): Promise<LlmDiscoveryStatus | null> {
     if ((e as { status?: number })?.status === 404) return null
     throw e
   }
+}
+
+// ── Catalog auto-enable policy (per provider) ─────────────────────────────
+// Decides whether eligible models a live catalog sync inserts from now on start
+// enabled. Existing rows are untouched and
+// nothing is ever disabled by the policy.
+
+export async function getLlmProviderCatalogPolicies(): Promise<LlmProviderCatalogPolicy[]> {
+  const res = (await apiGet('/api/v1/admin/llm-providers/catalog-policy')) as {
+    providers?: LlmProviderCatalogPolicy[]
+  } | null
+  return res?.providers ?? []
+}
+
+/**
+ * Sets the provider's override, or clears it with `null` so the provider
+ * follows the code default again. The key is always sent: the route rejects a
+ * body without it, so a reset can never be mistaken for an empty request.
+ */
+export async function setLlmProviderCatalogAutoEnable(
+  provider: string,
+  autoEnable: boolean | null
+): Promise<LlmProviderCatalogPolicy> {
+  return apiSend(
+    'PUT',
+    `/api/v1/admin/llm-providers/${encodeURIComponent(provider)}/catalog-policy`,
+    { auto_enable: autoEnable }
+  ) as Promise<LlmProviderCatalogPolicy>
+}
+
+/**
+ * True when the toggle was refused because a catalog sync holds the policy
+ * lock (503 `catalog_sync_in_progress`). Nothing was saved and retrying is
+ * safe. Matches only the machine-readable code: a bare gateway 503 has no
+ * code and stays a generic failure.
+ */
+export function isCatalogSyncInProgressError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  return (err as ApiRequestError).code === 'catalog_sync_in_progress'
 }
 
 // ── Token budgets (token-budgets P0c) ─────────────────────────────────────
@@ -2255,6 +3273,7 @@ export type WorkflowRecipeResource = {
     namespace?: string
     creationTimestamp?: string
     labels?: Record<string, string>
+    annotations?: Record<string, string>
   }
   spec?: Record<string, unknown>
   status?: WorkflowRecipeStatus
@@ -2286,7 +3305,7 @@ export async function getRecipe(name: string) {
 }
 
 export async function createRecipe(payload: {
-  metadata: { name: string; namespace?: string }
+  metadata: { name: string; namespace?: string; annotations?: Record<string, string> }
   spec: Record<string, unknown>
 }) {
   return apiSend(
@@ -2321,7 +3340,7 @@ export type ServerValidationResult =
 // let the reconciler catch at L4.
 export async function validateRecipeServer(
   recipe: {
-    metadata: { name: string; namespace?: string }
+    metadata: { name: string; namespace?: string; annotations?: Record<string, string> }
     spec: Record<string, unknown>
   },
   opts: { mode?: 'create' | 'edit' } = {}
@@ -2344,7 +3363,13 @@ export async function validateRecipeServer(
   throw new Error(`${res.status} ${res.statusText} - ${text}`)
 }
 
-export async function updateRecipe(name: string, payload: { spec: Record<string, unknown> }) {
+export async function updateRecipe(
+  name: string,
+  payload: {
+    spec: Record<string, unknown>
+    metadata?: { annotations?: Record<string, string> }
+  }
+) {
   return apiSend(
     'PUT',
     `/api/v1/admin/recipes/${encodeURIComponent(name)}`,
@@ -2774,7 +3799,7 @@ export type RegistryEntry = {
   id: string
   name: string
   version: string
-  entry_type: string // "mcp-server" | "recipe"
+  entry_type: string // "mcp-server" | "recipe" | "llm-hook"
   description: string
   author: string
   origin: string
@@ -2800,6 +3825,43 @@ export type RegistryEntry = {
     | (Record<string, unknown> & {
         recipeYaml?: string
         stepCount?: number
+      })
+    | null
+  // Present on `entry_type: "llm-hook"` (guardrail hook) entries. Mirrors the
+  // registry's hook_meta shape: where the hook runs (image/service/remote), which
+  // lifecycle points it hooks, the callback path, its credential schema, default
+  // config, and any egress it requires. See control-api install-hook contract.
+  hook_meta?:
+    | (Record<string, unknown> & {
+        // Exactly one of image | service | remote — each an object, not a string.
+        target?: {
+          image?: { ref?: string; port?: number; security?: { addCapabilities?: string[] } }
+          service?: { name?: string; namespace?: string; port?: number }
+          remote?: { baseUrl?: string }
+        }
+        // The CRD enumerates six: the four LLM-lane points below plus the tool
+        // lane's preToolUse/postToolUse.
+        lifecyclePoints?: string[] // "preCall" | "moderate" | "postCallSuccess" | "onError" | "preToolUse" | "postToolUse"
+        path?: string
+        credentialSchema?: CredentialSchema
+        defaultConfig?: Record<string, unknown>
+        requiredEgress?: unknown
+        // What the hook author says the hook needs to function. Advisory: it
+        // seeds the install form, but the operator's selection is the grant and
+        // stays bounded by Host.spec.guardrails.capabilityCeiling.
+        requiredCapabilities?: HookCapability[]
+        // The author's suggested runtime posture, used to pre-fill the install
+        // form. `orderHint` is a word, not the CRD's numeric `order`.
+        authorDefaults?: {
+          failMode?: 'open' | 'closed'
+          orderHint?: string
+          timeoutMs?: number
+          onUnavailable?: {
+            mode?: 'strict' | 'breaker'
+            failureThreshold?: number
+            cooldownMs?: number
+          }
+        }
       })
     | null
   artifact_refs: Record<string, unknown> | null
@@ -2848,6 +3910,7 @@ export type RegistryInstalledState = {
   catalogKeys: string[]
   serverNames: string[]
   recipeKeys: string[]
+  hookKeys?: string[]
 }
 export type RegistryCatalogResponse = RegistryEntryListResponse & {
   categories: string[]
@@ -2901,24 +3964,78 @@ export async function getRegistryCredentialSchema(
   ) as Promise<CredentialSchema>
 }
 
+/**
+ * The credential-form manifest for a baked OAuth provider (S1-U4, D-B1). control-ui
+ * renders the install form from `fields`; `secret: true` fields are masked and never
+ * echoed back. control-api 404s for a non-baked provider id.
+ */
+export async function getOAuthCredentialManifest(
+  provider: string
+): Promise<OAuthCredentialManifest> {
+  return apiGet(
+    `/api/v1/admin/oauth/providers/${encodeURIComponent(provider)}/credential-manifest`
+  ) as Promise<OAuthCredentialManifest>
+}
+
+/**
+ * The deployment's public OAuth callback for Marketplace OAuth installs. control-api
+ * owns CONTROL_API_OAUTH_CALLBACK_BASE_URL and returns the exact redirect-URI template
+ * (over `{oauthClientId}`), or `configured: false` when none is set.
+ */
+export async function getOAuthCallbackConfig(): Promise<OAuthCallbackConfig> {
+  return apiGet('/api/v1/admin/oauth/callback') as Promise<OAuthCallbackConfig>
+}
+
+/**
+ * Dry-run generic AS discovery (E-19.5, D-A6). Posts the operator-typed issuer/URL and
+ * resolves to the prefill SUGGESTION the wizard offers on Apply. No writes. On failure
+ * the thrown Error carries `.code`/`.body` (the `discovery_failed` detail kind or a
+ * kernel §4 400 message), mapped to UI copy by `mapRemoteDiscoverError`.
+ */
+export async function discoverGenericOAuth(url: string): Promise<GenericDiscoveryPrefill> {
+  return apiSend('POST', '/api/v1/admin/oauth/discover', {
+    url,
+  }) as Promise<GenericDiscoveryPrefill>
+}
+
+/**
+ * Lists MCP Server Secrets as names + keys only — never values (E-16.1). The OAuth
+ * install wizard's reference mode uses this to verify that a chosen Secret and its
+ * id/secret keys exist before the operator submits (D-B3 / Fam. B(1)).
+ */
+export async function listMcpSecrets(): Promise<{ items: McpSecretSummary[] }> {
+  return apiGet('/api/v1/admin/mcp-secrets') as Promise<{ items: McpSecretSummary[] }>
+}
+
 export type InstallFromRegistryRequest = {
   serverName?: string
   namespace?: string
-  contextRef: string
   registryEntryName: string
   registryEntryVersion: string
   credentials?: Record<string, string>
   egressBindings?: EgressBinding[]
+  // Present only when the catalog entry declares OAuth (S1-U4). `oauth.id` is
+  // never sent — control-api derives and validates it (D-B5). The client_secret
+  // in `oauth.secret` (managed mode) lives only in this request body.
+  oauth?: OAuthInstallSubmit
+}
+
+/** A credential Secret the install referenced but could not fill: the entry requires keys and none were sent. */
+export type PendingMcpEnvSecretRef = {
+  kind: 'mcpEnvSecret'
+  secretName: string
+  namespace: string
+  keys: string[]
+  field: 'spec.envSecret'
 }
 
 export type InstallFromRegistryResponse = {
-  installed: boolean
   serverName: string
   namespace: string
-  contextRef: string
-  // The saga endpoint returns additional fields (correlationId, addedToContext, etc.)
-  // — we keep it open so callers can read whatever the BFF chooses to surface.
-  [key: string]: unknown
+  registryEntry: string
+  registryVersion: string
+  correlationId: string
+  pendingCredentials: PendingMcpEnvSecretRef[]
 }
 
 export async function installFromRegistry(
@@ -2955,6 +4072,49 @@ export async function installRecipeFromRegistry(
     '/api/v1/admin/registry/install-recipe',
     req
   ) as Promise<InstallRecipeFromRegistryResponse>
+}
+
+// Guardrail-hook install: binds a registry `llm-hook` entry to a target Host as an
+// LlmHook CR. Mirrors installFromRegistry / installRecipeFromRegistry but hits the
+// admin install-hook route. Backend enforces trust floor, §8.4 content-egress, the
+// capability ceiling, and the may_deny ⇒ fail-closed rule; error bodies arrive as
+// { error, reason? } (surfaced via the thrown Error's `.body`/`.code`).
+export type HookCapability =
+  | 'may_deny'
+  | 'may_rewrite'
+  | 'may_substitute_result'
+  | 'may_add_context'
+
+export type InstallHookFromRegistryRequest = {
+  hostRef: string
+  registryEntryName: string
+  registryEntryVersion: string
+  capabilities?: HookCapability[]
+  order?: number
+  failMode?: 'open' | 'closed'
+  credentials?: Record<string, string>
+}
+
+export type InstallHookFromRegistryResponse = {
+  hookName: string
+  namespace: string
+  hostRef: string
+  trustLevel: string
+  lifecyclePoints: string[]
+  registryEntry: string
+  registryVersion: string
+  correlationId: string
+  pendingCredentials?: PendingWorkflowCredentialRef[]
+}
+
+export async function installHookFromRegistry(
+  req: InstallHookFromRegistryRequest
+): Promise<InstallHookFromRegistryResponse> {
+  return apiSend(
+    'POST',
+    '/api/v1/admin/registry/install-hook',
+    req
+  ) as Promise<InstallHookFromRegistryResponse>
 }
 
 export type TriggerWorkflowRequest = {
@@ -3029,10 +4189,12 @@ export type OwnedRegistryEntry = {
   version: string
   visibility: 'public' | 'private'
   status: string // "published" | "deprecated" | "removed"
-  entry_type?: string // "mcp-server" | "recipe"
-  // Present ("local"/"remote") for mcp-servers, null/absent for recipes. The
-  // registry's /org/:org/entries returns this but NOT entry_type, so the
-  // Publisher's Type column infers Connector/Plugin from it (see OwnedEntries).
+  // The registry's /org/:org/entries returns the type as `entryType` (camelCase),
+  // NOT `entry_type`; keep both so the Publisher's Type column reads it directly
+  // instead of mis-inferring "Plugin" for llm-hook entries (see OwnedEntries).
+  entryType?: string // "mcp-server" | "recipe" | "llm-hook"
+  entry_type?: string
+  // Present ("local"/"remote") for mcp-servers, null/absent for others.
   serverMode?: string | null
 }
 export type OwnedRegistryEntriesResponse = {
@@ -3333,7 +4495,12 @@ export type PluginWorkloadSdkPromptTarget = {
   provider: string
   model: string
   // Identity of a provider-owned secret data key; never a secret value.
+  // Empty for oauth-broker (Codex) targets, which have no static Secret key.
   credentialSlot: string
+  // Codex subscription connection key the target executes against. Only set
+  // for oauth-broker providers; the grant must already exist (choose, don't
+  // create) and offer the selected model.
+  connectionRef?: string
 }
 
 export type PluginWorkloadSdkQuotaLimits = {
@@ -3349,6 +4516,11 @@ export type PluginWorkloadSdkQuotaLimits = {
   maxNotificationsPerRun?: number
   maxInvocationsPerMinute?: number
   maxNotificationsPerMinute?: number
+  /**
+   * @deprecated No longer enforced; the Codex ChatGPT wire discards
+   * max_output_tokens, so no layer capped the response by token count. Still
+   * returned on legacy grants; never sent by this UI.
+   */
   maxOutputTokens?: number
 }
 
@@ -3411,6 +4583,8 @@ export type PluginWorkloadSdkGrantInput = {
   // Input type omits the deprecated per-run keys (issue #348): this UI never
   // sends them and the server strips them on write. The response
   // PluginWorkloadSdkQuotaLimits still carries them for legacy grants.
+  // `maxOutputTokens` is NOT among them — it is a live per-grant
+  // ceiling on API-key providers.
   quotaLimits?: Omit<PluginWorkloadSdkQuotaLimits, 'maxRequestsPerRun' | 'maxNotificationsPerRun'>
   modelPolicies?: Record<string, PluginWorkloadSdkModelPolicy>
   promptTargets?: PluginWorkloadSdkPromptTarget[]
@@ -3649,7 +4823,8 @@ export async function listOrgImages(): Promise<{ org: string; images: OrgImage[]
 // already_connected, recovery_in_progress, not_pending, not_recoverable,
 // org_name_taken, registration_capacity, rate_limited, invalid_contact_email,
 // org_blocklisted, claim_expired, claim_rejected, already_claimed,
-// deployment_suspended, client_unavailable, connection_superseded.
+// deployment_suspended, client_unavailable, connection_superseded,
+// registry_signing_material_unavailable.
 
 export type RegistryConnectionState =
   | 'disconnected'

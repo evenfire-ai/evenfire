@@ -5,7 +5,7 @@
  * Uses vi.mock with actual class stubs so `new Transport(...)` works.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { McpClient } from '../../mcp/client'
+import { McpClient, staticTokenProvider } from '../../mcp/client'
 import type { McpServerInfo } from '../../types'
 
 // ─── Stub classes (constructable) ─────────────────────────────────────────────
@@ -59,7 +59,6 @@ vi.mock('@modelcontextprotocol/sdk/client/sse.js', () => ({
 function makeServerInfo(overrides: Partial<McpServerInfo> = {}): McpServerInfo {
   return {
     name: 'test-server',
-    contextRef: 'default',
     enabled: true,
     status: { deployed: true, ready: true },
     transport: {
@@ -114,7 +113,7 @@ describe('McpClient — connect', () => {
   it('injects Authorization header when authToken is provided', async () => {
     const client = new McpClient(
       makeServerInfo({ transport: { type: 'streamableHttp', url: 'http://server/mcp' } }),
-      'my-auth-token'
+      staticTokenProvider('my-auth-token')
     )
     await client.connect()
     const opts = lastStreamableArgs[1] as { requestInit?: { headers?: Record<string, string> } }
@@ -193,7 +192,7 @@ describe('McpClient — callTool', () => {
       expect(internalClient.callTool).toHaveBeenCalledWith(
         { name: 'my-tool', arguments: { key: 'val' } },
         undefined,
-        expect.objectContaining({ timeout: 3600000 })
+        expect.objectContaining({ timeout: 1500000 })
       )
     } else {
       // Fallback: just verify no error is thrown

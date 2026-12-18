@@ -1,4 +1,11 @@
-import type { ComposerImageAttachment, ComposerReferenceAttachment, ProgressStep } from '@/uiTypes'
+import type {
+  ApprovalInputPreview,
+  ComposerImageAttachment,
+  ComposerReferenceAttachment,
+  ProgressStep,
+  ReadyComposerFileAttachment,
+} from '@/uiTypes'
+import type { ShellCardDescriptor } from '../../../../src/types'
 import type { ChatMessageAttachment } from '../../../../src/types'
 
 /**
@@ -35,6 +42,17 @@ export interface TaskPendingApproval {
   requestId: string
   // P1-1: server-derived displayName only; the raw tool_name never crosses the wire.
   displayName: string
+  // U5 (mcp-oauth reactive consent): `reason === 'connect_required'` marks an
+  // OAuth "Connect <server>" suspension (vs a generic tool approval);
+  // `mcpServerName` identifies the server and correlates the deep-link
+  // completion back to this task. Absent on ordinary approval suspensions.
+  reason?: string
+  mcpServerName?: string
+  // `false` when the host refuses to allowlist this call ("Always approve" is
+  // hidden). Absent means allowed.
+  alwaysApproveAllowed?: false
+  inputPreview?: ApprovalInputPreview
+  shellCard?: ShellCardDescriptor
 }
 
 /**
@@ -51,7 +69,10 @@ export type TaskTerminalResult =
   | { kind: 'reply'; content: string; attachments?: ChatMessageAttachment[] }
   | {
       kind: 'error'
-      source: 'failed' | 'result_fetch' | 'stream'
+      source: 'failed' | 'result_fetch' | 'stream' | 'authority'
+      /** A final task-result read denial; no raw response body crosses this boundary. */
+      authority?: 'revoked' | 'uncertain'
+      attachments?: ChatMessageAttachment[]
       message: string
       code?: string
       provider?: string
@@ -119,6 +140,7 @@ export interface TrackerCallbacks {
 export interface ResendPayload {
   content: string
   attachments: ComposerImageAttachment[]
+  files: ReadyComposerFileAttachment[]
   references: ComposerReferenceAttachment[]
 }
 

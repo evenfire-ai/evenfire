@@ -2,11 +2,13 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
+import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
 import { useAuth } from '@components/AuthContext'
 import { AuthGate } from '@components/AuthGate'
 import { Button } from '@components/Button'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { FormField } from '@components/FormField'
+import { ModalCloseButton } from '@components/ModalCloseButton'
 import { ProfileBodySkeleton } from '@components/ProfileBodySkeleton'
 import { ProfileShell } from '@components/ProfileShell'
 import { TextInput } from '@components/TextInput'
@@ -220,8 +222,8 @@ export default function MemberDetailsPage() {
                   </p>
                 </div>
               </div>
-              <div className="members-table-wrap">
-                <table className="members-table">
+              <TableViewport>
+                <DataTable className="eft-table eft-table--wide">
                   <thead>
                     <tr>
                       <th>Team</th>
@@ -264,46 +266,38 @@ export default function MemberDetailsPage() {
                               disabled
                             />
                           </td>
-                          <td>
-                            <div className="row-actions">
-                              {!memberIsSelf ? (
-                                <button
-                                  type="button"
-                                  className="icon-button"
-                                  onClick={() => {
-                                    if (!team.canEdit) return
-                                    setEditTeam(team)
-                                    setEditRole(team.role)
-                                    setEditError('')
-                                  }}
-                                  disabled={busy || !team.canEdit}
-                                  title={
-                                    team.canEdit
-                                      ? `Edit ${team.name} permissions`
-                                      : 'Only leaders can edit member permissions.'
-                                  }
-                                  aria-label={`Edit ${team.name} permissions`}
-                                >
-                                  Edit
-                                </button>
-                              ) : null}
-                              {!memberIsSelf ? (
-                                <button
-                                  type="button"
-                                  className="icon-button icon-button--danger"
-                                  onClick={() => void removeMemberFromTeam(team)}
-                                  disabled={busy || !team.canDelete}
-                                  title={
-                                    team.canDelete
-                                      ? `Remove from ${team.name}`
-                                      : 'Only leaders can remove members from this team.'
-                                  }
-                                  aria-label={`Remove from ${team.name}`}
-                                >
-                                  <IconTrash />
-                                </button>
-                              ) : null}
-                            </div>
+                          <td className="eft-table__cell--actions">
+                            {!memberIsSelf ? (
+                              <RowActionMenu
+                                ariaLabel={`Actions for team ${team.name}`}
+                                actions={[
+                                  {
+                                    key: 'edit',
+                                    label: 'Edit permissions',
+                                    disabled: busy || !team.canEdit,
+                                    disabledReason: !team.canEdit
+                                      ? 'Only team leaders can edit member permissions.'
+                                      : undefined,
+                                    onSelect: () => {
+                                      if (!team.canEdit) return
+                                      setEditTeam(team)
+                                      setEditRole(team.role)
+                                      setEditError('')
+                                    },
+                                  },
+                                  {
+                                    key: 'remove',
+                                    label: 'Remove from team',
+                                    danger: true,
+                                    disabled: busy || !team.canDelete,
+                                    disabledReason: !team.canDelete
+                                      ? 'Only team leaders can remove this member from the team.'
+                                      : undefined,
+                                    onSelect: () => void removeMemberFromTeam(team),
+                                  },
+                                ]}
+                              />
+                            ) : null}
                           </td>
                         </tr>
                       )
@@ -314,8 +308,8 @@ export default function MemberDetailsPage() {
                       </tr>
                     ) : null}
                   </tbody>
-                </table>
-              </div>
+                </DataTable>
+              </TableViewport>
               {editableTeams.length === 0 && !memberIsSelf ? (
                 <p className="body-copy">No editable teams are available for this member.</p>
               ) : null}
@@ -381,9 +375,7 @@ function RoleEditModal({
           <h3 id="edit-member-role-title" className="cu-modal-panel__title">
             Edit permissions
           </h3>
-          <button type="button" className="cu-btn cu-btn--ghost" onClick={onClose} disabled={busy}>
-            Close
-          </button>
+          <ModalCloseButton onClose={onClose} disabled={busy} />
         </div>
         <div className="cu-modal-panel__body">
           <p className="body-copy">

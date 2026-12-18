@@ -22,7 +22,13 @@ vi.mock('../src/config.js', () => ({
   config: { adminJwtIssuer: 'test-issuer', adminJwtAudience: 'test-audience' },
 }))
 vi.mock('../src/db.js', () => db)
-vi.mock('../src/observability/logger.js', () => ({ rootLogger: { warn: vi.fn() } }))
+// The retire path imports modules that build child loggers when they load.
+vi.mock('../src/observability/logger.js', () => ({
+  rootLogger: {
+    warn: vi.fn(),
+    child: vi.fn(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() })),
+  },
+}))
 vi.mock('../src/services/gfsDesktopOperatorLinkService.js', () => ({
   gfsDesktopOperatorLinkService: linkService,
 }))
@@ -43,6 +49,7 @@ vi.mock('../src/services/tracing/environment.js', () => ({
 
 function queryResult(text: string) {
   state.queries.push(text)
+  if (text.includes('WITH revoked AS')) return { rows: [], rowCount: 0 }
   if (text.includes('FOR UPDATE') && text.includes('status')) {
     return {
       rows:
@@ -113,6 +120,29 @@ describe('deleteControlAdmin lifecycle transition', () => {
       state.queries.some(query => query.includes("WHERE id = $1\n          AND status = 'active'"))
     ).toBe(true)
     expect(linkService.retireParentInTransaction).toHaveBeenCalledOnce()
+    expect(eventService.appendInTransaction).toHaveBeenCalledOnce()
+  })
+
+  it('retires inside the caller transaction with the caller reason', async () => {
+    const { retireControlAdminInTransaction } = await import('../src/services/adminAuthService.js')
+    db.withTransaction.mockClear()
+    const tx = { query: async (text: string) => queryResult(text) }
+
+    await expect(
+      retireControlAdminInTransaction(tx, {
+        actorAdminId: 'actor-admin',
+        adminId: 'target-admin',
+        reason: 'control_admin_replaced',
+      })
+    ).resolves.toEqual({ deleted: true })
+
+    expect(db.withTransaction).not.toHaveBeenCalled()
+    expect(linkService.retireParentInTransaction).toHaveBeenCalledWith(tx, {
+      kind: 'control_admin',
+      parentId: 'target-admin',
+      actor: { kind: 'control_admin', controlAdminId: 'actor-admin' },
+      reason: 'control_admin_replaced',
+    })
     expect(eventService.appendInTransaction).toHaveBeenCalledOnce()
   })
 })

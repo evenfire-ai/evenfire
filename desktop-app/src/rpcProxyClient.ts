@@ -3,6 +3,8 @@ import { ApiError, requestJson, withTimeout } from './httpClient.js'
 import { assertSafeRouteSegment } from './pathSafety.js'
 import {
   ApprovalDecisionResult,
+  ApprovalMode,
+  ApprovalModeResult,
   ContextBreakdownResult,
   HostActivitySnapshot,
   HostMessageRequest,
@@ -13,6 +15,7 @@ import {
   MessageToolStep,
   PendingApprovalLite,
   RpcAllowedServersResult,
+  RpcConnectorsResult,
   SandboxUiApp,
   SessionLifecycleState,
   SessionMessagesQuery,
@@ -21,7 +24,10 @@ import {
   SessionsListQuery,
   SessionsListResult,
   SetHostModelResult,
+  ShellAction,
+  ShellCardDescriptor,
 } from './types.js'
+import { boundedErrorExcerpt, hostAccessDenialMessage } from './upstreamErrors.js'
 
 export type { SandboxUiApp } from './types.js'
 
@@ -33,6 +39,14 @@ export type { SandboxUiApp } from './types.js'
  * convention used by {@link RpcProxyClient.loadSessionMessages}.
  */
 const MODEL_NOT_ALLOWED = 'model_not_allowed'
+/** CAS precondition failure on `POST …/hosts/:hostRef/model` (issue #654). */
+const MODEL_SELECTION_CONFLICT = 'model_selection_conflict'
+/**
+ * mcp-host's answer on the approval-mode route when the session row is missing
+ * or belongs to another user. rpc-proxy relays it unchanged. Its own 404s (no
+ * such route, Host not found) carry other bodies.
+ */
+const APPROVAL_MODE_SESSION_NOT_FOUND = 'session not found'
 
 function wireObject(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -49,6 +63,36 @@ function wireString(value: unknown, label: string): string {
 function optionalWireString(value: unknown, label: string): string | undefined {
   if (value === undefined || value === null) return undefined
   return wireString(value, label)
+}
+
+/**
+ * Strip everything that would let a title read off the wire misrender or spoof,
+ * then trim (spec 15 §2.2/§5, A14). Removes the whole Unicode "Other" category
+ * `\p{C}` (control, format — bidi overrides, zero-width joiners/marks, BOM — and
+ * surrogate/private-use/unassigned) plus line/paragraph separators `\p{Zl}`/
+ * `\p{Zp}` (U+2028/U+2029). This aligns with the server-side writer (which
+ * strips `\p{C}` and collapses whitespace) and guarantees a single-line title in
+ * the sidebar and the destructive rename dialog. A session title is authored on
+ * one device and read on another; a stale host or a malicious device could ship
+ * a bidi-override that spoofs the dialog, so the reader never trusts the value —
+ * this is defense in depth on read (ZWJ is stripped too: anti-spoofing wins over
+ * emoji fidelity for a value that gates a destructive dialog). Returns
+ * `undefined` when nothing legible remains, so the caller falls back to the
+ * local cache or a placeholder instead of rendering a blank title.
+ */
+// Mirror the server-side cap so a stale or hostile host cannot ship an oversized
+// title past the reader's trust boundary. The server rejects >120 code points with
+// a 400, so a legitimately stored title is always within this; on read we truncate
+// (a parser must not drop the whole session over a too-long title) rather than reject.
+const MAX_WIRE_TITLE_CODEPOINTS = 120
+
+function sanitizeWireTitle(value: string): string | undefined {
+  const cleaned = value.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '').trim()
+  if (cleaned.length === 0) return undefined
+  const points = Array.from(cleaned)
+  return points.length > MAX_WIRE_TITLE_CODEPOINTS
+    ? points.slice(0, MAX_WIRE_TITLE_CODEPOINTS).join('')
+    : cleaned
 }
 
 function wireSafeInteger(
@@ -70,6 +114,75 @@ function optionalWireBoolean(value: unknown, label: string): boolean | undefined
   return value
 }
 
+function parseApprovalMode(value: unknown): ApprovalMode | undefined {
+  if (value === 'manual' || value === 'auto' || value === 'allow_all') return value
+  return undefined
+}
+
+/** Absent is the plain approve; any other value is refused rather than sent as one. */
+function parseShellAction(value: unknown): ShellAction | undefined {
+  if (value === undefined) return undefined
+  if (value === 'once' || value === 'command' || value === 'shell') return value
+  throw new Error('Invalid shellAction')
+}
+
+/** A malformed descriptor is dropped. The card then uses today's buttons. */
+function parseShellCard(value: unknown): ShellCardDescriptor | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  if (
+    typeof record.channelCommandOffered !== 'boolean' ||
+    typeof record.desktopCommandOffered !== 'boolean'
+  ) {
+    return undefined
+  }
+  return {
+    channelCommandOffered: record.channelCommandOffered,
+    desktopCommandOffered: record.desktopCommandOffered,
+  }
+}
+
+function approvalSessionFields(entry: Record<string, unknown>): {
+  approvalMode?: ApprovalMode
+  modeCeiling?: ApprovalMode
+  channelCap?: ApprovalMode
+  effectiveApprovalMode?: ApprovalMode
+  shellClassifierAvailable?: boolean
+} {
+  const approvalMode = parseApprovalMode(entry.approvalMode)
+  const modeCeiling = parseApprovalMode(entry.modeCeiling)
+  const channelCap = parseApprovalMode(entry.channelCap)
+  const effectiveApprovalMode = parseApprovalMode(entry.effectiveApprovalMode)
+  const shellClassifierAvailable =
+    typeof entry.shellClassifierAvailable === 'boolean' ? entry.shellClassifierAvailable : undefined
+  return {
+    ...(approvalMode ? { approvalMode } : {}),
+    ...(modeCeiling ? { modeCeiling } : {}),
+    ...(channelCap ? { channelCap } : {}),
+    ...(effectiveApprovalMode ? { effectiveApprovalMode } : {}),
+    ...(shellClassifierAvailable !== undefined ? { shellClassifierAvailable } : {}),
+  }
+}
+
+function parseApprovalModeResult(value: unknown): ApprovalModeResult | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const fields = approvalSessionFields(value as Record<string, unknown>)
+  if (
+    !fields.approvalMode ||
+    !fields.modeCeiling ||
+    !fields.channelCap ||
+    !fields.effectiveApprovalMode
+  ) {
+    return undefined
+  }
+  return {
+    approvalMode: fields.approvalMode,
+    modeCeiling: fields.modeCeiling,
+    channelCap: fields.channelCap,
+    effectiveApprovalMode: fields.effectiveApprovalMode,
+  }
+}
+
 function parseSessionState(value: unknown, label: string): SessionLifecycleState | undefined {
   if (value === undefined || value === null) return undefined
   if (value === 'idle' || value === 'processing' || value === 'awaiting_approval') return value
@@ -80,10 +193,37 @@ function parseSessionState(value: unknown, label: string): SessionLifecycleState
 function parsePendingApproval(value: unknown, label: string): PendingApprovalLite | undefined {
   if (value === undefined || value === null) return undefined
   const record = wireObject(value, label)
+  // U5 (mcp-oauth reactive consent): `reason`/`mcpServerName` are additive. They
+  // ride the same REST wire as the generic approval descriptor and MUST be
+  // surfaced so the renderer can branch a `connect_required` suspension into an
+  // OAuth "Connect <server>" affordance instead of a generic tool approval. An
+  // absent `reason` (or any value other than `connect_required`) keeps the
+  // byte-identical generic-approval flow.
+  const reason = optionalWireString(record.reason, `${label}.reason`)
+  const mcpServerName = optionalWireString(record.mcpServerName, `${label}.mcpServerName`)
+  // Additive: only an explicit `false` hides "Always approve"; absent = allowed.
+  const alwaysApproveAllowed = optionalWireBoolean(
+    record.alwaysApproveAllowed,
+    `${label}.alwaysApproveAllowed`
+  )
+  const shellCard = parseShellCard(record.shellCard)
+  const inputPreview = parseInputPreview(record.inputPreview)
   return {
     requestId: wireString(record.requestId, `${label}.requestId`),
     displayName: wireString(record.displayName, `${label}.displayName`),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(mcpServerName !== undefined ? { mcpServerName } : {}),
+    ...(alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
+    ...(shellCard ? { shellCard } : {}),
+    ...(inputPreview ? { inputPreview } : {}),
   }
+}
+
+function parseInputPreview(value: unknown): { text: string; truncated: boolean } | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.text !== 'string' || typeof record.truncated !== 'boolean') return undefined
+  return { text: record.text, truncated: record.truncated }
 }
 
 function parseTokens(value: unknown, label: string): SessionTokensLite | undefined {
@@ -124,7 +264,15 @@ function parseToolSteps(value: unknown, label: string): MessageToolStep[] {
   })
 }
 
-function parseSessionsListResult(value: unknown): SessionsListResult {
+/**
+ * Longest sessions cursor the `rpc:listSessions` IPC handler accepts
+ * (`sanitizeSessionsListQuery` in `ipc.ts`; mcp-host enforces the same bound).
+ */
+const SESSIONS_CURSOR_MAX_LENGTH = 2048
+
+// Exported for tests: renderer/parser tests derive their fixtures from the real
+// producer (pr-discipline T1) instead of hand-mocking the parsed shape.
+export function parseSessionsListResult(value: unknown): SessionsListResult {
   const record = wireObject(value, 'sessions response')
   if (!Array.isArray(record.items)) throw new Error('Invalid sessions response.items')
   let firstItemError: unknown
@@ -151,6 +299,16 @@ function parseSessionsListResult(value: unknown): SessionsListResult {
                 )!,
               }
             : {}),
+          ...(() => {
+            // A malformed optional title must not drop a real conversation: a
+            // present-but-non-string value falls to "no title" (the session
+            // survives, untitled), consistent with how null/absent/empty-after-
+            // sanitize are handled here. Only mandatory fields (agent, chatId,
+            // lastActivityAt) throw and drop the item.
+            const title =
+              typeof entry.title === 'string' ? sanitizeWireTitle(entry.title) : undefined
+            return title !== undefined ? { title } : {}
+          })(),
           lastActivityAt: wireString(
             entry.lastActivityAt,
             `sessions response.items[${index}].lastActivityAt`
@@ -175,6 +333,7 @@ function parseSessionsListResult(value: unknown): SessionsListResult {
           ...(entry.tokens != null
             ? { tokens: parseTokens(entry.tokens, `sessions response.items[${index}].tokens`) }
             : {}),
+          ...approvalSessionFields(entry),
         },
       ]
     } catch (error) {
@@ -194,12 +353,24 @@ function parseSessionsListResult(value: unknown): SessionsListResult {
     }
   })
   if (record.items.length > 0 && items.length === 0 && firstItemError) throw firstItemError
+  const nextCursor =
+    record.nextCursor != null
+      ? wireString(record.nextCursor, 'sessions response.nextCursor')
+      : undefined
+  // R3-L10: the `rpc:listSessions` IPC handler refuses a longer cursor before
+  // any request, so handing one to the renderer would only produce a status-less
+  // error on "Load more". End the page chain here instead. The cursor is opaque
+  // upstream state: log its length only, never its value.
+  const cursorTooLong = nextCursor !== undefined && nextCursor.length > SESSIONS_CURSOR_MAX_LENGTH
+  if (cursorTooLong) {
+    console.warn(
+      `[RpcProxyClient] Dropped a sessions nextCursor of ${nextCursor.length} characters (limit ${SESSIONS_CURSOR_MAX_LENGTH})`
+    )
+  }
   return {
     items,
     ...(droppedItemCount > 0 ? { droppedItemCount } : {}),
-    ...(record.nextCursor != null
-      ? { nextCursor: wireString(record.nextCursor, 'sessions response.nextCursor') }
-      : {}),
+    ...(nextCursor !== undefined && !cursorTooLong ? { nextCursor } : {}),
   }
 }
 
@@ -282,6 +453,7 @@ function parseSessionMessagesResult(
     ...(record.tokens != null
       ? { tokens: parseTokens(record.tokens, 'session messages response.tokens') }
       : {}),
+    ...approvalSessionFields(record),
     turns: record.turns.map((turn, index) => {
       const entry = wireObject(turn, `session messages response.turns[${index}]`)
       return {
@@ -341,11 +513,12 @@ async function parseApprovalDecisionResponse(response: Response): Promise<Approv
   const text = await response.text()
   if (!text) return { success: true }
   try {
-    const parsed = JSON.parse(text) as { success?: unknown; error?: unknown }
+    const parsed = JSON.parse(text) as { success?: unknown; error?: unknown; code?: unknown }
     if (parsed && parsed.success === false) {
       return {
         success: false,
         error: typeof parsed.error === 'string' ? parsed.error : undefined,
+        ...(typeof parsed.code === 'string' ? { code: parsed.code } : {}),
       }
     }
     return { success: true }
@@ -355,8 +528,16 @@ async function parseApprovalDecisionResponse(response: Response): Promise<Approv
   }
 }
 
-function url(path: string): string {
-  return `${config.rpcProxyBaseUrl.replace(/\/+$/, '')}${path}`
+// A sandbox-ui open/close runs on a single lifecycle queue, so a hung mint
+// blocks every queued close behind it; and the refresh re-mints only 30 s
+// before the cookie expires. The app-wide default (60 s) would be too loose
+// for both.
+// The embed's OAuth authorize-url call shares it: a hung one would leave the
+// embed's click without any answer for a minute.
+export const SANDBOX_UI_MINT_TIMEOUT_MS = 15_000
+
+function rpcProxyUrl(baseUrl: string, path: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}${path}`
 }
 
 /**
@@ -366,14 +547,22 @@ function url(path: string): string {
  *   409       → app is updating; try again
  *   500 / 502 → generic open failure
  */
-export class SandboxUiSessionError extends Error {
-  readonly status: number
-  readonly body: string
+export class SandboxUiSessionError extends ApiError {
+  // An ApiError so `AppService.shouldRefreshRpcToken` sees a 401 or a
+  // missing-scope 403 and re-mints with a fresh RPC token. Such a 401 comes
+  // from the short-lived RPC token, never from the user's session: it must
+  // not be read as a reason to sign the user out.
   constructor(status: number, body: string) {
-    super(`sandbox-ui session mint failed (${status}): ${body || '<empty body>'}`)
-    this.status = status
-    this.body = body
+    super(
+      `sandbox-ui session mint failed (${status}): ${boundedErrorExcerpt(body) || '<empty body>'}`,
+      status,
+      body
+    )
     this.name = 'SandboxUiSessionError'
+  }
+
+  get body(): string {
+    return this.bodyText
   }
 }
 
@@ -401,30 +590,122 @@ function errorCodeFromBody(body: string): string | null {
   }
 }
 
+/**
+ * The single producer of Host-access denial errors for the raw-`fetch` methods:
+ * the message strings and the `code` rule live in `upstreamErrors.ts` and are
+ * shared with `httpClient.requestJson`.
+ */
+function hostAccessDenialError(status: number, body: string): ApiError | null {
+  const message = hostAccessDenialMessage(status, body)
+  return message ? new ApiError(message, status, body) : null
+}
+
+/** The `error` the rpc-proxy wake handler writes on its own 429. */
+const WAKE_RATE_LIMITED_ERROR = 'Host wake rate limited'
+
+export type WakeRouteAnswer =
+  | { status: 'active' | 'wake-requested' | 'not-stateless' }
+  | { status: 'rate-limited'; retryAfterMs: number }
+
+function wakeStatusFromBody(body: string): 'active' | 'wake-requested' | 'not-stateless' | null {
+  try {
+    const status = (JSON.parse(body) as { status?: unknown })?.status
+    return status === 'active' || status === 'wake-requested' || status === 'not-stateless'
+      ? status
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** `Retry-After` in delta-seconds, else the body's `retryAfterSeconds`, else 0. */
+function wakeRetryAfterMs(header: string | null, body: string): number {
+  const trimmed = String(header || '').trim()
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000
+  try {
+    const seconds = (JSON.parse(body) as { retryAfterSeconds?: unknown })?.retryAfterSeconds
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds * 1000)
+    }
+  } catch {
+    // Not JSON: no hint.
+  }
+  return 0
+}
+
 export class RpcProxyClient {
+  constructor(private readonly getRpcProxyBaseUrl: () => string = () => config.rpcProxyBaseUrl) {}
+
+  private url(path: string): string {
+    return rpcProxyUrl(this.getRpcProxyBaseUrl(), path)
+  }
+
   async health(): Promise<{ status: string }> {
-    return requestJson<{ status: string }>('GET', url('/health'))
+    return requestJson<{ status: string }>('GET', this.url('/health'))
   }
 
   async listServers(rpcAccessToken: string): Promise<RpcAllowedServersResult> {
-    return requestJson<RpcAllowedServersResult>('GET', url('/api/v1/rpc/servers'), {
+    return requestJson<RpcAllowedServersResult>('GET', this.url('/api/v1/rpc/servers'), {
       token: rpcAccessToken,
     })
+  }
+
+  /**
+   * Proactive connectors read-model (spec 11 U2/U1) — the per-agent classified
+   * fleet (`authorized`/`requires_setup`/`no_oauth`). Reuses the `mcp:servers:list`
+   * scope (catalog read), like {@link listServers}; rpc-proxy derives the
+   * `userId` from `auth.sub` and enumerates the agents server-side, so the token
+   * only needs a valid host binding for the scope gate. Throws `ApiError` so
+   * `AppService.shouldRefreshRpcToken` can drive the retry-after-refresh.
+   */
+  async getConnectors(rpcAccessToken: string): Promise<RpcConnectorsResult> {
+    return requestJson<RpcConnectorsResult>('GET', this.url('/api/v1/rpc/connectors'), {
+      token: rpcAccessToken,
+    })
+  }
+
+  /**
+   * Disconnect (revoke) an mcp-server's OAuth grant (spec 11 U4). Mirrors the
+   * authorize-URL mint route but as a `DELETE`; the `userId` is derived by
+   * rpc-proxy from `auth.sub` and is NEVER sent in the body (invariant 3).
+   * `contextId` is required for a `grantScope: 'context'` server — it selects
+   * which Context's shared grant is revoked, and control-api answers 400
+   * `context_required` without it and 403 `context_membership_denied` unless the
+   * user reaches that Context. It is ignored for a per-user server. Idempotent: a
+   * missing grant answers 204. Throws `ApiError` (401/403-missing-scope → refresh
+   * retry).
+   */
+  async deleteMcpOauthGrant(
+    rpcAccessToken: string,
+    mcpServerName: string,
+    contextId?: string
+  ): Promise<void> {
+    await requestJson<unknown>(
+      'DELETE',
+      this.url(`/api/v1/mcp-oauth/${encodeURIComponent(mcpServerName)}/grant`),
+      {
+        token: rpcAccessToken,
+        // Body is optional; only send `contextId` when present. `userId` is NEVER
+        // sent — rpc-proxy derives it from the JWT sub.
+        body: contextId ? { contextId } : {},
+      }
+    )
   }
 
   async invokeHostMessage(
     rpcAccessToken: string,
     hostRef: string,
     payload: HostMessageRequest,
-    options?: { async?: boolean }
+    options: { async?: boolean; idempotencyKey: string }
   ): Promise<HostMessageResponse> {
-    const query = options?.async ? '?async=true' : ''
+    const query = options.async ? '?async=true' : ''
     return requestJson<HostMessageResponse>(
       'POST',
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/messages${query}`),
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/messages${query}`),
       {
         token: rpcAccessToken,
         body: payload,
+        headers: { 'Idempotency-Key': options.idempotencyKey },
       }
     )
   }
@@ -436,57 +717,87 @@ export class RpcProxyClient {
   ): Promise<HostMessageResponse> {
     return requestJson<HostMessageResponse>(
       'GET',
-      url(
+      this.url(
         `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/tasks/${encodeURIComponent(taskId)}/result`
       ),
       { token: rpcAccessToken }
     )
   }
 
-  async getHostStatus(rpcAccessToken: string, hostRef: string): Promise<HostRuntimeStatus> {
+  async getHostStatus(
+    rpcAccessToken: string,
+    hostRef: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {}
+  ): Promise<HostRuntimeStatus> {
     return requestJson<HostRuntimeStatus>(
       'GET',
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/status`),
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/status`),
       {
         token: rpcAccessToken,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
       }
     )
   }
 
   /**
-   * Pre-warms a stateless host: asks rpc-proxy to scale the suspended pod
-   * back up so it is Ready before the user's first message. Every response on
-   * the wake contract is terminal — no polling, no retry:
-   *   200 {status:'active'}          host already running
+   * Asks rpc-proxy to wake a (possibly suspended) stateless host. The wake
+   * route answers without holding the request:
+   *   200 {status:'active'}          the host CR is active (not proof the pod answers)
    *   202 {status:'wake-requested'}  scale-up triggered
    *   409 {status:'not-stateless'}   always-on host; nothing to wake
-   * Anything else (401/403/404/5xx) is an error for the caller to log.
+   *   429 {error:'Host wake rate limited'}  the per-host wake bucket is spent
+   * A 429 with any other body comes from a layer in front of the wake handler
+   * (action-authority admission) and says nothing about the host, so it is
+   * thrown like any other failure. 401/403 carry the host-access projection
+   * shared with `requestJson`.
    */
-  async prewarmHost(rpcAccessToken: string, hostRef: string): Promise<{ status: string }> {
-    const response = await fetch(url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/wake`), {
-      method: 'POST',
-      headers: { authorization: `Bearer ${rpcAccessToken}` },
-    })
+  async wakeHost(
+    rpcAccessToken: string,
+    hostRef: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<WakeRouteAnswer> {
+    const response = await fetch(
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/wake`),
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${rpcAccessToken}` },
+        signal: options.signal,
+      }
+    )
     if (response.status === 200 || response.status === 202 || response.status === 409) {
-      const payload = (await response.json()) as { status?: string }
-      const status = payload?.status
-      if (status !== 'active' && status !== 'wake-requested' && status !== 'not-stateless') {
+      const body = await response.text()
+      const status = wakeStatusFromBody(body)
+      if (!status) {
         throw new ApiError(
-          `Prewarm returned a contract-violating body (${response.status}): status=${String(status)}`,
+          `Wake returned a contract-violating body (${response.status}): ${boundedErrorExcerpt(body)}`,
           response.status,
-          JSON.stringify(payload)
+          body
         )
       }
       return { status }
     }
     const body = await readErrorBody(response)
-    throw new ApiError(`Prewarm failed (${response.status}): ${body}`, response.status, body)
+    if (response.status === 429 && errorCodeFromBody(body) === WAKE_RATE_LIMITED_ERROR) {
+      return {
+        status: 'rate-limited',
+        retryAfterMs: wakeRetryAfterMs(response.headers.get('retry-after'), body),
+      }
+    }
+    const hostAccessDenial = hostAccessDenialError(response.status, body)
+    if (hostAccessDenial) throw hostAccessDenial
+    throw new ApiError(
+      `Wake failed (${response.status}): ${boundedErrorExcerpt(body)}`,
+      response.status,
+      body,
+      response.headers.get('retry-after')
+    )
   }
 
   async getHostHealth(rpcAccessToken: string, hostRef: string): Promise<HostRuntimeHealth> {
     return requestJson<HostRuntimeHealth>(
       'GET',
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/health`),
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/health`),
       {
         token: rpcAccessToken,
       }
@@ -504,7 +815,9 @@ export class RpcProxyClient {
     const query = params.toString()
     return requestJson<HostActivitySnapshot>(
       'GET',
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/activity${query ? `?${query}` : ''}`),
+      this.url(
+        `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/activity${query ? `?${query}` : ''}`
+      ),
       { token: rpcAccessToken }
     )
   }
@@ -517,7 +830,7 @@ export class RpcProxyClient {
    * mint — this list is purely the picker payload.
    */
   async listSandboxUiApps(rpcAccessToken: string): Promise<{ apps: SandboxUiApp[] }> {
-    return requestJson<{ apps: SandboxUiApp[] }>('GET', url('/api/v1/sandbox-ui/apps'), {
+    return requestJson<{ apps: SandboxUiApp[] }>('GET', this.url('/api/v1/sandbox-ui/apps'), {
       token: rpcAccessToken,
     })
   }
@@ -540,12 +853,13 @@ export class RpcProxyClient {
     recipeName: string
   ): Promise<{ setCookie: string }> {
     const response = await fetch(
-      url(
+      this.url(
         `/api/v1/sandbox-ui/${encodeURIComponent(recipeNs)}/${encodeURIComponent(recipeName)}/session`
       ),
       {
         method: 'POST',
         headers: { authorization: `Bearer ${rpcAccessToken}` },
+        signal: withTimeout(undefined, SANDBOX_UI_MINT_TIMEOUT_MS),
       }
     )
     if (response.status !== 204) {
@@ -576,7 +890,7 @@ export class RpcProxyClient {
     background = false
   ): Promise<{ authorizeUrl: string }> {
     const response = await fetch(
-      url(
+      this.url(
         `/api/v1/sandbox-ui/${encodeURIComponent(recipeNs)}/${encodeURIComponent(recipeName)}/oauth/authorize-url`
       ),
       {
@@ -586,17 +900,71 @@ export class RpcProxyClient {
           'content-type': 'application/json',
         },
         body: JSON.stringify({ oauthClientId, background }),
+        signal: withTimeout(undefined, SANDBOX_UI_MINT_TIMEOUT_MS),
       }
     )
     if (!response.ok) {
       const body = await response.text()
-      throw new Error(
-        `sandbox-ui authorize-url request failed (${response.status}): ${body || '<empty>'}`
+      // An ApiError so `AppService.shouldRefreshRpcToken` can retry a 401 or a
+      // missing-scope 403 with a fresh RPC token.
+      throw new ApiError(
+        `sandbox-ui authorize-url request failed (${response.status}): ${boundedErrorExcerpt(body) || '<empty>'}`,
+        response.status,
+        body
       )
     }
     const json = (await response.json()) as { authorizeUrl?: unknown }
     if (typeof json?.authorizeUrl !== 'string' || !json.authorizeUrl) {
       throw new Error('sandbox-ui authorize-url response missing authorizeUrl')
+    }
+    return { authorizeUrl: json.authorizeUrl }
+  }
+
+  /**
+   * U5 (mcp-oauth reactive consent) — fetch the provider authorize URL for a
+   * "Connect <server>" flow, initiated when a tool-call against an OAuth
+   * mcp-server suspended with `connect_required`. Mirrors
+   * `requestSandboxUiOauthAuthorizeUrl` but keyed by `mcpServerName` (never a
+   * recipe): rpc-proxy derives the `userId` from `auth.sub` and forwards to
+   * control-api's internal mint. The returned URL is opened via
+   * `shell.openExternal`.
+   *
+   * Throws `ApiError` (not a bare Error) so `AppService.shouldRefreshRpcToken`
+   * can see a 401/403-missing-scope status and drive the retry-after-refresh,
+   * exactly like `approveToolCall`. A legitimate 403 (`context_membership_denied`),
+   * 404 (`server_not_found`), 400 (`not_oauth_server`, …) or 502/503 propagates
+   * verbatim in the message for the renderer to surface.
+   */
+  async requestMcpOauthAuthorizeUrl(
+    rpcAccessToken: string,
+    mcpServerName: string,
+    contextId?: string
+  ): Promise<{ authorizeUrl: string }> {
+    const response = await fetch(
+      this.url(`/api/v1/mcp-oauth/${encodeURIComponent(mcpServerName)}/authorize-url`),
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${rpcAccessToken}`,
+          'content-type': 'application/json',
+        },
+        // Body is optional; only send `contextId` when present. The `userId` is
+        // NEVER sent — rpc-proxy derives it from the JWT sub (invariant 3).
+        body: JSON.stringify(contextId ? { contextId } : {}),
+        signal: withTimeout(),
+      }
+    )
+    if (!response.ok) {
+      const body = await response.text()
+      throw new ApiError(
+        `mcp-oauth authorize-url request failed (${response.status}): ${boundedErrorExcerpt(body) || '<empty>'}`,
+        response.status,
+        body
+      )
+    }
+    const json = (await response.json()) as { authorizeUrl?: unknown }
+    if (typeof json?.authorizeUrl !== 'string' || !json.authorizeUrl) {
+      throw new Error('mcp-oauth authorize-url response missing authorizeUrl')
     }
     return { authorizeUrl: json.authorizeUrl }
   }
@@ -612,7 +980,7 @@ export class RpcProxyClient {
     // falsely time out during a long, semantically-silent tool run.
     onKeepalive?: () => void
   ): Promise<void> {
-    const response = await fetch(url(path), {
+    const response = await fetch(this.url(path), {
       method: 'GET',
       headers: {
         accept: 'text/event-stream',
@@ -622,7 +990,12 @@ export class RpcProxyClient {
     })
     if (!response.ok) {
       const body = await response.text()
-      throw new Error(`Host stream failed (${response.status}): ${body || response.statusText}`)
+      throw new ApiError(
+        `Host stream failed (${response.status}): ${boundedErrorExcerpt(body) || response.statusText}`,
+        response.status,
+        body,
+        response.headers.get('retry-after')
+      )
     }
     if (!response.body) {
       throw new Error('Host stream missing response body')
@@ -726,17 +1099,25 @@ export class RpcProxyClient {
     rpcToken: string,
     hostRef: string,
     taskId: string,
-    toolCallId: string
+    toolCallId: string,
+    alwaysApprove = false,
+    shellAction?: ShellAction
   ): Promise<ApprovalDecisionResult> {
+    const action = parseShellAction(shellAction)
     const response = await fetch(
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/approvals/approve`),
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/approvals/approve`),
       {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${rpcToken}`,
         },
-        body: JSON.stringify({ taskId, toolCallId }),
+        body: JSON.stringify({
+          taskId,
+          toolCallId,
+          ...(alwaysApprove ? { alwaysApprove: true } : {}),
+          ...(action ? { shellAction: action } : {}),
+        }),
         signal: withTimeout(),
       }
     )
@@ -744,7 +1125,11 @@ export class RpcProxyClient {
       const body = await response.text()
       // ApiError (not a bare Error) so `AppService.shouldRefreshRpcToken` can see
       // the 401/403 status and drive the retry-after-refresh (§4.5-7).
-      throw new ApiError(`Approve failed (${response.status}): ${body}`, response.status, body)
+      throw new ApiError(
+        `Approve failed (${response.status}): ${boundedErrorExcerpt(body)}`,
+        response.status,
+        body
+      )
     }
     return parseApprovalDecisionResponse(response)
   }
@@ -757,7 +1142,7 @@ export class RpcProxyClient {
     reason: string
   ): Promise<ApprovalDecisionResult> {
     const response = await fetch(
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/approvals/deny`),
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/approvals/deny`),
       {
         method: 'POST',
         headers: {
@@ -770,14 +1155,18 @@ export class RpcProxyClient {
     )
     if (!response.ok) {
       const body = await response.text()
-      throw new ApiError(`Deny failed (${response.status}): ${body}`, response.status, body)
+      throw new ApiError(
+        `Deny failed (${response.status}): ${boundedErrorExcerpt(body)}`,
+        response.status,
+        body
+      )
     }
     return parseApprovalDecisionResponse(response)
   }
 
   async cancelTask(rpcToken: string, hostRef: string, taskId: string): Promise<void> {
     const response = await fetch(
-      url(
+      this.url(
         `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/tasks/${encodeURIComponent(taskId)}/cancel`
       ),
       {
@@ -791,7 +1180,11 @@ export class RpcProxyClient {
     )
     if (!response.ok) {
       const body = await response.text()
-      throw new ApiError(`cancelTask failed (${response.status}): ${body}`, response.status, body)
+      throw new ApiError(
+        `cancelTask failed (${response.status}): ${boundedErrorExcerpt(body)}`,
+        response.status,
+        body
+      )
     }
   }
 
@@ -802,7 +1195,7 @@ export class RpcProxyClient {
     artifacts: Array<{ name: string; format: string; sizeBytes: number; createdAt: string }>
   }> {
     const response = await fetch(
-      url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/artifacts`),
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/artifacts`),
       {
         headers: { authorization: `Bearer ${rpcToken}` },
         signal: withTimeout(),
@@ -811,7 +1204,7 @@ export class RpcProxyClient {
     if (!response.ok) {
       const body = await response.text()
       throw new ApiError(
-        `List artifacts failed (${response.status}): ${body}`,
+        `List artifacts failed (${response.status}): ${boundedErrorExcerpt(body)}`,
         response.status,
         body
       )
@@ -823,7 +1216,7 @@ export class RpcProxyClient {
 
   async downloadArtifact(rpcToken: string, hostRef: string, filename: string): Promise<Buffer> {
     const response = await fetch(
-      url(
+      this.url(
         `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/artifacts/${encodeURIComponent(filename)}/download`
       ),
       {
@@ -832,7 +1225,7 @@ export class RpcProxyClient {
     )
     if (!response.ok) {
       const body = await response.text()
-      throw new Error(`Download artifact failed (${response.status}): ${body}`)
+      throw new Error(`Download artifact failed (${response.status}): ${boundedErrorExcerpt(body)}`)
     }
     return Buffer.from(await response.arrayBuffer())
   }
@@ -843,7 +1236,9 @@ export class RpcProxyClient {
     query: SessionsListQuery = {}
   ): Promise<SessionsListResult> {
     assertSafeRouteSegment('hostRef', hostRef)
-    const requestUrl = new URL(url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/sessions`))
+    const requestUrl = new URL(
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/sessions`)
+    )
     if (query.agent) requestUrl.searchParams.set('agent', query.agent)
     if (query.limit !== undefined) requestUrl.searchParams.set('limit', String(query.limit))
     if (query.cursor) requestUrl.searchParams.set('cursor', query.cursor)
@@ -853,8 +1248,10 @@ export class RpcProxyClient {
     })
     if (!response.ok) {
       const body = await response.text()
+      const hostAccessDenial = hostAccessDenialError(response.status, body)
+      if (hostAccessDenial) throw hostAccessDenial
       throw new ApiError(
-        `List sessions failed (${response.status}): ${body}`,
+        `List sessions failed (${response.status}): ${boundedErrorExcerpt(body)}`,
         response.status,
         body
       )
@@ -873,7 +1270,7 @@ export class RpcProxyClient {
     assertSafeRouteSegment('agent', agent, { maxLength: 200, allowColon: false })
     assertSafeRouteSegment('chatId', chatId)
     const requestUrl = new URL(
-      url(
+      this.url(
         `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(chatId)}/messages`
       )
     )
@@ -889,14 +1286,16 @@ export class RpcProxyClient {
       signal: withTimeout(),
     })
     if (response.status === 404) {
-      // Keep the '404' token in the message: the renderer's `isHttp404` matches on
-      // it to evict a stale local chat.
+      // Preserve the status for the renderer. A transcript 404 is ambiguous
+      // during Host wake and never confirms that local data may be deleted.
       throw new ApiError(`Session not found (404)`, 404, '')
     }
     if (!response.ok) {
       const body = await response.text()
+      const hostAccessDenial = hostAccessDenialError(response.status, body)
+      if (hostAccessDenial) throw hostAccessDenial
       throw new ApiError(
-        `Load session messages failed (${response.status}): ${body}`,
+        `Load session messages failed (${response.status}): ${boundedErrorExcerpt(body)}`,
         response.status,
         body
       )
@@ -926,7 +1325,7 @@ export class RpcProxyClient {
     assertSafeRouteSegment('agent', agent, { maxLength: 200, allowColon: false })
     assertSafeRouteSegment('chatId', chatId)
     const response = await fetch(
-      url(
+      this.url(
         `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(chatId)}/context-breakdown`
       ),
       { headers: { authorization: `Bearer ${rpcToken}` }, signal: withTimeout() }
@@ -939,7 +1338,7 @@ export class RpcProxyClient {
     if (!response.ok) {
       const body = await response.text()
       throw new ApiError(
-        `Get context breakdown failed (${response.status}): ${body}`,
+        `Get context breakdown failed (${response.status}): ${boundedErrorExcerpt(body)}`,
         response.status,
         body
       )
@@ -970,7 +1369,7 @@ export class RpcProxyClient {
     const modelsPath = trimmedChatId
       ? `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/models?chatId=${encodeURIComponent(trimmedChatId)}`
       : `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/models`
-    const response = await fetch(url(modelsPath), {
+    const response = await fetch(this.url(modelsPath), {
       headers: { authorization: `Bearer ${rpcToken}` },
       signal: withTimeout(),
     })
@@ -982,7 +1381,7 @@ export class RpcProxyClient {
     if (!response.ok) {
       const body = await readErrorBody(response)
       throw new ApiError(
-        `Get host models failed (${response.status}): ${body}`,
+        `Get host models failed (${response.status}): ${boundedErrorExcerpt(body)}`,
         response.status,
         body
       )
@@ -1001,17 +1400,26 @@ export class RpcProxyClient {
     rpcToken: string,
     hostRef: string,
     chatId: string,
-    model: string
+    model: string,
+    expectedRevision?: number
   ): Promise<SetHostModelResult> {
-    const response = await fetch(url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/model`), {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${rpcToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ chatId, model }),
-      signal: withTimeout(),
-    })
+    const response = await fetch(
+      this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/model`),
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${rpcToken}`,
+          'content-type': 'application/json',
+        },
+        // `expectedRevision` is omitted unless the host projected a revision
+        // (issue #654 CAS), so an older host keeps receiving the exact body it
+        // accepts today.
+        body: JSON.stringify(
+          expectedRevision === undefined ? { chatId, model } : { chatId, model, expectedRevision }
+        ),
+        signal: withTimeout(),
+      }
+    )
     if (!response.ok) {
       const body = await readErrorBody(response)
       // Disambiguate the two failure sources by the body's `error` code — NOT
@@ -1025,13 +1433,124 @@ export class RpcProxyClient {
       if (errorCodeFromBody(body) === MODEL_NOT_ALLOWED) {
         throw new ApiError(`Set host model rejected (${MODEL_NOT_ALLOWED})`, response.status, body)
       }
+      // CAS precondition failed: another writer moved the session selection.
+      // Terminal (never a wake/piggyback case) and surfaced by token so the
+      // renderer can refetch instead of trusting the rejected optimistic state.
+      if (errorCodeFromBody(body) === MODEL_SELECTION_CONFLICT) {
+        throw new ApiError(
+          `Set host model conflicted (${MODEL_SELECTION_CONFLICT})`,
+          response.status,
+          body
+        )
+      }
       throw new ApiError(
-        `Set host model failed (${response.status}): ${body}`,
+        `Set host model failed (${response.status}): ${boundedErrorExcerpt(body)}`,
         response.status,
         body
       )
     }
     return response.json() as Promise<SetHostModelResult>
+  }
+
+  /**
+   * Spec 15 Fase B — renames a session (explicit user rename) via
+   * `PATCH …/hosts/:hostRef/sessions/:agent/:chatId/name`. Keyed by
+   * `(agent, chatId)` like {@link loadSessionMessages}; the server derives the
+   * owning `userSub` from the verified token and validates/sanitizes the title.
+   *
+   * The status is preserved in the thrown {@link ApiError} message (the caller's
+   * pending-rename queue keys off it: 404 = not materialized server-side yet →
+   * keep pending; 400/403 = real rejection → rollback; 5xx/network → offline
+   * retry). The raw title is NEVER put in the error message (user content, §5).
+   */
+  async renameSession(
+    rpcToken: string,
+    hostRef: string,
+    agent: string,
+    chatId: string,
+    title: string
+  ): Promise<{ title: string }> {
+    assertSafeRouteSegment('hostRef', hostRef)
+    assertSafeRouteSegment('agent', agent, { maxLength: 200, allowColon: false })
+    assertSafeRouteSegment('chatId', chatId)
+    const response = await fetch(
+      this.url(
+        `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(chatId)}/name`
+      ),
+      {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${rpcToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ title }),
+        signal: withTimeout(),
+      }
+    )
+    if (!response.ok) {
+      // Body may echo the invalid title; read it for the ApiError payload but
+      // keep the raw title out of the human-facing message.
+      const body = await readErrorBody(response)
+      const hostAccessDenial = hostAccessDenialError(response.status, body)
+      if (hostAccessDenial) throw hostAccessDenial
+      throw new ApiError(`Rename session failed (${response.status})`, response.status, body)
+    }
+    const parsed = (await response.json().catch(() => ({}))) as { title?: unknown }
+    // Re-sanitize the server's echoed title on read (defense in depth, A14 rule).
+    const sanitized = typeof parsed.title === 'string' ? sanitizeWireTitle(parsed.title) : undefined
+    // Fall back to the requested title if the server echo is missing/illegible,
+    // but sanitize that too so the same read-side normalization applies on every path.
+    return { title: sanitized ?? sanitizeWireTitle(title) ?? title }
+  }
+
+  /**
+   * Sets the session approval mode. The route wakes, like approve, so the
+   * caller mints `host:approval:write` and `host:wake:write`. A 400, 401 or 404
+   * is a definite rejection: the message keeps the status so the renderer can
+   * leave the painted label alone. Any other failure is not proof of the
+   * stored mode.
+   *
+   * The message says `(404)` only for mcp-host's "session not found" answer,
+   * which the renderer reads as "no row yet" for a chat it has not seen on the
+   * Host. A 404 with any other body (an rpc-proxy without this route, a Host
+   * that is gone) carries a different token, so the renderer shows the write
+   * as failed instead of holding the pick.
+   */
+  async setApprovalMode(
+    rpcToken: string,
+    hostRef: string,
+    agent: string,
+    chatId: string,
+    mode: ApprovalMode
+  ): Promise<ApprovalModeResult> {
+    if (mode !== 'manual' && mode !== 'auto' && mode !== 'allow_all') {
+      throw new Error('mode must be manual, auto, or allow_all')
+    }
+    assertSafeRouteSegment('hostRef', hostRef)
+    assertSafeRouteSegment('agent', agent, { maxLength: 200, allowColon: false })
+    assertSafeRouteSegment('chatId', chatId)
+    const response = await fetch(
+      this.url(
+        `/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(chatId)}/approval-mode`
+      ),
+      {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${rpcToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ mode }),
+        signal: withTimeout(),
+      }
+    )
+    if (!response.ok) {
+      const body = await readErrorBody(response)
+      const hostAccessDenial = hostAccessDenialError(response.status, body)
+      if (hostAccessDenial) throw hostAccessDenial
+      const statusToken =
+        response.status === 404 && errorCodeFromBody(body) !== APPROVAL_MODE_SESSION_NOT_FOUND
+          ? '404, not a session answer'
+          : String(response.status)
+      throw new ApiError(`Set approval mode failed (${statusToken})`, response.status, body)
+    }
+    const parsed = await response.json().catch(() => undefined)
+    const result = parseApprovalModeResult(parsed)
+    if (!result) throw new Error('Set approval mode failed (invalid response)')
+    return result
   }
 
   async getDesktopStatus(
@@ -1040,7 +1559,7 @@ export class RpcProxyClient {
   ): Promise<{ hostRef: string; status: string; message?: string }> {
     return requestJson<{ hostRef: string; status: string; message?: string }>(
       'GET',
-      url(`/api/v1/desktop/${encodeURIComponent(hostRef)}`),
+      this.url(`/api/v1/desktop/${encodeURIComponent(hostRef)}`),
       {
         token: rpcAccessToken,
       }
@@ -1056,7 +1575,7 @@ export class RpcProxyClient {
     rpcAccessToken: string,
     hostRef: string
   ): Promise<{ ok: true; hostRef: string; setCookie: string[] }> {
-    const res = await fetch(url(`/api/v1/desktop/${encodeURIComponent(hostRef)}/session`), {
+    const res = await fetch(this.url(`/api/v1/desktop/${encodeURIComponent(hostRef)}/session`), {
       method: 'POST',
       headers: {
         authorization: `Bearer ${rpcAccessToken}`,
@@ -1067,7 +1586,7 @@ export class RpcProxyClient {
     if (!res.ok) {
       const text = await readErrorBody(res)
       throw new ApiError(
-        `Desktop session exchange failed: ${res.status} ${text || res.statusText}`,
+        `Desktop session exchange failed: ${res.status} ${boundedErrorExcerpt(text) || res.statusText}`,
         res.status,
         text
       )

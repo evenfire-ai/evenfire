@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
-import { mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AppService, legacyEncodedFile, migrateDesktopGfsUploadState } from '../appService.js'
 import { config, getActiveEnvKey } from '../config.js'
-import { DesktopUploadCapabilityError } from '../gfs/upload.js'
+import { DesktopUploadCapabilityError, normalizeUploadProductMaxBytes } from '../gfs/upload.js'
 
 vi.mock('../chatStoreBinding.js', () => ({
   bindChatStoreForUser: vi.fn(),
@@ -23,6 +23,7 @@ function gfsService() {
       createShare: ReturnType<typeof vi.fn>
       listShares: ReturnType<typeof vi.fn>
       revokeShare: ReturnType<typeof vi.fn>
+      moveResource: ReturnType<typeof vi.fn>
     }
     grantGfs: (
       resourceId: string,
@@ -34,6 +35,13 @@ function gfsService() {
     createGfsShare: (resourceId: string, subjectKeys: string[], drive?: string) => Promise<void>
     listGfsShares: (resourceId: string, drive?: string) => Promise<unknown[]>
     revokeGfsShare: (shareId: string) => Promise<void>
+    moveGfsResource: (
+      resourceId: string,
+      destinationId: string,
+      expectedSessionGeneration: number,
+      drive?: string,
+      ifMatch?: number
+    ) => Promise<{ resourceId: string; version: number }>
   }
   service.sessionToken = 'session-token'
   service.gfsClient = {
@@ -41,11 +49,25 @@ function gfsService() {
     createShare: vi.fn().mockResolvedValue(undefined),
     listShares: vi.fn().mockResolvedValue([]),
     revokeShare: vi.fn().mockResolvedValue(undefined),
+    moveResource: vi.fn().mockResolvedValue({ resourceId: RESOURCE_ID, version: 9 }),
   }
   return service
 }
 
 describe('AppService GFS delegation subject boundary', () => {
+  it('moves a resource into a destination folder through the user-plane GFS client', async () => {
+    const service = gfsService()
+    const destinationId = '33333333-3333-4333-8333-333333333333'
+
+    await service.moveGfsResource(RESOURCE_ID, destinationId, 0, 'main', 8)
+
+    expect(service.gfsClient.moveResource).toHaveBeenCalledTimes(1)
+    expect(service.gfsClient.moveResource).toHaveBeenCalledWith(
+      { resourceId: RESOURCE_ID, drive: 'main', destinationId, ifMatch: 8 },
+      'session-token'
+    )
+  })
+
   it('forwards share list and revoke through the in-memory session token only', async () => {
     const service = gfsService()
     const shareId = '22222222-2222-4222-8222-222222222222'
@@ -312,7 +334,9 @@ describe('AppService GFS upload security scope', () => {
       await writeFile(filePath, Buffer.from('legacy payload'))
       const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
       service.startDesktopGfsUpload.mockRejectedValue(
-        new DesktopUploadCapabilityError('resumable uploads are disabled')
+        new DesktopUploadCapabilityError('resumable uploads are disabled', {
+          allowLegacyFallback: true,
+        })
       )
       service.gfsClient = {
         createResource: vi.fn().mockResolvedValue({
@@ -354,6 +378,61 @@ describe('AppService GFS upload security scope', () => {
     }
   })
 
+  it('fails loudly without legacy fallback for malformed v2 capabilities', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'evenfire-gfs-malformed-capability-'))
+    try {
+      const filePath = join(root, 'payload.bin')
+      await writeFile(filePath, Buffer.from('payload'))
+      const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
+      let malformed: unknown
+      try {
+        normalizeUploadProductMaxBytes(0)
+      } catch (error) {
+        malformed = error
+      }
+      expect(malformed).toBeInstanceOf(DesktopUploadCapabilityError)
+      service.startDesktopGfsUpload.mockRejectedValue(malformed)
+      service.gfsClient = {
+        createResource: vi.fn(),
+        replaceFile: vi.fn(),
+      }
+
+      await expect(
+        service.startGfsFileUpload('parent-rid', 'payload.bin', filePath, 'main')
+      ).rejects.toBe(malformed)
+      expect(service.gfsClient.createResource).not.toHaveBeenCalled()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects above the legacy limit before invoking the fallback request', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'evenfire-gfs-legacy-limit-fallback-'))
+    try {
+      const filePath = join(root, 'oversized-legacy.bin')
+      await writeFile(filePath, Buffer.alloc(0))
+      await truncate(filePath, 16 * 1024 * 1024 + 1)
+      const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
+      service.startDesktopGfsUpload.mockRejectedValue(
+        new DesktopUploadCapabilityError('resumable uploads are disabled', {
+          allowLegacyFallback: true,
+        })
+      )
+      service.gfsClient = {
+        createResource: vi.fn(),
+        replaceFile: vi.fn(),
+      }
+
+      await expect(
+        service.startGfsFileUpload('parent-rid', 'oversized-legacy.bin', filePath, 'main')
+      ).rejects.toThrow('legacy GFS is limited to 16 MiB')
+      expect(service.gfsClient.createResource).not.toHaveBeenCalled()
+      expect(service.gfsClient.replaceFile).not.toHaveBeenCalled()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('never falls back to a second legacy resource for an explicit resume', async () => {
     const root = await mkdtemp(join(tmpdir(), 'evenfire-gfs-explicit-resume-no-fallback-'))
     try {
@@ -361,7 +440,9 @@ describe('AppService GFS upload security scope', () => {
       await writeFile(filePath, Buffer.from('resume payload'))
       const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
       service.startDesktopGfsUpload.mockRejectedValue(
-        new DesktopUploadCapabilityError('resumable uploads are disabled')
+        new DesktopUploadCapabilityError('resumable uploads are disabled', {
+          allowLegacyFallback: true,
+        })
       )
       service.gfsClient = {
         createResource: vi.fn(),
@@ -385,7 +466,9 @@ describe('AppService GFS upload security scope', () => {
       await writeFile(filePath, Buffer.from('replace payload'))
       const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
       service.startDesktopGfsUpload.mockRejectedValue(
-        new DesktopUploadCapabilityError('resumable uploads are disabled')
+        new DesktopUploadCapabilityError('resumable uploads are disabled', {
+          allowLegacyFallback: true,
+        })
       )
       service.gfsClient = {
         createResource: vi.fn(),
@@ -845,7 +928,11 @@ describe('AppService GFS upload security scope', () => {
         let loginSettled = false
         const login = (
           loginKind === 'password'
-            ? service.completePasswordLogin('b@example.test', 'password')
+            ? service.completePasswordLogin(
+                'b@example.test',
+                'password',
+                service.getSessionGeneration()
+              )
             : service.googleLogin('google-id-token')
         ).then(result => {
           loginSettled = true
@@ -859,7 +946,11 @@ describe('AppService GFS upload security scope', () => {
         releaseAbort()
 
         await expect(pendingOutcome).resolves.toContain('authentication fence')
-        await expect(login).resolves.toEqual({ authenticated: true, me: nextMe })
+        await expect(login).resolves.toMatchObject({
+          authenticated: true,
+          me: nextMe,
+          sessionGeneration: expect.any(Number),
+        })
         expect(service.sessionToken).toBe('token-b')
         expect(service.me).toEqual(nextMe)
         expect(service.gfsDispatchBlocked).toBe(false)
@@ -907,6 +998,176 @@ describe('legacy GFS descriptor safety', () => {
     } finally {
       openSpy.mockRestore()
       await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('AppService GFS proxy read transport', () => {
+  it('carries retryAfterSeconds out of a rate-limited proxy download body', async () => {
+    // The uriHandler suite injects a fake fetchBytes, so the real transport
+    // literal on AppService is only reachable from here. Drive both legs of
+    // download(): resolve must succeed so the proxy leg is the one that 429s.
+    const service = new AppService() as unknown as {
+      sessionToken: string | null
+      downloadGfsUri: (uri: string) => Promise<{ bytes: ArrayBuffer }>
+    }
+    service.sessionToken = 'session-token'
+
+    const resolved = {
+      drive: 'main',
+      resourceId: RESOURCE_ID,
+      parentResourceId: null,
+      gfsUri: `gfs://main/${RESOURCE_ID}`,
+      name: 'report.md',
+      kind: 'file',
+      version: 3,
+    }
+    const originalFetch = globalThis.fetch
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (url.includes('/gfs/resolve')) {
+        return new Response(JSON.stringify({ ok: true, data: resolved }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes(`/gfs/proxy/${RESOURCE_ID}`)) {
+        return new Response(JSON.stringify({ error: 'Too Many Requests', retryAfterSeconds: 7 }), {
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: { 'content-type': 'application/json', 'retry-after': '7' },
+        })
+      }
+      throw new Error(`unexpected request to ${url}`)
+    })
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    try {
+      const error = await service.downloadGfsUri(`gfs://main/${RESOURCE_ID}`).then(
+        () => {
+          throw new Error('expected the rate-limited proxy download to reject')
+        },
+        (rejected: unknown) => rejected
+      )
+      const message = error instanceof Error ? error.message : String(error)
+      expect(message).toContain('gfs download failed: 429')
+      expect(message).toContain('retryAfterSeconds=7')
+      // The status travels as its own vetted field, and `retryAfterSeconds`
+      // stays last: the renderer anchors that one to the end of the message.
+      expect(message).toContain('httpStatus=429')
+      expect(message.endsWith('retryAfterSeconds=7')).toBe(true)
+      // Liveness witness: both legs ran, so the 429 came from the proxy read
+      // and not from a resolve that never happened.
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(String(fetchMock.mock.calls[1]?.[0])).toContain(`/gfs/proxy/${RESOURCE_ID}`)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  it('reports the status the server answered with, not the one its body quotes', async () => {
+    // `requestJson` puts the RAW body in the message when the JSON carries no
+    // top-level `error`/`message`, so this 500's text reaches the renderer with
+    // an upstream 429 in it. Flattened, both are three delimited digits, and
+    // the renderer read the body's — a failing server presented as a rate
+    // limit, with a retry window and a paused revalidation nobody asked for.
+    // The body writes `httpStatus=` itself as well: the marker is trustworthy
+    // only because this boundary strips every copy it did not write.
+    const service = new AppService() as unknown as {
+      sessionToken: string | null
+      listGfsChildren: (resourceId: string) => Promise<unknown>
+    }
+    service.sessionToken = 'session-token'
+
+    const originalFetch = globalThis.fetch
+    const fetchMock = vi.fn(
+      async () =>
+        new Response('upstream 429 from the pool httpStatus=429', {
+          status: 500,
+          statusText: 'Internal Server Error',
+          headers: { 'content-type': 'text/plain' },
+        })
+    )
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    try {
+      const error = await service.listGfsChildren(RESOURCE_ID).then(
+        () => {
+          throw new Error('expected the failing children listing to reject')
+        },
+        (rejected: unknown) => rejected
+      )
+      const message = error instanceof Error ? error.message : String(error)
+      expect(message).toContain('httpStatus=500')
+      expect(message).not.toContain('httpStatus=429')
+      // Witness: the server's own words survive — only the counterfeit field
+      // was removed, so the verdict is never swallowed, and the body's 429 is
+      // still there for the classifier to have been fooled by.
+      expect(message).toContain('upstream 429 from the pool')
+      // Liveness witness: the message came from a request that was actually
+      // made, not from a client-side guard that rejected before the call.
+      expect(fetchMock).toHaveBeenCalled()
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  it('carries the retry window out of a proxy 429 whose body is not ours', async () => {
+    // The sibling test above sends BOTH the body field and the header, so the
+    // header argument passed to ApiError could be deleted with every assertion
+    // still green. This is the case that only the header can answer: an
+    // upstream proxy refusing with its own HTML page.
+    const service = new AppService() as unknown as {
+      sessionToken: string | null
+      downloadGfsUri: (uri: string) => Promise<{ bytes: ArrayBuffer }>
+    }
+    service.sessionToken = 'session-token'
+
+    const resolved = {
+      drive: 'main',
+      resourceId: RESOURCE_ID,
+      parentResourceId: null,
+      gfsUri: `gfs://main/${RESOURCE_ID}`,
+      name: 'report.md',
+      kind: 'file',
+      version: 3,
+    }
+    const originalFetch = globalThis.fetch
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (url.includes('/gfs/resolve')) {
+        return new Response(JSON.stringify({ ok: true, data: resolved }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes(`/gfs/proxy/${RESOURCE_ID}`)) {
+        return new Response('<html><body>429 Too Many Requests</body></html>', {
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: { 'content-type': 'text/html', 'retry-after': '11' },
+        })
+      }
+      throw new Error(`unexpected request to ${url}`)
+    })
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    try {
+      const error = await service.downloadGfsUri(`gfs://main/${RESOURCE_ID}`).then(
+        () => {
+          throw new Error('expected the rate-limited proxy download to reject')
+        },
+        (rejected: unknown) => rejected
+      )
+      const message = error instanceof Error ? error.message : String(error)
+      expect(message).toContain('gfs download failed: 429')
+      expect(message).toContain('retryAfterSeconds=11')
+      // Liveness witness: both legs ran, so the 429 came from the proxy read
+      // and not from a resolve that never happened.
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(String(fetchMock.mock.calls[1]?.[0])).toContain(`/gfs/proxy/${RESOURCE_ID}`)
+    } finally {
+      globalThis.fetch = originalFetch
     }
   })
 })

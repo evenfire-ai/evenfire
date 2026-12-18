@@ -1,35 +1,39 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ExistingConnectorSecretFields } from '@components/ExistingConnectorSecretFields'
+import {
+  buildAttachPayload,
+  validateCredentialAttach,
+  verifyExistingCredentialSelection,
+} from '@lib/connectorCredentials'
+import type { ExistingCredentialSelection } from '@lib/connectorCredentials.types'
 import { CreateFlowPanel } from '@/components/CreateFlowPanel'
 import { CreateStepFlow } from '@/components/CreateStepFlow'
-import { SelectionDropdown } from '@/components/SelectionDropdown'
 import { useToast } from '@/components/Toast'
 import { IconX } from '@/components/icons'
 import { Button, Field, FormSection, SelectInput, TextInput } from '@/components/ui'
-import { getAgentDisplayName } from '@/lib/agentName'
 import {
   createMcpSecret,
   createMcpServer,
   deleteMcpSecret,
-  getContext,
-  getContextTeams,
-  getContextUsers,
-  getContexts,
-  getHosts,
+  getMcpSecretRollbackRepairIdentity,
   listOrgImages,
-  updateContext,
 } from '@/lib/api'
-import type { EnvSecretKeyMapping, EnvVar, OrgImage } from '@/lib/api'
-import type { EgressBinding } from '@/lib/api'
-import { buildContextUpdatePayload } from '@/lib/contextMutation'
+import type {
+  EgressBinding,
+  EnvSecretKeyMapping,
+  EnvVar,
+  OrgImage,
+  SecretIdentity,
+} from '@/lib/api'
 import type { EgressEditorStatus } from '@/lib/egressModel'
 import { EgressEditor } from '../EgressEditor'
 import { DEFAULT_REGISTRY_HOST, buildImageCoordinate } from '../PublisherView/dockerCredential'
 import { MCP_SERVER_NAME_PATTERN, TRANSPORT_TYPES } from './constants'
 import type { CreateMcpServerFormProps, TransportType } from './types'
 
-const STEPS = ['Connector', 'Context', 'Secrets'] as const
+const STEPS = ['Connector', 'Secrets'] as const
 
 const STEP_DETAILS = [
   {
@@ -38,30 +42,11 @@ const STEP_DETAILS = [
     subtitle: 'Register the connector name, image, and runtime configuration.',
   },
   {
-    description: 'Choose connector access',
-    title: 'Context',
-    subtitle: 'Choose where this connector will be available and review who can use it.',
-  },
-  {
     description: 'Environment and credentials',
     title: 'Secrets and environment',
     subtitle: 'Add environment variables and optional Secret-backed credentials.',
   },
 ] as const
-
-type ContextAccess = {
-  agents: Array<{ id: string; label: string }>
-  teams: Array<{ id: string; label: string }>
-  users: Array<{ id: string; label: string }>
-}
-
-const EMPTY_CONTEXT_ACCESS: ContextAccess = { agents: [], teams: [], users: [] }
-
-const CONTEXT_ACCESS_GROUPS: Array<{ key: keyof ContextAccess; title: string }> = [
-  { key: 'users', title: 'Users' },
-  { key: 'teams', title: 'Teams' },
-  { key: 'agents', title: 'Agents' },
-]
 
 type OrgImageOption = {
   value: string
@@ -197,20 +182,17 @@ export function CreateMcpServerForm({
   const [transportType, setTransportType] = useState<TransportType>('streamableHttp')
   const [port, setPort] = useState(3000)
   const [description, setDescription] = useState('')
-  const [contextRef, setContextRef] = useState('')
-  const [contexts, setContexts] = useState<Array<{ name: string }>>([])
-  const [contextsLoading, setContextsLoading] = useState(true)
-  const [contextsError, setContextsError] = useState('')
-  const [contextAccess, setContextAccess] = useState<ContextAccess>(EMPTY_CONTEXT_ACCESS)
-  const [contextAccessError, setContextAccessError] = useState('')
-  const [loadingContextAccess, setLoadingContextAccess] = useState(false)
   const [orgImages, setOrgImages] = useState<OrgImage[]>([])
   const [orgImageScope, setOrgImageScope] = useState('')
   const [managed, setManaged] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [envVars, setEnvVars] = useState<EnvVar[]>([])
-  const [credentialMode, setCredentialMode] = useState<'secret' | 'none' | null>(null)
+  const [credentialMode, setCredentialMode] = useState<'secret' | 'existing' | 'none' | null>(null)
+  const [existingSelection, setExistingSelection] = useState<ExistingCredentialSelection>({
+    rows: [],
+    ready: false,
+  })
   const [envSecretName, setEnvSecretName] = useState('')
   const [envSecretKeys, setEnvSecretKeys] = useState<EnvSecretKeyMapping[]>([])
   const [secretValues, setSecretValues] = useState<string[]>([])
@@ -229,25 +211,29 @@ export function CreateMcpServerForm({
     const values = [row.secretKey.trim(), row.envVar.trim(), (secretValues[index] ?? '').trim()]
     return values.some(Boolean) && !values.every(Boolean)
   })
+  const existingServer = useMemo(() => ({ spec: { env: envVars } }), [envVars])
+  const existingValid =
+    existingSelection.ready &&
+    Boolean(existingSelection.secret) &&
+    !validateCredentialAttach(
+      'use-existing',
+      existingSelection.secret?.name ?? '',
+      existingSelection.rows,
+      existingServer,
+      existingSelection.secret,
+      { storedKeysOnly: true }
+    )
   const credentialsConfigured =
     credentialMode === 'none' ||
+    (credentialMode === 'existing' && existingValid) ||
     (credentialMode === 'secret' &&
       Boolean(envSecretName.trim()) &&
       hasCompleteSecretMapping &&
       !hasIncompleteSecretMapping)
   const canSubmit =
-    Boolean(name && image && contextRef) &&
-    nameValid &&
-    egressValid &&
-    credentialsConfigured &&
-    !submitting
+    Boolean(name && image) && nameValid && egressValid && credentialsConfigured && !submitting
   const connectorComplete = Boolean(name && image && nameValid) && egressValid
-  const contextComplete = Boolean(contextRef)
-  const canContinue = step === 0 ? connectorComplete : step === 1 ? contextComplete : egressValid
-  const contextOptions = useMemo(
-    () => contexts.map(context => ({ value: context.name, label: context.name })),
-    [contexts]
-  )
+  const canContinue = step === 0 ? connectorComplete : true
   const orgImageOptions = useMemo<OrgImageOption[]>(() => {
     if (!orgImageScope) return []
 
@@ -268,96 +254,6 @@ export function CreateMcpServerForm({
       })
     })
   }, [orgImageScope, orgImages])
-
-  useEffect(() => {
-    let cancelled = false
-    setContextsLoading(true)
-    setContextsError('')
-
-    getContexts()
-      .then(result => {
-        if (cancelled) return
-        const nextContexts = (result.items ?? [])
-          .map(context => ({
-            name: context.metadata?.name ?? context.spec?.contextId ?? '',
-          }))
-          .filter(context => context.name)
-        setContexts(nextContexts)
-        setContextRef(previous => previous || nextContexts[0]?.name || '')
-      })
-      .catch(loadError => {
-        if (cancelled) return
-        setContexts([])
-        setContextsError(loadError instanceof Error ? loadError.message : 'Failed to load contexts')
-      })
-      .finally(() => {
-        if (!cancelled) setContextsLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
-  useEffect(() => {
-    const selectedContext = contextRef.trim()
-    if (!selectedContext) {
-      setContextAccess(EMPTY_CONTEXT_ACCESS)
-      setContextAccessError('')
-      setLoadingContextAccess(false)
-      return
-    }
-
-    let cancelled = false
-    setLoadingContextAccess(true)
-    setContextAccessError('')
-
-    void (async () => {
-      const [usersResult, teamsResult, hostsResult] = await Promise.allSettled([
-        getContextUsers(selectedContext),
-        getContextTeams(selectedContext),
-        getHosts(),
-      ])
-      if (cancelled) return
-
-      const failed =
-        usersResult.status === 'rejected' ||
-        teamsResult.status === 'rejected' ||
-        hostsResult.status === 'rejected'
-      setContextAccess({
-        users:
-          usersResult.status === 'fulfilled'
-            ? (usersResult.value.items ?? []).map(user => ({
-                id: user.id,
-                label: user.displayName || user.name || user.email || user.id,
-              }))
-            : [],
-        teams:
-          teamsResult.status === 'fulfilled'
-            ? (teamsResult.value.items ?? []).map(team => ({ id: team.id, label: team.name }))
-            : [],
-        agents:
-          hostsResult.status === 'fulfilled'
-            ? (hostsResult.value.items ?? [])
-                .filter(host => String(host.spec?.contextRef ?? '').trim() === selectedContext)
-                .map(host => {
-                  const agentName = host.metadata?.name || 'unknown'
-                  return { id: agentName, label: getAgentDisplayName(agentName) || agentName }
-                })
-            : [],
-      })
-      setContextAccessError(
-        failed
-          ? 'Some access information could not be loaded. The lists below may be incomplete.'
-          : ''
-      )
-      setLoadingContextAccess(false)
-    })()
-
-    return () => {
-      cancelled = true
-    }
-  }, [contextRef])
 
   useEffect(() => {
     let cancelled = false
@@ -384,8 +280,7 @@ export function CreateMcpServerForm({
 
   function canSelectStep(targetStep: number) {
     if (targetStep <= step) return true
-    if (targetStep === 1) return connectorComplete
-    return connectorComplete && contextComplete
+    return connectorComplete
   }
 
   const handleEgressChange = useCallback(
@@ -445,13 +340,7 @@ export function CreateMcpServerForm({
     }
     if (!canSubmit) return
 
-    // ── Client-side envSecret validation (PR-A / A2) ─────────────────────────
-    // If the operator chose a Secret, they must provide
-    // at least one key-value pair so we actually create the Secret in-band.
-    // Referencing a pre-existing Secret from this form is not supported here:
-    // it's the exact "Secret missing → HCC silent hang" class we're closing.
-    // Operators who need to reference an existing Secret should manage it via
-    // kubectl or the API directly.
+    // New Secrets require values; existing references use metadata-only validation.
     if (useEnvSecret && envSecretName.trim()) {
       const builtSecretData: Record<string, string> = {}
       envSecretKeys.forEach((row, index) => {
@@ -475,9 +364,26 @@ export function CreateMcpServerForm({
     setSubmitting(true)
     setError('')
 
+    if (credentialMode === 'existing') {
+      try {
+        await verifyExistingCredentialSelection(
+          existingSelection.secret?.name ?? '',
+          existingSelection.rows,
+          existingSelection.secret,
+          existingServer
+        )
+      } catch {
+        setError(
+          'The selected Secret or its keys could not be verified. Refresh Secrets and review the selection before creating the connector.'
+        )
+        setExistingSelection(current => ({ ...current, ready: false }))
+        setSubmitting(false)
+        return
+      }
+    }
+
     const spec: Parameters<typeof createMcpServer>[0]['spec'] = {
       image,
-      contextRef,
       description: description || undefined,
       enabled: true,
       managed,
@@ -502,6 +408,13 @@ export function CreateMcpServerForm({
       if (envSecretName.trim() && filteredKeys.length > 0) {
         spec.envSecret = { name: envSecretName.trim(), keys: filteredKeys }
       }
+    }
+
+    if (credentialMode === 'existing') {
+      spec.envSecret = buildAttachPayload(
+        existingSelection.secret!.name,
+        existingSelection.rows
+      ).reference
     }
 
     const parsedCommand = parseCommaSeparated(command)
@@ -532,11 +445,16 @@ export function CreateMcpServerForm({
     const willCreateSecret =
       useEnvSecret && envSecretName.trim().length > 0 && Object.keys(secretData).length > 0
 
-    let secretCreated = false
+    let createdSecretName: string | null = null
+    let createdSecretIdentity: SecretIdentity | undefined
     try {
       if (willCreateSecret) {
-        await createMcpSecret(envSecretName.trim(), secretData)
-        secretCreated = true
+        const secretName = envSecretName.trim()
+        const created = await createMcpSecret(secretName, secretData)
+        createdSecretName = secretName
+        if (created.uid && created.resourceVersion) {
+          createdSecretIdentity = { uid: created.uid, resourceVersion: created.resourceVersion }
+        }
       }
 
       await createMcpServer({
@@ -544,48 +462,50 @@ export function CreateMcpServerForm({
         spec,
       })
 
-      try {
-        const context = await getContext(contextRef)
-        const existingServers = context.spec?.mcpServers ?? []
-
-        if (!existingServers.includes(name)) {
-          await updateContext(
-            contextRef,
-            buildContextUpdatePayload(context.metadata?.resourceVersion, {
-              contextId: context.spec?.contextId ?? contextRef,
-              description: context.spec?.description,
-              mcpServers: [...existingServers, name],
-              sharedFileSystems: context.spec?.sharedFileSystems ?? [],
-            })
-          )
-        }
-      } catch (contextError) {
-        setError(
-          `Connector created, but failed to add it to Context "${contextRef}" allowlist. ` +
-            `Please add "${name}" to the Context manually. (${
-              contextError instanceof Error ? contextError.message : String(contextError)
-            })`
-        )
-        setSubmitting(false)
-        return
-      }
-
-      showToast('Connector created successfully.', { tone: 'success' })
+      showToast(
+        'Connector created. Give agents access from the Installed Connectors list whenever you’re ready.',
+        { tone: 'success' }
+      )
       window.setTimeout(() => {
         onCreated()
       }, 600)
     } catch (submitError) {
-      // Rollback: if we created the Secret but the CRD (or anything after)
-      // failed, the Secret is orphan — best-effort delete.
-      if (secretCreated) {
-        try {
-          await deleteMcpSecret(envSecretName.trim())
-        } catch {
-          // best-effort rollback; swallow — the operator already sees the
-          // primary error below.
+      // Roll back only a Secret this submission created. A successful legacy
+      // create may use the bounded bodyless-delete compatibility path. A
+      // rejected create is eligible only when its exact repair response gives
+      // us a complete CAS identity; incomplete repair data never falls back to
+      // a bodyless delete.
+      let cleanupError: unknown
+      let cleanupSecretName = createdSecretName
+      let cleanupSecretIdentity = createdSecretIdentity
+      if (!cleanupSecretName && willCreateSecret) {
+        const repairIdentity = getMcpSecretRollbackRepairIdentity(submitError, envSecretName.trim())
+        if (repairIdentity) {
+          cleanupSecretName = repairIdentity.name
+          cleanupSecretIdentity = {
+            uid: repairIdentity.uid,
+            resourceVersion: repairIdentity.resourceVersion,
+          }
         }
       }
-      setError(formatCreateError(submitError))
+      if (cleanupSecretName) {
+        try {
+          await deleteMcpSecret(cleanupSecretName, cleanupSecretIdentity)
+        } catch (error) {
+          cleanupError = error
+        }
+      }
+      const primaryError = formatCreateError(submitError)
+      // The message names the object it refers to. Telling an operator to
+      // review the leftover Secret is only actionable once they know which one
+      // was left behind.
+      setError(
+        cleanupError
+          ? `${primaryError} Cleanup of the created Secret "${cleanupSecretName}" also failed: ${formatCreateError(
+              cleanupError
+            )}. Refresh the page and review the Secret before taking further action.`
+          : primaryError
+      )
     } finally {
       setSubmitting(false)
     }
@@ -616,7 +536,7 @@ export function CreateMcpServerForm({
       <form onSubmit={handleSubmit}>
         <CreateStepFlow
           ariaLabel="Create connector steps"
-          className="cu-create-step-flow--3"
+          className="cu-create-step-flow--2"
           currentStep={step}
           onStepChange={setStep}
           canSelectStep={canSelectStep}
@@ -772,87 +692,6 @@ export function CreateMcpServerForm({
 
           {step === 1 ? (
             <div className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide">
-              <section className="cu-form-section">
-                <div className="cu-form-section__header">
-                  <h3 className="cu-form-section__title">Context access</h3>
-                  <p className="cu-form-section__description">
-                    Choose the context where this connector will be available. The access lists
-                    update for the selected context.
-                  </p>
-                </div>
-                <Field
-                  description={
-                    contextsLoading
-                      ? 'Loading available contexts...'
-                      : contexts.length > 0
-                        ? "The connector will be added to this context's allowlist."
-                        : 'Create a context before creating a connector.'
-                  }
-                  error={contextsError || undefined}
-                  label="Context"
-                  required
-                >
-                  <SelectionDropdown
-                    id="create-connector-context"
-                    multiple={false}
-                    onChange={next => setContextRef(next[0] ?? '')}
-                    disabled={submitting || contextsLoading || contexts.length === 0}
-                    value={contextRef ? [contextRef] : []}
-                    options={contextOptions}
-                    placeholder={contextsLoading ? 'Loading contexts...' : 'Select a context...'}
-                    searchPlaceholder="Search contexts..."
-                    emptyLabel="No contexts available."
-                    selectionLabel="Context"
-                    showSelectedChips={false}
-                  />
-                </Field>
-
-                {loadingContextAccess ? (
-                  <p className="cu-muted">Loading context access…</p>
-                ) : contextRef ? (
-                  <>
-                    {contextAccessError ? (
-                      <p className="cu-banner cu-banner--warn" role="status">
-                        {contextAccessError}
-                      </p>
-                    ) : null}
-                    <div className="cu-registry-context-access__intro">
-                      <span>Access preview</span>
-                      <p>These people and agents can use this connector in {contextRef}.</p>
-                    </div>
-                    <section className="cu-registry-context-access" aria-label="Context access">
-                      {CONTEXT_ACCESS_GROUPS.map(group => (
-                        <section
-                          className="cu-registry-context-access__group"
-                          data-kind={group.key}
-                          key={group.key}
-                        >
-                          <div className="cu-registry-context-access__heading">
-                            <h4>{group.title}</h4>
-                            <span>{contextAccess[group.key].length}</span>
-                          </div>
-                          {contextAccess[group.key].length > 0 ? (
-                            <ul className="cu-registry-context-access__list">
-                              {contextAccess[group.key].map(principal => (
-                                <li key={principal.id}>
-                                  <span>{principal.label}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          ) : (
-                            <p className="cu-muted">No {group.title.toLowerCase()} have access.</p>
-                          )}
-                        </section>
-                      ))}
-                    </section>
-                  </>
-                ) : null}
-              </section>
-            </div>
-          ) : null}
-
-          {step === 2 ? (
-            <div className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide">
               <FormSection
                 description="Additional environment variables injected into the container."
                 title="Environment Variables"
@@ -920,6 +759,21 @@ export function CreateMcpServerForm({
                     <input
                       name="credential-mode"
                       type="radio"
+                      checked={credentialMode === 'existing'}
+                      disabled={submitting}
+                      onChange={() => setCredentialMode('existing')}
+                    />
+                    <span className="cu-agent-radio__copy">
+                      <span className="cu-agent-radio__title">Use an existing Secret</span>
+                      <span className="cu-agent-radio__description">
+                        Reuse stored credentials from Secrets → Connectors and map their keys.
+                      </span>
+                    </span>
+                  </label>
+                  <label className="cu-agent-radio cu-agent-radio--card">
+                    <input
+                      name="credential-mode"
+                      type="radio"
                       checked={credentialMode === 'none'}
                       disabled={submitting}
                       onChange={() => setCredentialMode('none')}
@@ -940,19 +794,29 @@ export function CreateMcpServerForm({
                   </p>
                 ) : null}
 
+                {credentialMode === 'existing' ? (
+                  <ExistingConnectorSecretFields
+                    server={existingServer}
+                    disabled={submitting}
+                    onChange={setExistingSelection}
+                  />
+                ) : null}
+
                 {useEnvSecret ? (
                   <>
                     <Field
                       description={
                         <>
-                          Name for the new Secret in the <code>mcp-server</code> namespace that will
-                          contain these credentials.
+                          Name for the new Secret. Choose “Use an existing Secret” to reuse stored
+                          credentials.
                         </>
                       }
                       label="Kubernetes Secret Name"
+                      htmlFor="connector-new-secret-name"
                     >
                       <TextInput
                         monospace
+                        id="connector-new-secret-name"
                         onChange={event => setEnvSecretName(event.target.value)}
                         placeholder="brave-search-credentials"
                         disabled={submitting}
@@ -1007,10 +871,9 @@ export function CreateMcpServerForm({
                     </Button>
 
                     <p className="cu-form-section__description">
-                      Enter each secret value here to create a Kubernetes Opaque Secret in the{' '}
-                      <code>mcp-server</code> namespace. All values are required — the form creates
-                      the Secret in-band before the connector resource to avoid a missing-Secret
-                      reconcile hang.
+                      Enter each value to create a reusable Secret before the connector. To use
+                      credentials already stored in Secrets → Connectors, choose “Use an existing
+                      Secret”.
                     </p>
                   </>
                 ) : null}
@@ -1018,7 +881,11 @@ export function CreateMcpServerForm({
             </div>
           ) : null}
 
-          {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
+          {error ? (
+            <div role="alert" className="cu-banner cu-banner--error">
+              {error}
+            </div>
+          ) : null}
 
           <div className={mode === 'page' ? 'cu-create-actions' : 'cu-modal-panel__foot'}>
             <Button

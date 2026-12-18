@@ -47,10 +47,12 @@ async function requireLlmSecret(
 
 async function cleanupAgentFlowResources(
   request: import('@playwright/test').APIRequestContext,
-  names: { agentName: string; contextName: string }
+  names: { agentName: string; contextName?: string }
 ): Promise<void> {
   await api(request, 'DELETE', `/api/v1/admin/hosts/${encodeURIComponent(names.agentName)}`)
-  await api(request, 'DELETE', `/api/v1/admin/contexts/${encodeURIComponent(names.contextName)}`)
+  if (names.contextName) {
+    await api(request, 'DELETE', `/api/v1/admin/contexts/${encodeURIComponent(names.contextName)}`)
+  }
 }
 
 async function waitForAgent(
@@ -80,16 +82,18 @@ test.describe('optional QA recorder: Control UI agent creation', () => {
 
     const credentials = adminCredentials()
     const agentName = uniqueE2EName('qa-recorder-agent')
-    const contextName = `${agentName}-ctx`.slice(0, 63).replace(/-$/, '')
+    let contextName = ''
     const memberLabel = process.env.E2E_AGENT_ACCESS_LABEL?.trim()
 
     try {
       await loginThroughUi(page, credentials)
       const sessionRequest = page.request
       const secretName = await requireLlmSecret(sessionRequest)
-      await cleanupAgentFlowResources(sessionRequest, { agentName, contextName })
+      await cleanupAgentFlowResources(sessionRequest, { agentName })
 
       await page.getByRole('link', { name: 'Agents', exact: true }).click()
+      // Pre-creation (review R1-M1): this is still the Agents LIST — the detail
+      // URL is only asserted after Create Agent completes below.
       await expect(page).toHaveURL(/\/(?:hosts|agents)$/)
 
       const createAgent = page.getByRole('button', { name: 'Create agent', exact: true })
@@ -98,11 +102,8 @@ test.describe('optional QA recorder: Control UI agent creation', () => {
       await expect(page).toHaveURL(/\/(?:hosts|agents)\/new$/)
       await expect(page.getByRole('heading', { name: 'Create agent', exact: true })).toBeVisible()
 
-      await page.getByPlaceholder('agent-name').fill(agentName)
-      await clickWizardNext(page)
-
-      await page.getByLabel(/create new context/i).check()
-      await page.getByPlaceholder('context-name').fill(contextName)
+      // The field is required, so its accessible name carries the "*" marker.
+      await page.getByLabel(/^Agent name/).fill(agentName)
       await clickWizardNext(page)
 
       await expect(page.getByText('Model & credentials', { exact: true })).toBeVisible()
@@ -120,14 +121,22 @@ test.describe('optional QA recorder: Control UI agent creation', () => {
         await expect(memberOption).toBeVisible()
         await memberOption.click()
       }
+      await clickWizardNext(page)
+      await expect(page.getByText('Add connectors', { exact: true })).toBeVisible()
       const submitAgent = page.getByRole('button', { name: 'Create Agent', exact: true })
       await expect(submitAgent).toBeEnabled()
       await submitAgent.click()
 
-      await expect(page).toHaveURL(/\/(?:hosts|agents)$/)
+      // TASK-229 (review R1-M1): only NOW — after Create Agent succeeds — does
+      // the wizard land on the new agent's detail page (header leads with the
+      // display name while its data loads; no route-URL eyebrow is rendered).
+      await expect(page).toHaveURL(
+        new RegExp(`\\/(?:hosts|agents)\\/${agentName}(?:\\/overview)?$`)
+      )
       const created = await waitForAgent(sessionRequest, agentName)
       expect((created.metadata as { name?: string } | undefined)?.name).toBe(agentName)
-      expect((created.spec as { contextRef?: string } | undefined)?.contextRef).toBe(contextName)
+      contextName = String((created.spec as { contextRef?: string } | undefined)?.contextRef || '')
+      expect(contextName).toMatch(new RegExp(`^${agentName}-[0-9]{5}$`))
       expect((created.spec as { secretRef?: string } | undefined)?.secretRef).toBe(secretName)
 
       await screenshotAndLog(page, testInfo, 'control-create-agent-complete')

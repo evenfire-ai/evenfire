@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import type { Metadata } from '@lib/api'
 
 export type ConnectorAccessPrincipal = {
   id: string
@@ -28,7 +29,6 @@ export type McpServerStatus = {
 
 export type McpServerSpec = {
   image?: string
-  contextRef?: string
   description?: string
   enabled?: boolean
   managed?: boolean
@@ -38,37 +38,50 @@ export type McpServerSpec = {
     port?: number
   }
   auth?: {
-    type?: 'none' | 'bearer' | 'basic' | 'apiKey'
+    type?: 'none' | 'bearer' | 'basic' | 'apiKey' | 'oauth'
   }
+  oauth?: { grantScope?: 'user' | 'context' }
 }
 
 export type McpServerItem = {
-  metadata?: { name?: string; namespace?: string }
+  metadata?: Pick<Metadata, 'name' | 'namespace' | 'annotations' | 'labels'>
   spec?: McpServerSpec
   status?: McpServerStatus
 }
 
 export type ServerRef = { name: string; namespace: string }
 
-export type ConnectorContextBinding = {
+// One write-unit of connector access: the agents that share the underlying
+// private context. The contextRef is internal plumbing for the owning page's
+// PUT and is never rendered.
+export type ConnectorAgentBinding = {
+  contextRef: string
+  agents: ConnectorAccessPrincipal[]
+}
+
+// An agent the operator can grant a connector to. Carries the agent's private
+// contextRef so the page can resolve the write target without another lookup.
+export type ConnectorAgentTarget = {
   name: string
-  description?: string
-  mcpServers: string[]
+  label: string
+  contextRef: string
 }
 
 export type McpServerTableProps = {
   items: McpServerItem[]
-  accessByConnectorKey?: Record<string, ConnectorAccessSummary>
-  contexts?: ConnectorContextBinding[]
-  onOpenContext?: (contextName: string) => void
-  onAddToContexts?: (server: ServerRef, contextNames: string[]) => Promise<void>
-  onRemoveFromContext?: (server: ServerRef, contextName: string) => Promise<void>
-  updatingContextMembershipKey?: string | null
+  agentBindingsByConnectorName?: Record<string, ConnectorAgentBinding[]>
+  agentTargets?: ConnectorAgentTarget[]
+  onAddToAgents?: (
+    server: ServerRef,
+    agents: Array<{ name: string; contextRef: string }>
+  ) => Promise<boolean>
+  updatingAgentAccessKey?: string | null
   onDelete?: (server: ServerRef) => Promise<void>
-  onEdit?: (server: ServerRef) => void
+  onOpen?: (server: ServerRef) => void
   deletingKey?: string | null
   onRefresh?: () => void
   onCreate?: () => void
+  onAddRemote?: () => void
   onInstallFromRegistry?: () => void
   detailContent?: ReactNode
   refreshing?: boolean

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { PendingApprovalRow } from '../../../../db/worker/protocol'
+import { GFS_TOOL_RESULT_IMAGE_TEXT } from '../../../../visualInput/messageProjection'
 import { ConversationState, type PendingApproval, type TraceContextV1 } from '../../../types'
 import { ConversationManager } from '../../conversation'
 import { CacheOverflowError } from '../pinnedLruMap'
+import { reconstructPendingApproval } from '../reconstruct'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
 
 const SESSION_KEY = 'u-1:rpc:agent-x:chat-1'
@@ -11,6 +14,193 @@ afterEach(async () => {
 })
 
 describe('SqliteConversationStore — basic round-trip', () => {
+  it('persists GFS reread references and durable work without image bytes, then reconstructs the same pending action', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const conv = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(conv, 'inspect an image', 'visual-task')
+      const source = {
+        kind: 'gfs' as const,
+        drive: 'main',
+        resourceId: 'a'.repeat(32),
+        gfsUri: `gfs://main/${'a'.repeat(32)}`,
+        version: 3,
+        name: 'neutral.png',
+      }
+      // This boundary test serializes metadata; real decoding is covered separately.
+      const payload = 'GFS-PAYLOAD-MUST-NOT-SURVIVE-SUSPENSION'
+      const approval: PendingApproval = {
+        request_id: 'visual-approval',
+        tool_name: 'shell_exec',
+        tool_call_id: 'pending-action',
+        parameters: { command: 'echo done' },
+        description: 'pending action',
+        task_budget: {
+          elapsedActiveMs: 12,
+          iterationsUsed: 2,
+          durationMs: 10000,
+          maxIterations: 8,
+          visualReadBytes: 1234,
+        },
+        context_snapshot: [
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'gfs-read', name: 'clerum__gfs_read', arguments: {} }],
+          },
+          {
+            role: 'tool',
+            name: 'clerum__gfs_read',
+            tool_call_id: 'gfs-read',
+            content: JSON.stringify({ resource: source, delivery: 'image_input' }),
+            spillover_ref: 'spillover://visual-task/gfs-read',
+          },
+          {
+            role: 'user',
+            content: GFS_TOOL_RESULT_IMAGE_TEXT,
+            imageOrigin: 'tool_result',
+            contentParts: [
+              {
+                type: 'text',
+                text: GFS_TOOL_RESULT_IMAGE_TEXT,
+              },
+              {
+                type: 'image',
+                mimeType: 'image/png',
+                data: payload,
+                source: { ...source, toolCallId: 'gfs-read' },
+              },
+            ],
+          },
+        ],
+        completed_results: [
+          {
+            name: 'clerum__gfs_read',
+            tool_call_id: 'gfs-read',
+            content: 'image prepared',
+            rawContent: 'image prepared',
+            is_error: false,
+            attachments: [
+              {
+                id: 'gfs-image',
+                kind: 'image',
+                mimeType: 'image/png',
+                encoding: 'base64',
+                dataBase64: payload,
+                visualSource: source,
+              },
+            ],
+          },
+        ],
+      }
+      await manager.suspendForApproval(conv, approval)
+      const row = handle.worker.db
+        .prepare('SELECT * FROM pending_approvals WHERE request_id = ?')
+        .get(approval.request_id) as PendingApprovalRow
+      expect(JSON.stringify(row)).not.toContain(payload)
+      expect(row.context_snapshot).toContain('new_gfs_read_required_after_suspension')
+      expect(row.completed_results).toContain('new_gfs_read_required_after_suspension')
+      const restored = reconstructPendingApproval(row)
+      expect(restored.task_budget?.visualReadBytes).toBe(1234)
+      expect(restored.parameters).toEqual(approval.parameters)
+      expect(restored.request_id).toBe(approval.request_id)
+      expect(restored.tool_call_id).toBe('pending-action')
+      expect(restored.context_snapshot[0]).toEqual(approval.context_snapshot[0])
+      expect(JSON.parse(restored.context_snapshot[1].content)).toMatchObject({
+        delivery: 'reference_only',
+        reason: 'new_gfs_read_required_after_suspension',
+      })
+      expect(restored.context_snapshot[1].spillover_ref).toBeUndefined()
+      expect(restored.context_snapshot[2].content).not.toContain(GFS_TOOL_RESULT_IMAGE_TEXT)
+      expect(restored.completed_results![0].attachments).toBeUndefined()
+      expect(JSON.stringify(conv.pending_approval)).not.toContain(payload)
+      expect(conv.pending_approval?.completed_results?.[0].attachments).toBeUndefined()
+    } finally {
+      await handle.shutdown()
+    }
+  })
+  it('keeps which completed results the snapshot already answers through projection and a cold load', async () => {
+    // A resume tells an earlier batch's results from the current batch's by
+    // this mark, not by tool-call id: ids can repeat across responses, as in
+    // histories stored before the Vertex driver minted random ids
+    // (independent review round 3, A-1). A result with a GFS image
+    // is rebuilt by the projection, so it must keep the mark too.
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const conv = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(conv, 'read, then act twice', 'marked-task')
+      const source = {
+        kind: 'gfs' as const,
+        drive: 'main',
+        resourceId: 'b'.repeat(32),
+        gfsUri: `gfs://main/${'b'.repeat(32)}`,
+        version: 1,
+        name: 'neutral.png',
+      }
+      const approval: PendingApproval = {
+        request_id: 'marked-approval',
+        tool_name: 'shell_exec',
+        tool_call_id: 'call_0',
+        parameters: { command: 'two' },
+        description: 'pending action',
+        task_budget: {
+          elapsedActiveMs: 1,
+          iterationsUsed: 2,
+          durationMs: 10000,
+          maxIterations: 8,
+        },
+        context_snapshot: [
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'call_0', name: 'shell_exec', arguments: { command: 'two' } }],
+          },
+        ],
+        completed_results: [
+          {
+            name: 'clerum__gfs_read',
+            tool_call_id: 'call_0',
+            content: 'image prepared',
+            is_error: false,
+            answeredInSnapshot: true,
+            attachments: [
+              {
+                id: 'gfs-image',
+                kind: 'image',
+                mimeType: 'image/png',
+                encoding: 'base64',
+                dataBase64: 'R0ZTLUJZVEVT',
+                visualSource: source,
+              },
+            ],
+          },
+          {
+            name: 'shell_exec',
+            tool_call_id: 'call_1',
+            content: 'one',
+            is_error: false,
+            answeredInSnapshot: true,
+          },
+          { name: 'shell_exec', tool_call_id: 'call_1', content: 'current', is_error: false },
+        ],
+      }
+      await manager.suspendForApproval(conv, approval)
+      const marks = (results: PendingApproval['completed_results']) =>
+        results?.map(result => result.answeredInSnapshot ?? false)
+      expect(marks(conv.pending_approval?.completed_results)).toEqual([true, true, false])
+      const row = handle.worker.db
+        .prepare('SELECT * FROM pending_approvals WHERE request_id = ?')
+        .get(approval.request_id) as PendingApprovalRow
+      const restored = reconstructPendingApproval(row)
+      expect(marks(restored.completed_results)).toEqual([true, true, false])
+      // Witness: the GFS result really went through the projection.
+      expect(restored.completed_results![0].attachments).toBeUndefined()
+    } finally {
+      await handle.shutdown()
+    }
+  })
   it('create → suspend → load_active_session preserves state', async () => {
     const handle = await freshStore()
     try {
@@ -550,6 +740,12 @@ describe('SqliteConversationStore — cold-start rehydration', () => {
       await manager.startTurn(conv, 'hi', 'test-task')
       await manager.suspendForApproval(conv, {
         request_id: 'req-cold',
+        task_budget: {
+          elapsedActiveMs: 40,
+          iterationsUsed: 2,
+          durationMs: 1000,
+          maxIterations: 10,
+        },
         tool_name: 'shell_exec',
         tool_call_id: 'tc_cold',
         parameters: {},
@@ -567,6 +763,12 @@ describe('SqliteConversationStore — cold-start rehydration', () => {
       expect(rehydrated).toBeDefined()
       expect(rehydrated!.state).toBe(ConversationState.AwaitingApproval)
       expect(rehydrated!.pending_approval?.request_id).toBe('req-cold')
+      expect(rehydrated!.pending_approval?.task_budget).toEqual({
+        elapsedActiveMs: 40,
+        iterationsUsed: 2,
+        durationMs: 1000,
+        maxIterations: 10,
+      })
       expect(rehydrated!.turns).toHaveLength(1)
       expect(rehydrated!.turns[0].user_input).toBe('hi')
     } finally {
@@ -580,7 +782,7 @@ describe('SqliteConversationStore — cold-start rehydration', () => {
       const manager = new ConversationManager(handle.store)
       for (let i = 0; i < 3; i++) {
         const key = `u-${i}:rpc:agent:default`
-        const conv = await manager.getOrCreate(key)
+        const conv = await manager.getOrCreate(key, { channelType: 'rpc' })
         await manager.startTurn(conv, `msg ${i}`, 'test-task')
         await manager.suspendForApproval(conv, {
           request_id: `req-${i}`,
@@ -990,16 +1192,21 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
         description: 'x',
         context_snapshot: [],
       })
-      await manager.deny(conv)
+      await manager.deny(conv, { userId: 'user-a' })
       await denyHandle.persistQueue.drainSessionKey(SESSION_KEY)
 
       expect(conv.state).toBe(ConversationState.Idle)
       expect(conv.activeTaskId).toBeUndefined() // RAM cleared
       const row = denyHandle.worker.db
-        .prepare('SELECT state, active_task_id FROM sessions WHERE id = ?')
-        .get(conv.id) as { state: string; active_task_id: string | null } | undefined
+        .prepare('SELECT state, active_task_id, denied_tools FROM sessions WHERE id = ?')
+        .get(conv.id) as
+        | { state: string; active_task_id: string | null; denied_tools: string | null }
+        | undefined
       expect(row?.state).toBe('idle')
       expect(row?.active_task_id).toBeNull() // durable column cleared
+      expect(JSON.parse(row?.denied_tools ?? '[]')).toEqual([
+        { tool: 'shell_exec', userId: 'user-a' },
+      ])
     } finally {
       await denyHandle.shutdown()
     }
@@ -1047,6 +1254,12 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       await manager.startTurn(conv, 'hola', 'task-reload', traceContext)
       await manager.suspendForApproval(conv, {
         request_id: 'req-reload',
+        task_budget: {
+          elapsedActiveMs: 40,
+          iterationsUsed: 2,
+          durationMs: 1000,
+          maxIterations: 10,
+        },
         tool_name: 'shell_exec',
         tool_call_id: 'tc-reload',
         parameters: {},
