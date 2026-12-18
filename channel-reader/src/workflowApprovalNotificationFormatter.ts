@@ -40,7 +40,9 @@ type SlackNoticeKind = 'approval_requested' | 'workflow_run_completed' | 'plugin
  * Where to cut Slack-escaped `text` so the first piece fits one section block:
  * at the last line break in its second half when there is one, otherwise at
  * the limit, moved back so it splits neither an entity (`&amp;`, `&lt;`,
- * `&gt;`, the only `&` an escaped text holds) nor a surrogate pair.
+ * `&gt;`, the only `&` an escaped text holds) nor a surrogate pair. A text
+ * that is not Slack-escaped and whose only `&` before the limit is its first
+ * unit is cut at the limit.
  */
 function slackSectionCut(text: string): number {
   const lineBreak = text.lastIndexOf('\n', SLACK_SECTION_TEXT_LIMIT - 1)
@@ -48,9 +50,18 @@ function slackSectionCut(text: string): number {
   let cut = SLACK_SECTION_TEXT_LIMIT
   const entityStart = text.lastIndexOf('&', cut - 1)
   if (entityStart >= 0 && text.indexOf(';', entityStart) >= cut) cut = entityStart
-  const code = text.charCodeAt(cut - 1)
-  if (code >= 0xd800 && code <= 0xdbff) cut -= 1
-  return cut
+  if (isHighSurrogate(text.charCodeAt(cut - 1))) cut -= 1
+  if (cut >= 1) return cut
+  // Only a text that is not Slack-escaped can bring the cut back to its first
+  // unit (an `&` there is not an entity): cut at the limit, which keeps every
+  // piece non-empty, so slackNoticeSections always ends.
+  return isHighSurrogate(text.charCodeAt(SLACK_SECTION_TEXT_LIMIT - 1))
+    ? SLACK_SECTION_TEXT_LIMIT - 1
+    : SLACK_SECTION_TEXT_LIMIT
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
 }
 
 /**

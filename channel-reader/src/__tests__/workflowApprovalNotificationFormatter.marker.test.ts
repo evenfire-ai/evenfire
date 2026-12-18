@@ -220,6 +220,57 @@ describe('formatNotificationDelivery Slack notice marker (S26, X15)', () => {
     expect(emojiBlocks[1]?.text.text).toBe('😀b')
   })
 
+  // B-05: a piece whose only `&` before the limit is its first unit, with the
+  // first `;` after it beyond the limit, used to give a cut of 0, and the split
+  // loop never ended. Production cannot build these texts: a completion text is
+  // built from a recipe name, which is a Kubernetes DNS name (no `&`, far under
+  // SLACK_SECTION_TEXT_LIMIT characters). They are built here to pin that the
+  // split always ends and splits no surrogate pair.
+  it.each<{ name: string; recipeName: string; sectionCount: number }>([
+    {
+      // Piece 1 is cut at the `&`; piece 2 starts with it.
+      name: 'an `&` at the start of piece 2',
+      recipeName: 'x'.repeat(2000) + '&' + 'y'.repeat(4000) + ';',
+      sectionCount: 3,
+    },
+    {
+      // Piece 2 starts with the `&` and holds an emoji across the limit.
+      name: 'an emoji across the limit of piece 2',
+      recipeName: 'x'.repeat(2000) + '&' + 'y'.repeat(2998) + '😀' + 'y'.repeat(1000) + ';',
+      sectionCount: 3,
+    },
+    {
+      // Piece 2 starts with a lone high surrogate, then the `&`.
+      name: 'a lone surrogate before the `&`',
+      recipeName: 'x'.repeat(2000) + '\uD83D&' + 'y'.repeat(4000) + ';',
+      sectionCount: 3,
+    },
+  ])(
+    'splits a completion text with $name into non-empty sections (B-05)',
+    ({ recipeName, sectionCount }) => {
+      const formatted = formatNotificationDelivery(
+        completedDelivery({}, { recipeName, hasDownloadableItems: false })
+      )
+      const blocks = sections(formatted.sendOptions?.slackBlocks)
+
+      expect(formatted.content.length).toBeGreaterThan(SLACK_SECTION_TEXT_LIMIT)
+      expect(blocks).toHaveLength(sectionCount)
+      expect(blocks.map(block => block.text.text).join('')).toBe(formatted.content)
+      for (const block of blocks) {
+        expect(block.text.text.length).toBeGreaterThan(0)
+        expect(block.text.text.length).toBeLessThanOrEqual(SLACK_SECTION_TEXT_LIMIT)
+      }
+      // No section but the last ends with a high surrogate whose low half
+      // starts the next section.
+      for (const block of blocks.slice(0, -1)) {
+        const last = block.text.text.charCodeAt(block.text.text.length - 1)
+        expect(last >= 0xd800 && last <= 0xdbff).toBe(false)
+      }
+      expect(blocks[0]?.block_id).toBe('evenfire_notice:workflow_run_completed')
+      expect(blocks.slice(1).every(block => block.block_id === undefined)).toBe(true)
+    }
+  )
+
   it.each<{ name: string; delivery: NotificationDelivery }>([
     { name: 'Telegram approval request', delivery: approvalDelivery({ medium: 'telegram' }) },
     {
