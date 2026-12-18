@@ -33,10 +33,12 @@ import {
 import { HTML_PREVIEW_INLINE_MAX_BYTES } from '@constants/htmlPreview'
 import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { useInlineRename } from '@hooks/useInlineRename'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
 import { ArtifactPresentationOwner } from '../../lib/artifactPresentation'
 import { extractArtifactNames } from '../../lib/artifacts'
 import { estimateBase64DecodedLength } from '../../lib/base64Size'
+import { byUpdatedDesc } from '../../lib/catalogMerge'
 import { ChatBodyFailureOwner } from '../../lib/chatBodyFailure'
 import { chatMessageDomId } from '../../lib/chatLocalSearch'
 import {
@@ -287,7 +289,7 @@ export function ChatThread({
   onScrollPositionChange,
   agentContextByName,
 }: ChatThreadProps) {
-  const { selectedAgent } = useNavigationContext()
+  const { selectedAgent, openSessionsSection } = useNavigationContext()
   const { decideApproval, pushToast } = useNotificationsContext()
   const activateChatLink = useChatLinkActivation()
   const handleAssistantMarkdownClick = useCallback(
@@ -335,11 +337,17 @@ export function ChatThread({
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading = false,
     chatListHasMoreRemoteSessions = false,
-    loadMoreChatSessions,
     sessionStateByChatId,
+    sessionUnion,
   } = useChatListContext()
+  // One title per chat across surfaces: the session union's, which is `all`'s
+  // when both lists hold the chat.
+  const unionTitles = useMemo(
+    () =>
+      new Map(sessionUnion.map(row => [sessionPresentationKey(row.agentRef, row.id), row.title])),
+    [sessionUnion]
+  )
   const {
     chatEndRef,
     handleSelectChat: onSelectChat,
@@ -457,7 +465,6 @@ export function ChatThread({
   }, [activeMessages, artifactOwner, chatBodyOwner, chatMessagesLoading, selectedAgent])
 
   const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
-  const [showAllSessions, setShowAllSessions] = useState(false)
   const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
   const sessionOptionsTriggerRef = useRef<HTMLButtonElement | null>(null)
   const deleteConfirmation = useConfirmedChatDelete()
@@ -502,14 +509,14 @@ export function ChatThread({
 
   const sortedChats = useMemo(
     () =>
-      [...chatList].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      ),
+      // A row with no known activity has an empty `updatedAt`; `byUpdatedDesc`
+      // sorts it last instead of comparing NaN.
+      [...chatList].sort(byUpdatedDesc),
     [chatList]
   )
   const hasMoreSessions =
     sortedChats.length > SESSION_PREVIEW_LIMIT || chatListHasMoreRemoteSessions
-  const visibleChats = showAllSessions ? sortedChats : sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
+  const visibleChats = sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
 
   const isDedicatedAgentView = !activeChatId
 
@@ -540,25 +547,11 @@ export function ChatThread({
   }, [])
 
   useEffect(() => {
-    if (
-      chatList.length <= SESSION_PREVIEW_LIMIT &&
-      !chatListHasMoreRemoteSessions &&
-      showAllSessions
-    ) {
-      setShowAllSessions(false)
-    }
     if (sessionMenuChatId && !chatList.some(chat => chat.id === sessionMenuChatId)) {
       setSessionMenuChatId(null)
     }
     if (rename.editingKey && !chatList.some(chat => chat.id === rename.editingKey)) rename.cancel()
-  }, [
-    chatList,
-    chatListHasMoreRemoteSessions,
-    rename.cancel,
-    rename.editingKey,
-    sessionMenuChatId,
-    showAllSessions,
-  ])
+  }, [chatList, rename.cancel, rename.editingKey, sessionMenuChatId])
 
   useEffect(() => {
     if (!sessionMenuChatId) return
@@ -1198,7 +1191,12 @@ export function ChatThread({
             </p>
           ) : (
             <div className="agent-dedicated-sessions-list" ref={dedicatedSessionsRef}>
-              {visibleChats.map(chat => {
+              {visibleChats.map(listedChat => {
+                const unionTitle = selectedAgent
+                  ? unionTitles.get(sessionPresentationKey(selectedAgent, listedChat.id))
+                  : undefined
+                const chat =
+                  unionTitle === undefined ? listedChat : { ...listedChat, title: unionTitle }
                 const isMenuOpen = sessionMenuChatId === chat.id
                 const isRenaming = rename.editingKey === chat.id
                 return (
@@ -1258,7 +1256,7 @@ export function ChatThread({
                         unreadTerminal={chat.unreadTerminal === true}
                       />
                       <span className="agent-dedicated-session-time">
-                        {formatRelativeTime(chat.updatedAt)}
+                        {chat.updatedAt ? formatRelativeTime(chat.updatedAt) : '—'}
                       </span>
                       {!isRenaming && (
                         <IconButton
@@ -1316,37 +1314,14 @@ export function ChatThread({
                 <span className="agent-dedicated-sessions-meta">
                   {sortedChats.length} {sortedChats.length === 1 ? 'session' : 'sessions'}
                 </span>
-                {hasMoreSessions && !showAllSessions && (
+                {hasMoreSessions && (
                   <Button
                     color="neutral"
-                    onClick={() => setShowAllSessions(true)}
+                    onClick={() => openSessionsSection(selectedAgent)}
                     size="xs"
                     variant="text"
                   >
-                    Show more
-                  </Button>
-                )}
-                {showAllSessions && sortedChats.length > SESSION_PREVIEW_LIMIT && (
-                  <Button
-                    color="neutral"
-                    onClick={() => setShowAllSessions(false)}
-                    size="xs"
-                    variant="text"
-                  >
-                    Show less
-                  </Button>
-                )}
-                {showAllSessions && chatListHasMoreRemoteSessions && loadMoreChatSessions && (
-                  <Button
-                    color="neutral"
-                    disabled={chatListMoreLoading}
-                    onClick={() => {
-                      void loadMoreChatSessions()
-                    }}
-                    size="xs"
-                    variant="text"
-                  >
-                    {chatListMoreLoading ? 'Loading…' : 'Load more'}
+                    View all
                   </Button>
                 )}
               </div>
