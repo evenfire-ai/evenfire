@@ -72,6 +72,11 @@ export function nextCatalogSequence(): number {
   return catalogSequence
 }
 
+/** The last catalog sequence handed out, without taking a new one. */
+export function currentCatalogSequence(): number {
+  return catalogSequence
+}
+
 function pruneExpiredSessionCatalogRequests(now = Date.now()): void {
   for (const [key, cached] of sessionCatalogRequests) {
     if (cached.expiresAt <= now) {

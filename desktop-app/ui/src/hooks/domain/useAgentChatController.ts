@@ -122,7 +122,7 @@ import type {
   Tone,
 } from '../../uiTypes'
 import { turnsToChatMessages } from '../sessionAdapter'
-import { useChatStore } from '../useChatStore'
+import { currentCatalogSequence, useChatStore } from '../useChatStore'
 import {
   type ReconcileChat,
   type ReconcileChatArgs,
@@ -137,6 +137,7 @@ import {
   type SessionStateProjection,
   createSessionFsmStore,
   projectSessionState,
+  settleIdleSnapshot,
 } from './sessionFsm'
 import {
   mapTrackerStatusToProgress,
@@ -583,7 +584,7 @@ export function useAgentChatController({
   // The store instance is stable for the hook's lifetime (per-mount, so test
   // renders stay isolated).
   const fsmStore = useRef<SessionFsmStore | null>(null)
-  if (!fsmStore.current) fsmStore.current = createSessionFsmStore()
+  if (!fsmStore.current) fsmStore.current = createSessionFsmStore({ currentCatalogSequence })
   const fsm = fsmStore.current
   const fsmMap = useSyncExternalStore(fsm.subscribe, fsm.getSnapshot)
   // §4.4 / §5d: the whole sidebar chat-list subsystem — the per-agent `chatList`
@@ -1101,6 +1102,9 @@ export function useAgentChatController({
       const snapshot = fsm.getSnapshot()
       for (const [chatKey, entry] of Object.entries(snapshot)) {
         if (entry.phase === 'idle') continue
+        // A badge only the session catalog set was never live on this device:
+        // reconciling it would wake its Host on every resume.
+        if (entry.source === 'catalog') continue
         void reconcileChatRef.current?.(chatKey, {
           reason: 'system_resume',
           taskIdHint: entry.activeTaskId,
@@ -2759,12 +2763,7 @@ export function useAgentChatController({
 
   const reconcileSettleIdle = useCallback<ReconcileChatDeps['settleIdle']>(
     async (chatKey, resp, snapshotEpoch, taskIdHint, stillRelevant) => {
-      fsm.dispatch(chatKey, {
-        type: 'SERVER_SNAPSHOT',
-        state: 'idle',
-        tokens: resp.tokens,
-        snapshotEpoch,
-      })
+      fsm.dispatch(chatKey, settleIdleSnapshot(resp, snapshotEpoch))
       const { agentRef, chatId } = parseTaskKey(chatKey)
       // Zombie-ack (epoch-anchored — correction > healing): the server reports
       // idle, so any residual tracker entry is a zombie (a stream-loss reconcile

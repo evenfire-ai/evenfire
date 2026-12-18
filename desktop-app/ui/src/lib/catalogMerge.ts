@@ -1,3 +1,4 @@
+import { compareText } from '@lib/compareText'
 import { type PendingRename, resolveSessionTitle } from '@lib/resolveSessionTitle'
 
 /**
@@ -57,8 +58,6 @@ interface SortableCatalogRow {
   agentRef?: string
   id?: string
 }
-
-const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
 /**
  * Newest first, then by Host and chat id, so the order of rows with the same
