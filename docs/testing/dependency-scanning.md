@@ -84,13 +84,16 @@ finding.
 
 Fix the finding, or add an entry to `scripts/ci/next-app-image.trivyignore.yaml`
 scoped to the exact package `paths` in the image, with `expired_at` and a
-`statement`. The current entries cover devDependencies (`vite`, `picomatch`,
-`undici` via `jsdom`) that the runtime stage copies with the full `npm ci`
-tree. Pruning devDependencies from the runtime stage would clear them.
+`statement`. The current entries cover devDependencies (`vite`, and `undici` via
+`jsdom`) that control-ui's runtime stage copies with its full `npm ci` tree. profile-ui prunes devDependencies before its runtime stage
+(`npm prune --omit=dev`), so they don't reach its image and it has no entries.
+Pruning them in control-ui too would clear the rest.
 
 The runtime stage removes the npm CLI that the `node` base image bundles, and
 the apps start with `node`, so findings in npm's own dependencies (such as
-`tar` or `undici`) don't reach the image. A finding in an Alpine package with a
+`tar` or `undici`) don't reach the image. The job starts each runtime image
+with its own command, as uid 10001 with every capability dropped, and fails
+unless `/` answers and npm is absent (`scripts/ci/check-next-image-starts.sh`). A finding in an Alpine package with a
 published fix goes in the runtime stage's `apk add` upgrade, with the minimum
 fixed version.
 

@@ -1,7 +1,8 @@
 name: Next.js supply chain
 
 # Checks the React build bundled inside next, in the installed tree and in the
-# runtime image, and Trivy-scans the control-ui and profile-ui images. Not a
+# runtime image, starts each runtime image as the cluster runs it, and
+# Trivy-scans the control-ui and profile-ui images. Not a
 # required check. It runs on a pull request only when the pull request changes
 # one of its inputs (the paths below), and in full on every push to dev and
 # main. scripts/tests/test-ci-side-workflows.sh, in the required Repo hygiene
@@ -84,6 +85,12 @@ jobs:
           docker run --rm --network none --entrypoint node
           -v "$GITHUB_WORKSPACE/scripts/ci:/opt/evenfire-ci:ro"
           "$IMAGE" /opt/evenfire-ci/check-next-bundled-react.mjs "/app/$APP"
+      - name: Start the runtime image as the cluster runs it
+        # The check above runs node directly, so nothing else starts the app.
+        # Its own ENTRYPOINT and CMD, as uid 10001 with every capability dropped
+        # (the pods' securityContext), on the port it EXPOSEs: / must answer 2xx
+        # or 3xx, and npm must be gone.
+        run: bash scripts/ci/check-next-image-starts.sh "$IMAGE"
       - name: Trivy image scan (HIGH/CRITICAL)
         run: >-
           docker run --rm
