@@ -37,6 +37,7 @@
  * turn with no Desktop binding) settles a card with no next card for the turn,
  * and writes no trace and emits no decision event.
  */
+import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { ToolError, ToolErrorCode } from '../core/errors'
 import type { AgentEvent, PendingApproval } from '../core/types'
 import { logger } from '../logger'
@@ -152,9 +153,20 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
-/** `Helper <label>: <tool display name>`, plus ` (N more waiting)` while cards wait behind it. */
-export function helperCardDisplayName(label: string, toolName: string, waiting: number): string {
-  const name = `Helper ${label}: ${getDisplayName(toolName)}`
+/**
+ * `Helper <label>: <tool name>`, plus ` (N more waiting)` while cards wait
+ * behind it. The tool name is the one the parent's own card shows on a
+ * Desktop turn: the approval's display override (`Evenfire` for a verified
+ * internal tool), else `getDisplayName`. The override is a non-enumerable
+ * property of the approval object, so pass the approval itself, not a copy.
+ */
+export function helperCardDisplayName(
+  label: string,
+  approval: PendingApproval,
+  waiting = 0
+): string {
+  const tool = pendingApprovalDisplayNameOverride(approval) ?? getDisplayName(approval.tool_name)
+  const name = `Helper ${label}: ${tool}`
   return waiting > 0 ? `${name} (${waiting} more waiting)` : name
 }
 
@@ -485,7 +497,7 @@ export class HelperApprovalBroker {
         return
       }
       const published = reporter.emitSuspended(
-        helperCardDisplayName(label, approval.tool_name, card.turn?.waiting.length ?? 0),
+        helperCardDisplayName(label, approval, card.turn?.waiting.length ?? 0),
         card.requestId,
         {
           reason: approval.reason ?? 'approval_required',

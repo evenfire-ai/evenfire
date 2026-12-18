@@ -14,7 +14,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { shellCardDescriptor } from '../../core/approval/shellCard'
-import { pendingApprovalWireFields } from '../../core/conversation/pendingApprovalView'
+import {
+  pendingApprovalDisplayNameOverride,
+  pendingApprovalWireFields,
+  setPendingApprovalDisplayNameOverride,
+} from '../../core/conversation/pendingApprovalView'
 import { ToolError, ToolErrorCode } from '../../core/errors'
 import type { Tool } from '../../core/interfaces'
 import { executeWithTimeout } from '../../core/orchestration/toolExecutionTimeout'
@@ -212,14 +216,17 @@ function shellApproval(requestId: string, command: string): PendingApproval {
 }
 
 /**
- * The parent's own card for the same call, published as the executor
- * publishes it (taskExecutor.ts, the `suspended` case of the approval result)
- * on a reporter with the same redaction.
+ * The parent's own card for the same call on a Desktop (rpc) turn, published
+ * as the executor publishes it (taskExecutor.ts, the `suspended` case of the
+ * approval result, with the rpc display-name override) on a reporter with the
+ * same redaction.
  */
 function parentCard(h: Harness, pending: PendingApproval): SuspendedEvent {
   const reporter = new SseProgressReporter(h.parentId, undefined, h.safety)
   const wire = pendingApprovalWireFields(pending)
-  const published = reporter.emitSuspended(getDisplayName(pending.tool_name), pending.request_id, {
+  const displayName =
+    pendingApprovalDisplayNameOverride(pending) ?? getDisplayName(pending.tool_name)
+  const published = reporter.emitSuspended(displayName, pending.request_id, {
     reason: pending.reason ?? 'approval_required',
     mcpServerName: pending.mcpServerName,
     alwaysApproveAllowed: wire.alwaysApproveAllowed,
@@ -991,6 +998,29 @@ describe('showing a helper card (test 30)', () => {
     expect(helper).not.toHaveProperty('shellCard')
     // The payload the session views read has none either.
     expect(h.agent.openHelperCardForSession(SESSION_KEY)).not.toHaveProperty('shellCard')
+  })
+
+  it("a verified internal tool's card shows the parent card's name override, Evenfire", () => {
+    const h = harness()
+    // The batch sets the override on a verified internal tool's approval
+    // (toolUseLoopToolBatch.ts); it is a non-enumerable property of this very
+    // object, which the helper hands to the broker as it is.
+    const pending = approval(randomUUID(), 'clerum__document_read')
+    pending.tool_kind = 'internal_tool'
+    setPendingApprovalDisplayNameOverride(pending, 'Evenfire')
+    const a = ask(h, 'docs', { approval: pending })
+    ask(h, 'b')
+
+    const parent = parentCard(h, pending)
+    expect(parent.displayName).toBe('Evenfire')
+    expect(getDisplayName(pending.tool_name)).toBe('Clerum')
+    expect(suspendedEvents(h).map(event => [event.requestId, event.displayName])).toEqual([
+      [a.requestId, 'Helper docs: Evenfire'],
+      [a.requestId, 'Helper docs: Evenfire (1 more waiting)'],
+    ])
+    expect(h.agent.openHelperCardForSession(SESSION_KEY)?.displayName).toBe(
+      'Helper docs: Evenfire (1 more waiting)'
+    )
   })
 
   it('publishes approval.requested through the activity wiring, with the parent task id', () => {
