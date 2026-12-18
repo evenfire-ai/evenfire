@@ -51,7 +51,6 @@ import {
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   ReplaceChatMessagesOptions,
   RpcAllowedServersResult,
@@ -71,6 +70,7 @@ import {
   TeamMember,
   TeamSummary,
   TokenMetadata,
+  WakeHostResult,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -633,8 +633,17 @@ declare global {
           taskId: string,
           hostRefs?: string[]
         ) => Promise<HostMessageResponse>
-        getHostStatus: (hostRef: string, hostRefs?: string[]) => Promise<HostRuntimeStatus>
-        prewarmHost: (hostRef: string, hostRefs?: string[]) => Promise<PrewarmHostResult>
+        getHostStatus: (
+          hostRef: string,
+          hostRefs?: string[],
+          options?: { timeoutMs?: number }
+        ) => Promise<HostRuntimeStatus>
+        /** 401/403 reject with the host-access message; every other failure resolves `unavailable`. */
+        wakeHost: (
+          hostRef: string,
+          options?: { fresh?: boolean; hostRefs?: string[] }
+        ) => Promise<WakeHostResult>
+        invalidateWake: (hostRef: string) => Promise<void>
         getHostActivity: (
           hostRef: string,
           limit?: number,

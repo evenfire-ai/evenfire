@@ -49,7 +49,7 @@ describe('useAppController Host hold and the session catalog cache', () => {
     )
     clerum.rpc.listSessions.mockImplementation(
       async (hostRef: string, _teamId: string | undefined, query?: ListSessionsQuery) => {
-        if (query?.limit === 1 || hostRef !== 'agent-x') return serverSessions([])
+        if (hostRef !== 'agent-x') return serverSessions([])
         heldHostPageReads += 1
         if (heldHostPageReads === 1) return staleCatalog.promise
         return serverSessions([{ agent: 'agent-x', chatId: 'c1', title: 'old' }])
@@ -95,5 +95,26 @@ describe('useAppController Host hold and the session catalog cache', () => {
     })
 
     expect(app.result.current.isHostAccessBlocked('agent-x')).toBe(false)
+  })
+  it('holding a Host drops its cached wake answer in main', async () => {
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
+      agentRef === 'agent-x' ? localIndex([{ id: 'c1', title: 'old' }]) : localIndex([])
+    )
+    clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+    clerum.rpc.renameSession.mockRejectedValue(await ipcHostAccessRevoked('rpc:renameSession'))
+
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
+    await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
+    expect(clerum.rpc.invalidateWake).not.toHaveBeenCalled()
+
+    await act(async () => {
+      await app.result.current.handleRenameChatForAgent('agent-x', 'c1', 'new')
+    })
+
+    expect(app.result.current.isHostAccessBlocked('agent-x')).toBe(true)
+    expect(clerum.rpc.invalidateWake).toHaveBeenCalledWith('agent-x')
   })
 })

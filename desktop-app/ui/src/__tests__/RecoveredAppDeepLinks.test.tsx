@@ -2384,9 +2384,12 @@ describe('App deep-link orchestration', () => {
       navigationIntentAlreadyStarted: true,
     })
 
+    // A shortcut on the agent already selected reveals its blank chat without
+    // waking the host: only a click on the tab is a choice to wake it.
     act(() => emitCommand?.('composer.focus'))
     expect(currentController.handleSelectChatAgent).toHaveBeenLastCalledWith('alpha', {
       selectLatest: false,
+      wake: false,
     })
   })
 
@@ -5393,6 +5396,7 @@ describe('App deep-link orchestration', () => {
         model.hasVerified = true
         const denied = await ipcHostAccessDenied('rpc:listSessions')
         const original = real.clerum.rpc.listSessions
+        const originalWake = real.clerum.rpc.wakeHost
         real.clerum.rpc.listSessions = vi.fn(async (host: string) => {
           if (host === 'agent-y') throw denied
           return { items: [] }
@@ -5408,10 +5412,13 @@ describe('App deep-link orchestration', () => {
             real.controller.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
           )
           await waitFor(() => expect(real.controller.current?.selectedAgent).toBe('agent-x'))
-          real.clerum.rpc.listSessions = vi.fn(async (host: string, _hosts, query) => {
-            if (host === 'agent-y' && (query as { limit?: number } | undefined)?.limit === 1)
+          // Re-selecting a held host verifies it with a fresh wake; its catalog
+          // reads answer again once the hold is released.
+          real.clerum.rpc.listSessions = vi.fn(async () => ({ items: [] }))
+          real.clerum.rpc.wakeHost = vi.fn(async (host: string, options?: { fresh?: boolean }) => {
+            if (host === 'agent-y' && options?.fresh)
               await real.scheduler.schedule(Promise.resolve(), 'host-verification')
-            return { items: [] }
+            return originalWake(host, options)
           })
           act(() =>
             real.controller.current!.handleSelectChatAgent('agent-y', { selectLatest: false })
@@ -5425,6 +5432,7 @@ describe('App deep-link orchestration', () => {
           compareBlank(model, real)
         } finally {
           real.clerum.rpc.listSessions = original
+          real.clerum.rpc.wakeHost = originalWake
         }
       },
       toString: () => 'supersede-host-verification',

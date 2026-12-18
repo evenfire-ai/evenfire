@@ -518,8 +518,11 @@ test('human journey — two Hosts, restart, cache, and two verified stateless wa
       await authenticatedWithoutRelogin(page)
       metrics.second_launch_to_authenticated_ms = Date.now() - launchStarted
 
-      // Observe the catalog-driven prewarm wake from authentication while the
-      // retained conversation opens from local cache before Ready is observed.
+      // Logging in asks no wake. Opening the session asks its host to wake
+      // (and its transcript read is wake-eligible), while the retained
+      // conversation paints from the local cache before Ready is observed.
+      // Until the session list moves off `listSessions`, reading the sidebar
+      // list can also wake the host, so readiness is observed from here.
       let readyObserved = false
       const readyObservation = waitForStatelessReady(
         270_000,
@@ -577,10 +580,10 @@ test('human journey — two Hosts, restart, cache, and two verified stateless wa
       const followPrompt = `Earlier I gave you a token. Reply with exactly that token followed by ${statelessFollowMarker}.`
       await humanType(composer, followPrompt)
       await expect(currentPage().getByTestId('send-button')).toBeEnabled()
-      // The catalog prewarm after reopen is measured separately by
+      // The wake after reopen (opening the session) is measured separately by
       // second_launch_to_stateless_ready_ms. This fresh snapshot proves that
       // the second send is itself a cold wake intent, not a continuation of
-      // that earlier prewarm window.
+      // that earlier wake window.
       const preClick = await readHostSnapshot(
         STATELESS_DEPLOYMENT,
         STATELESS_HOST_RESOURCE,

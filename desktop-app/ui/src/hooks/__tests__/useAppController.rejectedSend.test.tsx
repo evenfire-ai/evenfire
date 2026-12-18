@@ -67,8 +67,7 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
-// The follow-up read the send makes after a 403 asks for one session.
-const isFollowUpRead = (query: unknown) => (query as { limit?: number } | undefined)?.limit === 1
+// After a 403 the send's follow-up read is the wake-free status probe of the host.
 
 function serverTurn(number: number, userInput: string, response: string) {
   return {
@@ -358,7 +357,9 @@ describe('useAppController: a send the server rejects', () => {
         label: 'generic 403 with a read that fails 503',
         sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
         readError: () =>
-          ipcHttpError('rpc:listSessions', 503, 'Service Unavailable', { error: 'unavailable' }),
+          ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+            error: 'Internal Server Error',
+          }),
         chat: 'existing',
         document: false,
       },
@@ -366,7 +367,9 @@ describe('useAppController: a send the server rejects', () => {
         label: 'generic 403 with a read that fails 503',
         sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
         readError: () =>
-          ipcHttpError('rpc:listSessions', 503, 'Service Unavailable', { error: 'unavailable' }),
+          ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+            error: 'Internal Server Error',
+          }),
         chat: 'created by the send',
         document: false,
       },
@@ -384,10 +387,7 @@ describe('useAppController: a send the server rejects', () => {
         const readFailure = readError ? await readError() : null
         clerum.rpc.invokeHostMessage.mockImplementationOnce(async () => {
           if (readFailure) {
-            clerum.rpc.listSessions.mockImplementation(async (_hostRef, _hostRefs, query) => {
-              if (isFollowUpRead(query)) throw readFailure
-              return { items: [] }
-            })
+            clerum.rpc.getHostStatus.mockRejectedValue(readFailure)
           }
           throw sendFailure
         })
@@ -432,8 +432,8 @@ describe('useAppController: a send the server rejects', () => {
         })
 
         // Step 6: a second send is accepted.
-        clerum.rpc.listSessions.mockReset()
-        clerum.rpc.listSessions.mockResolvedValue({ items: [] })
+        clerum.rpc.getHostStatus.mockReset()
+        clerum.rpc.getHostStatus.mockResolvedValue({ hostRef: AGENT })
         await send(app, text)
         expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
         await waitFor(async () =>
@@ -457,12 +457,12 @@ describe('useAppController: a send the server rejects', () => {
       {
         label: 'generic 403 with the read answering host_access_revoked',
         sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
-        readError: () => ipcHostAccessRevoked('rpc:listSessions'),
+        readError: () => ipcHostAccessRevoked('rpc:getHostStatus'),
       },
       {
         label: 'host_access_denied with a denied read',
         sendError: () => ipcHostAccessDenied('rpc:invokeHostMessage'),
-        readError: () => ipcHostAccessDenied('rpc:listSessions'),
+        readError: () => ipcHostAccessDenied('rpc:getHostStatus'),
       },
     ]
     const payloads = [
@@ -480,7 +480,7 @@ describe('useAppController: a send the server rejects', () => {
         const sendFailure = await sendError()
         const readFailure = readError ? await readError() : null
         clerum.rpc.invokeHostMessage.mockImplementationOnce(async () => {
-          if (readFailure) clerum.rpc.listSessions.mockRejectedValue(readFailure)
+          if (readFailure) clerum.rpc.getHostStatus.mockRejectedValue(readFailure)
           throw sendFailure
         })
         const toastsBefore = app.result.current.toasts.length
@@ -1359,19 +1359,26 @@ describe('useAppController: a send the server rejects', () => {
           const exactText = '  held verification @mention\nsecond line  '
           expect(setComposerDraft(null, exactText, AGENT, ownerId)).toBe(true)
           const revision = getComposerDraftRevision(null, AGENT, ownerId)
-          clerum.rpc.listSessions.mockImplementation(async (hostRef: string, _hosts, query) => {
-            if (hostRef === 'agent-y' && isFollowUpRead(query)) {
-              await scheduler.schedule(Promise.resolve(), 'verify agent-y')
-              if (!allow) throw denial
+          // Re-selecting a held host verifies it with a fresh wake; its catalog
+          // reads answer again once the hold is released.
+          clerum.rpc.listSessions.mockImplementation(async () => ({ items: [] }))
+          const wakeDenial = await ipcHostAccessDenied('rpc:wakeHost')
+          const defaultWake = clerum.rpc.wakeHost.getMockImplementation()!
+          clerum.rpc.wakeHost.mockImplementation(
+            async (hostRef: string, options?: { fresh?: boolean }) => {
+              if (hostRef === 'agent-y' && options?.fresh) {
+                await scheduler.schedule(Promise.resolve(), 'verify agent-y')
+                if (!allow) throw wakeDenial
+              }
+              return defaultWake(hostRef, options)
             }
-            return { items: [] }
-          })
+          )
           try {
             act(() => app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false }))
             await waitFor(() => expect(scheduler.count()).toBe(1))
             expect(
-              clerum.rpc.listSessions.mock.calls.some(
-                ([hostRef, , query]) => hostRef === 'agent-y' && isFollowUpRead(query)
+              clerum.rpc.wakeHost.mock.calls.some(
+                ([hostRef, options]) => hostRef === 'agent-y' && options?.fresh === true
               )
             ).toBe(true)
             if (supersede) scheduler.schedule(Promise.resolve(), 'select agent-x')
@@ -1613,6 +1620,7 @@ describe('useAppController: a send the server rejects', () => {
         model.hasVerified = true
         const denial = await ipcHostAccessDenied('rpc:listSessions')
         const originalList = real.clerum.rpc.listSessions.getMockImplementation()
+        const originalWake = real.clerum.rpc.wakeHost.getMockImplementation()
         real.clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
           if (hostRef === 'agent-y') throw denial
           return { items: [] }
@@ -1626,11 +1634,14 @@ describe('useAppController: a send the server rejects', () => {
           )
           act(() => real.app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
           await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(AGENT))
-          real.clerum.rpc.listSessions.mockImplementation(
-            async (hostRef: string, _hosts, query) => {
-              if (hostRef === 'agent-y' && isFollowUpRead(query))
+          // Re-selecting a held host verifies it with a fresh wake; its catalog
+          // reads answer again once the hold is released.
+          real.clerum.rpc.listSessions.mockImplementation(async () => ({ items: [] }))
+          real.clerum.rpc.wakeHost.mockImplementation(
+            async (hostRef: string, options?: { fresh?: boolean }) => {
+              if (hostRef === 'agent-y' && options?.fresh)
                 await real.scheduler.schedule(Promise.resolve(), 'host-verification')
-              return { items: [] }
+              return originalWake!(hostRef, options)
             }
           )
           act(() =>
@@ -1646,6 +1657,7 @@ describe('useAppController: a send the server rejects', () => {
           syncDraft(model, real)
         } finally {
           if (originalList) real.clerum.rpc.listSessions.mockImplementation(originalList)
+          if (originalWake) real.clerum.rpc.wakeHost.mockImplementation(originalWake)
         }
       },
       toString: () => 'supersede held host verification',
@@ -2731,10 +2743,8 @@ describe('useAppController: a send the server rejects', () => {
     const { app, clerum } = await boot()
     const chatId = await createChat(app)
     const text = 'text whose follow-up read is overtaken'
-    const followUp = deferred<{ items: never[] }>()
-    clerum.rpc.listSessions.mockImplementation(async (_hostRef, _hostRefs, query) =>
-      isFollowUpRead(query) ? followUp.promise : { items: [] }
-    )
+    const followUp = deferred<{ hostRef: string }>()
+    clerum.rpc.getHostStatus.mockImplementation(() => followUp.promise)
     clerum.rpc.invokeHostMessage.mockRejectedValueOnce(
       await ipcGenericForbidden('rpc:invokeHostMessage')
     )
@@ -2743,9 +2753,9 @@ describe('useAppController: a send the server rejects', () => {
       pendingSend = sendFromCurrentComposer(app, text)
     })
     await waitFor(() =>
-      expect(clerum.rpc.listSessions.mock.calls.some(([, , query]) => isFollowUpRead(query))).toBe(
-        true
-      )
+      expect(clerum.rpc.getHostStatus).toHaveBeenCalledWith(AGENT, undefined, {
+        timeoutMs: 10_000,
+      })
     )
     await holdByDeniedRead(
       app,
@@ -2754,7 +2764,7 @@ describe('useAppController: a send the server rejects', () => {
       await ipcHostAccessDenied('rpc:loadSessionMessages')
     )
     await act(async () => {
-      followUp.resolve({ items: [] })
+      followUp.resolve({ hostRef: AGENT })
       await pendingSend
     })
 
@@ -3037,10 +3047,8 @@ describe('useAppController: a send the server rejects', () => {
     })
     const chatId = await createChat(app)
     const text = 'text rejected before a logout during the read'
-    const followUp = deferred<{ items: never[] }>()
-    clerum.rpc.listSessions.mockImplementation(async (_hostRef, _hostRefs, query) =>
-      isFollowUpRead(query) ? followUp.promise : { items: [] }
-    )
+    const followUp = deferred<{ hostRef: string }>()
+    clerum.rpc.getHostStatus.mockImplementation(() => followUp.promise)
     clerum.rpc.invokeHostMessage.mockRejectedValueOnce(
       await ipcGenericForbidden('rpc:invokeHostMessage')
     )
@@ -3049,9 +3057,9 @@ describe('useAppController: a send the server rejects', () => {
       pendingSend = sendFromCurrentComposer(app, text)
     })
     await waitFor(() =>
-      expect(clerum.rpc.listSessions.mock.calls.some(([, , query]) => isFollowUpRead(query))).toBe(
-        true
-      )
+      expect(clerum.rpc.getHostStatus).toHaveBeenCalledWith(AGENT, undefined, {
+        timeoutMs: 10_000,
+      })
     )
     // The send already emptied this chat's draft, so a draft of another chat
     // is what can show that the logout cleared the draft store.
@@ -3062,7 +3070,7 @@ describe('useAppController: a send the server rejects', () => {
     // Witness: the logout cleared the draft store.
     expect(getComposerDraft('another-chat', AGENT), 'draft of another chat').toBe('')
     await act(async () => {
-      followUp.resolve({ items: [] })
+      followUp.resolve({ hostRef: AGENT })
       await pendingSend
     })
 

@@ -30,6 +30,7 @@ import type { McpServerConnectorAction } from '../McpServerHealthTable.types'
 import { SharedFilesTab } from '../SharedFilesTab'
 import { ActivityDashboard } from './ActivityDashboard'
 import { AgentTitleSelector } from './AgentTitleSelector'
+import { ChatHostStatus } from './ChatHostStatus'
 import { ChatThread } from './ChatThread'
 import { ComposerPanel } from './ComposerPanel'
 import { ContextWindowIndicator } from './ContextWindowIndicator'
@@ -612,18 +613,11 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
           )}
           {isChatMode && activeChatId && (
             <div className="agent-chat-composer-dock">
-              {activeSessionState?.offlineMode || activeSessionState?.syncing ? (
-                <div
-                  className={`agent-chat-sync-indicator${
-                    activeSessionState.offlineMode ? ' agent-chat-sync-indicator--offline' : ''
-                  }`}
-                  role="status"
-                  aria-live="polite"
-                >
-                  <span className="agent-chat-sync-indicator-dot" aria-hidden="true" />
-                  {activeSessionState.offlineMode ? 'Offline — showing cached chat' : 'Syncing…'}
-                </div>
-              ) : null}
+              <ChatHostStatus
+                agentRef={selectedAgent}
+                syncing={Boolean(activeSessionState?.syncing)}
+                offline={Boolean(activeSessionState?.offlineMode)}
+              />
               <ComposerPanel />
             </div>
           )}

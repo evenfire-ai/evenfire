@@ -9,7 +9,14 @@ export interface NavigationContextValue {
   handleOpenAgentWorkspace: (agentName: string, route?: AgentWorkspaceRoute) => void
   handleSelectChatAgent: (
     agentName: string,
-    options?: { selectLatest?: boolean; chatId?: string; isRemote?: boolean; title?: string }
+    options?: {
+      selectLatest?: boolean
+      chatId?: string
+      isRemote?: boolean
+      title?: string
+      /** `false` for an implicit pick that must not wake the agent's host. */
+      wake?: boolean
+    }
   ) => void
   handleBackToAgents: () => void
   openSessionsSection: (agentFilter: string | null) => void

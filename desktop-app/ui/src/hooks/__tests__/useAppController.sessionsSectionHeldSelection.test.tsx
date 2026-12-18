@@ -6,12 +6,12 @@
  * not pull focus back to the chat or the agent workspace.
  *
  * The hold is produced by the real path (a rename rejected with the Electron-
- * wrapped Host-access error) and the verify by the real `listSessions(limit 1)`
- * call, held open with a deferred.
+ * wrapped Host-access error) and the verify by the real fresh `wakeHost` call
+ * (both variants select the held agent without `wake: false`), held open with a
+ * deferred.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
-import type { SessionsListResult } from '../../../../src/types'
 import {
   installAppControllerClerum,
   renderAppController,
@@ -44,19 +44,21 @@ describe('entering All sessions retires a held selection', () => {
     'a held %s resolved after "View all" leaves focus on All sessions',
     async (_label, variant) => {
       const { clerum } = installAppControllerClerum({ agentNames: [HELD_AGENT, 'agent-y'] })
-      const verify = deferred<SessionsListResult>()
+      const verify = deferred<void>()
       let verifyArmed = false
       let verifyCalls = 0
       clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
         agentRef === HELD_AGENT ? localIndex([{ id: 'c1', title: 'old' }]) : localIndex([])
       )
-      clerum.rpc.listSessions.mockImplementation(
-        async (hostRef: string, _token: unknown, query?: { limit?: number }) => {
-          if (verifyArmed && hostRef === HELD_AGENT && query?.limit === 1) {
+      clerum.rpc.listSessions.mockImplementation(async () => serverSessions([]))
+      const defaultWake = clerum.rpc.wakeHost.getMockImplementation()!
+      clerum.rpc.wakeHost.mockImplementation(
+        async (hostRef: string, options?: { fresh?: boolean }) => {
+          if (verifyArmed && hostRef === HELD_AGENT && options?.fresh) {
             verifyCalls += 1
-            return verify.promise
+            await verify.promise
           }
-          return serverSessions([])
+          return defaultWake(hostRef, options)
         }
       )
       clerum.rpc.renameSession.mockRejectedValue(await ipcHostAccessRevoked('rpc:renameSession'))
@@ -85,7 +87,7 @@ describe('entering All sessions retires a held selection', () => {
       expect(app.result.current.activeWorkspaceTab?.kind).toBe('sessions')
 
       await act(async () => {
-        verify.resolve(serverSessions([]))
+        verify.resolve()
         await verify.promise
       })
       await act(async () => {

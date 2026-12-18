@@ -65,6 +65,8 @@ function installClerumHarness() {
   const progressHandlers = new Map<string, ProgressHandler>()
   const loadSessionMessages = vi.fn(async () => ({ agent: 'trader', chatId: '', turns: [] }))
   const listSessions = vi.fn(async () => ({ items: [] }))
+  // The send's 403 follow-up is the wake-free status probe.
+  const getHostStatus = vi.fn(async () => ({ hostRef: 'trader' }))
   const appendMessages = vi.fn(async (agentRef: string, chatId: string, messages: unknown[]) => {
     const key = messageKey(agentRef, chatId)
     messagesByAgentChat.set(key, [...(messagesByAgentChat.get(key) || []), ...messages])
@@ -145,6 +147,7 @@ function installClerumHarness() {
       },
       rpc: {
         listSessions,
+        getHostStatus,
         loadSessionMessages,
         subscribeHostActivity: vi.fn(async () => async () => undefined),
         invokeHostMessage,
@@ -171,6 +174,7 @@ function installClerumHarness() {
     progressHandlers,
     loadSessionMessages,
     listSessions,
+    getHostStatus,
     seedMessage: (chatId: string, content: string) =>
       messagesByAgentChat.set(messageKey('trader', chatId), [
         { id: `message-${chatId}`, role: 'user', content, createdAt: new Date().toISOString() },
@@ -690,35 +694,37 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
       label: 'exact Host-wide 403',
       sendError: () => ipcHostAccessRevoked('rpc:invokeHostMessage'),
       readError: () =>
-        ipcHttpError('rpc:listSessions', 503, 'Service Unavailable', { error: 'unavailable' }),
+        ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+        }),
       revoked: true,
       uncertain: false,
     },
     {
-      label: 'host_access_denied 403 with readable catalog',
+      label: 'host_access_denied 403 with readable status',
       sendError: () => ipcHostAccessDenied('rpc:invokeHostMessage'),
       readError: null,
       revoked: false,
       uncertain: false,
     },
     {
-      label: 'generic 403 with readable catalog',
+      label: 'generic 403 with readable status',
       sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
       readError: null,
       revoked: false,
       uncertain: false,
     },
     {
-      label: 'generic 403 with denied catalog',
+      label: 'generic 403 with denied status',
       sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
-      readError: () => ipcGenericForbidden('rpc:listSessions'),
+      readError: () => ipcGenericForbidden('rpc:getHostStatus'),
       revoked: false,
       uncertain: true,
     },
     {
-      label: 'generic 403 with revoked catalog',
+      label: 'generic 403 with revoked status',
       sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
-      readError: () => ipcHostAccessRevoked('rpc:listSessions'),
+      readError: () => ipcHostAccessRevoked('rpc:getHostStatus'),
       revoked: true,
       uncertain: false,
     },
@@ -748,7 +754,7 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
     async ({ sendError, readError, revoked, uncertain }) => {
       const sendFailure = await sendError()
       const readFailure = readError ? await readError() : null
-      const { invokeHostMessage, listSessions } = installClerumHarness()
+      const { invokeHostMessage, getHostStatus } = installClerumHarness()
       invokeHostMessage.mockRejectedValueOnce(sendFailure)
       render(
         <AgentTaskTrackerProvider>
@@ -758,7 +764,7 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Create chat' }))
       await waitFor(() => expect(screen.getByTestId('active-chat-id').textContent).not.toBe(''))
       const chatId = screen.getByTestId('active-chat-id').textContent || ''
-      if (readFailure) listSessions.mockRejectedValue(readFailure)
+      if (readFailure) getHostStatus.mockRejectedValue(readFailure)
       fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
       await waitFor(() => expect(screen.getByTestId('send-state').textContent).toBe('settled'))
       // Liveness witness: the send reached the producer and failed with it.
