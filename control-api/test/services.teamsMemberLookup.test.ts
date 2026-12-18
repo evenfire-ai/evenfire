@@ -378,6 +378,108 @@ describe('Teams member lookup: tenant check (X4)', () => {
   )
 })
 
+describe('Teams member lookup: tenant ids compared without case (B-05)', () => {
+  // Tenant UUIDs with letters, so that case can differ.
+  const HEX_TENANT = 'abcdef12-3456-4abc-8def-0123456789ab'
+  const OTHER_HEX_TENANT = 'fedcba98-7654-4cba-8fed-ba9876543210'
+
+  function channelWithTenant(tenantId: string): CommunicationChannelResource {
+    const channel = teamsChannel()
+    channel.spec!.teamsSettings = { appName: 'Fixture Teams app', appId: APP_ID, tenantId }
+    return channel
+  }
+
+  it.each([
+    {
+      label: 'upper-case settings tenant, lower-case activity and member tenant',
+      settings: HEX_TENANT.toUpperCase(),
+      activity: HEX_TENANT,
+      member: HEX_TENANT,
+    },
+    {
+      label: 'lower-case settings tenant, upper-case activity and member tenant',
+      settings: HEX_TENANT,
+      activity: HEX_TENANT.toUpperCase(),
+      member: HEX_TENANT.toUpperCase(),
+    },
+    {
+      label: 'activity tenant differs from the settings tenant only in case',
+      settings: HEX_TENANT,
+      activity: HEX_TENANT.toUpperCase(),
+      member: HEX_TENANT,
+    },
+    {
+      label: 'member tenant differs from the settings tenant only in case',
+      settings: HEX_TENANT,
+      activity: HEX_TENANT,
+      member: HEX_TENANT.toUpperCase(),
+    },
+  ])(
+    'reaches the member call and returns email: $label',
+    async ({ settings, activity, member }) => {
+      const gateway = createLookupGateway({ channel: channelWithTenant(settings) })
+      const connector = installBotConnectorFake({
+        member: { kind: 'json', status: 200, body: memberAnswer({ tenantId: member }) },
+      })
+
+      const result = await lookupTeamsMemberEmail(
+        lookupCtx(gateway.gateway, { providerWorkspaceId: activity })
+      )
+
+      expect(result).toEqual({ kind: 'email', email: ANSWER_EMAIL })
+      expect(gateway.getSecretCalls).toEqual([`${NAMESPACE}/${SECRET_NAME}`])
+      expect(connector.calls.token).toHaveLength(1)
+      expect(connector.calls.member).toHaveLength(1)
+      expectOutcomeLog(REF, 'email')
+    }
+  )
+
+  it.each([
+    { label: 'upper-case other tenant', activity: OTHER_HEX_TENANT.toUpperCase() },
+    { label: 'lower-case other tenant', activity: OTHER_HEX_TENANT },
+  ])(
+    'still refuses an activity of another tenant ($label) with tenant_mismatch',
+    async ({ activity }) => {
+      const gateway = createLookupGateway({ channel: channelWithTenant(HEX_TENANT.toUpperCase()) })
+      const connector = installBotConnectorFake()
+
+      const result = await lookupTeamsMemberEmail(
+        lookupCtx(gateway.gateway, { providerWorkspaceId: activity })
+      )
+
+      expect(result).toEqual({ kind: 'refused_unremembered' })
+      expect(gateway.getResourceCalls).toEqual([`communicationchannels/${NAMESPACE}/${CHANNEL}`])
+      expect(gateway.getSecretCalls).toEqual([])
+      expect(connector.calls.token).toHaveLength(0)
+      expect(connector.calls.member).toHaveLength(0)
+      expectOutcomeLog(REF, 'refused_unremembered', 'tenant_mismatch')
+    }
+  )
+
+  it.each([
+    { label: 'upper-case other tenant', member: OTHER_HEX_TENANT.toUpperCase() },
+    { label: 'lower-case other tenant', member: OTHER_HEX_TENANT },
+  ])(
+    'still refuses a member answer of another tenant ($label) with refused_remembered',
+    async ({ member }) => {
+      const gateway = createLookupGateway({ channel: channelWithTenant(HEX_TENANT.toUpperCase()) })
+      const connector = installBotConnectorFake({
+        member: { kind: 'json', status: 200, body: memberAnswer({ tenantId: member }) },
+      })
+
+      const result = await lookupTeamsMemberEmail(
+        lookupCtx(gateway.gateway, { providerWorkspaceId: HEX_TENANT })
+      )
+
+      expect(result).toEqual({ kind: 'refused_remembered' })
+      expect(connector.calls.token).toHaveLength(1)
+      expect(connector.calls.member).toHaveLength(1)
+      const logged = expectOutcomeLog(REF, 'refused_remembered')
+      expect(logged).toEqual({ communicationChannelRef: REF, outcome: 'refused_remembered' })
+    }
+  )
+})
+
 describe('Teams member lookup: missing channel, projection or credentials (X4)', () => {
   it('fails when the channel is missing (404)', async () => {
     const gateway = createLookupGateway({ channel: null })
@@ -614,17 +716,28 @@ describe('Teams member lookup: token exchange failures (X4)', () => {
   }, 10_000)
 })
 
+// Bot Connector error bodies. The Bot Connector REST reference documents every
+// 4xx and 5xx body as an ErrorResponse object whose `error` is an Error object
+// with `code`, `message` and `innerHttpError`:
+// https://learn.microsoft.com/en-us/azure/bot-service/rest-api/bot-framework-rest-connector-api-reference
+// No Bot Framework SDK and no live capture exist in the repository, so these
+// bodies are built from that documented shape; the `message` values are
+// synthetic fixture text.
+function botConnectorError(code: string): { error: { code: string; message: string } } {
+  return { error: { code, message: 'fixture message' } }
+}
+
 describe('Teams member lookup: member request outcomes (X4)', () => {
   it.each<{ label: string; answer: FakeAnswer; outcome: string; providerError: string }>([
     {
       label: '403 BotNotInConversationRoster',
-      answer: { kind: 'json', status: 403, body: { error: 'BotNotInConversationRoster' } },
+      answer: { kind: 'json', status: 403, body: botConnectorError('BotNotInConversationRoster') },
       outcome: 'failed',
       providerError: 'BotNotInConversationRoster',
     },
     {
       label: '404 ConversationNotFound',
-      answer: { kind: 'json', status: 404, body: { error: 'ConversationNotFound' } },
+      answer: { kind: 'json', status: 404, body: botConnectorError('ConversationNotFound') },
       outcome: 'failed',
       providerError: 'ConversationNotFound',
     },
@@ -633,20 +746,32 @@ describe('Teams member lookup: member request outcomes (X4)', () => {
       answer: {
         kind: 'json',
         status: 404,
-        body: { error: 'MemberNotFoundInConversation' },
+        body: botConnectorError('MemberNotFoundInConversation'),
       },
       outcome: 'refused_unremembered',
       providerError: 'MemberNotFoundInConversation',
     },
     {
+      label: '404 with the flat body { error: "MemberNotFoundInConversation" }',
+      answer: { kind: 'json', status: 404, body: { error: 'MemberNotFoundInConversation' } },
+      outcome: 'failed',
+      providerError: 'http_404',
+    },
+    {
+      label: '404 whose error object has no code',
+      answer: { kind: 'json', status: 404, body: { error: { message: 'fixture message' } } },
+      outcome: 'failed',
+      providerError: 'http_404',
+    },
+    {
       label: '429',
-      answer: { kind: 'json', status: 429, body: { error: 'TooManyRequests_fixture' } },
+      answer: { kind: 'json', status: 429, body: botConnectorError('TooManyRequests_fixture') },
       outcome: 'failed',
       providerError: 'TooManyRequests_fixture',
     },
     {
       label: '5xx with a JSON error',
-      answer: { kind: 'json', status: 502, body: { error: 'BadGateway_fixture' } },
+      answer: { kind: 'json', status: 502, body: botConnectorError('BadGateway_fixture') },
       outcome: 'failed',
       providerError: 'BadGateway_fixture',
     },
@@ -718,6 +843,28 @@ describe('Teams member lookup: member request outcomes (X4)', () => {
     expect(connector.calls.member[0]!.hasSignal).toBe(true)
     expectOutcomeLog(REF, 'failed', 'timeout')
   }, 10_000)
+
+  it('the outcome line carries the provider code and never the provider message', async () => {
+    const gateway = createLookupGateway()
+    const connector = installBotConnectorFake({
+      member: {
+        kind: 'json',
+        status: 404,
+        body: {
+          error: { code: 'MemberNotFoundInConversation', message: 'fixture-secret-message' },
+        },
+      },
+    })
+
+    const result = await lookupTeamsMemberEmail(lookupCtx(gateway.gateway))
+
+    expect(result).toEqual({ kind: 'refused_unremembered' })
+    expect(connector.calls.member).toHaveLength(1)
+    // Liveness witness: the outcome line was written, with the code.
+    expectOutcomeLog(REF, 'refused_unremembered', 'MemberNotFoundInConversation')
+    expect(logLines.length).toBeGreaterThan(0)
+    expect(JSON.stringify(logLines)).not.toContain('fixture-secret-message')
+  })
 })
 
 describe('Teams member lookup: acceptance conditions (X4)', () => {

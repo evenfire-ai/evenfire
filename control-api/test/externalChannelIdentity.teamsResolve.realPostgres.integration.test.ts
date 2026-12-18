@@ -30,6 +30,9 @@ const testState = vi.hoisted(() => ({
   databasePool: null as unknown,
   identityLogger: null as Logger | null,
   lookupLogger: null as Logger | null,
+  // Spy on the transactions the product code opens; it always delegates to the
+  // real withTransaction on the test pool.
+  withTransactionSpy: null as { mock: { calls: unknown[] }; mockClear(): void } | null,
 }))
 
 vi.mock('../src/observability/logger.js', async importOriginal => {
@@ -63,13 +66,16 @@ vi.mock('../src/db.js', async importOriginal => {
       },
     }
   )
+  const withTransaction = vi.fn(<T>(work: (db: DbClient) => Promise<T>) =>
+    actual.withTransaction(work, testPool as unknown as Pool)
+  )
+  testState.withTransactionSpy = withTransaction
   return {
     ...actual,
     pool: testPool,
     corePool: testPool,
     rateLimitPool: testPool,
-    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
-      actual.withTransaction(work, testPool as unknown as Pool),
+    withTransaction,
   }
 })
 
@@ -532,12 +538,12 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       })
     })
 
-    it('R29: an active row with no object id is not matched at step 1 and the sender continues to the active identity', async () => {
+    it("R29: an active row with no object id is not matched at step 1; the sender continues to the active identity and that user gets the conversation's keyed row", async () => {
       const legacy = await insertUser('r29-legacy@example.test')
       const linked = await insertUser('r29-linked@example.test')
       await grantAccess(linked, F_T)
       await insertTeamsIdentity({ userId: linked })
-      await insertTeamsAccount({ userId: legacy, objectId: null })
+      const legacyRow = await insertTeamsAccount({ userId: legacy, objectId: null })
 
       const answer = await resolveThroughRoute(resolveBodyFor())
 
@@ -547,8 +553,21 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(await identities()).toEqual([
         expect.objectContaining({ user_id: linked, active: true }),
       ])
-      expect(await accounts()).toEqual([
-        expect.objectContaining({ user_id: legacy, provider_directory_user_id: null }),
+      const rows = await accounts()
+      expect(rows.find(row => row.id === legacyRow)).toMatchObject({
+        user_id: legacy,
+        provider_directory_user_id: null,
+        disabled_at: expect.any(String),
+      })
+      expect(rows.filter(row => row.disabled_at === null)).toEqual([
+        expect.objectContaining({
+          user_id: linked,
+          provider_user_id: SENDER_ID,
+          provider_directory_user_id: OBJECT_ID.toLowerCase(),
+          provider_channel_id: CONV,
+          communication_channel_ref: TEAMS_FIXTURE.teamsRef,
+          projected: true,
+        }),
       ])
     })
 
@@ -777,6 +796,191 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     })
   })
 
+  describe('rows the previous image wrote without a directory id (B-02)', () => {
+    // A legacy row is what the previous image's Teams code confirm writes after
+    // migration 0169 (during the rollout or after a rollback):
+    // `INSERT INTO workflow_approval_medium_accounts (user_id, medium,
+    // provider_user_id, provider_workspace_id, provider_channel_id,
+    // communication_channel_ref, verified_at, projected) VALUES (..., NOW(), false)`
+    // (control-api/src/services/workflowApprovalMediumLinkSessionService.ts:363-386@af2595792f).
+    // `insertTeamsAccount({ objectId: null })` writes the same columns, with no
+    // directory id, `projected = false` and no `disabled_at`.
+
+    async function insertPreference(userId: string, accountId: string): Promise<void> {
+      await pool.query(
+        `INSERT INTO user_notification_preferences
+           (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled)
+         VALUES ($1, 'teams', $2, true)`,
+        [userId, accountId]
+      )
+    }
+
+    async function preferredAccountOf(userId: string): Promise<string | null> {
+      const { rows } = await pool.query<{ preferred_account_id: string | null }>(
+        `SELECT preferred_account_id FROM user_notification_preferences WHERE user_id = $1`,
+        [userId]
+      )
+      expect(rows).toHaveLength(1)
+      return rows[0]!.preferred_account_id
+    }
+
+    it('R55: an active Teams row the previous image wrote without a directory id is disabled, and the sender is linked by email on the first message', async () => {
+      const user = await insertUser('r55-same@example.test')
+      await grantAccess(user, F_T)
+      const legacyRow = await insertTeamsAccount({ userId: user, objectId: null })
+      await insertPreference(user, legacyRow)
+      botFake.setMemberAnswer(memberAnswer({ email: 'r55-same@example.test' }))
+
+      const first = await resolveThroughRoute(resolveBodyFor())
+
+      expect(first).toEqual({ status: 200, body: { userId: user } })
+      expect(botFake.calls.member).toHaveLength(1)
+      expect(botFake.calls.token).toHaveLength(1)
+      expect(await identities()).toEqual([
+        expect.objectContaining({
+          user_id: user,
+          provider_scope_id: TENANT,
+          provider_account_id: OBJECT_ID.toLowerCase(),
+          origin: 'email',
+          active: true,
+        }),
+      ])
+      const rows = await accounts()
+      expect(rows.find(row => row.id === legacyRow)).toMatchObject({
+        provider_directory_user_id: null,
+        disabled_at: expect.any(String),
+      })
+      expect(rows.filter(row => row.disabled_at === null)).toEqual([
+        expect.objectContaining({
+          user_id: user,
+          provider_user_id: SENDER_ID,
+          provider_directory_user_id: OBJECT_ID.toLowerCase(),
+          provider_channel_id: CONV,
+          communication_channel_ref: TEAMS_FIXTURE.teamsRef,
+          projected: true,
+        }),
+      ])
+      expect(await preferredAccountOf(user)).toBeNull()
+
+      // Liveness witness: the second message is served from the keyed row by
+      // the account read at step 1, with no further token or member call.
+      const second = await resolveThroughRoute(resolveBodyFor())
+      expect(second).toEqual({ status: 200, body: { userId: user } })
+      expect(botFake.calls.member).toHaveLength(1)
+      expect(botFake.calls.token).toHaveLength(1)
+    })
+
+    it('R55: a previous-image row of another user is disabled, and the email-matched user is linked', async () => {
+      const previousUser = await insertUser('r55-previous@example.test')
+      const matchedUser = await insertUser('r55-matched@example.test')
+      // Only the email-matched user is granted access to the channel.
+      await grantAccess(matchedUser, F_T)
+      const legacyRow = await insertTeamsAccount({ userId: previousUser, objectId: null })
+      await insertPreference(previousUser, legacyRow)
+      botFake.setMemberAnswer(memberAnswer({ email: 'r55-matched@example.test' }))
+
+      const answer = await resolveThroughRoute(resolveBodyFor())
+
+      expect(answer).toEqual({ status: 200, body: { userId: matchedUser } })
+      expect(botFake.calls.member).toHaveLength(1)
+      const keyIdentities = (await identities()).filter(
+        row =>
+          row.medium === 'teams' &&
+          row.provider_scope_id === TENANT &&
+          row.provider_account_id === OBJECT_ID.toLowerCase() &&
+          row.active === true
+      )
+      expect(keyIdentities).toEqual([
+        expect.objectContaining({ user_id: matchedUser, origin: 'email' }),
+      ])
+      expect(keyIdentities.some(row => row.user_id === previousUser)).toBe(false)
+      const rows = await accounts()
+      expect(rows.find(row => row.id === legacyRow)).toMatchObject({
+        user_id: previousUser,
+        disabled_at: expect.any(String),
+      })
+      expect(rows.filter(row => row.disabled_at === null)).toEqual([
+        expect.objectContaining({
+          user_id: matchedUser,
+          provider_directory_user_id: OBJECT_ID.toLowerCase(),
+          communication_channel_ref: TEAMS_FIXTURE.teamsRef,
+          projected: true,
+        }),
+      ])
+      expect(await preferredAccountOf(previousUser)).toBeNull()
+    })
+
+    it("R55: a sender whose key already has an identity gets the conversation's row with the directory id over a previous-image row", async () => {
+      // The identity mirrors the email identity that linkIdentityAndAccountByEmail
+      // writes (insertIdentity(..., 'email'), externalChannelIdentityService.ts:692,
+      // :789-795). Sequence that produces this state: the person is email-linked
+      // on the new image; after a rollback, the previous image's code confirm
+      // writes a Teams row without a directory id in a conversation
+      // (workflowApprovalMediumLinkSessionService.ts:363-386@af2595792f); the next
+      // message on the new image resolves through the identity.
+      const user = await insertUser('r55-identity@example.test')
+      await grantAccess(user, F_T)
+      await insertTeamsIdentity({ userId: user, origin: 'email' })
+      const legacyRow = await insertTeamsAccount({ userId: user, objectId: null })
+
+      const answer = await resolveThroughRoute(resolveBodyFor())
+
+      expect(answer).toEqual({ status: 200, body: { userId: user } })
+      expect(botFake.calls.member).toHaveLength(0)
+      expect(botFake.calls.token).toHaveLength(0)
+      const rows = await accounts()
+      expect(rows.find(row => row.id === legacyRow)).toMatchObject({
+        provider_directory_user_id: null,
+        disabled_at: expect.any(String),
+      })
+      expect(rows.filter(row => row.disabled_at === null)).toEqual([
+        expect.objectContaining({
+          user_id: user,
+          provider_user_id: SENDER_ID,
+          provider_directory_user_id: OBJECT_ID.toLowerCase(),
+          provider_channel_id: CONV,
+          communication_channel_ref: TEAMS_FIXTURE.teamsRef,
+          projected: true,
+        }),
+      ])
+    })
+
+    it("R55: a resolve that step 1 answered from another channel's row never disables the receiving channel's keyed row", async () => {
+      const user = await insertUser('r55-two-refs@example.test')
+      await grantAccess(user, F_T)
+      setTeamsChannel({ name: TEAMS_FIXTURE.otherTeamsChannelName, accessUsers: [user] })
+      await insertTeamsIdentity({ userId: user, origin: 'email' })
+      const rowA = await insertTeamsAccount({ userId: user, ref: TEAMS_FIXTURE.teamsRef })
+      const rowB = await insertTeamsAccount({ userId: user, ref: TEAMS_FIXTURE.otherTeamsRef })
+      testState.withTransactionSpy!.mockClear()
+
+      const answerA = await resolveThroughRoute(resolveBodyFor())
+      const answerB = await resolveThroughRoute(
+        resolveBodyFor({ channelName: TEAMS_FIXTURE.otherTeamsChannelName })
+      )
+
+      expect(answerA).toEqual({ status: 200, body: { userId: user } })
+      expect(answerB).toEqual({ status: 200, body: { userId: user } })
+      // Liveness witness: exactly one of the two resolves reached the
+      // projection (step 1 answered it from the other ref's row); the other
+      // returned at step 1 without a transaction.
+      expect(testState.withTransactionSpy!.mock.calls).toHaveLength(1)
+      expect(botFake.calls.member).toHaveLength(0)
+      expect(botFake.calls.token).toHaveLength(0)
+      const active = (await accounts()).filter(row => row.disabled_at === null)
+      expect(active).toHaveLength(2)
+      expect(active.map(row => row.id).sort()).toEqual([rowA, rowB].sort())
+      for (const row of active) {
+        expect(row).toMatchObject({
+          user_id: user,
+          provider_directory_user_id: OBJECT_ID.toLowerCase(),
+          projected: false,
+          disabled_at: null,
+        })
+      }
+    })
+  })
+
   describe('refusals', () => {
     it('R26: a Teams message without tenant is refused by the route; without object id it answers 404, logs the channel ref and reads no channel, Secret or member', async () => {
       const routeUser = await insertUser('r26-route@example.test')
@@ -930,13 +1134,28 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         'token refused',
         { token: { kind: 'json', status: 400, body: { error: 'invalid_client' } } },
       ],
-      ['429', { member: { kind: 'json', status: 429, body: { error: 'TooManyRequests' } } }],
+      [
+        '429',
+        {
+          member: {
+            kind: 'json',
+            status: 429,
+            body: { error: { code: 'TooManyRequests', message: 'fixture message' } },
+          },
+        },
+      ],
       ['5xx', { member: { kind: 'json', status: 503, body: {} } }],
       ['body not JSON', { member: { kind: 'text', status: 200, body: '<html>proxy</html>' } }],
       ['network error', { member: { kind: 'networkError', error: new Error('socket hang up') } }],
       [
         'bot not in conversation',
-        { member: { kind: 'json', status: 403, body: { error: 'BotNotInConversationRoster' } } },
+        {
+          member: {
+            kind: 'json',
+            status: 403,
+            body: { error: { code: 'BotNotInConversationRoster', message: 'fixture message' } },
+          },
+        },
       ],
     ] as const)(
       'R45: %s answers 502 email_lookup_failed and stores nothing',
@@ -969,7 +1188,9 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       botFake.setMemberAnswer({
         kind: 'json',
         status: 404,
-        body: { error: 'MemberNotFoundInConversation' },
+        // The documented Bot Connector ErrorResponse shape (see
+        // services.teamsMemberLookup.test.ts for the reference page).
+        body: { error: { code: 'MemberNotFoundInConversation', message: 'fixture message' } },
       })
 
       const capture = captureLogs()

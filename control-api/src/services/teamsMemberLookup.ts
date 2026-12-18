@@ -101,9 +101,11 @@ export async function lookupTeamsMemberEmail(
 
   // The message's tenant must be the channel's tenant before the credentials
   // are read. A message without a tenant, or of another tenant, never triggers
-  // a Secret read or a token request.
+  // a Secret read or a token request. Tenant ids are UUIDs compared without
+  // case: the channel's tenant is operator-typed and may be upper case, while
+  // Microsoft sends its own.
   const messageTenant = (ctx.providerWorkspaceId ?? '').trim()
-  if (!messageTenant || messageTenant !== projection.tenantId) {
+  if (!messageTenant || messageTenant.toLowerCase() !== projection.tenantId.toLowerCase()) {
     return finish(ref, { kind: 'refused_unremembered' }, 'tenant_mismatch')
   }
 
@@ -162,7 +164,13 @@ export async function lookupTeamsMemberEmail(
   const record = parseFailed ? null : recordValue(parsed)
 
   if (!response.ok) {
-    const providerError = nonEmptyString(record?.error) ?? `http_${response.status}`
+    // Bot Connector answers every 4xx and 5xx with an ErrorResponse object,
+    // `{ error: { code, message, innerHttpError } }`. Only `error.code` is read;
+    // the message and the inner HTTP error are never read or logged. A body
+    // without that code (not JSON, an `error` that is not an object, a missing
+    // or empty code) is reported by its HTTP status.
+    const providerError =
+      nonEmptyString(recordValue(record?.error)?.code) ?? `http_${response.status}`
     if (response.status === 404 && providerError === 'MemberNotFoundInConversation') {
       return finish(ref, { kind: 'refused_unremembered' }, providerError)
     }
@@ -177,7 +185,7 @@ export async function lookupTeamsMemberEmail(
     return finish(ref, { kind: 'refused_remembered' })
   }
   const memberTenantId = nonEmptyString(record.tenantId)
-  if (!memberTenantId || memberTenantId !== projection.tenantId) {
+  if (!memberTenantId || memberTenantId.toLowerCase() !== projection.tenantId.toLowerCase()) {
     return finish(ref, { kind: 'refused_remembered' })
   }
   if (nonEmptyString(record.userRole) !== 'user') {
