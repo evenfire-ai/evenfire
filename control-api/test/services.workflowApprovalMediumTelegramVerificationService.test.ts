@@ -11,6 +11,7 @@ import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
+  telegramApprovalTargetIdOrNull,
   telegramProviderEventCodeHash,
   userCanAccessTelegramCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
@@ -374,6 +375,21 @@ describe('Telegram workflow approval medium verification', () => {
     const gateway = new MockGateway('channels')
     await seedTelegramChannel(gateway, 'agent-a')
     const getResource = vi.spyOn(gateway, 'getResource')
+    const missingTargetId = telegramApprovalTargetIdOrNull('channels', 'agent-b-telegram')
+    if (!missingTargetId) throw new Error('agent-b-telegram is not a Kubernetes name')
+    mockedQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: 'challenge-1',
+          userId: 'user-1',
+          userEmail: 'user@example.com',
+          targetId: missingTargetId,
+          isExpired: false,
+          consumedAt: null,
+        },
+      ],
+      rowCount: 1,
+    } as never)
 
     await expect(
       confirmTelegramProviderEventChallenge({
@@ -386,13 +402,13 @@ describe('Telegram workflow approval medium verification', () => {
         providerTarget: telegramProviderTarget('agent-b'),
       })
     ).resolves.toEqual({ ok: false, error: 'challenge_not_found' })
-    // Witness: the named channel was read before any challenge query.
+    // Witness: the lookup ran and the named channel was read once.
+    expect(mockedQuery).toHaveBeenCalledTimes(1)
     expect(getResource).toHaveBeenCalledWith(
       'communicationchannels',
       'agent-b-telegram',
       'channels'
     )
-    expect(mockedQuery).not.toHaveBeenCalled()
     expect(mockedWithTransaction).not.toHaveBeenCalled()
     const channel = (await gateway.getResource(
       'communicationchannels',

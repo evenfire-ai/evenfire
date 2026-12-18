@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import { ApiException } from '@kubernetes/client-node'
 import { randomBytes } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import request from 'supertest'
@@ -14,6 +15,7 @@ import { telegramCodeConfirmSenderKey } from '../src/services/workflowApprovalMe
 import {
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
+  telegramProviderEventCodeHash,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import {
   HCC_STANDALONE_RECIPE_NAME,
@@ -71,7 +73,7 @@ const ATTEMPTS = 10
 const FIXTURE_READ = '/* fixture read */'
 const CONFIRM_PATH = '/workflow-approval-mediums/telegram/challenges/confirm-provider-event'
 
-type Caller = 'hostA' | 'hostB' | 'recipe'
+type Caller = 'hostA' | 'hostB' | 'hostBA' | 'recipe'
 type BodyTarget = {
   hostRef: string
   communicationChannelNamespace: string
@@ -90,6 +92,14 @@ function tokenFor(caller: Caller): string {
       config.sandboxNamespace,
       'fixture-recipe',
       [`${config.sandboxNamespace}/fixture-recipe`],
+      { scopes: [SCOPE] }
+    ).token
+  }
+  if (caller === 'hostBA') {
+    return issueMcpHostControlJwt(
+      config.hostsNamespace,
+      HCC_STANDALONE_RECIPE_NAME,
+      [HOST_B, HOST_A],
       { scopes: [SCOPE] }
     ).token
   }
@@ -218,6 +228,15 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     ).length
   }
 
+  function challengeLookups(): number {
+    return statements.filter(
+      text =>
+        !text.includes(FIXTURE_READ) &&
+        /SELECT[\s\S]*FROM workflow_approval_medium_challenges/i.test(text) &&
+        !/FOR UPDATE/i.test(text)
+    ).length
+  }
+
   function challengeLocks(): number {
     return statements.filter(
       text =>
@@ -233,15 +252,21 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
   }
 
   // The ordered non-limiter statements and channel reads since the last reset.
-  function io(): string[] {
-    return [...ioEvents]
-  }
-
   function resetIo(): void {
     getResource.mockClear()
     mutateResource.mockClear()
     statements.length = 0
     ioEvents.length = 0
+  }
+
+  function hideChannelFieldOnce(field: 'hostRef' | 'credentialsSecretRef'): void {
+    getResource.mockImplementationOnce(async (plural, name, namespace) => {
+      const current = structuredClone(await realGetResource(plural, name, namespace)) as {
+        spec?: Record<string, unknown>
+      }
+      if (current.spec) delete current.spec[field]
+      return current
+    })
   }
 
   async function confirmThrough(
@@ -448,7 +473,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
     })
 
     it.each([
-      ['answers 404 challenge_not_found with the same reads for any code', 'hostB'],
+      ['answers 404 challenge_not_found for a caller that does not own the channel', 'hostB'],
       ['answers 404 challenge_not_found to a recipe token', 'recipe'],
     ] as const)('%s', async (_title, caller) => {
       const challenge = await createChallenge('tg-a')
@@ -456,10 +481,9 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       const rowBefore = await challengeState(challenge.id)
 
       const live = await confirm(caller, confirmBody(challenge.code, target('tg-a', HOST_A)))
-      const liveIo = io()
-      // Witness: the channel read ran.
+      // Witness: the lookup ran and the matched row's channel was read once.
+      expect(challengeReads()).toBe(1)
       expect(channelReads('tg-a')).toBe(1)
-      expect(challengeReads()).toBe(0)
       expect(challengeLocks()).toBe(0)
       resetIo()
 
@@ -467,14 +491,14 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
         caller,
         confirmBody(otherCode(challenge.code), target('tg-a', HOST_A))
       )
-      expect(channelReads('tg-a')).toBe(1)
-      expect(challengeReads()).toBe(0)
+      // Witness: the lookup ran; a code with no row reads no channel.
+      expect(challengeReads()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
       expect(challengeLocks()).toBe(0)
 
       expect(live.status).toBe(404)
       expect(live.body).toEqual({ error: 'challenge_not_found' })
       expect(miss).toEqual(live)
-      expect(liveIo).toEqual(io())
       expect(mutateResource).not.toHaveBeenCalled()
       expect(await channelSpec('tg-a')).toEqual(seededSpec)
       expect(await accountRows()).toBe(0)
@@ -491,9 +515,9 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
 
       expect(res.status).toBe(404)
       expect(res.body).toEqual({ error: 'challenge_not_found' })
-      // Witness: the named channel was read and the lookup ran.
-      expect(channelReads('tg-b')).toBe(1)
+      // Witness: the lookup ran and no channel was read.
       expect(challengeReads()).toBe(1)
+      expect(channelReads('tg-b')).toBe(0)
       expect(channelReads('tg-a')).toBe(0)
       expect(challengeLocks()).toBe(0)
       expect(mutateResource).not.toHaveBeenCalled()
@@ -501,7 +525,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       await expectHostAConfirms(challenge.code)
     })
 
-    it('answers 404 challenge_not_found and reads each named channel once', async () => {
+    it("answers 404 challenge_not_found and reads only the row's channel", async () => {
       const challenge = await createChallenge('tg-a')
 
       const res = await confirm(
@@ -514,9 +538,10 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
 
       expect(res.status).toBe(404)
       expect(res.body).toEqual({ error: 'challenge_not_found' })
-      expect(channelReads('tg-b')).toBe(1)
-      expect(channelReads('tg-a')).toBe(1)
+      // Witness: the lookup ran and only the row's channel was read.
       expect(challengeReads()).toBe(1)
+      expect(channelReads('tg-b')).toBe(0)
+      expect(channelReads('tg-a')).toBe(1)
       expect(challengeLocks()).toBe(0)
       expect(mutateResource).not.toHaveBeenCalled()
 
@@ -536,30 +561,6 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       await expectHostAConfirms(challenge.code)
     })
 
-    it('answers 404 challenge_not_found when the two reads of the channel return different hostRefs', async () => {
-      const challenge = await createChallenge('tg-a')
-      const rowBefore = await challengeState(challenge.id)
-      getResource.mockImplementationOnce(async (plural, name, namespace) => {
-        const current = (await realGetResource(plural, name, namespace)) as {
-          spec: Record<string, unknown>
-        }
-        return { ...structuredClone(current), spec: { ...current.spec, hostRef: HOST_B } }
-      })
-
-      const res = await confirm('hostB', confirmBody(challenge.code, target('tg-a', HOST_A)))
-
-      expect(res.status).toBe(404)
-      expect(res.body).toEqual({ error: 'challenge_not_found' })
-      // Witness: the request reached the second read of the channel.
-      expect(channelReads('tg-a')).toBe(2)
-      expect(challengeReads()).toBe(1)
-      expect(challengeLocks()).toBe(0)
-      expect(mutateResource).not.toHaveBeenCalled()
-      expect(await challengeState(challenge.id)).toEqual(rowBefore)
-
-      await expectHostAConfirms(challenge.code)
-    })
-
     it('answers 200 when the request also names a channel that does not exist and a name that is not a Kubernetes name', async () => {
       const challenge = await createChallenge('tg-a')
 
@@ -573,33 +574,310 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       )
 
       expect(res.status).toBe(200)
-      expect(channelReads('gone')).toBe(1)
+      // Witness: the row's channel was read once; the other names were not read.
+      expect(channelReads('tg-a')).toBe(1)
+      expect(channelReads('gone')).toBe(0)
       expect(channelReads('UPPER')).toBe(0)
     })
 
-    it('answers 500 when the channel read throws an error without a status', async () => {
+    type OwnershipRow = {
+      state: 'live' | 'consumed' | 'expired'
+      caller: Caller
+      mode: 'owned' | 'no-owner' | 'deleted'
+      expectedStatus: 200 | 404 | 409
+      expectedError?: string
+    }
+    const ownershipRows: OwnershipRow[] = [
+      { state: 'live', caller: 'hostB', mode: 'owned', expectedStatus: 404 },
+      { state: 'consumed', caller: 'hostB', mode: 'owned', expectedStatus: 404 },
+      { state: 'expired', caller: 'hostB', mode: 'owned', expectedStatus: 404 },
+      { state: 'live', caller: 'hostA', mode: 'no-owner', expectedStatus: 404 },
+      { state: 'consumed', caller: 'hostA', mode: 'no-owner', expectedStatus: 404 },
+      { state: 'expired', caller: 'hostA', mode: 'no-owner', expectedStatus: 404 },
+      { state: 'live', caller: 'hostA', mode: 'deleted', expectedStatus: 404 },
+      { state: 'consumed', caller: 'hostA', mode: 'deleted', expectedStatus: 404 },
+      { state: 'expired', caller: 'hostA', mode: 'deleted', expectedStatus: 404 },
+      {
+        state: 'expired',
+        caller: 'hostA',
+        mode: 'owned',
+        expectedStatus: 409,
+        expectedError: 'challenge_expired',
+      },
+      { state: 'live', caller: 'hostBA', mode: 'owned', expectedStatus: 200 },
+    ]
+    it.each(ownershipRows)(
+      'a row on a named channel the caller does not own answers as no row',
+      async row => {
+        const challenge = await createChallenge('tg-a')
+        if (row.state === 'consumed') {
+          const updated = await pool.query(
+            `UPDATE workflow_approval_medium_challenges
+                SET consumed_at = NOW()
+              WHERE id = $1`,
+            [challenge.id]
+          )
+          expect(updated.rowCount).toBe(1)
+        } else if (row.state === 'expired') {
+          const updated = await pool.query(
+            `UPDATE workflow_approval_medium_challenges
+                SET expires_at = NOW() - interval '1 second'
+              WHERE id = $1`,
+            [challenge.id]
+          )
+          expect(updated.rowCount).toBe(1)
+        }
+        const rowBefore = await challengeState(challenge.id)
+        resetIo()
+        if (row.mode === 'no-owner') hideChannelFieldOnce('hostRef')
+        if (row.mode === 'deleted') {
+          await gateway.deleteResource('communicationchannels', 'tg-a', NS)
+        }
+
+        const answer = await confirm(
+          row.caller,
+          confirmBody(challenge.code, target('tg-a', HOST_A))
+        )
+
+        // Witness: the row's channel was read once.
+        expect(getResource).toHaveBeenCalledTimes(1)
+        expect(getResource).toHaveBeenCalledWith('communicationchannels', 'tg-a', NS)
+        expect(answer.status).toBe(row.expectedStatus)
+        if (row.expectedStatus === 200) {
+          expect(answer.body).toMatchObject({
+            ok: true,
+            accountId: expect.any(String),
+            userEmail: 'telegram-user@example.test',
+          })
+          expect(mutateResource).toHaveBeenCalledTimes(1)
+        } else {
+          expect(answer.body).toEqual({
+            error: row.expectedError ?? 'challenge_not_found',
+          })
+          expect(mutateResource).not.toHaveBeenCalled()
+          expect(await challengeState(challenge.id)).toEqual(rowBefore)
+        }
+      }
+    )
+
+    it("a confirm reads only the row's channel", async () => {
+      const otherNames = Array.from({ length: 20 }, (_, index) => `tg-other-${index + 1}`)
+      const primaryTarget = target('tg-a', HOST_A)
+      const manyTargets = otherNames.map(name => target(name, HOST_A))
       const challenge = await createChallenge('tg-a')
-      getResource.mockRejectedValueOnce(new Error('apiserver unavailable'))
+      const failingRead = Object.assign(new Error('unexpected channel read'), {
+        statusCode: 500,
+      })
+      getResource.mockImplementation(async (plural, name, namespace) => {
+        if (plural === 'communicationchannels' && name !== 'tg-a') throw failingRead
+        return realGetResource(plural, name, namespace)
+      })
 
-      const res = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      const answer = await confirm('hostA', confirmBody(challenge.code, primaryTarget, manyTargets))
+      expect(answer.status).toBe(200)
+      expect(answer.body).toMatchObject({
+        ok: true,
+        accountId: expect.any(String),
+        userEmail: 'telegram-user@example.test',
+      })
+      // Witness: the row's channel was read once, before the association.
+      expect(getResource).toHaveBeenCalledTimes(1)
+      expect(getResource).toHaveBeenCalledWith('communicationchannels', 'tg-a', NS)
+      expect(mutateResource).toHaveBeenCalledTimes(1)
+      expect(getResource.mock.invocationCallOrder[0]).toBeLessThan(
+        mutateResource.mock.invocationCallOrder[0]!
+      )
 
-      expect(res.status).toBe(500)
-      expect(res.body).toMatchObject({ error: 'Internal Server Error' })
-      expect(channelReads('tg-a')).toBe(1)
+      resetIo()
+      const miss = await confirm(
+        'hostA',
+        confirmBody(otherCode(challenge.code), primaryTarget, manyTargets)
+      )
+      expect(miss.status).toBe(404)
+      expect(miss.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the lookup ran; with no row there was no channel read.
+      expect(challengeReads()).toBe(1)
+      expect(getResource).not.toHaveBeenCalled()
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      const live = await createChallenge('tg-a')
+      resetIo()
+      const invalid = await confirm('hostA', confirmBody(live.code, target('UPPER', HOST_A)))
+      expect(invalid.status).toBe(404)
+      expect(invalid.body).toEqual({ error: 'challenge_not_found' })
       expect(challengeReads()).toBe(0)
+      expect(getResource).not.toHaveBeenCalled()
+      expect(mutateResource).not.toHaveBeenCalled()
 
-      await expectHostAConfirms(challenge.code)
+      // Witness: adding tg-a as a second named pair runs one lookup.
+      resetIo()
+      const withTgA = await confirm(
+        'hostA',
+        confirmBody(live.code, target('UPPER', HOST_A), [target('tg-a', HOST_A)])
+      )
+      expect(withTgA.status).toBe(200)
+      expect(challengeLookups()).toBe(1)
+      expect(getResource).toHaveBeenCalledTimes(1)
+      expect(getResource).toHaveBeenCalledWith('communicationchannels', 'tg-a', NS)
     })
 
-    it('answers 403 when the channel read throws a 403', async () => {
+    it("an error of the read of the row's channel is answered by its class", async () => {
+      const errorRows = [
+        {
+          expectedStatus: 403,
+          expectedError: 'channel read forbidden',
+          makeError: () =>
+            new ApiException(
+              403,
+              'Forbidden',
+              {
+                kind: 'Status',
+                apiVersion: 'v1',
+                status: 'Failure',
+                message: 'channel read forbidden',
+                reason: 'Forbidden',
+                code: 403,
+              },
+              {}
+            ),
+        },
+        {
+          expectedStatus: 429,
+          expectedError: 'Too Many Requests',
+          makeError: () =>
+            new ApiException(
+              429,
+              'Too Many Requests',
+              {
+                kind: 'Status',
+                apiVersion: 'v1',
+                status: 'Failure',
+                reason: 'TooManyRequests',
+                code: 429,
+              },
+              {}
+            ),
+        },
+        {
+          expectedStatus: 500,
+          expectedError: 'Internal Server Error',
+          makeError: () =>
+            new ApiException(
+              500,
+              'Internal Server Error',
+              {
+                kind: 'Status',
+                apiVersion: 'v1',
+                status: 'Failure',
+                message: 'backend exploded',
+                reason: 'InternalError',
+                code: 500,
+              },
+              {}
+            ),
+        },
+        {
+          expectedStatus: 500,
+          expectedError: 'Internal Server Error',
+          makeError: () => new Error('apiserver unavailable'),
+        },
+      ]
+
+      for (const row of errorRows) {
+        const challenge = await createChallenge('tg-a')
+        const rowBefore = await challengeState(challenge.id)
+        resetIo()
+        getResource.mockImplementationOnce(async () => {
+          throw row.makeError()
+        })
+
+        const answer = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+        expect(answer.status).toBe(row.expectedStatus)
+        if (row.expectedStatus < 500) {
+          expect(answer.body).toEqual({
+            error: row.expectedError,
+            correlationId: expect.any(String),
+          })
+        } else {
+          expect(answer.body).toMatchObject({ error: row.expectedError })
+        }
+        // Witness: the lookup ran and the row's channel was read exactly once.
+        expect(challengeReads()).toBe(1)
+        expect(getResource).toHaveBeenCalledTimes(1)
+        expect(getResource).toHaveBeenCalledWith('communicationchannels', 'tg-a', NS)
+        expect(mutateResource).not.toHaveBeenCalled()
+        expect(await challengeState(challenge.id)).toEqual(rowBefore)
+
+        // Closing witness: with the read restored, the code confirms.
+        await expectHostAConfirms(challenge.code)
+      }
+
+      const controlChallenge = await createChallenge('tg-a')
+      const controlRowBefore = await challengeState(controlChallenge.id)
+      let noRowCode = '000000'
+      for (let candidate = 0; ; candidate += 1) {
+        noRowCode = String(candidate).padStart(6, '0')
+        const existing = await pool.query(
+          `${FIXTURE_READ} SELECT 1 FROM workflow_approval_medium_challenges WHERE code_hash = $1`,
+          [telegramProviderEventCodeHash(noRowCode)]
+        )
+        if ((existing.rowCount ?? 0) === 0) break
+      }
+      expect(telegramProviderEventCodeHash(noRowCode)).not.toBe(
+        telegramProviderEventCodeHash(controlChallenge.code)
+      )
+      resetIo()
+      getResource.mockImplementationOnce(async () => {
+        throw new Error('apiserver unavailable')
+      })
+
+      const control = await confirm('hostA', confirmBody(noRowCode, target('tg-a', HOST_A)))
+      expect(control.status).toBe(404)
+      expect(control.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the lookup ran; with no row nothing was read or written.
+      expect(challengeReads()).toBe(1)
+      expect(getResource).not.toHaveBeenCalled()
+      expect(mutateResource).not.toHaveBeenCalled()
+      expect(await challengeState(controlChallenge.id)).toEqual(controlRowBefore)
+    })
+
+    it('a channel the caller does not own answers not found even when it is not ready', async () => {
       const challenge = await createChallenge('tg-a')
-      getResource.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { statusCode: 403 }))
+      const rowBefore = await challengeState(challenge.id)
+      hideChannelFieldOnce('credentialsSecretRef')
 
-      const res = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
-
-      expect(res.status).toBe(403)
+      const throughB = await confirm('hostB', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(throughB.status).toBe(404)
+      expect(throughB.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: one read of the row's channel.
       expect(channelReads('tg-a')).toBe(1)
-      expect(challengeReads()).toBe(0)
+      expect(mutateResource).not.toHaveBeenCalled()
+
+      resetIo()
+      hideChannelFieldOnce('credentialsSecretRef')
+      const throughA = await confirm('hostA', confirmBody(challenge.code, target('tg-a', HOST_A)))
+      expect(throughA.status).toBe(409)
+      expect(throughA.body).toEqual({ error: 'telegram_target_not_ready' })
+      expect(channelReads('tg-a')).toBe(1)
+      expect(mutateResource).not.toHaveBeenCalled()
+      expect(await challengeState(challenge.id)).toEqual(rowBefore)
+    })
+
+    it('answers 404 challenge_not_found for a code that has no row', async () => {
+      const challenge = await createChallenge('tg-a')
+      const rowBefore = await challengeState(challenge.id)
+      const noRowCode = otherCode(challenge.code)
+      expect(noRowCode).not.toBe(challenge.code)
+      resetIo()
+
+      const res = await confirm('hostA', confirmBody(noRowCode, target('tg-a', HOST_A)))
+      expect(res.status).toBe(404)
+      expect(res.body).toEqual({ error: 'challenge_not_found' })
+      // Witness: the lookup ran; with no row nothing was read or written.
+      expect(challengeReads()).toBe(1)
+      expect(channelReads('tg-a')).toBe(0)
+      expect(mutateResource).not.toHaveBeenCalled()
+      expect(await challengeState(challenge.id)).toEqual(rowBefore)
 
       await expectHostAConfirms(challenge.code)
     })
@@ -659,9 +937,9 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       )
       const hostKey = `code-confirm-host:${HOST_A}`
       const hostCounterBefore = await counterOf(hostKey)
-      // Witness: the admitted attempts counted the Host and read the channel.
+      // Witness: the admitted attempts counted the Host and ran the lookup.
       expect(hostCounterBefore).toBeGreaterThan(0)
-      expect(channelReads('tg-a')).toBeGreaterThan(0)
+      expect(challengeReads()).toBeGreaterThan(0)
       const readsBefore = challengeReads()
       const channelReadsBefore = channelReads('tg-a')
 

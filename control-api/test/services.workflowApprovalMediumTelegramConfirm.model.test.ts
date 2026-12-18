@@ -27,28 +27,29 @@ import {
 //   (upsertVerifiedTelegramAccount), which records each account write.
 //
 // Commands: Confirm(caller, targets[(name, body hostRef)], code),
-// MoveChannel(name, host), CreateChallenge(name, code) and Settle(n). Every
-// gateway and database promise is held by the fast-check scheduler, so the
-// steps of several confirms and the moves interleave.
-//
-// Sequence that exercises the second hostRef check of the confirm: the first
-// read of a channel returns a hostRef in the token hostRefs, a MoveChannel
-// lands before the second read of that channel, and the body hostRef equals
-// the channel's new hostRef.
+// MoveChannel(name, host), CreateChallenge(name, code), DeleteChannel(name),
+// ConsumeRow(name, code), RetireRow(name, code) and Settle(n). Every gateway
+// and database promise is held by the fast-check scheduler, so the steps of
+// several confirms and the channel and row writes interleave.
 //
 // Checked at rest, with every promise settled:
 // - Safety-1: every channel write and every account write was made by a
 //   confirm whose token hostRefs contain the hostRef of the last read of that
 //   channel inside the same confirm;
-// - Safety-2: each confirm gives the same answer, gateway reads, directory
-//   calls and statements when the same commands run in the same order against
-//   a store where the challenges of every channel whose hostRef (at the
-//   confirm's first read of it) is not in its token hostRefs are hidden from it;
+// - each written channel's last read hostRef is one of the body hostRefs named
+//   for that channel;
+// - Safety-2: each confirm that did not select a row on a named channel the
+//   caller does not own gives the same answer and writes (the trace without
+//   its `get` lines) when the same commands run in the same order against a
+//   store where the challenges of every channel whose hostRef (at the
+//   confirm's first read of it) is not in its token hostRefs are hidden from
+//   it; a confirm that selected a row on a named channel the caller does not
+//   own answers challenge_not_found;
 // - Liveness-2: a confirm that answered other than 200 changed no challenge it
 //   did not lock;
-// - Cost-1: per confirm, gateway reads before the lookup are at most the
-//   distinct named channels, lookups are at most one, and there is no lookup
-//   when no named channel was usable.
+// - Cost-1: per confirm there is no `get` before the lookup, at most one `get`
+//   before the first `mutate`, and a lookup whenever at least one named pair
+//   is a Kubernetes name.
 
 const model = vi.hoisted(() => ({
   HOST_A: 'host-tg-a',
@@ -145,6 +146,7 @@ type ConfirmRecord = {
   id: string
   callerHosts: string[]
   names: string[]
+  bodyHosts: Map<string, string[]>
   startHosts: Map<string, string>
   ops: number
   trace: string[]
@@ -153,6 +155,7 @@ type ConfirmRecord = {
   lastRead: Map<string, string | null>
   readsBeforeLookup: number
   lookups: number
+  lookupSelected: { name: string } | null
   locked: Set<string>
   written: Set<string>
   writes: ChannelWrite[]
@@ -323,11 +326,12 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
           const matches = rows
             .filter(row => row.codeHash === codeHash && ids.includes(targetIdOf(row.name)))
             .reverse()
-          return result(
-            [...matches.filter(row => !row.consumed), ...matches.filter(row => row.consumed)]
-              .slice(0, 1)
-              .map(asRow)
-          )
+          const selected = [
+            ...matches.filter(row => !row.consumed),
+            ...matches.filter(row => row.consumed),
+          ][0]
+          record.lookupSelected = selected ? { name: selected.name } : null
+          return result(selected ? [asRow(selected)] : [])
         }
         case 'challenge_lock': {
           const id = String(params[0])
@@ -390,6 +394,7 @@ class ConfirmCommand implements fc.AsyncCommand<object, World> {
       id: `C${world.confirmSeq}`,
       callerHosts: [...CALLERS[this.caller]],
       names: [...new Set(this.targets.map(([name]) => name))],
+      bodyHosts: new Map(),
       startHosts: new Map(
         [...world.channels].map(([name, spec]) => [name, String(spec.hostRef)] as const)
       ),
@@ -400,10 +405,16 @@ class ConfirmCommand implements fc.AsyncCommand<object, World> {
       lastRead: new Map(),
       readsBeforeLookup: 0,
       lookups: 0,
+      lookupSelected: null,
       locked: new Set(),
       written: new Set(),
       writes: [],
       accountWrites: [],
+    }
+    for (const [name, hostRef] of this.targets) {
+      const hosts = record.bodyHosts.get(name) ?? []
+      if (!hosts.includes(hostRef)) hosts.push(hostRef)
+      record.bodyHosts.set(name, hosts)
     }
     world.confirms.set(record.id, record)
     const bodyTargets = this.targets.map(([name, hostRef]) => ({
@@ -447,7 +458,8 @@ class MoveChannelCommand implements fc.AsyncCommand<object, World> {
   check = () => true
   async run(_model: object, world: World): Promise<void> {
     world.executed.push(this)
-    const spec = world.channels.get(this.name)!
+    const spec = world.channels.get(this.name)
+    if (!spec) return
     world.channels.set(this.name, { ...structuredClone(spec), hostRef: this.host })
   }
   toString = () => `move(${this.name}, ${this.host})`
@@ -477,6 +489,52 @@ class SettleCommand implements fc.AsyncCommand<object, World> {
     }
   }
   toString = () => `settle(${this.count})`
+}
+
+class DeleteChannelCommand implements fc.AsyncCommand<object, World> {
+  constructor(readonly name: (typeof CHANNELS)[number]) {}
+  check = () => true
+  async run(_model: object, world: World): Promise<void> {
+    world.executed.push(this)
+    world.channels.delete(this.name)
+  }
+  toString = () => `deleteChannel(${this.name})`
+}
+
+function matchingRows(world: World, name: string, code: string): Challenge[] {
+  const codeHash = telegramProviderEventCodeHash(code)
+  return world.challenges.filter(row => row.name === name && row.codeHash === codeHash)
+}
+
+class ConsumeRowCommand implements fc.AsyncCommand<object, World> {
+  constructor(
+    readonly name: (typeof CHANNELS)[number],
+    readonly code: string
+  ) {}
+  check = () => true
+  async run(_model: object, world: World): Promise<void> {
+    world.executed.push(this)
+    const row = matchingRows(world, this.name, this.code)
+      .reverse()
+      .find(candidate => !candidate.consumed)
+    if (row) row.consumed = true
+  }
+  toString = () => `consumeRow(${this.name}, ${this.code})`
+}
+
+class RetireRowCommand implements fc.AsyncCommand<object, World> {
+  constructor(
+    readonly name: (typeof CHANNELS)[number],
+    readonly code: string
+  ) {}
+  check = () => true
+  async run(_model: object, world: World): Promise<void> {
+    world.executed.push(this)
+    for (const row of matchingRows(world, this.name, this.code)) {
+      if (!row.consumed) row.consumed = true
+    }
+  }
+  toString = () => `retireRow(${this.name}, ${this.code})`
 }
 
 async function drain(world: World): Promise<void> {
@@ -521,19 +579,31 @@ class ReplayScheduler implements Sched {
   }
 }
 
+function callerOwnsChannel(record: ConfirmRecord, name: string): boolean {
+  const hostRef = record.firstReads.has(name)
+    ? record.firstReads.get(name)
+    : record.startHosts.get(name)
+  return !!hostRef && record.callerHosts.includes(hostRef)
+}
+
 function hiddenChannelsFor(record: ConfirmRecord): Set<string> {
   const hidden = new Set<string>()
   for (const name of CHANNELS) {
-    const hostRef = record.firstReads.has(name)
-      ? record.firstReads.get(name)
-      : record.startHosts.get(name)
-    if (!hostRef || !record.callerHosts.includes(hostRef)) hidden.add(name)
+    if (!callerOwnsChannel(record, name)) hidden.add(name)
   }
   return hidden
 }
 
+function selectedRowOnOwnedChannel(record: ConfirmRecord): boolean {
+  if (!record.lookupSelected) return true
+  return callerOwnsChannel(record, record.lookupSelected.name)
+}
+
 function observed(record: ConfirmRecord | undefined): { trace: string[]; response?: string } {
-  return { trace: record?.trace ?? [], response: record?.response }
+  return {
+    trace: (record?.trace ?? []).filter(line => !line.startsWith('get ')),
+    response: record?.response,
+  }
 }
 
 async function replayFor(
@@ -570,6 +640,13 @@ const createArb = fc
   .tuple(fc.constantFrom(...CHANNELS), fc.constantFrom(...CODES))
   .map(([name, code]) => new CreateChallengeCommand(name, code))
 const settleArb = fc.integer({ min: 1, max: 2 }).map(count => new SettleCommand(count))
+const deleteArb = fc.constantFrom(...CHANNELS).map(name => new DeleteChannelCommand(name))
+const consumeArb = fc
+  .tuple(fc.constantFrom(...CHANNELS), fc.constantFrom(...CODES))
+  .map(([name, code]) => new ConsumeRowCommand(name, code))
+const retireArb = fc
+  .tuple(fc.constantFrom(...CHANNELS), fc.constantFrom(...CODES))
+  .map(([name, code]) => new RetireRowCommand(name, code))
 
 describe('Telegram code confirm model', () => {
   it('writes a channel or an account only through a token whose hostRefs contain the channel hostRef, and answers the same with the challenges it cannot reach hidden', async () => {
@@ -584,7 +661,10 @@ describe('Telegram code confirm model', () => {
               { arbitrary: confirmArb, weight: 6 },
               { arbitrary: settleArb, weight: 6 },
               { arbitrary: moveArb, weight: 3 },
-              { arbitrary: createArb, weight: 2 }
+              { arbitrary: createArb, weight: 2 },
+              { arbitrary: deleteArb, weight: 1 },
+              { arbitrary: consumeArb, weight: 2 },
+              { arbitrary: retireArb, weight: 2 }
             ),
           ],
           { maxCommands: 60, size: 'max' }
@@ -610,6 +690,17 @@ describe('Telegram code confirm model', () => {
                 hostRef: write.lastReadHost,
                 inTokenHostRefs: true,
               })
+              expect({
+                confirm: record.id,
+                channel: write.name,
+                bodyHostsIncludeLastRead: (record.bodyHosts.get(write.name) ?? []).includes(
+                  write.lastReadHost ?? ''
+                ),
+              }).toEqual({
+                confirm: record.id,
+                channel: write.name,
+                bodyHostsIncludeLastRead: true,
+              })
             }
             // Liveness-2.
             if (record.response !== '200') {
@@ -622,19 +713,28 @@ describe('Telegram code confirm model', () => {
               }
             }
             // Cost-1.
-            const usable = record.names.filter(name => {
-              if (!telegramApprovalTargetIdOrNull(NS, name)) return false
-              const hostRef = record.firstReads.get(name)
-              return !!hostRef && record.callerHosts.includes(hostRef)
-            })
-            expect(record.readsBeforeLookup).toBeLessThanOrEqual(record.names.length)
-            expect(record.lookups).toBeLessThanOrEqual(1)
-            if (usable.length === 0) expect(record.lookups).toBe(0)
+            const firstMutate = record.trace.findIndex(line => line.startsWith('mutate '))
+            const getsBeforeFirstMutate = record.trace
+              .slice(0, firstMutate === -1 ? undefined : firstMutate)
+              .filter(line => line.startsWith('get ')).length
+            expect(record.readsBeforeLookup).toBe(0)
+            expect(getsBeforeFirstMutate).toBeLessThanOrEqual(1)
+            const hasNamedKubernetesPair = record.names.some(
+              name => telegramApprovalTargetIdOrNull(NS, name) !== null
+            )
+            expect(record.lookups).toBe(hasNamedKubernetesPair ? 1 : 0)
           }
 
           // Safety-2.
           const order = scheduler.report().map(task => String(task.label))
           for (const record of world.confirms.values()) {
+            if (!selectedRowOnOwnedChannel(record)) {
+              expect({ confirm: record.id, response: record.response }).toEqual({
+                confirm: record.id,
+                response: 'challenge_not_found',
+              })
+              continue
+            }
             const replayed = await replayFor(world.executed, order, record)
             expect({ confirm: record.id, observed: replayed }).toEqual({
               confirm: record.id,
