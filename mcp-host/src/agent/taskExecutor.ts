@@ -978,9 +978,11 @@ export class TaskExecutor {
 
   /**
    * The executor's spillover resolver for one approved call.
-   * FsSpilloverResolver attaches `ctx` to any ApprovalExpiredError it throws.
-   * Other resolver implementations (e.g. test mocks) are expected to throw
-   * their own ApprovalExpiredError directly.
+   * FsSpilloverResolver attaches a context to any ApprovalExpiredError it
+   * throws: `ctx`, or, while helper calls resolve concurrently, possibly
+   * another call's (see `FsSpilloverResolver.withContext`). Other resolver
+   * implementations (e.g. test mocks) are expected to throw their own
+   * ApprovalExpiredError directly.
    */
   private spilloverResolverFor(ctx: {
     taskId: string
