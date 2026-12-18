@@ -369,9 +369,11 @@ function captureStatements<T>(
     })
 }
 
-const adminUrl = requireAdminUrl()
+// Repository-local real-PostgreSQL suites skip without an admin URL; CONTROL_API_REAL_PG_REQUIRED=1
+// makes a missing URL fail loud (test/realPostgres.requirement.ts).
+const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
 
-describe('external channel medium adapter call sites (real PostgreSQL)', () => {
+describeRealPostgres('external channel medium adapter call sites (real PostgreSQL)', () => {
   let adminPool: Pool
   let pool: Pool
   let database: string
@@ -437,6 +439,7 @@ describe('external channel medium adapter call sites (real PostgreSQL)', () => {
   }
 
   beforeAll(async () => {
+    const adminUrl = requireAdminUrl()
     adminPool = new Pool({ connectionString: adminUrl })
     database = `callsites_${randomBytes(6).toString('hex')}`
     await adminPool.query(`CREATE DATABASE "${database}"`)
