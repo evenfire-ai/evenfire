@@ -319,7 +319,7 @@ const HOST_MODEL_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.model
 // Spec 15 Fase B — explicit user rename. A dedicated WRITE scope, distinct from
 // `host:session:read` (so a read/navigation token can never rename), and
 // DELIBERATELY NOT wake-eligible: it carries no HOST_WAKE_SCOPE. Rename is
-// optimistic local-first and reconciles on the next listSessions poll, and
+// optimistic local-first and reconciles on the next session catalog read, and
 // rpc-proxy's PATCH route is non-wake too — granting wake here would turn a
 // rename into a cheap "wake my pod" primitive. Kept OUT of
 // HOST_FINITE_OPERATION_SCOPES (whose every entry carries wake, asserted by
@@ -4136,7 +4136,14 @@ export class AppService {
    * a valid Host reference included) are dropped from the page, not the page.
    */
   async listCatalogSessions(query: CatalogSessionsQuery): Promise<CatalogSessionsPage> {
-    const raw = await this.authClient.listMySessions(this.requireSessionToken(), query)
+    // The read waits for the team hops already queued: during a hop the session
+    // token is another team's, and control-api filters the page by the token's
+    // team, so the page would list that team's sessions without any change the
+    // renderer could see. No team is named: a deliberate team switch that lands
+    // while the read waits must not turn it into a hop back to the old team.
+    const raw = await this.runWithTeamContext(null, token =>
+      this.authClient.listMySessions(token, query)
+    )
     const parsed = parseSessionCatalogPage(raw)
     if (!parsed.ok) throw new Error(`Invalid session catalog page (${parsed.reason})`)
     return parsed.nextCursor === undefined

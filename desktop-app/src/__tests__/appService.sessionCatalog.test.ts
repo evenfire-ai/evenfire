@@ -189,6 +189,7 @@ describe('AppService.listCatalogSessions', () => {
   it.each([
     ['7', ' catalogRetryAfterMs=7000'],
     ['3000000', ' catalogRetryAfterMs=300000'],
+    ['9007199254740993', ' catalogRetryAfterMs=300000'],
     [null, ''],
     ['0', ''],
     ['Wed, 02 Dec 2026 18:00:00 GMT', ''],

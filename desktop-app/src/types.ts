@@ -1130,6 +1130,34 @@ export interface ChatMetadata {
   unreadTerminal?: boolean
   /** ISO 8601 timestamp of the last terminal that set unreadTerminal. */
   lastTerminalAt?: string
+  /**
+   * The chat was started on this device (New chat or the first send), not
+   * opened from a server session. Entries written before this field existed
+   * do not have it.
+   */
+  origin?: 'local'
+  /**
+   * `updatedAt` is the server's activity, written when a server session was
+   * opened here; it is not activity of this device. The first local write that
+   * moves `updatedAt` removes it. Only main sets it.
+   */
+  updatedAtFromServer?: true
+  /**
+   * The server took a turn of this chat: a stored message carries the task the
+   * server created or the server's turn number. A chat started here without it
+   * (a first send that failed or was withdrawn) has nothing on the server to
+   * list it, so the lists keep it as a local draft. Set by main and never
+   * cleared.
+   */
+  serverAcknowledged?: true
+}
+
+/** Fields a new index entry starts with; ignored when the entry already exists. */
+export interface ChatCreateOptions {
+  title?: string
+  /** ISO 8601. Defaults to now. */
+  updatedAt?: string
+  origin?: 'local'
 }
 
 /** The authority identity that owns a local chat deletion. */
@@ -1173,6 +1201,15 @@ export interface ChatTombstoneKey {
 export interface ChatTombstoneListing {
   tombstones: ChatTombstoneKey[]
   failedAgents: string[]
+}
+
+/**
+ * A chat the session catalog listed with messages: the server took a turn of
+ * it. The index records it as `serverAcknowledged` when no stored message says so.
+ */
+export interface ChatServerAcknowledgement {
+  agent: string
+  chatId: string
 }
 
 export interface ChatTombstoneAck extends ChatTombstoneKey {

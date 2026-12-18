@@ -271,8 +271,8 @@ describe('useAppController: a send the server rejects', () => {
   }
 
   async function reselect(app: App, clerum: MockClerum, chatId: string) {
-    clerum.rpc.listSessions.mockReset()
-    clerum.rpc.listSessions.mockResolvedValue({ items: [] })
+    // The catalog lists no session, so the newest chat is the one this device wrote.
+    clerum.catalogServer.setRows([])
     clerum.rpc.loadSessionMessages.mockReset()
     clerum.rpc.loadSessionMessages.mockResolvedValue({
       agent: AGENT,
@@ -1344,13 +1344,24 @@ describe('useAppController: a send the server rejects', () => {
         async (allow, supersede, verifyFirst) => {
           const scheduler = fc.schedulerFor(supersede ? (verifyFirst ? [1, 2] : [2, 1]) : [1])
           const { app, clerum } = await boot()
-          const denial = await ipcHostAccessDenied('rpc:listSessions')
-          clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
-            if (hostRef === 'agent-y') throw denial
-            return { items: [] }
-          })
+          // A rename the host refuses, with the status probe denied too, holds
+          // agent-y without navigating (the list reads no host since the catalog).
           act(() => app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false }))
+          await waitFor(() => expect(app.result.current.selectedAgent).toBe('agent-y'))
+          const defaultProbe = clerum.rpc.getHostStatus.getMockImplementation()!
+          const probeDenial = await ipcHostAccessDenied('rpc:getHostStatus')
+          clerum.rpc.renameSession.mockRejectedValueOnce(
+            await ipcGenericForbidden('rpc:renameSession')
+          )
+          clerum.rpc.getHostStatus.mockImplementation(async (hostRef: string, ...rest) => {
+            if (hostRef === 'agent-y') throw probeDenial
+            return defaultProbe(hostRef, ...rest)
+          })
+          await act(async () => {
+            await app.result.current.handleRenameChatForAgent('agent-y', 'y-chat', 'held')
+          })
           await waitFor(() => expect(app.result.current.isHostAccessBlocked('agent-y')).toBe(true))
+          clerum.rpc.getHostStatus.mockImplementation(defaultProbe)
           act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
           await waitFor(() => expect(app.result.current.selectedAgent).toBe(AGENT))
           const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
@@ -1359,9 +1370,7 @@ describe('useAppController: a send the server rejects', () => {
           const exactText = '  held verification @mention\nsecond line  '
           expect(setComposerDraft(null, exactText, AGENT, ownerId)).toBe(true)
           const revision = getComposerDraftRevision(null, AGENT, ownerId)
-          // Re-selecting a held host verifies it with a fresh wake; its catalog
-          // reads answer again once the hold is released.
-          clerum.rpc.listSessions.mockImplementation(async () => ({ items: [] }))
+          // Re-selecting a held host verifies it with a fresh wake.
           const wakeDenial = await ipcHostAccessDenied('rpc:wakeHost')
           const defaultWake = clerum.rpc.wakeHost.getMockImplementation()!
           clerum.rpc.wakeHost.mockImplementation(
@@ -1618,25 +1627,32 @@ describe('useAppController: a send the server rejects', () => {
       async run(model, real) {
         seen.add('superseded host verification')
         model.hasVerified = true
-        const denial = await ipcHostAccessDenied('rpc:listSessions')
-        const originalList = real.clerum.rpc.listSessions.getMockImplementation()
+        // A rename the host refuses, with the status probe denied too, holds
+        // agent-y without navigating (the list reads no host since the catalog).
+        const originalProbe = real.clerum.rpc.getHostStatus.getMockImplementation()!
         const originalWake = real.clerum.rpc.wakeHost.getMockImplementation()
-        real.clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
-          if (hostRef === 'agent-y') throw denial
-          return { items: [] }
-        })
+        const refusal = await ipcGenericForbidden('rpc:renameSession')
+        const probeDenial = await ipcHostAccessDenied('rpc:getHostStatus')
         try {
           act(() =>
             real.app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false })
           )
+          await waitFor(() => expect(real.app.result.current.selectedAgent).toBe('agent-y'))
+          real.clerum.rpc.renameSession.mockRejectedValueOnce(refusal)
+          real.clerum.rpc.getHostStatus.mockImplementation(async (hostRef: string, ...rest) => {
+            if (hostRef === 'agent-y') throw probeDenial
+            return originalProbe(hostRef, ...rest)
+          })
+          await act(async () => {
+            await real.app.result.current.handleRenameChatForAgent('agent-y', 'y-chat', 'held')
+          })
           await waitFor(() =>
             expect(real.app.result.current.isHostAccessBlocked('agent-y')).toBe(true)
           )
+          real.clerum.rpc.getHostStatus.mockImplementation(originalProbe)
           act(() => real.app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
           await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(AGENT))
-          // Re-selecting a held host verifies it with a fresh wake; its catalog
-          // reads answer again once the hold is released.
-          real.clerum.rpc.listSessions.mockImplementation(async () => ({ items: [] }))
+          // Re-selecting a held host verifies it with a fresh wake.
           real.clerum.rpc.wakeHost.mockImplementation(
             async (hostRef: string, options?: { fresh?: boolean }) => {
               if (hostRef === 'agent-y' && options?.fresh)
@@ -1656,7 +1672,7 @@ describe('useAppController: a send the server rejects', () => {
           )
           syncDraft(model, real)
         } finally {
-          if (originalList) real.clerum.rpc.listSessions.mockImplementation(originalList)
+          real.clerum.rpc.getHostStatus.mockImplementation(originalProbe)
           if (originalWake) real.clerum.rpc.wakeHost.mockImplementation(originalWake)
         }
       },

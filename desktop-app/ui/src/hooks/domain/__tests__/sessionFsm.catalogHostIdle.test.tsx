@@ -4,7 +4,9 @@
  * read decides the badge: an `idle` from the Host lowers it, any other answer
  * the idle branch settles leaves it to the catalog. Controller scenarios go
  * through the real `settleIdle`; store scenarios build the snapshot with the
- * same `settleIdleSnapshot`. Pages come from the contract's producer.
+ * same `settleIdleSnapshot`. Pages come from the contract's producer. Every
+ * Host read here carries its reconcile's epoch, so a read of another
+ * incarnation (an idle read of an earlier incarnation of the chat) is the one that exercises the epoch check.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
@@ -12,11 +14,11 @@ import { act, waitFor } from '@testing-library/react'
 import { buildSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { CATALOG_LAG_GRACE_MS } from '@constants/sessionCatalog'
 import { CATALOG_USER_ID, dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { nextCatalogSequence } from '../../useChatStore'
 import {
   type SessionFsmStore,
   createSessionFsmStore,
   seedCatalogSnapshots,
-  seedSessionSnapshots,
   settleIdleSnapshot,
 } from '../sessionFsm'
 import { deferred } from './__fixtures__/catalogFixtures'
@@ -33,7 +35,8 @@ const MIN = 60_000
 
 type PageRow = { state: 'idle' | 'processing' | 'awaiting_approval'; task?: string }
 
-function seedPage(fsm: SessionFsmStore, row: PageRow, issueSeq: number, issuedAt: number) {
+/** The sequence comes from the request clock, as `listCatalogSessionsPage` takes it. */
+function seedPage(fsm: SessionFsmStore, row: PageRow, issuedAt: number) {
   const { items } = buildSessionCatalogPage(
     [
       dbRow(AGENT, CHAT, issuedAt, {
@@ -44,7 +47,7 @@ function seedPage(fsm: SessionFsmStore, row: PageRow, issueSeq: number, issuedAt
     ],
     { userId: CATALOG_USER_ID, teamId: null, agent: null, limit: 1 }
   )
-  seedCatalogSnapshots(fsm, items, { issueSeq, issuedAt })
+  seedCatalogSnapshots(fsm, items, { issueSeq: nextCatalogSequence(), issuedAt })
 }
 
 function view(fsm: SessionFsmStore) {
@@ -62,7 +65,7 @@ describe('store: the Host read over a catalog badge', () => {
   })
 
   it('send in the gap: the idle read before a send is dropped, the send stands', () => {
-    seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, 1, now)
+    seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, now)
     const readEpoch = fsm.getState(KEY)!.epoch
     fsm.dispatch(KEY, { type: 'SEND_STARTED' })
     fsm.dispatch(KEY, settleIdleSnapshot({ state: 'idle' }, readEpoch))
@@ -70,28 +73,12 @@ describe('store: the Host read over a catalog badge', () => {
   })
 
   it('once the Host lowered the badge, a lagging page within the grace does not raise it', () => {
-    seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, 1, now)
+    seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, now)
     fsm.dispatch(KEY, settleIdleSnapshot({ state: 'idle' }, fsm.getState(KEY)!.epoch))
     expect(view(fsm)).toEqual({ phase: 'idle', source: 'local' })
     now += MIN
-    seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, 2, now)
+    seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, now)
     expect(view(fsm).phase).toBe('idle')
-  })
-
-  it('an idle without epoch or mark leaves a catalog badge and its clock alone', () => {
-    seedPage(fsm, { state: 'processing', task: 't1' }, 1, now)
-    const clock = fsm.getCatalogClock(KEY)
-    now += MIN
-    seedSessionSnapshots(fsm, AGENT, [{ chatId: CHAT, state: 'idle' }])
-    expect(view(fsm)).toEqual({ phase: 'processing', source: 'catalog' })
-    expect(fsm.getCatalogClock(KEY)).toEqual(clock)
-  })
-
-  it('an idle without epoch never lowers a chat this device follows', () => {
-    fsm.dispatch(KEY, { type: 'SEND_STARTED', taskId: 't1' })
-    fsm.dispatch(KEY, { type: 'TASK_CREATED', taskId: 't1' })
-    seedSessionSnapshots(fsm, AGENT, [{ chatId: CHAT, state: 'idle' }])
-    expect(view(fsm)).toEqual({ phase: 'processing', source: undefined })
   })
 })
 
@@ -172,7 +159,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     '%s badge, Host idle (%s): the badge goes idle and the chat is followed here',
     async (state, _scenario) => {
       const { result, fsm } = await mount()
-      act(() => seedPage(fsm, { state, task: 't1' }, 1, Date.now()))
+      act(() => seedPage(fsm, { state, task: 't1' }, Date.now()))
       expect(view(fsm)).toEqual({ phase: state, source: 'catalog' })
       hostAnswers({ state: 'idle' })
       await open(result, fsm, CHAT)
@@ -183,7 +170,7 @@ describe('controller: opening a chat with a catalog badge', () => {
 
   it('the real settleIdle marks a Host idle, so the badge goes idle', async () => {
     const { result, fsm } = await mount()
-    act(() => seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, 1, Date.now()))
+    act(() => seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, Date.now()))
     hostAnswers({ state: 'idle' })
     await open(result, fsm, CHAT)
     expect(view(fsm).phase).toBe('idle')
@@ -197,7 +184,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     'Host %s keeps the catalog badge, resume skips it, a page past the grace lands',
     async (_label, answer) => {
       const { result, fsm } = await mount()
-      act(() => seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, 1, Date.now()))
+      act(() => seedPage(fsm, { state: 'awaiting_approval', task: 't1' }, Date.now()))
       hostAnswers(answer)
       await open(result, fsm, CHAT)
       expect(view(fsm)).toEqual({ phase: 'awaiting_approval', source: 'catalog' })
@@ -205,7 +192,7 @@ describe('controller: opening a chat with a catalog badge', () => {
 
       expect(await resumeReads(result, fsm)).toBe(0)
 
-      act(() => seedPage(fsm, { state: 'idle' }, 2, Date.now() + CATALOG_LAG_GRACE_MS))
+      act(() => seedPage(fsm, { state: 'idle' }, Date.now() + CATALOG_LAG_GRACE_MS))
       expect(view(fsm).phase).toBe('idle')
     }
   )
@@ -230,7 +217,7 @@ describe('controller: opening a chat with a catalog badge', () => {
     // While the read is out, the chat is torn down and a page raises a new badge.
     act(() => {
       fsm.dispatch(KEY, { type: 'CHAT_DELETED' })
-      seedPage(fsm, { state: 'awaiting_approval', task: 't2' }, 1, Date.now())
+      seedPage(fsm, { state: 'awaiting_approval', task: 't2' }, Date.now())
     })
     expect(view(fsm)).toEqual({ phase: 'awaiting_approval', source: 'catalog' })
     await act(async () => {

@@ -5394,27 +5394,34 @@ describe('App deep-link orchestration', () => {
         seen.add('host-verification')
         if (model.hasOpened) seen.add('specific-open-host-verification')
         model.hasVerified = true
-        const denied = await ipcHostAccessDenied('rpc:listSessions')
-        const original = real.clerum.rpc.listSessions
+        // A rename the host refuses, with the status probe denied too, holds
+        // agent-y without navigating (the list reads no host since the catalog).
+        const originalProbe = real.clerum.rpc.getHostStatus
         const originalWake = real.clerum.rpc.wakeHost
-        real.clerum.rpc.listSessions = vi.fn(async (host: string) => {
-          if (host === 'agent-y') throw denied
-          return { items: [] }
-        })
+        const refusal = await ipcGenericForbidden('rpc:renameSession')
+        const probeDenial = await ipcHostAccessDenied('rpc:getHostStatus')
         try {
           act(() =>
             real.controller.current!.handleSelectChatAgent('agent-y', { selectLatest: false })
           )
+          await waitFor(() => expect(real.controller.current?.selectedAgent).toBe('agent-y'))
+          real.clerum.rpc.renameSession.mockRejectedValueOnce(refusal)
+          real.clerum.rpc.getHostStatus = vi.fn(async (host: string, ...rest: unknown[]) => {
+            if (host === 'agent-y') throw probeDenial
+            return originalProbe(host, ...rest)
+          })
+          await act(async () => {
+            await real.controller.current!.handleRenameChatForAgent('agent-y', 'y-chat', 'held')
+          })
           await waitFor(() =>
             expect(real.controller.current?.isHostAccessBlocked('agent-y')).toBe(true)
           )
+          real.clerum.rpc.getHostStatus = originalProbe
           act(() =>
             real.controller.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
           )
           await waitFor(() => expect(real.controller.current?.selectedAgent).toBe('agent-x'))
-          // Re-selecting a held host verifies it with a fresh wake; its catalog
-          // reads answer again once the hold is released.
-          real.clerum.rpc.listSessions = vi.fn(async () => ({ items: [] }))
+          // Re-selecting a held host verifies it with a fresh wake.
           real.clerum.rpc.wakeHost = vi.fn(async (host: string, options?: { fresh?: boolean }) => {
             if (host === 'agent-y' && options?.fresh)
               await real.scheduler.schedule(Promise.resolve(), 'host-verification')
@@ -5431,7 +5438,7 @@ describe('App deep-link orchestration', () => {
           await waitFor(() => expect(real.controller.current?.selectedAgent).toBe('agent-x'))
           compareBlank(model, real)
         } finally {
-          real.clerum.rpc.listSessions = original
+          real.clerum.rpc.getHostStatus = originalProbe
           real.clerum.rpc.wakeHost = originalWake
         }
       },

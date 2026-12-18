@@ -5,7 +5,8 @@ import {
   deferred,
   serverSessionMessages,
 } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
-import type { SessionMessagesResult, SessionsListResult } from '../../../src/types'
+import type { MockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import type { SessionMessagesResult } from '../../../src/types'
 import {
   A,
   X,
@@ -13,7 +14,6 @@ import {
   blankTabsCreatedSince,
   bootApp,
   installShellBridge,
-  sessionsFor,
   setUpShellEnvironment,
   settle,
   tearDownShellEnvironment,
@@ -42,15 +42,8 @@ type Order = 'catalog-immediate' | 'catalog-after-transcript' | 'catalog-before-
 async function runScenario(order: Order, openTitle = 'Chat X', openId = X) {
   const bridge = installShellBridge()
   // Held catalog reads after the click (boot reads resolve immediately).
-  let holdCatalog = false
-  const heldCatalog: Array<{ agentRef: string; release: () => void }> = []
-  bridge.rpc.listSessions = vi.fn((agentRef: string) => {
-    const page = sessionsFor(agentRef)
-    if (!holdCatalog) return Promise.resolve(page)
-    const d = deferred<SessionsListResult>()
-    heldCatalog.push({ agentRef, release: () => d.resolve(page) })
-    return d.promise
-  })
+  const catalog = (bridge as unknown as MockClerum).catalogServer
+  const releaseCatalog = () => catalog.pending().forEach(call => call.release())
   let holdTranscript = false
   const heldTranscript: Array<{ chatId: string; release: () => void }> = []
   bridge.rpc.loadSessionMessages = vi.fn((_hostRef: string, agent: string, chatId: string) => {
@@ -74,12 +67,12 @@ async function runScenario(order: Order, openTitle = 'Chat X', openId = X) {
   const xTabId = recorder.timeline.at(-1)!.activeTabId
   const tabsBefore = recorder.timeline.at(-1)!.tabs
 
-  // Expire the 5s session-catalog cache so the click's catalog read is a fresh,
-  // controllable request (the realistic case: the user clicks later).
+  // Past the feeds' 30 s head cooldown, so the click's facade sends a fresh,
+  // controllable catalog request (the realistic case: the user clicks later).
   const realNow = Date.now.bind(Date)
   vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 60_000)
 
-  if (order !== 'catalog-immediate') holdCatalog = true
+  if (order !== 'catalog-immediate') catalog.holdCalls(true)
   holdTranscript = order !== 'catalog-immediate'
   const clickIndex = recorder.timeline.length
   mark('click')
@@ -92,20 +85,20 @@ async function runScenario(order: Order, openTitle = 'Chat X', openId = X) {
     heldTranscript.splice(0).forEach(h => h.release())
     await settle(4)
     mark('release-catalog')
-    heldCatalog.splice(0).forEach(h => h.release())
+    releaseCatalog()
     await settle(4)
   } else if (order === 'catalog-before-transcript') {
     mark('release-catalog')
-    heldCatalog.splice(0).forEach(h => h.release())
+    releaseCatalog()
     await settle(4)
     mark('release-transcript')
     heldTranscript.splice(0).forEach(h => h.release())
     await settle(4)
   }
-  holdCatalog = false
+  catalog.holdCalls(false)
   holdTranscript = false
   mark('rest')
-  heldCatalog.splice(0).forEach(h => h.release())
+  releaseCatalog()
   heldTranscript.splice(0).forEach(h => h.release())
   await settle(8)
 

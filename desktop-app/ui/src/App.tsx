@@ -1721,7 +1721,6 @@ export function App() {
       options: {
         selectLatest?: boolean
         chatId?: string
-        isRemote?: boolean
         title?: string
         wake?: boolean
         workspaceTabId?: string
@@ -5104,11 +5103,9 @@ export function App() {
       activeChatId: vm.activeChatId,
       chatList: vm.chatList,
       chatListLoading: vm.chatListLoading,
-      chatListMoreLoading: vm.chatListMoreLoading,
       chatListHasMoreRemoteSessions: vm.chatListHasMoreRemoteSessions,
       latestChatSessions: vm.latestChatSessions,
       latestChatSessionsLoading: vm.latestChatSessionsLoading,
-      loadMoreChatSessions: vm.loadMoreChatSessions,
       sessionStateByChatId: vm.sessionStateByChatId,
       sessionStateByChatKey: vm.sessionStateByChatKey,
     }),
@@ -5116,11 +5113,9 @@ export function App() {
       vm.activeChatId,
       vm.chatList,
       vm.chatListLoading,
-      vm.chatListMoreLoading,
       vm.chatListHasMoreRemoteSessions,
       vm.latestChatSessions,
       vm.latestChatSessionsLoading,
-      vm.loadMoreChatSessions,
       vm.sessionStateByChatId,
       vm.sessionStateByChatKey,
     ]

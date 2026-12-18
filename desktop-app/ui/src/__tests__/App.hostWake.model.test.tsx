@@ -3,6 +3,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import fc from 'fast-check'
 import type { AsyncCommand, Scheduler } from 'fast-check'
+import { CATALOG_HEAD_COOLDOWN_MS, CATALOG_LAG_GRACE_MS } from '@constants/sessionCatalog'
 import { serverSessionMessages } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import {
   ipcHostWaking,
@@ -43,12 +44,13 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * `getHostStatus`, and each answer is computed from the host state when the
  * scheduler releases it, so a host that comes up between a request and its
  * answer is seen. After boot it also owns the reads the shell harness serves
- * (`getIndex`, the local `loadMessages`, `setLastActive` and `listSessions`,
- * through `scheduleShellReads`), so a wake answer can land before the
- * opening's local page, and a gesture while another agent's index or a local
- * page is still on its way. `getIndex` and `listSessions` are the harness's
- * fixed answers; `loadMessages` and `setLastActive` hit the bridge's real chat
- * store when issued, and only their delivery waits for the scheduler, so a
+ * (`getIndex`, the local `loadMessages`, `setLastActive` and
+ * `catalog.listSessions`, through `scheduleShellReads`), so a wake answer can
+ * land before the opening's local page, and a gesture while another agent's
+ * index or a local page is still on its way. `getIndex` is the harness's fixed
+ * answer and `catalog.listSessions` is served by the harness's catalog server
+ * from the harness's chat rows; `loadMessages` and `setLastActive` hit the
+ * bridge's real chat store when issued, and only their delivery waits for the scheduler, so a
  * rest also waits for every chat store call in flight (on a slow disk the
  * scheduler would otherwise hold an answer that is not there yet). The renderer's timers (retries while a host wakes, the re-emission,
  * the deadline and its probe) run on fake timers that only the commands move.
@@ -85,9 +87,10 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  *
  * Left to scenario tests: access holds and their release, auth or team
  * changes, sends and activity events as proofs of life, the one availability
- * wake per opening, main's HTTP cache, and the session catalog. Here
- * `listSessions` serves the harness's fixed sessions in the scheduler's order
- * and is neither a wake nor a proof of life.
+ * wake per opening, and main's HTTP cache. The session catalog is exercised
+ * deliberately only through two fixed paths below (a late page within the lag
+ * grace, a focus head past it); in the random runs `catalog.listSessions`
+ * answers in the scheduler's order and is neither a wake nor a proof of life.
  *
  * Runs: WAKE_MODEL_RUNS (default 60) × up to 16 commands, plus fixed paths.
  */
@@ -394,15 +397,16 @@ function noteGesture(real: Real) {
 }
 
 /**
- * Lets a fixed path hold catalog pages (`listSessions`) back, so one lands
- * after the opening it raced has settled, as a slow catalog would.
+ * Lets a fixed path hold session catalog pages (`catalog.listSessions`, the
+ * read behind the chat list) back, so one lands after the opening it raced has
+ * settled, as a slow catalog would.
  */
 function holdableCatalog(real: Real) {
-  const { rpc } = real.bridge
-  const served = rpc.listSessions.getMockImplementation() as (
+  const { catalog } = real.bridge
+  const served = catalog.listSessions.getMockImplementation() as (
     ...args: unknown[]
   ) => Promise<unknown>
-  rpc.listSessions.mockImplementation((...args: unknown[]) =>
+  catalog.listSessions.mockImplementation((...args: unknown[]) =>
     real.catalog.held
       ? new Promise<void>(resolve => real.catalog.waiting.push(resolve)).then(() => served(...args))
       : served(...args)
@@ -755,6 +759,53 @@ const releaseCatalog = command(
   }
 )
 
+/** Slack past the lag grace, so a local event a few seconds late still falls outside it. */
+const PAST_LAG_GRACE_MS = CATALOG_LAG_GRACE_MS + 10_000
+
+/**
+ * The window regains focus once the opening has been quiet for longer than the
+ * catalog's lag grace, so the head that `focus` asks for is issued past it.
+ * Checks that the head's idle row replaced the open chat's `offline` session
+ * state, which the wake banner hides from the composer.
+ */
+const focusPastLagGrace = command(
+  'FocusPastLagGrace',
+  m => m.active !== null,
+  async (m, real) => {
+    const offlineMode = () =>
+      recorder.vm?.sessionStateByChatId[m.active!.chatId]?.offlineMode === true
+    await releaseAll(real)
+    await advance(real, PAST_LAG_GRACE_MS)
+    await releaseAll(real)
+    // Path guard: an opening that did not leave the chat offline gives the
+    // head nothing to replace.
+    expect(
+      offlineMode(),
+      formatTimeline(recorder, 'path guard: the chat is not offline before the head')
+    ).toBe(true)
+    const heads = real.bridge.catalog.listSessions.mock.calls.length
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await settle(2)
+    // A focus inside the head cooldown would ask nothing and test nothing.
+    expect(
+      real.bridge.catalog.listSessions.mock.calls.length,
+      'focus asked the catalog for no head'
+    ).toBeGreaterThan(heads)
+    await releaseAll(real)
+    // Path guard: a head dropped by the lag grace (or by anything else) would
+    // leave the chat offline and the final rest would not test the page.
+    expect(
+      offlineMode(),
+      formatTimeline(
+        recorder,
+        'path guard: the past-grace head was not applied; the chat is still offline'
+      )
+    ).toBe(false)
+  }
+)
+
 /** Answers arrive on their own, between gestures, in the scheduler's order. */
 const releaseAnswers = (count: number) =>
   command(
@@ -918,20 +969,40 @@ describe('host wake — reference model', () => {
   // fails while the wake answers `active`, so only the availability wake that
   // the failed read asks for can put the host in `waking` and lead to the
   // "could not wake" banner with Retry. The opening first writes `offline`,
-  // but the catalog page of the agent switch, held back here until the
-  // opening settled, carries an idle snapshot that clears it; without that
-  // wake the chat is left with neither text nor Retry.
+  // and the catalog page of the agent switch is held back here until the
+  // opening settled. Its idle row cannot clear that `offline`: the session
+  // state machine drops a catalog page issued within the lag grace of a local
+  // event, and the opening's `offline` is one. So this path no longer tells
+  // whether the availability wake ran; it still checks that a late page
+  // leaves Retry on screen.
   it('a late catalog page does not leave an asleep host without Retry', async () => {
     await fc.assert(
       fc.asyncProperty(fc.scheduler(), async scheduler => {
         await runCommands(scheduler, { [A]: true, [B]: false } as Record<Agent, boolean>, [
           setMode(A, 'cr-active'),
           openChat(2, 'rest'),
-          // Past the renderer's 5 s catalog cache, so the switch asks again.
-          advanceClock(15_000),
+          // Past the catalog head's cooldown, so the switch asks again.
+          advanceClock(CATALOG_HEAD_COOLDOWN_MS + 15_000),
           holdCatalog,
           openChat(0, 'rest'),
           releaseCatalog,
+        ])
+      }),
+      { numRuns: 3 }
+    )
+  }, 300_000)
+
+  // The same asleep host as above, with the catalog head landing past the lag
+  // grace: there its idle row does replace the opening's `offline`, so Retry
+  // stays on screen only if the opening spent its availability wake and the
+  // wake banner, not the session state machine, carries it.
+  it('a catalog head past the lag grace does not leave an asleep host without Retry', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        await runCommands(scheduler, { [A]: true, [B]: false } as Record<Agent, boolean>, [
+          setMode(A, 'cr-active'),
+          openChat(0, 'rest'),
+          focusPastLagGrace,
         ])
       }),
       { numRuns: 3 }

@@ -7,7 +7,6 @@ import type {
   CatalogFeedRow,
 } from '@lib/catalogFeedMerge.types'
 import { compareText } from '@lib/compareText'
-import { resolveSessionTitle } from '@lib/resolveSessionTitle'
 import type { CatalogSessionItem } from '../../../src/types'
 
 /**
@@ -37,8 +36,8 @@ import type { CatalogSessionItem } from '../../../src/types'
  * chain fall to row 5 and are dropped like any other, and come back with the
  * head the caller forces when the agent is released.
  *
- * Row 5 keeps a local candidate (an unsent draft born here, or local activity
- * younger than the outbox grace), a row with local activity issued after the
+ * Row 5 keeps a local candidate (a chat born here that the server never took a
+ * turn of, or local activity younger than the outbox grace), a row with local activity issued after the
  * page (`localActivitySeq > issueSeq`) and the active chat in its own agent's
  * feed.
  */
@@ -48,9 +47,15 @@ export function catalogFeedRowKey(row: { agent: string; chatId: string }): strin
   return `${row.agent}:${row.chatId}`
 }
 
+/**
+ * A chat born here stays a draft until the server takes a turn of it, not until
+ * it has a message: a first send that failed keeps its turn, and one the server
+ * refused is withdrawn without lowering the count. Either way the catalog has
+ * nothing to list, and this row is the only place to send it again from.
+ */
 export function isLocalOnlyCandidate(row: CatalogFeedRow, now: number): boolean {
   return (
-    (row.messageCount === 0 && row.origin === 'local') ||
+    (row.origin === 'local' && !row.serverAcknowledged) ||
     (row.localActivityAt !== null && now - row.localActivityAt < CATALOG_LAG_GRACE_MS)
   )
 }
@@ -73,6 +78,15 @@ function keptByRow5(row: CatalogFeedRow, options: CatalogFeedMergeOptions): bool
   )
 }
 
+/**
+ * A listed session is not proof that the server took a turn: mcp-host also
+ * lists a session created by a model change in a chat whose first send failed.
+ * A listed message is: the server stores the user's message when the turn starts.
+ */
+function serverTookATurn(item: CatalogSessionItem): boolean {
+  return item.messageCount > 0
+}
+
 function confirmedRow(
   prev: CatalogFeedRow,
   item: CatalogSessionItem,
@@ -80,16 +94,11 @@ function confirmedRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  const { title } = resolveSessionTitle({
-    inCache: true,
-    localTitle: prev.title,
-    serverTitle: item.title,
-    pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
-    placeholder: options.placeholderFor(item.chatId),
-  })
+  // A row copied from another feed may carry a newer page's title than this one.
+  const newer = prev.serverTitleSeq === null || options.issueSeq >= prev.serverTitleSeq
   return {
     ...prev,
-    title,
+    ...(newer ? { serverTitle: item.title ?? null, serverTitleSeq: options.issueSeq } : {}),
     // A provisional row is born without activity (null); the page replaces that
     // instead of comparing against it. Activity stamped since is still kept.
     lastActivityAt:
@@ -99,6 +108,7 @@ function confirmedRow(
     chainId,
     serverActivityAt,
     messageCount: item.messageCount,
+    serverAcknowledged: prev.serverAcknowledged || serverTookATurn(item),
     provisional: false,
   }
 }
@@ -109,23 +119,18 @@ function serverRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  // A row the feed does not have carries no local title for a rename to keep.
-  const { title } = resolveSessionTitle({
-    inCache: false,
-    serverTitle: item.title,
-    pendingRename: 'none',
-    placeholder: options.placeholderFor(item.chatId),
-  })
   return {
     agent: item.agent,
     chatId: item.chatId,
-    title,
+    serverTitle: item.title ?? null,
+    serverTitleSeq: options.issueSeq,
     lastActivityAt: serverActivityAt,
     chainId,
     serverActivityAt,
     localActivityAt: null,
     localActivitySeq: null,
     origin: null,
+    serverAcknowledged: serverTookATurn(item),
     messageCount: item.messageCount,
     unreadTerminal: false,
     lastTerminalAt: null,

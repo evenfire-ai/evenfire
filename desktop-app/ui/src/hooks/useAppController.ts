@@ -81,7 +81,6 @@ import {
   createResetWorkflowSelection,
 } from './domain/useWorkflowController.types'
 import { scheduleAfterFirstPaint } from './scheduleAfterFirstPaint'
-import { useChatStore } from './useChatStore'
 import { useMountedHostWakeStore } from './useMountedHostWakeStore'
 
 // U5 cold-start buffer: how long an OAuth completion whose sessions are not yet
@@ -502,12 +501,10 @@ export function useAppController() {
   useEffect(() => {
     hostWakeStore.resetScope()
   }, [authorityScope, hostWakeStore])
-  const { invalidateSessionCatalog } = useChatStore()
   const blockHostAccess = useCallback(
     (agentRef: string, kind: HostAuthorityHoldKind) => {
-      // F4: a catalog request or wake answer issued before the hold must not be
-      // shared with a reader that starts after `verifyHostAccess` releases it.
-      invalidateSessionCatalog(agentRef)
+      // F4: a wake answer issued before the hold must not be shared with a
+      // reader that starts after `verifyHostAccess` releases it.
       // Not fatal to the hold: the hold itself is renderer state. A lost call
       // lets a later wake reuse an answer from before the hold: a non-fresh one
       // for the cache window, a fresh one for the first 5s after that answer.
@@ -519,7 +516,7 @@ export function useAppController() {
       if (selectedAgentRef.current === agentRef) nav.setSelectedAgent(null)
       void agentsData.refresh()
     },
-    [agentsData.refresh, hostAuthority, invalidateSessionCatalog, nav.setSelectedAgent]
+    [agentsData.refresh, hostAuthority, nav.setSelectedAgent]
   )
   const onHostAccessRevoked = useCallback(
     (agentRef: string) => blockHostAccess(agentRef, 'revoked'),
@@ -715,7 +712,7 @@ export function useAppController() {
   // there loses the auto-resume. Instead, an empty resolve buffers the completion
   // (bounded TTL) and the store `subscribe` re-evaluates it on EVERY snapshot
   // change until its deadline. The buffered entry is kept — not dropped on the
-  // first match — because the real seam (`seedSessionSnapshots`) dispatches one
+  // first match — because the real seam (`seedCatalogSnapshots`) dispatches one
   // session per snapshot, so siblings on the SAME server surface across separate
   // notifications; keeping the entry alive lets every one of them resume within
   // the window (the per-user grant is global to the user). A resumed conversation
@@ -1407,7 +1404,6 @@ export function useAppController() {
       options: {
         selectLatest?: boolean
         chatId?: string
-        isRemote?: boolean
         title?: string
         // When true, drive the chat controller (pending selection + selectedAgent)
         // WITHOUT flipping `navItem` to the chat route. The chat-drawer coexists
@@ -1497,14 +1493,12 @@ export function useAppController() {
         suppressAutoSelect: boolean
         deferSwitch: boolean
         title?: string
-        isRemote?: boolean
       } = {
         selectLatest: shouldSelectLatest,
         suppressAutoSelect: !shouldSelectLatest && !targetChatId,
         deferSwitch: options.keepNavItem === true,
       }
       if (options.title) pendingSelectionOptions.title = options.title
-      if (options.isRemote !== undefined) pendingSelectionOptions.isRemote = options.isRemote
       chat.setPendingChatSelection(agentName, targetChatId || null, pendingSelectionOptions)
       if (!targetChatId) {
         chat.clearActiveChat()
@@ -2093,7 +2087,6 @@ export function useAppController() {
     sessionStateByChatId: chat.sessionStateByChatId,
     sessionStateByChatKey: chat.sessionStateByChatKey,
     chatListLoading: chat.chatListLoading,
-    chatListMoreLoading: chat.chatListMoreLoading,
     chatListHasMoreRemoteSessions: chat.chatListHasMoreRemoteSessions,
     latestChatSessions: chat.latestChatSessions,
     latestChatSessionsLoading: chat.latestChatSessionsLoading,
@@ -2123,7 +2116,6 @@ export function useAppController() {
     handleDeleteChatForAgent: chat.handleDeleteChatForAgent,
     handleSelectChat: chat.handleSelectChat,
     handleLoadOlderMessages: chat.handleLoadOlderMessages,
-    loadMoreChatSessions: chat.loadMoreChatSessions,
     handleSendAgentMessage,
     handleRetryFailedAgentSend: chat.handleRetryFailedAgentSend,
     handleRetryActiveChatWake: chat.handleRetryActiveChatWake,

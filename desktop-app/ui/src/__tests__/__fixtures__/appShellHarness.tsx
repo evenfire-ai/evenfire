@@ -2,15 +2,14 @@ import { vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, render, screen } from '@testing-library/react'
+import { type SessionCatalogDbRow } from '@clerum/session-catalog-contract'
 import { accessCatalogFromWire } from '@components/agents/__tests__/__fixtures__/accessCatalog'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
-import {
-  serverSessionMessages,
-  serverSessions,
-} from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
+import { serverSessionMessages } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import { App } from '@/App'
-import type { ChatIndex, SessionsListResult } from '../../../../src/types'
+import type { CatalogSessionsQuery, ChatIndex } from '../../../../src/types'
 import type { AppRecorder } from './appViewModelRecorder'
 
 /**
@@ -18,8 +17,7 @@ import type { AppRecorder } from './appViewModelRecorder'
  * suites that observe the real coordinator through `appViewModelRecorder`.
  *
  * Two agents: A owns chats X (newest) and Y; B owns Z. `requestAnimationFrame` is
- * captured so post-paint work (catalog continuations) runs only when a test
- * flushes it.
+ * captured so post-paint work runs only when a test flushes it.
  */
 export const A = 'agent-a'
 export const B = 'agent-b'
@@ -90,23 +88,21 @@ export function indexFor(agentRef: string): ChatIndex {
   }
 }
 
-export function sessionsFor(agentRef: string): SessionsListResult {
-  const T_X = chatTimes[X]
-  const T_Y = chatTimes[Y]
-  const T_Z = chatTimes[Z]
-  const extra = extraChatsOf(agentRef).map(chat => ({
-    agent: chat.agentRef,
-    chatId: chat.id,
-    title: chat.title,
-    lastActivityAt: chat.at,
-  }))
-  return agentRef === A
-    ? serverSessions([
-        { agent: A, chatId: X, title: 'Chat X', lastActivityAt: T_X },
-        { agent: A, chatId: Y, title: 'Chat Y', lastActivityAt: T_Y },
-        ...extra,
-      ])
-    : serverSessions([{ agent: B, chatId: Z, title: 'Chat Z', lastActivityAt: T_Z }, ...extra])
+/**
+ * The session catalog the harness serves: X/Y of A, Z of B and the extra chats,
+ * with the same titles and activity times as the local index. Encoded into
+ * pages by the contract's producer (the fake catalog server).
+ */
+export function catalogRowsFor(agentRef?: string): SessionCatalogDbRow[] {
+  const rows = [
+    dbRow(A, X, Date.parse(chatTimes[X]), { title: 'Chat X' }),
+    dbRow(A, Y, Date.parse(chatTimes[Y]), { title: 'Chat Y' }),
+    dbRow(B, Z, Date.parse(chatTimes[Z]), { title: 'Chat Z' }),
+    ...extraChats.map(chat =>
+      dbRow(chat.agentRef, chat.id, Date.parse(chat.at), { title: chat.title })
+    ),
+  ]
+  return agentRef === undefined ? rows : rows.filter(row => row.hostRef === agentRef)
 }
 
 /**
@@ -130,11 +126,16 @@ export function serveAccessCatalog(
 
 /** Installs the bridge with the namespaces `App` touches on mount. */
 export function installShellBridge() {
-  installAppControllerClerum({ agentNames: [A, B] })
+  const { clerum } = installAppControllerClerum({ agentNames: [A, B] })
   const bridge = window.clerum as unknown as Record<string, any>
   bridge.chat.getIndex = vi.fn(async (agentRef: string) => indexFor(agentRef))
   bridge.rpc.getHostModels = vi.fn().mockResolvedValue({ models: [] })
-  bridge.rpc.listSessions = vi.fn((agentRef: string) => Promise.resolve(sessionsFor(agentRef)))
+  // The catalog is read as it stands when a request leaves, so a test that
+  // changes the chat times or adds chats after install is served the new rows.
+  bridge.catalog.listSessions = vi.fn((query: CatalogSessionsQuery = {}) => {
+    clerum.catalogServer.setRows(catalogRowsFor())
+    return clerum.catalogServer.listSessions(query)
+  })
   bridge.rpc.loadSessionMessages = vi.fn((_hostRef: string, agent: string, chatId: string) =>
     serverSessionMessages(agent, chatId)
   )
@@ -194,7 +195,7 @@ export const transcriptText = (agentRef: string, chatId: string) =>
 /**
  * Puts every session and transcript read of the bridge under `schedule`, so a
  * test decides the order in which they resolve. It wraps whatever the harness
- * serves (the index, the server catalog, last-active writes and both transcript
+ * serves (the index, the session catalog, last-active writes and both transcript
  * loads), keeping where sessions come from in this file only.
  */
 export function scheduleShellReads(
@@ -211,7 +212,7 @@ export function scheduleShellReads(
   wrap(bridge.chat, 'getIndex')
   wrap(bridge.chat, 'setLastActive')
   wrap(bridge.chat, 'loadMessages')
-  wrap(bridge.rpc, 'listSessions')
+  wrap(bridge.catalog, 'listSessions')
   wrap(bridge.rpc, 'loadSessionMessages')
 }
 

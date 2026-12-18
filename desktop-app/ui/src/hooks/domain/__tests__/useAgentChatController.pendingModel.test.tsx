@@ -20,6 +20,7 @@ import { resetComposerDraftStore, syncComposerDraftOwners } from '@lib/composerD
 import { resetHostModelSelectionStore } from '@lib/hostModelSelectionStore'
 import type { TaskProgressStreamEvent } from '../../../../../src/types'
 import { useHarnessHostAuthority } from './__fixtures__/hostAuthorityHarness'
+import { catalogBridgeFor } from './__fixtures__/mockClerum'
 
 type ProgressHandler = (event: TaskProgressStreamEvent) => void | Promise<void>
 
@@ -54,11 +55,20 @@ function installClerumHarness() {
     return { ...ack, modelSelectionRevision }
   })
 
+  // The list reads the session catalog and the tombstones of main's store.
+  const catalogBridge = catalogBridgeFor({
+    environmentKey: 'env-test',
+    userId: 'user-test',
+    teamId: 'team-test',
+  })
   Object.defineProperty(window, 'clerum', {
     configurable: true,
     writable: true,
     value: {
+      catalog: catalogBridge.catalog,
       chat: {
+        listTombstones: catalogBridge.listTombstones,
+        markServerAcknowledged: catalogBridge.markServerAcknowledged,
         list: vi.fn(async () => chats),
         create: vi.fn(async (_agentRef: string, chatId: string) => {
           const meta = createChatMeta(chatId)
@@ -95,7 +105,6 @@ function installClerumHarness() {
         getLastActive: vi.fn(async () => null),
         setLastActive: vi.fn(async () => undefined),
         getIndex: vi.fn(async () => ({ chats })),
-        dismissOnboarding: vi.fn(async () => undefined),
       },
       rpc: {
         getHostModels: vi.fn(async () => ({
@@ -106,7 +115,6 @@ function installClerumHarness() {
           models: [{ name: HOST_DEFAULT_MODEL }],
           modelSelectionRevision,
         })),
-        listSessions: vi.fn(async () => ({ items: [] })),
         loadSessionMessages: vi.fn(async () => ({ agent: 'trader', chatId: '', turns: [] })),
         subscribeHostActivity: vi.fn(async () => async () => undefined),
         invokeHostMessage,
