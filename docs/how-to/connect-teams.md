@@ -301,7 +301,7 @@ every conversation of that tenant. Deleting a communication channel does not
 end a link. The link's conversations on that channel are removed, and your next
 message through another Teams communication channel of the same tenant that you
 can access resolves to the same Evenfire user. A link with no conversation is
-listed apart, with the tenant id in its **Workspace** column. The person sees it
+listed apart, with the tenant id in its **Tenant** column. The person sees it
 in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
 identities without a conversation**, and removes it with **Remove**. An
 administrator sees it in the Control UI, under **Users & Teams**, on the user's

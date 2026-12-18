@@ -309,7 +309,10 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
                       <thead>
                         <tr>
                           <TableHeaderCell label="Medium" />
-                          <TableHeaderCell label="Workspace" />
+                          {/* Microsoft calls the Teams organization a tenant; Slack calls it a workspace. */}
+                          <TableHeaderCell
+                            label={currentChannel?.key === 'teams' ? 'Tenant' : 'Workspace'}
+                          />
                           <TableHeaderCell label="Linked" />
                           <th></th>
                         </tr>

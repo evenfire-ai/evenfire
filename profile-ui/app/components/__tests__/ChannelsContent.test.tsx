@@ -535,6 +535,10 @@ describe('Linked Teams identities without a conversation', () => {
       })
     ).toBeInTheDocument()
     expect(within(row).getByRole('button', { name: teamsActionsName })).toBeEnabled()
+    // Microsoft calls the Teams organization a tenant: the Teams tab names the
+    // column Tenant, the Slack tab keeps Workspace.
+    expect(within(table).getByRole('columnheader', { name: 'Tenant' })).toBeInTheDocument()
+    expect(within(table).queryByRole('columnheader', { name: 'Workspace' })).not.toBeInTheDocument()
     // The Teams row above is the witness that this list rendered.
     expect(within(table).getAllByRole('row')).toHaveLength(2)
     expect(
@@ -548,6 +552,8 @@ describe('Linked Teams identities without a conversation', () => {
     expect(
       await screen.findByRole('cell', { name: slackIdentity.providerWorkspaceId })
     ).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Workspace' })).toBeInTheDocument()
+    expect(screen.queryByRole('columnheader', { name: 'Tenant' })).not.toBeInTheDocument()
     expect(
       screen.queryByRole('cell', { name: teamsIdentity.providerWorkspaceId })
     ).not.toBeInTheDocument()
