@@ -1342,9 +1342,9 @@ until you rebuild the catalog once. Do these steps in order:
 3. **Restart `nginx-workflow-approval-gateway`** and check its routes. mcp-host
    sends catalog events and rebuilds through this gateway, and only this
    release's ConfigMap `nginx-workflow-approval-gateway` has the two catalog
-   routes. The gateway's Deployment does not change, so applying the release
-   does not restart it. Its pods mount `nginx.conf` with `subPath` and never
-   see a ConfigMap change: a pod started before the new ConfigMap answers 403
+   routes. Applying the release restarts the gateway only if its Deployment
+   changed since the release you run, and the routes do not change it. Its
+   pods mount `nginx.conf` with `subPath` and never see a ConfigMap change: a pod started before the new ConfigMap answers 403
    on both routes while its health checks pass, and every rebuild in step 4
    fails. Apply the ConfigMap, then:
 
