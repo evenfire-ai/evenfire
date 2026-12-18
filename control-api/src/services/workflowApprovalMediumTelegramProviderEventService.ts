@@ -236,7 +236,7 @@ export async function confirmTelegramProviderEventChallenge(params: {
         communicationChannelRef,
         callerHostRefs: params.callerHostRefs,
       },
-      'Telegram code confirm: the matched row channel is not owned by the caller'
+      'The matched row channel is not owned by the caller'
     )
     return { ok: false, error: 'challenge_not_found' }
   }
@@ -249,7 +249,7 @@ export async function confirmTelegramProviderEventChallenge(params: {
         communicationChannelRef,
         callerHostRefs: params.callerHostRefs,
       },
-      'Telegram code confirm: the matched row channel is not owned by the caller'
+      'The matched row channel is not owned by the caller'
     )
     return { ok: false, error: 'challenge_not_found' }
   }

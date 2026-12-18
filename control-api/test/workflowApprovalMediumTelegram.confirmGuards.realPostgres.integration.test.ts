@@ -1075,7 +1075,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
           communicationChannelRef: `${NS}/tg-a`,
           callerHostRefs: [HOST_A],
         },
-        'Telegram code confirm: the matched row channel is not owned by the caller'
+        'The matched row channel is not owned by the caller'
       )
       expect(mutateResource).not.toHaveBeenCalled()
 
