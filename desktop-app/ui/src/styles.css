@@ -12908,29 +12908,122 @@ pre {
 
 /* ── All sessions ─────────────────────────────────────────────────────── */
 
-.all-sessions-card {
-  display: grid;
-  gap: var(--space-3);
+/* Flat session list in the same visual line as the sidebar and the New chat
+   "Sessions" list: one surface, a divider between rows, no column header. It
+   is deliberately not a `da-grid`, whose bordered card rows are sized for
+   Files/Settings records. */
+.all-sessions-page {
+  --all-sessions-row-min-height: 40px;
+  --all-sessions-filter-width: 200px;
 }
 
-.all-sessions-toolbar {
+.page-header.all-sessions-header {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-4);
+  align-items: center;
+}
+
+.all-sessions-header > h2,
+.all-sessions-header > p {
+  grid-column: 1;
+}
+
+.ui-field.all-sessions-filter {
+  grid-column: 2;
+  grid-row: 1 / span 2;
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-1-5);
 }
 
-.all-sessions-toolbar .ui-field {
-  min-width: 220px;
+.all-sessions-filter .ui-control {
+  width: var(--all-sessions-filter-width);
 }
 
-/* The row wrapper only carries the row's identity attributes for tests and
-   automation; `display: contents` lets the button inside be the grid row. */
+/* `.page-layout` stretches its card to the full height; the card stays
+   frameless and packs its content at the top so a short list, the loading
+   state or the empty state keep their natural height. */
+.page-card.all-sessions-card {
+  display: grid;
+  gap: var(--space-2);
+  align-content: start;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+
+.all-sessions-card > .empty-state {
+  border: none;
+  background: transparent;
+  padding: var(--space-2) var(--space-2-5);
+}
+
+.all-sessions-card > .empty-state h3 {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+}
+
+.all-sessions-card > .empty-state .muted {
+  font-size: var(--font-size-sm);
+  color: var(--text-dim);
+}
+
+/* Rows share the list's columns through subgrid so the agent and time
+   columns line up across rows without a fixed width per column. */
+.all-sessions-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(32%) auto;
+  column-gap: var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--surface-soft);
+  overflow: hidden;
+}
+
+/* The row wrapper carries the row's identity attributes for tests and
+   automation; the button inside it is the interactive row. */
 .all-sessions-row {
-  display: contents;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+}
+
+.all-sessions-row + .all-sessions-row {
+  border-top: 1px solid var(--table-row-divider);
+}
+
+.all-sessions-row__button {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  width: 100%;
+  min-height: var(--all-sessions-row-min-height);
+  padding: var(--space-1-5) var(--space-2-5);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  line-height: var(--line-height-normal);
+  text-align: left;
+}
+
+/* Replaces the global accent fill of a bare button with the list hover. */
+.all-sessions-row__button:hover:enabled {
+  background: color-mix(in srgb, var(--list-item-hover-bg) 76%, var(--surface-soft) 24%);
+}
+
+.all-sessions-row__button:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.72);
+  outline-offset: -2px;
 }
 
 .all-sessions-row__title {
   display: grid;
   gap: var(--space-0-5);
+  min-width: 0;
 }
 
 .all-sessions-row__heading {
@@ -12948,6 +13041,7 @@ pre {
 .all-sessions-row__primary,
 .all-sessions-row__secondary,
 .all-sessions-row__agent {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -12957,10 +13051,20 @@ pre {
   font-weight: var(--font-weight-medium);
 }
 
-.all-sessions-row__secondary,
+.all-sessions-row__secondary {
+  font-size: var(--font-size-sm);
+  color: var(--text-dim);
+}
+
+.all-sessions-row__agent,
 .all-sessions-row__time {
   font-size: var(--font-size-sm);
   color: var(--text-dim);
+  text-align: right;
+}
+
+.all-sessions-row__time {
+  white-space: nowrap;
 }
 
 /* Shown in place of more rows when the next page could not be loaded. */
