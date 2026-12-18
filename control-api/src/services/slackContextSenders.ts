@@ -22,7 +22,8 @@ import {
  * channel's own bot, the bots of the other Evenfire Slack channels of the same
  * workspace, and the external bots the receiving channel allows to be read.
  * Every list answered is a subset of the sent ids, in the order they were sent.
- * Nothing is written and no `users.info` call is made.
+ * Nothing is written and no `users.info` call is made. channel-reader looks
+ * up the senders this answer leaves unclassified.
  */
 
 export const slackContextSendersLogger = rootLogger.child({ module: 'slack-context-senders' })
