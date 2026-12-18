@@ -34,7 +34,7 @@ type HostRequestCall = { file: string; line: number; argument: string }
  * Not covered: Host code that reaches the same gateway without
  * `WorkflowBrokerClient` (the stateless heartbeat `fetch`, the runtime-auth
  * client built in workflowShared.ts `approvalAuth`, the plugin workload SDK
- * server, LLM usage events).
+ * server, LLM usage events, the session catalog rebuilder's own `request`).
  */
 function hostRequestCalls(): HostRequestCall[] {
   return mcpHostProductionSources().flatMap(path => {
@@ -117,6 +117,16 @@ const NON_LITERAL_HOST_REQUESTS: ReadonlyArray<{ file: string; argument: string;
     file: 'mcp-host/src/mcp/client.ts',
     argument: "{ method: 'tools/list',",
     why: 'MCP SDK client request, not the gateway client',
+  },
+  {
+    file: 'mcp-host/src/sessionCatalog/rebuilder.ts',
+    argument: "'GET',",
+    why: "the rebuilder's own request(method, body, signal) to SESSION_CATALOG_REBUILD_PATH, not WorkflowBrokerClient",
+  },
+  {
+    file: 'mcp-host/src/sessionCatalog/rebuilder.ts',
+    argument: "'POST',",
+    why: "the rebuilder's own request(method, body, signal) to SESSION_CATALOG_REBUILD_PATH, not WorkflowBrokerClient",
   },
 ]
 
@@ -206,16 +216,18 @@ describe('workflow approval medium gateway routes', () => {
     const unclassified: string[] = []
     const usedExclusions = new Set<number>()
     for (const call of hostRequestCalls()) {
-      const path = literalPath(call, sourceOf(call.file))
-      if (path !== null) {
-        literalPaths.add(path)
-        continue
-      }
+      // Listed calls are classified first: a `.request(` of another client can
+      // start with a quoted argument that is not a path (a method name).
       const exclusion = NON_LITERAL_HOST_REQUESTS.findIndex(
         entry => entry.file === call.file && call.argument.startsWith(entry.argument)
       )
-      if (exclusion < 0) unclassified.push(`${call.file}:${call.line} ${call.argument}`)
-      else usedExclusions.add(exclusion)
+      if (exclusion >= 0) {
+        usedExclusions.add(exclusion)
+        continue
+      }
+      const path = literalPath(call, sourceOf(call.file))
+      if (path !== null) literalPaths.add(path)
+      else unclassified.push(`${call.file}:${call.line} ${call.argument}`)
     }
 
     // Witness: the census found the literal paths the Host sends today.
