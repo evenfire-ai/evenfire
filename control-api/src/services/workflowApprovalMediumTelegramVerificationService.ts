@@ -60,10 +60,8 @@ export type TelegramProviderEventChallengeRow = {
   userId: string
   userEmail: string
   targetId: string | null
-  codeHash: string
   isExpired: boolean
   consumedAt: string | null
-  attempts: number
 }
 
 const TARGET_PREFIX = 'telegram:'

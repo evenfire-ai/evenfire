@@ -164,7 +164,6 @@ type Challenge = {
   id: string
   name: string
   codeHash: string
-  attempts: number
   consumed: boolean
 }
 
@@ -261,10 +260,8 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
     userId: USER,
     userEmail: 'telegram-model@example.test',
     targetId: targetIdOf(row.name),
-    codeHash: row.codeHash,
     isExpired: false,
     consumedAt: row.consumed ? new Date(0) : null,
-    attempts: row.attempts,
   })
   const result = (rows: unknown[]) => ({ rows, rowCount: rows.length })
 
@@ -375,7 +372,6 @@ function addChallenge(world: World, name: string, code: string): void {
     id: `challenge-${world.challengeSeq}`,
     name,
     codeHash: telegramProviderEventCodeHash(code),
-    attempts: 0,
     consumed: false,
   })
 }

@@ -6,10 +6,7 @@ import {
   addTelegramTargetAssociation,
   removeTelegramTargetAssociation,
 } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
-import {
-  listTelegramApprovalTargets,
-  telegramProviderEventCodeHash,
-} from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { listTelegramApprovalTargets } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
 vi.mock('../src/db.js', () => ({
@@ -59,10 +56,8 @@ function seedFinalChallengeExpiredMocks(targetId: string) {
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash: telegramProviderEventCodeHash('123456'),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
   mockedQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 } as never)
   const txQuery = vi.fn()
@@ -79,10 +74,8 @@ function seedFinalChallengeConsumedMocks(targetId: string, verifiedAfterConsumpt
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash: telegramProviderEventCodeHash('123456'),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
   mockedQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 } as never).mockResolvedValueOnce({
     rows: verifiedAfterConsumption ? [{ id: 'account-1' }] : [],
@@ -105,10 +98,8 @@ function seedFinalIdentityAlreadyVerifiedBySameUserMocks(targetId: string) {
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash: telegramProviderEventCodeHash('123456'),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
   mockedQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 } as never)
   const txQuery = vi.fn()

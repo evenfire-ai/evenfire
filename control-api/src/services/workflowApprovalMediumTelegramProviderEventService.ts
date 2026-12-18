@@ -1,4 +1,3 @@
-import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
@@ -78,10 +77,8 @@ async function loadPendingChallengeForUpdate(
             c.user_id AS "userId",
             u.email AS "userEmail",
             c.provider_channel_id AS "targetId",
-            c.code_hash AS "codeHash",
             c.expires_at <= NOW() AS "isExpired",
-            c.consumed_at AS "consumedAt",
-            c.attempts
+            c.consumed_at AS "consumedAt"
        FROM workflow_approval_medium_challenges c
        JOIN users u ON u.id = c.user_id
       WHERE c.id = $1
@@ -94,28 +91,22 @@ async function loadPendingChallengeForUpdate(
   return current.rows[0] as TelegramProviderEventChallengeRow
 }
 
-async function validateChallengeCodeForUpdate(
-  db: DbClient,
-  row: TelegramProviderEventChallengeRow,
-  code: string
-): Promise<{ ok: true } | { ok: false; error: string }> {
+function validateChallengeCodeForUpdate(
+  row: TelegramProviderEventChallengeRow
+): { ok: true } | { ok: false; error: string } {
   if (row.consumedAt) return { ok: false, error: 'challenge_consumed' }
   if (row.isExpired) return { ok: false, error: 'challenge_expired' }
-  if (row.attempts >= config.approvalMediumChallengeMaxAttempts) {
-    return { ok: false, error: 'too_many_attempts' }
-  }
   return { ok: true }
 }
 
 async function validateChallengeBeforeAssociation(params: {
   challengeId: string
-  code: string
   identity: TelegramIdentity
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   return withTransaction(async db => {
     const row = await loadPendingChallengeForUpdate(db, params.challengeId)
     if (!row) return { ok: false, error: 'challenge_not_found' }
-    const valid = await validateChallengeCodeForUpdate(db, row, params.code)
+    const valid = validateChallengeCodeForUpdate(row)
     if (!valid.ok) return valid
     const existing = await db.query(
       `SELECT id
@@ -139,7 +130,6 @@ async function validateChallengeBeforeAssociation(params: {
 
 async function consumeChallengeAfterAssociation(params: {
   challengeId: string
-  code: string
   identity: TelegramIdentity
   // Figure D multi-bot: "namespace/name" of the validated CommunicationChannel
   // (already proven to match the target above) — bound to the account so
@@ -149,7 +139,7 @@ async function consumeChallengeAfterAssociation(params: {
   return withTransaction(async db => {
     const row = await loadPendingChallengeForUpdate(db, params.challengeId)
     if (!row) return { ok: false, error: 'challenge_not_found' }
-    const valid = await validateChallengeCodeForUpdate(db, row, params.code)
+    const valid = validateChallengeCodeForUpdate(row)
     if (!valid.ok) return valid
     const account = await upsertVerifiedTelegramAccount(
       db,
@@ -337,7 +327,6 @@ export async function confirmTelegramProviderEventChallenge(params: {
   }
   const validated = await validateChallengeBeforeAssociation({
     challengeId: challenge.id,
-    code: params.code,
     identity,
   })
   if (!validated.ok) return validated
@@ -356,7 +345,6 @@ export async function confirmTelegramProviderEventChallenge(params: {
   }
   const consumed = await consumeChallengeAfterAssociation({
     challengeId: challenge.id,
-    code: params.code,
     identity,
     communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
   })
@@ -399,7 +387,7 @@ export async function isTelegramProviderEventChallengeForUser(params: {
   return (result.rowCount ?? 0) > 0
 }
 
-/** The limiter key of one sender's code confirm attempts through one Host. The sender id is last. */
+/** The limiter key of one sender's code confirm requests through one Host. The sender id is last. */
 export function telegramCodeConfirmSenderKey(callerKey: string, providerUserId: string): string {
   return `telegram-code-confirm:${callerKey}:${providerUserId}`
 }

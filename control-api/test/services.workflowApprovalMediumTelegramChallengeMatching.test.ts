@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool } from '../src/db.js'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   type TelegramProviderEventChallengeRow,
@@ -19,7 +18,6 @@ const ID = 'telegram:target'
 function challengeRow(
   id: string,
   userId: string,
-  code: string,
   overrides: Partial<TelegramProviderEventChallengeRow> = {}
 ): TelegramProviderEventChallengeRow {
   return {
@@ -27,16 +25,8 @@ function challengeRow(
     userId,
     userEmail: `${userId}@example.com`,
     targetId: ID,
-    codeHash: createChallengeCodeHash({
-      userId,
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code,
-      saltHex: 'abcd'.repeat(8),
-    }),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
     ...overrides,
   }
 }
@@ -48,7 +38,7 @@ describe('Telegram provider-event challenge matching', () => {
   })
 
   it('reads one challenge by exact hash for the named channels', async () => {
-    const active = challengeRow('challenge-active', 'user-current', '123456')
+    const active = challengeRow('challenge-active', 'user-current')
     mockedQuery.mockResolvedValueOnce({ rows: [active], rowCount: 1 })
 
     await expect(findMatchingTelegramProviderEventChallenge('123456', [ID])).resolves.toMatchObject(

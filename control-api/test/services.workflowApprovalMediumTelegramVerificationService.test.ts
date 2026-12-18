@@ -412,7 +412,6 @@ describe('Telegram workflow approval medium verification', () => {
     const [target] = (
       await listTelegramApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
     ).items
-    const codeHash = telegramProviderEventCodeHash('123456')
     mockedQuery.mockResolvedValueOnce({
       rows: [
         {
@@ -420,10 +419,8 @@ describe('Telegram workflow approval medium verification', () => {
           userId: 'user-1',
           userEmail: 'user@example.com',
           targetId: target!.id,
-          codeHash,
           isExpired: false,
           consumedAt: null,
-          attempts: 0,
         },
       ],
       rowCount: 1,
