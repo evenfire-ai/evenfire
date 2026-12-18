@@ -574,6 +574,11 @@ helper does not have gets an error result and is not listed, as without cards.
   `shell_exec`, the same command) is refused without a card. The spawn result
   lists each such call in `denied`, with the reason `denied` or
   `approval_timeout`.
+- A deny on a helper card is also recorded on the chat, as a deny of the
+  agent's own card is: it removes the tool's "always" grant and its grant for
+  the rest of the task (for `shell_exec`, also the auto shell grants), and the
+  chat's later calls to that tool ask again, except at `allow_all`. An expiry
+  is not recorded on the chat.
 - On every other surface (a channel such as Telegram, Slack or Teams, or a
   Desktop turn with the setting off), the behaviour described above applies:
   the call is handed back to the agent in `needs_approval`.
