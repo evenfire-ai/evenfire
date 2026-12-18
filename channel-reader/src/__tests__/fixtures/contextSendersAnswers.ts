@@ -1,11 +1,13 @@
 /**
  * Classification answers (C0 X11/X12 answer shape) that channel-reader's tests
- * feed through the Host stub. Every valid answer here is a function of the
- * `senderIds` the read sent, as the control-api route answers: each list is the
- * subset of the sent ids that it classifies, and `thisBot` is null when the
- * receiving bot is not among them. The integrator replaces the valid answers
- * with recorded X12 output (producer round trip); the invalid shapes stay
- * hand-written.
+ * feed through the Host stub. Every valid answer is built the way
+ * control-api's `classifySlackContextSenders` builds it
+ * (`control-api/src/services/slackContextSenders.ts`): each list is
+ * `senderIds.filter(...)`, so it keeps the order the read sent, `thisBot` is
+ * null when the receiving bot was not sent, and `evenfireBots` never holds the
+ * receiving bot, only the bots of the workspace's other Slack channels.
+ * `contextSendersAnswers.producer.test.ts` checks this builder against answers
+ * recorded from the control-api route. The invalid shapes stay hand-written.
  */
 
 export const THIS_BOT_ID = 'U0THISBOT01'
@@ -26,7 +28,7 @@ export interface ContextSendersDirectory {
 export const DEFAULT_DIRECTORY: ContextSendersDirectory = {
   members: MEMBER_IDS,
   thisBot: THIS_BOT_ID,
-  evenfireBots: [THIS_BOT_ID, OTHER_EVENFIRE_BOT_ID],
+  evenfireBots: [OTHER_EVENFIRE_BOT_ID],
   readableExternalBots: [ALLOWLISTED_BOT_ID],
 }
 
@@ -40,12 +42,14 @@ export function contextSendersAnswer(
   evenfireBots: string[]
   readableExternalBots: string[]
 } {
-  const sent = new Set(senderIds)
+  const members = new Set(directory.members)
+  const evenfireBots = new Set(directory.evenfireBots)
+  const readable = new Set(directory.readableExternalBots)
   return {
-    members: directory.members.filter(id => sent.has(id)),
-    thisBot: sent.has(directory.thisBot) ? directory.thisBot : null,
-    evenfireBots: directory.evenfireBots.filter(id => sent.has(id)),
-    readableExternalBots: directory.readableExternalBots.filter(id => sent.has(id)),
+    members: senderIds.filter(id => members.has(id)),
+    thisBot: senderIds.includes(directory.thisBot) ? directory.thisBot : null,
+    evenfireBots: senderIds.filter(id => evenfireBots.has(id)),
+    readableExternalBots: senderIds.filter(id => readable.has(id)),
   }
 }
 
