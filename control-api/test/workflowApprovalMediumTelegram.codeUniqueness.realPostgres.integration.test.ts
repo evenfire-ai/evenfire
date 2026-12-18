@@ -99,7 +99,7 @@ const BASE_INSERT_SQL = `INSERT INTO workflow_approval_medium_challenges
 VALUES ($1, 'telegram', $2, NULL, $3, $4, NOW() + interval '1 second' * $5)
 RETURNING id, expires_at AS "expiresAt"`
 
-type Caller = 'hostA' | 'hostB'
+type Caller = 'hostA' | 'hostB' | 'hostBA'
 type BodyTarget = {
   hostRef: string
   communicationChannelNamespace: string
@@ -151,6 +151,16 @@ function saltedHash(userId: string, code: string): string {
 }
 
 function tokenFor(caller: Caller): string {
+  if (caller === 'hostBA') {
+    return issueMcpHostControlJwt(
+      config.hostsNamespace,
+      HCC_STANDALONE_RECIPE_NAME,
+      [HOST_B, HOST_A],
+      {
+        scopes: [SCOPE],
+      }
+    ).token
+  }
   const host = caller === 'hostA' ? HOST_A : HOST_B
   return issueMcpHostControlJwt(config.hostsNamespace, HCC_STANDALONE_RECIPE_NAME, [host], {
     scopes: [SCOPE],
@@ -170,6 +180,10 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
   const databases: string[] = []
   const pools: Pool[] = []
   const draws = vi.mocked(randomInt as (min: number, max: number) => number)
+  const statements: string[] = []
+  let getResource: ReturnType<typeof vi.spyOn>
+  let mutateResource: ReturnType<typeof vi.spyOn>
+  let realGetResource: MockGateway['getResource']
 
   async function createDatabase(): Promise<Pool> {
     const database = `tgpcode_${randomBytes(6).toString('hex')}`
@@ -177,6 +191,18 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     databases.push(database)
     const created = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
     pools.push(created)
+    created.on('connect', client => {
+      const original = client.query.bind(client) as (...args: unknown[]) => unknown
+      ;(client as unknown as { query: (...args: unknown[]) => unknown }).query = (
+        ...args: unknown[]
+      ) => {
+        const first = args[0]
+        const text =
+          typeof first === 'string' ? first : ((first as { text?: string } | undefined)?.text ?? '')
+        statements.push(text)
+        return original(...args)
+      }
+    })
     await initDb({ connect: () => created.connect() })
     return created
   }
@@ -223,7 +249,17 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     code: string,
     channelName: string
   ): Promise<{ status: number; body: Record<string, unknown> }> {
-    const hostRef = caller === 'hostA' ? HOST_A : HOST_B
+    const hostRef = caller === 'hostB' ? HOST_B : HOST_A
+    return confirmRequest(caller, code, target(channelName, hostRef))
+  }
+
+  async function confirmRequest(
+    caller: Caller,
+    code: string,
+    providerTarget: BodyTarget,
+    providerTargets?: BodyTarget[]
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    resetIo()
     const res = await request(app)
       .post(CONFIRM_PATH)
       .set('Authorization', `Bearer ${tokenFor(caller)}`)
@@ -232,9 +268,52 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
         providerUserId: SENDER,
         providerChannelId: SENDER,
         providerChannelType: 'private',
-        providerTarget: target(channelName, hostRef),
+        providerTarget,
+        ...(providerTargets ? { providerTargets } : {}),
       })
     return { status: res.status, body: res.body as Record<string, unknown> }
+  }
+
+  function channelReads(name: string): number {
+    return getResource.mock.calls.filter(
+      call => call[0] === 'communicationchannels' && call[1] === name && call[2] === NS
+    ).length
+  }
+
+  function channelReadCalls(): number {
+    return getResource.mock.calls.filter(call => call[0] === 'communicationchannels').length
+  }
+
+  function challengeReads(): number {
+    return statements.filter(text =>
+      /SELECT[\s\S]*FROM workflow_approval_medium_challenges/i.test(text)
+    ).length
+  }
+
+  function resetIo(): void {
+    getResource.mockClear()
+    mutateResource.mockClear()
+    statements.length = 0
+  }
+
+  async function consumeRow(id: string): Promise<void> {
+    const result = await pool.query(
+      `UPDATE workflow_approval_medium_challenges
+          SET consumed_at = NOW()
+        WHERE id = $1`,
+      [id]
+    )
+    if (result.rowCount !== 1) throw new Error(`no challenge row ${id}`)
+  }
+
+  async function expireRow(id: string): Promise<void> {
+    const result = await pool.query(
+      `UPDATE workflow_approval_medium_challenges
+          SET expires_at = NOW() - interval '1 second'
+        WHERE id = $1`,
+      [id]
+    )
+    if (result.rowCount !== 1) throw new Error(`no challenge row ${id}`)
   }
 
   async function createChallengeFor(
@@ -334,6 +413,18 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     databases.push(database)
     pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
     pools.push(pool)
+    pool.on('connect', client => {
+      const original = client.query.bind(client) as (...args: unknown[]) => unknown
+      ;(client as unknown as { query: (...args: unknown[]) => unknown }).query = (
+        ...args: unknown[]
+      ) => {
+        const first = args[0]
+        const text =
+          typeof first === 'string' ? first : ((first as { text?: string } | undefined)?.text ?? '')
+        statements.push(text)
+        return original(...args)
+      }
+    })
     testState.databasePool = pool
     await initDb({ connect: () => pool.connect() })
   }, 120_000)
@@ -370,6 +461,9 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     gateway = new MockGateway(NS)
     await seedChannel('tg-a', HOST_A)
     await seedChannel('tg-b', HOST_B)
+    realGetResource = gateway.getResource.bind(gateway)
+    getResource = vi.spyOn(gateway, 'getResource')
+    mutateResource = vi.spyOn(gateway, 'mutateResource')
     app = routeApp()
   })
 
@@ -534,6 +628,9 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     const answer = await confirm('hostA', N, 'tg-a')
     expect(answer.status).toBe(200)
     expect(answer.body).toMatchObject({ ok: true, userEmail: EMAIL_A })
+    // Witness: one read of the row's channel.
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReadCalls()).toBe(1)
     expect((await rowById(oldest.challengeId)).consumed_at).not.toBeNull()
   })
 
@@ -573,6 +670,9 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     const miss = await confirm('hostA', N, 'tg-a')
     expect(miss.status).toBe(404)
     expect(miss.body).toEqual({ error: 'challenge_not_found' })
+    // Witness: the lookup ran and the confirm made no channel read.
+    expect(challengeReads()).toBe(1)
+    expect(channelReadCalls()).toBe(0)
     expect((await rowById(saltedId)).consumed_at).toBeNull()
 
     const created = await createChallengeFor(USER_A, 'tg-a', [N])
@@ -729,5 +829,221 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     const after = await rowById(saltedId)
     expect(after.consumed_at).toBeNull()
     expect(after.code_hash).toBe(salted)
+  })
+
+  it('a code confirms through the Host of its channel', async () => {
+    const N = '121212'
+    const row = await createChallengeFor(USER_A, 'tg-a', [N])
+    const answer = await confirmRequest('hostA', N, target('tg-a', HOST_A))
+    expect(answer.status).toBe(200)
+    expect(answer.body).toMatchObject({
+      ok: true,
+      accountId: expect.any(String),
+      userEmail: EMAIL_A,
+    })
+    // Witness: one read of tg-a before the association write.
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReadCalls()).toBe(1)
+    expect(mutateResource).toHaveBeenCalledTimes(1)
+    expect(mutateResource).toHaveBeenCalledWith(
+      'communicationchannels',
+      'tg-a',
+      expect.any(Function),
+      NS
+    )
+    expect(getResource.mock.invocationCallOrder[0]).toBeLessThan(
+      mutateResource.mock.invocationCallOrder[0]!
+    )
+    expect((await rowById(row.challengeId)).consumed_at).not.toBeNull()
+    const accounts = await pool.query<{ user_id: string }>(
+      `SELECT user_id FROM workflow_approval_medium_accounts
+        WHERE medium = 'telegram' AND provider_user_id = $1`,
+      [SENDER]
+    )
+    expect(accounts.rows).toEqual([{ user_id: USER_A }])
+  })
+
+  it('a code of a channel the request does not name is not found', async () => {
+    const N = '131313'
+    const holder = await createChallengeFor(USER_A, 'tg-a', [N])
+
+    const answer = await confirm('hostB', N, 'tg-b')
+    expect(answer.status).toBe(404)
+    expect(answer.body).toEqual({ error: 'challenge_not_found' })
+    // Witness: the lookup ran; no channel was read and no write was made.
+    expect(challengeReads()).toBe(1)
+    expect(channelReadCalls()).toBe(0)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect((await rowById(holder.challengeId)).consumed_at).toBeNull()
+
+    const confirmed = await confirm('hostA', N, 'tg-a')
+    expect(confirmed.status).toBe(200)
+    expect(confirmed.body).toMatchObject({ ok: true, userEmail: EMAIL_A })
+    expect(channelReads('tg-a')).toBe(1)
+    expect((await rowById(holder.challengeId)).consumed_at).not.toBeNull()
+  })
+
+  it('verdicts of consumed, expired and day-old rows are kept', async () => {
+    const consumedRow = await createChallengeFor(USER_A, 'tg-a', ['141414'])
+    await consumeRow(consumedRow.challengeId)
+    const expiredRow = await createChallengeFor(USER_A, 'tg-a', ['151515'])
+    await expireRow(expiredRow.challengeId)
+    const oldRow = await createChallengeFor(USER_A, 'tg-a', ['161616'])
+    const aged = await pool.query(
+      `UPDATE workflow_approval_medium_challenges
+          SET created_at = NOW() - interval '2 days'
+        WHERE id = $1`,
+      [oldRow.challengeId]
+    )
+    expect(aged.rowCount).toBe(1)
+    const consumedBefore = await rowById(consumedRow.challengeId)
+    const expiredBefore = await rowById(expiredRow.challengeId)
+    const oldBefore = await rowById(oldRow.challengeId)
+    expect(consumedBefore.consumed_at).not.toBeNull()
+    expect(expiredBefore.consumed_at).toBeNull()
+    expect(expiredBefore.expires_at.getTime()).toBeLessThanOrEqual(Date.now())
+    expect(oldBefore.created_at.getTime()).toBeLessThan(Date.now() - 24 * 60 * 60 * 1000)
+
+    const consumedAnswer = await confirm('hostA', consumedRow.code, 'tg-a')
+    expect(consumedAnswer.status).toBe(409)
+    expect(consumedAnswer.body).toEqual({ error: 'challenge_consumed' })
+    expect(channelReads('tg-a')).toBe(1)
+    expect(challengeReads()).toBe(1)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect(await rowById(consumedRow.challengeId)).toEqual(consumedBefore)
+
+    const expiredAnswer = await confirm('hostA', expiredRow.code, 'tg-a')
+    expect(expiredAnswer.status).toBe(409)
+    expect(expiredAnswer.body).toEqual({ error: 'challenge_expired' })
+    expect(channelReads('tg-a')).toBe(1)
+    expect(challengeReads()).toBe(1)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect(await rowById(expiredRow.challengeId)).toEqual(expiredBefore)
+
+    const oldAnswer = await confirm('hostA', oldRow.code, 'tg-a')
+    expect(oldAnswer.status).toBe(404)
+    expect(oldAnswer.body).toEqual({ error: 'challenge_not_found' })
+    expect(channelReadCalls()).toBe(0)
+    expect(challengeReads()).toBe(1)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect(await rowById(oldRow.challengeId)).toEqual(oldBefore)
+  })
+
+  it("a consumed code of the caller's channel answers consumed while another channel holds it", async () => {
+    const N = '171717'
+    const yRow = await createChallengeFor(USER_A, 'tg-a', [N])
+    await consumeRow(yRow.challengeId)
+    const xRow = await createChallengeFor(USER_B, 'tg-b', [N])
+    const xBefore = await rowById(xRow.challengeId)
+    expect(xBefore.consumed_at).toBeNull()
+
+    const answer = await confirm('hostA', N, 'tg-a')
+    expect(answer.status).toBe(409)
+    expect(answer.body).toEqual({ error: 'challenge_consumed' })
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReads('tg-b')).toBe(0)
+    expect(channelReadCalls()).toBe(1)
+    expect(challengeReads()).toBe(1)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect((await rowById(xRow.challengeId)).consumed_at).toBeNull()
+
+    const throughX = await confirm('hostB', N, 'tg-b')
+    expect(throughX.status).toBe(200)
+    expect(throughX.body).toMatchObject({ ok: true, userEmail: EMAIL_B })
+    expect((await rowById(xRow.challengeId)).consumed_at).not.toBeNull()
+  })
+
+  it('a confirm whose row a create retires answers a refusal', async () => {
+    const N = '181818'
+    const expired = await createChallengeFor(USER_A, 'tg-a', [N])
+    await expireRow(expired.challengeId)
+    const rowBefore = await rowById(expired.challengeId)
+    expect(rowBefore.consumed_at).toBeNull()
+    expect(rowBefore.expires_at.getTime()).toBeLessThanOrEqual(Date.now())
+    let retiredInto: Awaited<ReturnType<typeof createChallengeFor>> | undefined
+    let retireStarted = false
+    getResource.mockImplementation(async (plural, name, namespace) => {
+      if (!retireStarted && plural === 'communicationchannels' && name === 'tg-a') {
+        retireStarted = true
+        retiredInto = await createChallengeFor(USER_B, 'tg-b', [N])
+      }
+      return realGetResource(plural, name, namespace)
+    })
+
+    const answer = await confirm('hostA', N, 'tg-a')
+    expect(answer.status).toBe(409)
+    expect(['challenge_expired', 'challenge_consumed']).toContain(answer.body.error)
+    if (!retiredInto) throw new Error('the create did not run')
+    expect(retiredInto.code).toBe(N)
+    // Witness: the lookup ran and the row's channel was read once after the retire.
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReadCalls()).toBe(2)
+    expect(challengeReads()).toBe(1)
+    expect(mutateResource).not.toHaveBeenCalled()
+    const newRow = await rowById(retiredInto.challengeId)
+    expect(newRow.user_id).toBe(USER_B)
+    expect(newRow.consumed_at).toBeNull()
+    const oldRow = await rowById(expired.challengeId)
+    expect(oldRow.consumed_at).not.toBeNull()
+    const accounts = await pool.query<{ count: string }>(
+      `SELECT count(*) AS count FROM workflow_approval_medium_accounts`
+    )
+    expect(Number(accounts.rows[0]!.count)).toBe(0)
+  })
+
+  it('answers challenge_not_found when the request also names a channel of another Host', async () => {
+    const N = '191919'
+    const yRow = await createChallengeFor(USER_A, 'tg-a', [N])
+    await consumeRow(yRow.challengeId)
+    const xRow = await createChallengeFor(USER_B, 'tg-b', [N])
+    const xBefore = await rowById(xRow.challengeId)
+    expect(xBefore.consumed_at).toBeNull()
+
+    const withBoth = await confirmRequest('hostA', N, target('tg-a', HOST_A), [
+      target('tg-b', HOST_B),
+    ])
+    expect(withBoth.status).toBe(404)
+    expect(withBoth.body).toEqual({ error: 'challenge_not_found' })
+    // Witness: the lookup ran and read only X, the other Host's channel.
+    expect(challengeReads()).toBe(1)
+    expect(channelReads('tg-b')).toBe(1)
+    expect(channelReads('tg-a')).toBe(0)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect((await rowById(xRow.challengeId)).consumed_at).toBeNull()
+
+    const onlyY = await confirm('hostA', N, 'tg-a')
+    expect(onlyY.status).toBe(409)
+    expect(onlyY.body).toEqual({ error: 'challenge_consumed' })
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReads('tg-b')).toBe(0)
+  })
+
+  it('a retired expired row answers consumed', async () => {
+    const N = '202020'
+    const expired = await createChallengeFor(USER_A, 'tg-a', [N])
+    await expireRow(expired.challengeId)
+
+    const beforeRetire = await confirm('hostA', N, 'tg-a')
+    expect(beforeRetire.status).toBe(409)
+    expect(beforeRetire.body).toEqual({ error: 'challenge_expired' })
+    expect(channelReads('tg-a')).toBe(1)
+
+    const retiredInto = await createChallengeFor(USER_B, 'tg-b', [N])
+    expect(retiredInto.code).toBe(N)
+    expect((await rowById(expired.challengeId)).consumed_at).not.toBeNull()
+    expect((await rowById(retiredInto.challengeId)).consumed_at).toBeNull()
+
+    const onlyY = await confirm('hostA', N, 'tg-a')
+    expect(onlyY.status).toBe(409)
+    expect(onlyY.body).toEqual({ error: 'challenge_consumed' })
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReadCalls()).toBe(1)
+
+    const both = await confirmRequest('hostA', N, target('tg-a', HOST_A), [target('tg-b', HOST_B)])
+    expect(both.status).toBe(404)
+    expect(both.body).toEqual({ error: 'challenge_not_found' })
+    expect(channelReads('tg-b')).toBe(1)
+    expect(channelReads('tg-a')).toBe(0)
+    expect(channelReadCalls()).toBe(1)
   })
 })

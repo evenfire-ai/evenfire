@@ -11,7 +11,7 @@ export { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramA
 export const TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID = '__telegram_provider_event_pending__'
 const TELEGRAM_PROVIDER_EVENT_CODE_ATTEMPTS = 5
 
-type CommunicationChannelResource = {
+export type CommunicationChannelResource = {
   metadata?: {
     annotations?: Record<string, string>
     name?: string
@@ -248,6 +248,21 @@ export async function listTelegramApprovalTargets(params: {
   return { items }
 }
 
+export async function telegramProviderEventTargetFromChannel(params: {
+  channel: CommunicationChannelResource
+  userId: string
+  targetId: string
+}): Promise<TelegramApprovalTarget> {
+  const target = projectTarget(params.channel)
+  if (!target) throw new Error('telegram_target_not_ready')
+  const access = await loadTelegramTargetAccess(params.userId)
+  if (!userCanAccessChannel(params.channel, params.userId, access)) {
+    throw new Error('telegram_target_not_found')
+  }
+  if (target.id !== params.targetId) throw new Error('telegram_target_not_found')
+  return target
+}
+
 export async function resolveTelegramProviderEventTarget(params: {
   gateway: K8sGateway
   userId: string
@@ -259,14 +274,11 @@ export async function resolveTelegramProviderEventTarget(params: {
     decoded.name,
     decoded.namespace
   )) as CommunicationChannelResource
-  const target = projectTarget(channel)
-  if (!target) throw new Error('telegram_target_not_ready')
-  const access = await loadTelegramTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
-    throw new Error('telegram_target_not_found')
-  }
-  if (target.id !== params.targetId) throw new Error('telegram_target_not_found')
-  return target
+  return telegramProviderEventTargetFromChannel({
+    channel,
+    userId: params.userId,
+    targetId: params.targetId,
+  })
 }
 
 export async function userCanAccessTelegramCommunicationChannel(params: {
@@ -356,7 +368,5 @@ export async function findMatchingTelegramProviderEventChallenge(
   )
   const row = result.rows[0] as TelegramProviderEventChallengeRow | undefined
   if (!row) return { error: 'challenge_not_found' }
-  if (row.consumedAt) return { error: 'challenge_consumed' }
-  if (row.isExpired) return { error: 'challenge_expired' }
   return row
 }

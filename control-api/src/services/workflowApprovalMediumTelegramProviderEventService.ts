@@ -2,7 +2,7 @@ import { type DbClient, pool, withTransaction } from '../db.js'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
-import { readCommunicationChannelOwner } from './communicationChannelReader.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
 import {
   dedupeProviderTargets,
@@ -15,12 +15,13 @@ import {
   removeTelegramTargetAssociation,
 } from './workflowApprovalMediumTelegramTargetAssociationService.js'
 import {
+  type CommunicationChannelResource,
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   type TelegramApprovalTarget,
   type TelegramProviderEventChallengeRow,
   findMatchingTelegramProviderEventChallenge,
-  resolveTelegramProviderEventTarget,
   telegramApprovalTargetIdOrNull,
+  telegramProviderEventTargetFromChannel,
 } from './workflowApprovalMediumTelegramVerificationService.js'
 
 export {
@@ -177,92 +178,6 @@ async function isTelegramIdentityVerifiedForUser(params: {
   return (result.rowCount ?? 0) > 0
 }
 
-type SkippedTelegramTargetReason = 'malformed' | 'not_found' | 'no_host_ref' | 'host_ref_mismatch'
-
-const SKIPPED_REF_PART_MAX_LENGTH = 64
-
-/**
- * The target ids of the CommunicationChannels named by the request whose
- * `spec.hostRef`, read live, is one of `callerHostRefs`. Every other channel is
- * skipped and logged once per request. A read error other than a 404 propagates.
- */
-async function telegramTargetIdsForCallerHosts(params: {
-  gateway: K8sGateway
-  callerHostRefs: readonly string[]
-  providerTargets: ReadonlyArray<{
-    communicationChannelNamespace: string
-    communicationChannelName: string
-  }>
-}): Promise<string[]> {
-  const pairs = new Map<string, { namespace: string; name: string }>()
-  for (const target of params.providerTargets) {
-    const key = JSON.stringify([
-      target.communicationChannelNamespace,
-      target.communicationChannelName,
-    ])
-    if (!pairs.has(key)) {
-      pairs.set(key, {
-        namespace: target.communicationChannelNamespace,
-        name: target.communicationChannelName,
-      })
-    }
-  }
-  const results = await Promise.all(
-    [...pairs.values()].map(
-      async ({
-        namespace,
-        name,
-      }): Promise<
-        | { targetId: string }
-        | { communicationChannelRef: string; reason: SkippedTelegramTargetReason }
-      > => {
-        const targetId = telegramApprovalTargetIdOrNull(namespace, name)
-        if (targetId === null) {
-          return {
-            communicationChannelRef: `${namespace.slice(0, SKIPPED_REF_PART_MAX_LENGTH)}/${name.slice(0, SKIPPED_REF_PART_MAX_LENGTH)}`,
-            reason: 'malformed',
-          }
-        }
-        const communicationChannelRef = `${namespace}/${name}`
-        const outcome = await readCommunicationChannelOwner({
-          gateway: params.gateway,
-          communicationChannelRef,
-        })
-        switch (outcome.kind) {
-          case 'owner':
-            return params.callerHostRefs.includes(outcome.owner)
-              ? { targetId }
-              : { communicationChannelRef, reason: 'host_ref_mismatch' }
-          case 'no_owner':
-            return { communicationChannelRef, reason: 'no_host_ref' }
-          case 'not_found':
-            return { communicationChannelRef, reason: 'not_found' }
-          case 'malformed':
-            return { communicationChannelRef, reason: 'malformed' }
-        }
-      }
-    )
-  )
-  const targetIds: string[] = []
-  const skipped: Array<{ communicationChannelRef: string; reason: SkippedTelegramTargetReason }> =
-    []
-  for (const result of results) {
-    if ('targetId' in result) targetIds.push(result.targetId)
-    else skipped.push(result)
-  }
-  if (skipped.length > 0) {
-    log.warn(
-      {
-        event: 'telegram_code_confirm_target_skipped',
-        callerHostRefs: params.callerHostRefs,
-        skipped,
-      },
-      'Telegram code confirm: a channel named by the request was skipped'
-    )
-  }
-  return targetIds
-}
-
 export async function confirmTelegramProviderEventChallenge(params: {
   gateway: K8sGateway
   callerHostRefs: readonly string[]
@@ -284,37 +199,70 @@ export async function confirmTelegramProviderEventChallenge(params: {
     ...normalizeProviderTargets(params.providerTargets),
   ])
   if (providerTargets.length === 0) return { ok: false, error: 'invalid_receiver_identity' }
-  const targetIds = await telegramTargetIdsForCallerHosts({
-    gateway: params.gateway,
-    callerHostRefs: params.callerHostRefs,
-    providerTargets,
-  })
-  if (targetIds.length === 0) return { ok: false, error: 'challenge_not_found' }
-  const challenge = await findMatchingTelegramProviderEventChallenge(params.code, targetIds)
+  const namedTargets = new Map<string, { namespace: string; name: string }>()
+  for (const providerTarget of providerTargets) {
+    const targetId = telegramApprovalTargetIdOrNull(
+      providerTarget.communicationChannelNamespace,
+      providerTarget.communicationChannelName
+    )
+    if (targetId === null) continue
+    if (!namedTargets.has(targetId)) {
+      namedTargets.set(targetId, {
+        namespace: providerTarget.communicationChannelNamespace,
+        name: providerTarget.communicationChannelName,
+      })
+    }
+  }
+  if (namedTargets.size === 0) return { ok: false, error: 'challenge_not_found' }
+  const challenge = await findMatchingTelegramProviderEventChallenge(params.code, [
+    ...namedTargets.keys(),
+  ])
   if ('error' in challenge) return { ok: false, error: challenge.error }
   if (!challenge.targetId) return { ok: false, error: 'telegram_target_not_found' }
+  const pair = namedTargets.get(challenge.targetId)
+  if (!pair) throw new Error('telegram_target_not_found')
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: pair.name,
+    channelNamespace: pair.namespace,
+  })
+  const communicationChannelRef = `${pair.namespace}/${pair.name}`
+  if (channel === null) {
+    log.warn(
+      {
+        event: 'telegram_code_confirm_target_host_ref_mismatch',
+        reason: 'not_found',
+        communicationChannelRef,
+        callerHostRefs: params.callerHostRefs,
+      },
+      'Telegram code confirm: the matched row channel is not owned by the caller'
+    )
+    return { ok: false, error: 'challenge_not_found' }
+  }
+  const channelOwner = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
+  if (channelOwner === '' || !params.callerHostRefs.includes(channelOwner)) {
+    log.warn(
+      {
+        event: 'telegram_code_confirm_target_host_ref_mismatch',
+        reason: channelOwner === '' ? 'no_host_ref' : 'host_ref_mismatch',
+        communicationChannelRef,
+        callerHostRefs: params.callerHostRefs,
+      },
+      'Telegram code confirm: the matched row channel is not owned by the caller'
+    )
+    return { ok: false, error: 'challenge_not_found' }
+  }
+  if (challenge.consumedAt) return { ok: false, error: 'challenge_consumed' }
+  if (challenge.isExpired) return { ok: false, error: 'challenge_expired' }
   let target: TelegramApprovalTarget
   try {
-    target = await resolveTelegramProviderEventTarget({
-      gateway: params.gateway,
+    target = await telegramProviderEventTargetFromChannel({
+      channel,
       userId: challenge.userId,
       targetId: challenge.targetId,
     })
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'telegram_target_not_found' }
-  }
-  // The association is written to the channel read here, so its hostRef is checked again.
-  if (!params.callerHostRefs.includes(target.agentName)) {
-    log.warn(
-      {
-        event: 'telegram_code_confirm_target_host_ref_mismatch',
-        targetHost: target.agentName,
-        communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
-        callerHostRefs: params.callerHostRefs,
-      },
-      'Telegram code confirm: the target channel hostRef is not in the token hostRefs'
-    )
-    return { ok: false, error: 'challenge_not_found' }
   }
   const receiverMatchesTarget = providerTargets.some(
     providerTarget =>
