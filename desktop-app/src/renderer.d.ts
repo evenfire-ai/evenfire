@@ -1,5 +1,17 @@
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
 import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from './gfs/editorAuthority.js'
+import type {
+  EditorPreviewResolveResult,
+  EditorReadResult,
+  EditorResolveResult,
+  EditorSaveResult,
+} from './gfs/editorOutcome.js'
+import type {
   PluginAuditEntryView,
   PluginConsentRequest,
   PluginGrantView,
@@ -8,19 +20,34 @@ import {
   AccessCatalog,
   AgentWithMcpServers,
   ApprovalDecisionResult,
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
+  CatalogHideItem,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatDeleteResult,
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
+  ChatTombstoneAck,
+  ChatTombstoneKey,
+  ChatTombstoneListing,
   ContextBreakdownResult,
+  DeepLinkAcknowledgmentAuthority,
   DesktopAppInfo,
   DesktopReleaseStatus,
   DesktopRuntimeConfig,
+  DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
-  EntityChangeStreamEvent,
   ExternalChannelsSummary,
+  GfsWatchEvent,
+  GfsWatchSubscriptionRequest,
+  GfsWatchSubscriptionResult,
   HostActivitySnapshot,
   HostActivityStreamEvent,
   HostMessageRequest,
@@ -29,16 +56,17 @@ import {
   HostRuntimeStatus,
   HostStatusStreamEvent,
   LoginBackendHint,
+  LoginMethodsAnswer,
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   ReplaceChatMessagesOptions,
   RpcAllowedServersResult,
   RpcConnectorsResult,
   SandboxUiApp,
   SandboxUiDeepLinkEnvelope,
+  SandboxUiReleasedEvent,
   SessionLifecycleState,
   SessionMessagesQuery,
   SessionMessagesResult,
@@ -51,6 +79,7 @@ import {
   TeamMember,
   TeamSummary,
   TokenMetadata,
+  WakeHostResult,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -68,17 +97,32 @@ declare global {
       }
       auth: {
         getSessionState: () => Promise<SessionState>
+        getSessionGeneration: () => Promise<number>
         getDependenciesHealth: () => Promise<{
           externalRestApi: { ok: boolean; detail?: string }
           rpcProxy: { ok: boolean; detail?: string }
         }>
         getRuntimeConfigState: () => Promise<DesktopRuntimeConfigState>
         selectRuntimeConfig: (optionId: string) => Promise<DesktopRuntimeConfigState>
+        selectRuntimeConfigForHandoff: (
+          optionId: string,
+          expectedSessionGeneration: number
+        ) => Promise<DesktopRuntimeConfigHandoffSelection>
         clearRuntimeConfigSelection: () => Promise<DesktopRuntimeConfigState>
-        saveRuntimeConfig: (config: DesktopRuntimeConfig) => Promise<DesktopRuntimeConfigState>
+        saveRuntimeConfig: (
+          config: DesktopRuntimeConfig,
+          expectedSessionGeneration?: number
+        ) => Promise<DesktopRuntimeConfigState>
         deleteRuntimeConfig: (optionId: string) => Promise<DesktopRuntimeConfigState>
         googleLogin: (idToken: string) => Promise<SessionState>
         passwordLogin: (email: string, password: string) => Promise<PasswordLoginResult>
+        getLoginMethods: () => Promise<LoginMethodsAnswer>
+        startBrowserSignIn: () => Promise<BrowserSignInStartResult>
+        cancelBrowserSignIn: () => Promise<BrowserSignInSnapshot>
+        getBrowserSignInState: () => Promise<BrowserSignInSnapshot>
+        acknowledgeBrowserSignInResult: (attemptId: number) => Promise<BrowserSignInSnapshot>
+        /** `auth:browserSignInResult`: every snapshot change, in the shape the state read returns. */
+        onBrowserSignInChanged: (callback: (snapshot: BrowserSignInSnapshot) => void) => () => void
         diagnoseLoginBackend: () => Promise<LoginBackendHint | null>
         probeLocalhostReachable: () => Promise<boolean>
         openDeploymentDocs: () => Promise<{ opened: true }>
@@ -97,17 +141,14 @@ declare global {
           callback: (payload: { email: string; authorizationToken: string }) => void
         ) => () => void
         onDesktopEnvironmentSetup: (
-          callback: (payload: {
-            externalRestApiBaseUrl: string
-            rpcProxyBaseUrl: string
-            appName?: string
-          }) => void
+          callback: (payload: { externalRestApiBaseUrl: string; appName?: string }) => void
         ) => () => void
         getDesktopReleaseStatus: () => Promise<DesktopReleaseStatus>
         getDesktopAppInfo: () => Promise<DesktopAppInfo>
         openDesktopRelease: (releaseUrl: string) => Promise<{ opened: true }>
         onExternalLogout: (callback: () => void) => () => void
-        logout: () => Promise<{ ok: true }>
+        onSessionCleared: (callback: () => void) => () => void
+        logout: () => Promise<{ ok: true; sessionGeneration: number }>
       }
       team: {
         list: () => Promise<{ currentTeamId: string; items: TeamSummary[] }>
@@ -117,6 +158,35 @@ declare global {
         switch: (teamId: string) => Promise<SessionState>
       }
       gfs: {
+        editorSave: (input: EditorSaveInput) => Promise<EditorSaveResult>
+        editorResolve: (input: EditorCandidateInput) => Promise<EditorResolveResult>
+        editorRead: (input: EditorReadInput) => Promise<EditorReadResult>
+        resolveWithEditorEvidence: (
+          uri: string,
+          workspace: EditorWorkspaceFence
+        ) => Promise<EditorPreviewResolveResult>
+        getUserNavigationGeneration?: () => number | null
+        advanceUserNavigationGeneration?: () => number | null
+        copyDeepLink?: (uri: string) => Promise<{ url: string }>
+        listPendingDeepLinks?: () => Promise<{
+          links: Array<{
+            id: number
+            uri: string
+            userNavigationGenerationAtActivation: number
+          }>
+        }>
+        clearPendingDeepLinks?: () => Promise<number>
+        acknowledgeDeepLink?: {
+          (id: number): Promise<void>
+          (id: number, authority: DeepLinkAcknowledgmentAuthority): Promise<boolean>
+        }
+        onDeepLink?: (
+          callback: (link: {
+            id: number
+            uri: string
+            userNavigationGenerationAtActivation: number
+          }) => void
+        ) => () => void
         resolve: (uri: string) => Promise<{
           drive: string
           resourceId: string
@@ -131,7 +201,25 @@ declare global {
           bytes?: number
           updatedAt?: string
         }>
-        download: (uri: string) => Promise<{
+        /**
+         * Never rejects. `superseded`: the session the call started under is gone
+         * (drop silently). `unavailable`: nothing to open (tell the user).
+         */
+        resolveForNavigation: (uri: string) => Promise<
+          | {
+              status: 'resolved'
+              resource: Awaited<ReturnType<Window['clerum']['gfs']['resolve']>>
+            }
+          | { status: 'superseded' }
+          | { status: 'unavailable' }
+        >
+        download: (
+          uri: string,
+          options?: {
+            maxBytes?: number
+            subscribeAbort?: (onAbort: () => void) => (() => void) | null
+          }
+        ) => Promise<{
           resource: {
             drive: string
             resourceId: string
@@ -195,7 +283,8 @@ declare global {
         listChildren: (
           resourceId: string,
           drive?: string,
-          cursor?: string
+          cursor?: string,
+          options?: { subscribeAbort?: (onAbort: () => void) => (() => void) | null }
         ) => Promise<{
           items: Array<{
             resourceId: string
@@ -221,6 +310,29 @@ declare global {
           grantableBits: string[]
           canCreateShare: boolean
         }>
+        zipStream: {
+          start: () => Promise<{ jobId: string }>
+          append: (jobId: string, name: string, bytes: ArrayBuffer) => Promise<{ name: string }>
+          /**
+           * Appends one entry by URI: the main process fetches the resource
+           * and writes it into the archive chunk by chunk, so the payload
+           * never crosses the IPC boundary (R1-H2).
+           */
+          appendFromUri: (
+            jobId: string,
+            name: string,
+            uri: string,
+            options?: {
+              maxBytes?: number
+              subscribeAbort?: (onAbort: () => void) => (() => void) | null
+            }
+          ) => Promise<{ name: string; bytes: number }>
+          finish: (
+            jobId: string,
+            suggestedName: string
+          ) => Promise<{ saved: boolean; filePath: string | null; entryCount: number }>
+          abort: (jobId: string) => Promise<{ aborted: boolean }>
+        }
         createFolder: (
           parentResourceId: string,
           name: string,
@@ -375,8 +487,10 @@ declare global {
         moveResource: (
           resourceId: string,
           destinationId: string,
-          drive?: string,
-          ifMatch?: number
+          drive: string | undefined,
+          ifMatch: number | undefined,
+          newName: string | undefined,
+          expectedSessionGeneration: number
         ) => Promise<{ resourceId: string; version: number }>
         deleteResource: (
           resourceId: string,
@@ -459,17 +573,24 @@ declare global {
         onFailed: (callback: (payload: { id: string; error: string }) => void) => () => void
         ack: (notificationId: string) => Promise<{ ok: boolean; status: string }>
       }
-      entityChanges: {
-        subscribe: (
-          onEvent: (event: EntityChangeStreamEvent) => void
-        ) => Promise<() => Promise<void>>
+      gfsWatch: {
+        open: (
+          onEvent: (event: GfsWatchEvent) => void,
+          initial: GfsWatchSubscriptionRequest
+        ) => Promise<{
+          sessionExpired: boolean
+          setSubscriptions: (
+            request: GfsWatchSubscriptionRequest
+          ) => Promise<GfsWatchSubscriptionResult>
+          /** Empties this window's list and stops listening; the window stays registered. */
+          close: () => Promise<void>
+        }>
       }
       notificationPreferences: {
         get: () => Promise<import('./types').UserNotificationPreferences>
-        update: (payload: {
-          preferredMedium: 'telegram' | 'slack' | null
-          channelFallbackEnabled: boolean
-        }) => Promise<import('./types').UserNotificationPreferences>
+        update: (
+          payload: import('./types').UpdateNotificationPreferencesInput
+        ) => Promise<import('./types').UserNotificationPreferences>
       }
       socialChannels: {
         getSummary: () => Promise<ExternalChannelsSummary>
@@ -521,8 +642,17 @@ declare global {
           taskId: string,
           hostRefs?: string[]
         ) => Promise<HostMessageResponse>
-        getHostStatus: (hostRef: string, hostRefs?: string[]) => Promise<HostRuntimeStatus>
-        prewarmHost: (hostRef: string, hostRefs?: string[]) => Promise<PrewarmHostResult>
+        getHostStatus: (
+          hostRef: string,
+          hostRefs?: string[],
+          options?: { timeoutMs?: number }
+        ) => Promise<HostRuntimeStatus>
+        /** 401/403 reject with the host-access message; every other failure resolves `unavailable`. */
+        wakeHost: (
+          hostRef: string,
+          options?: { fresh?: boolean; hostRefs?: string[] }
+        ) => Promise<WakeHostResult>
+        invalidateWake: (hostRef: string) => Promise<void>
         getHostActivity: (
           hostRef: string,
           limit?: number,
@@ -550,7 +680,11 @@ declare global {
           taskId: string,
           toolCallId: string,
           hostRefs?: string[],
-          options?: { teamId?: string | null }
+          options?: {
+            teamId?: string | null
+            alwaysApprove?: boolean
+            shellAction?: 'once' | 'command' | 'shell'
+          }
         ) => Promise<ApprovalDecisionResult>
         denyToolCall: (
           hostRef: string,
@@ -627,6 +761,21 @@ declare global {
           chatId: string,
           title: string
         ) => Promise<{ title: string }>
+        /**
+         * Stores the session approval mode. A 400, 401 or 404 leaves the mode
+         * unchanged. Any other failure is not proof of what the server stored.
+         */
+        setApprovalMode: (
+          hostRef: string,
+          agent: string,
+          chatId: string,
+          mode: 'manual' | 'auto' | 'allow_all'
+        ) => Promise<{
+          approvalMode: 'manual' | 'auto' | 'allow_all'
+          modeCeiling: 'manual' | 'auto' | 'allow_all'
+          channelCap: 'manual' | 'auto' | 'allow_all'
+          effectiveApprovalMode: 'manual' | 'auto' | 'allow_all'
+        }>
         getTokenMetadata: () => Promise<TokenMetadata>
         // U5 (mcp-oauth reactive consent): "Connect <server>" for a task
         // suspended with `connect_required`. Host-bound to that conversation.
@@ -663,6 +812,8 @@ declare global {
         minimize: () => Promise<void>
         toggleMaximize: () => Promise<void>
         close: () => Promise<void>
+        showEditorClosePrompt: (promptId: string) => Promise<{ kind: 'resolve' | 'cancelled' }>
+        cancelEditorClosePrompt: (promptId: string) => Promise<boolean>
         onVisibilityChange: (
           callback: (state: { visible: boolean; focused: boolean }) => void
         ) => () => void
@@ -707,7 +858,11 @@ declare global {
       }
       chat: {
         list: (agentRef: string) => Promise<ChatMetadata[]>
-        create: (agentRef: string, chatId: string) => Promise<ChatMetadata>
+        create: (
+          agentRef: string,
+          chatId: string,
+          options?: ChatCreateOptions
+        ) => Promise<ChatMetadata>
         rename: (
           agentRef: string,
           chatId: string,
@@ -729,6 +884,8 @@ declare global {
         ) => Promise<ChatMessage[]>
         appendMessages: (agentRef: string, chatId: string, messages: ChatMessage[]) => Promise<void>
         upsertMessages: (agentRef: string, chatId: string, messages: ChatMessage[]) => Promise<void>
+        /** Removes local user turns with no stored sign of a server answer and resolves the number removed. Rejects when a requested message that is stored is anything else. A deleted or missing chat removes nothing and resolves 0. */
+        removeMessages: (agentRef: string, chatId: string, messageIds: string[]) => Promise<number>
         replaceMessages: (
           agentRef: string,
           chatId: string,
@@ -743,13 +900,23 @@ declare global {
         getLastActive: (agentRef: string) => Promise<string | null>
         setLastActive: (agentRef: string, chatId: string) => Promise<void>
         getIndex: (agentRef: string) => Promise<ChatIndex>
-        reconcileServerSessions: (
-          agentRef: string,
-          sessions: Array<{ chatId: string; lastActivityAt?: string }>
-        ) => Promise<number>
-        dismissOnboarding: (agentRef: string) => Promise<void>
         markUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
         clearUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
+        listTombstones: () => Promise<ChatTombstoneListing>
+        listUnackedTombstones: (scope: ChatAuthorityScope) => Promise<ChatTombstoneKey[]>
+        ackTombstones: (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) => Promise<void>
+        markServerAcknowledged: (
+          scope: ChatAuthorityScope,
+          marks: ChatServerAcknowledgement[]
+        ) => Promise<void>
+      }
+      catalog: {
+        /** Both reject on HTTP failure; a 429 message ends in ` catalogRetryAfterMs=<n>`. */
+        listSessions: (query?: CatalogSessionsQuery) => Promise<CatalogSessionsPage>
+        hideSessions: (
+          scope: ChatAuthorityScope,
+          items: CatalogHideItem[]
+        ) => Promise<CatalogHideResult>
       }
       sandboxUi: {
         listApps: () => Promise<{
@@ -762,14 +929,23 @@ declare global {
           defaultPath?: string
           routePath?: string
           bounds: { x: number; y: number; width: number; height: number; dpr?: number }
+          // Echoed by main on `onReleased` / `onRefreshError` / `onRefreshRecovered` /
+          // `onTitleChanged` for the view this open mounts.
+          launchId: string
         }) => Promise<void>
-        close: () => Promise<void>
-        reload: () => Promise<void>
-        getLocation: () => Promise<{ appRef: string; routePath?: string } | null>
+        // Closes that launch's view only if it is still the live one.
+        close: (args: { launchId: string }) => Promise<void>
+        // Reloads that launch's view in place only if it is still the live one.
+        reload: (args: { launchId: string }) => Promise<void>
         copyDeepLink: (teamId?: string) => Promise<{ url: string }>
-        listPendingDeepLinks: () => Promise<{ links: SandboxUiDeepLinkEnvelope[] }>
+        listPendingDeepLinks: () => Promise<{
+          links: Array<SandboxUiDeepLinkEnvelope & { userNavigationGenerationAtActivation: number }>
+        }>
         clearPendingDeepLinks: () => Promise<void>
-        acknowledgeDeepLink: (id: number) => Promise<void>
+        acknowledgeDeepLink: {
+          (id: number): Promise<void>
+          (id: number, authority: DeepLinkAcknowledgmentAuthority): Promise<boolean>
+        }
         setBounds: (bounds: {
           x: number
           y: number
@@ -803,12 +979,31 @@ declare global {
             finalUpdate: boolean
           }) => void
         ) => () => void
-        onDeepLink: (callback: (args: SandboxUiDeepLinkEnvelope) => void) => () => void
-        onClosed: (callback: (args: { appRef: string }) => void) => () => void
-        onRefreshError: (
-          callback: (args: { appRef: string; message: string }) => void
+        onDeepLink: (
+          callback: (
+            args: SandboxUiDeepLinkEnvelope & { userNavigationGenerationAtActivation: number }
+          ) => void
         ) => () => void
-        onTitleChanged: (callback: (args: { appRef: string; title: string }) => void) => () => void
+        onSessionInvalidated: (
+          callback: (event: {
+            sessionGeneration: number
+            appDeepLinkMinimumId: number
+            gfsDeepLinkMinimumId: number
+          }) => void
+        ) => () => void
+        // Once per view main tears down, whatever the reason, with the route it
+        // represented (`null`: unreadable, keep the last known one).
+        onReleased: (callback: (args: SandboxUiReleasedEvent) => void) => () => void
+        onRefreshError: (
+          callback: (args: { appRef: string; launchId: string; message: string }) => void
+        ) => () => void
+        // A refresh that `onRefreshError` reported as failed succeeded later.
+        onRefreshRecovered: (
+          callback: (args: { appRef: string; launchId: string }) => void
+        ) => () => void
+        onTitleChanged: (
+          callback: (args: { appRef: string; launchId: string; title: string }) => void
+        ) => () => void
       }
       pluginSdk: {
         onConsentRequested: (callback: (request: PluginConsentRequest) => void) => () => void

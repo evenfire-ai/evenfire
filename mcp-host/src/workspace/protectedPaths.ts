@@ -4,15 +4,50 @@ export const PROTECTED_WORKSPACE_DIRS: ReadonlySet<string> = new Set([
   '.clerum-state',
   '.gfs-download-store',
   '.gfs-downloads',
+  // Each caller's generated files (callerOutputs.ts): written only by the
+  // document generators and read through the artifact routes.
+  '.clerum-outputs',
 ])
 
-export const PROTECTED_STATE_DB_FILES: ReadonlySet<string> = new Set([
-  'state.db',
-  'state.db-wal',
-  'state.db-shm',
-])
+/**
+ * Name prefix of a pre-#1028 store directory the GFS download store renamed
+ * before removing it. A tree left by a failed removal still holds copies of
+ * user files, so it is protected like the directory it replaced.
+ */
+export const RETIRED_GFS_DOWNLOAD_STORE_PREFIX = '.gfs-download-store.retired-'
 
-function normalizeWorkspacePath(relativePath: string): string {
+/**
+ * Name prefix of a caller's `.gfs-downloads` the store renamed inside the
+ * caller root before replacing it. It holds the same copies, so it is
+ * protected the same way until the sweep removes it.
+ */
+export const GFS_DOWNLOADS_TRASH_PREFIX = '.gfs-downloads.trash-'
+
+function isRetiredGfsStoreSegment(segment: string): boolean {
+  return (
+    segment.startsWith(RETIRED_GFS_DOWNLOAD_STORE_PREFIX) ||
+    segment.startsWith(GFS_DOWNLOADS_TRASH_PREFIX)
+  )
+}
+
+function isProtectedSegment(segment: string): boolean {
+  return PROTECTED_WORKSPACE_DIRS.has(segment) || isRetiredGfsStoreSegment(segment)
+}
+
+/** Name prefix of the conversation database family (see `isStateDbName`). */
+export const STATE_DB_NAME_PREFIX = 'state.db'
+
+/**
+ * True for every name of the conversation database family: the database, its
+ * journals, and copies such as `state.db.pre-<ts>.bak` an older layout left
+ * next to it at the workspace root. `mystate.db.txt` and `state.database` are
+ * ordinary files.
+ */
+export function isStateDbName(name: string): boolean {
+  return name.startsWith(STATE_DB_NAME_PREFIX)
+}
+
+export function normalizeWorkspacePath(relativePath: string): string {
   let normalized = path.posix.normalize(relativePath || '')
   if (normalized.startsWith('./')) normalized = normalized.slice(2)
   if (normalized.startsWith('/')) normalized = normalized.slice(1)
@@ -30,9 +65,9 @@ export function isProtectedWorkspacePath(relativePath: string): boolean {
   const segments = normalizeWorkspacePath(relativePath)
     .split('/')
     .filter(segment => segment.length > 0 && segment !== '.')
-  if (segments.some(segment => PROTECTED_WORKSPACE_DIRS.has(segment))) return true
+  if (segments.some(isProtectedSegment)) return true
   const base = segments[segments.length - 1]
-  return base !== undefined && PROTECTED_STATE_DB_FILES.has(base)
+  return base !== undefined && isStateDbName(base)
 }
 
 /** Backward-compatible helper for callers that specifically report state-db access. */
@@ -43,7 +78,7 @@ export function isStateDbPath(relativePath: string): boolean {
     .filter(segment => segment.length > 0 && segment !== '.')
   if (segments.includes('.clerum-state')) return true
   const base = segments[segments.length - 1]
-  return base !== undefined && PROTECTED_STATE_DB_FILES.has(base)
+  return base !== undefined && isStateDbName(base)
 }
 
 export function isGfsDownloadPath(relativePath: string): boolean {
@@ -51,7 +86,12 @@ export function isGfsDownloadPath(relativePath: string): boolean {
   const segments = normalizeWorkspacePath(relativePath)
     .split('/')
     .filter(segment => segment.length > 0 && segment !== '.')
-  return segments.some(segment => segment === '.gfs-downloads' || segment === '.gfs-download-store')
+  return segments.some(
+    segment =>
+      segment === '.gfs-downloads' ||
+      segment === '.gfs-download-store' ||
+      isRetiredGfsStoreSegment(segment)
+  )
 }
 
 export function stateDbProtectedMessage(filename: string): string {
@@ -81,8 +121,26 @@ export class GfsDownloadPathError extends ProtectedWorkspacePathError {
   }
 }
 
+export function isGeneratedOutputsPath(relativePath: string): boolean {
+  if (typeof relativePath !== 'string' || relativePath.length === 0) return false
+  return normalizeWorkspacePath(relativePath)
+    .split('/')
+    .some(segment => segment === '.clerum-outputs')
+}
+
+export class GeneratedOutputsPathError extends ProtectedWorkspacePathError {
+  constructor(filename: string) {
+    super(
+      `${filename} is in the folder of generated documents, which only the clerum__generate_* tools write; ` +
+        'pass a generated file by name to the generator that embeds it instead.'
+    )
+    this.name = 'GeneratedOutputsPathError'
+  }
+}
+
 export function protectedWorkspacePathError(relativePath: string): ProtectedWorkspacePathError {
   if (isGfsDownloadPath(relativePath)) return new GfsDownloadPathError(relativePath)
+  if (isGeneratedOutputsPath(relativePath)) return new GeneratedOutputsPathError(relativePath)
   return new StateDbPathError(relativePath)
 }
 
@@ -99,15 +157,20 @@ export function protectedWorkspacePathMessage(relativePath: string): string {
 function isProtectedAbsoluteRealPath(realPath: string): boolean {
   if (!path.isAbsolute(realPath)) return false
   const segments = realPath.split(path.sep).filter(segment => segment.length > 0)
-  if (segments.some(segment => PROTECTED_WORKSPACE_DIRS.has(segment))) return true
+  if (segments.some(isProtectedSegment)) return true
   const base = segments[segments.length - 1]
-  return base !== undefined && PROTECTED_STATE_DB_FILES.has(base)
+  return base !== undefined && isStateDbName(base)
 }
 
 export function isProtectedGfsRealPath(realPath: string): boolean {
   if (!path.isAbsolute(realPath)) return false
   const segments = realPath.split(path.sep).filter(segment => segment.length > 0)
-  return segments.some(segment => segment === '.gfs-download-store' || segment === '.gfs-downloads')
+  return segments.some(
+    segment =>
+      segment === '.gfs-download-store' ||
+      segment === '.gfs-downloads' ||
+      isRetiredGfsStoreSegment(segment)
+  )
 }
 
 /**
@@ -120,7 +183,7 @@ export function isProtectedRealPath(realPath: string, realWorkspaceRoot: string)
   const relative = path.relative(realWorkspaceRoot, realPath)
   if (relative.startsWith('..') || path.isAbsolute(relative) || relative === '') return false
   const segments = relative.split(path.sep).filter(segment => segment.length > 0)
-  if (segments.some(segment => PROTECTED_WORKSPACE_DIRS.has(segment))) return true
+  if (segments.some(isProtectedSegment)) return true
   const base = segments[segments.length - 1]
-  return base !== undefined && PROTECTED_STATE_DB_FILES.has(base)
+  return base !== undefined && isStateDbName(base)
 }

@@ -1,12 +1,12 @@
 # MCP Host Dockerfile — Full variant
-# Base: node:24 (full Debian, glibc + apt + python3/gcc/make/curl/perl, ~400-500MB)
+# Base: node:24.22.3 (Debian bookworm, glibc + apt + python3/gcc/make/curl/perl, ~400-500MB)
 # Use case: full dev workstation for agent shell execution
 #
 # BUILD CONTEXT = repo root (see Dockerfile). COPY packages/ alongside mcp-host/.
 #
-# Pinned to Node 24.16.0 by digest: 24.17.0's undici bump regresses node-fetch@2
-# (ERR_STREAM_PREMATURE_CLOSE). Keep the runtime frozen.
-FROM node:24.16.0-alpine@sha256:21f403ab171f2dc89bad4dd69d7721bfd15f084ccb46cdd225f31f2bc59b5c9a AS builder
+# Pinned to Node 24.22.3 by digest for the November 2026 security release.
+# HTTP compatibility and native bindings are exercised by the package suite and final-image CI probes.
+FROM node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
 
 WORKDIR /app
 
@@ -15,7 +15,10 @@ COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
+COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
 # ../packages/llm-provider-attempt-contract)
@@ -31,7 +34,12 @@ COPY mcp-host/src ./src
 RUN npm run build
 
 # Production image — full Debian (git, python3, gcc, make, curl, perl included)
-FROM node:24.16.0@sha256:40ad9f3064e67d6860b4bc3fe1880b2953934fd6320ada990e45fe0efa6badd7
+FROM node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+ARG EVENFIRE_SOURCE_REVISION
+ARG EVENFIRE_SERVICE_VERSION
+ENV EVENFIRE_SOURCE_REVISION=$EVENFIRE_SOURCE_REVISION
+ENV EVENFIRE_IMAGE_REVISION=$EVENFIRE_SOURCE_REVISION
+ENV EVENFIRE_SERVICE_VERSION=$EVENFIRE_SERVICE_VERSION
 
 WORKDIR /app
 
@@ -41,8 +49,10 @@ WORKDIR /app
 # no-op layer that makes the CA bundle a stated dependency of the tools we ship
 # instead of a property of whichever base digest is pinned.
 # Guarded by scripts/check-dockerfile-ca-certificates.sh.
+# The font packages back the chart and PDF renderers (see Dockerfile.slim).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates jq wget \
+    fonts-dejavu-core fonts-noto-core fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the shared package + package files, install production dependencies only
@@ -50,7 +60,10 @@ COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
+COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
 RUN npm ci --only=production

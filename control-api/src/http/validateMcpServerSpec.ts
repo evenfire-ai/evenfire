@@ -49,6 +49,19 @@ interface EgressBinding {
 
 export type DnsResolver = (hostname: string) => Promise<string[]>
 
+export type OAuthEndpointResolutionClassification = 'trust_rejected' | 'transient_dns'
+
+const TRANSIENT_DNS_ERROR_CODES = new Set(['EAI_AGAIN', 'ETIMEDOUT', 'ESERVFAIL', 'SERVFAIL'])
+
+function isTransientDnsFailure(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    return typeof code === 'string' && TRANSIENT_DNS_ERROR_CODES.has(code.toUpperCase())
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return /(?:^|[\s:])(?:EAI_AGAIN|ETIMEDOUT|ESERVFAIL|SERVFAIL)(?=$|[\s:])/i.test(message)
+}
+
 const FORBIDDEN_ENV = new Set([
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
@@ -398,6 +411,19 @@ export function validateMcpServerSpec(
   return errors
 }
 
+/**
+ * Drop the McpServer spec fields control-api no longer writes. `contextRef` named an
+ * owning Context; access now comes only from Context allowlists, so a value a client
+ * still sends, or one a full-spec replace carries forward from an older CR, is removed
+ * instead of persisted. Removing it is the intent, so no write checks that it survived.
+ */
+export function stripLegacyMcpServerSpecFields(
+  spec: Record<string, unknown>
+): Record<string, unknown> {
+  const { contextRef: _contextRef, ...rest } = spec
+  return rest
+}
+
 export async function validateMcpServerSpecPreflight(
   spec: Record<string, unknown>,
   options: { resolveDns?: DnsResolver } & ImageAllowlistOptions = {}
@@ -479,12 +505,20 @@ async function validateAndResolveOAuthEndpoint(
   rawUrl: string,
   field: string,
   options: { resolveDns?: DnsResolver } = {}
-): Promise<{ errors: ValidationError[]; addresses: string[] }> {
+): Promise<{
+  errors: ValidationError[]
+  addresses: string[]
+  classification: OAuthEndpointResolutionClassification
+}> {
   let url: URL
   try {
     url = new URL(rawUrl)
   } catch {
-    return { errors: [{ field, message: 'must be a valid absolute URL' }], addresses: [] }
+    return {
+      errors: [{ field, message: 'must be a valid absolute URL' }],
+      addresses: [],
+      classification: 'trust_rejected',
+    }
   }
 
   const errors: ValidationError[] = []
@@ -498,11 +532,12 @@ async function validateAndResolveOAuthEndpoint(
     // resolved. An internal/literal/malformed host is rejected without a DNS
     // lookup (never resolve to probe internal names).
     errors.push({ field, message: 'host must be a public DNS hostname' })
-    return { errors, addresses: [] }
+    return { errors, addresses: [], classification: 'trust_rejected' }
   }
 
   const resolveDns = options.resolveDns ?? defaultDnsResolver
   let addresses: string[] = []
+  let classification: OAuthEndpointResolutionClassification = 'trust_rejected'
   try {
     addresses = Array.from(new Set(await resolveDns(host)))
     if (addresses.length === 0) {
@@ -519,6 +554,8 @@ async function validateAndResolveOAuthEndpoint(
       }
     }
   } catch (error) {
+    classification =
+      errors.length === 0 && isTransientDnsFailure(error) ? 'transient_dns' : 'trust_rejected'
     errors.push({
       field,
       message: `host "${host}" could not be resolved: ${
@@ -527,7 +564,7 @@ async function validateAndResolveOAuthEndpoint(
     })
   }
 
-  return { errors, addresses }
+  return { errors, addresses, classification }
 }
 
 /**
@@ -559,9 +596,20 @@ export async function resolveValidatedOAuthEndpoint(
   rawUrl: string,
   field: string,
   options: { resolveDns?: DnsResolver } = {}
-): Promise<{ ok: true; addresses: string[] } | { ok: false; errors: ValidationError[] }> {
-  const { errors, addresses } = await validateAndResolveOAuthEndpoint(rawUrl, field, options)
-  if (errors.length > 0) return { ok: false, errors }
+): Promise<
+  | { ok: true; addresses: string[] }
+  | {
+      ok: false
+      errors: ValidationError[]
+      classification: OAuthEndpointResolutionClassification
+    }
+> {
+  const { errors, addresses, classification } = await validateAndResolveOAuthEndpoint(
+    rawUrl,
+    field,
+    options
+  )
+  if (errors.length > 0) return { ok: false, errors, classification }
   return { ok: true, addresses }
 }
 

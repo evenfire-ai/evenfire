@@ -7,8 +7,9 @@
 # owns. Adding a patch here would fork the two modes' cluster shape and make a
 # ghcr-mode gate stop proving anything about a local-mode one.
 #
-# ACTIVE_MINIKUBE_KUSTOMIZE_DIR (where the generated k8s-api-ip.yaml lands)
-# stays ../minikube; only ACTIVE_MINIKUBE_RENDER_DIR points here.
+# ACTIVE_MINIKUBE_KUSTOMIZE_DIR (where the generated k8s-api-ip.yaml and
+# profile-ui-origin.yaml land) stays ../minikube; only ACTIVE_MINIKUBE_RENDER_DIR
+# points here.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

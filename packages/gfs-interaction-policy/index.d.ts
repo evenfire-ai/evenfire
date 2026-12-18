@@ -1,5 +1,8 @@
 export * from './fileClassifier'
 export * from './fileReference'
+export * from './locationReference'
+export * from './inheritedAccess'
+export * from './dragPolicy'
 
 export declare const GFS_RESOURCE_NAME_MAX_LENGTH: number
 export declare const GFS_UPLOAD_NAME_RETRY_LIMIT: number

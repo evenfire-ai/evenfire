@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAIL=0
 
 # DRY_RUN=1 mode: scripts should echo the gcloud command they'd run
@@ -7,6 +8,32 @@ FAIL=0
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAIL=1; }
+
+# GCP deployment assets are maintained in the private infrastructure repository.
+# Public checkouts skip only tests whose required assets are absent. The private
+# infrastructure runner should set REQUIRE_PRIVATE_INFRA_TESTS=1 to fail closed
+# when that checkout is incomplete.
+run_private_infra_test() {
+  local label="$1" test_function="$2" path missing_paths=""
+  shift 2
+
+  for path in "$@"; do
+    if [[ ! -e "$path" ]]; then
+      missing_paths+="${missing_paths:+, }$path"
+    fi
+  done
+
+  if [[ -n "$missing_paths" ]]; then
+    if [[ "${REQUIRE_PRIVATE_INFRA_TESTS:-0}" == "1" ]]; then
+      fail "$label requires private infrastructure files: $missing_paths"
+    else
+      echo "SKIP: $label (requires private infrastructure files: $missing_paths)"
+    fi
+    return 0
+  fi
+
+  "$test_function"
+}
 
 assert_setup_defaults_prod() {
   local out
@@ -193,6 +220,7 @@ assert_db_migration_job_uses_ci_suffix() {
 #!/usr/bin/env bash
 set -euo pipefail
 LOG_FILE="${TEST_LOG_FILE:?}"
+JOB_CAPTURE="${TEST_JOB_CAPTURE:?}"
 args="$*"
 printf '%s\n' "$args" >>"$LOG_FILE"
 if [[ "${1:-}" == "--context=fake-context" ]]; then shift; fi
@@ -269,6 +297,10 @@ if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
 fi
 
 if [[ "${1:-}" == "get" && "${2:-}" == "job" ]]; then
+  if [[ "$args" == *"-o json"* && -s "$JOB_CAPTURE" ]]; then
+    cat "$JOB_CAPTURE"
+    exit 0
+  fi
   if [[ "$args" == *"jsonpath={.status.active}"* ]]; then
     exit 1
   fi
@@ -281,8 +313,13 @@ fi
 
 if [[ "${1:-}" == "create" && "${2:-}" == "-f" && "${3:-}" == "-" ]]; then
   manifest="$(cat)"
+  printf '%s' "$manifest" >"$JOB_CAPTURE"
   printf '%s\n' "$manifest" >>"$LOG_FILE"
-  echo "job.batch/control-api-db-migrate created"
+  if [[ "$args" == *"jsonpath={.metadata.uid}"* ]]; then
+    echo "11111111-1111-1111-1111-111111111111"
+  else
+    echo "job.batch/control-api-db-migrate created"
+  fi
   exit 0
 fi
 
@@ -307,10 +344,12 @@ exit 0
 STUB
   chmod +x "$tmp/kubectl"
 
-  if TEST_LOG_FILE="$log_file" GITHUB_RUN_ID=123456 PATH="$tmp:$PATH" \
+  if TEST_LOG_FILE="$log_file" TEST_JOB_CAPTURE="$tmp/job.json" \
+    GITHUB_RUN_ID=123456 PATH="$tmp:$PATH" \
     CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
     bash deploy/scripts/run-control-api-db-migration.sh --overlay "$overlay" >/dev/null 2>&1; then
-    if grep -q 'control-api-db-migrate-123456' "$log_file"; then
+    if grep -q 'control-api-db-migrate-123456' "$log_file" && \
+       grep -q '"activeDeadlineSeconds":300' "$log_file"; then
       pass "db migration job appends CI suffix to avoid name collisions"
     else
       fail "db migration job did not include CI suffix"
@@ -318,6 +357,20 @@ STUB
     fi
   else
     fail "db migration script failed in CI suffix test"
+  fi
+
+  # The policy fixes the Job deadline (300s); a wait budget below the policy
+  # client wait would let the Job outlive the caller, so it is refused.
+  local short_wait_output
+  short_wait_output="$(TEST_LOG_FILE="$log_file" GITHUB_RUN_ID=123456 PATH="$tmp:$PATH" \
+    CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
+    bash deploy/scripts/run-control-api-db-migration.sh --overlay "$overlay" --timeout 180s \
+    2>&1 || true)"
+  if [[ "$short_wait_output" == *'timeout must be at least 360s'* ]]; then
+    pass "db migration Job cannot outlive the configured wait budget"
+  else
+    fail "db migration accepted a wait budget shorter than the policy client wait"
+    printf '%s\n' "$short_wait_output"
   fi
 
   rm -rf "$tmp"
@@ -334,6 +387,7 @@ assert_db_migration_handles_concurrent_create_race() {
 #!/usr/bin/env bash
 set -euo pipefail
 LOG_FILE="${TEST_LOG_FILE:?}"
+JOB_CAPTURE="${TEST_JOB_CAPTURE:?}"
 args="$*"
 printf '%s\n' "$args" >>"$LOG_FILE"
 if [[ "${1:-}" == "--context=fake-context" ]]; then shift; fi
@@ -410,6 +464,10 @@ if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
 fi
 
 if [[ "${1:-}" == "get" && "${2:-}" == "job" ]]; then
+  if [[ "$args" == *"-o json"* && -s "$JOB_CAPTURE" ]]; then
+    cat "$JOB_CAPTURE"
+    exit 0
+  fi
   if [[ "$args" == *"jsonpath={.status.active}"* ]]; then
     exit 1
   fi
@@ -421,7 +479,7 @@ if [[ "${1:-}" == "delete" && "${2:-}" == "job" ]]; then
 fi
 
 if [[ "${1:-}" == "create" && "${2:-}" == "-f" && "${3:-}" == "-" ]]; then
-  cat >/dev/null
+  cat >"$JOB_CAPTURE"
   echo 'Error from server (AlreadyExists): jobs.batch "control-api-db-migrate-999" already exists' >&2
   exit 1
 fi
@@ -447,10 +505,11 @@ exit 0
 STUB
   chmod +x "$tmp/kubectl"
 
-  if TEST_LOG_FILE="$log_file" GITHUB_RUN_ID=999 PATH="$tmp:$PATH" \
+  if TEST_LOG_FILE="$log_file" TEST_JOB_CAPTURE="$tmp/job.json" \
+    GITHUB_RUN_ID=999 PATH="$tmp:$PATH" \
     CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
     bash deploy/scripts/run-control-api-db-migration.sh --overlay "$overlay" >/dev/null 2>&1; then
-    if grep -q 'wait --for=condition=complete --timeout=300s job/control-api-db-migrate-999 -n control-plane' "$log_file"; then
+    if grep -q 'wait --for=condition=complete --timeout=360s job/control-api-db-migrate-999 -n control-plane' "$log_file"; then
       pass "db migration script tolerates concurrent create AlreadyExists race"
     else
       fail "db migration script did not wait for concurrently-created job"
@@ -500,6 +559,7 @@ assert_db_migration_reports_missing_migrate_artifact() {
   cat > "$tmp/kubectl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+JOB_CAPTURE="${TEST_JOB_CAPTURE:?}"
 args="$*"
 if [[ "${1:-}" == "--context=fake-context" ]]; then shift; fi
 
@@ -571,6 +631,10 @@ if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
 fi
 
 if [[ "${1:-}" == "get" && "${2:-}" == "job" ]]; then
+  if [[ "$args" == *"-o json"* && -s "$JOB_CAPTURE" ]]; then
+    cat "$JOB_CAPTURE"
+    exit 0
+  fi
   if [[ "$args" == *"jsonpath={.status.active}"* ]]; then
     exit 1
   fi
@@ -578,8 +642,12 @@ if [[ "${1:-}" == "get" && "${2:-}" == "job" ]]; then
 fi
 
 if [[ "${1:-}" == "create" && "${2:-}" == "-f" && "${3:-}" == "-" ]]; then
-  cat >/dev/null
-  echo "job.batch/control-api-db-migrate created"
+  cat >"$JOB_CAPTURE"
+  if [[ "$args" == *"jsonpath={.metadata.uid}"* ]]; then
+    echo "11111111-1111-1111-1111-111111111111"
+  else
+    echo "job.batch/control-api-db-migrate created"
+  fi
   exit 0
 fi
 
@@ -588,7 +656,12 @@ if [[ "${1:-}" == "describe" ]]; then
 fi
 
 if [[ "${1:-}" == "wait" ]]; then
-  exit 1
+  [[ "$args" == *"--for=condition=complete"* ]] && exit 1
+  exit 0
+fi
+
+if [[ "${1:-}" == "delete" && "${2:-}" == "job" ]]; then
+  exit 0
 fi
 
 if [[ "${1:-}" == "logs" ]]; then
@@ -603,7 +676,8 @@ exit 0
 STUB
   chmod +x "$tmp/kubectl"
 
-  out="$(PATH="$tmp:$PATH" CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
+  out="$(TEST_JOB_CAPTURE="$tmp/job.json" PATH="$tmp:$PATH" \
+    CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
     bash deploy/scripts/run-control-api-db-migration.sh --overlay "$overlay" 2>&1 || true)"
   if [[ "$out" == *"is missing dist/migrate.js"* ]] && [[ "$out" == *"example/control-api:broken"* ]]; then
     pass "db migration script emits a direct error for images missing dist/migrate.js"
@@ -626,6 +700,7 @@ assert_db_migration_verifies_db_after_success() {
 #!/usr/bin/env bash
 set -euo pipefail
 LOG_FILE="${TEST_LOG_FILE:?}"
+JOB_CAPTURE="${TEST_JOB_CAPTURE:?}"
 args="$*"
 printf '%s\n' "$args" >>"$LOG_FILE"
 if [[ "${1:-}" == "--context=fake-context" ]]; then shift; fi
@@ -705,6 +780,10 @@ if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
 fi
 
 if [[ "${1:-}" == "get" && "${2:-}" == "job" ]]; then
+  if [[ "$args" == *"-o json"* && -s "$JOB_CAPTURE" ]]; then
+    cat "$JOB_CAPTURE"
+    exit 0
+  fi
   if [[ "$args" == *"jsonpath={.status.active}"* ]]; then
     exit 1
   fi
@@ -713,8 +792,13 @@ fi
 
 if [[ "${1:-}" == "create" && "${2:-}" == "-f" && "${3:-}" == "-" ]]; then
   job_manifest="$(cat)"
+  printf '%s' "$job_manifest" >"$JOB_CAPTURE"
   printf 'JOB_MANIFEST %s\n' "$job_manifest" >>"$LOG_FILE"
-  echo "job.batch/control-api-db-migrate created"
+  if [[ "$args" == *"jsonpath={.metadata.uid}"* ]]; then
+    echo "11111111-1111-1111-1111-111111111111"
+  else
+    echo "job.batch/control-api-db-migrate created"
+  fi
   exit 0
 fi
 
@@ -739,7 +823,8 @@ exit 0
 STUB
   chmod +x "$tmp/kubectl"
 
-  out="$(TEST_LOG_FILE="$log_file" PATH="$tmp:$PATH" CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
+  out="$(TEST_LOG_FILE="$log_file" TEST_JOB_CAPTURE="$tmp/job.json" PATH="$tmp:$PATH" \
+    CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
     bash deploy/scripts/run-control-api-db-migration.sh --overlay "$overlay" 2>&1 || true)"
   if [[ "$out" == *"Using control-api image for migration: example/control-api:test"* ]] && \
      [[ "$out" == *"Verifying DB-first schema in control-postgres"* ]] && \
@@ -771,7 +856,8 @@ STUB
      grep -q "relation.relkind IN ('r', 'p', 'v', 'm')" "$log_file" && \
      grep -q 'JOB_MANIFEST.*DATABASE_URL' "$log_file" && \
      grep -q 'JOB_MANIFEST.*control-api-config' "$log_file" && \
-     grep -q 'JOB_MANIFEST.*CONTROL_API_PG_CONNECTION_STRING.*"value":""' "$log_file" && \
+     grep -q 'JOB_MANIFEST.*{"name":"CONTROL_API_PG_CONNECTION_STRING"}' "$log_file" && \
+     ! grep -q 'JOB_MANIFEST.*{"name":"CONTROL_API_PG_CONNECTION_STRING","value"' "$log_file" && \
      grep -q 'JOB_MANIFEST.*CONTROL_API_MIGRATION_PG_HOST' "$log_file" && \
      grep -q 'JOB_MANIFEST.*control-postgres.*POSTGRES_PASSWORD' "$log_file" && \
      grep -q -- '--context=fake-context get secret control-postgres -n control-plane' "$log_file" && \
@@ -893,7 +979,11 @@ if [[ "${1:-}" == "create" && "${2:-}" == "-f" && "${3:-}" == "-" ]]; then
     echo "unexpected pvc create" >&2
     exit 98
   fi
-  echo "job.batch/control-api-db-migrate created"
+  if [[ "$args" == *"jsonpath={.metadata.uid}"* ]]; then
+    echo "11111111-1111-1111-1111-111111111111"
+  else
+    echo "job.batch/control-api-db-migrate created"
+  fi
   exit 0
 fi
 
@@ -1038,7 +1128,11 @@ if [[ "${1:-}" == "create" && "${2:-}" == "-f" && "${3:-}" == "-" ]]; then
     exit 0
   fi
   printf 'JOB_CREATE\n%s\n' "$manifest" >>"$LOG_FILE"
-  echo "job.batch/control-api-db-migrate created"
+  if [[ "$args" == *"jsonpath={.metadata.uid}"* ]]; then
+    echo "11111111-1111-1111-1111-111111111111"
+  else
+    echo "job.batch/control-api-db-migrate created"
+  fi
   exit 0
 fi
 
@@ -1414,26 +1508,34 @@ assert_runtime_role_provisioning_script() {
 }
 
 assert_db_migration_context_fails_closed() {
-  local missing_context denied_context
+  local missing_context denied_context invalid_timeout
   missing_context="$(bash deploy/scripts/run-control-api-db-migration.sh --overlay deploy/overlays/minikube 2>&1 || true)"
   denied_context="$(CONTEXT=denied ALLOWED_CONTEXTS=allowed \
     bash deploy/scripts/run-control-api-db-migration.sh --overlay deploy/overlays/minikube 2>&1 || true)"
+  invalid_timeout="$(CONTEXT=allowed ALLOWED_CONTEXTS=allowed \
+    bash deploy/scripts/run-control-api-db-migration.sh --overlay deploy/overlays/minikube \
+      --timeout 0s 2>&1 || true)"
 
   if [[ "$missing_context" == *'set CONTEXT to the target kube-context'* ]] && \
-     [[ "$denied_context" == *'CONTEXT=denied is not in ALLOWED_CONTEXTS'* ]]; then
-    pass "db migration context authority fails closed"
+     [[ "$denied_context" == *'CONTEXT=denied is not in ALLOWED_CONTEXTS'* ]] && \
+     [[ "$invalid_timeout" == *'timeout must be at least 360s'* ]]; then
+    pass "db migration context and deadline authority fail closed"
   else
-    fail "db migration context authority did not fail closed"
+    fail "db migration context or deadline validation did not fail closed"
   fi
 }
 
 assert_trace_maintenance_runtime_access_contract_is_exact() {
-  local relation_file sequence_file function_file migration_script
+  local relation_file sequence_file function_file migration_script maintenance_contract
   local relation_count sequence_count function_count
   relation_file="deploy/scripts/trace-maintenance-runtime-access-profiles.tsv"
   sequence_file="deploy/scripts/trace-maintenance-runtime-sequence-access-profiles.tsv"
   function_file="deploy/scripts/trace-maintenance-runtime-function-access-profiles.tsv"
   migration_script="$(cat deploy/scripts/run-control-api-db-migration.sh)"
+  maintenance_contract="$(
+    printf '%s\n' "$migration_script" |
+      sed -n '/^verify_trace_maintenance_access_contract() {/,/^verify_workflow_recipes_runtime_boundary() {/p'
+  )"
 
   relation_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ { count++ } END { print count + 0 }' "$relation_file")"
   sequence_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ { count++ } END { print count + 0 }' "$sequence_file")"
@@ -1442,6 +1544,8 @@ assert_trace_maintenance_runtime_access_contract_is_exact() {
   if [[ "$relation_count" == "8" && "$sequence_count" == "2" && "$function_count" == "11" ]] && \
      [[ "$migration_script" == *'verify_trace_maintenance_access_contract'* ]] && \
      [[ "$migration_script" == *'has_table_privilege('* ]] && \
+     [[ "$maintenance_contract" == *'has_any_column_privilege('* ]] && \
+     [[ "$maintenance_contract" == *'NOT required.allowed'* ]] && \
      [[ "$migration_script" == *'has_sequence_privilege('* ]] && \
      [[ "$migration_script" == *'has_function_privilege('* ]] && \
      [[ "$migration_script" == *"'trace_maintenance_runtime'"* ]] && \
@@ -1454,33 +1558,50 @@ assert_trace_maintenance_runtime_access_contract_is_exact() {
 
 assert_control_api_runtime_access_contract_is_exact() {
   local profile_file sequence_profile_file migration_script
-  local relation_count duplicate_count invalid_count sequence_count sequence_duplicate_count sequence_invalid_count
+  local sentinel missing_sentinels=""
   profile_file="deploy/scripts/control-api-runtime-access-profiles.tsv"
   sequence_profile_file="deploy/scripts/control-api-runtime-sequence-access-profiles.tsv"
   migration_script="$(cat deploy/scripts/run-control-api-db-migration.sh)"
 
-  relation_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ { count++ } END { print count + 0 }' "$profile_file")"
-  duplicate_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ { seen[$1]++ } END { for (name in seen) if (seen[name] > 1) count++ } END { print count + 0 }' "$profile_file")"
-  invalid_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ && (NF != 2 || $1 !~ /^[a-z][a-z0-9_]*$/ || $2 !~ /^(legacy_dml|upsert|append|read|link_lifecycle|none)$/) { count++ } END { print count + 0 }' "$profile_file")"
+  local -a sentinels=(
+    $'dynamic_clients\tlegacy_dml'
+    $'entity_change_feed\tnone'
+    $'entity_change_outbox\tnone'
+    $'entity_change_watermark\tnone'
+    $'gfs_upload_parts\tnone'
+    $'gfs_upload_sessions\tnone'
+    $'llm_allowed_models\tlegacy_dml'
+    $'member_registration_credentials\tupsert'
+    $'mcp_secret_rollback_permits\tlegacy_dml'
+    $'llm_allowed_models_audit\tappend'
+    $'llm_catalog_sync_runs\tappend'
+    $'llm_catalog_dismissed\tappend'
+    $'llm_catalog_prune_runs\tappend'
+    $'llm_provider_catalog_settings\tupsert'
+    $'plugin_workload_sdk_spend_outcomes\tappend'
+    $'gfs_desktop_operator_links\tlink_lifecycle'
+    $'desktop_user_retirement_operations\tlink_lifecycle'
+    $'password_identifier_state\tlegacy_dml'
+    $'password_admission_rollout_state\tnone'
+    $'password_verification_pace\tlegacy_dml'
+    $'password_verification_work\tinsert_delete'
+    $'external_user_sessions\tlegacy_dml'
+    $'external_user_session_security_epochs\tupsert'
+    $'external_v1_session_revocations\tappend'
+    $'workflow_authority_bindings\tappend'
+    $'pr2_readiness_activations\tupsert'
+    $'pr2_readiness_evidence\tupsert'
+  )
+  for sentinel in "${sentinels[@]}"; do
+    if ! grep -qx "$sentinel" "$profile_file"; then
+      missing_sentinels+="${missing_sentinels:+$'\n'}${sentinel}"
+    fi
+  done
   sequence_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ { count++ } END { print count + 0 }' "$sequence_profile_file")"
   sequence_duplicate_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ { seen[$1]++ } END { for (name in seen) if (seen[name] > 1) count++ } END { print count + 0 }' "$sequence_profile_file")"
   sequence_invalid_count="$(awk -F '\t' '!/^[[:space:]]*(#|$)/ && (NF != 2 || $1 !~ /^[a-z][a-z0-9_]*$/ || $2 !~ /^(legacy_rw|consume|none)$/) { count++ } END { print count + 0 }' "$sequence_profile_file")"
 
-  if [[ "$relation_count" == "97" && "$duplicate_count" == "0" && "$invalid_count" == "0" ]] && \
-     grep -qx $'dynamic_clients\tlegacy_dml' "$profile_file" && \
-     grep -qx $'entity_change_feed\tnone' "$profile_file" && \
-     grep -qx $'entity_change_outbox\tnone' "$profile_file" && \
-     grep -qx $'entity_change_watermark\tnone' "$profile_file" && \
-     grep -qx $'gfs_upload_parts\tnone' "$profile_file" && \
-     grep -qx $'gfs_upload_sessions\tnone' "$profile_file" && \
-     grep -qx $'llm_allowed_models\tlegacy_dml' "$profile_file" && \
-     grep -qx $'member_registration_credentials\tupsert' "$profile_file" && \
-     grep -qx $'mcp_secret_rollback_permits\tlegacy_dml' "$profile_file" && \
-     grep -qx $'llm_allowed_models_audit\tappend' "$profile_file" && \
-     grep -qx $'llm_catalog_sync_runs\tappend' "$profile_file" && \
-     grep -qx $'plugin_workload_sdk_spend_outcomes\tappend' "$profile_file" && \
-     grep -qx $'gfs_desktop_operator_links\tlink_lifecycle' "$profile_file" && \
-     grep -qx $'desktop_user_retirement_operations\tlink_lifecycle' "$profile_file" && \
+  if [[ -z "$missing_sentinels" ]] && \
      [[ "$sequence_count" == "9" && "$sequence_duplicate_count" == "0" && "$sequence_invalid_count" == "0" ]] && \
      grep -qx $'dynamic_clients_id_seq\tlegacy_rw' "$sequence_profile_file" && \
      grep -qx $'entity_change_outbox_id_seq\tnone' "$sequence_profile_file" && \
@@ -1491,23 +1612,29 @@ assert_control_api_runtime_access_contract_is_exact() {
      [[ "$migration_script" == *'IS DISTINCT FROM required.allowed'* ]] && \
      [[ "$migration_script" == *'has_sequence_privilege('* ]] && \
      [[ "$migration_script" == *"('SELECT', expected.access_profile != 'none')"* ]] && \
-     [[ "$migration_script" == *"expected.access_profile IN ('legacy_dml', 'upsert', 'append', 'link_lifecycle')"* ]] && \
+     [[ "$migration_script" == *"expected.access_profile IN ('legacy_dml', 'upsert', 'append', 'link_lifecycle', 'insert_delete')"* ]] && \
      [[ "$migration_script" == *"('UPDATE', expected.access_profile IN ('legacy_dml', 'upsert', 'link_lifecycle'))"* ]] && \
-     [[ "$migration_script" == *"('DELETE', expected.access_profile IN ('legacy_dml'))"* ]] && \
+     [[ "$migration_script" == *"('DELETE', expected.access_profile IN ('legacy_dml', 'insert_delete'))"* ]] && \
      [[ "$migration_script" == *"('TRUNCATE', false)"* ]] && \
      [[ "$migration_script" == *"('REFERENCES', false)"* ]] && \
      [[ "$migration_script" == *"('TRIGGER', false)"* ]]; then
-    pass "control-api runtime access contract rejects missing and excessive relation privileges"
+    pass "control-api runtime access verifier contract remains least privilege"
   else
-    fail "control-api runtime access contract is incomplete or not exact"
+    fail "control-api runtime access verifier contract is incomplete or not exact"
+    if [[ -n "$missing_sentinels" ]]; then
+      printf 'missing sentinel rows:\n%s\n' "$missing_sentinels" >&2
+    fi
   fi
 }
 
-assert_setup_defaults_prod
-assert_setup_dev_overrides
-assert_teardown_dev
-assert_detect_k8s_api_ip
-assert_bump_tag
+run_private_infra_test "GCP setup defaults" assert_setup_defaults_prod \
+  deploy/scripts/gcp-setup.sh
+run_private_infra_test "GCP setup overrides" assert_setup_dev_overrides \
+  deploy/scripts/gcp-setup.sh
+run_private_infra_test "GCP teardown" assert_teardown_dev deploy/scripts/gcp-teardown.sh
+run_private_infra_test "GCP API IP detection" assert_detect_k8s_api_ip \
+  deploy/scripts/gcp-detect-k8s-api-ip.sh
+run_private_infra_test "image tag update" assert_bump_tag deploy/scripts/bump-image-tag.sh
 assert_apply_registry_secrets_patches_voucher_material
 assert_db_migration_job_uses_ci_suffix
 assert_db_migration_handles_concurrent_create_race
@@ -1516,19 +1643,38 @@ assert_db_migration_verifies_db_after_success
 assert_db_migration_reuses_existing_bound_pvc
 assert_db_migration_creates_missing_pvc
 assert_bootstrap_rbac_includes_cluster_wide_manifests
-assert_deploy_dev_keeps_mcp_proxy_gating
-assert_recreate_strategy_repair_script_patches_stateful_deployments
-assert_deploy_dev_repairs_recreate_strategy_before_server_side_apply
-assert_deploy_dev_hardens_control_api_migration_selection
-assert_deploy_dev_blocks_crd_drift_before_auth
-assert_deploy_dev_rollout_gate_is_baseline_aware
-assert_deploy_dev_restarts_subpath_gateway_after_apply
-assert_deploy_workflows_verify_networkpolicies_after_apply
-assert_deploy_dev_provisions_gfs_after_networkpolicy_verify
+run_private_infra_test "deploy-dev mcp-proxy gating" \
+  assert_deploy_dev_keeps_mcp_proxy_gating .github/workflows/deploy-dev.yaml
+run_private_infra_test "Recreate strategy repair" \
+  assert_recreate_strategy_repair_script_patches_stateful_deployments \
+  deploy/scripts/repair-recreate-strategy-rollout-fields.sh
+run_private_infra_test "deploy-dev repair ordering" \
+  assert_deploy_dev_repairs_recreate_strategy_before_server_side_apply \
+  .github/workflows/deploy-dev.yaml deploy/scripts/repair-recreate-strategy-rollout-fields.sh
+run_private_infra_test "deploy-dev migration selection" \
+  assert_deploy_dev_hardens_control_api_migration_selection .github/workflows/deploy-dev.yaml
+run_private_infra_test "deploy-dev CRD drift guard" \
+  assert_deploy_dev_blocks_crd_drift_before_auth .github/workflows/deploy-dev.yaml
+run_private_infra_test "deploy-dev rollout baseline" \
+  assert_deploy_dev_rollout_gate_is_baseline_aware .github/workflows/deploy-dev.yaml
+run_private_infra_test "deploy-dev gateway restart" \
+  assert_deploy_dev_restarts_subpath_gateway_after_apply .github/workflows/deploy-dev.yaml
+run_private_infra_test "deploy workflow NetworkPolicy checks" \
+  assert_deploy_workflows_verify_networkpolicies_after_apply \
+  .github/workflows/deploy-dev.yaml .github/workflows/deploy-prod.yaml
+run_private_infra_test "deploy-dev GFS provisioning" \
+  assert_deploy_dev_provisions_gfs_after_networkpolicy_verify \
+  .github/workflows/deploy-dev.yaml deploy/scripts/provision-gfs-runtime.sh
 assert_control_api_runtime_access_contract_is_exact
 assert_trace_maintenance_runtime_access_contract_is_exact
-assert_deploy_paths_reconcile_runtime_roles_after_migration
+run_private_infra_test "deploy runtime role reconciliation" \
+  assert_deploy_paths_reconcile_runtime_roles_after_migration \
+  .github/workflows/deploy-dev.yaml .github/workflows/deploy-prod.yaml
 assert_runtime_role_provisioning_script
 assert_db_migration_context_fails_closed
+
+if ! bash "$SCRIPT_DIR/lib/runtime-access-profile-contract.sh"; then
+  fail "shared runtime access-profile contract helper failed"
+fi
 
 exit $FAIL

@@ -1,5 +1,59 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { RpcProxyClient } from '../rpcProxyClient.js'
+import { ApiError } from '../httpClient.js'
+import { RpcProxyClient, SANDBOX_UI_MINT_TIMEOUT_MS } from '../rpcProxyClient.js'
+
+describe('RpcProxyClient.invokeHostMessage admission', () => {
+  it('surfaces 429 and Retry-After without an automatic fresh send', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        Response.json(
+          { error: 'Too Many Requests', retryAfterSeconds: 19 },
+          { status: 429, headers: { 'Retry-After': '19' } }
+        )
+      )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const client = new RpcProxyClient()
+      const rejection = await client
+        .invokeHostMessage(
+          'rpc-token',
+          'host-a',
+          { content: 'hello' },
+          { idempotencyKey: 'fixture-idempotency-key' }
+        )
+        .catch(error => error)
+      expect(rejection).toBeInstanceOf(ApiError)
+      expect(rejection).toMatchObject({ status: 429, retryAfter: '19' })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('RpcProxyClient Host stream admission', () => {
+  it('preserves 429 status and Retry-After as ApiError metadata', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('{"error":"Too Many Requests"}', {
+        status: 429,
+        headers: { 'Retry-After': '23' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const client = new RpcProxyClient()
+      const rejection = await client
+        .openHostStatusStream('rpc-token', 'host-a', () => {}, new AbortController().signal)
+        .catch(error => error)
+      expect(rejection).toBeInstanceOf(ApiError)
+      expect(rejection).toMatchObject({ status: 429, retryAfter: '23' })
+      expect(fetchMock).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
 
 // Mock the config module so the module-level url() helper uses a fixed base URL
 vi.mock('../config.js', () => ({
@@ -12,12 +66,78 @@ vi.mock('../config.js', () => ({
   },
 }))
 
+describe('RpcProxyClient endpoint provider', () => {
+  it('uses its supplied endpoint provider instead of the persisted configuration', async () => {
+    const client = new RpcProxyClient(() => 'https://effective-rpc.example.test/')
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: 'ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(client.health()).resolves.toEqual({ status: 'ok' })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://effective-rpc.example.test/health',
+      expect.any(Object)
+    )
+  })
+
+  it('uses its supplied endpoint for a Desktop session exchange', async () => {
+    const client = new RpcProxyClient(() => 'https://effective-rpc.example.test/')
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, hostRef: 'chatllm' }),
+      headers: {
+        get: (name: string) =>
+          name === 'set-cookie'
+            ? 'clerum_desktop_session=effective-cookie; Path=/api/v1/desktop/chatllm'
+            : null,
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(client.postDesktopSession('rpc-token', 'chatllm')).resolves.toEqual({
+      ok: true,
+      hostRef: 'chatllm',
+      setCookie: ['clerum_desktop_session=effective-cookie; Path=/api/v1/desktop/chatllm'],
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://effective-rpc.example.test/api/v1/desktop/chatllm/session',
+      expect.objectContaining({ method: 'POST' })
+    )
+  })
+})
+
 describe('RpcProxyClient.listSessions', () => {
   let client: RpcProxyClient
 
   beforeEach(() => {
     client = new RpcProxyClient()
     vi.restoreAllMocks()
+  })
+
+  it('surfaces W1 400 instead of treating it as absent session or available Host', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => 'Invalid hostRef',
+      })
+    )
+    await expect(client.listSessions('token', 'invalid_host')).rejects.toMatchObject({
+      status: 400,
+    })
+    await expect(
+      client.loadSessionMessages('token', 'invalid_host', 'agent', 'chat')
+    ).rejects.toMatchObject({ status: 400 })
+    await expect(
+      client.getContextBreakdown('token', 'invalid_host', 'agent', 'chat')
+    ).rejects.toMatchObject({ status: 400 })
   })
 
   it.each(['.', '..', 'host/name', 'host\\name', 'host\nforged', 'x'.repeat(501)])(
@@ -613,6 +733,40 @@ describe('RpcProxyClient.listSessions', () => {
   })
 
   it.each([
+    [false, { alwaysApproveAllowed: false }],
+    [true, {}],
+  ])(
+    'carries pendingApproval.alwaysApproveAllowed only when it is false (wire %s)',
+    async (wire, expected) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            agent: 'agent-a',
+            chatId: 'chat-a',
+            state: 'awaiting_approval',
+            pendingApproval: {
+              requestId: 'req-1',
+              displayName: 'Shell',
+              alwaysApproveAllowed: wire,
+            },
+            turns: [],
+          }),
+        })
+      )
+
+      const result = await client.loadSessionMessages('token', 'host', 'agent-a', 'chat-a')
+      expect(result.pendingApproval).toEqual({
+        requestId: 'req-1',
+        displayName: 'Shell',
+        ...expected,
+      })
+    }
+  )
+
+  it.each([
     ['oldestTurnNumber', -1],
     ['oldestTurnNumber', 0.5],
     ['oldestTurnNumber', Number.MAX_SAFE_INTEGER + 1],
@@ -801,9 +955,16 @@ describe('RpcProxyClient.requestSandboxUiOauthAuthorizeUrl', () => {
         text: async () => '{"error":"recipe_not_found"}',
       })
     )
-    await expect(client.requestSandboxUiOauthAuthorizeUrl('t', 'ns', 'r', 'cid')).rejects.toThrow(
-      /authorize-url request failed \(404\)/
+    const error = await client.requestSandboxUiOauthAuthorizeUrl('t', 'ns', 'r', 'cid').then(
+      () => null,
+      (e: unknown) => e
     )
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error).toMatchObject({
+      message: 'sandbox-ui authorize-url request failed (404): {"error":"recipe_not_found"}',
+      status: 404,
+      bodyText: '{"error":"recipe_not_found"}',
+    })
   })
 
   it('throws when the JSON response is missing authorizeUrl', async () => {
@@ -834,6 +995,76 @@ describe('RpcProxyClient.requestSandboxUiOauthAuthorizeUrl', () => {
     const url = firstCall[0] as string
     expect(url).toContain('weird%2Fns')
     expect(url).toContain('odd%20name')
+  })
+})
+
+// `AbortSignal.timeout` runs on the runtime's own timers, which fake timers do
+// not drive. The sandbox-ui bound is shrunk to a few ms instead, keyed on its
+// exact value so the app-wide 60 s default is left untouched: a call still
+// using that default stays pending and the test fails on its assertion.
+function shrinkSandboxUiBound(toMs = 25) {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+  return vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockImplementation(ms => realTimeout(ms === SANDBOX_UI_MINT_TIMEOUT_MS ? toMs : ms))
+}
+
+// An rpc-proxy that accepts the request and never answers: the call can only
+// settle if the client aborts it.
+function fetchThatOnlySettlesOnAbort() {
+  return vi.fn(
+    (_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+  )
+}
+
+async function outcomeWithin(promise: Promise<unknown>, ms: number): Promise<unknown> {
+  const pending = Symbol('pending')
+  const outcome = await Promise.race([
+    promise.then(
+      () => 'resolved',
+      (error: unknown) => error
+    ),
+    new Promise(resolve => setTimeout(() => resolve(pending), ms)),
+  ])
+  return outcome === pending ? 'still pending' : outcome
+}
+
+describe('RpcProxyClient sandbox-ui calls against a hung rpc-proxy', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('bounds the sandbox-ui calls well under the app-wide request timeout', () => {
+    expect(SANDBOX_UI_MINT_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000)
+    expect(SANDBOX_UI_MINT_TIMEOUT_MS).toBeLessThanOrEqual(20_000)
+  })
+
+  it('rejects a session mint once its bound elapses', async () => {
+    shrinkSandboxUiBound()
+    vi.stubGlobal('fetch', fetchThatOnlySettlesOnAbort())
+
+    const outcome = await outcomeWithin(
+      new RpcProxyClient().mintSandboxUiSession('t', 'sandbox-recipes', 'crm'),
+      1_000
+    )
+
+    expect(outcome).toMatchObject({ name: 'TimeoutError' })
+  })
+
+  it('rejects an authorize-url request once its bound elapses', async () => {
+    shrinkSandboxUiBound()
+    vi.stubGlobal('fetch', fetchThatOnlySettlesOnAbort())
+
+    const outcome = await outcomeWithin(
+      new RpcProxyClient().requestSandboxUiOauthAuthorizeUrl('t', 'sandbox-recipes', 'crm', 'cid'),
+      1_000
+    )
+
+    expect(outcome).toMatchObject({ name: 'TimeoutError' })
   })
 })
 
@@ -969,6 +1200,16 @@ describe('RpcProxyClient.getHostModels', () => {
       vi.fn().mockResolvedValue({ ok: false, status: 501, text: async () => 'not implemented' })
     )
     await expect(client.getHostModels('t', 'h', 'c')).resolves.toBeNull()
+  })
+
+  it('does not treat W1 Host-ref 400 as an unavailable model-list feature', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: false, status: 400, text: async () => 'Invalid hostRef' })
+    )
+    await expect(client.getHostModels('t', 'invalid_host', 'c')).rejects.toMatchObject({
+      status: 400,
+    })
   })
 
   it('throws on a genuine server error (500)', async () => {

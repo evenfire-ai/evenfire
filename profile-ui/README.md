@@ -5,11 +5,14 @@
 ## Features
 
 - Password login through `external-rest-api /api/v1/auth/password-login`
-- Authenticated profile home with the signed-in user and email
-- Authenticated settings surface at `/settings` (redirects to `/settings/profile`) for editing your profile, changing your password, and managing social channels (`/settings/social`, `/settings/social/[network]`)
+- Signed-in landing redirects from `/` to `/channels`, then to `/channels/telegram`
+- Social channel connections and verification at `/channels/[network]` (`telegram`, `slack`, or `teams`), with account status and record actions
+- Authenticated settings at `/settings` (redirects to `/settings/profile`) for editing your profile and changing your password; approval preferences and the plugin notification fallback control (off by default) live at `/settings/approval-channels`
+- Compatibility redirects preserve existing `/settings/social` and `/settings/social/[network]` links; `/approval-channels` redirects to `/settings/approval-channels`
 - Authenticated member invitation route at `/members/invite`, which posts to `external-rest-api /api/v1/members/invite`
 - Invitation confirmation route at `/invitations/[token]`
 - Desktop app authorization route at `/desktop-setup`
+- Desktop app link handoff routes at `/open/apps/<namespace>/<name>` (shared app links) and `/open/files?uri=…` (shared EvenDrive links)
 
 ## Environment
 
@@ -18,7 +21,24 @@ See `.env.example`.
 Important variables:
 
 - `NEXT_PUBLIC_EXTERNAL_REST_API_BASE_URL`
+- `NEXT_PUBLIC_PROFILE_DESKTOP_HANDOFF_ENABLED` (build-time; defaults to `false`)
 - `EXTERNAL_REST_API_INTERNAL_URL` (server-side proxy target)
+
+The Profile-to-Desktop environment handoff is disabled by default to protect older
+Desktop clients from ambiguous REST-only links. Enable it only after the updated
+Desktop consumer is released and operators have verified that older supported
+clients are no longer in use. Image builds can set the repository variable
+`PROFILE_DESKTOP_HANDOFF_ENABLED=true`; unset or `false` keeps the handoff disabled.
+Changing this repository variable alone does not rebuild the Profile UI image.
+The normal **Build & Publish** workflow builds Profile UI only when its source
+paths change; dispatch that workflow with `build_all=true` to rebuild every
+image when the variable was the only change. Production promotion reuses the
+dev-built digest and does not rebuild, so create the desired digest before
+promoting it.
+
+Before enabling handoff, ensure Profile UI and Desktop use the same External
+REST API endpoint, including the API path. Desktop rejects a link when the same
+origin is already saved with a different API path.
 
 ## Local
 

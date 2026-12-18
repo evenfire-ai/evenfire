@@ -1,5 +1,8 @@
 import type { FileReferenceV1 } from '@clerum/gfs-interaction-policy'
 import type { FileReferenceResolution } from '../agent/fileReferenceResolver'
+import type { ArtifactSecretEntry } from '../artifacts/artifactRedaction'
+import { attachmentSaveName } from '../core/attachments/attachmentSave'
+import type { Attachment } from '../core/types'
 import { logger } from '../logger'
 import { inspectImage, validateImage } from '../visualInput/imageValidation'
 import { VisualInputError } from '../visualInput/policy'
@@ -27,7 +30,10 @@ import {
   type GfsFileContent,
   type GfsReadOptions,
 } from './gfsReadTypes'
+import { gfsStoreSpaceGuidance } from './gfsSpaceGuidance'
+import { withGfsWebLinks } from './gfsWebLinks'
 import { decodeTextContent } from './textContent'
+import { readWorkspaceFileForUpload } from './workspaceUpload'
 
 /**
  * Agent gfs READ tools (spec community.md §Operator surfaces, plan P3-S04).
@@ -86,13 +92,69 @@ function callOptions(context?: InternalToolCallContext): GfscCallOptions {
 function ok(content: unknown): InternalToolResult {
   return { success: true, content: typeof content === 'string' ? content : JSON.stringify(content) }
 }
+
+/**
+ * Tools whose results carry no `webLink`. A listing returns up to a thousand
+ * entries and each link adds about 80 bytes against the tool-output budget;
+ * when the model needs one entry's link, clerum__gfs_stat gives it. The
+ * EvenDrive link instruction (gfsLinkInstruction in turnContext.ts) names
+ * these tools in its own text, so a change here must change that sentence too.
+ */
+export const GFS_TOOLS_WITHOUT_WEB_LINKS: ReadonlySet<string> = new Set([
+  'clerum__gfs_accessible',
+  'clerum__gfs_list',
+])
+
+/**
+ * Every GFS tool a registry can hold, so a caller can ask whether a turn has
+ * any of them with cheap lookups instead of listing every tool's schema.
+ */
+export const GFS_TOOL_NAMES: readonly string[] = [
+  'clerum__gfs_accessible',
+  'clerum__gfs_list',
+  'clerum__gfs_read',
+  'clerum__gfs_stat',
+  'clerum__gfs_resolve',
+  'clerum__gfs_download',
+  'clerum__gfs_write',
+  'clerum__gfs_create_file',
+  'clerum__gfs_create_folder',
+  'clerum__gfs_rename',
+  'clerum__gfs_save_attachment',
+  'clerum__gfs_copy',
+  'clerum__gfs_create_file_from_workspace',
+  'clerum__gfs_write_from_workspace',
+]
+
+/** Where EvenDrive web links point; absent or null means no links. */
+export interface GfsWebLinkOptions {
+  webLinkBase?: string | null
+}
+
+type LinkViews = (content: unknown) => unknown
+
+function webLinksFor(toolName: string, base: string | null | undefined): LinkViews {
+  if (GFS_TOOLS_WITHOUT_WEB_LINKS.has(toolName)) return content => content
+  return content => withGfsWebLinks(content, base)
+}
+
 // Read failures get the same redaction floor as mutations (see mutationFail):
 // only gfsc's HTTP status and a coarse public category may reach the model —
 // never the response body, which could carry paths or server internals.
+// A store space refusal keeps its fixed envelope as the first line and adds the
+// fixed guidance for its code as a second line; gfsFilePreparation accepts that
+// exact second line and nothing else. Every other store code, including
+// `volume_unmeasurable`, is the bare envelope.
 function fail(error: unknown): InternalToolResult {
   if (error instanceof VisualInputError) return { success: false, error: error.message }
-  if (error instanceof GfsDownloadError || error instanceof GfsDownloadStoreError)
-    return { success: false, error: error.message }
+  if (error instanceof GfsDownloadStoreError) {
+    const guidance = gfsStoreSpaceGuidance(error.code)
+    return {
+      success: false,
+      error: guidance === undefined ? error.message : `${error.message}\n${guidance}`,
+    }
+  }
+  if (error instanceof GfsDownloadError) return { success: false, error: error.message }
   return redactedFail('GFS read failed', error)
 }
 
@@ -103,13 +165,15 @@ function versionConflict(error: unknown): boolean {
   )
 }
 
-function fileReference(file: GfsFileContent, reason: string): InternalToolResult {
-  return ok({
-    resource: file.source,
-    sizeBytes: file.bytes.byteLength,
-    delivery: 'reference_only',
-    reason,
-  })
+function fileReference(file: GfsFileContent, reason: string, link: LinkViews): InternalToolResult {
+  return ok(
+    link({
+      resource: file.source,
+      sizeBytes: file.bytes.byteLength,
+      delivery: 'reference_only',
+      reason,
+    })
+  )
 }
 
 function isSvgText(text: string): boolean {
@@ -149,14 +213,20 @@ function workspaceFileUsage(visualDelivery: 'included' | 'not_included', visualR
   }
 }
 
-function workspaceFileWithoutImage(receipt: GfsDownloadResult, reason: string): InternalToolResult {
-  return ok({
-    delivery: 'workspace_file',
-    ...receipt,
-    visualDelivery: 'not_included',
-    visualReason: reason,
-    usage: workspaceFileUsage('not_included', reason),
-  })
+function workspaceFileWithoutImage(
+  receipt: GfsDownloadResult,
+  reason: string,
+  link: LinkViews
+): InternalToolResult {
+  return ok(
+    link({
+      delivery: 'workspace_file',
+      ...receipt,
+      visualDelivery: 'not_included',
+      visualReason: reason,
+      usage: workspaceFileUsage('not_included', reason),
+    })
+  )
 }
 
 async function projectManagedImage(
@@ -164,6 +234,7 @@ async function projectManagedImage(
   downloadStore: GfsDownloadStore,
   callerIdentity: string,
   options: InternalToolExecutionOptions | undefined,
+  link: LinkViews,
   knownBytes?: Buffer
 ): Promise<InternalToolResult> {
   let readReservation: MemoryReservation | undefined
@@ -176,22 +247,23 @@ async function projectManagedImage(
       prefix.length >= 3 &&
       ((prefix[0] === 0x89 && prefix[1] === 0x50 && prefix[2] === 0x4e) ||
         (prefix[0] === 0xff && prefix[1] === 0xd8 && prefix[2] === 0xff))
-    if (!hasImageMagic) return workspaceFileWithoutImage(receipt, 'not_image')
+    if (!hasImageMagic) return workspaceFileWithoutImage(receipt, 'not_image', link)
     const visualInput = options?.visualInput
     if (!visualInput)
-      return workspaceFileWithoutImage(receipt, 'image_input_unavailable_in_this_execution')
+      return workspaceFileWithoutImage(receipt, 'image_input_unavailable_in_this_execution', link)
     const capability = await visualInput.resolveCapability(options?.signal)
     if (options?.signal?.aborted) throw new VisualInputError('cancelled')
     if (capability.status !== 'supported')
-      return workspaceFileWithoutImage(receipt, `model_image_input_${capability.status}`)
+      return workspaceFileWithoutImage(receipt, `model_image_input_${capability.status}`, link)
     const profile = capability.deliveryLimits
-    if (!profile) return workspaceFileWithoutImage(receipt, 'provider_visual_profile_unavailable')
+    if (!profile)
+      return workspaceFileWithoutImage(receipt, 'provider_visual_profile_unavailable', link)
     if (
       (profile.maxImageBytes !== undefined && receipt.sizeBytes > profile.maxImageBytes) ||
       (profile.maxImageEncodedBytes !== undefined &&
         4 * Math.ceil(receipt.sizeBytes / 3) > profile.maxImageEncodedBytes)
     )
-      return workspaceFileWithoutImage(receipt, 'provider_visual_limit_exceeded')
+      return workspaceFileWithoutImage(receipt, 'provider_visual_limit_exceeded', link)
     if (bytes === undefined) {
       if (receipt.sizeBytes > visualInput.budget.remainingReadBytes)
         throw new VisualInputError('limit_exceeded')
@@ -208,13 +280,13 @@ async function projectManagedImage(
       maxPixels: profile.maxPixels,
     }
     const image = inspectImage(bytes, limits)
-    if (!image) return workspaceFileWithoutImage(receipt, 'not_image')
+    if (!image) return workspaceFileWithoutImage(receipt, 'not_image', link)
     if (
       (profile.maxDimension !== undefined &&
         (image.width > profile.maxDimension || image.height > profile.maxDimension)) ||
       (profile.maxPixels !== undefined && image.width * image.height > profile.maxPixels)
     )
-      return workspaceFileWithoutImage(receipt, 'provider_visual_limit_exceeded')
+      return workspaceFileWithoutImage(receipt, 'provider_visual_limit_exceeded', link)
     await validateImage(bytes, image, {
       signal: options?.signal,
       budget: visualInput.budget,
@@ -224,19 +296,22 @@ async function projectManagedImage(
     const dataBase64 = visualInput.budget.encodeImage(bytes)
     return {
       success: true,
-      content: JSON.stringify({
-        delivery: 'workspace_file',
-        ...receipt,
-        visualDelivery: 'included',
-        usage: workspaceFileUsage('included'),
-      }),
+      content: JSON.stringify(
+        link({
+          delivery: 'workspace_file',
+          ...receipt,
+          visualDelivery: 'included',
+          usage: workspaceFileUsage('included'),
+        })
+      ),
       images: [{ ...image, source: receipt.source, sizeBytes: receipt.sizeBytes, dataBase64 }],
     }
   } catch (error) {
     if (error instanceof VisualInputError && error.code !== 'cancelled')
       return workspaceFileWithoutImage(
         receipt,
-        error.code === 'limit_exceeded' ? 'local_visual_resources_exceeded' : error.code
+        error.code === 'limit_exceeded' ? 'local_visual_resources_exceeded' : error.code,
+        link
       )
     throw error
   } finally {
@@ -350,6 +425,8 @@ export interface GfsReadToolOptions {
   callerWorkspacePath?: string
   /** Trusted task lifetime identity; never accepted from model arguments. */
   retentionOwnerId?: string
+  /** Where EvenDrive web links point; absent or null means no links. */
+  webLinkBase?: string | null
 }
 
 /** The five read tools, bound to a gfsc client. */
@@ -361,8 +438,15 @@ export function buildGfsReadTools(
     callerIdentity,
     callerWorkspacePath,
     retentionOwnerId,
+    webLinkBase,
   }: GfsReadToolOptions
 ): InternalToolDefinition[] {
+  const linkAccessible = webLinksFor('clerum__gfs_accessible', webLinkBase)
+  const linkList = webLinksFor('clerum__gfs_list', webLinkBase)
+  const linkRead = webLinksFor('clerum__gfs_read', webLinkBase)
+  const linkStat = webLinksFor('clerum__gfs_stat', webLinkBase)
+  const linkResolve = webLinksFor('clerum__gfs_resolve', webLinkBase)
+  const linkDownload = webLinksFor('clerum__gfs_download', webLinkBase)
   const canDownload = Boolean(
     downloadStore && client.download && callerIdentity && callerWorkspacePath && retentionOwnerId
   )
@@ -403,14 +487,17 @@ export function buildGfsReadTools(
   const downloadToWorkspace = async (
     target: { drive: string; resourceId: string },
     expectedVersion: number | undefined,
+    link: LinkViews,
     context?: InternalToolExecutionOptions
   ): Promise<InternalToolResult> => {
     const receipt = await transferToWorkspace(target, expectedVersion, context)
-    return ok({
-      delivery: 'workspace_file',
-      ...receipt,
-      usage: workspaceFileUsage('not_included'),
-    })
+    return ok(
+      link({
+        delivery: 'workspace_file',
+        ...receipt,
+        usage: workspaceFileUsage('not_included'),
+      })
+    )
   }
   const tools: InternalToolDefinition[] = [
     {
@@ -432,9 +519,11 @@ export function buildGfsReadTools(
       ): Promise<InternalToolResult> => {
         try {
           return ok(
-            await client.accessible(
-              args as { drive: string; cursor?: string },
-              callOptions(context)
+            linkAccessible(
+              await client.accessible(
+                args as { drive: string; cursor?: string },
+                callOptions(context)
+              )
             )
           )
         } catch (err) {
@@ -460,9 +549,11 @@ export function buildGfsReadTools(
       ): Promise<InternalToolResult> => {
         try {
           return ok(
-            await client.list(
-              args as { drive: string; resourceId: string; cursor?: string },
-              callOptions(context)
+            linkList(
+              await client.list(
+                args as { drive: string; resourceId: string; cursor?: string },
+                callOptions(context)
+              )
             )
           )
         } catch (err) {
@@ -526,17 +617,25 @@ export function buildGfsReadTools(
                   metadata.source.version,
                   options
                 )
-                return await projectManagedImage(receipt, downloadStore!, callerIdentity!, options)
+                return await projectManagedImage(
+                  receipt,
+                  downloadStore!,
+                  callerIdentity!,
+                  options,
+                  linkRead
+                )
               } else {
                 recordGfsDownloadAdmission('workspace_unavailable')
                 expectedVersion ??= metadata.source.version
-                return ok({
-                  availability: 'workspace_delivery_unavailable',
-                  resource: metadata.source,
-                  sizeBytes: metadata.size,
-                  inlineTextBytes: GFS_FILE_LIMITS.inlineTextBytes,
-                  reason: 'workspace_delivery_is_required_for_this_file_size',
-                })
+                return ok(
+                  linkRead({
+                    availability: 'workspace_delivery_unavailable',
+                    resource: metadata.source,
+                    sizeBytes: metadata.size,
+                    inlineTextBytes: GFS_FILE_LIMITS.inlineTextBytes,
+                    reason: 'workspace_delivery_is_required_for_this_file_size',
+                  })
+                )
               }
             }
           }
@@ -567,23 +666,25 @@ export function buildGfsReadTools(
                 downloadStore!,
                 callerIdentity!,
                 options,
+                linkRead,
                 file.bytes
               )
             }
             const visualInput = options?.visualInput
             if (!visualInput)
-              return fileReference(file, 'image_input_unavailable_in_this_execution')
+              return fileReference(file, 'image_input_unavailable_in_this_execution', linkRead)
             const capability = await visualInput.resolveCapability(options?.signal)
             if (options?.signal?.aborted) throw new VisualInputError('cancelled')
             if (capability.status !== 'supported')
-              return fileReference(file, `model_image_input_${capability.status}`)
+              return fileReference(file, `model_image_input_${capability.status}`, linkRead)
             const profile = capability.deliveryLimits
-            if (!profile) return fileReference(file, 'provider_visual_profile_unavailable')
+            if (!profile)
+              return fileReference(file, 'provider_visual_profile_unavailable', linkRead)
             if (
               profile.maxImageEncodedBytes !== undefined &&
               4 * Math.ceil(file.bytes.byteLength / 3) > profile.maxImageEncodedBytes
             )
-              return fileReference(file, 'provider_visual_limit_exceeded')
+              return fileReference(file, 'provider_visual_limit_exceeded', linkRead)
             await validateImage(file.bytes, image, {
               signal: options?.signal,
               budget: visualInput.budget,
@@ -597,14 +698,16 @@ export function buildGfsReadTools(
             const dataBase64 = visualInput.budget.encodeImage(file.bytes)
             return {
               success: true,
-              content: JSON.stringify({
-                resource: file.source,
-                mimeType: image.mimeType,
-                width: image.width,
-                height: image.height,
-                sizeBytes: file.bytes.byteLength,
-                delivery: 'image_input',
-              }),
+              content: JSON.stringify(
+                linkRead({
+                  resource: file.source,
+                  mimeType: image.mimeType,
+                  width: image.width,
+                  height: image.height,
+                  sizeBytes: file.bytes.byteLength,
+                  delivery: 'image_input',
+                })
+              ),
               images: [
                 { ...image, source: file.source, sizeBytes: file.bytes.byteLength, dataBase64 },
               ],
@@ -619,14 +722,18 @@ export function buildGfsReadTools(
               return await downloadToWorkspace(
                 target as { drive: string; resourceId: string },
                 file.source.version,
+                linkRead,
                 options
               )
             }
             return fileReference(
               file,
-              text === null ? 'unsupported_binary_format' : 'svg_visual_input_not_supported'
+              text === null ? 'unsupported_binary_format' : 'svg_visual_input_not_supported',
+              linkRead
             )
           }
+          // The file's own bytes go back verbatim: a gfsUri written inside the
+          // user's file is content, not a gfsc view to annotate.
           return ok(text)
         } catch (err) {
           if (
@@ -661,7 +768,9 @@ export function buildGfsReadTools(
       ): Promise<InternalToolResult> => {
         try {
           return ok(
-            await client.stat(args as { drive: string; resourceId: string }, callOptions(context))
+            linkStat(
+              await client.stat(args as { drive: string; resourceId: string }, callOptions(context))
+            )
           )
         } catch (err) {
           return fail(err)
@@ -682,7 +791,9 @@ export function buildGfsReadTools(
         context?: InternalToolCallContext
       ): Promise<InternalToolResult> => {
         try {
-          return ok(await client.resolve(args as { uri: string }, callOptions(context)))
+          return ok(
+            linkResolve(await client.resolve(args as { uri: string }, callOptions(context)))
+          )
         } catch (err) {
           return fail(err)
         }
@@ -723,6 +834,7 @@ export function buildGfsReadTools(
           return await downloadToWorkspace(
             target as { drive: string; resourceId: string },
             expectedVersion as number | undefined,
+            linkDownload,
             options
           )
         } catch (error) {
@@ -786,6 +898,10 @@ export interface GfscWriteClient extends GfscReadClient {
     },
     call?: GfscCallOptions
   ): Promise<unknown>
+  replaceFromBytes(
+    args: { drive: string; resourceId: string; contentBase64: string; ifMatch: number },
+    call?: GfscCallOptions
+  ): Promise<unknown>
   createFile(
     args: {
       drive: string
@@ -793,6 +909,10 @@ export interface GfscWriteClient extends GfscReadClient {
       name: string
       content: string
     },
+    call?: GfscCallOptions
+  ): Promise<unknown>
+  createFileFromBytes(
+    args: { drive: string; parentResourceId: string; name: string; contentBase64: string },
     call?: GfscCallOptions
   ): Promise<unknown>
   createFolder(
@@ -867,18 +987,64 @@ function isValidIfMatch(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0
 }
 
+export const GFS_CREATE_FILE_FROM_WORKSPACE_TOOL = 'clerum__gfs_create_file_from_workspace'
+export const GFS_WRITE_FROM_WORKSPACE_TOOL = 'clerum__gfs_write_from_workspace'
+
+/**
+ * What the upload tools need, all derived by the Host and never from tool
+ * arguments. Without it they are not built: a workflow step, which has no
+ * caller root, never gets them even when its recipe names them.
+ */
+export interface GfsWorkspaceUploadOptions {
+  /** The caller root file_read and file_write use. */
+  workspaceRoot: string
+  /** The caller root its generated documents live under. */
+  outputRoot: string
+  /** The ConfigStore secrets text is redacted of before it leaves the Host. */
+  secretEntriesProvider: () => ArtifactSecretEntry[]
+}
+
+export interface GfsWriteToolOptions extends GfsWebLinkOptions {
+  upload?: GfsWorkspaceUploadOptions
+}
+
+function inlineWriteGuidance(uploadTool: string): string {
+  return (
+    ' For more than a few KB of text, write it to the workspace (file_write, in parts with append, one call per response) ' +
+    `and publish it with ${uploadTool}; files that already exist in the workspace (generated documents, shell output) ` +
+    `can be published directly with ${uploadTool}.`
+  )
+}
+
+const UPLOAD_PATH_PARAM = {
+  type: 'string',
+  description:
+    'Workspace-relative path of the file to upload, as file_write takes it. A generated document is `.clerum-outputs/<name>`, with the name its "File generated:" result shows.',
+} as const
+
+const UPLOAD_NOTE =
+  'The content never passes through the model. Text is redacted of configured secrets before it is sent, and a binary file that holds one uncompressed is refused; the result reports the bytes and sha256 of what was sent and `redaction` (applied, scanned or skipped:binary). Admin-managed identity files and platform state cannot be uploaded.'
+
 /**
  * Agent gfs WRITE tool (plan P4-S04). clerum__gfs_write replaces a file and
  * REQUIRES If-Match (the resource version) — agent writes are writer-routed
  * conditional writes (P4-S01); the mutation is audited server-side. Destructive
  * bits (delete) stay default-denied for agents.
  */
-export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinition[] {
-  return [
+export function buildGfsWriteTools(
+  client: GfscWriteClient,
+  { webLinkBase, upload }: GfsWriteToolOptions = {}
+): InternalToolDefinition[] {
+  const linkWrite = webLinksFor('clerum__gfs_write', webLinkBase)
+  const linkCreateFile = webLinksFor('clerum__gfs_create_file', webLinkBase)
+  const linkCreateFolder = webLinksFor('clerum__gfs_create_folder', webLinkBase)
+  const linkRename = webLinksFor('clerum__gfs_rename', webLinkBase)
+  const tools: InternalToolDefinition[] = [
     {
       name: 'clerum__gfs_write',
       description:
-        'Conditionally replace the complete content of an existing gfs file. Requires If-Match (the current version).',
+        'Conditionally replace the complete content of an existing gfs file. Requires If-Match (the current version).' +
+        (upload ? inlineWriteGuidance(GFS_WRITE_FROM_WORKSPACE_TOOL) : ''),
       parameters: {
         type: 'object',
         required: ['drive', 'resourceId', 'content', 'ifMatch'],
@@ -899,9 +1065,11 @@ export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinit
         }
         try {
           return ok(
-            await client.write(
-              args as { drive: string; resourceId: string; content: string; ifMatch: number },
-              callOptions(context)
+            linkWrite(
+              await client.write(
+                args as { drive: string; resourceId: string; content: string; ifMatch: number },
+                callOptions(context)
+              )
             )
           )
         } catch (err) {
@@ -911,7 +1079,9 @@ export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinit
     },
     {
       name: 'clerum__gfs_create_file',
-      description: 'Create one file under an existing gfs folder.',
+      description:
+        'Create one file under an existing gfs folder.' +
+        (upload ? inlineWriteGuidance(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL) : ''),
       parameters: {
         type: 'object',
         required: ['drive', 'parentResourceId', 'name', 'content'],
@@ -933,9 +1103,11 @@ export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinit
       ): Promise<InternalToolResult> => {
         try {
           return ok(
-            await client.createFile(
-              args as { drive: string; parentResourceId: string; name: string; content: string },
-              callOptions(context)
+            linkCreateFile(
+              await client.createFile(
+                args as { drive: string; parentResourceId: string; name: string; content: string },
+                callOptions(context)
+              )
             )
           )
         } catch (err) {
@@ -962,9 +1134,11 @@ export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinit
       ): Promise<InternalToolResult> => {
         try {
           return ok(
-            await client.createFolder(
-              args as { drive: string; parentResourceId: string; name: string },
-              callOptions(context)
+            linkCreateFolder(
+              await client.createFolder(
+                args as { drive: string; parentResourceId: string; name: string },
+                callOptions(context)
+              )
             )
           )
         } catch (err) {
@@ -996,11 +1170,243 @@ export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinit
         }
         try {
           return ok(
-            await client.rename(
-              args as { drive: string; resourceId: string; newName: string; ifMatch: number },
-              callOptions(context)
+            linkRename(
+              await client.rename(
+                args as { drive: string; resourceId: string; newName: string; ifMatch: number },
+                callOptions(context)
+              )
             )
           )
+        } catch (err) {
+          return mutationFail(err)
+        }
+      },
+    },
+  ]
+  if (upload) tools.push(...buildGfsUploadTools(client, upload, webLinkBase))
+  return tools
+}
+
+/**
+ * Upload a caller workspace file to GFS: create a file, or replace one under
+ * If-Match. Both declare the file they read, so the Host's file_read rules
+ * and a `file_read` approval override apply to it as they do to file_read.
+ * Each also inherits a `true` approval override on the inline tool whose
+ * effect it has, so forcing a card on clerum__gfs_write (or
+ * clerum__gfs_create_file) can't be bypassed by writing the file in the
+ * workspace first and publishing it from there.
+ */
+function buildGfsUploadTools(
+  client: GfscWriteClient,
+  { workspaceRoot, outputRoot, secretEntriesProvider }: GfsWorkspaceUploadOptions,
+  webLinkBase: string | null | undefined
+): InternalToolDefinition[] {
+  const linkCreate = webLinksFor(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, webLinkBase)
+  const linkReplace = webLinksFor(GFS_WRITE_FROM_WORKSPACE_TOOL, webLinkBase)
+  const fileReads = (params: Record<string, unknown>) =>
+    typeof params.path === 'string' ? { paths: [params.path] } : undefined
+  // Reads the file, sends it with `send`, and reports what was sent.
+  const upload = async (
+    args: Record<string, unknown>,
+    link: LinkViews,
+    send: (contentBase64: string) => Promise<unknown>
+  ): Promise<InternalToolResult> => {
+    const read = await readWorkspaceFileForUpload(
+      args.path as string,
+      { workspaceRoot, outputRoot },
+      secretEntriesProvider()
+    )
+    if (!read.ok) return invalidArgs(`Upload refused: ${read.error}`)
+    try {
+      const resource = await send(read.bytes.toString('base64'))
+      return ok(
+        link({
+          path: args.path,
+          bytes: read.bytes.length,
+          sha256: read.sha256,
+          redaction: read.redaction,
+          resource,
+        })
+      )
+    } catch (err) {
+      return mutationFail(err)
+    }
+  }
+  return [
+    {
+      name: GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+      description: `Create one file under an existing gfs folder from a file in this caller workspace. ${UPLOAD_NOTE}`,
+      parameters: {
+        type: 'object',
+        required: ['drive', 'path', 'parentResourceId', 'name'],
+        properties: {
+          drive: { type: 'string', description: 'gfs drive name.' },
+          path: UPLOAD_PATH_PARAM,
+          parentResourceId: { type: 'string', description: 'Destination folder resource id.' },
+          name: {
+            type: 'string',
+            description: 'New file name including its file extension, e.g. "report.md".',
+          },
+        },
+      },
+      fileReads,
+      approvalAlso: () => ['file_read', 'clerum__gfs_create_file'],
+      execute: (args, _outputDir, context) =>
+        upload(args, linkCreate, contentBase64 =>
+          client.createFileFromBytes(
+            {
+              drive: args.drive as string,
+              parentResourceId: args.parentResourceId as string,
+              name: args.name as string,
+              contentBase64,
+            },
+            callOptions(context)
+          )
+        ),
+    },
+    {
+      name: GFS_WRITE_FROM_WORKSPACE_TOOL,
+      description: `Conditionally replace the complete content of an existing gfs file with a file from this caller workspace. Requires If-Match (the current version). ${UPLOAD_NOTE}`,
+      parameters: {
+        type: 'object',
+        required: ['drive', 'path', 'resourceId', 'ifMatch'],
+        properties: {
+          drive: { type: 'string', description: 'gfs drive name.' },
+          path: UPLOAD_PATH_PARAM,
+          resourceId: { type: 'string', description: 'Resource id (32-hex rid).' },
+          ifMatch: {
+            type: 'integer',
+            minimum: 0,
+            description: 'The resource version being replaced.',
+          },
+        },
+      },
+      fileReads,
+      approvalAlso: () => ['file_read', 'clerum__gfs_write'],
+      execute: async (args, _outputDir, context): Promise<InternalToolResult> => {
+        if (!isValidIfMatch(args.ifMatch)) {
+          return invalidArgs(
+            `${GFS_WRITE_FROM_WORKSPACE_TOOL} requires a non-negative safe-integer If-Match`
+          )
+        }
+        return upload(args, linkReplace, contentBase64 =>
+          client.replaceFromBytes(
+            {
+              drive: args.drive as string,
+              resourceId: args.resourceId as string,
+              contentBase64,
+              ifMatch: args.ifMatch as number,
+            },
+            callOptions(context)
+          )
+        )
+      },
+    },
+  ]
+}
+
+export const GFS_SAVE_ATTACHMENT_TOOL = 'clerum__gfs_save_attachment'
+
+/**
+ * Saves an attachment of the turn's own message into a gfs folder. The Host
+ * resolves the id against that message only and forwards the admitted base64
+ * unchanged, so the model never carries the bytes and cannot write bytes it
+ * was not given. The file is named by attachmentSaveName, the name its
+ * turn-context line shows; rename afterwards with clerum__gfs_rename.
+ */
+export function buildGfsAttachmentSaveTools(
+  client: GfscWriteClient,
+  attachments: readonly Attachment[],
+  retained?: {
+    attachments: readonly Attachment[]
+    loadBytes: (
+      attachmentId: string
+    ) => Promise<
+      { ok: true; bytes: Buffer; fileReference: { name: string } } | { ok: false; code: string }
+    >
+  },
+  { webLinkBase }: GfsWebLinkOptions = {}
+): InternalToolDefinition[] {
+  const link = webLinksFor(GFS_SAVE_ATTACHMENT_TOOL, webLinkBase)
+  return [
+    {
+      name: GFS_SAVE_ATTACHMENT_TOOL,
+      description:
+        'Save a file or image attached to or retained in the current conversation into an existing gfs folder, byte for byte. ' +
+        'Pass the id of its attached_file, retained_file, attached_image, or retained_image line. The new file is named as that line shows. ' +
+        'If a file with that name already ' +
+        'exists in the folder the save fails with conflict: tell the user and do not rename or replace ' +
+        'their files unless they ask.',
+      parameters: {
+        type: 'object',
+        required: ['drive', 'parentResourceId', 'attachmentId'],
+        properties: {
+          drive: { type: 'string', description: 'gfs drive name.' },
+          parentResourceId: { type: 'string', description: 'Destination folder resource id.' },
+          attachmentId: {
+            type: 'string',
+            description:
+              'The id of an attached_file, retained_file, attached_image, or retained_image line in the turn context.',
+          },
+        },
+      },
+      execute: async (
+        args: Record<string, unknown>,
+        _outputDir: string,
+        context?: InternalToolCallContext
+      ): Promise<InternalToolResult> => {
+        const { drive, parentResourceId, attachmentId } = args
+        if (typeof drive !== 'string' || typeof parentResourceId !== 'string') {
+          return invalidArgs(
+            'clerum__gfs_save_attachment requires string drive and parentResourceId'
+          )
+        }
+        const inlineAttachment = attachments.find(candidate => candidate.id === attachmentId)
+        const retainedAttachment =
+          !inlineAttachment && typeof attachmentId === 'string'
+            ? retained?.attachments.find(candidate => candidate.id === attachmentId)
+            : undefined
+        const attachment = inlineAttachment ?? retainedAttachment
+        if (!attachment) {
+          return invalidArgs(
+            'attachment_not_found: no attachment with this id is part of the current conversation'
+          )
+        }
+        let contentBase64: string
+        let bytes: number
+        let name: string | null = attachmentSaveName(attachment)
+        if (typeof attachment.dataBase64 === 'string') {
+          contentBase64 = attachment.dataBase64
+          bytes = Buffer.byteLength(attachment.dataBase64, 'base64')
+        } else if (retained?.loadBytes) {
+          const loaded = await retained.loadBytes(attachment.id)
+          if (!loaded.ok) {
+            return invalidArgs(
+              `${loaded.code}: retained attachment bytes could not be verified or are unavailable`
+            )
+          }
+          contentBase64 = loaded.bytes.toString('base64')
+          bytes = loaded.bytes.length
+          name = name ?? loaded.fileReference.name
+        } else {
+          return invalidArgs(
+            'bytes_unavailable_after_restart: ask the user to attach the file again in a new message'
+          )
+        }
+        if (name === null) {
+          return invalidArgs(
+            'attachment_name_missing: this attachment has no name to save it under'
+          )
+        }
+        // No local size check: gfsc bounds the write body with a per-deployment
+        // GFS_MAX_WRITE_BODY_BYTES the Host cannot see, and answers 413, which
+        // mutationFail reports as limit_exceeded.
+        try {
+          const resource = await client.createFileFromBytes(
+            { drive, parentResourceId, name, contentBase64 },
+            callOptions(context)
+          )
+          return ok(link({ attachmentId: attachment.id, name, bytes, resource }))
         } catch (err) {
           return mutationFail(err)
         }
@@ -1010,7 +1416,11 @@ export function buildGfsWriteTools(client: GfscWriteClient): InternalToolDefinit
 }
 
 /** Recursive copy is advertised only when both read and write scopes exist. */
-export function buildGfsCopyTools(client: GfscWriteClient): InternalToolDefinition[] {
+export function buildGfsCopyTools(
+  client: GfscWriteClient,
+  { webLinkBase }: GfsWebLinkOptions = {}
+): InternalToolDefinition[] {
+  const link = webLinksFor('clerum__gfs_copy', webLinkBase)
   return [
     {
       name: 'clerum__gfs_copy',
@@ -1037,15 +1447,17 @@ export function buildGfsCopyTools(client: GfscWriteClient): InternalToolDefiniti
         }
         try {
           return ok(
-            await client.copy(
-              args as {
-                drive: string
-                sourceResourceId: string
-                destinationParentId: string
-                newName?: string
-                ifMatch: number
-              },
-              callOptions(context)
+            link(
+              await client.copy(
+                args as {
+                  drive: string
+                  sourceResourceId: string
+                  destinationParentId: string
+                  newName?: string
+                  ifMatch: number
+                },
+                callOptions(context)
+              )
             )
           )
         } catch (err) {

@@ -169,6 +169,10 @@ export default defineConfig({
         '**/codex-image-input.spec.ts',
         '**/subscription-image-input.spec.ts',
         '**/native-tool-discovery.spec.ts',
+        '**/session-tool-approval-scope.test.ts',
+        '**/session-team-ux.test.ts',
+        '**/chromium-focus-boundary.spec.ts',
+        '**/composer-blank-handoff-trusted-input.spec.ts',
       ],
     },
     {

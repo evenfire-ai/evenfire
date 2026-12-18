@@ -127,7 +127,7 @@ describe('bounded upstream error excerpts', () => {
   })
 
   it.each([
-    ['prewarmHost', (c: RpcProxyClient) => c.prewarmHost('t', 'host'), 'Prewarm failed (500): '],
+    ['wakeHost', (c: RpcProxyClient) => c.wakeHost('t', 'host'), 'Wake failed (500): '],
     [
       'approveToolCall',
       (c: RpcProxyClient) => c.approveToolCall('t', 'host', 'task', 'tool'),
@@ -259,8 +259,10 @@ describe('bounded upstream error excerpts at every remaining call site', () => {
     )
 
     expect(error).toBeInstanceOf(SandboxUiSessionError)
+    expect(error).toBeInstanceOf(ApiError)
     expect((error as SandboxUiSessionError).status).toBe(500)
     expect((error as SandboxUiSessionError).body).toBe(HUGE)
+    expect((error as SandboxUiSessionError).bodyText).toBe(HUGE)
   })
 })
 

@@ -15,15 +15,25 @@ type AppVm = ReturnType<typeof useAppController>
 export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValue {
   const chatEndRef = vm.chatEndRef
   const scrollChatToBottom = useStableCallback(vm.scrollChatToBottom)
-  const handleCreateChat = useStableCallback(vm.handleCreateChat)
+  // The controller owns phase-specific, current feedback. UI events observe
+  // rejection; deliberate raw API awaiters still receive the original error.
+  const handleCreateChat = useStableCallback(async () => {
+    await vm.handleCreateChat().catch(() => undefined)
+  })
   const handleRenameChat = useStableCallback(vm.handleRenameChat)
   const handleRenameChatForAgent = useStableCallback(vm.handleRenameChatForAgent)
   const captureChatDeleteFence = useStableCallback(vm.captureChatDeleteFence)
-  const handleDeleteChat = useStableCallback(vm.handleDeleteChat)
+  const handleDeleteChat = useStableCallback(
+    async (...args: Parameters<AppVm['handleDeleteChat']>) => {
+      await vm.handleDeleteChat(...args).catch(() => undefined)
+    }
+  )
+  // Confirmed-delete callers must observe failure to keep their dialog open.
   const handleDeleteChatForAgent = useStableCallback(vm.handleDeleteChatForAgent)
   const handleSelectChat = useStableCallback(vm.handleSelectChat)
   const clearComposerSendError = useStableCallback(vm.clearComposerSendError)
   const handleAddComposerImageAttachments = useStableCallback(vm.handleAddComposerImageAttachments)
+  const captureComposerImageReadOwner = useStableCallback(vm.captureComposerImageReadOwner)
   const handleUpdateComposerImageAttachment = useStableCallback(
     vm.handleUpdateComposerImageAttachment
   )
@@ -40,8 +50,14 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
   const handleRemoveComposerReferenceAttachment = useStableCallback(
     vm.handleRemoveComposerReferenceAttachment
   )
+  const handleClearComposerAttachments = useStableCallback(vm.handleClearComposerAttachments)
   const handleSendAgentMessage = useStableCallback(vm.handleSendAgentMessage)
   const handleRetryFailedAgentSend = useStableCallback(vm.handleRetryFailedAgentSend)
+  const handleRetryActiveChatWake = useStableCallback(async () => {
+    await vm.handleRetryActiveChatWake().catch(error => {
+      console.warn('[host-wake] retry failed', error)
+    })
+  })
   const handleRecoverFailedAgentSend = useStableCallback(vm.handleRecoverFailedAgentSend)
   const handleDiscardFailedAgentSend = useStableCallback(vm.handleDiscardFailedAgentSend)
 
@@ -58,14 +74,17 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleSelectChat,
       clearComposerSendError,
       handleAddComposerImageAttachments,
+      captureComposerImageReadOwner,
       handleUpdateComposerImageAttachment,
       handleRemoveComposerImageAttachment,
       handleAddComposerFiles,
       handleRemoveComposerFileAttachment,
       handleAddComposerReferenceAttachments,
       handleRemoveComposerReferenceAttachment,
+      handleClearComposerAttachments,
       handleSendAgentMessage,
       handleRetryFailedAgentSend,
+      handleRetryActiveChatWake,
       handleRecoverFailedAgentSend,
       handleDiscardFailedAgentSend,
     }),
@@ -81,14 +100,17 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleSelectChat,
       clearComposerSendError,
       handleAddComposerImageAttachments,
+      captureComposerImageReadOwner,
       handleUpdateComposerImageAttachment,
       handleRemoveComposerImageAttachment,
       handleAddComposerFiles,
       handleRemoveComposerFileAttachment,
       handleAddComposerReferenceAttachments,
       handleRemoveComposerReferenceAttachment,
+      handleClearComposerAttachments,
       handleSendAgentMessage,
       handleRetryFailedAgentSend,
+      handleRetryActiveChatWake,
       handleRecoverFailedAgentSend,
       handleDiscardFailedAgentSend,
     ]

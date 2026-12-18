@@ -3,6 +3,14 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+// AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
+// are placeholders, so the real request would go out to the network: no server has published one.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 // The chat store binds to the filesystem (Electron userData). Mock it so
 // passwordLogin can be asserted to bind the env-scoped store without touching
 // real directories.
@@ -304,13 +312,18 @@ describe('AppService invitation configuration lookup', () => {
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
-      await expect(service.initialize()).resolves.toEqual({ authenticated: false, me: null })
+      await expect(service.initialize()).resolves.toEqual({
+        authenticated: false,
+        me: null,
+        sessionGeneration: 0,
+      })
 
       expect(clearSessionToken).not.toHaveBeenCalled()
 
       await expect(service.getSessionState()).resolves.toEqual({
         authenticated: false,
         me: null,
+        sessionGeneration: 0,
       })
       expect(getSessionToken).toHaveBeenCalledTimes(1)
       expect(service.authClient.getMe).toHaveBeenCalledTimes(1)
@@ -356,6 +369,7 @@ describe('AppService invitation configuration lookup', () => {
       await expect(service.getSessionState()).resolves.toEqual({
         authenticated: false,
         me: null,
+        sessionGeneration: 0,
       })
     } finally {
       warn.mockRestore()
@@ -363,31 +377,76 @@ describe('AppService invitation configuration lookup', () => {
     expect(getMe).not.toHaveBeenCalled()
   })
 
-  it('releases the logout guard when clearing the saved token fails', async () => {
+  it('preserves the session when clearing the saved token fails', async () => {
     process.env.EXTERNAL_REST_API_BASE_URL = 'https://api.example.com'
     process.env.RPC_PROXY_BASE_URL = 'https://rpc.example.com'
     vi.resetModules()
 
-    const [{ AppService }, { getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] = await Promise.all([
-      import('../appService.js'),
-      import('../config.js'),
-    ])
+    const [{ AppService }, { config, getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] =
+      await Promise.all([import('../appService.js'), import('../config.js')])
     const service = new AppService() as unknown as {
-      tokenStore: { clearSessionToken: ReturnType<typeof vi.fn> }
+      authClient: {
+        getMe: ReturnType<typeof vi.fn>
+        passwordLogin: ReturnType<typeof vi.fn>
+      }
+      tokenStore: {
+        clearSessionToken: ReturnType<typeof vi.fn>
+        getSessionToken: ReturnType<typeof vi.fn>
+        setSessionToken: ReturnType<typeof vi.fn>
+      }
       rpcTokenManager: { clear: ReturnType<typeof vi.fn> }
-      logoutInProgress: boolean
+      updateDesktopGfsUploadState: ReturnType<typeof vi.fn>
+      passwordLogin: (email: string, password: string) => Promise<unknown>
       logout: () => Promise<void>
+      getSessionState: () => Promise<unknown>
+      getCachedUserId: () => string | null
+      gfsDispatchBlocked: boolean
     }
+    const me = {
+      id: 'user-1',
+      email: 'user@example.com',
+      name: null,
+      picture: null,
+      teamId: 'team-1',
+      teamName: 'Marketing',
+      role: 'member',
+    }
+    const getMe = vi.fn().mockResolvedValue(me)
+    const getSessionToken = vi.fn().mockResolvedValue('test-token')
+    service.authClient = {
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'test-token', me }),
+      getMe,
+    } as never
     service.tokenStore = {
+      getSessionToken,
+      setSessionToken: vi.fn().mockResolvedValue(undefined),
       clearSessionToken: vi.fn().mockRejectedValue(new Error('keychain unavailable')),
     } as never
     service.rpcTokenManager = { clear: vi.fn() } as never
+    service.updateDesktopGfsUploadState = vi.fn().mockResolvedValue(undefined)
+
+    await service.passwordLogin('user@example.com', 'fake-password')
+    expect(service.getCachedUserId()).toBe('user-1')
 
     await expect(service.logout()).rejects.toThrow(/keychain unavailable/)
     expect(service.tokenStore.clearSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
       legacyEnvKeys: [getActiveLegacyRestOnlyEnvKey()],
     })
-    expect(service.logoutInProgress).toBe(false)
+    await expect(service.getSessionState()).resolves.toEqual({
+      authenticated: true,
+      me,
+      sessionGeneration: 3,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: getActiveEnvKey(),
+        restRouteBase: config.externalRestApiBaseUrl.replace(/\/+$/, ''),
+        configuredRpcOrigin: new URL(config.rpcProxyBaseUrl).origin,
+      },
+    })
+    expect(service.getCachedUserId()).toBe('user-1')
+    expect(getSessionToken).not.toHaveBeenCalled()
+    expect(getMe).not.toHaveBeenCalled()
+    expect(service.gfsDispatchBlocked).toBe(false)
   })
 
   it('shares one saved-session restore across concurrent session-state requests', async () => {
@@ -414,9 +473,10 @@ describe('AppService invitation configuration lookup', () => {
       },
     }))
 
-    const [{ AppService }, chatStoreBinding] = await Promise.all([
+    const [{ AppService }, chatStoreBinding, runtime] = await Promise.all([
       import('../appService.js'),
       import('../chatStoreBinding.js'),
+      import('../config.js'),
     ])
     chatStoreBinding.__setChatStoreBaseDirForTests(path.dirname(configPath))
     const me = {
@@ -455,12 +515,70 @@ describe('AppService invitation configuration lookup', () => {
     const second = service.getSessionState()
     resolveMe(me)
 
-    await expect(Promise.all([first, second])).resolves.toEqual([
-      { authenticated: true, me },
-      { authenticated: true, me },
-    ])
+    const expected = {
+      authenticated: true,
+      me,
+      sessionGeneration: 1,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: runtime.getActiveEnvKey(),
+        restRouteBase: runtime.config.externalRestApiBaseUrl.replace(/\/+$/, ''),
+        configuredRpcOrigin: new URL(runtime.config.rpcProxyBaseUrl).origin,
+      },
+    }
+    await expect(Promise.all([first, second])).resolves.toEqual([expected, expected])
     expect(getSessionToken).toHaveBeenCalledTimes(1)
     expect(getMe).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the completed logout generation when an expired restore finds no saved token', async () => {
+    const configPath = await createTempConfigPath('clerum-desktop-restore-after-logout')
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        externalRestApiBaseUrl: 'https://api.example.com',
+        rpcProxyBaseUrl: 'https://rpc.example.com',
+        appName: 'Example',
+      })
+    )
+    process.env.CLERUM_DESKTOP_CONFIG_PATH = configPath
+    process.env.EXTERNAL_REST_API_BASE_URL = 'https://api.example.com'
+    process.env.RPC_PROXY_BASE_URL = 'https://rpc.example.com'
+    vi.resetModules()
+
+    const [{ AppService }, { getActiveEnvKey }] = await Promise.all([
+      import('../appService.js'),
+      import('../config.js'),
+    ])
+    const service = new AppService() as unknown as {
+      getSessionGeneration: () => number
+      getSessionState: () => Promise<unknown>
+      logout: () => Promise<number>
+      savedSessionRestoreAttemptedEnvKey: string
+      savedSessionRestoreAttemptedAtMs: number
+      tokenStore: {
+        clearSessionToken: ReturnType<typeof vi.fn>
+        getSessionToken: ReturnType<typeof vi.fn>
+      }
+    }
+    service.tokenStore = {
+      clearSessionToken: vi.fn().mockResolvedValue(undefined),
+      getSessionToken: vi.fn().mockResolvedValue(null),
+    } as never
+
+    const logoutGeneration = await service.logout()
+    service.savedSessionRestoreAttemptedEnvKey = getActiveEnvKey()
+    service.savedSessionRestoreAttemptedAtMs = 0
+
+    await expect(service.getSessionState()).resolves.toEqual({
+      authenticated: false,
+      me: null,
+      sessionGeneration: logoutGeneration,
+    })
+    expect(service.getSessionGeneration()).toBe(logoutGeneration)
+    expect(service.tokenStore.getSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
+      legacyEnvKeys: expect.any(Array),
+    })
   })
 
   it('clears a saved token when startup session restore is rejected by the API', async () => {
@@ -496,7 +614,20 @@ describe('AppService invitation configuration lookup', () => {
     }
 
     service.authClient = {
-      getMe: vi.fn().mockRejectedValue(new ApiError('401 Unauthorized', 401, '')),
+      getMe: vi.fn().mockRejectedValue(
+        new ApiError(
+          '401 Unauthorized: invalid_session',
+          401,
+          JSON.stringify({
+            error: {
+              code: 'invalid_session',
+              message: 'The session is not valid.',
+              correlationId: 'synthetic-correlation',
+              retryable: false,
+            },
+          })
+        )
+      ),
     } as never
     service.tokenStore = {
       getSessionToken: vi.fn().mockResolvedValue('stored-token'),
@@ -506,7 +637,11 @@ describe('AppService invitation configuration lookup', () => {
       clear: vi.fn(),
     } as never
 
-    await expect(service.initialize()).resolves.toEqual({ authenticated: false, me: null })
+    await expect(service.initialize()).resolves.toEqual({
+      authenticated: false,
+      me: null,
+      sessionGeneration: 0,
+    })
 
     expect(clearSessionToken).toHaveBeenCalledWith(
       resolveEnvKey('https://api.example.com', 'https://rpc.example.com'),
@@ -516,8 +651,11 @@ describe('AppService invitation configuration lookup', () => {
     )
   })
 
-  it('clears a saved token when startup session restore is forbidden', async () => {
-    const configPath = await createTempConfigPath('clerum-desktop-restore-forbidden')
+  async function restoreWithMeAnswer(
+    configPrefix: string,
+    answer: (apiError: { new (message: string, status: number, bodyText: string): Error }) => Error
+  ) {
+    const configPath = await createTempConfigPath(configPrefix)
     await fs.writeFile(
       configPath,
       JSON.stringify({
@@ -537,6 +675,7 @@ describe('AppService invitation configuration lookup', () => {
       import('../httpClient.js'),
     ])
     const clearSessionToken = vi.fn().mockResolvedValue(undefined)
+    const getMe = vi.fn().mockRejectedValue(answer(ApiError))
     const service = new AppService() as unknown as {
       authClient: { getMe: ReturnType<typeof vi.fn> }
       tokenStore: {
@@ -547,9 +686,7 @@ describe('AppService invitation configuration lookup', () => {
       initialize: () => Promise<unknown>
     }
 
-    service.authClient = {
-      getMe: vi.fn().mockRejectedValue(new ApiError('403 Forbidden', 403, '')),
-    } as never
+    service.authClient = { getMe } as never
     service.tokenStore = {
       getSessionToken: vi.fn().mockResolvedValue('stored-token'),
       clearSessionToken,
@@ -558,9 +695,42 @@ describe('AppService invitation configuration lookup', () => {
       clear: vi.fn(),
     } as never
 
-    await expect(service.initialize()).resolves.toEqual({ authenticated: false, me: null })
+    await expect(service.initialize()).resolves.toEqual({
+      authenticated: false,
+      me: null,
+      sessionGeneration: 0,
+    })
+    // The restore asked /me with the saved token.
+    expect(getMe).toHaveBeenCalledTimes(1)
+    expect(getMe).toHaveBeenCalledWith('stored-token')
+    return { clearSessionToken }
+  }
 
-    expect(clearSessionToken).toHaveBeenCalled()
+  it.each([
+    ['a bare 401 (an earlier edge)', 401, '{"error":"Unauthorized"}'],
+    ['a 403', 403, ''],
+    ['a 410', 410, ''],
+  ])(
+    'clears a saved token when /me ends startup session restore with %s',
+    async (_name, status, bodyText) => {
+      const { clearSessionToken } = await restoreWithMeAnswer(
+        'clerum-desktop-restore-ended',
+        ApiError => new ApiError(`${status} ended`, status, bodyText)
+      )
+
+      expect(clearSessionToken).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('keeps a saved token when /me gives startup session restore no verdict', async () => {
+    // A 503 is an outage, not a verdict on the session: this start signs out but
+    // keeps the saved token for the next one.
+    const { clearSessionToken } = await restoreWithMeAnswer(
+      'clerum-desktop-restore-unavailable',
+      ApiError => new ApiError('503 Service Unavailable', 503, '')
+    )
+
+    expect(clearSessionToken).not.toHaveBeenCalled()
   })
 
   it('persists a manually saved runtime environment', async () => {

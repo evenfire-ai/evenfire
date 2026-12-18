@@ -12,6 +12,7 @@
  * InLoopContextManager is a simpler version with a single threshold.
  */
 import { Counter, Histogram } from 'prom-client'
+import { TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import type { Workspace } from '../../workspace/service'
 import {
@@ -29,7 +30,7 @@ import { bpeTokenEstimate } from '../tokenizer/bpeEstimate'
 import { heuristicCount, heuristicCountTools } from '../tokenizer/heuristic'
 import { tokenizerDryrunDelta, tokenizerDryrunTierMismatchTotal } from '../tokenizer/metrics'
 import type { TokenCounter } from '../tokenizer/tokenCounter'
-import { ChatMessage, CompactionState, Conversation, ToolDefinition } from '../types'
+import { ChatMessage, CompactionState, Conversation, FinishReason, ToolDefinition } from '../types'
 import { type PrePruneOptions, clerumPrePruneSavingsTokensTotal, prePrune } from './prePrune'
 import { buildStructuredSummaryPrompt } from './structuredSummaryTemplate'
 
@@ -721,6 +722,7 @@ export class PressureContextManager implements ContextManager {
     ]
 
     let rawSummary: string
+    let finishReason: FinishReason
     try {
       const response = await this.llmPort.complete({
         messages: summarizationMessages,
@@ -728,6 +730,7 @@ export class PressureContextManager implements ContextManager {
         temperature: 0.3,
       })
       rawSummary = response.content
+      finishReason = response.finish_reason
       logger.info(
         {
           component: 'ContextManager',
@@ -737,9 +740,42 @@ export class PressureContextManager implements ContextManager {
         'Summarize: condensed turns'
       )
     } catch (err) {
+      if (err instanceof TaskBrakeTripError) {
+        // The task is over its per-task cap: the summary call was never sent.
+        // The loop's next model call is refused the same way and ends the loop.
+        logger.info(
+          {
+            component: 'ContextManager',
+            taskId: this.taskId,
+            unit: err.trip.unit,
+            spent: err.trip.spent,
+            limit: err.trip.limit,
+          },
+          'Summarize: task budget reached, falling back to MoveToWorkspace'
+        )
+        return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
+      }
       logger.error(
         { component: 'ContextManager', err },
         'Summarize: LLM call failed, falling back to MoveToWorkspace'
+      )
+      return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
+    }
+
+    // Reasoning models can spend the whole output budget thinking and return
+    // an empty or cut-off body with a successful status. Persisting it would
+    // replace the archived turns with nothing (or half a summary), so archive
+    // them verbatim instead — and before the structured block, so an unusable
+    // body never becomes the base of the next delta summary.
+    if (rawSummary.trim() === '' || finishReason === FinishReason.Length) {
+      logger.warn(
+        {
+          component: 'ContextManager',
+          finishReason,
+          summaryChars: rawSummary.length,
+          archivedTurns: archivedTurns.length,
+        },
+        'Summarize: summary empty or truncated, falling back to MoveToWorkspace'
       )
       return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
     }
