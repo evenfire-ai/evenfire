@@ -16,12 +16,14 @@ function formatAccount(account: WorkflowApprovalMediumAccount): string {
 export function UserApprovalMediumsTable({
   items,
   loading,
+  loadFailed,
   busy,
   onPrefer,
   onRevoke,
 }: {
   items: WorkflowApprovalMediumAccount[]
   loading: boolean
+  loadFailed: boolean
   busy: boolean
   onPrefer: (accountId: string) => void
   onRevoke: (accountId: string) => void
@@ -40,6 +42,12 @@ export function UserApprovalMediumsTable({
         <tbody>
           {loading ? (
             <TableStateRow colSpan={4} kind="loading" message="Loading verified approval DMs…" />
+          ) : loadFailed && items.length === 0 ? (
+            <TableStateRow
+              colSpan={4}
+              kind="error"
+              message="Could not load verified approval DMs."
+            />
           ) : items.length === 0 ? (
             <TableStateRow colSpan={4} message="No verified approval DMs yet." />
           ) : (

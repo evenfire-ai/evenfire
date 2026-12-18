@@ -9,6 +9,7 @@ import { type VerifiedMediumAccount } from './workflowApprovalMediumIdentityServ
 export { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
 
 export const TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID = '__telegram_provider_event_pending__'
+export const CHALLENGE_CODE_UNAVAILABLE = 'challenge_code_unavailable'
 const TELEGRAM_PROVIDER_EVENT_CODE_ATTEMPTS = 5
 
 export type CommunicationChannelResource = {
@@ -345,7 +346,7 @@ export async function createTelegramProviderEventChallenge(params: {
     const row = result.rows[0] as { id: string; expiresAt: string } | undefined
     if (row) return { challengeId: row.id, expiresAt: row.expiresAt, code, target }
   }
-  throw new Error('challenge_code_unavailable')
+  throw new Error(CHALLENGE_CODE_UNAVAILABLE)
 }
 
 export async function findMatchingTelegramProviderEventChallenge(

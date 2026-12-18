@@ -36,6 +36,7 @@ export function UserApprovalMediumsPanel({
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [loadFailed, setLoadFailed] = useState(false)
 
   /**
    * Reads the list; resolves false after it has shown its own load error. Callers that applied
@@ -44,12 +45,15 @@ export function UserApprovalMediumsPanel({
   const load = useCallback(async (): Promise<boolean> => {
     setLoading(true)
     setError('')
+    setLoadFailed(false)
     try {
       const media = await getAdminUserWorkflowApprovalMediums(userId)
       setItems(media.items)
       setIdentities(media.identities)
+      setLoadFailed(false)
       return true
     } catch (e) {
+      setLoadFailed(true)
       setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
       return false
     } finally {
@@ -165,6 +169,7 @@ export function UserApprovalMediumsPanel({
       <UserApprovalMediumsTable
         items={items}
         loading={loading}
+        loadFailed={loadFailed}
         busy={busy}
         onPrefer={accountId => void prefer(accountId)}
         onRevoke={accountId => void revoke(accountId)}
@@ -188,6 +193,12 @@ export function UserApprovalMediumsPanel({
                   colSpan={4}
                   kind="loading"
                   message="Loading identities without a conversation…"
+                />
+              ) : loadFailed && identities.length === 0 ? (
+                <TableStateRow
+                  colSpan={4}
+                  kind="error"
+                  message="Could not load identities without a conversation."
                 />
               ) : identities.length === 0 ? (
                 <TableStateRow colSpan={4} message="No identities without a conversation." />

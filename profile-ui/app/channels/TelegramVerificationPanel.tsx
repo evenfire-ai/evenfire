@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   DataTable,
   DialogShell,
@@ -79,6 +79,8 @@ export function TelegramVerificationPanel({
   const [nowMs, setNowMs] = useState(Date.now())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [errorFromCloseRefresh, setErrorFromCloseRefresh] = useState(false)
+  const previousAccountsRef = useRef(accounts)
   const [editingAccount, setEditingAccount] = useState<WorkflowApprovalMediumAccount | null>(null)
   const [displayNameBusy, setDisplayNameBusy] = useState(false)
   const [displayNameError, setDisplayNameError] = useState('')
@@ -187,8 +189,17 @@ export function TelegramVerificationPanel({
     return () => window.clearInterval(interval)
   }, [pending])
 
+  useEffect(() => {
+    if (previousAccountsRef.current === accounts) return
+    previousAccountsRef.current = accounts
+    if (modalOpen || !errorFromCloseRefresh) return
+    setError('')
+    setErrorFromCloseRefresh(false)
+  }, [accounts, errorFromCloseRefresh, modalOpen])
+
   function openConnectionModal(preselectTargetId?: string, autoStart = false) {
     setError('')
+    setErrorFromCloseRefresh(false)
     setPending(null)
     setBypassTargetSelection(autoStart)
     const nextTargetId = preselectTargetId || (targets.length === 1 ? targets[0]!.id : '')
@@ -204,6 +215,7 @@ export function TelegramVerificationPanel({
     void onAccountsRefresh().catch((err: unknown) => {
       // A silent error is an expired session that the API client has already handled.
       if (isSilentApiError(err)) return
+      setErrorFromCloseRefresh(true)
       setError(err instanceof Error ? err.message : `Failed to refresh ${providerLabel} channels`)
     })
   }
@@ -255,6 +267,7 @@ export function TelegramVerificationPanel({
     if (!targetId) return
     setBusy(true)
     setError('')
+    setErrorFromCloseRefresh(false)
     try {
       if (medium === 'slack' || medium === 'teams') {
         const session = await createWorkflowApprovalMediumLinkSession({
@@ -273,6 +286,7 @@ export function TelegramVerificationPanel({
       }
     } catch (err) {
       setBypassTargetSelection(false)
+      setErrorFromCloseRefresh(false)
       setError(err instanceof Error ? err.message : `Failed to start ${providerLabel} connection`)
     } finally {
       setBusy(false)

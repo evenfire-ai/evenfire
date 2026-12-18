@@ -80,7 +80,10 @@ describe('routes/admin agent grants', () => {
     gatewayStub.listResource.mockImplementation(async plural =>
       plural === 'hosts' ? [{ metadata: { name: 'agent-live' } }] : []
     )
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-live', 'agent-old'] })
+    svc.getUserAgents.mockResolvedValue({
+      userId: USER_1,
+      agentNames: ['agent-live', 'agent-old'],
+    })
     svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-live', 'agent-old'] })
     const app = createApp()
 
@@ -88,11 +91,12 @@ describe('routes/admin agent grants', () => {
       .get(`/admin/users/${USER_1}/agents`)
       .expect(200)
       .expect({
-        userId: 'u1',
+        userId: USER_1,
         agentNames: ['agent-live'],
         deletedAgentNames: ['agent-old'],
         deletedHistoryLimit: MAX_DELETED_ACCESS_HISTORY,
       })
+    expect(svc.getUserAgents).toHaveBeenCalledWith(USER_1)
     await request(app)
       .get('/admin/teams/t1/agents')
       .expect(200)
