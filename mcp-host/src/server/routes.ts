@@ -1714,6 +1714,9 @@ export async function handleWorkflowApprovalMediumEnrollmentRoute(
       providerWorkspaceId: nullableString(body.providerWorkspaceId),
       providerChannelId,
       providerChannelType: nullableString(body.providerChannelType),
+      providerChannelTitle: nullableString(body.providerChannelTitle),
+      providerTeamId: nullableString(body.providerTeamId),
+      providerTeamsChannelId: nullableString(body.providerTeamsChannelId),
       serviceUrl: nullableString(body.serviceUrl),
       communicationChannelRef,
     })

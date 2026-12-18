@@ -492,6 +492,9 @@ export interface WorkflowApprovalMediumEnrollment {
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
+  providerChannelTitle: string | null
+  providerTeamId: string | null
+  providerTeamsChannelId: string | null
   serviceUrl?: string | null
   communicationChannelRef?: string | null
 }
