@@ -62,7 +62,7 @@ import { resolveContextWindow } from '../llm/registryCore'
 import { logger } from '../logger'
 import { McpManager } from '../mcp'
 import type { PendingTaskEntry } from '../messageHandler'
-import { ensureReporter } from '../progress/sseProgressReporter'
+import { ensureReporter, progressReporterRegistry } from '../progress/sseProgressReporter'
 import { MessageQueue, Task } from '../queue'
 import type { TaskError } from '../queue/types'
 import type { ResultStore } from '../resultStore'
@@ -86,7 +86,7 @@ import { resolveCallerRootBinding } from '../workspace/callerRootBinding'
 import type { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 import { APPROVAL_NOTIFICATION_PARAMETER_LIMIT } from './approvalNotificationLimit'
 import { CronScheduler } from './cronScheduler'
-import { HelperApprovalBroker } from './helperApprovalBroker'
+import { HelperApprovalBroker, type SuspendedCardPayload } from './helperApprovalBroker'
 import { TaskExecutor, resolveTaskSessionKey } from './taskExecutor'
 import {
   AgentConfig,
@@ -203,6 +203,27 @@ interface ApprovalMapEntry {
 }
 
 /**
+ * The payload of a governed `approval` trace: the status, the tool, and its
+ * replay classification when the approval carries one.
+ */
+function approvalTracePayload(
+  status: 'requested' | 'approved' | 'denied',
+  approval: Pick<PendingApproval, 'tool_name' | 'tool_kind' | 'tool_source_ref'>
+): {
+  status: string
+  tool_name: string
+  tool_kind?: 'internal_tool' | 'mcp_server_tool' | 'workflow'
+  tool_source_ref?: string
+} {
+  return {
+    status,
+    tool_name: approval.tool_name,
+    ...(approval.tool_kind ? { tool_kind: approval.tool_kind } : {}),
+    ...(approval.tool_source_ref ? { tool_source_ref: approval.tool_source_ref } : {}),
+  }
+}
+
+/**
  * A deny whose call was cancelled but whose record could not be saved: a
  * terminal outcome, not a retryable failure. Clients key on `code` to stop
  * offering a retry.
@@ -283,6 +304,29 @@ export class AgentStateMachine extends EventEmitter {
       if (entry?.kind !== 'helper') return
       if (entry.timerId) clearTimeout(entry.timerId)
       this.approvalMap.delete(requestId)
+    },
+    progressReporter: parentTaskId => progressReporterRegistry.get(parentTaskId),
+    emitCoreEvent: event => this.coreEvents.emit(event),
+    traceApproval: (parentTaskId, approval, status) => {
+      const parent = this.activeExecutors.get(parentTaskId)
+      if (!parent) return
+      this.enqueueTaskTrace(
+        parent.sourceTask,
+        'approval',
+        `task:${parentTaskId}:approval:${approval.request_id}:${status}`,
+        approvalTracePayload(status, approval),
+        approval.request_id
+      )
+    },
+    captureApprovalPrompt: (parentTaskId, approval) => {
+      const parent = this.activeExecutors.get(parentTaskId)
+      if (parent) this.captureApprovalPrompt(parent.sourceTask, approval)
+    },
+    emitDecision: (type, data) => this.emitEvent(type, data),
+    moveSessionToSuspended: parentTaskId => {
+      const sessionKey = this.activeExecutors.get(parentTaskId)?.sessionKey
+      if (!sessionKey || !this.sessionProcessor?.moveRunningToSuspended) return false
+      return this.sessionProcessor.moveRunningToSuspended(sessionKey, parentTaskId)
     },
   })
   // T1.1 — sessionKeys with an in-flight operator-triggered compaction.
@@ -1181,8 +1225,22 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * The open helper card of the turn running on this session, as the parent's
+   * progress stream last carried it, or undefined when none is open.
+   */
+  openHelperCardForSession(sessionKey: string): SuspendedCardPayload | undefined {
+    for (const [taskId, executor] of this.activeExecutors) {
+      if (executor.sessionKey !== sessionKey) continue
+      const card = this.helperApprovalBroker.openCard(taskId)
+      if (card) return card
+    }
+    return undefined
+  }
+
+  /**
    * Phase 6: Get pending approvals for the /status endpoint.
-   * Collects from all active executors in waiting_approval state.
+   * Collects from all active executors in waiting_approval state, and every
+   * visible helper card, whose parent keeps processing while the card is open.
    */
   getPendingApprovals(): PendingApprovalInfo[] {
     const approvals: PendingApprovalInfo[] = []
@@ -1203,6 +1261,22 @@ export class AgentStateMachine extends EventEmitter {
           ...pendingApprovalWireFields(approval),
         })
       }
+    }
+    for (const { parentTaskId, approval } of this.helperApprovalBroker.visibleCards()) {
+      const entry = this.approvalMap.get(approval.request_id)
+      if (entry?.kind !== 'helper') continue
+      const msg = this.activeExecutors.get(parentTaskId)?.sourceTask.sourceMessage
+      approvals.push({
+        requestId: approval.request_id,
+        userId: msg?.sender || 'anonymous',
+        toolName: approval.tool_name,
+        parameters: approval.parameters,
+        description: approval.description,
+        since: entry.registeredAt.toISOString(),
+        ...(approval.reason ? { reason: approval.reason } : {}),
+        // A helper card stores no grant and shows no shell grant buttons.
+        alwaysApproveAllowed: false,
+      })
     }
     return approvals
   }
@@ -1233,29 +1307,10 @@ export class AgentStateMachine extends EventEmitter {
       task,
       'approval',
       `task:${taskId}:approval:${requestId}:requested`,
-      {
-        status: 'requested',
-        tool_name: approval.tool_name,
-        ...(approval.tool_kind ? { tool_kind: approval.tool_kind } : {}),
-        ...(approval.tool_source_ref ? { tool_source_ref: approval.tool_source_ref } : {}),
-      },
+      approvalTracePayload('requested', approval),
       requestId
     )
-    const trace = task.traceContext
-    const hostRef = this.usageStaticContext?.host_ref
-    if (trace?.sessionId && hostRef) {
-      void this.approvalPromptHistoryClient?.capture(
-        {
-          approvalRequestId: requestId,
-          runId: trace.runId,
-          hostRef,
-          sessionId: trace.sessionId,
-          origin: trace.origin,
-          prompt: approval.description,
-        },
-        this.secretEntriesProvider?.().map(entry => entry.value) ?? []
-      )
-    }
+    this.captureApprovalPrompt(task, approval)
 
     // Build notification and emit event
     const msg = task.sourceMessage
@@ -1278,6 +1333,28 @@ export class AgentStateMachine extends EventEmitter {
       // from the same projection as the SSE `suspended` event.
       ...pendingApprovalWireFields(approval),
     })
+  }
+
+  /**
+   * Captures an approval card's prompt into prompt history under its request
+   * id, for a task whose run has a session and a Host ref. `capture` resolves
+   * with its outcome and never rejects.
+   */
+  private captureApprovalPrompt(task: Task, approval: PendingApproval): void {
+    const trace = task.traceContext
+    const hostRef = this.usageStaticContext?.host_ref
+    if (!trace?.sessionId || !hostRef) return
+    void this.approvalPromptHistoryClient?.capture(
+      {
+        approvalRequestId: approval.request_id,
+        runId: trace.runId,
+        hostRef,
+        sessionId: trace.sessionId,
+        origin: trace.origin,
+        prompt: approval.description,
+      },
+      this.secretEntriesProvider?.().map(entry => entry.value) ?? []
+    )
   }
 
   /**

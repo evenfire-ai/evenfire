@@ -3,6 +3,7 @@ import type { ShellCardDescriptor } from '../core/approval/shellCard'
 import type { Safety } from '../core/interfaces.js'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle.js'
 import type { TransitionEvent } from '../lifecycle/types.js'
+import { logger } from '../logger'
 import { projectApprovalInputPreview } from './approvalInputPreview'
 import type {
   LlmInProgressEvent,
@@ -67,10 +68,10 @@ export class SseProgressReporter implements ProgressReporter {
         // Invariant I11: TaskLifecycle subscribers MUST be exception-safe.
         // A throw here would halt Node's EventEmitter.emit() and stall
         // other subscribers (e.g., AgentStateMachine's executor.abort() dispatcher).
-        console.error('[SseProgressReporter] lifecycle handler raised', {
-          taskId: this.taskId,
-          err,
-        })
+        logger.error(
+          { component: 'SseProgressReporter', taskId: this.taskId, err },
+          'Lifecycle handler raised'
+        )
       }
     }
     lifecycle.on('transition', handler)
@@ -162,6 +163,9 @@ export class SseProgressReporter implements ProgressReporter {
   // U5: `options` is ADDITIVE — absent → the legacy 'approval_required' gate,
   // byte-identical to before. reason==='connect_required' carries the oauth
   // mcpServerName so the desktop can open the connect flow.
+  // Returns the event data it published (the redacted payload, `inputPreview`
+  // included), or undefined when the task has completed and nothing was
+  // published. Callers that keep it must not change it.
   emitSuspended(
     displayName: string,
     requestId: string,
@@ -173,8 +177,8 @@ export class SseProgressReporter implements ProgressReporter {
       toolName?: string
       parameters?: Record<string, unknown>
     }
-  ): void {
-    if (this.completed) return
+  ): SuspendedEvent | undefined {
+    if (this.completed) return undefined
     const reason = options?.reason ?? 'approval_required'
     const data: SuspendedEvent = { taskId: this.taskId, requestId, displayName, reason }
     if (reason === 'connect_required') {
@@ -197,6 +201,7 @@ export class SseProgressReporter implements ProgressReporter {
     // server-derived name from getDisplayName — never the raw tool_name/args.
     this.lastSuspended = event
     this.publish(event)
+    return data
   }
 
   // Boundary redaction helpers: idempotent re-pass over upstream sanitize in toolUseLoop.

@@ -16,18 +16,33 @@
  *   The state machine's approve and deny handlers decide it through the
  *   ordinary binding checks, and its timer expires it.
  *
+ * A visible card reaches the person as the parent's own card would: a
+ * `suspended` event on the parent's progress stream, the `approval.requested`
+ * activity, the governed requested trace and the prompt-history capture. Then
+ * the parent's session leaves the running set. The `suspended` payload differs
+ * from the parent's card only in its display name, `alwaysApproveAllowed:
+ * false` and the absence of `shellCard`; the broker keeps the payload it last
+ * emitted so the session views can show the card on reload. When the number of
+ * cards waiting behind it changes, the card is emitted again with the new
+ * count, until its settle starts.
+ *
  * Every outcome settles through one function, in this order: the entry is
  * removed and the timer cleared, `onSettled` runs (its synchronous part applies
- * the deny and expiry effects), the request's promise resolves, and the queue
- * advances. The next card's re-check therefore sees what `onSettled` recorded.
+ * the deny and expiry effects), the request's promise resolves, a person's
+ * decision is traced and announced, the parent's stream leaves the card, and
+ * the queue advances. The next card's re-check therefore sees what
+ * `onSettled` recorded.
  *
  * A withdrawal (a cancel, `stop()`, a parent abort, the spawn deadline, or a
  * turn with no Desktop binding) settles a card with no next card for the turn,
- * and writes no trace and emits no event.
+ * and writes no trace and emits no decision event.
  */
 import { ToolError, ToolErrorCode } from '../core/errors'
-import type { PendingApproval } from '../core/types'
+import type { AgentEvent, PendingApproval } from '../core/types'
 import { logger } from '../logger'
+import { getDisplayName } from '../progress/intentExtraction'
+import type { SseProgressReporter } from '../progress/sseProgressReporter'
+import type { SuspendedEvent } from '../progress/types'
 import { errorLogFields } from '../subAgents/helperOutcome'
 import { HELPER_CARD_EXPIRY_MS } from '../subAgents/limits'
 
@@ -67,6 +82,18 @@ export interface HelperCardBinding {
   channelId?: string
 }
 
+/**
+ * The card as the parent's progress stream last carried it: what the session
+ * views show on reload. It never carries `shellCard`.
+ */
+export type SuspendedCardPayload = Pick<
+  SuspendedEvent,
+  'requestId' | 'displayName' | 'reason' | 'alwaysApproveAllowed' | 'inputPreview'
+>
+
+/** The part of the parent's progress reporter the broker uses. */
+export type HelperCardReporter = Pick<SseProgressReporter, 'emitSuspended' | 'reportLlmInProgress'>
+
 /** What the broker needs from the state machine that owns the approval map. */
 export interface HelperApprovalHost {
   /** The parent turn's binding, or undefined when the parent task is not active. */
@@ -81,6 +108,29 @@ export interface HelperApprovalHost {
   }): void
   /** Clears the card's expiry timer and removes its approval-map entry. */
   closeEntry(requestId: string): void
+  /** The parent task's progress reporter, or undefined when it has none. */
+  progressReporter(parentTaskId: string): HelperCardReporter | undefined
+  /** Publishes on the Host core events only, never on the agent emitter. */
+  emitCoreEvent(event: AgentEvent): void
+  /** Writes a governed approval trace on the parent task's run. */
+  traceApproval(
+    parentTaskId: string,
+    approval: PendingApproval,
+    status: 'requested' | 'approved' | 'denied'
+  ): void
+  /** Captures the approval prompt into prompt history under its request id. */
+  captureApprovalPrompt(parentTaskId: string, approval: PendingApproval): void
+  /** Announces a person's decision on the agent events, for the activity log. */
+  emitDecision(
+    type: 'tool:approval_granted' | 'tool:approval_denied',
+    data: { taskId: string; requestId: string }
+  ): void
+  /**
+   * Moves the parent's session from the running set to the suspended set.
+   * False when it was not running for this task: a turn resumed after an
+   * approval is already suspended.
+   */
+  moveSessionToSuspended(parentTaskId: string): boolean
 }
 
 export type HelperDecisionResult =
@@ -102,6 +152,23 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
+/** `Helper <label>: <tool display name>`, plus ` (N more waiting)` while cards wait behind it. */
+export function helperCardDisplayName(label: string, toolName: string, waiting: number): string {
+  const name = `Helper ${label}: ${getDisplayName(toolName)}`
+  return waiting > 0 ? `${name} (${waiting} more waiting)` : name
+}
+
+/** The stored copy of a published card: exactly these fields, never `shellCard`. */
+function cardPayload(event: SuspendedEvent): SuspendedCardPayload {
+  return {
+    requestId: event.requestId,
+    displayName: event.displayName,
+    reason: event.reason,
+    ...(event.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
+    ...(event.inputPreview ? { inputPreview: { ...event.inputPreview } } : {}),
+  }
+}
+
 interface Turn {
   readonly parentTaskId: string
   /** The card at the front: being re-checked, or visible. */
@@ -120,6 +187,8 @@ interface Card {
   /** Undefined for a card settled before it joined a queue. */
   turn: Turn | undefined
   state: 'new' | 'queued' | 'front' | 'visible' | 'settled'
+  /** The `suspended` payload last published for this card while it was visible. */
+  payload: SuspendedCardPayload | undefined
   resolve(outcome: HelperCardOutcome): void
   onAbort(): void
 }
@@ -152,6 +221,7 @@ export class HelperApprovalBroker {
       binding,
       turn: undefined,
       state: 'new',
+      payload: undefined,
       resolve,
       onAbort: () => {
         this.settleLogged(card, { kind: 'withdrawn', cause: withdrawalCause(req.signal.reason) })
@@ -200,7 +270,10 @@ export class HelperApprovalBroker {
     turn.waiting.push(card)
     // Outside `advance`, an empty front means an empty queue.
     if (turn.front === undefined && !turn.advancing) this.advance(turn)
-    else this.notify(card, 'onQueued')
+    else {
+      this.notify(card, 'onQueued')
+      this.reemit(turn)
+    }
     return outcome
   }
 
@@ -259,6 +332,29 @@ export class HelperApprovalBroker {
   /** How many cards wait behind the turn's visible or re-checked card. */
   waitingCount(parentTaskId: string): number {
     return this.turns.get(parentTaskId)?.waiting.length ?? 0
+  }
+
+  /**
+   * The turn's visible card as its `suspended` event last carried it, or
+   * undefined when no card is visible. A card whose settle has started is
+   * not visible.
+   */
+  openCard(parentTaskId: string): SuspendedCardPayload | undefined {
+    const front = this.turns.get(parentTaskId)?.front
+    if (front?.state !== 'visible' || !front.payload) return undefined
+    const { inputPreview, ...rest } = front.payload
+    return inputPreview ? { ...rest, inputPreview: { ...inputPreview } } : rest
+  }
+
+  /** Every visible card, with its parent task. */
+  visibleCards(): Array<{ parentTaskId: string; approval: PendingApproval }> {
+    const visible: Array<{ parentTaskId: string; approval: PendingApproval }> = []
+    for (const [parentTaskId, turn] of this.turns) {
+      if (turn.front?.state === 'visible') {
+        visible.push({ parentTaskId, approval: turn.front.req.approval })
+      }
+    }
+    return visible
   }
 
   /** The parent tasks that hold an open or queued card. */
@@ -331,17 +427,120 @@ export class HelperApprovalBroker {
     this.show(card)
   }
 
+  /**
+   * The card becomes visible: its entry and timer, then the same signals an
+   * ordinary card sends, then `onVisible`. The session move comes last, because
+   * it can start another chat's run before it returns.
+   */
   private show(card: Card): void {
     const now = Date.now()
+    const { parentTaskId, approval } = card.req
     card.state = 'visible'
     this.host.openEntry({
-      parentTaskId: card.req.parentTaskId,
+      parentTaskId,
       requestId: card.requestId,
       binding: card.binding,
       now,
       expiresAt: now + HELPER_CARD_EXPIRY_MS,
     })
+    this.emitCard(card)
+    this.attempt(card, 'approval_requested', () =>
+      this.host.emitCoreEvent({
+        type: 'tool:approval_needed',
+        data: { taskId: parentTaskId, requestId: card.requestId, toolName: approval.tool_name },
+        timestamp: new Date(),
+      })
+    )
+    this.attempt(card, 'requested_trace', () =>
+      this.host.traceApproval(parentTaskId, approval, 'requested')
+    )
+    this.attempt(card, 'prompt_history', () =>
+      this.host.captureApprovalPrompt(parentTaskId, approval)
+    )
     this.notify(card, 'onVisible')
+    if (card.state !== 'visible') return
+    this.attempt(card, 'session_move', () => this.host.moveSessionToSuspended(parentTaskId))
+  }
+
+  /**
+   * Publishes the card on the parent's progress stream with the current
+   * waiting count, and keeps what the reporter published. The reporter builds
+   * the redacted `inputPreview`; the card carries no `shellCard`, so the
+   * Desktop shows no shell grant buttons for it.
+   */
+  private emitCard(card: Card): void {
+    const { parentTaskId, approval, label } = card.req
+    this.attempt(card, 'suspended', () => {
+      const reporter = this.host.progressReporter(parentTaskId)
+      if (!reporter) {
+        logger.warn(
+          {
+            event: 'helper_card_reporter_missing',
+            task_id: parentTaskId,
+            helper_key: card.req.helperKey,
+            request_id: card.requestId,
+          },
+          'Helper card has no progress stream to show it on'
+        )
+        return
+      }
+      const published = reporter.emitSuspended(
+        helperCardDisplayName(label, approval.tool_name, card.turn?.waiting.length ?? 0),
+        card.requestId,
+        {
+          reason: approval.reason ?? 'approval_required',
+          alwaysApproveAllowed: false,
+          toolName: approval.tool_name,
+          parameters: approval.parameters,
+        }
+      )
+      // Undefined once the parent's stream has ended; the stored payload stays.
+      if (published) card.payload = cardPayload(published)
+    })
+  }
+
+  /**
+   * The count of cards behind the visible card changed: emit it again with the
+   * same request id. A card whose settle has started is no longer visible and
+   * is never emitted again.
+   */
+  private reemit(turn: Turn): void {
+    const front = turn.front
+    if (turn.closed || front?.state !== 'visible') return
+    this.emitCard(front)
+  }
+
+  /**
+   * What a visible card leaves behind once it settles. A person's decision
+   * is announced and traced. A decision, an expiry or the spawn deadline
+   * clears the card from the parent's stream, because the parent continues;
+   * a cancel ends the turn, and its terminal event clears it.
+   */
+  private afterVisible(card: Card, outcome: HelperCardOutcome): void {
+    const { parentTaskId, approval } = card.req
+    if (outcome.kind === 'allow' || outcome.kind === 'deny') {
+      const allowed = outcome.kind === 'allow'
+      this.attempt(card, 'decision_event', () =>
+        this.host.emitDecision(allowed ? 'tool:approval_granted' : 'tool:approval_denied', {
+          taskId: parentTaskId,
+          requestId: card.requestId,
+        })
+      )
+      this.attempt(card, 'decision_trace', () =>
+        this.host.traceApproval(parentTaskId, approval, allowed ? 'approved' : 'denied')
+      )
+    }
+    const parentContinues =
+      outcome.kind === 'allow' ||
+      outcome.kind === 'deny' ||
+      outcome.kind === 'expired' ||
+      (outcome.kind === 'withdrawn' && outcome.cause === 'deadline')
+    if (!parentContinues) return
+    this.attempt(card, 'llm_in_progress', () =>
+      this.host
+        .progressReporter(parentTaskId)
+        ?.reportLlmInProgress({ taskId: parentTaskId, iteration: 0, elapsedMs: 0 })
+    )
   }
 
   /**
@@ -356,14 +555,18 @@ export class HelperApprovalBroker {
     card.state = 'settled'
 
     // 1. The entry and the timer, and a queued card's place in the queue. A
-    // card at the front keeps the front until step 4, so a card requested
+    // card at the front keeps the front until step 5, so a card requested
     // from `onSettled` queues behind the cards already waiting.
     if (wasVisible) this.host.closeEntry(card.requestId)
     card.req.signal.removeEventListener('abort', card.onAbort)
     if (this.cards.get(card.requestId) === card) this.cards.delete(card.requestId)
+    let leftQueue = false
     if (turn && !wasFront) {
       const index = turn.waiting.indexOf(card)
-      if (index >= 0) turn.waiting.splice(index, 1)
+      if (index >= 0) {
+        turn.waiting.splice(index, 1)
+        leftQueue = true
+      }
     }
 
     // 2. The effects, before any other card of the turn moves.
@@ -377,7 +580,12 @@ export class HelperApprovalBroker {
     // 3. The helper's answer.
     card.resolve(outcome)
 
-    // 4. The next card. A withdrawal during `onSettled` has already cleared
+    // 4. The parent's stream and run trace. A queued card that leaves changes
+    // the visible card's waiting count.
+    if (wasVisible) this.afterVisible(card, outcome)
+    if (turn && leftQueue) this.reemit(turn)
+
+    // 5. The next card. A withdrawal during `onSettled` has already cleared
     // the front and closed the turn.
     if (turn && wasFront) {
       if (turn.front === card) turn.front = undefined
@@ -401,6 +609,30 @@ export class HelperApprovalBroker {
         'Helper card outcome could not be saved'
       )
     })
+  }
+
+  /**
+   * Runs one of the signals a card sends to the parent's stream, the activity
+   * log, the run trace, prompt history or the session processor. They run
+   * inside a decision, a timer or another card's settle, so a throw is logged
+   * and the card and its queue go on: the card stays decidable either way.
+   */
+  private attempt(card: Card, step: string, run: () => unknown): void {
+    try {
+      run()
+    } catch (err) {
+      logger.error(
+        {
+          event: 'helper_card_signal_failed',
+          task_id: card.req.parentTaskId,
+          helper_key: card.req.helperKey,
+          request_id: card.requestId,
+          step,
+          ...errorLogFields(err),
+        },
+        'Helper card signal failed'
+      )
+    }
   }
 
   /**
