@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { ResourceService } from '../src/services/resourceService.js'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   confirmTelegramProviderEventChallenge,
   disableVerifiedMediumAccountWithTelegramAssociations,
@@ -12,6 +11,7 @@ import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
+  telegramProviderEventCodeHash,
   userCanAccessTelegramCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
@@ -311,7 +311,7 @@ describe('Telegram workflow approval medium verification', () => {
     const [target] = (
       await listTelegramApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
     ).items
-    mockedQuery.mockResolvedValueOnce({
+    mockedQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 } as never).mockResolvedValueOnce({
       rows: [{ id: 'challenge-1', expiresAt: '2026-06-02T12:00:00.000Z' }],
       rowCount: 1,
     } as never)
@@ -323,11 +323,16 @@ describe('Telegram workflow approval medium verification', () => {
     })
 
     expect(challenge.code).toMatch(/^\d{6}$/)
-    expect(mockedQuery.mock.calls[0]![1]).toEqual([
+    expect(mockedQuery).toHaveBeenCalledTimes(2)
+    expect(String(mockedQuery.mock.calls[0]![0])).toContain('SET consumed_at = NOW()')
+    expect(mockedQuery.mock.calls[0]![1]).toEqual([telegramProviderEventCodeHash(challenge.code)])
+    expect(String(mockedQuery.mock.calls[1]![0])).toContain('ON CONFLICT (medium, code_hash)')
+    expect(String(mockedQuery.mock.calls[1]![0])).toContain('DO NOTHING')
+    expect(mockedQuery.mock.calls[1]![1]).toEqual([
       'user-1',
       TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
       target!.id,
-      expect.stringMatching(/^sha256:/),
+      telegramProviderEventCodeHash(challenge.code),
       expect.any(Number),
     ])
   })
@@ -407,13 +412,6 @@ describe('Telegram workflow approval medium verification', () => {
     const [target] = (
       await listTelegramApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
     ).items
-    const codeHash = createChallengeCodeHash({
-      userId: 'user-1',
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code: '123456',
-      saltHex: 'abcd'.repeat(8),
-    })
     mockedQuery.mockResolvedValueOnce({
       rows: [
         {
@@ -421,10 +419,8 @@ describe('Telegram workflow approval medium verification', () => {
           userId: 'user-1',
           userEmail: 'user@example.com',
           targetId: target!.id,
-          codeHash,
           isExpired: false,
           consumedAt: null,
-          attempts: 0,
         },
       ],
       rowCount: 1,

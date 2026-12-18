@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool } from '../src/db.js'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   type TelegramProviderEventChallengeRow,
   findMatchingTelegramProviderEventChallenge,
+  telegramProviderEventCodeHash,
   upsertVerifiedTelegramAccount,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 
@@ -18,7 +18,6 @@ const ID = 'telegram:target'
 function challengeRow(
   id: string,
   userId: string,
-  code: string,
   overrides: Partial<TelegramProviderEventChallengeRow> = {}
 ): TelegramProviderEventChallengeRow {
   return {
@@ -26,16 +25,8 @@ function challengeRow(
     userId,
     userEmail: `${userId}@example.com`,
     targetId: ID,
-    codeHash: createChallengeCodeHash({
-      userId,
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code,
-      saltHex: 'abcd'.repeat(8),
-    }),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
     ...overrides,
   }
 }
@@ -46,12 +37,9 @@ describe('Telegram provider-event challenge matching', () => {
     mockedQuery.mockReset()
   })
 
-  it('uses the viable active challenge when stale consumed rows share the code', async () => {
-    const stale = challengeRow('challenge-consumed', 'user-old', '123456', {
-      consumedAt: '2026-06-02T12:00:00.000Z',
-    })
-    const active = challengeRow('challenge-active', 'user-current', '123456')
-    mockedQuery.mockResolvedValueOnce({ rows: [stale, active], rowCount: 2 })
+  it('reads one challenge by exact hash for the named channels', async () => {
+    const active = challengeRow('challenge-active', 'user-current')
+    mockedQuery.mockResolvedValueOnce({ rows: [active], rowCount: 1 })
 
     await expect(findMatchingTelegramProviderEventChallenge('123456', [ID])).resolves.toMatchObject(
       {
@@ -59,22 +47,14 @@ describe('Telegram provider-event challenge matching', () => {
         userId: 'user-current',
       }
     )
-    expect(mockedQuery.mock.calls[0]![1]).toEqual([TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID, [ID]])
-    expect(String(mockedQuery.mock.calls[0]![0])).toContain('provider_channel_id = ANY')
-  })
-
-  it('keeps failing closed when more than one viable challenge matches the code', async () => {
-    mockedQuery.mockResolvedValueOnce({
-      rows: [
-        challengeRow('challenge-a', 'user-a', '123456'),
-        challengeRow('challenge-b', 'user-b', '123456'),
-      ],
-      rowCount: 2,
-    })
-
-    await expect(findMatchingTelegramProviderEventChallenge('123456', [ID])).resolves.toEqual({
-      error: 'ambiguous_code',
-    })
+    const [sql, params] = mockedQuery.mock.calls[0]!
+    expect(params).toEqual([
+      TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
+      telegramProviderEventCodeHash('123456'),
+      [ID],
+    ])
+    expect(String(sql)).toContain('c.code_hash = $2')
+    expect(String(sql)).toContain('provider_channel_id = ANY')
   })
 
   it('requires a server-derived communication channel ref before upserting Telegram accounts', async () => {

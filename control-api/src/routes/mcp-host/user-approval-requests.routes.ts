@@ -452,8 +452,6 @@ const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
 /** Link-session code confirm attempts one sender may make in one channel through one caller per limiter window. */
 const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
-/** Telegram code confirm attempts one sender may make through one Host per limiter window. */
-const TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 
 function classifyMcpHostCaller(
   callerKey: string
@@ -504,7 +502,7 @@ export function createUserApprovalRequestsRoutes(
   // in PostgreSQL only: a request that cannot be counted is refused.
   const enforceTelegramCodeConfirmAttempts = createRateLimitEnforcer({
     bucketType: 'mcp_host_workflow_approval_telegram_code_confirm',
-    maxPerMinute: TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW,
+    maxPerMinute: config.approvalRlTelegramCodeConfirmSenderPerMin,
     onBackendUnavailable: 'closed',
     onLimited: (_req, res, retryAfterSeconds) => {
       res.status(429).json({ error: 'telegram_code_confirm_rate_limited', retryAfterSeconds })
@@ -1417,7 +1415,6 @@ export function createUserApprovalRequestsRoutes(
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
           const callerKey = getMcpHostCallerKey(caller.claims)
-          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
 
           const body = requestBodyRecord(req.body)
           const code = String(body.code || '').trim()
@@ -1426,9 +1423,7 @@ export function createUserApprovalRequestsRoutes(
           const providerChannelType = String(body.providerChannelType || '').trim()
           const providerChannelTitle = nullableString(body.providerChannelTitle)
           const providerChannelHandle = nullableString(body.providerChannelHandle)
-          if (!/^\d{6}$/.test(code)) {
-            return res.status(400).json({ error: 'invalid_code' })
-          }
+          const codeValid = /^\d{6}$/.test(code)
           const identity = normalizeTelegramIdentity({
             providerUserId,
             providerChannelId,
@@ -1436,16 +1431,23 @@ export function createUserApprovalRequestsRoutes(
             providerChannelTitle,
             providerChannelHandle,
           })
-          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
-          if (
-            !(await enforceTelegramCodeConfirmAttempts(
-              req,
-              res,
-              telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
-            ))
-          ) {
-            return
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (codeValid && identity) {
+            if (
+              !(await enforceTelegramCodeConfirmAttempts(
+                req,
+                res,
+                telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
+              ))
+            ) {
+              return
+            }
           }
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (!codeValid) return res.status(400).json({ error: 'invalid_code' })
+          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
           const result = await confirmTelegramProviderEventChallenge({
             gateway,
             callerHostRefs: caller.claims.hostRefs,

@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import { confirmTelegramProviderEventChallenge } from '../src/services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   telegramApprovalTargetIdOrNull,
+  telegramProviderEventCodeHash,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 
 // Model-based test of the Telegram code confirm
@@ -15,12 +15,11 @@ import {
 // - ../src/db.js (pool.query and withTransaction, whose db.query is the same
 //   fake) over an in-memory challenge and account store. The fake recognises
 //   these statements of the confirm path and throws on any other one:
-//     lookup            workflowApprovalMediumTelegramVerificationService.ts:361
-//     challenge lock    workflowApprovalMediumTelegramProviderEventService.ts:91
-//     attempt update    workflowApprovalMediumTelegramProviderEventService.ts:111
-//     account conflict  workflowApprovalMediumTelegramProviderEventService.ts:138
-//     consume update    workflowApprovalMediumTelegramProviderEventService.ts:173
-//     identity select   workflowApprovalMediumTelegramProviderEventService.ts:188
+//     lookup            findMatchingTelegramProviderEventChallenge
+//     challenge lock    loadPendingChallengeForUpdate
+//     account conflict  validateChallengeBeforeAssociation
+//     consume update    consumeChallengeAfterAssociation
+//     identity select   isTelegramIdentityVerifiedForUser
 //   It does not model row locks: no check below depends on them.
 // - services/directory/index.js (getUserAgents, getTeamAgents, listTeams):
 //   the user reaches HOST_A and HOST_B;
@@ -165,7 +164,6 @@ type Challenge = {
   id: string
   name: string
   codeHash: string
-  attempts: number
   consumed: boolean
 }
 
@@ -215,10 +213,10 @@ function notFound(): Error {
 }
 
 function classify(text: string): string {
-  if (text.includes('c.provider_channel_id = ANY($2::text[])')) return 'lookup'
+  if (text.includes('c.code_hash = $2') && text.includes('c.provider_channel_id = ANY($3::text[])'))
+    return 'lookup'
   if (text.includes('FROM workflow_approval_medium_challenges c') && text.includes('FOR UPDATE'))
     return 'challenge_lock'
-  if (text.includes('SET attempts = attempts + 1')) return 'attempt'
   if (text.includes('FROM workflow_approval_medium_accounts') && text.includes('user_id <> $3'))
     return 'account_conflict'
   if (text.includes('SET consumed_at = NOW()')) return 'consume'
@@ -262,10 +260,8 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
     userId: USER,
     userEmail: 'telegram-model@example.test',
     targetId: targetIdOf(row.name),
-    codeHash: row.codeHash,
     isExpired: false,
     consumedAt: row.consumed ? new Date(0) : null,
-    attempts: row.attempts,
   })
   const result = (rows: unknown[]) => ({ rows, rowCount: rows.length })
 
@@ -322,11 +318,14 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
       const rows = visible(record)
       switch (kind) {
         case 'lookup': {
-          const ids = params[1] as string[]
+          const codeHash = String(params[1])
+          const ids = params[2] as string[]
+          const matches = rows
+            .filter(row => row.codeHash === codeHash && ids.includes(targetIdOf(row.name)))
+            .reverse()
           return result(
-            rows
-              .filter(row => ids.includes(targetIdOf(row.name)))
-              .reverse()
+            [...matches.filter(row => !row.consumed), ...matches.filter(row => row.consumed)]
+              .slice(0, 1)
               .map(asRow)
           )
         }
@@ -334,12 +333,6 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
           const id = String(params[0])
           record.locked.add(id)
           return result(rows.filter(row => row.id === id).map(asRow))
-        }
-        case 'attempt': {
-          const id = String(params[0])
-          record.written.add(id)
-          for (const row of rows) if (row.id === id) row.attempts += 1
-          return result([])
         }
         case 'consume': {
           const id = String(params[0])
@@ -378,13 +371,7 @@ function addChallenge(world: World, name: string, code: string): void {
   world.challenges.push({
     id: `challenge-${world.challengeSeq}`,
     name,
-    codeHash: createChallengeCodeHash({
-      userId: USER,
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code,
-    }),
-    attempts: 0,
+    codeHash: telegramProviderEventCodeHash(code),
     consumed: false,
   })
 }
