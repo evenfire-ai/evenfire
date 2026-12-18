@@ -1,7 +1,10 @@
 import type { ChannelContext, ChannelContextAuthor, ChannelContextNoticeKind } from './types'
 
-/** N_max (10,000 read messages) plus the thread root. */
-export const CHANNEL_CONTEXT_MAX_MESSAGES = 10_001
+/**
+ * N_max (1000 read messages, channel-reader `MAX_SLACK_CONTEXT_MAX_MESSAGES`)
+ * plus the thread root.
+ */
+export const CHANNEL_CONTEXT_MAX_MESSAGES = 1_001
 /** Upper bound on the UTF-8 bytes of all message texts of one context. */
 export const CHANNEL_CONTEXT_MAX_TEXT_BYTES = 1_100_000
 

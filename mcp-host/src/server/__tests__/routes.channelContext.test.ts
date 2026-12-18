@@ -230,6 +230,10 @@ describe('POST /v1/runtime/messages: channelContext (S23)', () => {
     }
   )
 
+  it('bounds messages at channel-reader N_max (1000) plus the thread root', () => {
+    expect(CHANNEL_CONTEXT_MAX_MESSAGES).toBe(1_001)
+  })
+
   it(`accepts exactly ${CHANNEL_CONTEXT_MAX_MESSAGES} messages and ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} bytes of text`, async () => {
     const { send, messageHandler } = harness()
     const atMessageLimit = withMessages(
