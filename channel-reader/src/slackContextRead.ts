@@ -19,8 +19,15 @@ export const SLACK_CONTEXT_KIND = 'slack.context.v1' as const
 /** Included text a body may carry, in UTF-16 code units (`String.length`). */
 export const SLACK_CONTEXT_MAX_TEXT_CHARS = 256_000
 
-/** Most distinct senders one classification call may carry. */
-export const SLACK_CONTEXT_MAX_SENDER_IDS = 1000
+/** Highest N (`CLERUM_SLACK_CONTEXT_MAX_MESSAGES`); config refuses a larger value at startup. */
+export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
+
+/**
+ * Most distinct senders one classification call may carry: N at its highest
+ * plus the thread root, which a thread read keeps outside N. control-api
+ * (`SLACK_CONTEXT_SENDER_IDS_MAX`) accepts the same number.
+ */
+export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
 
 export const SLACK_CONTEXT_READ_FAILURE_REASONS = [
   'rate_limited',

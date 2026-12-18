@@ -6,6 +6,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { SLACK_CONTEXT_PAGE_LIMIT, SlackAdapter } from '../channels/slack'
 import {
+  MAX_SLACK_CONTEXT_MAX_MESSAGES,
+  SLACK_CONTEXT_MAX_SENDER_IDS,
   SLACK_CONTEXT_MAX_TEXT_CHARS,
   type SlackChannelContextV1,
   type SlackContextRawMessage,
@@ -393,8 +395,8 @@ describe('slackContextRead', () => {
     expect(units).toBe(240_000)
     expect(bytes).toBe(720_000)
     // X7's local bounds (its validator is the integrator's half): at most
-    // 10,001 messages and 1,100,000 UTF-8 bytes of text.
-    expect(body.messages.length).toBeLessThanOrEqual(10_001)
+    // 1,001 messages and 1,100,000 UTF-8 bytes of text.
+    expect(body.messages.length).toBeLessThanOrEqual(1_001)
     expect(bytes).toBeLessThanOrEqual(1_100_000)
 
     // A message that brings the kept text to exactly 256,000 is kept; the next
@@ -603,12 +605,40 @@ describe('slackContextRead', () => {
     expect(contextSenders).not.toHaveBeenCalled()
   })
 
-  it('over 1000 distinct senders makes no classification call (R19)', async () => {
-    const replies = Array.from({ length: 1000 }, (_, index) =>
+  // N at its highest and the sender bound, as numbers; the first test below
+  // pins the exported constants to them.
+  const HIGHEST_N = 1000
+  const SENDER_BOUND = HIGHEST_N + 1
+
+  it('the sender bound is N at its highest plus the thread root (B-02)', () => {
+    expect(MAX_SLACK_CONTEXT_MAX_MESSAGES).toBe(HIGHEST_N)
+    expect(SLACK_CONTEXT_MAX_SENDER_IDS).toBe(MAX_SLACK_CONTEXT_MAX_MESSAGES + 1)
+  })
+
+  it('a thread read at the highest N with a root and N replies from N + 1 distinct senders is classified in one call (R19, B-02)', async () => {
+    const replies = Array.from({ length: HIGHEST_N }, (_, index) =>
       msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
     )
-    const { contextSenders } = classifier()
-    const result = await readSlackContext(input(), {
+    const { requests, contextSenders } = classifier()
+    const result = await readSlackContext(input({ maxMessages: HIGHEST_N }), {
+      readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
+      contextSenders,
+    })
+    expect(result).toMatchObject({ ok: true })
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(requests[0]!.senderIds).toHaveLength(SENDER_BOUND)
+    expect(requests[0]!.senderIds).toContain('U0ROOTONLY1')
+  })
+
+  it('over the sender bound makes no classification call (R19 guard)', async () => {
+    // This maxMessages is above what config accepts: only a direct caller can
+    // pass it. It keeps the guard pinned.
+    const maxMessages = SENDER_BOUND
+    const replies = Array.from({ length: maxMessages }, (_, index) =>
+      msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
+    )
+    const { requests, contextSenders } = classifier()
+    const result = await readSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
       contextSenders,
     })
@@ -618,12 +648,14 @@ describe('slackContextRead', () => {
       detail: 'distinct_senders_over_bound',
     })
     expect(contextSenders).not.toHaveBeenCalled()
-    // Witness: the same thread with one sender fewer is classified.
-    const fewer = await readSlackContext(input(), {
+    // Witness: the same thread with one reply fewer is classified, with the
+    // bound's number of ids.
+    const fewer = await readSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies.slice(1)]]),
       contextSenders,
     })
     expect(fewer.ok).toBe(true)
     expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(requests[0]!.senderIds).toHaveLength(SENDER_BOUND)
   })
 })
