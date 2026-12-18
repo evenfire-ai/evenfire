@@ -101,11 +101,9 @@ export async function lookupTeamsMemberEmail(
 
   // The message's tenant must be the channel's tenant before the credentials
   // are read. A message without a tenant, or of another tenant, never triggers
-  // a Secret read or a token request. Tenant ids are UUIDs compared without
-  // case: the channel's tenant is operator-typed and may be upper case, while
-  // Microsoft sends its own.
+  // a Secret read or a token request.
   const messageTenant = (ctx.providerWorkspaceId ?? '').trim()
-  if (!messageTenant || messageTenant.toLowerCase() !== projection.tenantId.toLowerCase()) {
+  if (!messageTenant || messageTenant !== projection.tenantId) {
     return finish(ref, { kind: 'refused_unremembered' }, 'tenant_mismatch')
   }
 
@@ -185,7 +183,7 @@ export async function lookupTeamsMemberEmail(
     return finish(ref, { kind: 'refused_remembered' })
   }
   const memberTenantId = nonEmptyString(record.tenantId)
-  if (!memberTenantId || memberTenantId.toLowerCase() !== projection.tenantId.toLowerCase()) {
+  if (!memberTenantId || memberTenantId !== projection.tenantId) {
     return finish(ref, { kind: 'refused_remembered' })
   }
   if (nonEmptyString(record.userRole) !== 'user') {
