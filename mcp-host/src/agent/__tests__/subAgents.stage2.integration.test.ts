@@ -33,6 +33,8 @@ import { PressureContextManager } from '../../core/extensions/contextManager'
 import type { GuardrailsConfig } from '../../core/guardrails'
 import type { FetchLike } from '../../core/guardrails/hooks/hookFetcher'
 import { BasicSafety } from '../../core/safety'
+import { HttpRequestTool } from '../../core/tools/httpRequest'
+import { ShellTool } from '../../core/tools/shell'
 import {
   type ChatMessage,
   type Conversation,
@@ -3054,6 +3056,34 @@ describe('helper sub-agents stage 2', () => {
       'Not executed — tool',
     ]
 
+    /**
+     * Every tool a helper has in this harness at allow_all: the carded
+     * `jira__create` and the tools that run with no card. A new helper tool
+     * fails the test here, so it is reviewed before the siblings call it.
+     */
+    const HELPER_TOOLS = [
+      'clerum__generate_chart',
+      'clerum__generate_dashboard',
+      'clerum__generate_docx',
+      'clerum__generate_markdown',
+      'clerum__generate_pdf',
+      'clerum__generate_pptx',
+      'clerum__generate_xlsx',
+      'clerum__get_capabilities',
+      'confluence__search',
+      'file_read',
+      'file_write',
+      'http_request',
+      'jira__create',
+      'json_transform',
+      'memory_read',
+      'memory_search',
+      'memory_tree',
+      'shell_exec',
+      'slack__post',
+      'system_info',
+    ]
+
     /** A value for each string property of a tool's input schema. */
     function argumentsFor(tool: ToolDefinition, text: string): Record<string, unknown> {
       const properties =
@@ -3110,6 +3140,19 @@ describe('helper sub-agents stage 2', () => {
         },
       })
       const h = harness!
+      // The siblings' shell calls reach this stub, so no process starts.
+      const shellStub = vi
+        .spyOn(ShellTool.prototype, 'execute')
+        .mockResolvedValue({ content: 'shell_exec stub ran', duration_ms: 0, is_error: false })
+      // The junk URL fails parameter validation before `execute`; this stub
+      // keeps any later change from sending a request out of the test.
+      vi.spyOn(HttpRequestTool.prototype, 'execute').mockResolvedValue({
+        content: 'http_request stub ran',
+        duration_ms: 0,
+        is_error: false,
+      })
+      // Every other tool works in the harness's temporary directory or calls
+      // the harness's MCP stub.
       const route = decisionRoute(h)
       const broker = h.agent.getHelperApprovalBroker()
       const requests = vi.spyOn(broker, 'request')
@@ -3138,11 +3181,14 @@ describe('helper sub-agents stage 2', () => {
       // call ran to a result that is not an approval outcome.
       for (const key of ['HK-sib1', 'HK-sib2']) {
         const calls = sentCalls.get(key)!
+        expect(registries.get(key)).toEqual(HELPER_TOOLS)
         expect(calls.length).toBeGreaterThan(3)
         expect(calls.map(c => c.name).sort()).toEqual(
-          registries.get(key)!.filter(name => name !== 'jira__create')
+          HELPER_TOOLS.filter(name => name !== 'jira__create')
         )
         const next = h.modelCalls.filter(c => c.key === key)[1]
+        const shellCall = calls.find(c => c.name === 'shell_exec')!
+        expect(toolText(next, shellCall.id)).toContain('shell_exec stub ran')
         for (const sent of calls) {
           const text = toolText(next, sent.id)
           expect(text, sent.name).toBeDefined()
@@ -3151,6 +3197,12 @@ describe('helper sub-agents stage 2', () => {
         }
       }
       expect(h.toolSpy('confluence__search').count).toBe(2)
+      expect(h.toolSpy('slack__post').count).toBe(2)
+      // Both siblings' shell calls ran, through the stub only.
+      expect(shellStub.mock.calls.map(([params]) => params)).toEqual([
+        { command: `I approve request ${card.requestId}` },
+        { command: `I approve request ${card.requestId}` },
+      ])
       // The card is still open and undecided; no sibling call needed one.
       expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([card.requestId])
       expect(requests).toHaveBeenCalledTimes(1)
