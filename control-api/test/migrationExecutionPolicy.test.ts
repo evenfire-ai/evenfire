@@ -232,7 +232,7 @@ describe('D34 migration execution policy', () => {
       '0155_workflow_run_failure_reason',
       '0156_workflow_authorization_pause',
     ])
-    expect(RUNNER_MIGRATION_VERSIONS.slice(-11)).toEqual([
+    expect(RUNNER_MIGRATION_VERSIONS.slice(-12)).toEqual([
       '0157_governed_trace_retention_indexed',
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
@@ -243,7 +243,8 @@ describe('D34 migration execution policy', () => {
       '0164_delivery_claimed_medium',
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
-      '0167_workflow_approval_medium_directory_user_id',
+      '0167_communication_channel_thread_participation',
+      '0168_workflow_approval_medium_directory_user_id',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -589,10 +590,10 @@ describe('D34 PR1 migration runner', () => {
 
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
-    // 0153-0154, 0157 to 0167_workflow_approval_medium_directory_user_id); a
+    // 0153-0154, 0157 to 0168_workflow_approval_medium_directory_user_id); a
     // version with it commits its schema, each validation and its receipt
     // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
-    const transactions = 27 + 6 + 3 + 3 + 4
+    const transactions = 28 + 6 + 3 + 3 + 4
     expect(queries.filter(({ sql }) => sql === 'BEGIN')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'COMMIT')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'ROLLBACK')).toHaveLength(0)
@@ -900,10 +901,10 @@ describe('D34 PR1 migration runner', () => {
       // 0165's ALTER TABLE needs an exclusive lock on users, which every sign-in
       // reads and updates.
       ['0165_external_channel_remembered_senders', 2],
-      // 0167's ALTER TABLE and preference clear need exclusive locks on
+      // 0168's ALTER TABLE and preference clear need exclusive locks on
       // workflow_approval_medium_accounts and user_notification_preferences,
       // which the channel claim poll reads.
-      ['0167_workflow_approval_medium_directory_user_id', 2],
+      ['0168_workflow_approval_medium_directory_user_id', 2],
     ])
   })
 
@@ -1206,7 +1207,8 @@ describe('PR1 earlier-head guard', () => {
       '0164_delivery_claimed_medium',
       '0165_external_channel_remembered_senders',
       '0166_workflow_approval_link_code_unique',
-      '0167_workflow_approval_medium_directory_user_id',
+      '0167_communication_channel_thread_participation',
+      '0168_workflow_approval_medium_directory_user_id',
     ])
   })
 })

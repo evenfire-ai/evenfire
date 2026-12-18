@@ -262,6 +262,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -306,6 +307,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -349,6 +351,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -378,6 +381,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -406,6 +410,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
 
     const providerEvent = {
       gateway: gateway as never,
+      callerHostRefs: ['agent-a'],
       code: '123456',
       providerUserId: '777',
       providerChannelId: '777',

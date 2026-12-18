@@ -84,15 +84,21 @@ function ManifestWarning({ outcome }: SavedResultProps) {
 }
 
 /**
- * Step 6: a failed run's last error and the how-to's kubectl command. An
+ * Step 6: a failed run's last error and the how-to's kubectl command, when
+ * the outcome has one. After control-api's older-CRD 422 it has none
+ * (`fallback: null`): on that cluster the command stores nothing either. An
  * alert, which is announced as it appears.
  */
 function FailedResult({ outcome }: FailedResultProps) {
   return (
     <div className="cu-banner cu-banner--error cu-host-approvals-tab__switch-result" role="alert">
       <p>{offSwitchFailedText(outcome)}</p>
-      <p>{OFF_SWITCH_FALLBACK_INTRO}</p>
-      <pre className="cu-code-block">{outcome.fallback}</pre>
+      {outcome.fallback !== null ? (
+        <>
+          <p>{OFF_SWITCH_FALLBACK_INTRO}</p>
+          <pre className="cu-code-block">{outcome.fallback}</pre>
+        </>
+      ) : null}
     </div>
   )
 }

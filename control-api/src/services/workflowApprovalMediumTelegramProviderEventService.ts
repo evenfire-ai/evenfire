@@ -1,6 +1,9 @@
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
+import { rootLogger } from '../observability/logger.js'
+import { readCommunicationChannelOwner } from './communicationChannelReader.js'
 import { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
 import {
   dedupeProviderTargets,
@@ -18,6 +21,7 @@ import {
   type TelegramProviderEventChallengeRow,
   findMatchingTelegramProviderEventChallenge,
   resolveTelegramProviderEventTarget,
+  telegramApprovalTargetIdOrNull,
   verifyTelegramProviderEventChallengeCodeHash,
 } from './workflowApprovalMediumTelegramVerificationService.js'
 
@@ -25,6 +29,8 @@ export {
   attachTelegramTargetsToAccounts,
   disableVerifiedMediumAccountWithTelegramAssociations,
 } from './workflowApprovalMediumTelegramTargetAssociationService.js'
+
+const log = rootLogger.child({ module: 'workflow-approval-medium-telegram' })
 
 type TelegramIdentity = {
   providerUserId: string
@@ -41,7 +47,7 @@ function optionalString(value: unknown): string | null {
   return normalized ? normalized : null
 }
 
-function normalizeTelegramIdentity(params: TelegramIdentity): TelegramIdentity | null {
+export function normalizeTelegramIdentity(params: TelegramIdentity): TelegramIdentity | null {
   const providerUserId = optionalString(params.providerUserId)
   const providerChannelId = optionalString(params.providerChannelId)
   const providerChannelType = optionalString(params.providerChannelType)
@@ -191,8 +197,95 @@ async function isTelegramIdentityVerifiedForUser(params: {
   return (result.rowCount ?? 0) > 0
 }
 
+type SkippedTelegramTargetReason = 'malformed' | 'not_found' | 'no_host_ref' | 'host_ref_mismatch'
+
+const SKIPPED_REF_PART_MAX_LENGTH = 64
+
+/**
+ * The target ids of the CommunicationChannels named by the request whose
+ * `spec.hostRef`, read live, is one of `callerHostRefs`. Every other channel is
+ * skipped and logged once per request. A read error other than a 404 propagates.
+ */
+async function telegramTargetIdsForCallerHosts(params: {
+  gateway: K8sGateway
+  callerHostRefs: readonly string[]
+  providerTargets: ReadonlyArray<{
+    communicationChannelNamespace: string
+    communicationChannelName: string
+  }>
+}): Promise<string[]> {
+  const pairs = new Map<string, { namespace: string; name: string }>()
+  for (const target of params.providerTargets) {
+    const key = JSON.stringify([
+      target.communicationChannelNamespace,
+      target.communicationChannelName,
+    ])
+    if (!pairs.has(key)) {
+      pairs.set(key, {
+        namespace: target.communicationChannelNamespace,
+        name: target.communicationChannelName,
+      })
+    }
+  }
+  const results = await Promise.all(
+    [...pairs.values()].map(
+      async ({
+        namespace,
+        name,
+      }): Promise<
+        | { targetId: string }
+        | { communicationChannelRef: string; reason: SkippedTelegramTargetReason }
+      > => {
+        const targetId = telegramApprovalTargetIdOrNull(namespace, name)
+        if (targetId === null) {
+          return {
+            communicationChannelRef: `${namespace.slice(0, SKIPPED_REF_PART_MAX_LENGTH)}/${name.slice(0, SKIPPED_REF_PART_MAX_LENGTH)}`,
+            reason: 'malformed',
+          }
+        }
+        const communicationChannelRef = `${namespace}/${name}`
+        const outcome = await readCommunicationChannelOwner({
+          gateway: params.gateway,
+          communicationChannelRef,
+        })
+        switch (outcome.kind) {
+          case 'owner':
+            return params.callerHostRefs.includes(outcome.owner)
+              ? { targetId }
+              : { communicationChannelRef, reason: 'host_ref_mismatch' }
+          case 'no_owner':
+            return { communicationChannelRef, reason: 'no_host_ref' }
+          case 'not_found':
+            return { communicationChannelRef, reason: 'not_found' }
+          case 'malformed':
+            return { communicationChannelRef, reason: 'malformed' }
+        }
+      }
+    )
+  )
+  const targetIds: string[] = []
+  const skipped: Array<{ communicationChannelRef: string; reason: SkippedTelegramTargetReason }> =
+    []
+  for (const result of results) {
+    if ('targetId' in result) targetIds.push(result.targetId)
+    else skipped.push(result)
+  }
+  if (skipped.length > 0) {
+    log.warn(
+      {
+        event: 'telegram_code_confirm_target_skipped',
+        callerHostRefs: params.callerHostRefs,
+        skipped,
+      },
+      'Telegram code confirm: a channel named by the request was skipped'
+    )
+  }
+  return targetIds
+}
+
 export async function confirmTelegramProviderEventChallenge(params: {
   gateway: K8sGateway
+  callerHostRefs: readonly string[]
   code: string
   providerUserId: string
   providerChannelId: string
@@ -211,7 +304,13 @@ export async function confirmTelegramProviderEventChallenge(params: {
     ...normalizeProviderTargets(params.providerTargets),
   ])
   if (providerTargets.length === 0) return { ok: false, error: 'invalid_receiver_identity' }
-  const challenge = await findMatchingTelegramProviderEventChallenge(params.code)
+  const targetIds = await telegramTargetIdsForCallerHosts({
+    gateway: params.gateway,
+    callerHostRefs: params.callerHostRefs,
+    providerTargets,
+  })
+  if (targetIds.length === 0) return { ok: false, error: 'challenge_not_found' }
+  const challenge = await findMatchingTelegramProviderEventChallenge(params.code, targetIds)
   if ('error' in challenge) return { ok: false, error: challenge.error }
   if (!challenge.targetId) return { ok: false, error: 'telegram_target_not_found' }
   let target: TelegramApprovalTarget
@@ -223,6 +322,19 @@ export async function confirmTelegramProviderEventChallenge(params: {
     })
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'telegram_target_not_found' }
+  }
+  // The association is written to the channel read here, so its hostRef is checked again.
+  if (!params.callerHostRefs.includes(target.agentName)) {
+    log.warn(
+      {
+        event: 'telegram_code_confirm_target_host_ref_mismatch',
+        targetHost: target.agentName,
+        communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
+        callerHostRefs: params.callerHostRefs,
+      },
+      'Telegram code confirm: the target channel hostRef is not in the token hostRefs'
+    )
+    return { ok: false, error: 'challenge_not_found' }
   }
   const receiverMatchesTarget = providerTargets.some(
     providerTarget =>
@@ -246,9 +358,9 @@ export async function confirmTelegramProviderEventChallenge(params: {
       userId: challenge.userId,
     })
   } catch (err) {
-    console.error(
-      '[WorkflowApprovalMedium] Failed to associate Telegram target after provider confirmation:',
-      err instanceof Error ? err.message : err
+    log.error(
+      { err: safeErrorLogMessage(err) },
+      '[WorkflowApprovalMedium] Failed to associate Telegram target after provider confirmation:'
     )
     return { ok: false, error: 'telegram_target_not_ready' }
   }
@@ -271,9 +383,9 @@ export async function confirmTelegramProviderEventChallenge(params: {
         associationMutation
       )
     } catch (err) {
-      console.error(
-        '[WorkflowApprovalMedium] Failed to roll back Telegram target association after provider confirmation failed:',
-        err instanceof Error ? err.message : err
+      log.error(
+        { err: safeErrorLogMessage(err) },
+        '[WorkflowApprovalMedium] Failed to roll back Telegram target association after provider confirmation failed:'
       )
     }
   }
@@ -295,4 +407,9 @@ export async function isTelegramProviderEventChallengeForUser(params: {
     [params.challengeId, params.userId, TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID]
   )
   return (result.rowCount ?? 0) > 0
+}
+
+/** The limiter key of one sender's code confirm attempts through one Host. The sender id is last. */
+export function telegramCodeConfirmSenderKey(callerKey: string, providerUserId: string): string {
+  return `telegram-code-confirm:${callerKey}:${providerUserId}`
 }

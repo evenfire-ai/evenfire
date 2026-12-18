@@ -131,12 +131,15 @@ async function post(
   }
 }
 
-/** A Teams channel message, as Bot Framework posts it. */
+/**
+ * A Teams channel message that mentions the bot, as Bot Framework posts it: outside a
+ * personal chat the reader acts only on a mention.
+ */
 function teamsMessage(activityId: string): Record<string, unknown> {
   return {
     type: 'message',
     id: activityId,
-    text: `status of the deploy ${activityId}`,
+    text: `<at>Fixture Bot</at> status of the deploy ${activityId}`,
     serviceUrl: 'https://smba.trafficmanager.net/amer/',
     from: { id: 'teams-user-1' },
     conversation: {

@@ -26,6 +26,29 @@ const LLM_MODELS_WIRE = readControlApiWire<{ list: WireAnswer }>('llmModelsSetup
 // control-api's recorded Host PUT answers (control-api/test/routes.hostPut.fakeContract.test.ts).
 const HOST_PUT_409 = readControlApiWire<WireAnswer>('host-put-409.wire.json')
 const HOST_PUT_WARNINGS = readControlApiWire<WireAnswer>('host-put-warnings.wire.json')
+// control-api's recorded capping warnings: the contract script's all-together
+// step, with an active channel and while the channel list fails.
+const HOST_PUT_APPROVAL_WARNINGS = readControlApiWire<{ active: unknown[]; failedList: unknown[] }>(
+  'host-put-approval-warnings.wire.json'
+)
+
+// The contract script's state just before its all-together step, and the
+// approval that step sends, so the recorded warnings answer this PUT.
+const BEFORE_ALL_TOGETHER = {
+  modeCeiling: 'allow_all',
+  defaultPolicy: 'channel_users',
+  channels: { telegram: { allowModeChange: false } },
+}
+const ALL_TOGETHER_APPROVAL = {
+  modeCeiling: 'auto',
+  defaultPolicy: 'designated_approvers',
+  channels: {
+    telegram: { allowModeChange: false },
+    slack: { allowModeChange: false },
+    teams: { allowModeChange: false },
+    email: { allowModeChange: true },
+  },
+}
 
 type FakeOptions = Parameters<typeof createFakeControlApi>[0]
 
@@ -232,8 +255,65 @@ describe('fake control-api: Host PUT', () => {
     })
   })
 
-  it('v0.12.1 crd prunes modeCeiling on write', async () => {
-    const fake = createFake({ crd: 'v0.12.1' })
+  it('v0.12.1: an approval-changing PUT that carries modeCeiling answers 422 approval_field_unsupported and stores nothing', async () => {
+    const fake = createFake({ crd: 'v0.12.1', versionRule: true })
+    const before = fake.stored('foo')
+
+    const refused = await putHost(fake, {
+      metadata: { resourceVersion: before.metadata.resourceVersion },
+      spec: {
+        ...before.spec,
+        approval: {
+          modeCeiling: 'manual',
+          channels: { teams: { allowModeChange: false } },
+          tools: { shell_exec: true },
+        },
+      },
+    })
+
+    expect(refused.status).toBe(422)
+    expect(refused.statusText).toBe('Unprocessable Entity')
+    expect(await refused.json()).toEqual({
+      error: 'approval_field_unsupported',
+      fields: ['spec.approval.channels.teams', 'spec.approval.modeCeiling'],
+      errors: [
+        {
+          field: 'spec.approval.channels.teams',
+          message: "spec.approval.channels.teams is not in this cluster's Host schema",
+        },
+        {
+          field: 'spec.approval.modeCeiling',
+          message: "spec.approval.modeCeiling is not in this cluster's Host schema",
+        },
+      ],
+    })
+    expect(fake.stored('foo')).toEqual(before)
+    expect(fake.log.map(entry => [entry.method, entry.applied, entry.response?.status])).toEqual([
+      ['PUT', false, 422],
+    ])
+  })
+
+  it('v0.12.1: a PUT that copies the stored block is stored', async () => {
+    const approval = { defaultPolicy: 'cli_only', channels: { telegram: { enabled: true } } }
+    const fake = createFake({
+      crd: 'v0.12.1',
+      versionRule: true,
+      hosts: { foo: seedHost(approval) },
+    })
+    const read = fake.stored('foo')
+
+    const response = await putHost(fake, {
+      metadata: { resourceVersion: read.metadata.resourceVersion },
+      spec: { ...read.spec, contextRef: 'ctx-b' },
+    })
+
+    expect(response.status).toBe(200)
+    expect(fake.stored('foo').spec.contextRef).toBe('ctx-b')
+    expect(fake.stored('foo').spec.approval).toEqual(approval)
+  })
+
+  it('with ignoresStrictFieldValidation, v0.12.1 prunes modeCeiling on write', async () => {
+    const fake = createFake({ crd: 'v0.12.1', ignoresStrictFieldValidation: true })
     const read = fake.stored('foo')
 
     const response = await putHost(fake, {
@@ -311,6 +391,112 @@ describe('fake control-api: Host PUT', () => {
       spec: before.spec,
     })
     expect(response.status).toBe(409)
+  })
+})
+
+describe('fake control-api: metadata.generation', () => {
+  const generationOf = async (fake: FakeControlApi): Promise<number | undefined> => {
+    const response = await fake.fetch(HOST_URL)
+    expect(response.status).toBe(200)
+    return ((await response.json()) as HostObject).metadata.generation
+  }
+
+  it('a seed without metadata.generation is read with generation 1', async () => {
+    const unstamped = seedHost()
+    expect(unstamped.metadata.generation).toBeUndefined()
+    expect(await generationOf(createFake({ hosts: { foo: unstamped } }))).toBe(1)
+
+    // The partner: a seed that carries a generation keeps it.
+    const stamped = seedHost()
+    stamped.metadata.generation = 7
+    expect(await generationOf(createFake({ hosts: { foo: stamped } }))).toBe(7)
+  })
+
+  it('metadata.generation moves on a spec change and on nothing else', async () => {
+    const fake = createFake()
+    const read = fake.stored('foo')
+    expect(read.metadata.generation).toBe(1)
+
+    const changed = await putHost(fake, {
+      metadata: { resourceVersion: read.metadata.resourceVersion },
+      spec: { ...read.spec, contextRef: 'ctx-b' },
+    })
+    expect(changed.status).toBe(200)
+    expect(fake.stored('foo').metadata.generation).toBe(2)
+
+    const afterChange = fake.stored('foo')
+    const unchanged = await putHost(fake, {
+      metadata: { resourceVersion: afterChange.metadata.resourceVersion },
+      spec: afterChange.spec,
+    })
+    expect(unchanged.status).toBe(200)
+    // The accepted write moved the version, the generation stayed.
+    expect(fake.stored('foo').metadata.resourceVersion).not.toBe(
+      afterChange.metadata.resourceVersion
+    )
+    expect(fake.stored('foo').metadata.generation).toBe(2)
+
+    const beforeStatus = fake.stored('foo')
+    fake.bumpVersion('foo', 'status')
+    expect(fake.stored('foo').metadata.resourceVersion).not.toBe(
+      beforeStatus.metadata.resourceVersion
+    )
+    expect(fake.stored('foo').metadata.generation).toBe(2)
+
+    fake.writeExternal('foo', spec => {
+      spec.contextRef = 'ctx-c'
+    })
+    expect(fake.stored('foo').metadata.generation).toBe(3)
+  })
+})
+
+describe('fake control-api: capping approval changes', () => {
+  function createCappingFake(options: Partial<FakeOptions> = {}): FakeControlApi {
+    return createFake({
+      hosts: { foo: seedHost(BEFORE_ALL_TOGETHER) },
+      versionRule: true,
+      ...options,
+    })
+  }
+
+  /** The all-together PUT, versioned from a read of the Host. */
+  async function putAllTogether(fake: FakeControlApi) {
+    const read = (await (await fake.fetch(HOST_URL)).json()) as HostObject
+    return putHost(fake, {
+      metadata: { resourceVersion: read.metadata.resourceVersion },
+      spec: { ...read.spec, approval: ALL_TOGETHER_APPROVAL },
+    })
+  }
+
+  it('a capping PUT on a Host with an active channel is stored with one warning per checked change, in order', async () => {
+    const fake = createCappingFake({ activeFixedModeChannels: ['foo'] })
+    const answer = await putAllTogether(fake)
+    expect(answer.status).toBe(200)
+    expect(((await answer.json()) as { warnings?: unknown }).warnings).toEqual(
+      HOST_PUT_APPROVAL_WARNINGS.active
+    )
+    expect(fake.stored('foo').spec.approval).toEqual(ALL_TOGETHER_APPROVAL)
+  })
+
+  it('a capping PUT on a Host whose channel list fails is stored with approval_channels_unchecked for each change', async () => {
+    const fake = createCappingFake({
+      activeFixedModeChannels: ['foo'],
+      failedChannelLists: ['foo'],
+    })
+    const answer = await putAllTogether(fake)
+    expect(answer.status).toBe(200)
+    expect(((await answer.json()) as { warnings?: unknown }).warnings).toEqual(
+      HOST_PUT_APPROVAL_WARNINGS.failedList
+    )
+    expect(fake.stored('foo').spec.approval).toEqual(ALL_TOGETHER_APPROVAL)
+  })
+
+  it('the same capping PUT on a Host in neither list answers no warnings and is stored', async () => {
+    const fake = createCappingFake()
+    const answer = await putAllTogether(fake)
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).not.toHaveProperty('warnings')
+    expect(fake.stored('foo').spec.approval).toEqual(ALL_TOGETHER_APPROVAL)
   })
 })
 

@@ -674,3 +674,96 @@ describe('TelegramVerificationPanel accounts refresh after the connection dialog
     expect(container.querySelector('.message--error')).toBeNull()
   })
 })
+
+/**
+ * S17 (X22): the Slack and Teams readers decide from the mentions, not from the
+ * stored reply option, so their mention hint is shown whatever the option. The
+ * Telegram hint still follows it.
+ */
+describe('TelegramVerificationPanel mention hint', () => {
+  /** Written out, not imported: the copy is what the user reads. */
+  const HINTS = {
+    slack:
+      'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there or one reply mentions more than 50 other users or bots.',
+    teams: 'Mention the Microsoft Teams bot in each channel message so it responds.',
+    telegram: 'When adding the bot to a group, mention it in each message so it responds.',
+  } as const
+  const BOT_HANDLES = {
+    slack: 'Fixture App',
+    teams: 'Fixture Teams Bot',
+    telegram: '@fixture_bot',
+  } as const
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  const cases = (['slack', 'teams', 'telegram'] as const).flatMap(medium =>
+    ([true, false, undefined] as const).map(stored => ({
+      medium,
+      stored,
+      hinted: medium !== 'telegram' || stored === true,
+    }))
+  )
+
+  it.each(cases)(
+    '$medium target with a stored option of $stored: hint shown = $hinted',
+    async ({ medium, stored, hinted }) => {
+      const target: ApprovalChannelTarget = {
+        id: `fixture-${medium}-target`,
+        medium,
+        agentName: 'Fixture agent',
+        channelName: 'Fixture channel',
+        channelNamespace: 'fixture',
+        botLabel: medium === 'telegram' ? 'Fixture bot' : BOT_HANDLES[medium],
+        botUsername: medium === 'telegram' ? 'fixture_bot' : null,
+        botDeepLink: null,
+        ...(stored === undefined ? {} : { replyOnlyWhenMentioned: stored }),
+        status: 'ready',
+      }
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()
+      // Slack and Teams start a link session; Telegram starts a challenge.
+      mocks.createLinkSession.mockResolvedValue({
+        linkSessionId: 'fixture-link-session',
+        nonce: 'fixture-nonce',
+        expiresAt,
+        deepLinkUrl: null,
+      })
+      mocks.createChallenge.mockResolvedValue({
+        challengeId: 'fixture-challenge',
+        expiresAt,
+        code: 'verify-code-1',
+        delivery: { channel: 'telegram' },
+      })
+      render(
+        <ToastProvider>
+          <TelegramVerificationPanel
+            accounts={[]}
+            disabled={false}
+            medium={medium}
+            onAccountsRefresh={vi.fn()}
+            onRemoveAccount={() => undefined}
+            targets={[target]}
+          />
+        </ToastProvider>
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for Fixture channel' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Connect' }))
+      const dialog = await screen.findByRole('dialog')
+
+      // Witness: the verification step that holds the hint is rendered.
+      expect(await within(dialog).findByTestId(`${medium}-bot-handle`)).toHaveTextContent(
+        BOT_HANDLES[medium]
+      )
+      expect(
+        medium === 'telegram' ? mocks.createChallenge : mocks.createLinkSession
+      ).toHaveBeenCalledTimes(1)
+      if (hinted) {
+        expect(within(dialog).getByText(HINTS[medium])).toBeInTheDocument()
+      } else {
+        expect(within(dialog).queryByText(HINTS[medium])).not.toBeInTheDocument()
+      }
+    }
+  )
+})

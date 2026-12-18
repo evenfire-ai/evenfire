@@ -7,13 +7,27 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
+import { rootLogger } from '../../observability/logger.js'
+import {
+  type ThreadKey,
+  type ThreadState,
+  insertThreadParticipation,
+  markThreadShared,
+  readThreadState,
+} from '../../services/communicationChannelThreadParticipation.js'
 import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
 import {
   SLACK_BOT_USER_ID_MAX_ENTRIES,
   SLACK_BOT_USER_ID_TTL_MS,
+  SLACK_NAMING_RULE_MAX_OTHER_IDS,
+  type SlackUserIsBotCache,
   createSlackBotUserIdCache,
+  createSlackUserIsBotCache,
   slackAuthTest,
+  slackUserIsBot,
 } from '../../services/slackAuthTest.js'
+import { type SlackPersonMessage, slackPersonMessage } from '../../services/slackEventFields.js'
+import { scanSlackMentions } from '../../services/slackMentionParser.js'
 import {
   teamsBotAccessTokenForTarget,
   teamsServiceBase,
@@ -356,12 +370,144 @@ function teamsConversationRepliesInThreads(
   return group?.replyInThreads !== false
 }
 
+const log = rootLogger.child({ module: 'workflow-approval-reader-routes' })
+
+/**
+ * The class and code of an error, for a log line. Its message is left out: a
+ * database or network error message can carry values of the request.
+ */
+function errorKind(err: unknown): { errorName: string; errorCode?: string } {
+  const name = err instanceof Error ? err.name : typeof err
+  const code = (err as { code?: unknown } | null)?.code
+  return typeof code === 'string' ? { errorName: name, errorCode: code } : { errorName: name }
+}
+
+type ThreadParticipationAnswer =
+  | { ok: true; threadState: ThreadState }
+  | { ok: false; status: 502; body: { error: string; providerError?: string } }
+
+/**
+ * The thread participation of a verified person's message or edit, outside a
+ * one-to-one DM, for the bot `botUserId` of the receiving channel `channelRef`.
+ * In this order, each statement committed on its own:
+ *
+ * 1. Insert A's row when the message opens or continues a conversation and
+ *    either its own text mentions A or A wrote the thread's first post (D1,
+ *    D2). The reader decides `opensThread` before it knows A's id, reading a
+ *    single mentioned id as if it were A's; when that one id is another's, its
+ *    `false` is read as `true`. With no mention, A's own mention only, or two or
+ *    more ids, the reader's value stands. The reader sends `true` for a bare
+ *    mention, so a message whose only id is A's gets `false` only when it is an
+ *    approval or `verify` command (`<@A> /approve`), and then inserts no row.
+ * 2. Read the state once.
+ * 3. Naming rule, when the state is `sole` and the text names other ids. With
+ *    at most `SLACK_NAMING_RULE_MAX_OTHER_IDS` (50)
+ *    distinct other ids, ask Slack whether each one is a bot, in parallel; any
+ *    bot sets `shared_since`. With more, set `shared_since` without asking
+ *    Slack. Either way the answer is then `shared`, whatever the update's row
+ *    count. It runs for commands too.
+ *
+ * A failed statement or a Slack failure is a 502: never `none`, never "not a
+ * bot". Rows already committed stay.
+ */
+async function slackThreadParticipation(input: {
+  message: SlackPersonMessage
+  opensThread: boolean
+  channelRef: string
+  botUserId: string
+  botToken: string
+  userIsBot: SlackUserIsBotCache
+}): Promise<ThreadParticipationAnswer> {
+  const { message, botUserId } = input
+  const key: ThreadKey = {
+    communicationChannelRef: input.channelRef,
+    conversationId: message.conversationId,
+    threadRootId: message.threadRootId,
+  }
+  const { ownMentioned, otherIds } = scanSlackMentions(
+    message.text,
+    botUserId,
+    SLACK_NAMING_RULE_MAX_OTHER_IDS + 1
+  )
+  const opensThread = input.opensThread || (!ownMentioned && otherIds.length === 1)
+  if (message.inThread && !message.firstPostAuthor) {
+    log.info(
+      { event: 'slack_thread_reply_without_first_post_author' },
+      'Slack thread reply carries neither parent_user_id nor root.user; the bot needs a mention there'
+    )
+  }
+  const addressesBot = ownMentioned || message.firstPostAuthor === botUserId
+
+  let state: ThreadState
+  try {
+    if (opensThread && addressesBot) await insertThreadParticipation(pool, key)
+    state = await readThreadState(pool, key)
+  } catch (err) {
+    log.error(
+      { event: 'slack_thread_participation_failed', ...errorKind(err) },
+      'Slack thread participation statement failed'
+    )
+    return { ok: false, status: 502, body: { error: 'slack_thread_participation_failed' } }
+  }
+  if (state !== 'sole' || otherIds.length === 0) return { ok: true, threadState: state }
+  if (otherIds.length > SLACK_NAMING_RULE_MAX_OTHER_IDS) {
+    return shareThread(key)
+  }
+
+  const answers = await Promise.allSettled(
+    otherIds.map(id => input.userIsBot.resolve(input.botToken, id))
+  )
+  let namedBot = false
+  for (const answer of answers) {
+    if (answer.status === 'rejected') {
+      log.warn(
+        { event: 'slack_users_info_failed', ...errorKind(answer.reason) },
+        'Slack users.info failed with a network error'
+      )
+      return {
+        ok: false,
+        status: 502,
+        body: { error: 'slack_users_info_failed', providerError: 'network_error' },
+      }
+    }
+    if (!answer.value.ok) {
+      return {
+        ok: false,
+        status: 502,
+        body: { error: 'slack_users_info_failed', providerError: answer.value.providerError },
+      }
+    }
+    if (answer.value.isBot) namedBot = true
+  }
+  if (!namedBot) return { ok: true, threadState: state }
+  return shareThread(key)
+}
+
+/** Sets `shared_since` on A's row; the answer is `shared` whatever the row count. */
+async function shareThread(key: ThreadKey): Promise<ThreadParticipationAnswer> {
+  try {
+    await markThreadShared(pool, key)
+  } catch (err) {
+    log.error(
+      { event: 'slack_thread_participation_failed', ...errorKind(err) },
+      'Slack thread participation statement failed'
+    )
+    return { ok: false, status: 502, body: { error: 'slack_thread_participation_failed' } }
+  }
+  return { ok: true, threadState: 'shared' }
+}
+
 export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
   const slackBotUserIds = createSlackBotUserIdCache({
     ttlMs: SLACK_BOT_USER_ID_TTL_MS,
     maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
     authTest: slackAuthTest,
+  })
+  const slackUserIsBots = createSlackUserIsBotCache({
+    ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+    maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+    userIsBot: slackUserIsBot,
   })
 
   router.get(
@@ -615,7 +761,13 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             : botIdentityField === 'required' || botIdentityField === 'not_required'
               ? botIdentityField
               : null
-        if (!timestamp || !signature || !rawBodyBase64 || !botIdentity) {
+        // A reader that sends `opensThread` gets the thread state of a
+        // person's message; a request without it (a reader that predates it)
+        // gets the base answer and no participation work.
+        const opensThreadField: unknown = req.body?.opensThread
+        const opensThreadValid =
+          opensThreadField === undefined || typeof opensThreadField === 'boolean'
+        if (!timestamp || !signature || !rawBodyBase64 || !botIdentity || !opensThreadValid) {
           res.status(400).json({ error: 'invalid_signature_payload' })
           return
         }
@@ -650,7 +802,8 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
 
         const configuredWorkspaceId = resolved.workspaceId
-        const requestWorkspaceId = slackWorkspaceIdFromPayload(slackPayloadFromRawBody(rawBody))
+        const payload = slackPayloadFromRawBody(rawBody)
+        const requestWorkspaceId = slackWorkspaceIdFromPayload(payload)
         if (
           configuredWorkspaceId &&
           requestWorkspaceId &&
@@ -672,16 +825,27 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           channelName: resolved.channelName,
           channelNamespace: resolved.channelNamespace,
         }
-        if (botIdentity === 'not_required') {
-          res.status(200).json(verified)
+        // Participation work runs only for a request with `opensThread` about a
+        // person's message or edit outside a one-to-one DM. Any other request
+        // with `opensThread` (a DM, a bot post, another event) is `none` with
+        // no statement.
+        const personMessage =
+          typeof opensThreadField === 'boolean' ? slackPersonMessage(payload) : null
+        const participationMessage =
+          personMessage && !personMessage.conversationId.startsWith('D') ? personMessage : null
+        const threadStateField =
+          typeof opensThreadField === 'boolean' ? { threadState: 'none' as ThreadState } : {}
+        if (botIdentity === 'not_required' && !participationMessage) {
+          res.status(200).json({ ...verified, ...threadStateField })
           return
         }
 
         // The reader accepts only a mention of this target's own bot, so a
-        // request whose handling reads the bot's user id needs it. A target
-        // whose identity cannot be read is refused; there is no fallback
-        // identity. The id is read through a cache per bot token (10 minutes,
-        // successful reads only).
+        // request whose handling reads the bot's user id needs it; so does the
+        // participation rule, whatever `botIdentity` says. A target whose
+        // identity cannot be read is refused, before any participation
+        // statement; there is no fallback identity. The id is read through a
+        // cache per bot token (10 minutes, successful reads only).
         const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
         if (!botToken) {
           res.status(409).json({ error: 'slack_bot_token_missing' })
@@ -694,7 +858,27 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             .json({ error: 'slack_auth_test_failed', providerError: identity.providerError })
           return
         }
-        res.status(200).json({ ...verified, botUserId: identity.userId })
+        if (!participationMessage) {
+          res.status(200).json({ ...verified, botUserId: identity.userId, ...threadStateField })
+          return
+        }
+        const participation = await slackThreadParticipation({
+          message: participationMessage,
+          opensThread: opensThreadField === true,
+          channelRef: resolved.communicationChannelRef,
+          botUserId: identity.userId,
+          botToken,
+          userIsBot: slackUserIsBots,
+        })
+        if (!participation.ok) {
+          res.status(participation.status).json(participation.body)
+          return
+        }
+        res.status(200).json({
+          ...verified,
+          botUserId: identity.userId,
+          threadState: participation.threadState,
+        })
       } catch (err) {
         next(err)
       }

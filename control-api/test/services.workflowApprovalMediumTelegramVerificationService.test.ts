@@ -365,7 +365,43 @@ describe('Telegram workflow approval medium verification', () => {
     expect(accounts[0]?.providerChannelType).toBeNull()
   })
 
-  it('rejects provider confirmation when the receiving bot hostRef does not match the target', async () => {
+  it('answers challenge_not_found when the named channel does not exist', async () => {
+    const gateway = new MockGateway('channels')
+    await seedTelegramChannel(gateway, 'agent-a')
+    const getResource = vi.spyOn(gateway, 'getResource')
+
+    await expect(
+      confirmTelegramProviderEventChallenge({
+        gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
+        code: '123456',
+        providerUserId: '777',
+        providerChannelId: '777',
+        providerChannelType: 'private',
+        providerTarget: telegramProviderTarget('agent-b'),
+      })
+    ).resolves.toEqual({ ok: false, error: 'challenge_not_found' })
+    // Witness: the named channel was read before any challenge query.
+    expect(getResource).toHaveBeenCalledWith(
+      'communicationchannels',
+      'agent-b-telegram',
+      'channels'
+    )
+    expect(mockedQuery).not.toHaveBeenCalled()
+    expect(mockedWithTransaction).not.toHaveBeenCalled()
+    const channel = (await gateway.getResource(
+      'communicationchannels',
+      'agent-a-telegram',
+      'channels'
+    )) as { spec: { telegram: Array<{ channelId: string; chatType?: string; userIds: string[] }> } }
+    expect(channel.spec.telegram).not.toContainEqual({
+      channelId: '777',
+      chatType: 'private',
+      userIds: ['777'],
+    })
+  })
+
+  it("answers telegram_target_not_found when the body hostRef differs from the channel's", async () => {
     const gateway = new MockGateway('channels')
     await seedTelegramChannel(gateway, 'agent-a')
     const [target] = (
@@ -397,24 +433,21 @@ describe('Telegram workflow approval medium verification', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
         providerChannelType: 'private',
-        providerTarget: telegramProviderTarget('agent-b'),
+        providerTarget: {
+          hostRef: 'agent-b',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'agent-a-telegram',
+        },
       })
     ).resolves.toEqual({ ok: false, error: 'telegram_target_not_found' })
+    // Witness: the challenge lookup ran.
+    expect(mockedQuery).toHaveBeenCalledTimes(1)
     expect(mockedWithTransaction).not.toHaveBeenCalled()
-    const channel = (await gateway.getResource(
-      'communicationchannels',
-      'agent-a-telegram',
-      'channels'
-    )) as { spec: { telegram: Array<{ channelId: string; chatType?: string; userIds: string[] }> } }
-    expect(channel.spec.telegram).not.toContainEqual({
-      channelId: '777',
-      chatType: 'private',
-      userIds: ['777'],
-    })
   })
 
   it('rejects provider confirmation when Telegram private chat identity is inconsistent', async () => {
@@ -423,6 +456,7 @@ describe('Telegram workflow approval medium verification', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '778',

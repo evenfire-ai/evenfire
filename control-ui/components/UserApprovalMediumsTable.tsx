@@ -1,7 +1,7 @@
 'use client'
 
 import React from 'react'
-import { DataTable, RowActionMenu, TableViewport } from '@clerum/frontend-components'
+import { DataTable, RowActionMenu, TableStateRow, TableViewport } from '@clerum/frontend-components'
 import type { WorkflowApprovalMediumAccount } from '../lib/workflowApprovalMediums'
 
 function formatAccount(account: WorkflowApprovalMediumAccount): string {
@@ -39,26 +39,9 @@ export function UserApprovalMediumsTable({
         </thead>
         <tbody>
           {loading ? (
-            [1, 2].map(row => (
-              <tr key={row}>
-                <td>
-                  <div className="cu-skeleton cu-skeleton--cell" style={{ width: '6rem' }} />
-                </td>
-                <td>
-                  <div className="cu-skeleton cu-skeleton--cell" style={{ width: '16rem' }} />
-                </td>
-                <td>
-                  <div className="cu-skeleton cu-skeleton--cell" style={{ width: '6rem' }} />
-                </td>
-                <td></td>
-              </tr>
-            ))
+            <TableStateRow colSpan={4} kind="loading" message="Loading verified approval DMs…" />
           ) : items.length === 0 ? (
-            <tr>
-              <td colSpan={4}>
-                <div className="cu-empty">No verified approval DMs yet.</div>
-              </td>
-            </tr>
+            <TableStateRow colSpan={4} message="No verified approval DMs yet." />
           ) : (
             items.map(account => (
               <tr key={account.id}>

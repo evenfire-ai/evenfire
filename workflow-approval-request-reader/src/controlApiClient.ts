@@ -23,21 +23,33 @@ export type ChannelRefResult =
 export type SlackBotIdentityRequest = 'required' | 'not_required'
 
 /**
+ * The receiving bot's state in the message's thread, as control-api reads it from the
+ * thread participation table: `none` (no row), `sole` (its row, no sharing), `shared`.
+ */
+export type SlackThreadState = 'none' | 'sole' | 'shared'
+const SLACK_THREAD_STATES: ReadonlySet<string> = new Set(['none', 'sole', 'shared'])
+
+/**
  * The verified target. `botUserId` is the target bot's Slack user id, the id inside
  * its `<@…>` mentions: a string when the request asked for it (`required`), `null`
- * when it did not (`not_required`).
+ * when it did not (`not_required`). `threadState` is the bot's state in the message's
+ * thread: present when the request sent `opensThread` (every `required` request), `null`
+ * otherwise. The stored `replyOnlyWhenMentioned` that control-api still sends is not read.
  */
-export type SlackTargetVerificationResult<BotUserId extends string | null = string | null> =
+export type SlackTargetVerificationResult<
+  BotUserId extends string | null = string | null,
+  ThreadState extends SlackThreadState | null = SlackThreadState | null,
+> =
   | {
       ok: true
       hostRef: string
       communicationChannelRef: string
       providerWorkspaceId: string
-      replyOnlyWhenMentioned?: boolean
       replyInThreads?: boolean
       channelName: string
       channelNamespace: string
       botUserId: BotUserId
+      threadState: ThreadState
     }
   | { ok: false; status?: number; error: string }
 
@@ -50,7 +62,6 @@ export type TeamsTargetResolveResult =
       appId: string
       appName?: string
       tenantId: string
-      replyOnlyWhenMentioned?: boolean
       channelName: string
       channelNamespace: string
     }
@@ -208,6 +219,12 @@ type SlackTargetVerificationParams = {
   rawBody: Buffer
   botIdentity: SlackBotIdentityRequest
   /**
+   * Whether the message opens or continues a conversation (false for an inline approval
+   * command and a `verify` command; true for a message that is only a mention). Sent with
+   * every `required` request, never with a `not_required` one.
+   */
+  opensThread?: boolean
+  /**
    * The longest the verification may take, response body read included. A value of 0
    * or less sends no request and returns the timeout result.
    */
@@ -218,16 +235,18 @@ type SlackTargetVerificationParams = {
  * Asks control-api to check a Slack request's signature against the target's signing
  * secret. `botIdentity` is sent in the body: with `required` control-api also reads the
  * bot's user id and the result carries it; with `not_required` it does not, and the
- * result carries `botUserId: null`.
+ * result carries `botUserId: null`. A `required` request also sends `opensThread`, and
+ * the answer must carry `threadState`: without a known one the result is 502
+ * `slack_thread_state_missing`, never `none`.
  */
 export function verifySlackTargetSignature(
   cfg: ReaderConfig,
-  params: SlackTargetVerificationParams & { botIdentity: 'required' }
-): Promise<SlackTargetVerificationResult<string>>
+  params: SlackTargetVerificationParams & { botIdentity: 'required'; opensThread: boolean }
+): Promise<SlackTargetVerificationResult<string, SlackThreadState>>
 export function verifySlackTargetSignature(
   cfg: ReaderConfig,
-  params: SlackTargetVerificationParams & { botIdentity: 'not_required' }
-): Promise<SlackTargetVerificationResult<null>>
+  params: SlackTargetVerificationParams & { botIdentity: 'not_required'; opensThread?: undefined }
+): Promise<SlackTargetVerificationResult<null, null>>
 export async function verifySlackTargetSignature(
   cfg: ReaderConfig,
   params: SlackTargetVerificationParams
@@ -277,6 +296,7 @@ export async function verifySlackTargetSignature(
             signature: params.signature,
             rawBodyBase64: params.rawBody.toString('base64'),
             botIdentity: params.botIdentity,
+            ...(params.opensThread !== undefined ? { opensThread: params.opensThread } : {}),
           }),
         },
         params.waitMs,
@@ -318,7 +338,6 @@ export async function verifySlackTargetSignature(
       hostRef: readString(body.hostRef),
       communicationChannelRef: readString(body.communicationChannelRef),
       providerWorkspaceId: readString(body.providerWorkspaceId),
-      replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
       replyInThreads: body.replyInThreads === true,
       channelName: readString(body.channelName),
       channelNamespace: readString(body.channelNamespace),
@@ -337,7 +356,7 @@ export async function verifySlackTargetSignature(
     // A request that did not ask for the identity does not read one, whatever the body holds.
     if (params.botIdentity === 'not_required') {
       outcome = 'ok'
-      return { ok: true, ...target, botUserId: null }
+      return { ok: true, ...target, botUserId: null, threadState: null }
     }
 
     // The mention checks compare against this id. Without it the reader cannot tell
@@ -352,8 +371,25 @@ export async function verifySlackTargetSignature(
       return { ok: false, status: 502, error: 'slack_bot_user_id_missing' }
     }
 
+    // The gate reads the thread state for every message it sent `opensThread` for. A
+    // control-api that does not answer it (one older than the reader) or answers an
+    // unknown value is refused: reading it as `none` would drop messages silently.
+    let threadState: SlackThreadState | null = null
+    if (params.opensThread !== undefined) {
+      const answered = body.threadState
+      if (typeof answered !== 'string' || !SLACK_THREAD_STATES.has(answered)) {
+        log.error('control-api slack target signature verify returned no thread state', {
+          targetId: params.targetId,
+        })
+        outcome = 'refused_target'
+        refusal = { status: 502, error: 'slack_thread_state_missing' }
+        return { ok: false, status: 502, error: 'slack_thread_state_missing' }
+      }
+      threadState = answered as SlackThreadState
+    }
+
     outcome = 'ok'
-    return { ok: true, ...target, botUserId }
+    return { ok: true, ...target, botUserId, threadState }
   } finally {
     log.info('slack_verify_duration', {
       targetId: params.targetId,
@@ -426,7 +462,6 @@ export async function resolveTeamsTarget(
     appId: readString(body.appId),
     appName: readString(body.appName),
     tenantId: readString(body.tenantId),
-    replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
     channelName: readString(body.channelName),
     channelNamespace: readString(body.channelNamespace),
   }

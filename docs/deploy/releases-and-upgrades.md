@@ -454,8 +454,9 @@ Read the notes for every release you skip over, not only the target release.
 | [Channel attachments rollout order](#channel-attachments-rollout-order)                  | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                           |
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
-| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
 | [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts. It adds the nullable column `provider_directory_user_id` to `workflow_approval_medium_accounts`, and the migration disables active Teams rows without a directory id, so those people link again.                                                                        |
+| [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
 
 #### Snippet runner Node permissions
 
@@ -1038,6 +1039,8 @@ Before you upgrade:
    communication channel, reinstall each app, and re-check the bot token stored
    in each channel, since a reinstall can issue a new one. The steps are in
    [Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking).
+   Leave the scope out only in a
+   [workspace your company does not administer](../how-to/connect-slack.md#workspaces-your-company-does-not-administer).
    The release you run now does not read the scope, so you can add it at any
    time before the upgrade. After the upgrade, a Slack channel without the scope
    links nobody new, its edit page shows an error that names the scope, and a
@@ -1046,7 +1049,7 @@ Before you upgrade:
    is not linked is processed, and the app tries to tell them so at most once a
    minute in each conversation, without naming the scope. Each such message
    repeats the read of the channel, the read of its bot token Secret and a call
-   to Slack's `auth.test`. Reinstall every Slack app with the scope.
+   to Slack's `auth.test`.
 2. Find Slack accounts linked to two Evenfire users and remove the extra links:
    [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
    Migration `0163_external_channel_identities` stops on such an account. The
@@ -1097,7 +1100,12 @@ Roll the images in this order:
    serves the migrated schema, starting a verification can fail with a server
    error when the drawn code is still held by an unfinished one, including an
    expired one; no account is linked to the wrong user, and the user starts
-   again.
+   again. A Slack code that the old image confirms on the migrated schema links
+   only that conversation: after the upgrade, unless email linking links them,
+   the person's other conversations are not linked, and approval requests for
+   workflow runs asked for in a Slack conversation do not reach them in Slack.
+   An approval request that is not tied to a conversation can still be sent to
+   the confirmed conversation. They fix both by linking again with a code.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
@@ -1111,11 +1119,12 @@ Roll the images in this order:
    API have rolled, the Profile UI page **Social channels** shows an error
    instead of the approval list.
 
-If you roll control-api back to an image older than this release, a Slack link
-removed while that image serves comes back after you upgrade again: the older
-image disables only the account of the conversation, and the link in
-`external_channel_identities` stays active, so the person's next message restores
-the account. Remove those links again after the upgrade.
+A Slack link removed while an image older than this release serves the migrated
+schema comes back once the new image serves. This covers a removal between the
+end of the migration Job and the control-api rollout, and one made after a
+rollback. The older image disables only the account of the conversation, and the
+link in `external_channel_identities` stays active, so the person's next message
+restores the account. Remove those links again after the upgrade.
 
 When a Slack CommunicationChannel's `spec.hostRef` changes, control-api can
 accept delivery claims, and acknowledgements and failures of plugin
@@ -1149,8 +1158,18 @@ no component accepts the old claim for one more release. It belongs to the
 upgrade that crosses this release, not to later ones. Once both have rolled:
 
 - an approval request is sent only while it is still pending and has not
-  expired, so a request that expires or is decided elsewhere during the window
-  never reaches Slack;
+  expired, so a request that expires, is cancelled or is decided elsewhere
+  during the window never reaches Slack. For a workflow run asked for in a Slack
+  conversation, the Host waits 3 minutes for the decision and cancels the
+  request only when that wait ends, so most of those asked for during the window
+  are cancelled before they can be sent, and the person has to ask again. A
+  request is not cancelled when the Host stops waiting earlier: its pod is
+  replaced while it waits, which happens to requests made in the last 3 minutes
+  before the Host rolls, or its status read fails, which can happen while
+  control-api rolls. Such a request stays pending for 24 hours by default
+  (`WORKFLOW_APPROVAL_DEFAULT_TTL_SEC`), is sent to Slack once both have rolled,
+  and approving it creates the run. A request made by asking again is a
+  separate one;
 - an approval update (for example approved or denied) is sent only within
   5 minutes of the change, so an update older than that is lost;
 - a run result is sent late, if it is less than 7 days old;
@@ -1232,8 +1251,10 @@ sessions do not change: they read an absent ceiling as `manual`.
 
 To keep cards in those three channels:
 
-1. Apply the Host CRD first (see [General order](#general-order)); an older
-   CRD prunes `modeCeiling`.
+1. Apply the Host CRD first (see [General order](#general-order)). On an
+   older CRD, control-api refuses `modeCeiling` with
+   `422 approval_field_unsupported`, and the API server prunes it from a
+   write that does not use strict field validation.
 2. Set `modeCeiling` on the Host before upgrading mcp-host, through
    control-api or by writing the Host CR directly (`kubectl`). While a
    Telegram, Slack or Teams channel of the Host is active, the new control-api
@@ -1242,3 +1263,31 @@ To keep cards in those three channels:
 
 See [Configure approvals](../how-to/configure-approvals.md#ceiling) and the
 [Kill switch](../how-to/configure-approvals.md#kill-switch).
+
+### Approval writes through control-api
+
+Three changes reach API clients and scripts that create or update Hosts
+through control-api:
+
+- While a Telegram, Slack or Teams channel of the Host is active, a write that
+  lowers `modeCeiling`, moves `defaultPolicy` to a more restricting value, or
+  sets `allowModeChange: false` for Telegram, Slack or Teams is stored. Its
+  answer (200, or 201 for a create) carries one `warnings` entry per change.
+  Before, control-api stored such a write with no warning. The codes and
+  messages are in
+  [Kill switch](../how-to/configure-approvals.md#kill-switch).
+- A create that sets `spec.approval`, or an update that changes it, is sent
+  with strict field validation. If it carries a field the cluster's Host CRD
+  does not declare, nothing is stored and control-api answers 422 with
+  `error` `approval_field_unsupported` and the `fields` it names. The v0.12.1
+  Host CRD, for example, does not declare `modeCeiling`,
+  `shellClassifierModel`, `allowModeChange` or `channels.teams`. Before, the
+  API server pruned such a field and the write succeeded. Apply the current
+  Host CRD before you send these fields.
+- When every field such a write carries that the Host schema does not
+  declare is outside `spec.approval`, the answer is the ordinary 422 with
+  only `errors`, one entry per field, on any Host CRD; before, the API
+  server pruned such a field. A strict-validation refusal that names no
+  readable field gets that answer too, with one entry naming `spec`; any
+  other 400 is passed through as before. A Host write that does not change
+  `spec.approval` is sent as before.

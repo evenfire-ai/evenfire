@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Slack bot identity lane: two Slack agent apps in one workspace, both bound to
-# one Host with replyOnlyWhenMentioned true, receive the same channel messages.
+# one Host, receive the same channel messages. No replayed message is in a
+# one-to-one DM or a thread, or is only a mention, so the reader hands a
+# person's message (or edit) to a bot when its text mentions that bot in any
+# position or is a text approval command, and ignores it otherwise. The reader
+# does not read the channels' stored replyOnlyWhenMentioned, which
+# lane-objects.cjs still sets to true.
 # A fake Slack provider pod replays recorded Events API envelopes to the
 # approval reader's two Slack target routes and the lane checks which bot each
 # message reaches:
@@ -26,6 +31,25 @@
 # without the preload that sees a lane channel (the one the run replaces, or one
 # that starts while the trap deletes the channels) can call slack.com with the
 # tokens generated for the run; the verdict reads only the pod that replaced it.
+# The preload redirects every Slack Web API call of the pod, not only those of
+# the lane's two apps; file downloads still go to Slack. Another Slack channel
+# bound to the same Host sends its bot token to the fake pod, which refuses it
+# without logging it, and that channel has no connected adapter until cleanup.
+# While control-api points at the fake, each Slack call it makes through that
+# setting goes there with the bot token of the Slack channel the call is for,
+# which can be a channel bound to any Host. Those calls are:
+#   - the shared-workspace check at every control-api start (auth.test for each
+#     Slack channel whose bot token it reads, when some Slack channel does not
+#     reply only when mentioned);
+#   - the approval reader's verify-signature route (auth.test, for a request
+#     that needs the bot's user id and finds none cached);
+#   - the sender email lookup (auth.test, then users.info);
+#   - the admin slack-email-permission route (auth.test);
+#   - the approval reader's send-message and update-message routes of a Slack
+#     target (chat.postMessage and chat.update);
+#   - the approval notification delivery worker (conversations.open and
+#     chat.postMessage).
+# The preconditions do not look for other Slack channels.
 #
 # Email link: the fixture's human (workspace.humanUserId) has the email of
 # workspace.users, which must belong to exactly one active Evenfire user (the T2
@@ -361,7 +385,7 @@ cleanup_step() {
 # stderr cannot end it.
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
-  local rc=$? failed=0 name config_file root_file revision_file current loop_end
+  local rc=$? failed=0 name config_file root_file revision_file current loop_end read_status
   trap 'cleanup_signal=1' HUP INT QUIT TERM
   trap '' PIPE
   trap - EXIT
@@ -421,21 +445,35 @@ cleanup() {
     # channels reference, so once the lane's channels are gone it is the pre-run
     # value: wait for that value before waiting for the rollout. The wait is
     # measured with SECONDS, so a sleep that a signal ends early does not
-    # shorten it, and it never runs past cleanup's budget.
+    # shorten it, and it never runs past cleanup's budget. cleanup_step returns
+    # 124 for a read that its limit (the cap or what is left of cleanup's budget)
+    # ends, with an "exceeded" line in cleanup.log, and for a read it does not
+    # start because cleanup's budget is spent, with a "no budget left" line.
+    # Neither gives an answer, so the file is not read after either: an ended
+    # call can leave it empty or partial, and `current` keeps the value of the
+    # last read that answered. After such a read the wait reads again until its
+    # own bound. A spent budget means that bound has passed too, since the bound
+    # is never later than cleanup's deadline, so the wait ends at once with its
+    # did-not-return line. A read that fails with any other status ends the wait
+    # at once.
     revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
     loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
     if [ "$loop_end" -gt "$cleanup_deadline" ]; then
       loop_end=$cleanup_deadline
     fi
+    current=''
     while :; do
+      read_status=0
       cleanup_step 5 "$revision_file" -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" \
-        -o "$CHANNEL_READER_REVISION_JSONPATH" || {
+        -o "$CHANNEL_READER_REVISION_JSONPATH" || read_status=$?
+      if [ "$read_status" -eq 0 ]; then
+        current=''
+        IFS= read -r current <"$revision_file"
+        [ "$current" = "$revision_before" ] && break
+      elif [ "$read_status" -ne 124 ]; then
         failed=1
         break
-      }
-      current=''
-      IFS= read -r current <"$revision_file"
-      [ "$current" = "$revision_before" ] && break
+      fi
       if [ "$SECONDS" -ge "$loop_end" ]; then
         cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run (now ${current:0:12}, before the run ${revision_before:0:12})"
         failed=1
