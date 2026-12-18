@@ -150,6 +150,12 @@ function saltedHash(userId: string, code: string): string {
   })
 }
 
+function sqlStateOf(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' ? code : undefined
+}
+
 function tokenFor(caller: Caller): string {
   if (caller === 'hostBA') {
     return issueMcpHostControlJwt(
@@ -357,6 +363,17 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     return rows[0]
   }
 
+  async function issuingHostRefById(id: string, targetPool: Pool = pool): Promise<string | null> {
+    const { rows } = await targetPool.query<{ issuing_host_ref: string | null }>(
+      `SELECT issuing_host_ref
+         FROM workflow_approval_medium_challenges
+        WHERE id = $1`,
+      [id]
+    )
+    if (!rows[0]) throw new Error(`no challenge row ${id}`)
+    return rows[0].issuing_host_ref
+  }
+
   async function insertRow(targetPool: Pool, row: SeedRow): Promise<string> {
     const { rows } = await targetPool.query<{ id: string }>(
       `INSERT INTO workflow_approval_medium_challenges
@@ -401,6 +418,23 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
       [INDEX_NAME]
     )
     return rows[0]?.indexdef
+  }
+
+  async function issuingHostColumnRows(): Promise<
+    Array<{ column_name: string; is_nullable: string; column_default: string | null }>
+  > {
+    const { rows } = await pool.query<{
+      column_name: string
+      is_nullable: string
+      column_default: string | null
+    }>(
+      `SELECT column_name, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'workflow_approval_medium_challenges'
+          AND column_name = 'issuing_host_ref'`
+    )
+    return rows
   }
 
   function expectIndexOnUnconsumedPending(definition: string | undefined): void {
@@ -657,6 +691,8 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     expect(secondRow.consumed_at).toBeNull()
     expect(firstRow.code_hash).toBe(firstHash)
     expect(secondRow.code_hash).toBe(secondHash)
+    expect(await issuingHostRefById(first.id)).toBeNull()
+    expect(await issuingHostRefById(second.id)).toBeNull()
   })
 
   it('an exact hash has two parts', () => {
@@ -791,7 +827,7 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
             [rows[0]!.pid]
           )
           return waiting.rowCount === 1
-        }, 'the migration to wait for the consumed row')
+        }, 'the migration to wait for the writer')
       } finally {
         await writer.query('COMMIT')
       }
@@ -806,6 +842,157 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     expect(otherConsumed).not.toBeNull()
     expect(otherConsumed!.getTime()).toBeGreaterThan(new Date(consumedAt).getTime())
     expectIndexOnUnconsumedPending(await indexDefinition(target))
+  }, 120_000)
+
+  it('the link-code limits migration adds the issuing Host column to a table without it', async () => {
+    await pool.query(`DROP INDEX IF EXISTS ${INDEX_NAME}`)
+    await pool.query(`ALTER TABLE workflow_approval_medium_challenges DROP COLUMN issuing_host_ref`)
+    expect(await issuingHostColumnRows()).toHaveLength(0)
+
+    await applyWorkflowApprovalLinkCodeLimits(pool)
+
+    expect(await issuingHostColumnRows()).toEqual([
+      { column_name: 'issuing_host_ref', is_nullable: 'YES', column_default: null },
+    ])
+    expectIndexOnUnconsumedPending(await indexDefinition())
+  })
+
+  it('a confirm that locks a pending row while the link-code limits migration runs does not deadlock with it', async () => {
+    const seeded = await createChallengeFor(USER_A, 'tg-a')
+    await pool.query(`DROP INDEX IF EXISTS ${INDEX_NAME}`)
+    await pool.query(`ALTER TABLE workflow_approval_medium_challenges DROP COLUMN issuing_host_ref`)
+
+    const migrationClient = await pool.connect()
+    const confirmClient = await pool.connect()
+    let migrationOpen = false
+    let confirmOpen = false
+    const recordedStatements: string[] = []
+    let releaseMigration!: () => void
+    const migrationMayContinue = new Promise<void>(resolve => {
+      releaseMigration = resolve
+    })
+    let signalPaused!: () => void
+    const migrationPaused = new Promise<void>(resolve => {
+      signalPaused = resolve
+    })
+    const migrationDb: Pick<DbClient, 'query'> = {
+      query: async (text, values) => {
+        recordedStatements.push(text)
+        if (/CREATE UNIQUE INDEX/i.test(text)) {
+          signalPaused()
+          await migrationMayContinue
+        }
+        return migrationClient.query(text, values)
+      },
+    }
+    let migrationError: unknown
+    let confirmError: unknown
+    let confirmRows: Array<{ id: string }> | undefined
+    let confirmRowCount: number | null | undefined
+    let lockWaitObservedBeforeRelease = false
+
+    try {
+      const { rows: pidRows } = await confirmClient.query<{ pid: number }>(
+        'SELECT pg_backend_pid() AS pid'
+      )
+      const confirmPid = pidRows[0]!.pid
+
+      const migrationRun = (async () => {
+        await migrationClient.query('BEGIN')
+        migrationOpen = true
+        await applyWorkflowApprovalLinkCodeLimits(migrationDb)
+        await migrationClient.query('COMMIT')
+        migrationOpen = false
+      })().then(
+        () => undefined,
+        async (error: unknown) => {
+          migrationError = error
+          signalPaused()
+          releaseMigration()
+          if (migrationOpen) {
+            await migrationClient.query('ROLLBACK')
+            migrationOpen = false
+          }
+        }
+      )
+
+      await migrationPaused
+      await confirmClient.query('BEGIN')
+      confirmOpen = true
+      const confirmPromise = confirmClient
+        .query<{ id: string }>(
+          `SELECT c.id,
+                  c.user_id AS "userId",
+                  u.email AS "userEmail",
+                  c.provider_channel_id AS "targetId",
+                  c.expires_at <= NOW() AS "isExpired",
+                  c.consumed_at AS "consumedAt"
+             FROM workflow_approval_medium_challenges c
+             JOIN users u ON u.id = c.user_id
+            WHERE c.id = $1
+              AND c.medium = 'telegram'
+              AND c.provider_user_id = $2
+            FOR UPDATE`,
+          [seeded.challengeId, TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID]
+        )
+        .then(
+          result => {
+            confirmRows = result.rows
+            confirmRowCount = result.rowCount ?? null
+          },
+          (error: unknown) => {
+            confirmError = error
+          }
+        )
+
+      const deadline = Date.now() + 10_000
+      while (Date.now() <= deadline) {
+        const waiting = await pool.query(
+          `SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'`,
+          [confirmPid]
+        )
+        if (waiting.rowCount === 1) {
+          lockWaitObservedBeforeRelease = true
+          break
+        }
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      if (!lockWaitObservedBeforeRelease) {
+        throw new Error('timed out waiting for the confirm to wait for the migration')
+      }
+
+      releaseMigration()
+      await migrationRun
+      await confirmPromise
+      if (confirmError === undefined) {
+        await confirmClient.query('COMMIT')
+        confirmOpen = false
+      }
+    } finally {
+      try {
+        if (migrationOpen) {
+          await migrationClient.query('ROLLBACK')
+          migrationOpen = false
+        }
+        if (confirmOpen) {
+          await confirmClient.query('ROLLBACK')
+          confirmOpen = false
+        }
+      } finally {
+        releaseMigration()
+        migrationClient.release()
+        confirmClient.release()
+      }
+    }
+
+    expect(sqlStateOf(migrationError)).not.toBe('40P01')
+    expect(sqlStateOf(confirmError)).not.toBe('40P01')
+    expect(migrationError).toBeUndefined()
+    expect(confirmError).toBeUndefined()
+    expect(confirmRowCount).toBe(1)
+    expect(confirmRows?.map(row => row.id)).toEqual([seeded.challengeId])
+    expect(recordedStatements).toHaveLength(3)
+    expect(lockWaitObservedBeforeRelease).toBe(true)
   }, 120_000)
 
   it('a create and a confirm of one code leave a previous-image row of that code untouched', async () => {
@@ -995,7 +1182,7 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     expect(Number(accounts.rows[0]!.count)).toBe(0)
   })
 
-  it('answers challenge_not_found when the request also names a channel of another Host', async () => {
+  it("a consumed code of the caller's channel answers consumed when the request also names a channel of another Host", async () => {
     const N = '191919'
     const yRow = await createChallengeFor(USER_A, 'tg-a', [N])
     await consumeRow(yRow.challengeId)
@@ -1006,20 +1193,60 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     const withBoth = await confirmRequest('hostA', N, target('tg-a', HOST_A), [
       target('tg-b', HOST_B),
     ])
-    expect(withBoth.status).toBe(404)
-    expect(withBoth.body).toEqual({ error: 'challenge_not_found' })
-    // Witness: the lookup ran and read only X, the other Host's channel.
+    expect(withBoth.status).toBe(409)
+    expect(withBoth.body).toEqual({ error: 'challenge_consumed' })
+    // Witness: the lookup ran and read only the caller's channel.
     expect(challengeReads()).toBe(1)
-    expect(channelReads('tg-b')).toBe(1)
-    expect(channelReads('tg-a')).toBe(0)
-    expect(mutateResource).not.toHaveBeenCalled()
-    expect((await rowById(xRow.challengeId)).consumed_at).toBeNull()
-
-    const onlyY = await confirm('hostA', N, 'tg-a')
-    expect(onlyY.status).toBe(409)
-    expect(onlyY.body).toEqual({ error: 'challenge_consumed' })
     expect(channelReads('tg-a')).toBe(1)
     expect(channelReads('tg-b')).toBe(0)
+    expect(mutateResource).not.toHaveBeenCalled()
+    expect(await rowById(xRow.challengeId)).toEqual(xBefore)
+
+    const throughB = await confirm('hostB', N, 'tg-b')
+    expect(throughB.status).toBe(200)
+    expect(throughB.body).toMatchObject({ ok: true, userEmail: EMAIL_B })
+    expect((await rowById(xRow.challengeId)).consumed_at).not.toBeNull()
+  })
+
+  it('an issued code stores the Host of its channel', async () => {
+    const onA = await createChallengeFor(USER_A, 'tg-a')
+    const onB = await createChallengeFor(USER_B, 'tg-b')
+    expect(await issuingHostRefById(onA.challengeId)).toBe(HOST_A)
+    expect(await issuingHostRefById(onB.challengeId)).toBe(HOST_B)
+  })
+
+  it('a verification without a stored Host is not found', async () => {
+    const N = '212121'
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO workflow_approval_medium_challenges
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          code_hash, expires_at, issuing_host_ref)
+       VALUES ($1, 'telegram', $2, NULL, $3, $4, NOW() + interval '2 minutes', NULL)
+       RETURNING id`,
+      [USER_A, TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID, TARGET_A, telegramProviderEventCodeHash(N)]
+    )
+    const id = rows[0]!.id
+
+    const missing = await confirm('hostA', N, 'tg-a')
+    expect(missing.status).toBe(404)
+    expect(missing.body).toEqual({ error: 'challenge_not_found' })
+    // Witness: the lookup ran and made no channel read.
+    expect(challengeReads()).toBe(1)
+    expect(channelReads('tg-a')).toBe(0)
+    expect((await rowById(id)).consumed_at).toBeNull()
+
+    const stored = await pool.query(
+      `UPDATE workflow_approval_medium_challenges
+          SET issuing_host_ref = $2
+        WHERE id = $1`,
+      [id, HOST_A]
+    )
+    expect(stored.rowCount).toBe(1)
+    const answered = await confirm('hostA', N, 'tg-a')
+    expect(answered.status).toBe(200)
+    expect(answered.body).toMatchObject({ ok: true, userEmail: EMAIL_A })
+    expect(channelReads('tg-a')).toBe(1)
+    expect((await rowById(id)).consumed_at).not.toBeNull()
   })
 
   it('a retired expired row answers consumed', async () => {
@@ -1044,10 +1271,10 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     expect(channelReadCalls()).toBe(1)
 
     const both = await confirmRequest('hostA', N, target('tg-a', HOST_A), [target('tg-b', HOST_B)])
-    expect(both.status).toBe(404)
-    expect(both.body).toEqual({ error: 'challenge_not_found' })
-    expect(channelReads('tg-b')).toBe(1)
-    expect(channelReads('tg-a')).toBe(0)
+    expect(both.status).toBe(409)
+    expect(both.body).toEqual({ error: 'challenge_consumed' })
+    expect(channelReads('tg-a')).toBe(1)
+    expect(channelReads('tg-b')).toBe(0)
     expect(channelReadCalls()).toBe(1)
   })
 })
