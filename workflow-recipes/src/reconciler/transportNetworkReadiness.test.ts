@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
 import type { WorkflowRecipeCRD } from '../types'
+import { captureLogger } from './__tests__/captureLogger'
 import { WorkflowRecipeReconciler } from './workflowRecipeReconciler'
 
 // Pins the documented per-transport ordering contract in
@@ -65,12 +66,13 @@ function reconciler() {
 }
 
 describe('waitForTransportNetworkReadiness: per-transport ordering contract', () => {
-  let warn: ReturnType<typeof vi.spyOn>
+  let warn: ReturnType<typeof captureLogger>
 
   beforeEach(() => {
     mockWaitForNetworkReady.mockReset()
     mockWaitForExternalEgressReady.mockReset()
-    warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    // The reconciler warns through the service logger, not console.
+    warn = captureLogger('warn')
   })
 
   afterEach(() => {
@@ -90,7 +92,9 @@ describe('waitForTransportNetworkReadiness: per-transport ordering contract', ()
     ).resolves.toBeUndefined()
 
     expect(mockWaitForNetworkReady).toHaveBeenCalledTimes(1)
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('test-recipe-tool'))
+    expect(warn).toHaveBeenCalledWith('Generic network readiness not confirmed', {
+      value1: 'test-recipe-tool',
+    })
   })
 
   it('does not warn when the generic stdio workload does confirm network-ready', async () => {
