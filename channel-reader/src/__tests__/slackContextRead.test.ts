@@ -279,6 +279,17 @@ describe('slackContextRead', () => {
     expect(twoPages.omittedEarlier).toBe(1)
   })
 
+  it('a reply that rolled off the window does not re-enter it when a later page repeats it (Z-L4)', () => {
+    const window = new SlackThreadWindow(ROOT_TS, ts(9_999), 2)
+    const [r1, r2, r3, r4] = [1, 2, 3, 4].map(index => msg(index, MEMBER_IDS[0]))
+    window.addPage([r1!, r2!, r3!, r4!])
+    window.addPage([r1!, r2!])
+
+    const result = window.result()
+    expect(result.messages.map(message => message.ts)).toEqual([ts(3), ts(4)])
+    expect(result.omittedEarlier).toBe(2)
+  })
+
   it('window at read time (R73): (a) messages after the trigger are read; (b) an old edited mention reads the newest N only', () => {
     const trigger = ts(10)
     // (a) thread: two replies posted after the trigger and before the read.

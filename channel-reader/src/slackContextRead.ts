@@ -186,10 +186,14 @@ export interface SlackContextWindow {
 
 /**
  * The rolling window of a thread read. `conversations.replies` is paged to its
- * end (at most `SLACK_CONTEXT_THREAD_MAX_PAGES` pages), oldest first; the window keeps the root (the message whose `ts` is the
- * inbound thread ts) once, outside the count, and the newest `maxMessages`
- * other replies. The triggering message is skipped, and a message whose `ts`
- * the window already holds is dropped on whichever page it comes back (R72).
+ * end (at most `SLACK_CONTEXT_THREAD_MAX_PAGES` pages), oldest first; the
+ * window keeps the root (the message whose `ts` is the inbound thread ts)
+ * once, outside the count, and the newest `maxMessages` other replies. The
+ * triggering message is skipped, and a message whose `ts` the read already
+ * returned is dropped on whichever page it comes back (R72), also after it
+ * rolled off the window. The set of seen ts is bounded by the page cap: at
+ * most `SLACK_CONTEXT_REPLIES_PAGE_LIMIT * SLACK_CONTEXT_THREAD_MAX_PAGES`
+ * entries plus the root.
  */
 export class SlackThreadWindow {
   private root: SlackContextRawMessage | null = null
@@ -213,8 +217,7 @@ export class SlackThreadWindow {
       }
       this.replies.push(message)
       if (this.replies.length > this.maxMessages) {
-        const oldest = this.replies.shift() as SlackContextRawMessage
-        this.held.delete(oldest.ts)
+        this.replies.shift()
         this.rolledOff += 1
       }
     }
