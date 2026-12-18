@@ -1,0 +1,207 @@
+/**
+ * Smoke tests for the helper sub-agent harness extensions that stage 2 tests
+ * build on. Each test drives one harness item on a stage 1 turn: the parent
+ * makes a manual connector call, which opens the parent's own approval card.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ToolCall } from '../../core/types'
+import {
+  HARNESS_SENDER,
+  HARNESS_UNKNOWN_CHANNEL_TYPE,
+  type HarnessChannelType,
+  type SubAgentHarness,
+  createSubAgentHarness,
+} from './helpers/subAgentHarness'
+
+const connectorCall = (id: string): ToolCall => ({
+  id,
+  name: 'jira__create',
+  arguments: { query: 'smoke' },
+})
+
+const cardOptions = {
+  channelType: 'rpc' as const,
+  mode: 'manual' as const,
+  ceiling: 'manual' as const,
+  mcpTools: [{ name: 'jira__create', server: 'jira' }],
+}
+
+describe('sub-agent harness: turns that wait on a card', () => {
+  let harness: SubAgentHarness | undefined
+
+  afterEach(async () => {
+    await harness?.dispose()
+    harness = undefined
+  })
+
+  it('an rpc message carries its Host ref as the channel id', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
+    })
+    await harness.runTurn()
+    const channel = harness.channelOf()
+    expect(channel.channelId).toBe('fixture-host')
+    // The binding check accepts the id the originating message carries.
+    const approved = await harness.decide('approve', channel)
+    expect(approved).toEqual({ success: true })
+  })
+
+  it('startTurn returns once the turn starts and waitForCard resolves on the next suspend', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
+    })
+    const card = harness.waitForCard()
+    const started = await harness.startTurn()
+    expect(started.taskId).toBe(harness.currentTaskId)
+    await card
+    await started.settled
+    expect(harness.agent.getPendingApprovals()).toHaveLength(1)
+    expect(harness.toolSpy('jira__create').count).toBe(0)
+  })
+
+  it('decide approves the parent card through the route path and the call runs once', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
+    })
+    const started = await harness.startTurn()
+    await harness.waitForCard()
+    await started.settled
+
+    const result = await harness.decide('approve', {
+      userId: HARNESS_SENDER,
+      channelType: 'rpc',
+      channelId: 'fixture-host',
+    })
+    expect(result.success).toBe(true)
+    await vi.waitFor(() => expect(harness!.toolSpy('jira__create').count).toBe(1))
+    expect(harness.toolSpy('jira__create').count).toBe(1)
+    expect(harness.agent.getPendingApprovals()).toEqual([])
+  })
+
+  it('decide rejects a decision that names another channel id and the card stays open', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
+    })
+    const started = await harness.startTurn()
+    await harness.waitForCard()
+    await started.settled
+
+    const rejected = await harness.decide('approve', {
+      userId: HARNESS_SENDER,
+      channelType: 'rpc',
+      channelId: 'harness-rpc-channel',
+    })
+    expect(rejected.success).toBe(false)
+    expect(rejected.error).toContain('channel')
+    const denied = await harness.decide('deny', {
+      userId: HARNESS_SENDER,
+      channelType: 'rpc',
+      channelId: 'harness-rpc-channel',
+    })
+    expect(denied.success).toBe(false)
+    expect(harness.toolSpy('jira__create').count).toBe(0)
+    expect(harness.agent.getPendingApprovals()).toHaveLength(1)
+  })
+
+  it('multi-chat mode runs two chats through a real SessionProcessor', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      maxConcurrent: 2,
+      chats: { other: { sender: 'harness-other-user' } },
+      script: {
+        parent: [[connectorCall('c1')], [connectorCall('c2')], 'parent after', 'parent after'],
+        helpers: {},
+      },
+    })
+    expect(harness.sessionProcessor).toBeDefined()
+    const first = await harness.startTurn()
+    const second = await harness.startTurn('another chat', { chat: 'other' })
+    await Promise.all([first.settled, second.settled])
+
+    expect(harness.chatSessionKey()).not.toBe(harness.chatSessionKey('other'))
+    const pending = harness.agent.getPendingApprovals()
+    expect(pending.map(p => p.userId).sort()).toEqual(['harness-other-user', HARNESS_SENDER])
+    // Each chat's card is decided by its own sender and channel.
+    const other = harness.channelOf('other')
+    const result = await harness.decide('approve', {
+      ...other,
+      requestId: pending.find(p => p.userId === other.userId)!.requestId,
+    })
+    expect(result.success).toBe(true)
+    // The first chat's sender cannot decide the other chat's card.
+    const crossed = await harness.decide('approve', {
+      ...harness.channelOf(),
+      requestId: pending.find(p => p.userId === HARNESS_SENDER)!.requestId,
+      userId: 'harness-other-user',
+    })
+    expect(crossed.success).toBe(false)
+  })
+
+  it.each<HarnessChannelType>(['teams', 'telegram', 'cli', HARNESS_UNKNOWN_CHANNEL_TYPE])(
+    'a turn runs on channel type %s',
+    async channelType => {
+      harness = createSubAgentHarness({
+        channelType,
+        mode: 'allow_all',
+        script: { parent: ['parent says hi'], helpers: {} },
+      })
+      await harness.runTurn()
+      expect(harness.replies).toEqual(['parent says hi'])
+      expect((await harness.liveConversation()).channel_type).toBe(channelType)
+    }
+  )
+
+  it('taskTokenCap sets the per-task token cap on the turn', async () => {
+    const script = {
+      parent: [[connectorCall('c1')], 'parent after'] as Array<ToolCall[] | string>,
+      helpers: {},
+    }
+    const uncapped = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      mcpTools: [{ name: 'jira__create', server: 'jira' }],
+      script,
+    })
+    await uncapped.runTurn()
+    const uncappedCalls = uncapped.modelCalls.filter(c => c.role === 'parent').length
+    await uncapped.dispose()
+    expect(uncappedCalls).toBe(2)
+
+    // Each scripted model call reports 10 tokens, so a cap of 5 cuts the task
+    // after its first call.
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      mcpTools: [{ name: 'jira__create', server: 'jira' }],
+      taskTokenCap: 5,
+      script,
+    })
+    await harness.runTurn()
+    expect(harness.modelCalls.filter(c => c.role === 'parent').length).toBeLessThan(uncappedCalls)
+  })
+
+  it('classifyCommand answers each command with its own verdict', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      classifyCommand: { 'ls -la': 'APPROVE', 'rm -rf': 'ESCALATE' },
+      classify: () => 'DENY',
+      script: { parent: ['parent says hi'], helpers: {} },
+    })
+    const verdict = async (command: string) =>
+      (
+        await harness!.provider.completeSingleTurn(
+          [{ role: 'user', content: `classify: ${command}` }],
+          {}
+        )
+      ).content
+    expect(await verdict('ls -la /srv')).toBe('APPROVE')
+    expect(await verdict('rm -rf /srv')).toBe('ESCALATE')
+    // A command with no scripted verdict falls through to `classify`.
+    expect(await verdict('cat notes')).toBe('DENY')
+    expect(harness.classifierCalls).toHaveLength(3)
+  })
+})
