@@ -7,11 +7,13 @@
  * (`reconstruct.ts`), so reading them raw would abort a healthy long-lived
  * session. Instead the task snapshots those counters at start
  * (`snapshotTaskTokenBaseline`) and the loop compares `current − baseline`
- * before each LLM call (`evaluateTaskBrake`).
+ * before each LLM call (`evaluateTaskBrake`). A helper's model port compares
+ * again once the helper's model slot is granted, because sibling helpers of
+ * the same task spend on the same counters while it waits.
  *
- * Pure + dependency-free (only `BudgetPrice` from `./types`): no network, no
- * `this`, trivially unit-testable, and a total no-op when no per-task cap is
- * configured.
+ * The functions are pure + dependency-free (only `BudgetPrice` from
+ * `./types`): no network, no `this`, trivially unit-testable, and a total
+ * no-op when no per-task cap is configured.
  */
 import type { BudgetPrice } from './types'
 
@@ -61,6 +63,19 @@ export interface TaskBrakeTrip {
   limit: number
   /** The task's delta spend that exceeded it (tokens, or cost in the unit). */
   spent: number
+}
+
+/**
+ * Thrown in place of a model call when the task is already over its per-task
+ * cap at the moment the call would be sent. The call never reaches the
+ * provider. The tool-use loop ends with the same `task_budget` result its own
+ * check gives, so the refusal is never handled as a provider failure.
+ */
+export class TaskBrakeTripError extends Error {
+  constructor(readonly trip: TaskBrakeTrip) {
+    super(`Per-task ${trip.unit} cap reached before the model call was sent`)
+    this.name = 'TaskBrakeTripError'
+  }
 }
 
 /**

@@ -89,6 +89,21 @@ describe('executeSingleTool — T1.5 spillover wiring', () => {
     await fs.rm(workspace, { recursive: true, force: true })
   })
 
+  it('two configs with different spilloverKeyPrefix and the same call id store two entries', async () => {
+    const big = 'X'.repeat(512)
+    const run = (spilloverKeyPrefix: string) =>
+      executeSingleTool(
+        { id: 'call-1', name: 'file_read', arguments: {} },
+        {
+          ...configFor({ tools: [tool('file_read', big)], storage, taskId: 'taskP' }),
+          spilloverKeyPrefix,
+        }
+      )
+    const [a, b] = [await run('h1-'), await run('h2-')]
+    expect(a.spillover_ref).toBe('spillover://taskP/h1-call-1.json')
+    expect(b.spillover_ref).toBe('spillover://taskP/h2-call-1.json')
+  })
+
   it('persists oversized output and replaces content with the summary JSON', async () => {
     const big = 'X'.repeat(512)
     const events = new SimpleEventEmitter()

@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import type { ThemeMode } from '@/uiTypes'
 
 /**
  * De-modalized markdown/text preview body (spec 18 §3.B.2): the rendered
@@ -6,6 +7,7 @@ import type { ReactNode } from 'react'
  * the surviving modal and `FilePreviewPage`.
  */
 export type GfsMarkdownPreviewBodyProps = {
+  appearance?: ThemeMode
   byteLength: number
   /**
    * Bumped when the server publishes a newer version of the same file. The body
@@ -29,21 +31,19 @@ export type GfsMarkdownPreviewBodyProps = {
 export type GfsMermaidDiagramProps = {
   /** Text of the fence, exactly as it appears inside `pre > code`. */
   source: string
-  onOpenViewer?: (source: string, image: HTMLImageElement, opener: HTMLButtonElement) => void
+  appearance?: ThemeMode
+  onOpenViewer?: (fenceId: string, opener: HTMLButtonElement) => void
+  renderViewer?: (fenceId: string, src: string | undefined, fallback: ReactNode) => ReactNode
 }
 
 export type GfsMermaidViewerSelection = {
-  source: string
-  src: string
+  fenceId: string
   opener: HTMLButtonElement
   covered: HTMLElement
   pane: HTMLElement
 }
 
-/**
- * Outcome of rendering one Mermaid source. It carries the source it was
- * rendered from, so a result is only ever shown for that same source.
- */
-export type GfsMermaidDiagramResult =
-  | { source: string; status: 'ready'; src: string }
-  | { source: string; status: 'failed' }
+export type GfsMermaidDiagramState = {
+  request: { source: string; appearance: ThemeMode }
+  result: { status: 'ready'; src: string } | { status: 'failed' } | null
+}

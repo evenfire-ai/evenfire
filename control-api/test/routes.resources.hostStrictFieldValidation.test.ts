@@ -200,6 +200,29 @@ describe('Host writes with strict field validation', () => {
     expect(hostReplaces(h).map(write => write.fieldValidation)).toEqual(['Strict'])
   })
 
+  it('v0.12.1: an approval change that carries spec.subAgents answers the ordinary 422 naming it and stores nothing', async () => {
+    const h = seeded('v0.12.1')
+    const read = await readHost(h)
+    const before = storedSpec(h)
+
+    const res = await put(h, read.resourceVersion, {
+      ...withApproval(read, { defaultPolicy: 'designated_approvers' }),
+      subAgents: { enabled: true, helperTimeoutSeconds: 300 },
+    })
+
+    expect(res.status).toBe(422)
+    expect(res.body).toEqual({
+      errors: [
+        {
+          field: 'spec.subAgents',
+          message: "spec.subAgents is not in this cluster's Host schema",
+        },
+      ],
+    })
+    expect(storedSpec(h)).toEqual(before)
+    expect(hostReplaces(h).map(write => write.fieldValidation)).toEqual(['Strict'])
+  })
+
   it('an approval change is sent with Strict, and a write that changes no approval field sends no option', async () => {
     const h = seeded('current')
 

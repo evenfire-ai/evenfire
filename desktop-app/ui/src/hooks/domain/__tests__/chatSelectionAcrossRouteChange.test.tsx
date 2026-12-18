@@ -28,6 +28,7 @@ import {
   extendMockClerumForAppController,
   renderAppController,
 } from './__fixtures__/appControllerHarness'
+import { catalogRows } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -42,6 +43,13 @@ beforeEach(() => {
     () => `uuid-${++uuidCounter}` as `${string}-${string}-${string}-${string}-${string}`
   )
   clerum = installMockClerum()
+  // The chats of the index are server sessions: the catalog lists them too.
+  clerum.catalogServer.setRows(
+    catalogRows([
+      { agent: 'agent-x', chatId: 'c-newest', lastActivityAt: '2026-05-03T00:00:00Z' },
+      { agent: 'agent-x', chatId: 'c-old', lastActivityAt: '2026-05-01T00:00:00Z' },
+    ])
+  )
 })
 
 afterEach(() => {

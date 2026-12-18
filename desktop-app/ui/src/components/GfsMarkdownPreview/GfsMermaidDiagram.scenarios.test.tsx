@@ -85,30 +85,32 @@ describe('MermaidDiagram (spec 140 render A3 rows)', () => {
     expect(shown.height).toBe(String(FAKE_DIAGRAM_HEIGHT))
     expect(codeTexts(container)).toEqual([])
     expect(container.querySelector('svg, script, iframe, foreignObject')).toBeNull()
-    expect(fakeMermaid.initialize).toHaveBeenCalledWith({
-      startOnLoad: false,
-      securityLevel: 'strict',
-      theme: 'neutral',
-      htmlLabels: false,
-      suppressErrorRendering: true,
-      // Mermaid 12.3.0's default secure keys plus the label/theme/CSS/font keys.
-      secure: [
-        'secure',
-        'securityLevel',
-        'startOnLoad',
-        'maxTextSize',
-        'suppressErrorRendering',
-        'maxEdges',
-        'htmlLabels',
-        'theme',
-        'themeCSS',
-        'themeVariables',
-        'fontFamily',
-        'altFontFamily',
-        'darkMode',
-        'look',
-      ],
-    })
+    expect(fakeMermaid.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        theme: 'neutral',
+        htmlLabels: false,
+        suppressErrorRendering: true,
+        // Mermaid 12.3.0's default secure keys plus the label/theme/CSS/font keys.
+        secure: [
+          'secure',
+          'securityLevel',
+          'startOnLoad',
+          'maxTextSize',
+          'suppressErrorRendering',
+          'maxEdges',
+          'htmlLabels',
+          'theme',
+          'themeCSS',
+          'themeVariables',
+          'fontFamily',
+          'altFontFamily',
+          'darkMode',
+          'look',
+        ],
+      })
+    )
   })
 
   it('exposes the ready diagram through a named keyboard-operable preview opener', async () => {
@@ -141,17 +143,18 @@ describe('MermaidDiagram (spec 140 render A3 rows)', () => {
 
     await act(async () => loads[0]!.resolve())
     await flush()
-    // The load completed (positive) but its stale continuation rendered nothing.
-    expect(fakeMermaid.initialize).toHaveBeenCalledTimes(1)
+    // The cached import resolves without changing config for the retired request.
+    expect(fakeMermaid.initialize).not.toHaveBeenCalled()
     expect(fakeMermaid.render).not.toHaveBeenCalled()
 
     const again = render(<MermaidDiagram source={A} />)
     await flush()
     expect(importer).toHaveBeenCalledTimes(1)
+    expect(fakeMermaid.initialize).toHaveBeenCalledTimes(1)
     expect(shownSources(again.container)).toEqual([A])
   })
 
-  it('T-R3: diagrams mounting together share one import and one initialize, and both render', async () => {
+  it('T-R3: diagrams mounting together share one import and initialize each admitted render', async () => {
     const importer = vi.fn(() => import('mermaid'))
     resetGfsMermaidForTests(importer)
     const { container } = render(
@@ -164,29 +167,29 @@ describe('MermaidDiagram (spec 140 render A3 rows)', () => {
 
     expect(shownSources(container)).toEqual([A, B])
     expect(container.querySelector('p.da-gfs-markdown-mermaid__note')).toBeNull()
-    // Cost bound (C1): both diagrams waited on the same single-flight load.
+    // Both diagrams share the lazy import and each initialized its own native render.
     expect(importer).toHaveBeenCalledTimes(1)
-    expect(fakeMermaid.initialize).toHaveBeenCalledTimes(1)
+    expect(fakeMermaid.initialize).toHaveBeenCalledTimes(2)
   })
 
-  it.each([
-    ['new render first', [B, A]],
-    ['stale render first', [A, B]],
-  ])(
-    'T-R4: a source change during render shows only the newest result (%s)',
-    async (_order, releaseOrder) => {
+  it.each([A, BROKEN])(
+    'T-R4: a stale admitted render settles before the current source can render (%s)',
+    async previous => {
       fakeMermaid.mode = 'manual'
-      const view = render(<MermaidDiagram source={A} />)
+      fakeMermaid.invalid.add(BROKEN)
+      const view = render(<MermaidDiagram source={previous} />)
       await flush()
       view.rerender(<MermaidDiagram source={B} />)
       await flush()
-      expect(fakeMermaid.pending.map(entry => entry.source)).toEqual([A, B])
+      expect(fakeMermaid.pending.map(entry => entry.source)).toEqual([previous])
 
-      for (const source of releaseOrder) {
-        await act(async () => fakeMermaid.releaseRender(source))
-        await flush()
-        expect(shownSources(view.container)).not.toContain(A)
-      }
+      await act(async () => fakeMermaid.releaseRender(previous))
+      await flush()
+      expect(shownSources(view.container)).toEqual([])
+      expect(view.container.querySelector('p.da-gfs-markdown-mermaid__note')).toBeNull()
+      expect(fakeMermaid.pending.map(entry => entry.source)).toEqual([B])
+      await act(async () => fakeMermaid.releaseRender(B))
+      await flush()
       expect(shownSources(view.container)).toEqual([B])
     }
   )
