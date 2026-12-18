@@ -25,6 +25,7 @@ const chatListValue = {
   chatList: [],
   chatListLoading: false,
   sessionStateByChatId: {},
+  sessionUnion: [],
 }
 const addComposerImageAttachments = vi.fn()
 const addComposerReferenceAttachments = vi.fn()

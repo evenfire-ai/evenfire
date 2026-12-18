@@ -19,6 +19,7 @@ vi.mock('@contexts/ChatListContext', () => ({
     activeChatId: null,
     latestChatSessions: [],
     latestChatSessionsLoading: false,
+    sessionUnion: [],
     sessionStateByChatKey: {},
   }),
 }))
@@ -39,7 +40,7 @@ vi.mock('@contexts/NavigationContext', () => ({
 }))
 // The real hook reads the access catalog through TanStack Query.
 vi.mock('@hooks/domain/useAgentsDataController', () => ({
-  useAgentsDataController: () => ({ agentDisplayByName: {} }),
+  useAgentsDataController: () => ({ agentDisplayByName: {}, agentNames: [] }),
 }))
 
 // This row stands in for the tree, without its GFS data, and mounts the real
@@ -91,6 +92,7 @@ function CompactDrawer() {
     onNewChat: vi.fn(),
     onOpenSandboxUiApp: vi.fn(),
     onSelect: vi.fn(),
+    onShowAllSessions: vi.fn(),
     onOpenFilesSection: vi.fn(),
     onOpenPreviewSection: vi.fn(),
     pushToast: vi.fn(),

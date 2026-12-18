@@ -41,6 +41,8 @@ export function mapKindToRoute(tab: WorkspaceTab | undefined): NavItem {
       return DESKTOP_ROUTES.preview
     case 'editor':
       return DESKTOP_ROUTES.editor
+    case 'sessions':
+      return DESKTOP_ROUTES.sessions
     case 'settings':
       return SETTINGS_SECTION_TO_ROUTE[tab.settings?.section ?? 'settings']
   }

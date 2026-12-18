@@ -31,6 +31,7 @@ import {
   type HostAuthorityStore,
   createHostAuthorityStore,
 } from '../lib/hostAuthorityStore'
+import { PROBE_TIMEOUT_MS } from '../lib/hostWakeStore'
 import { reportPresentationError } from '../lib/presentationInvalidation'
 import {
   type PresentationIdentity,
@@ -66,7 +67,6 @@ import { useChannelNotificationPreferencesController } from './domain/useChannel
 import { useConnectorsController } from './domain/useConnectorsController'
 import { useContextsDataController } from './domain/useContextsDataController'
 import { useDesktopController } from './domain/useDesktopController'
-import { useHostPrewarmController } from './domain/useHostPrewarmController'
 import { useMcpServerController } from './domain/useMcpServerController'
 import { useMcpServersDataController } from './domain/useMcpServersDataController'
 import { useNavigationController } from './domain/useNavigationController'
@@ -81,7 +81,7 @@ import {
   createResetWorkflowSelection,
 } from './domain/useWorkflowController.types'
 import { scheduleAfterFirstPaint } from './scheduleAfterFirstPaint'
-import { useChatStore } from './useChatStore'
+import { useMountedHostWakeStore } from './useMountedHostWakeStore'
 
 // U5 cold-start buffer: how long an OAuth completion whose sessions are not yet
 // seeded is retried against later snapshots before it is discarded. Long enough
@@ -492,18 +492,31 @@ export function useAppController() {
     hostAuthority.reset()
     setHostAuthorityRevision(revision => revision + 1)
   }, [authorityScope, hostAuthority])
-  const { invalidateSessionCatalog } = useChatStore()
+  const hostWakeStore = useMountedHostWakeStore({
+    wakeHost: (agentRef, options) => window.clerum.rpc.wakeHost(agentRef, options),
+    getHostStatus: (agentRef, options) =>
+      window.clerum.rpc.getHostStatus(agentRef, undefined, options),
+    isHostAccessBlocked: agentRef => hostAuthority.isBlocked(agentRef),
+  })
+  useEffect(() => {
+    hostWakeStore.resetScope()
+  }, [authorityScope, hostWakeStore])
   const blockHostAccess = useCallback(
     (agentRef: string, kind: HostAuthorityHoldKind) => {
-      // F4: a catalog request issued before the hold must not be shared with a
+      // F4: a wake answer issued before the hold must not be shared with a
       // reader that starts after `verifyHostAccess` releases it.
-      invalidateSessionCatalog(agentRef)
+      // Not fatal to the hold: the hold itself is renderer state. A lost call
+      // lets a later wake reuse an answer from before the hold: a non-fresh one
+      // for the cache window, a fresh one for the first 5s after that answer.
+      void window.clerum.rpc.invalidateWake(agentRef).catch(error => {
+        console.warn(`[HostAuthority] invalidateWake failed host=${agentRef}:`, error)
+      })
       if (!hostAuthority.hold(agentRef, kind)) return
       setHostAuthorityRevision(revision => revision + 1)
       if (selectedAgentRef.current === agentRef) nav.setSelectedAgent(null)
       void agentsData.refresh()
     },
-    [agentsData.refresh, hostAuthority, invalidateSessionCatalog, nav.setSelectedAgent]
+    [agentsData.refresh, hostAuthority, nav.setSelectedAgent]
   )
   const onHostAccessRevoked = useCallback(
     (agentRef: string) => blockHostAccess(agentRef, 'revoked'),
@@ -513,13 +526,23 @@ export function useAppController() {
     (agentRef: string) => blockHostAccess(agentRef, 'uncertain'),
     [blockHostAccess]
   )
+  // A held host is released only by a fresh answer from the server about this
+  // host: a wake (which also asks it to wake) or, when the caller must not
+  // wake it (implicit re-selection), a status probe that needs the host up.
   const verifyHostAccess = useCallback(
-    async (agentRef: string): Promise<boolean> => {
+    async (agentRef: string, options: { wake?: boolean } = {}): Promise<boolean> => {
       const heldAtEpoch = hostAuthority.heldAtEpoch(agentRef)
       if (heldAtEpoch === undefined) return true
       const scope = authorityScopeRef.current
       try {
-        await window.clerum.rpc.listSessions(agentRef, undefined, { agent: agentRef, limit: 1 })
+        if (options.wake === false) {
+          await window.clerum.rpc.getHostStatus(agentRef, undefined, {
+            timeoutMs: PROBE_TIMEOUT_MS,
+          })
+        } else {
+          const answer = await window.clerum.rpc.wakeHost(agentRef, { fresh: true })
+          if (answer.status === 'unavailable') return false
+        }
       } catch {
         return false
       }
@@ -611,6 +634,7 @@ export function useAppController() {
     isCurrentBlankDraftOwner: nav.isCurrentBlankDraftOwner,
     publishFirstSendChat: nav.publishFirstSendChat,
     chatAuthorityTeamId: principalTeamId,
+    hostWakeStore,
   })
   const handleSendAgentMessage = useCallback(
     async (text: string, workspaceTabId?: string | null) => {
@@ -688,7 +712,7 @@ export function useAppController() {
   // there loses the auto-resume. Instead, an empty resolve buffers the completion
   // (bounded TTL) and the store `subscribe` re-evaluates it on EVERY snapshot
   // change until its deadline. The buffered entry is kept — not dropped on the
-  // first match — because the real seam (`seedSessionSnapshots`) dispatches one
+  // first match — because the real seam (`seedCatalogSnapshots`) dispatches one
   // session per snapshot, so siblings on the SAME server surface across separate
   // notifications; keeping the entry alive lets every one of them resume within
   // the window (the per-user grant is global to the user). A resumed conversation
@@ -751,12 +775,6 @@ export function useAppController() {
     navItem: nav.navItem,
     isAuthenticated: auth.isAuthenticated,
     agentProviderByName: agentsData.agentProviderByName,
-  })
-
-  // ─── Host pre-warm (authenticated catalog only — see the hook's anti-flapping doc) ───
-  useHostPrewarmController({
-    agentNames: agentsData.agentNames,
-    isAuthenticated: auth.isAuthenticated && postPaintDataReady,
   })
 
   // ─── Desktop ───
@@ -1386,7 +1404,6 @@ export function useAppController() {
       options: {
         selectLatest?: boolean
         chatId?: string
-        isRemote?: boolean
         title?: string
         // When true, drive the chat controller (pending selection + selectedAgent)
         // WITHOUT flipping `navItem` to the chat route. The chat-drawer coexists
@@ -1395,6 +1412,12 @@ export function useAppController() {
         keepNavItem?: boolean
         workspaceTabId?: string
         navigationIntentAlreadyStarted?: boolean
+        /**
+         * `false` for implicit picks (the chat page's latest-agent default,
+         * the Chats nav entry): they must not wake a host the user did not
+         * choose. Opening a chat (`chatId`) wakes through the chat switch.
+         */
+        wake?: boolean
       } = {}
     ) => {
       if (!agentName) return
@@ -1461,19 +1484,21 @@ export function useAppController() {
       } else if (options.keepNavItem && targetChatId) {
         nav.rememberDrawerChatBinding(agentName, targetChatId)
       }
+      // After the blank-tab guard: a selection it drops opens no host to wake.
+      if (!targetChatId && options.wake !== false) {
+        void hostWakeStore.requestWake(agentName, { reason: 'intent' })
+      }
       const pendingSelectionOptions: {
         selectLatest: boolean
         suppressAutoSelect: boolean
         deferSwitch: boolean
         title?: string
-        isRemote?: boolean
       } = {
         selectLatest: shouldSelectLatest,
         suppressAutoSelect: !shouldSelectLatest && !targetChatId,
         deferSwitch: options.keepNavItem === true,
       }
       if (options.title) pendingSelectionOptions.title = options.title
-      if (options.isRemote !== undefined) pendingSelectionOptions.isRemote = options.isRemote
       chat.setPendingChatSelection(agentName, targetChatId || null, pendingSelectionOptions)
       if (!targetChatId) {
         chat.clearActiveChat()
@@ -1517,6 +1542,7 @@ export function useAppController() {
       chat.setPendingChatSelection,
       chat.switchToChat,
       fullSetStatus,
+      hostWakeStore,
       nav.activateChatTab,
       nav.navItem,
       nav.prepareDrawerBlankChatTab,
@@ -1535,7 +1561,7 @@ export function useAppController() {
         return
       }
       const scope = authorityScopeRef.current
-      void verifyHostAccess(agentName).then(verified => {
+      void verifyHostAccess(agentName, { wake: options.wake }).then(verified => {
         if (
           verified &&
           authorityScopeRef.current === scope &&
@@ -1570,7 +1596,7 @@ export function useAppController() {
         }
         const latestAgent = pickLatestAgent(agentsData.agentNames, activity.agentLastActiveByAgent)
         if (latestAgent) {
-          handleSelectChatAgent(latestAgent, { selectLatest: false })
+          handleSelectChatAgent(latestAgent, { selectLatest: false, wake: false })
         }
       }
     },
@@ -1580,6 +1606,18 @@ export function useAppController() {
       handleSelectChatAgent,
       nav.handleNavSelect,
     ]
+  )
+
+  // Entering All sessions must retire a held agent selection or workspace open:
+  // otherwise a verify that lands after the click steals focus from the list the
+  // user just opened. The other section navigations do not bump this epoch yet;
+  // widening it is a separate change because each one has its own callers.
+  const openSessionsSection = useCallback(
+    (agentFilter: string | null = null) => {
+      ++navigationIntentEpochRef.current
+      nav.openSessionsSection(agentFilter)
+    },
+    [nav.openSessionsSection]
   )
 
   const openAgentConversationTarget = useCallback(
@@ -1953,6 +1991,7 @@ export function useAppController() {
     selectedAgent: nav.selectedAgent,
     isHostAccessBlocked,
     hostAuthorityRevision,
+    hostWakeStore,
     presentationLifetimeId:
       auth.isAuthenticated &&
       currentPresentationIdentity &&
@@ -1993,6 +2032,8 @@ export function useAppController() {
     rememberDrawerChatTab: nav.rememberDrawerChatTab,
     openFilesSection: nav.openFilesSection,
     openPreviewSection: nav.openPreviewSection,
+    openSessionsSection,
+    setSessionsFilter: nav.setSessionsFilter,
     beginConfirmedGfsResourceNavigation: nav.beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent: nav.isGfsResourceNavigationCurrent,
     activateGfsResourceNavigation: nav.activateGfsResourceNavigation,
@@ -2046,10 +2087,13 @@ export function useAppController() {
     sessionStateByChatId: chat.sessionStateByChatId,
     sessionStateByChatKey: chat.sessionStateByChatKey,
     chatListLoading: chat.chatListLoading,
-    chatListMoreLoading: chat.chatListMoreLoading,
     chatListHasMoreRemoteSessions: chat.chatListHasMoreRemoteSessions,
     latestChatSessions: chat.latestChatSessions,
     latestChatSessionsLoading: chat.latestChatSessionsLoading,
+    sessionUnion: chat.sessionUnion,
+    sessionsTableFeed: chat.sessionsTableFeed,
+    heldAgentRefs: chat.heldAgentRefs,
+    mountSessionsTableFeed: chat.mountSessionsTableFeed,
     chatMessages: chat.chatMessages,
     chatMessagesLoading: chat.chatMessagesLoading,
     hasOlderMessages: chat.hasOlderMessages,
@@ -2076,9 +2120,9 @@ export function useAppController() {
     handleDeleteChatForAgent: chat.handleDeleteChatForAgent,
     handleSelectChat: chat.handleSelectChat,
     handleLoadOlderMessages: chat.handleLoadOlderMessages,
-    loadMoreChatSessions: chat.loadMoreChatSessions,
     handleSendAgentMessage,
     handleRetryFailedAgentSend: chat.handleRetryFailedAgentSend,
+    handleRetryActiveChatWake: chat.handleRetryActiveChatWake,
     handleRecoverFailedAgentSend: chat.handleRecoverFailedAgentSend,
     handleDiscardFailedAgentSend: chat.handleDiscardFailedAgentSend,
     clearComposerSendError: chat.clearComposerSendError,

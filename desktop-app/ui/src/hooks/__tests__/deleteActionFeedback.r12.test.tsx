@@ -52,6 +52,7 @@ function BoundSidebar() {
       }}
       onOpenSandboxUiApp={() => undefined}
       onSelect={nav.handleNavSelect}
+      onShowAllSessions={vi.fn()}
       onOpenFilesSection={() => undefined}
       onOpenPreviewSection={() => undefined}
       pushToast={pushToast}
@@ -93,17 +94,13 @@ async function mountDelete(origin: 'thread' | 'sidebar', chatIds = ['chat-1', 'c
           item.getAttribute('data-chat-id') === 'chat-1'
       )
     expect(sessionRow).toBeDefined()
-    fireEvent.click(within(sessionRow!).getByRole('button', { name: /^Session options for / }))
+    fireEvent.click(within(sessionRow!).getByRole('button', { name: /^Delete / }))
   } else {
     fireEvent.click(
       screen.getAllByRole('button', { name: `Session actions for ${chats[row]!.title}` })[row]!
     )
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
   }
-  fireEvent.click(
-    origin === 'thread'
-      ? screen.getByRole('button', { name: 'Delete' })
-      : screen.getByRole('menuitem', { name: 'Delete' })
-  )
   await screen.findByRole('dialog', { name: 'Delete session?' })
   // The session list is the blank dedicated view. A real navigation while its
   // confirmation is open makes the captured chat active, as an app notification
