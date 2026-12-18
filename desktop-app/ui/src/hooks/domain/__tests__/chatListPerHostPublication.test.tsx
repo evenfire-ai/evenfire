@@ -1,11 +1,19 @@
 // @vitest-environment jsdom
+/**
+ * Publication of the cross-agent "Latest sessions" list from the session
+ * catalog: one `all` feed whose head carries every Host's sessions. What a page
+ * may say is judged when it publishes (access list, Host epochs, tombstones,
+ * authority scope); pages come from the fake catalog, encoded by the contract's
+ * producer.
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
-import type { SessionsListResult } from '../../../../../src/types'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { createHostWakeStore } from '@lib/hostWakeStore'
 import { MAX_RENAME_SYNC_ATTEMPTS } from '../useChatListController'
-import { deferred, localIndex, serverSessions } from './__fixtures__/catalogFixtures'
+import { localIndex } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
-import { ipcHttpError } from './__fixtures__/ipcErrors'
+import { serverError } from './__fixtures__/fakeCatalogServer'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -13,14 +21,12 @@ import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fix
 const HOST_A = 'stateful-host'
 const HOST_B = 'stateless-host'
 const HOSTS = [HOST_A, HOST_B]
+const at = (minute: number) => Date.parse(`2026-10-14T11:0${minute}:00.000Z`)
 
 let clerum: MockClerum
 
 beforeEach(() => {
   clerum = installMockClerum()
-  // Keep the real catalog cache's five-second TTL stable across rerenders.
-  vi.useFakeTimers({ toFake: ['Date'] })
-  vi.setSystemTime(new Date('2026-10-14T12:00:00.000Z'))
 })
 
 afterEach(() => {
@@ -30,174 +36,57 @@ afterEach(() => {
   uninstallMockClerum()
 })
 
-describe('per-Host Latest sessions publication', () => {
-  it.each([
-    [HOST_A, HOST_B],
-    [HOST_B, HOST_A],
-  ])('publishes %s while %s is pending and preserves its rows on arrival', async (first, last) => {
-    const pendingLast = deferred<SessionsListResult>()
-    let lastResolved = false
+const latestIds = (controller: ReturnType<typeof renderController>) =>
+  controller.result.current.latestChatSessions.map(chat => chat.id)
+
+/** Holds the catalog's next answers; `release` answers them as they were asked. */
+function holdCatalog() {
+  clerum.catalogServer.holdCalls(true)
+  return () => {
+    clerum.catalogServer.holdCalls(false)
+    for (const call of clerum.catalogServer.pending()) call.releaseAsSent()
+  }
+}
+
+describe('Latest sessions publication from the catalog', () => {
+  it('interleaves the Hosts rows by last activity', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === last
-        ? pendingLast.promise.then(page => {
-            lastResolved = true
-            return page
-          })
-        : Promise.resolve(
-            serverSessions([{ agent: first, chatId: 'shared-id', title: `${first} chat` }])
-          )
-    )
+    clerum.catalogServer.setRows([
+      dbRow(HOST_A, 'a-3', at(3)),
+      dbRow(HOST_A, 'a-1', at(1)),
+      dbRow(HOST_B, 'b-4', at(4)),
+      dbRow(HOST_B, 'b-2', at(2)),
+    ])
     const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
 
-    // Both reads were dispatched; the second Host really is still pending.
-    await waitFor(() =>
-      expect(clerum.rpc.listSessions).toHaveBeenCalledWith(last, undefined, {
-        agent: last,
-        limit: 50,
-      })
-    )
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.agentRef)).toEqual([
-        first,
-      ])
-    )
-    expect(lastResolved).toBe(false)
-    expect(controller.result.current.latestChatSessionsLoading).toBe(false)
-    const firstRow = controller.result.current.latestChatSessions[0]!
-    expect(firstRow.remote).toBe(true)
-    expect(firstRow.title).toBe(`${first} chat`)
-
-    await act(async () => {
-      pendingLast.resolve(
-        serverSessions([{ agent: last, chatId: 'shared-id', title: `${last} chat` }])
-      )
-      await pendingLast.promise
-    })
-
-    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(2))
-    expect(lastResolved).toBe(true)
-    expect(controller.result.current.latestChatSessions.find(chat => chat.agentRef === first)).toBe(
-      firstRow
-    )
-    expect(
-      controller.result.current.latestChatSessions.find(chat => chat.agentRef === last)
-    ).toMatchObject({
-      id: 'shared-id',
-      title: `${last} chat`,
-      remote: true,
-    })
+    await waitFor(() => expect(latestIds(controller)).toEqual(['b-4', 'a-3', 'b-2', 'a-1']))
   })
 
-  it.each([
-    [HOST_A, HOST_B],
-    [HOST_B, HOST_A],
-  ])(
-    'interleaves %s and %s rows by last activity whichever Host arrives last',
-    async (first, last) => {
-      const at = (minute: number) => `2026-10-14T11:0${minute}:00.000Z`
-      const pages: Record<string, SessionsListResult> = {
-        [HOST_A]: serverSessions([
-          { agent: HOST_A, chatId: 'a-3', lastActivityAt: at(3) },
-          { agent: HOST_A, chatId: 'a-1', lastActivityAt: at(1) },
-        ]),
-        [HOST_B]: serverSessions([
-          { agent: HOST_B, chatId: 'b-4', lastActivityAt: at(4) },
-          { agent: HOST_B, chatId: 'b-2', lastActivityAt: at(2) },
-        ]),
-      }
-      const pendingLast = deferred<SessionsListResult>()
-      clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-      clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-        agentRef === last ? pendingLast.promise : Promise.resolve(pages[agentRef]!)
-      )
-      const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
-      await waitFor(() =>
-        expect(controller.result.current.latestChatSessions.map(chat => chat.agentRef)).toEqual([
-          first,
-          first,
-        ])
-      )
-
-      await act(async () => {
-        pendingLast.resolve(pages[last]!)
-        await pendingLast.promise
-      })
-
-      await waitFor(() =>
-        expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-          'b-4',
-          'a-3',
-          'b-2',
-          'a-1',
-        ])
-      )
-    }
-  )
-
-  it('discards a cancelled Host response while retaining the remaining Host rows', async () => {
-    const pendingB = deferred<SessionsListResult>()
-    let bResolved = false
+  it('does not show a Host removed from the access list while the head was in flight', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === HOST_B
-        ? pendingB.promise.then(page => {
-            bResolved = true
-            return page
-          })
-        : Promise.resolve(serverSessions([{ agent: HOST_A, chatId: 'remote-a' }]))
-    )
+    clerum.catalogServer.setRows([
+      dbRow(HOST_A, 'remote-a', at(2)),
+      dbRow(HOST_B, 'removed-b', at(1)),
+    ])
+    const release = holdCatalog()
     const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
-    expect(clerum.rpc.listSessions).toHaveBeenCalledWith(HOST_B, undefined, {
-      agent: HOST_B,
-      limit: 50,
-    })
+    await waitFor(() => expect(clerum.catalogServer.pending()).toHaveLength(1))
 
     controller.rerender({ selectedAgent: null, agentNames: [HOST_A] })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
     await act(async () => {
-      pendingB.resolve(serverSessions([{ agent: HOST_B, chatId: 'cancelled-b' }]))
-      await pendingB.promise
+      release()
     })
 
-    expect(bResolved).toBe(true)
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual(['remote-a'])
+    await waitFor(() => expect(latestIds(controller)).toEqual(['remote-a']))
   })
 
-  it('discards an earlier authority scope response while retaining current Host rows', async () => {
-    const pendingOldB = deferred<SessionsListResult>()
-    const pendingCurrentB = deferred<SessionsListResult>()
-    let oldBResolved = false
-    let bReads = 0
+  it('discards an earlier authority scope response and publishes the current one', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) => {
-      if (agentRef === HOST_A) {
-        return Promise.resolve(serverSessions([{ agent: HOST_A, chatId: 'remote-a' }]))
-      }
-      bReads += 1
-      return bReads === 1
-        ? pendingOldB.promise.then(page => {
-            oldBResolved = true
-            return page
-          })
-        : pendingCurrentB.promise
-    })
+    clerum.catalogServer.setRows([dbRow(HOST_B, 'old-scope-b', at(1))])
+    clerum.catalogServer.holdCalls(true)
     const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
-    expect(bReads).toBe(1)
+    await waitFor(() => expect(clerum.catalogServer.pending()).toHaveLength(1))
+    const oldScopeRead = clerum.catalogServer.pending()[0]!
 
     controller.rerender({
       selectedAgent: null,
@@ -205,259 +94,55 @@ describe('per-Host Latest sessions publication', () => {
       currentTeamId: 'team-2',
       chatAuthorityTeamId: 'team-2',
     })
-    await waitFor(() => expect(bReads).toBe(2))
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
-    await act(async () => {
-      pendingOldB.resolve(serverSessions([{ agent: HOST_B, chatId: 'old-scope-b' }]))
-      await pendingOldB.promise
-    })
-    expect(oldBResolved).toBe(true)
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual(['remote-a'])
+    await waitFor(() => expect(clerum.catalogServer.pending()).toHaveLength(2))
+    const currentRead = clerum.catalogServer.pending()[1]!
 
     await act(async () => {
-      pendingCurrentB.resolve(serverSessions([{ agent: HOST_B, chatId: 'current-scope-b' }]))
-      await pendingCurrentB.promise
+      oldScopeRead.releaseAsSent()
     })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toContain(
-        'current-scope-b'
-      )
-    )
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).not.toContain(
-      'old-scope-b'
-    )
+    expect(latestIds(controller)).toEqual([])
+
+    clerum.catalogServer.setRows([dbRow(HOST_B, 'current-scope-b', at(2))])
+    await act(async () => {
+      clerum.catalogServer.holdCalls(false)
+      currentRead.release()
+    })
+    await waitFor(() => expect(latestIds(controller)).toEqual(['current-scope-b']))
   })
 
-  it('discards a response after that Host authority epoch advances', async () => {
-    const pendingB = deferred<SessionsListResult>()
+  it('discards the rows of a Host whose authority epoch advanced while the page flew', async () => {
     let bEpoch = 0
-    let bResolved = false
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === HOST_B
-        ? pendingB.promise.then(page => {
-            bResolved = true
-            return page
-          })
-        : Promise.resolve(serverSessions([{ agent: HOST_A, chatId: 'remote-a' }]))
-    )
+    clerum.catalogServer.setRows([
+      dbRow(HOST_A, 'remote-a', at(2)),
+      dbRow(HOST_B, 'old-epoch-b', at(1)),
+    ])
+    const release = holdCatalog()
     const controller = renderController({
       selectedAgent: null,
       agentNames: HOSTS,
       getHostAuthorityEpoch: agentRef => (agentRef === HOST_B ? bEpoch : 0),
     })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
-    expect(clerum.rpc.listSessions).toHaveBeenCalledWith(HOST_B, undefined, {
-      agent: HOST_B,
-      limit: 50,
-    })
+    await waitFor(() => expect(clerum.catalogServer.pending()).toHaveLength(1))
+
     bEpoch += 1
     await act(async () => {
-      pendingB.resolve(serverSessions([{ agent: HOST_B, chatId: 'old-epoch-b' }]))
-      await pendingB.promise
+      release()
     })
-    expect(bResolved).toBe(true)
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual(['remote-a'])
+
+    await waitFor(() => expect(latestIds(controller)).toEqual(['remote-a']))
   })
 
-  it('discards a page whose Host authority epoch advances after the publication check, inside its updater', async () => {
-    const pendingB = deferred<SessionsListResult>()
-    let bResolved = false
-    let armed = false
-    let bEpochReadsSinceArm = 0
-    // After B's response the loader reads B's epoch twice (post-read and
-    // pre-publication checks) before its `setLatestChatSessions` updater reads
-    // it a third time. From that third read on, B's authority has moved.
-    const getHostAuthorityEpoch = (agentRef: string) => {
-      if (!armed || agentRef !== HOST_B) return 0
-      bEpochReadsSinceArm += 1
-      return bEpochReadsSinceArm > 2 ? 1 : 0
-    }
+  it('filters a confirmed tombstone created while the head is pending', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === HOST_B
-        ? pendingB.promise.then(page => {
-            bResolved = true
-            return page
-          })
-        : Promise.resolve(serverSessions([{ agent: HOST_A, chatId: 'remote-a' }]))
-    )
-    const controller = renderController({
-      selectedAgent: null,
-      agentNames: HOSTS,
-      getHostAuthorityEpoch,
-    })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
-    expect(clerum.rpc.listSessions).toHaveBeenCalledWith(HOST_B, undefined, {
-      agent: HOST_B,
-      limit: 50,
-    })
-
-    await act(async () => {
-      armed = true
-      pendingB.resolve(serverSessions([{ agent: HOST_B, chatId: 'moved-epoch-b' }]))
-      await pendingB.promise
-    })
-
-    // Liveness: B's catalog read resolved and the updater-time check ran.
-    expect(bResolved).toBe(true)
-    expect(bEpochReadsSinceArm).toBeGreaterThan(2)
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual(['remote-a'])
-  })
-
-  it('flushes only the arriving Host offline renames without spending another Host retry budget', async () => {
-    const pendingA = deferred<SessionsListResult>()
-    const pendingB = deferred<SessionsListResult>()
-    clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
-      localIndex([{ id: `${agentRef}-chat`, title: `${agentRef} original` }])
-    )
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === HOST_A ? pendingA.promise : pendingB.promise
-    )
-    clerum.rpc.renameSession.mockRejectedValue(new Error('fetch failed'))
+    clerum.catalogServer.setRows([
+      dbRow(HOST_A, 'remote-a', at(3)),
+      dbRow(HOST_B, 'deleted-b', at(2)),
+      dbRow(HOST_B, 'kept-b', at(1)),
+    ])
+    const release = holdCatalog()
     const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalledTimes(2))
-    const attemptsFor = (agentRef: string) =>
-      clerum.rpc.renameSession.mock.calls.filter(call => call[0] === agentRef).length
-
-    await act(async () => {
-      await controller.result.current.handleRenameChatForAgent(
-        HOST_A,
-        `${HOST_A}-chat`,
-        'Renamed A'
-      )
-      await controller.result.current.handleRenameChatForAgent(
-        HOST_B,
-        `${HOST_B}-chat`,
-        'Renamed B'
-      )
-    })
-    expect(attemptsFor(HOST_A)).toBe(1)
-    expect(attemptsFor(HOST_B)).toBe(1)
-
-    await act(async () => {
-      pendingA.resolve(
-        serverSessions([{ agent: HOST_A, chatId: `${HOST_A}-chat`, title: 'Server A' }])
-      )
-      await pendingA.promise
-    })
-    // A really flushed and failed again; B remains at its first offline failure.
-    await waitFor(() => expect(attemptsFor(HOST_A)).toBe(2))
-    expect(attemptsFor(HOST_B)).toBe(1)
-    expect(
-      controller.result.current.latestChatSessions.find(chat => chat.agentRef === HOST_A)?.title
-    ).toBe('Renamed A')
-
-    // Reconnect still retries every offline Host. B retains all four remaining
-    // failures before exhausting its budget, proving A did not increment it.
-    for (let attempt = 1; attempt < MAX_RENAME_SYNC_ATTEMPTS; attempt += 1) {
-      await act(async () => {
-        window.dispatchEvent(new Event('online'))
-      })
-      await waitFor(() => expect(attemptsFor(HOST_B)).toBe(attempt + 1))
-    }
-    await act(async () => {
-      pendingB.resolve(
-        serverSessions([{ agent: HOST_B, chatId: `${HOST_B}-chat`, title: 'Server B' }])
-      )
-      await pendingB.promise
-      window.dispatchEvent(new Event('online'))
-    })
-    expect(attemptsFor(HOST_B)).toBe(MAX_RENAME_SYNC_ATTEMPTS)
-    expect(
-      controller.result.current.latestChatSessions.find(chat => chat.agentRef === HOST_B)?.title
-    ).toBe('Renamed B')
-  })
-
-  it("does not spend another Host's rename budget when the selected Host's poll arrives", async () => {
-    // Every A read shares one deferred page; B's reads never resolve, so B's own
-    // arrival cannot retry B's rename.
-    const pendingA = deferred<SessionsListResult>()
-    clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
-      localIndex([{ id: `${agentRef}-chat`, title: `${agentRef} original` }])
-    )
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === HOST_A ? pendingA.promise : new Promise<SessionsListResult>(() => undefined)
-    )
-    const failed = new Set<string>()
-    clerum.rpc.renameSession.mockImplementation(
-      async (agentRef: string, _agent: string, _chatId: string, title: string) => {
-        if (!failed.has(agentRef)) {
-          failed.add(agentRef)
-          throw new Error('fetch failed')
-        }
-        return { title }
-      }
-    )
-    const controller = renderController({ selectedAgent: HOST_A, agentNames: HOSTS })
-    await waitFor(() =>
-      expect(clerum.rpc.listSessions).toHaveBeenCalledWith(HOST_A, undefined, expect.anything())
-    )
-    const attemptsFor = (agentRef: string) =>
-      clerum.rpc.renameSession.mock.calls.filter(call => call[0] === agentRef).length
-
-    for (const agentRef of HOSTS) {
-      await act(async () => {
-        await controller.result.current.handleRenameChatForAgent(
-          agentRef,
-          `${agentRef}-chat`,
-          `Renamed ${agentRef}`
-        )
-      })
-    }
-    expect(attemptsFor(HOST_A)).toBe(1)
-    expect(attemptsFor(HOST_B)).toBe(1)
-
-    await act(async () => {
-      pendingA.resolve(serverSessions([{ agent: HOST_A, chatId: 'a-remote', title: 'Server A' }]))
-      await pendingA.promise
-    })
-    // Liveness: the selected Host's poll was applied and retried its own rename.
-    await waitFor(() =>
-      expect(controller.result.current.chatList.map(chat => chat.id)).toContain('a-remote')
-    )
-    await waitFor(() => expect(attemptsFor(HOST_A)).toBe(2))
-    // B's queued rename kept its budget: A's poll did not PATCH it.
-    expect(attemptsFor(HOST_B)).toBe(1)
-
-    // A reconnect retries every Host's offline rename.
-    await act(async () => {
-      window.dispatchEvent(new Event('online'))
-    })
-    await waitFor(() => expect(attemptsFor(HOST_B)).toBe(2))
-    expect(attemptsFor(HOST_A)).toBe(2)
-  })
-
-  it('filters a confirmed tombstone created while that Host response is pending', async () => {
-    const pendingB = deferred<SessionsListResult>()
-    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
-      agentRef === HOST_B
-        ? pendingB.promise
-        : Promise.resolve(serverSessions([{ agent: HOST_A, chatId: 'remote-a' }]))
-    )
-    const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toEqual([
-        'remote-a',
-      ])
-    )
-    expect(clerum.rpc.listSessions).toHaveBeenCalledWith(HOST_B, undefined, {
-      agent: HOST_B,
-      limit: 50,
-    })
+    await waitFor(() => expect(clerum.catalogServer.pending()).toHaveLength(1))
 
     await act(async () => {
       const deletion = await controller.result.current.captureChatDeleteFence(HOST_B)
@@ -469,55 +154,116 @@ describe('per-Host Latest sessions publication', () => {
       expect.objectContaining({ version: 1, bindingGeneration: 1 })
     )
     await act(async () => {
-      pendingB.resolve(
-        serverSessions([
-          { agent: HOST_B, chatId: 'deleted-b' },
-          { agent: HOST_B, chatId: 'kept-b' },
-        ])
-      )
-      await pendingB.promise
+      release()
     })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toContain('kept-b')
-    )
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toContain('remote-a')
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id)).not.toContain(
-      'deleted-b'
-    )
+
+    await waitFor(() => expect(latestIds(controller)).toEqual(['remote-a', 'kept-b']))
   })
 
-  it('keeps cached rows after one Host fails while another Host publishes remote rows', async () => {
-    const pendingB = deferred<SessionsListResult>()
-    const unavailable = await ipcHttpError('rpc:listSessions', 503, 'Service Unavailable', {
-      error: 'upstream unavailable',
-    })
+  it('keeps every Host saved rows when the catalog fails', async () => {
     clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
-      agentRef === HOST_B ? localIndex([{ id: 'saved-b', title: 'Saved B' }]) : localIndex([])
-    )
-    clerum.rpc.listSessions.mockImplementation((agentRef: string) =>
       agentRef === HOST_B
-        ? pendingB.promise
-        : Promise.resolve(serverSessions([{ agent: HOST_A, chatId: 'remote-a' }]))
+        ? localIndex([{ id: 'saved-b', title: 'Saved B' }])
+        : localIndex([{ id: 'saved-a', title: 'Saved A' }])
     )
+    clerum.catalog.listSessions.mockRejectedValue(await serverError(503))
     const controller = renderController({ selectedAgent: null, agentNames: HOSTS })
-    await waitFor(() =>
-      expect(controller.result.current.latestChatSessions.map(chat => chat.id)).toContain(
-        'remote-a'
-      )
-    )
-    await act(async () => {
-      pendingB.reject(unavailable)
-    })
-    // The existing outage toast witnesses that B's rejection was handled.
+
+    // The outage toast witnesses that the rejection was handled.
     await waitFor(() =>
       expect(controller.spies.pushToast).toHaveBeenCalledWith(
-        `Chat list for ${HOST_B} is offline. Showing saved chats.`,
+        'Chat list is offline. Showing saved chats.',
         'info'
       )
     )
-    expect(controller.result.current.latestChatSessions.map(chat => chat.id).sort()).toEqual([
-      'remote-a',
-      'saved-b',
+    expect([...latestIds(controller)].sort()).toEqual(['saved-a', 'saved-b'])
+  })
+})
+
+describe('offline renames retry with their own Host', () => {
+  function renderWithWakeStore() {
+    const hostWakeStore = createHostWakeStore({
+      wakeHost: async () => ({ status: 'not-stateless', ageMs: 0 }),
+      getHostStatus: async () => ({}),
+      isHostAccessBlocked: () => false,
+    })
+    clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
+      localIndex([{ id: `${agentRef}-chat`, title: `${agentRef} original` }])
+    )
+    clerum.catalogServer.setRows([
+      dbRow(HOST_A, `${HOST_A}-chat`, at(2), { title: 'Server A' }),
+      dbRow(HOST_B, `${HOST_B}-chat`, at(1), { title: 'Server B' }),
     ])
+    const controller = renderController({ selectedAgent: null, agentNames: HOSTS, hostWakeStore })
+    return { controller, hostWakeStore }
+  }
+
+  const attemptsFor = (agentRef: string) =>
+    clerum.rpc.renameSession.mock.calls.filter(call => call[0] === agentRef).length
+
+  async function renameBothOffline(controller: ReturnType<typeof renderController>) {
+    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(2))
+    for (const agentRef of HOSTS) {
+      await act(async () => {
+        await controller.result.current.handleRenameChatForAgent(
+          agentRef,
+          `${agentRef}-chat`,
+          `Renamed ${agentRef}`
+        )
+      })
+    }
+    expect(attemptsFor(HOST_A)).toBe(1)
+    expect(attemptsFor(HOST_B)).toBe(1)
+  }
+
+  it("retries only the answering Host's renames, without spending another Host's budget", async () => {
+    clerum.rpc.renameSession.mockRejectedValue(new Error('fetch failed'))
+    const { controller, hostWakeStore } = renderWithWakeStore()
+    await renameBothOffline(controller)
+
+    await act(async () => {
+      hostWakeStore.noteHostAlive(HOST_A, hostWakeStore.scopeGeneration())
+    })
+    // A really flushed and failed again; B remains at its first offline failure.
+    await waitFor(() => expect(attemptsFor(HOST_A)).toBe(2))
+    expect(attemptsFor(HOST_B)).toBe(1)
+    expect(
+      controller.result.current.latestChatSessions.find(chat => chat.agentRef === HOST_A)?.title
+    ).toBe(`Renamed ${HOST_A}`)
+
+    // Reconnect still retries every offline Host. B keeps all its remaining
+    // attempts, proving A did not spend them.
+    for (let attempt = 1; attempt < MAX_RENAME_SYNC_ATTEMPTS; attempt += 1) {
+      await act(async () => {
+        window.dispatchEvent(new Event('online'))
+      })
+      await waitFor(() => expect(attemptsFor(HOST_B)).toBe(attempt + 1))
+    }
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+    })
+    expect(attemptsFor(HOST_B)).toBe(MAX_RENAME_SYNC_ATTEMPTS)
+    expect(
+      controller.result.current.latestChatSessions.find(chat => chat.agentRef === HOST_B)?.title
+    ).toBe(`Renamed ${HOST_B}`)
+  })
+
+  it('does not retry an offline rename when a catalog page lists its session', async () => {
+    clerum.rpc.renameSession.mockRejectedValue(new Error('fetch failed'))
+    const { controller } = renderWithWakeStore()
+    await renameBothOffline(controller)
+
+    // A forced head (an access-list change) publishes a page listing both.
+    const callsBefore = clerum.catalog.listSessions.mock.calls.length
+    controller.rerender({ selectedAgent: null, agentNames: [...HOSTS, 'third-host'] })
+    await waitFor(() =>
+      expect(clerum.catalog.listSessions.mock.calls.length).toBeGreaterThan(callsBefore)
+    )
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    // The page proves the sessions exist, not that their Hosts are awake.
+    expect(attemptsFor(HOST_A)).toBe(1)
+    expect(attemptsFor(HOST_B)).toBe(1)
   })
 })

@@ -1,0 +1,20 @@
+{
+  "name": "@clerum/session-catalog-contract",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pure shared wire contracts for the cross-agent session catalog",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.cjs",
+      "default": "./index.cjs"
+    }
+  },
+  "scripts": {
+    "build": "node --check index.cjs",
+    "test": "node --test index.test.cjs"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

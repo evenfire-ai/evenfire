@@ -190,10 +190,12 @@ export function useActivityController({
         agentNames.map(async agentName => {
           try {
             const index = await chatStore.getIndex(agentName)
+            // A hydrated session with no known activity carries the epoch: it is
+            // not an instant, as in the session list.
             const latestUpdatedAt = (index.chats || [])
               .map((chat: { updatedAt: string }) => chat.updatedAt)
               .filter(
-                (updatedAt: string) => typeof updatedAt === 'string' && updatedAt.trim().length > 0
+                (updatedAt: string) => typeof updatedAt === 'string' && Date.parse(updatedAt) > 0
               )
               .sort((a: string, b: string) => Date.parse(b) - Date.parse(a))[0]
             return [agentName, latestUpdatedAt || null] as const
