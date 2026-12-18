@@ -1029,8 +1029,9 @@ This release links a Slack sender to the Evenfire user with the same email,
 except guests, bots and deactivated accounts, adds migrations
 `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
 `0165_external_channel_remembered_senders`,
-`0166_workflow_approval_link_code_unique` and
-`0168_workflow_approval_link_code_limits`, and gives each communication channel
+`0166_workflow_approval_link_code_unique`,
+`0167_communication_channel_thread_participation` and
+`0169_workflow_approval_link_code_limits`, and gives each communication channel
 in a conversation its own agent session. Follow this order.
 
 Before you upgrade:
@@ -1082,8 +1083,9 @@ Roll the images in this order:
 1. control-api. A migration Job applies migrations
    `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
    `0165_external_channel_remembered_senders`,
-   `0166_workflow_approval_link_code_unique` and
-   `0168_workflow_approval_link_code_limits` before the new image rolls out.
+   `0166_workflow_approval_link_code_unique`,
+   `0167_communication_channel_thread_participation` and
+   `0169_workflow_approval_link_code_limits` before the new image rolls out.
    control-api runs one replica with the `Recreate` strategy, so the old and the
    new pod never serve at the same time. The old image can still serve the
    migrated schema: from the end of the migration Job until the rollout replaces
@@ -1108,7 +1110,7 @@ Roll the images in this order:
    still be sent to the confirmed conversation. They fix both by linking again
    with a code.
 
-   Migration `0168_workflow_approval_link_code_limits` lets one unfinished
+   Migration `0169_workflow_approval_link_code_limits` lets one unfinished
    Telegram verification in Profile hold a six-digit code at a time. It ends
    every unfinished Telegram verification; no row is deleted, and those users
    start verification again in Profile. Building its index blocks writes to

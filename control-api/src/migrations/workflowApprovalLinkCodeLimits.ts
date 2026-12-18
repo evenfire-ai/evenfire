@@ -1,7 +1,7 @@
 import type { DbClient } from '../db.js'
 
 export const WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION =
-  '0168_workflow_approval_link_code_limits'
+  '0169_workflow_approval_link_code_limits'
 
 /**
  * Reinforces the limits of the link codes: ends the unfinished Telegram

@@ -471,7 +471,7 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     app = routeApp()
   })
 
-  it('a fresh database has 0168 and a create then a confirm succeed', async () => {
+  it('a fresh database has the link-code limits migration and a create then a confirm succeed', async () => {
     const receipts = await pool.query('SELECT 1 FROM schema_migrations WHERE version = $1', [
       WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
     ])
@@ -685,7 +685,7 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     expect((await rowById(saltedId)).consumed_at).toBeNull()
   })
 
-  it('0168 retires every unconsumed pending row and builds the index', async () => {
+  it('the link-code limits migration retires every unconsumed pending row and builds the index', async () => {
     const target = await createDatabase()
     await target.query(`DROP INDEX IF EXISTS ${INDEX_NAME}`)
     const live = new Date(Date.now() + 120_000).toISOString()
@@ -751,7 +751,7 @@ describeRealPostgres('Telegram provider-event code uniqueness (real PostgreSQL)'
     expectIndexOnUnconsumedPending(await indexDefinition(target))
   }, 120_000)
 
-  it('0168 keeps the timestamp of a row consumed while it waits', async () => {
+  it('the link-code limits migration keeps the timestamp of a row consumed while it waits', async () => {
     const target = await createDatabase()
     await target.query(`DROP INDEX IF EXISTS ${INDEX_NAME}`)
     const live = new Date(Date.now() + 120_000).toISOString()
