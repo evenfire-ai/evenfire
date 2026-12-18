@@ -19,8 +19,8 @@ vi.mock('../../../src/db.js', async importOriginal => ({
 }))
 
 /**
- * S13 (R63-R67, R69, R70, R85, R97): one Slack app per External channel on an admin
- * create and spec PUT. Slack is a local auth.test stub; the cluster is the
+ * S13 (R63-R67, R70, R85, R97) and D2: one Slack app per External channel on an
+ * admin create and spec PUT. Slack is a local auth.test stub; the cluster is the
  * in-memory gateway, whose `vi.fn` methods are the call log of every write.
  */
 
