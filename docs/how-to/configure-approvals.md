@@ -531,8 +531,10 @@ also makes `git_read` card. See
 When `spec.subAgents.enabled` is `true` on the Host, the agent can start up to
 four helpers in one call with `clerum__spawn_agent`, in a chat on a channel or
 the Desktop. At most eight helpers run on a Host at once. Each helper runs a
-short task with its own context and returns one answer. By default, the spawn
-call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
+short task with its own context and returns one answer. The agent decides when
+to start helpers: it starts them for a request with independent parts that each
+need several steps, and does short or dependent work itself. By default, the
+spawn call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
 rule that names `clerum__spawn_agent` can still card it.
 
 A helper follows the chat's approval mode, with one difference. When a helper

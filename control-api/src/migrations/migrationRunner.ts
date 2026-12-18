@@ -2,6 +2,7 @@ import type { DbClient } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
 import { OIDC_DESKTOP_SIGN_IN_MIGRATION } from '../oidc/desktopSignInSchema.js'
 import { OIDC_MEMBER_LINK_MIGRATION } from '../oidc/memberLinkSchema.js'
+import { SESSION_CATALOG_MIGRATION } from '../services/sessionCatalog/sessionCatalogSchema.js'
 import { COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION } from './communicationChannelThreadParticipation.js'
 import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from './deliveryClaimedMedium.js'
 import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from './externalChannelRememberedSenders.js'
@@ -96,6 +97,7 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
   WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
   COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+  SESSION_CATALOG_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

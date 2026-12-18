@@ -1,12 +1,23 @@
 /** A single bounded allocator for final agent and session presentation strings.
  * See ui/docs/IDENTITY_PRESENTATION.md for the uniqueness proof and refresh contract.
  */
-function identityLabels(items: Array<{ key: string; base: string; identity: string }>) {
+function identityLabels(
+  items: Array<{ key: string; base: string; identity: string }>,
+  settled: ReadonlyArray<{ base: string; label: string }> = []
+) {
   const records = [...new Map(items.map(item => [item.key, item])).values()]
   const counts = new Map<string, number>()
   for (const { base } of records) counts.set(base, (counts.get(base) ?? 0) + 1)
+  // A settled name keeps its label, so a new item whose base equals that
+  // name or that label is a collision too, never a second holder of it.
+  for (const { base, label } of settled) {
+    for (const name of new Set([base, label])) counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
   // Reserve every original name, including unique names that look generated.
-  const reserved = new Set(records.map(item => item.base))
+  const reserved = new Set([
+    ...records.map(item => item.base),
+    ...settled.flatMap(({ base, label }) => [base, label]),
+  ])
   const resolved = new Map<string, { label: string; disambiguator: string | null }>()
   records.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0))
   for (const item of records) {
@@ -53,19 +64,36 @@ export function sessionPresentationKey(agentRef: string, id: string): string {
   return JSON.stringify([agentRef, id])
 }
 
+/**
+ * Session labels over `sessions`, then over the `extra` sessions not among
+ * them, allocated around the labels already given: an extra row never changes
+ * what a row of `sessions` is called. An extra whose title collides with any
+ * of them is the one disambiguated.
+ */
 export function sessionDisplayLabels(
   sessions: ReadonlyArray<{ agentRef: string; id: string; title: string }>,
-  agentLabels: Record<string, string>
+  agentLabels: Record<string, string>,
+  extra: ReadonlyArray<{ agentRef: string; id: string; title: string }> = []
 ) {
-  const labels = identityLabels(
-    sessions.map(session => ({
-      key: sessionPresentationKey(session.agentRef, session.id),
-      base: session.title,
-      identity: `${catalogLabel(session.agentRef, agentLabels)} · ${session.id}`,
-    }))
+  const itemOf = (session: { agentRef: string; id: string; title: string }) => ({
+    key: sessionPresentationKey(session.agentRef, session.id),
+    base: session.title,
+    identity: `${catalogLabel(session.agentRef, agentLabels)} · ${session.id}`,
+  })
+  const items = new Map(sessions.map(itemOf).map(item => [item.key, item]))
+  const labels = identityLabels([...items.values()])
+  const extraSessions = extra.filter(
+    session => !items.has(sessionPresentationKey(session.agentRef, session.id))
   )
+  const settled = [...items.values()].map(item => ({
+    base: item.base,
+    label: labels.get(item.key)!.label,
+  }))
+  for (const [key, presentation] of identityLabels(extraSessions.map(itemOf), settled)) {
+    labels.set(key, presentation)
+  }
   return Object.fromEntries(
-    sessions.map(session => {
+    [...sessions, ...extraSessions].map(session => {
       const key = sessionPresentationKey(session.agentRef, session.id)
       // The allocator returns one result for every distinct input identity.
       const presentation = labels.get(key)!

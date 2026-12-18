@@ -64,7 +64,6 @@ export default defineConfig({
       'node_modules/**',
       'test/e2e/**',
       'test/e2e-playwright/**',
-      'ui/src/hooks/domain/__tests__/bug341*Cases.tsx',
       '**/__fixtures__/**',
     ],
   },
