@@ -24,7 +24,7 @@ send to link your account.
    | Scope                                                              | Used for                                                             |
    | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
    | `app_mentions:read`                                                | receiving `app_mention` events                                       |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs  |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a mention (`conversations.history`, `conversations.replies`) |
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)      |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
