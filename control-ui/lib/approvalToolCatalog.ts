@@ -24,12 +24,13 @@ export interface ApprovalToolCatalogEntry {
 }
 
 // The conditions texts describe the tool's default behaviour with no override.
-// What each approval mode does is stated by the Approval modes view, not here.
+// What each approval mode does is stated by the Modes and channels card, not here.
 // cron_manage's last sentence is mcp-host's forced gate for create and enable
 // on a stateless Host that allows cron management, which also runs in tasks
 // fired by a schedule (mcpApprovalGateController.ts, cronManageGateOnly); it
-// agrees with the off switch's message, "on stateless agents they still ask
-// before creating or enabling another schedule". A Telegram, Slack or Teams
+// agrees with the how-to's list of what "Set to Manual now" does not stop
+// (on stateless agents scheduled tasks still ask before creating or enabling
+// another schedule). A Telegram, Slack or Teams
 // session at Allow all has no approval step: decideApproval refuses that
 // create or enable there (X4) instead of asking.
 export const CRON_MANAGE_CONDITIONS =

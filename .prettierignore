@@ -11,3 +11,5 @@ control-api/test/fixtures/oidc-desktop-sign-in/
 external-rest-api/test/fixtures/oidc-desktop-sign-in/
 # Verbatim captures of public OIDC provider documents; reformatting would break provenance.
 control-api/test/fixtures/oidc/
+# Recorded one row per line by approvalProducerFixtures.test.ts; Prettier would expand every row.
+mcp-host/test/fixtures/wire/mcp-host-approval-reach.json

@@ -9,12 +9,15 @@ import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import {
   type ApprovalLoadToken,
   type ApprovalTabState,
+  type WriteGroup,
   createApprovalTabState,
+  generationOf,
   notifyHostChanged,
   subscribeHostChanged,
 } from '@lib/hostApprovalDisplay'
 import {
   type OffSwitchOutcome,
+  type SettingsSaveOutcome,
   type ToolsSaveOutcome,
   isSettingManual,
   offSwitchFallback,
@@ -22,14 +25,17 @@ import {
 } from '@lib/hostApprovalSave'
 import { emitRootToast } from '@lib/rootToast'
 import { messageOf } from '@lib/unknownValue'
+import { ModesCard } from './ModesCard'
 import { OffSwitch } from './OffSwitch'
-import { ApprovalModesView, WhoCanRaiseView } from './ReadViews'
 import { InheritingBanner, ManifestBanner, manifestSignal, switchManifestWarning } from './banners'
 import {
   LOADING_LABEL,
+  MODES_SAVED_TOAST,
   NOT_THIS_AGENT_MESSAGE,
   PER_TOOL_SECTION_ID,
+  RETRY_LABEL,
   TOOLS_SAVED_TOAST,
+  cardContinuationToast,
   continuationToast,
   loadErrorText,
   offSwitchContinuationToast,
@@ -40,6 +46,9 @@ import type {
   HostApprovalsTabProps,
   LoadErrorBannerProps,
   LoadResult,
+  ModesCardSettleInfo,
+  ModesCardSwitchEvent,
+  ModesCardToolsWrite,
 } from './types'
 
 /** A new view of `host`: a new display state, loading its first load. */
@@ -48,21 +57,23 @@ function viewOf(host: string): ApprovalsTabView {
     host,
     state: createApprovalTabState(host),
     snapshot: null,
-    ceilingBlock: undefined,
+    settingsSource: null,
     loadPending: true,
     loadError: null,
     switchResult: null,
+    switchEvent: null,
+    ownToolsWrite: null,
   }
 }
 
 /**
  * What the display state shows now, from one `view()` call: the composed Host
- * and the ceiling group's block, so the two never come from different
+ * and the settings group's source, so the two never come from different
  * compositions.
  */
-function shownOf(state: ApprovalTabState): Pick<ApprovalsTabView, 'snapshot' | 'ceilingBlock'> {
+function shownOf(state: ApprovalTabState): Pick<ApprovalsTabView, 'snapshot' | 'settingsSource'> {
   const shown = state.view()
-  return { snapshot: shown?.host ?? null, ceilingBlock: shown?.ceilingBlock }
+  return { snapshot: shown?.host ?? null, settingsSource: shown?.settingsSource ?? null }
 }
 
 /** The namespace of the Host the tab shows, for the switch's fallback; undefined before a load. */
@@ -86,13 +97,14 @@ function LoadErrorBanner({ message, pending, onRetry }: LoadErrorBannerProps) {
         variant="ghost"
         onClick={pending ? undefined : onRetry}
       >
-        Retry
+        {RETRY_LABEL}
       </Button>
     </div>
   )
 }
 
-function ReadViewsSkeleton() {
+/** The Modes and channels card's place while the tab loads an agent with nothing to show yet. */
+function ModesCardSkeleton() {
   return (
     <div aria-label={LOADING_LABEL} className="cu-host-approvals-tab__skeleton" role="status">
       <div className="cu-skeleton cu-skeleton--text" />
@@ -105,8 +117,8 @@ function ReadViewsSkeleton() {
 /**
  * The Approvals tab of one agent. It owns its
  * loads, its error and loading state and its mounted flag, and reads nothing
- * of the page's. It shows "Set to Manual now", the read views of the approval
- * settings and the per-tool section.
+ * of the page's. It shows "Set to Manual now", the Modes and channels card and
+ * the per-tool section.
  *
  * **Loads.** Each load reads `/detail` with its own signal, so it never joins an
  * older read that could predate a write, and takes a new epoch in the agent's
@@ -123,8 +135,13 @@ function ReadViewsSkeleton() {
  * `onSettled`, with the callback of the render where Save was pressed. While
  * the tab is mounted, shows that agent and still shows the section that ran
  * the save, a saved answer seeds the tools group of the display state it shows
- * now, and the tab shows the success toast; the section shows the answer's
- * approval warnings, and every other outcome. Otherwise the save writes
+ * now, and the settings group too for a first save, which writes the policy;
+ * it reaches the Modes and channels card as `ownToolsWrite`, in the render of
+ * that seed, and a first save counts as this tab's block-creating write
+ * (`ownBlockCreations`, which the card and the per-tool section both take:
+ * a block-creating write of the card or the switch ends the per-tool edit's
+ * inheriting state); the tab shows the success toast; the section shows
+ * the answer's approval warnings, and every other outcome. Otherwise the save writes
  * nothing to the tab and reports through the root toast, naming the agent,
  * with those warnings' sentences. That includes
  * a save whose section the tab dropped meanwhile (a kept page whose next
@@ -132,14 +149,27 @@ function ReadViewsSkeleton() {
  * nothing of the save. Every save that ends fires the Host-changed notice,
  * which loads again every Approvals tab of that agent, this one included.
  *
+ * The Modes and channels card reports its saves the same way, through its
+ * own `onSettled`. A saved answer seeds the settings group, a first save
+ * counts as this tab's block-creating write (`ownBlockCreations`), and the
+ * tab shows the success toast; the card shows its notice and every other
+ * outcome. A save no card on screen shows (the tab is gone, shows another
+ * agent, dropped the card, or the card's raise-guard stop can no longer ask
+ * again) writes nothing to the tab and goes to the root toast, naming the
+ * agent, with the notice's sentences.
+ *
  * **Set to Manual now.** The switch shows in every state of the tab, the
  * first load's skeleton and a failed first load included, always in one
  * place. Only the press that starts a run for the agent reports it. While the
  * tab is mounted and shows that agent, its outcome
- * shows in the tab, and the switch's own read or write seeds the ceiling
+ * shows in the tab, and the switch's own read or write seeds the settings
  * group of the display state it shows now; a failure also goes to the root
  * toast. Otherwise the outcome goes to the root toast, naming the agent.
- * Every run that ends fires the Host-changed notice.
+ * Every run that ends fires the Host-changed notice. A run that stored Manual
+ * or found it also reaches the Modes and channels card of this tab as a
+ * switch event (`switchEvent`, spec section 6.3 B1), which the card applies
+ * to an open edit; a run that created the block counts as this tab's
+ * block-creating write. A failed run reaches the card as neither.
  *
  * **Another agent.** A kept instance given another agent starts a new view in
  * the same render, so nothing of the previous agent shows; the section ends its
@@ -152,6 +182,17 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // Whether this instance has shown an agent's settings. From then on the
   // per-tool section stays mounted, so a save in flight keeps its section.
   const [shownOnce, setShownOnce] = useState(false)
+  // Block-creating writes of this tab instance: the card's first saves, the
+  // per-tool first saves and the switch runs that created the block. The card
+  // and the per-tool section each count from the value they mount with, so
+  // the count never resets.
+  const [ownBlockCreations, setOwnBlockCreations] = useState(0)
+  // The number of the last switch event (`ApprovalsTabView.switchEvent`): one
+  // count for the instance, so no two events of it share a number.
+  const switchEventsRef = useRef(0)
+  // The number of the last per-tool save event (`ApprovalsTabView.ownToolsWrite`),
+  // counted the same way.
+  const toolsWritesRef = useRef(0)
   if (view.host !== host) setView(viewOf(host))
 
   // The tab drops the section while the agent it shows has nothing to show and
@@ -192,8 +233,9 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
 
   // A Retry whose load applies removes the banner, and with it the
   // Retry that had the focus. The focus then moves to the tab's first
-  // heading, unless the admin has put it somewhere else since. `retriedRef`
-  // holds the display state whose Retry started the newest load.
+  // heading, the Modes and channels card's, unless the admin has put it
+  // somewhere else since. `retriedRef` holds the display state whose Retry
+  // started the newest load.
   const retriedRef = useRef<ApprovalTabState | null>(null)
   const headingRef = useRef<HTMLHeadingElement | null>(null)
   useEffect(() => {
@@ -277,31 +319,54 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   }, [view.state, load])
 
   const settleSave = useCallback(
-    (savedHost: string, savedSection: number, outcome: ToolsSaveOutcome): void => {
+    (
+      savedHost: string,
+      savedSection: number,
+      outcome: ToolsSaveOutcome,
+      { firstSave, createdHere }: { firstSave: boolean; createdHere: boolean }
+    ): void => {
       try {
         const current = viewRef.current
         // A save whose tab is gone, or now shows another agent, writes
         // nothing to the tab and reports through the root toast, naming the
         // agent. So does a save whose section the tab dropped meanwhile: no
-        // section on screen can show its outcome.
+        // section on screen can show its outcome. A stop after this tab's own
+        // block creation for that agent says so, as the section decided
+        // (`createdHere`, B1 Ruling 45).
         if (
           !mountedRef.current ||
           current.host !== savedHost ||
           shownSectionRef.current !== savedSection
         ) {
-          const toast = continuationToast(savedHost, outcome)
+          const toast = continuationToast(savedHost, outcome, { createdHere })
           emitRootToast(toast.message, toast.options)
           return
         }
         if (outcome.kind === 'saved') {
           // The stored Host seeds the tools group of the display state the
           // tab shows now, which a kept instance may have made since the save
-          // started. A stored Host of another name seeds nothing: the load the
-          // notice starts shows what is stored.
-          if (current.state.applyWrite('tools', outcome.stored)) {
+          // started, and for a first save, which writes the policy, the
+          // settings group too (spec §6.9). A stored Host of another name
+          // seeds nothing: the load the notice starts shows what is stored.
+          const groups: WriteGroup[] = firstSave ? ['tools', 'settings'] : ['tools']
+          if (current.state.applyWrite(groups, outcome.stored)) {
             const shownNow = shownOf(current.state)
-            setView(shown => (shown.state === current.state ? { ...shown, ...shownNow } : shown))
+            // The save reaches the card in the render of its seed, so the
+            // card takes the stored Host first (spec §6.9, card state; D3g).
+            // Only an answer of this agent carries generations of it.
+            toolsWritesRef.current += 1
+            const ownToolsWrite: ModesCardToolsWrite = {
+              seq: toolsWritesRef.current,
+              readGeneration: outcome.readGeneration,
+              generation: generationOf(outcome.stored),
+            }
+            setView(shown =>
+              shown.state === current.state ? { ...shown, ...shownNow, ownToolsWrite } : shown
+            )
           }
+          // A first save created the block: the card's next render takes it
+          // as this tab's own write.
+          if (firstSave) setOwnBlockCreations(count => count + 1)
           showToast(TOOLS_SAVED_TOAST, { tone: 'success' })
         }
         // The section that ran the save shows every other outcome itself, and
@@ -325,6 +390,49 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     [showToast]
   )
 
+  const settleCard = useCallback(
+    (savedHost: string, outcome: SettingsSaveOutcome, info: ModesCardSettleInfo): void => {
+      try {
+        const current = viewRef.current
+        // A save whose tab is gone, or now shows another agent, writes
+        // nothing to the tab and reports through the root toast, naming the
+        // agent. So does a save no card on screen shows (`info.shown`): its
+        // card is gone, or its raise-guard stop can no longer ask again.
+        if (!mountedRef.current || current.host !== savedHost || !info.shown) {
+          const toast = cardContinuationToast(savedHost, outcome, info)
+          emitRootToast(toast.message, toast.options)
+          return
+        }
+        if (outcome.kind === 'saved') {
+          // The stored Host seeds the settings group of the display state the
+          // tab shows now; an older answer than its source seeds nothing
+          // there (lib/hostApprovalDisplay), and the notice's load shows
+          // what is stored. A first save created the block: the card's next
+          // render takes that as this tab's own write.
+          if (current.state.applyWrite(['settings'], outcome.stored)) {
+            const shownNow = shownOf(current.state)
+            setView(shown => (shown.state === current.state ? { ...shown, ...shownNow } : shown))
+          }
+          if (info.firstSave) setOwnBlockCreations(count => count + 1)
+          showToast(MODES_SAVED_TOAST, { tone: 'success' })
+        }
+        // The card that ran the save shows every other outcome itself, and a
+        // saved answer's notice.
+      } catch (error) {
+        // Showing the outcome threw, a bug (a root-toast listener that throws,
+        // say). It is reported with console.warn, since control-ui has no
+        // client logger, and not rethrown: the card calls this from its own
+        // settle step, which goes on to show the outcome itself.
+        console.warn('Modes and channels save: showing its outcome threw.', error)
+      } finally {
+        // Every card save that ends fires the Host-changed notice, which loads
+        // this tab again too, so the next Save waits for that load.
+        notifyHostChanged(savedHost)
+      }
+    },
+    [showToast]
+  )
+
   const settleSwitch = useCallback(
     (ranHost: string, outcome: OffSwitchOutcome): void => {
       try {
@@ -338,17 +446,37 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           emitRootToast(toast.message, toast.options)
           return
         }
-        // The switch's own read or write seeds the ceiling group of the
+        // The switch's own read or write seeds the settings group of the
         // display state the tab shows now, which a kept instance
         // may have made since the run started; a load that started before it
         // does not undo it. Before any load has applied, the state records it
         // and the snapshot stays null.
         const seeded =
-          outcome.kind !== 'failed' && current.state.applyWrite('ceiling', outcome.stored)
+          outcome.kind !== 'failed' && current.state.applyWrite(['settings'], outcome.stored)
         const shownNow = shownOf(current.state)
+        // A run that stored Manual or found it reaches this tab's card as a
+        // switch event, in the same render as its seed (spec section 6.3 B1,
+        // D5); a failed one does not. A run that created the block is this
+        // tab's block-creating write (section 6.9).
+        let switchEvent: ModesCardSwitchEvent | null = null
+        if (outcome.kind !== 'failed') {
+          switchEventsRef.current += 1
+          switchEvent = {
+            seq: switchEventsRef.current,
+            stored: outcome.stored,
+            kind: outcome.kind,
+            created: outcome.kind === 'saved' && outcome.created,
+          }
+          if (switchEvent.created) setOwnBlockCreations(count => count + 1)
+        }
         setView(shown =>
           shown.state === current.state
-            ? { ...shown, ...(seeded ? shownNow : {}), switchResult: outcome }
+            ? {
+                ...shown,
+                ...(seeded ? shownNow : {}),
+                switchResult: outcome,
+                ...(switchEvent === null ? {} : { switchEvent }),
+              }
             : shown
         )
         // A failure always also goes to the root toast. In this tab, which
@@ -410,11 +538,24 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // The section calls the `onSettled` of the render where Save was pressed,
   // so `host` and `generation` here are the save's agent and section.
   const { generation } = section
-  function handleSettled(outcome: ToolsSaveOutcome): void {
-    settleSave(host, generation, outcome)
+  function handleSettled(
+    outcome: ToolsSaveOutcome,
+    info: { firstSave: boolean; createdHere: boolean }
+  ): void {
+    settleSave(host, generation, outcome, info)
+  }
+  // The card calls the `onSettled` of the render where Save was pressed, so
+  // `host` here is the save's agent.
+  function handleCardSettled(outcome: SettingsSaveOutcome, info: ModesCardSettleInfo): void {
+    settleCard(host, outcome, info)
   }
 
   const block = approvalBlockOf(view.snapshot)
+  // One value for the inheriting banner and the per-tool section, so the two
+  // never disagree. A write of this tab that created the block shows in the
+  // composed Host until a load that started after it lands, the shown load
+  // still lacking the block meanwhile (lib/hostApprovalDisplay).
+  const inheriting = block === undefined
   const manifest =
     view.snapshot === null ? { managed: false as const } : manifestSignal(view.snapshot)
   return (
@@ -432,32 +573,42 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       ) : null}
       {view.snapshot !== null ? (
         <>
-          {block === undefined ? <InheritingBanner /> : null}
+          {inheriting ? <InheritingBanner /> : null}
           {manifest.managed ? <ManifestBanner values={manifest.values} /> : null}
         </>
       ) : null}
       {/* In every state of the tab, and always in this place, so a
           load that lands keeps its result and its focus. */}
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
-      {view.snapshot !== null ? (
-        <>
-          <ApprovalModesView
-            ceilingBlock={view.ceilingBlock}
-            headingRef={headingRef}
-            host={view.snapshot}
-          />
-          <WhoCanRaiseView host={view.snapshot} />
-        </>
+      {view.snapshot !== null && view.settingsSource !== null ? (
+        // The card's own first saves, the per-tool first saves and the switch
+        // runs that created the block count as this tab's block-creating
+        // writes. A switch outcome also reaches it as `switchEvent`, and a
+        // per-tool save that saved as `ownToolsWrite`.
+        <ModesCard
+          headingRef={headingRef}
+          host={view.host}
+          loadPending={view.loadPending}
+          ownBlockCreations={ownBlockCreations}
+          ownToolsWrite={view.ownToolsWrite}
+          source={view.settingsSource}
+          stored={view.snapshot}
+          switchEvent={view.switchEvent}
+          onSettled={handleCardSettled}
+        />
       ) : view.loadPending ? (
-        <ReadViewsSkeleton />
+        <ModesCardSkeleton />
       ) : null}
       {showSection ? (
         <div id={PER_TOOL_SECTION_ID}>
+          {/* The section ends an edit's inheriting state when a write of this
+              tab creates the block (spec section 6.9). */}
           <HostApprovalSection
-            ceiling={effectiveApproval(view.ceilingBlock).modeCeiling}
+            ceiling={effectiveApproval(block).modeCeiling}
             host={host}
-            inherited={block === undefined}
+            inherited={inheriting}
             loadPending={view.loadPending}
+            ownBlockCreations={ownBlockCreations}
             stored={view.snapshot}
             onSettled={handleSettled}
           />

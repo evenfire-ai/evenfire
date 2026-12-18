@@ -78,7 +78,7 @@ describe('HostApprovalsTab banners', () => {
       await approvalSettingsDriver()
 
       expect(
-        screen.getByText(manifestBanner('Highest mode: Allow all; Policy: Any channel user'))
+        screen.getByText(manifestBanner('Highest mode: Allow all; Policy: Everyone'))
       ).toBeInTheDocument()
       expect(screen.queryByText(INHERITING_BANNER), 'it has its own block').toBeNull()
       expect(unanswered(fake)).toEqual([])

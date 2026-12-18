@@ -105,6 +105,8 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
 
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    // A base with a block: not a first save, so the tab seeds the tools group only.
+    expect(onSettled.mock.calls[0][1]).toEqual({ firstSave: false, createdHere: false })
     expect(writes(fake).map(entry => entry.applied)).toEqual([true])
     expect(fake.stored('foo').spec.approval).toEqual({
       tools: { json_transform: true, system_info: true },
@@ -291,7 +293,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       .filter(option => option.value !== '')
       .map(option => [option.value, option.textContent])
     expect(options).toEqual([
-      ['channel_users', 'Any channel user'],
+      ['channel_users', 'Everyone'],
       ['cli_only', 'Nobody (Desktop only)'],
     ])
     expect(policySelect().value, 'no policy is chosen for the admin').toBe('')
@@ -310,6 +312,9 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     // "Nobody (Desktop only)" loosens nothing, so no loosening dialog stood in between.
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    // An inheriting base: a first save, which writes the policy, so the tab
+    // seeds the settings group too.
+    expect(onSettled.mock.calls[0][1]).toEqual({ firstSave: true, createdHere: false })
     expect(fake.stored('foo').spec.approval).toEqual({
       defaultPolicy: 'cli_only',
       tools: { system_info: true },
@@ -388,7 +393,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual([
       [
         'Policy',
-        "Any channel user's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
+        "Everyone's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
       ],
     ])
     expect(fake.log).toEqual([])
