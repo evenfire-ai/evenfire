@@ -197,14 +197,14 @@ function providerEventKey(eventId: string): string {
   return `provider:${PROVIDER_TARGET.communicationChannelNamespace}/${PROVIDER_TARGET.communicationChannelName}:${eventId}`
 }
 
-/** Serves `messagesNewestFirst` from a history stub in pages of 200, with cursors. */
+/** Serves `messagesNewestFirst` from a history stub in pages of the call's own `limit`, with cursors. */
 function serveHistory(
   history: ReturnType<typeof vi.fn>,
   messagesNewestFirst: Record<string, unknown>[]
 ) {
-  history.mockImplementation(async (args: { cursor?: string }) => {
+  history.mockImplementation(async (args: { cursor?: string; limit: number }) => {
     const start = args.cursor ? Number(args.cursor) : 0
-    const end = start + 200
+    const end = start + args.limit
     return {
       ok: true,
       messages: messagesNewestFirst.slice(start, end),
@@ -259,12 +259,12 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(readClient.conversations.replies.mock.calls[0]![0]).toEqual({
       channel: 'C123',
       ts: ROOT_TS,
-      limit: 200,
+      limit: 1000,
     })
     expect(readClient.conversations.replies.mock.calls[1]![0]).toEqual({
       channel: 'C123',
       ts: ROOT_TS,
-      limit: 200,
+      limit: 1000,
       cursor: 'page-2',
     })
     expect(readClient.conversations.history).not.toHaveBeenCalled()
@@ -310,8 +310,8 @@ describe('Slack context read in handleMessages (X4)', () => {
       slackHandoff({ providerEventId: `top-${String(threadTs)}`, threadTs })
     )
 
-    // ⌈(N+1)/200⌉ = 6 calls with full pages.
-    expect(readClient.conversations.history).toHaveBeenCalledTimes(Math.ceil((N + 1) / 200))
+    // ⌈(N+1)/999⌉ = 2 calls with full pages of 999 (Z-M6).
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(Math.ceil((N + 1) / 999))
     expect(readClient.conversations.replies).not.toHaveBeenCalled()
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     const body = sent()[0]!.channelContext!
@@ -603,7 +603,8 @@ describe('Slack context read in handleMessages (X4)', () => {
       vi.unstubAllGlobals()
     }
 
-    // R19: over 1000 distinct senders makes no classification call.
+    // R19 (B-02): a root plus N replies from N + 1 distinct senders, at the
+    // default and highest N, is classified in one call with N + 1 ids.
     slackState.instances.length = 0
     const over = await slackReader()
     over.readClient.conversations.replies.mockResolvedValueOnce({
@@ -624,12 +625,10 @@ describe('Slack context read in handleMessages (X4)', () => {
       })
     )
     expect(over.readClient.conversations.replies).toHaveBeenCalledTimes(1)
-    expect(over.rpc.contextSenders).not.toHaveBeenCalled()
-    expect(over.rpc.sendMessage).not.toHaveBeenCalled()
-    expect(over.sendReply).toHaveBeenCalledTimes(1)
-    expect(over.sendReply.mock.calls[0]![1]).toBe(
-      slackContextFailureReplyText('sender_check_unavailable')
-    )
+    expect(over.rpc.contextSenders).toHaveBeenCalledTimes(1)
+    expect(over.classified[0]!.senderIds).toHaveLength(N + 1)
+    expect(over.rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(over.sendReply).not.toHaveBeenCalled()
   })
 
   it('read failure after ingest', async () => {
