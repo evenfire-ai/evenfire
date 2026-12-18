@@ -86,6 +86,7 @@ import { resolveCallerRootBinding } from '../workspace/callerRootBinding'
 import type { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 import { APPROVAL_NOTIFICATION_PARAMETER_LIMIT } from './approvalNotificationLimit'
 import { CronScheduler } from './cronScheduler'
+import { HelperApprovalBroker } from './helperApprovalBroker'
 import { TaskExecutor, resolveTaskSessionKey } from './taskExecutor'
 import {
   AgentConfig,
@@ -187,6 +188,37 @@ type ApprovalDecisionBinding = {
   sessionKey?: string
 }
 
+/**
+ * One decidable approval. An ordinary entry is the card of the task `taskId`
+ * waits on. A `helper` entry is a helper's card while the parent task `taskId`
+ * keeps processing; only the helper-approval broker adds or removes one.
+ */
+interface ApprovalMapEntry {
+  taskId: string
+  timerId?: ReturnType<typeof setTimeout>
+  registeredAt: Date
+  expiresAt?: number
+  binding: ApprovalDecisionBinding
+  kind?: 'helper'
+}
+
+/**
+ * A deny whose call was cancelled but whose record could not be saved: a
+ * terminal outcome, not a retryable failure. Clients key on `code` to stop
+ * offering a retry.
+ */
+function denialNotSavedResult(): {
+  success: false
+  code: 'denial_not_saved'
+  error: string
+} {
+  return {
+    success: false,
+    code: 'denial_not_saved',
+    error: 'The tool call was cancelled, but the denial could not be saved.',
+  }
+}
+
 /** Server-validated (provider, model) pair that a visual send is pinned to. */
 interface VisualSelectionSnapshot {
   provider: string
@@ -228,16 +260,31 @@ export class AgentStateMachine extends EventEmitter {
 
   // Per-task execution (managed via executor map)
   private activeExecutors = new Map<string, TaskExecutor>()
-  private approvalMap = new Map<
-    string,
-    {
-      taskId: string
-      timerId?: ReturnType<typeof setTimeout>
-      registeredAt: Date
-      expiresAt?: number
-      binding: ApprovalDecisionBinding
-    }
-  >()
+  private approvalMap = new Map<string, ApprovalMapEntry>()
+  // Helper cards on Desktop turns. The broker adds and removes their `helper`
+  // entries; the decision handlers read them through `approvalMap`.
+  private readonly helperApprovalBroker = new HelperApprovalBroker({
+    parentBinding: parentTaskId => {
+      const parent = this.activeExecutors.get(parentTaskId)
+      return parent ? this.buildApprovalBinding(parent.sourceTask.sourceMessage) : undefined
+    },
+    openEntry: ({ parentTaskId, requestId, binding, now, expiresAt }) => {
+      this.approvalMap.set(requestId, {
+        kind: 'helper',
+        taskId: parentTaskId,
+        registeredAt: new Date(now),
+        expiresAt,
+        timerId: this.makeApprovalTimeout(requestId, expiresAt, now),
+        binding,
+      })
+    },
+    closeEntry: requestId => {
+      const entry = this.approvalMap.get(requestId)
+      if (entry?.kind !== 'helper') return
+      if (entry.timerId) clearTimeout(entry.timerId)
+      this.approvalMap.delete(requestId)
+    },
+  })
   // T1.1 — sessionKeys with an in-flight operator-triggered compaction.
   // Serializes overlapping `compactSession()` calls for the same session so
   // they don't race on shared `Conversation` state (compactionState, daily
@@ -978,6 +1025,11 @@ export class AgentStateMachine extends EventEmitter {
     return this.coreEvents
   }
 
+  /** The broker that queues and decides helper approval cards on Desktop turns. */
+  getHelperApprovalBroker(): HelperApprovalBroker {
+    return this.helperApprovalBroker
+  }
+
   /**
    * T1.1 — operator-triggered compaction (`POST /v1/runtime/compact`).
    *
@@ -1234,6 +1286,11 @@ export class AgentStateMachine extends EventEmitter {
   private handleApprovalTimeout(requestId: string): void {
     const entry = this.approvalMap.get(requestId)
     if (!entry) return
+    if (entry.kind === 'helper') {
+      // The helper gets the expiry; the parent task keeps processing.
+      this.helperApprovalBroker.expire(requestId)
+      return
+    }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') return
@@ -1476,6 +1533,19 @@ export class AgentStateMachine extends EventEmitter {
         code: 'approval_not_pending',
       }
     }
+    if (entry.kind === 'helper') {
+      const refused = this.refuseHelperDecision(requestId, entry, userId, channelType, channelId)
+      if (refused) return refused
+      // A helper card allows this call once. `alwaysApprove` and `shellAction`
+      // store no grant, and the parent is not resumed.
+      const decided = await this.helperApprovalBroker.decide(requestId, 'allow', userId)
+      if (decided.ok) return { success: true }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
+    }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
@@ -1598,6 +1668,20 @@ export class AgentStateMachine extends EventEmitter {
         code: 'approval_not_pending',
       }
     }
+    if (entry.kind === 'helper') {
+      const refused = this.refuseHelperDecision(requestId, entry, userId, channelType, channelId)
+      if (refused) return refused
+      // The helper's deny effects are applied before this awaits their save.
+      // The parent task keeps processing, so `deny()` is not called.
+      const decided = await this.helperApprovalBroker.decide(requestId, 'deny', userId)
+      if (decided.ok) return { success: true }
+      if (decided.code === 'denial_not_saved') return denialNotSavedResult()
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
+    }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
@@ -1671,15 +1755,52 @@ export class AgentStateMachine extends EventEmitter {
     this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
 
     if (!saved) {
-      // A terminal outcome, not a retryable failure: the call is cancelled and
-      // the request consumed. Clients key on `code` to stop offering a retry.
-      return {
-        success: false,
-        code: 'denial_not_saved',
-        error: 'The tool call was cancelled, but the denial could not be saved.',
-      }
+      // The call is cancelled and the request consumed.
+      return denialNotSavedResult()
     }
     return { success: true }
+  }
+
+  /**
+   * The checks a decision on a helper card must pass, in the ordinary order
+   * minus the `waiting_approval` test (the parent keeps processing while the
+   * card is open): the expiry, then the binding. A helper card also needs the
+   * decision to name channel type `rpc` and a channel id, because the binding
+   * check accepts a decision that names no channel. An expired card settles as
+   * an expiry; any other refusal leaves the entry and its timer as they were.
+   */
+  private refuseHelperDecision(
+    requestId: string,
+    entry: ApprovalMapEntry,
+    userId: string,
+    channelType: string | undefined,
+    channelId: string | undefined
+  ): { success: false; error: string; code?: 'approval_not_pending' } | null {
+    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+      this.handleApprovalTimeout(requestId)
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
+    }
+    const bindingError = this.validateApprovalDecisionBinding(
+      entry.binding,
+      userId,
+      channelType,
+      channelId
+    )
+    if (bindingError) return { success: false, error: bindingError }
+    if (channelType !== 'rpc') {
+      return {
+        success: false,
+        error: 'Approval decision does not match the originating channel type',
+      }
+    }
+    if (typeof channelId !== 'string' || channelId.length === 0) {
+      return { success: false, error: 'Approval decision does not match the originating channel' }
+    }
+    return null
   }
 
   /**
@@ -1727,6 +1848,12 @@ export class AgentStateMachine extends EventEmitter {
     const drained = this.lifecycle.drainNonTerminal()
     if (drained > 0) {
       logger.info({ count: drained }, 'Shutdown cancelled non-terminal tasks')
+    }
+
+    // The drain withdrew the helper cards of each turn it cancelled; this
+    // withdraws any other turn's, so no helper entry is left for the sweep below.
+    for (const parentTaskId of this.helperApprovalBroker.parentTaskIds()) {
+      this.helperApprovalBroker.withdrawTurn(parentTaskId, 'cancel')
     }
 
     // Clear all approval timers (drain already cleared the approvalMap entries
@@ -2192,6 +2319,8 @@ export class AgentStateMachine extends EventEmitter {
 
         // Processing branch: executor is in the tool-use loop.
         // run()'s finally block handles activeExecutors.delete after the loop exits.
+        // The turn's helper cards are withdrawn first, with no next card.
+        this.helperApprovalBroker.withdrawTurn(ev.taskId, 'cancel')
         executor.abort()
       } catch (err) {
         logger.error({ taskId: ev.taskId, err }, 'Lifecycle cleanup failed')
