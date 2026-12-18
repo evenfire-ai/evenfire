@@ -24,7 +24,9 @@ export function ChatPage({ scrollContainerRef }: ChatPageProps) {
     if (didAutoSelect.current || selectedAgent || !agentNames.length) return
     didAutoSelect.current = true
     const best = pickLatestAgent(agentNames, agentLastActiveByAgent)
-    if (best) onSelectAgent(best, { selectLatest: false })
+    // An implicit default, re-run each time a hold clears the selection: it
+    // must not wake the host. Sending from the new chat handles a cold host.
+    if (best) onSelectAgent(best, { selectLatest: false, wake: false })
   }, [agentNames, agentLastActiveByAgent, selectedAgent, onSelectAgent])
 
   if (loading && !agentNames.length && !selectedAgent) {
