@@ -9,6 +9,7 @@ import {
 } from '../../middleware/rateLimitMiddleware.js'
 import {
   createCommunicationChannelOwnerCache,
+  hostOwnsCommunicationChannel,
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
@@ -19,6 +20,7 @@ import {
   normalizeNotificationDeliveryMedium,
   resolvePendingWorkflowApprovalDelivery,
 } from '../../services/notificationDeliveryQueueService.js'
+import { classifySlackContextSenders } from '../../services/slackContextSenders.js'
 import type { DirectRunAttributionBindingService } from '../../services/tracing/directRunAttributionBindingService.js'
 import {
   InvalidWorkflowApprovalRunBindingError,
@@ -248,6 +250,69 @@ function isProviderTargetTooLong(target: ProviderTargetBindingInput | null): boo
   )
 }
 
+/** The most sender ids one Slack context senders request may carry. */
+const SLACK_CONTEXT_SENDER_IDS_MAX = 1000
+
+type SlackContextSendersBody = {
+  hostRef: string
+  communicationChannelRef: string
+  providerWorkspaceId: string
+  senderIds: string[]
+}
+
+/**
+ * `{ providerTarget, providerWorkspaceId, senderIds }`: the receiving channel
+ * named by `providerTarget` (namespace and name), the read's Slack workspace,
+ * and 1 to 1000 distinct sender ids. A missing `providerTarget.hostRef` is
+ * left to the caller's `hostRefs` check, as on the resolve route.
+ */
+function parseSlackContextSendersBody(
+  body: unknown
+): { ok: true; parsed: SlackContextSendersBody } | { ok: false; error: string } {
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+  const providerTarget = parseProviderTarget(record.providerTarget)
+  const namespace = providerTarget?.communicationChannelNamespace ?? ''
+  const name = providerTarget?.communicationChannelName ?? ''
+  if (!namespace || !name) {
+    return { ok: false, error: 'providerTarget communication channel is required' }
+  }
+  const providerWorkspaceId =
+    typeof record.providerWorkspaceId === 'string' ? record.providerWorkspaceId : ''
+  if (!providerWorkspaceId.trim()) {
+    return { ok: false, error: 'slack workspace identity is required' }
+  }
+  if (
+    isProviderTargetTooLong(providerTarget) ||
+    isProviderIdentityPartTooLong(providerWorkspaceId)
+  ) {
+    return { ok: false, error: 'provider identity exceeds maximum length' }
+  }
+  const senderIds = record.senderIds
+  if (
+    !Array.isArray(senderIds) ||
+    senderIds.length < 1 ||
+    senderIds.length > SLACK_CONTEXT_SENDER_IDS_MAX ||
+    !senderIds.every(
+      (id): id is string => typeof id === 'string' && !!id && !isProviderIdentityPartTooLong(id)
+    ) ||
+    new Set(senderIds).size !== senderIds.length
+  ) {
+    return {
+      ok: false,
+      error: `senderIds must be 1 to ${SLACK_CONTEXT_SENDER_IDS_MAX} distinct sender ids`,
+    }
+  }
+  return {
+    ok: true,
+    parsed: {
+      hostRef: providerTarget?.hostRef ?? '',
+      communicationChannelRef: `${namespace}/${name}`,
+      providerWorkspaceId,
+      senderIds,
+    },
+  }
+}
+
 type ProviderIdentityParts = {
   medium: string
   providerUserId: string
@@ -463,7 +528,7 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves all five routes: they share the `medium-resolve:<caller>` bucket.
+  // serves all six routes: they share the `medium-resolve:<caller>` bucket.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
@@ -1010,6 +1075,49 @@ export function createUserApprovalRequestsRoutes(
           }
 
           return res.status(200).json({ userId: resolvedUserId })
+        } catch (err) {
+          next(err)
+        }
+      })()
+    }
+  )
+
+  // Sender classification of a Slack context read (channel-reader through the
+  // Host). The answer holds only sender ids the request sent. Never a 404: the
+  // Host reads a 404 as an older control-api.
+  router.post(
+    '/workflow-approval-mediums/slack/context-senders',
+    mcpHostHttpMetrics('mcp_host_workflow_approval_medium_slack_context_senders'),
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const caller = requireMcpHostControlWorkflowCaller(req, res)
+          if (!caller) return
+          if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
+          if (!(await enforceMediumResolve(req, res, callerKey))) return
+
+          const body = parseSlackContextSendersBody(req.body)
+          if (!body.ok) return res.status(400).json({ error: body.error })
+          const { hostRef, communicationChannelRef, providerWorkspaceId, senderIds } = body.parsed
+
+          if (!hostRef || !caller.claims.hostRefs.includes(hostRef)) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+          // The receiving channel must belong to that Host before any identity
+          // row, channel spec or Secret is read.
+          if (
+            !(await hostOwnsCommunicationChannel({ gateway, hostRef, communicationChannelRef }))
+          ) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+
+          const result = await classifySlackContextSenders(
+            { receivingChannelRef: communicationChannelRef, providerWorkspaceId, senderIds },
+            { gateway }
+          )
+          if (!result.ok) return res.status(result.status).json({ error: result.error })
+          return res.status(200).json(result.answer)
         } catch (err) {
           next(err)
         }
