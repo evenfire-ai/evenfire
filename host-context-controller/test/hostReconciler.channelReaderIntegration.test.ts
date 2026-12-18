@@ -19,6 +19,7 @@ import {
   asCoreApi,
   asNetworkingApi,
   asRbacApi,
+  communicationChannelsForHost,
   createMockAppsApi,
   createMockCoreApi,
   createMockNetworkingApi,
@@ -160,6 +161,7 @@ describe('reconcile() — B1 integration: channel-reader Deployment shape (synce
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 1)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 1))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     await reconciler.reconcile(makeHost())
@@ -180,6 +182,7 @@ describe('reconcile() — B1 integration: channel-reader Deployment shape (synce
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 2)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 2))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     await reconciler.reconcile(makeHost())
@@ -196,6 +199,7 @@ describe('reconcile() — B1 integration: channel-reader Deployment shape (synce
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 1)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 1))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     await reconciler.reconcile(makeHost())
@@ -248,6 +252,7 @@ describe('reconcile() — B2 integration: Deployment is deferred without an auth
     // CC cache is unsynced; count returns 0 (cache empty at startup)
     reconciler.setIsCommunicationChannelCacheSynced(() => false)
     reconciler.setCountCommunicationChannels(() => 0)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 0))
 
     await reconciler.reconcile(makeHost())
 
@@ -267,6 +272,7 @@ describe('reconcile() — B8: channelReader status in HostRuntimeStatus', () => 
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 1)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 1))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     // channel-reader Deployment create succeeds; subsequent read (for status)
@@ -318,6 +324,7 @@ describe('reconcile() — B8: channelReader status in HostRuntimeStatus', () => 
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 1)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 1))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     appsApi.readNamespacedDeployment.mockImplementation(
@@ -357,6 +364,7 @@ describe('reconcile() — B8: channelReader status in HostRuntimeStatus', () => 
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 2)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 2))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     appsApi.readNamespacedDeployment.mockImplementation(
@@ -408,6 +416,7 @@ describe('reconcile() — B8: channelReader status in HostRuntimeStatus', () => 
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 0)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 0))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     appsApi.readNamespacedDeployment.mockImplementation(
@@ -461,6 +470,7 @@ describe('reconcile() — B8: channelReader status in HostRuntimeStatus', () => 
     const { reconciler, appsApi } = createReconciler()
 
     reconciler.setCountCommunicationChannels(() => 1)
+    reconciler.setFindCommunicationChannelsByHostRef(host => communicationChannelsForHost(host, 1))
     reconciler.setIsCommunicationChannelCacheSynced(() => true)
 
     let channelReads = 0

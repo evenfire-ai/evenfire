@@ -4,6 +4,14 @@ import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 
+// The CC delete disables the channel's account rows in the database;
+// these route tests have no database, so the service is replaced and its call
+// asserted where the delete succeeds.
+const identityMocks = vi.hoisted(() => ({
+  disableCommunicationChannelAccounts: vi.fn(),
+}))
+vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks)
+
 // vi.fn() arrays mirror the pattern in routes.adminChannelSecrets.test.ts —
 // minimal hand-crafted gateway double that exposes only the K8sGateway methods
 // the CC-credentials cascade touches. K8sGateway has no `patchResource`; the
@@ -31,6 +39,7 @@ function makeApp(): express.Express {
 describe('admin communicationchannels — credentials cascade', () => {
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
   })
 
   // ── B4: mandatory credentials for provider CommunicationChannels ─────────
@@ -77,13 +86,13 @@ describe('admin communicationchannels — credentials cascade', () => {
   })
 
   it('B4: POST provider CC (telegram) WITH credentialsSecretRef already in spec → ok (no 400)', async () => {
-    // A user may pre-create the Secret and supply credentialsSecretRef directly.
+    // A user may create the channel's own credentials Secret first and reference it.
     // The Secret must actually hold the provider's key: since #312 a ref alone
     // no longer proves the provider can work (routes.providerTransition.test.ts).
     gatewayMock.getSecret.mockResolvedValue({ data: { 'telegram-bot-token': 'dGc=' } })
     gatewayMock.createResource.mockResolvedValue({
       metadata: { name: 'bot', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'my-existing-secret' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-bot-credentials' } },
     })
 
     const res = await request(makeApp())
@@ -93,7 +102,7 @@ describe('admin communicationchannels — credentials cascade', () => {
         spec: {
           hostRef: 'h1',
           telegram: [{ channelId: '1', chatType: 'private', userIds: ['123'] }],
-          credentialsSecretRef: { name: 'my-existing-secret' },
+          credentialsSecretRef: { name: 'cc-bot-credentials' },
         },
       })
 
@@ -429,6 +438,7 @@ describe('admin communicationchannels — credentials cascade', () => {
       'foo',
       'channels'
     )
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledWith('channels/foo')
     // A name-addressed delete would remove a same-name Secret created in the
     // gap after the CC was deleted. The preconditions bind the delete to the
     // object this request read.
@@ -448,7 +458,7 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('DELETE: Secret 404 after CC delete is tolerated', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'gone' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
     // The Secret is present at capture time and disappears before the cascade
     // delete lands — that race is exactly what this test covers. Without the
@@ -456,7 +466,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     // without ever exercising the 404 tolerance the test name claims.
     gatewayMock.getSecret.mockResolvedValue({
       metadata: {
-        name: 'gone',
+        name: 'cc-foo-credentials',
         namespace: 'channels',
         uid: 'uid-gone',
         resourceVersion: '3',
@@ -477,7 +487,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     )
     // Liveness witness: the 200 only means "tolerated" if the delete was
     // actually attempted and rejected. A skipped delete also yields 200.
-    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('gone', 'channels', {
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
       uid: 'uid-gone',
       resourceVersion: '3',
     })
@@ -522,5 +532,29 @@ describe('admin communicationchannels — credentials cascade', () => {
     })
     expect(errorSpy).toHaveBeenCalled()
     errorSpy.mockRestore()
+  })
+
+  it('DELETE: a failure to disable the account rows after CC delete fails the request', async () => {
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1' },
+    })
+    gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
+    identityMocks.disableCommunicationChannelAccounts.mockRejectedValue(
+      new Error('account rows not disabled')
+    )
+
+    const res = await request(makeApp()).delete('/admin/communicationchannels/foo')
+
+    expect(res.status).toBe(500)
+    // Witness: the request failed at the account rows, after the CC was deleted.
+    expect(gatewayMock.deleteResource).toHaveBeenCalledExactlyOnceWith(
+      'communicationchannels',
+      'foo',
+      'channels'
+    )
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
+      'channels/foo'
+    )
   })
 })

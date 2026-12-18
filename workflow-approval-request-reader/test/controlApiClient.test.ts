@@ -1,3 +1,5 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ReaderConfig } from '../src/config.js'
 import {
@@ -158,6 +160,7 @@ describe('verifySlackTargetSignature', () => {
     timestamp: '1710000000',
     signature: 'v0=fake-signature',
     rawBody: Buffer.from('{"type":"event_callback"}'),
+    waitMs: 1500,
   }
   // The field list of control-api's verify-signature 200 body, plus the bot user id.
   const successBody = {
@@ -172,15 +175,17 @@ describe('verifySlackTargetSignature', () => {
     botUserId: 'UBOTA',
   }
 
+  // The result: the stored `replyOnlyWhenMentioned` control-api still sends is not read,
+  // and a request without `opensThread` gets no thread state.
   const verifiedTarget = {
     ok: true,
     hostRef: 'host-a',
     communicationChannelRef: 'channels/slack-a',
     providerWorkspaceId: 'T123',
-    replyOnlyWhenMentioned: true,
     replyInThreads: false,
     channelName: 'slack-a',
     channelNamespace: 'channels',
+    threadState: null,
   }
 
   function sentBody(fetchMock: ReturnType<typeof vi.fn>): Record<string, unknown> {
@@ -354,6 +359,61 @@ describe('verifySlackTargetSignature', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
+  // PR01 S6 (R9, R10, R21): the wait bounds the whole verification, the body read
+  // included. Before X4 the timer was cleared when the headers arrived.
+  it('verify waits at most waitMs, body read included', async () => {
+    let received = 0
+    let headersSent = false
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        received += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"ok":')
+        headersSent = true
+        // The body never ends.
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = new URL('http://127.0.0.1')
+    baseUrl.port = String((server.address() as AddressInfo).port)
+    const waitMs = 300
+    try {
+      const startedAt = Date.now()
+      const verification = verifySlackTargetSignature(
+        cfg({ controlApiBaseUrl: baseUrl.toString(), controlApiTimeoutMs: 60_000 }),
+        { ...request, botIdentity: 'required', waitMs }
+      )
+      // Bounded so that an unbounded body read fails this test instead of hanging it.
+      const outcome = await Promise.race([
+        verification,
+        new Promise(resolve => setTimeout(() => resolve('still waiting'), waitMs + 2000)),
+      ])
+      expect(outcome).toEqual({ ok: false, status: 504, error: 'slack_target_verify_error' })
+      expect(Date.now() - startedAt).toBeLessThan(waitMs + 1000)
+      // Liveness witness: control-api received the request and sent its headers.
+      expect(received).toBe(1)
+      expect(headersSent).toBe(true)
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('a spent wait sends no request and returns the timeout result', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required', waitMs: 0 })
+    ).resolves.toEqual({ ok: false, status: 504, error: 'slack_target_verify_error' })
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Liveness witness: the same request with time left reaches control-api.
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => successBody })
+    await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
   it('forwards control-api refusals unchanged', async () => {
     vi.stubGlobal(
       'fetch',
@@ -396,6 +456,83 @@ describe('verifySlackTargetSignature', () => {
       error: 'slack_auth_test_failed',
       providerError: 'invalid_auth',
     })
+  })
+})
+
+// S11 (reader part, R78, L3): a request that sends `opensThread` needs the thread state
+// in the answer; control-api older than the reader does not send it.
+describe('verifySlackTargetSignature thread state', () => {
+  const request = {
+    targetId: 'slack:target-a',
+    timestamp: '1710000000',
+    signature: 'v0=fake-signature',
+    rawBody: Buffer.from('{"type":"event_callback"}'),
+    waitMs: 1500,
+  }
+  const answer = {
+    ok: true,
+    hostRef: 'host-a',
+    communicationChannelRef: 'channels/slack-a',
+    providerWorkspaceId: 'T123',
+    replyInThreads: false,
+    channelName: 'slack-a',
+    channelNamespace: 'channels',
+    botUserId: 'UBOTA',
+  }
+
+  function stubAnswer(body: Record<string, unknown>): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  function sentBody(fetchMock: ReturnType<typeof vi.fn>): Record<string, unknown> {
+    const init = fetchMock.mock.calls[0]![1] as RequestInit
+    return JSON.parse(String(init.body)) as Record<string, unknown>
+  }
+
+  it.each([true, false])('sends opensThread %s and returns the answered state', async opensThread => {
+    for (const threadState of ['none', 'sole', 'shared'] as const) {
+      const fetchMock = stubAnswer({ ...answer, threadState })
+      const result = await verifySlackTargetSignature(cfg(), {
+        ...request,
+        botIdentity: 'required',
+        opensThread,
+      })
+      expect(result).toEqual({ ...answer, threadState })
+      expect(sentBody(fetchMock)).toMatchObject({ botIdentity: 'required', opensThread })
+    }
+  })
+
+  it.each([
+    ['no threadState', {}],
+    ['a null threadState', { threadState: null }],
+    ['an unknown threadState', { threadState: 'open' }],
+    ['a non-string threadState', { threadState: 1 }],
+  ])('an answer with %s to a request with opensThread is a 502', async (_name, extra) => {
+    const fetchMock = stubAnswer({ ...answer, ...extra })
+    const result = await verifySlackTargetSignature(cfg(), {
+      ...request,
+      botIdentity: 'required',
+      opensThread: true,
+    })
+    expect(result).toEqual({ ok: false, status: 502, error: 'slack_thread_state_missing' })
+    // Witness: the request went out and carried opensThread.
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(sentBody(fetchMock)).toMatchObject({ opensThread: true })
+  })
+
+  it('a request without opensThread sends none and reads no thread state', async () => {
+    const fetchMock = stubAnswer({ ...answer, threadState: 'sole' })
+    const result = await verifySlackTargetSignature(cfg(), {
+      ...request,
+      botIdentity: 'not_required',
+    })
+    const { botUserId: _notAsked, ...target } = answer
+    expect(result).toEqual({ ...target, botUserId: null, threadState: null })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(sentBody(fetchMock)).toEqual(expect.objectContaining({ botIdentity: 'not_required' }))
+    expect(sentBody(fetchMock)).not.toHaveProperty('opensThread')
   })
 })
 
@@ -443,6 +580,8 @@ describe('resolveTeamsTarget', () => {
     channelName: 'teams-one',
     channelNamespace: 'channels',
   }
+  // The result: the stored `replyOnlyWhenMentioned` control-api still sends is not read.
+  const { replyOnlyWhenMentioned: _notRead, ...resolvedTarget } = successBody
 
   async function resolveWithBody(
     body: Record<string, unknown>
@@ -456,7 +595,7 @@ describe('resolveTeamsTarget', () => {
   it('returns the resolved target', async () => {
     const { result, fetchMock } = await resolveWithBody(successBody)
 
-    expect(result).toEqual(successBody)
+    expect(result).toEqual(resolvedTarget)
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(String(fetchMock.mock.calls[0]![0])).toBe(
       `http://control-api:8090/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(
@@ -503,7 +642,7 @@ describe('resolveTeamsTarget', () => {
       providerWorkspaceId: '  tenant-1',
     })
 
-    expect(result).toEqual(successBody)
+    expect(result).toEqual(resolvedTarget)
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
@@ -514,7 +653,7 @@ describe('resolveTeamsTarget', () => {
     async field => {
       const { result, fetchMock } = await resolveWithBody({ ...successBody, [field]: '' })
 
-      expect(result).toEqual({ ...successBody, [field]: '' })
+      expect(result).toEqual({ ...resolvedTarget, [field]: '' })
       expect(fetchMock).toHaveBeenCalledOnce()
     }
   )
@@ -526,6 +665,7 @@ describe('sendTeamsTargetMessage', () => {
     conversationId: '19:channel-1@thread.tacv2',
     threadConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
     replyToId: 'root-post-1',
+    sourceMessageId: 'card-1',
     serviceUrl: 'https://smba.trafficmanager.net/amer/',
     text: 'I could not approve this workflow approval. Try again in a moment.',
   }
@@ -553,6 +693,26 @@ describe('sendTeamsTargetMessage', () => {
     expect(headers['x-service-token']).toBe('workflow-approval-reader')
     expect(headers['Authorization']).toBe('Bearer test-token')
     expect(JSON.parse(String(init!.body))).toEqual({
+      conversationId: message.conversationId,
+      threadConversationId: message.threadConversationId,
+      replyToId: message.replyToId,
+      sourceMessageId: message.sourceMessageId,
+      serviceUrl: message.serviceUrl,
+      text: message.text,
+    })
+  })
+
+  it('leaves an empty source message id out of the body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, id: 'activity-2' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await sendTeamsTargetMessage(cfg(), { ...message, sourceMessageId: '' })
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))).toEqual({
       conversationId: message.conversationId,
       threadConversationId: message.threadConversationId,
       replyToId: message.replyToId,

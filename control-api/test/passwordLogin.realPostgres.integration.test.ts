@@ -17,7 +17,7 @@ import {
   updateUserPassword,
 } from '../src/services/directory/membership.js'
 import { createPasswordResetInvitation } from '../src/services/directory/passwordResetInvitations.js'
-import { adminDeleteUser, retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser } from '../src/services/directory/users.js'
 import { verifyExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import {
   type ExternalRestHttpProcess,
@@ -1015,7 +1015,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
 
       const legacyDelete = await withRuntime(async () => {
         try {
-          return await adminDeleteUser(targetId)
+          return await holder.pool.query('DELETE FROM users WHERE id = $1 RETURNING id', [targetId])
         } catch (error) {
           return { errorCode: String((error as { code?: unknown }).code ?? 'unknown') }
         }
@@ -1040,7 +1040,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       )
       const staleOperationDelete = await withRuntime(async () => {
         try {
-          await adminDeleteUser(targetId)
+          await holder.pool.query('DELETE FROM users WHERE id = $1 RETURNING id', [targetId])
           return { outcome: 'deleted' }
         } catch (error) {
           return { errorCode: String((error as { code?: unknown }).code ?? 'unknown') }

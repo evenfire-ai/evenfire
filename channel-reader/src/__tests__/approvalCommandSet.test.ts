@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter } from '../types'
 import approvalCommandCases from './fixtures/approval-command-cases.json'
 
@@ -37,8 +42,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -60,13 +65,19 @@ type ApprovalEntryPoints = {
   workflowApprovalCoordinator: { handleDecisionCommand: (...args: unknown[]) => Promise<void> }
 }
 
-function instrumentedReader() {
+/** The Slack CommunicationChannel the hand-offs name, in their workspace. */
+const SLACK_CHANNEL = adapterTestChannel('slack', 'slack-a', {
+  spec: { slackSettings: { workspaceId: 'T0FIXTURE' } },
+})
+
+async function instrumentedReader() {
   const rpc = rpcClient()
   const sent: string[] = []
   const adapter: ChannelAdapter = {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async (_channelId, content) => {
       sent.push(content)
@@ -77,8 +88,11 @@ function instrumentedReader() {
   const reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map([['slack', adapter]]),
+    adapters: new Map([[channelAdapterKey('slack', SLACK_CHANNEL), adapter]]),
+    channels: [SLACK_CHANNEL],
   })
+  // Bind the channel to the injected adapter, as the production adapter pass does.
+  await reader.initializeAdapters(channelCredentials([SLACK_CHANNEL]))
   const internals = reader as unknown as ApprovalEntryPoints
   // Call-through spies: the real handlers run, the spies only count entries.
   const handleApprovalCommand = vi.spyOn(internals, 'handleApprovalCommand')
@@ -119,7 +133,7 @@ describe('channel-reader approval command set', () => {
     let workflowHandlerCases = 0
     for (const [index, { text, isCommand }] of CASES.entries()) {
       const { reader, rpc, sent, handleApprovalCommand, handleDecisionCommand } =
-        instrumentedReader()
+        await instrumentedReader()
 
       await reader.handleSlackHandoff(slackHandoff(index, text, true))
 
@@ -151,7 +165,7 @@ describe('channel-reader approval command set', () => {
     let casesRun = 0
     for (const [index, { text, isCommand }] of CASES.entries()) {
       const { reader, rpc, sent, handleApprovalCommand, handleDecisionCommand } =
-        instrumentedReader()
+        await instrumentedReader()
 
       await reader.handleSlackHandoff(slackHandoff(index, text, false))
 

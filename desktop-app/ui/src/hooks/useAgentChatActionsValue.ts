@@ -33,6 +33,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
   const handleSelectChat = useStableCallback(vm.handleSelectChat)
   const clearComposerSendError = useStableCallback(vm.clearComposerSendError)
   const handleAddComposerImageAttachments = useStableCallback(vm.handleAddComposerImageAttachments)
+  const captureComposerImageReadOwner = useStableCallback(vm.captureComposerImageReadOwner)
   const handleUpdateComposerImageAttachment = useStableCallback(
     vm.handleUpdateComposerImageAttachment
   )
@@ -52,6 +53,11 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
   const handleClearComposerAttachments = useStableCallback(vm.handleClearComposerAttachments)
   const handleSendAgentMessage = useStableCallback(vm.handleSendAgentMessage)
   const handleRetryFailedAgentSend = useStableCallback(vm.handleRetryFailedAgentSend)
+  const handleRetryActiveChatWake = useStableCallback(async () => {
+    await vm.handleRetryActiveChatWake().catch(error => {
+      console.warn('[host-wake] retry failed', error)
+    })
+  })
   const handleRecoverFailedAgentSend = useStableCallback(vm.handleRecoverFailedAgentSend)
   const handleDiscardFailedAgentSend = useStableCallback(vm.handleDiscardFailedAgentSend)
 
@@ -68,6 +74,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleSelectChat,
       clearComposerSendError,
       handleAddComposerImageAttachments,
+      captureComposerImageReadOwner,
       handleUpdateComposerImageAttachment,
       handleRemoveComposerImageAttachment,
       handleAddComposerFiles,
@@ -77,6 +84,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleClearComposerAttachments,
       handleSendAgentMessage,
       handleRetryFailedAgentSend,
+      handleRetryActiveChatWake,
       handleRecoverFailedAgentSend,
       handleDiscardFailedAgentSend,
     }),
@@ -92,6 +100,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleSelectChat,
       clearComposerSendError,
       handleAddComposerImageAttachments,
+      captureComposerImageReadOwner,
       handleUpdateComposerImageAttachment,
       handleRemoveComposerImageAttachment,
       handleAddComposerFiles,
@@ -101,6 +110,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleClearComposerAttachments,
       handleSendAgentMessage,
       handleRetryFailedAgentSend,
+      handleRetryActiveChatWake,
       handleRecoverFailedAgentSend,
       handleDiscardFailedAgentSend,
     ]

@@ -1,5 +1,13 @@
 import { type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '../../constants/navigation'
+import {
+  endAllComposerDraftHandoffs,
+  hasComposerAttachmentOwnerContent,
+  hasComposerDraftForWorkspaceOwner,
+  isComposerDraftOwnerAttachmentLive,
+  isComposerDraftOwnerRetired,
+  syncComposerDraftOwners,
+} from '../../lib/composerDraftStore'
 import type { GfsPreviewResource } from '../../lib/gfsPreview'
 import {
   type GfsResourceNavigationContext,
@@ -16,7 +24,11 @@ import {
   openChatTab,
   openFilesTab,
   openPreviewTab,
+  openSessionsTab,
   openSettingsTab,
+  prepareNewChatWorkspaceTab,
+  publishFirstSendWorkspaceChat,
+  refreshRetiredBlankDraftOwners,
   selectWorkspaceTab,
   setFilesTabPath,
 } from '../../lib/workspaceTabs'
@@ -48,17 +60,103 @@ export interface WorkspaceNavigationSnapshot {
  * `navItem` and the residual can never both be live in one commit.
  */
 export function useNavigationController() {
-  const [workspaceTabs, setWorkspaceTabsState] = useState<WorkspaceTabsState>(() =>
-    createWorkspaceTabsState('chat-tab-1')
-  )
+  const [workspaceTabs, setWorkspaceTabsState] = useState<WorkspaceTabsState>(() => {
+    const initial = createWorkspaceTabsState('chat-tab-1')
+    syncComposerDraftOwners(
+      initial.tabs.flatMap(tab =>
+        tab.kind === 'chat' && tab.chat?.chatId === null && tab.draftOwnerId
+          ? [tab.draftOwnerId]
+          : []
+      ),
+      [],
+      new Map(
+        initial.tabs.flatMap(tab =>
+          tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
+            ? [[tab.draftOwnerId, tab.chat?.agentRef ?? null] as const]
+            : []
+        )
+      )
+    )
+    return initial
+  })
   const workspaceTabsRef = useRef(workspaceTabs)
-  const setWorkspaceTabs = useCallback((action: SetStateAction<WorkspaceTabsState>) => {
-    const current = workspaceTabsRef.current
-    const next = typeof action === 'function' ? action(current) : action
-    if (next === current) return
-    workspaceTabsRef.current = next
-    setWorkspaceTabsState(next)
-  }, [])
+  const workspaceTabsCommitRef = useRef(0)
+  const getWorkspaceTabsSnapshot = useCallback(() => workspaceTabsRef.current, [])
+  /**
+   * The single tab-store commit: every writer refreshes retired blank owners and
+   * keeps the composer owner registry in step with the committed tabs.
+   */
+  const commitWorkspaceTabs = useCallback(
+    (current: WorkspaceTabsState, proposed: WorkspaceTabsState): WorkspaceTabsState => {
+      const next = refreshRetiredBlankDraftOwners(proposed, isComposerDraftOwnerRetired)
+      if (next === current) return current
+      workspaceTabsCommitRef.current += 1
+      if (next.activeTabId !== current.activeTabId) {
+        const previousBlankOwners = new Set(
+          current.tabs.flatMap(tab =>
+            tab.kind === 'chat' && tab.chat?.chatId == null && tab.draftOwnerId
+              ? [tab.draftOwnerId]
+              : []
+          )
+        )
+        const promotedOwners = next.tabs.flatMap(tab =>
+          tab.kind === 'chat' &&
+          tab.chat?.chatId &&
+          tab.draftOwnerId &&
+          previousBlankOwners.has(tab.draftOwnerId)
+            ? [tab.draftOwnerId]
+            : []
+        )
+        endAllComposerDraftHandoffs(promotedOwners)
+      }
+      const blankOwners = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
+          ? [tab.draftOwnerId]
+          : []
+      )
+      const savedBindings = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' && tab.chat?.chatId && tab.draftOwnerId
+          ? [{ ownerId: tab.draftOwnerId, chatId: tab.chat.chatId }]
+          : []
+      )
+      syncComposerDraftOwners(
+        blankOwners,
+        savedBindings,
+        new Map(
+          next.tabs.flatMap(tab =>
+            tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
+              ? [[tab.draftOwnerId, tab.chat?.agentRef ?? null] as const]
+              : []
+          )
+        )
+      )
+      workspaceTabsRef.current = next
+      setWorkspaceTabsState(next)
+      return next
+    },
+    []
+  )
+  const setWorkspaceTabs = useCallback(
+    (action: SetStateAction<WorkspaceTabsState>) => {
+      const current = workspaceTabsRef.current
+      commitWorkspaceTabs(current, typeof action === 'function' ? action(current) : action)
+    },
+    [commitWorkspaceTabs]
+  )
+  /** Commit only if no nested writer committed while the updater was running. */
+  const transitionWorkspaceTabs = useCallback(
+    (action: SetStateAction<WorkspaceTabsState>) => {
+      const before = workspaceTabsRef.current
+      const revision = workspaceTabsCommitRef.current
+      const proposed = typeof action === 'function' ? action(before) : action
+      if (revision !== workspaceTabsCommitRef.current) {
+        return { kind: 'superseded' as const, before, after: workspaceTabsRef.current }
+      }
+      const after = proposed === before ? before : commitWorkspaceTabs(before, proposed)
+      return { kind: 'committed' as const, before, after }
+    },
+    [commitWorkspaceTabs]
+  )
   const [navigationIntentSequence, setNavigationIntentSequence] = useState(0)
   const navigationIntentSequenceRef = useRef(0)
   const userNavigationGenerationRef = useRef<number | null>(null)
@@ -146,6 +244,28 @@ export function useNavigationController() {
   const lastActiveChatTabIdRef = useRef(lastActiveChatTabId)
   lastActiveChatTabIdRef.current = lastActiveChatTabId
 
+  const rememberDrawerChatTab = useCallback((id: string): boolean => {
+    const tab = workspaceTabsRef.current.tabs.find(
+      candidate => candidate.id === id && candidate.kind === 'chat'
+    )
+    if (!tab) return false
+    lastActiveChatTabIdRef.current = id
+    setLastActiveChatTabId(id)
+    return true
+  }, [])
+  const rememberDrawerChatBinding = useCallback(
+    (agentRef: string, chatId: string): boolean => {
+      const tab = workspaceTabsRef.current.tabs.find(
+        candidate =>
+          candidate.kind === 'chat' &&
+          candidate.chat?.agentRef === agentRef &&
+          candidate.chat?.chatId === chatId
+      )
+      return tab ? rememberDrawerChatTab(tab.id) : false
+    },
+    [rememberDrawerChatTab]
+  )
+
   const clearAppsPicker = useCallback(() => setAppsPickerActive(false), [])
 
   // Session identity owns the workspace contents. Tear navigation down before a
@@ -174,17 +294,51 @@ export function useNavigationController() {
     }),
     [appsPickerActive, selectedAgent, selectedAgentRoute]
   )
+  const isComposerOwnerLive = useCallback((ownerId: string) => {
+    return workspaceTabsRef.current.tabs.some(
+      tab =>
+        tab.kind === 'chat' &&
+        tab.draftOwnerId === ownerId &&
+        (tab.chat?.chatId == null || isComposerDraftOwnerAttachmentLive(ownerId))
+    )
+  }, [])
+  const liveComposerOwnerIds = useMemo(
+    () =>
+      workspaceTabs.tabs.flatMap(tab =>
+        tab.kind === 'chat' &&
+        tab.draftOwnerId &&
+        (tab.chat?.chatId == null || isComposerDraftOwnerAttachmentLive(tab.draftOwnerId))
+          ? [tab.draftOwnerId]
+          : []
+      ),
+    [workspaceTabs.tabs]
+  )
 
   const restoreWorkspaceNavigation = useCallback(
     (snapshot: WorkspaceNavigationSnapshot, expectedIntentSequence: number): number | null => {
       if (!isNavigationIntentCurrent(expectedIntentSequence)) return null
       const restoredIntentSequence = beginNavigationIntent()
+      const snapshotTarget = snapshot.workspaceTabs.tabs.find(
+        tab => tab.id === snapshot.lastActiveChatTabId && tab.kind === 'chat'
+      )
+      const liveTarget = workspaceTabsRef.current.tabs.find(
+        tab => tab.id === snapshot.lastActiveChatTabId && tab.kind === 'chat'
+      )
+      const pointerSurvives = Boolean(
+        snapshotTarget &&
+        liveTarget &&
+        snapshotTarget.draftOwnerId === liveTarget.draftOwnerId &&
+        snapshotTarget.chat?.chatId === liveTarget.chat?.chatId &&
+        (snapshotTarget.chat?.chatId == null ||
+          snapshotTarget.chat.agentRef === liveTarget.chat?.agentRef)
+      )
       setWorkspaceTabs(snapshot.workspaceTabs)
       setSelectedAgent(snapshot.selectedAgent)
       setSelectedAgentRoute(snapshot.selectedAgentRoute)
       setAppsPickerActive(snapshot.appsPickerActive)
-      lastActiveChatTabIdRef.current = snapshot.lastActiveChatTabId
-      setLastActiveChatTabId(snapshot.lastActiveChatTabId)
+      const restoredPointer = pointerSurvives ? snapshot.lastActiveChatTabId : null
+      lastActiveChatTabIdRef.current = restoredPointer
+      setLastActiveChatTabId(restoredPointer)
       return restoredIntentSequence
     },
     [beginNavigationIntent, isNavigationIntentCurrent, setWorkspaceTabs]
@@ -281,7 +435,79 @@ export function useNavigationController() {
           : newChatTab(current, id, agentRef)
       )
     },
-    [beginUserNavigationIntent, nextWorkspaceTabId]
+    [beginUserNavigationIntent, nextWorkspaceTabId, setWorkspaceTabs]
+  )
+
+  const getComposerOwnerAgent = useCallback((ownerId: string): string | null => {
+    const tab = workspaceTabsRef.current.tabs.find(
+      candidate => candidate.kind === 'chat' && candidate.draftOwnerId === ownerId
+    )
+    return tab?.kind === 'chat' ? (tab.chat?.agentRef ?? null) : null
+  }, [])
+
+  // Reserve the exact blank-chat tab that the drawer will own without
+  // changing the active workspace tab. This keeps chat draft ownership in the
+  // shared navigation store when the drawer switches agents in place.
+  const prepareDrawerBlankChatTab = useCallback(
+    (agentRef: string, addressedTabId?: string) => {
+      if (
+        addressedTabId &&
+        !workspaceTabsRef.current.tabs.some(
+          tab => tab.id === addressedTabId && tab.kind === 'chat' && tab.chat?.chatId === null
+        )
+      )
+        return null
+      const prepared = prepareNewChatWorkspaceTab(
+        workspaceTabsRef.current,
+        nextWorkspaceTabId(),
+        agentRef,
+        true,
+        addressedTabId,
+        ownerId =>
+          hasComposerDraftForWorkspaceOwner(ownerId) || hasComposerAttachmentOwnerContent(ownerId)
+      )
+      setWorkspaceTabs(prepared.state)
+      rememberDrawerChatTab(prepared.tabId)
+      return prepared
+    },
+    [nextWorkspaceTabId, rememberDrawerChatTab, setWorkspaceTabs]
+  )
+  const getWorkspaceTabs = useCallback(() => workspaceTabsRef.current, [])
+  const isCurrentBlankDraftOwner = useCallback((ownerId: string, agentRef: string | null) => {
+    const state = workspaceTabsRef.current
+    const active = activeWorkspaceTab(state)
+    const matchesBlank = (tab: WorkspaceTabsState['tabs'][number]) =>
+      tab.kind === 'chat' && tab.chat?.chatId === null && tab.chat.agentRef === agentRef
+    const target =
+      active?.kind === 'chat'
+        ? active
+        : (state.tabs.find(tab => tab.id === lastActiveChatTabIdRef.current && matchesBlank(tab)) ??
+          state.tabs.find(matchesBlank))
+    return Boolean(
+      target?.kind === 'chat' &&
+      target.chat?.chatId === null &&
+      target.chat.agentRef === agentRef &&
+      (target.draftOwnerId ?? target.id) === ownerId
+    )
+  }, [])
+
+  const publishFirstSendChat = useCallback(
+    (ownerId: string, agentRef: string, chatId: string, title?: string): boolean => {
+      if (!isCurrentBlankDraftOwner(ownerId, agentRef)) return false
+      const published = publishFirstSendWorkspaceChat(
+        workspaceTabsRef.current,
+        ownerId,
+        agentRef,
+        chatId,
+        nextWorkspaceTabId(),
+        title
+      )
+      if (!published) return false
+      setWorkspaceTabs(published.state)
+      rememberDrawerChatTab(published.savedTabId)
+      return true
+    },
+    [isCurrentBlankDraftOwner, nextWorkspaceTabId, rememberDrawerChatTab, setWorkspaceTabs]
   )
 
   const openSettingsSection = useCallback(
@@ -308,6 +534,30 @@ export function useNavigationController() {
       setWorkspaceTabs(current => openFilesTab(current, { id, path }))
     },
     [beginUserNavigationIntent, nextWorkspaceTabId]
+  )
+
+  // Open/focus the single All sessions tab, narrowed to `agentFilter` (`null` =
+  // every agent). It leaves `selectedAgent` alone: the list is not a chat, so
+  // the selection effect stays on the agent the user last worked with.
+  const openSessionsSection = useCallback(
+    (agentFilter: string | null = null) => {
+      beginUserNavigationIntent()
+      setAppsPickerActive(false)
+      const id = nextWorkspaceTabId()
+      setWorkspaceTabs(current => openSessionsTab(current, { id, agentFilter }))
+    },
+    [beginUserNavigationIntent, nextWorkspaceTabId]
+  )
+
+  // The All sessions agent selector. Changing the filter is not a navigation:
+  // starting an intent would advance the navigation generation over IPC and
+  // cancel in-flight work for a list the user is still looking at.
+  const setSessionsFilter = useCallback(
+    (agentFilter: string | null) => {
+      const id = nextWorkspaceTabId()
+      setWorkspaceTabs(current => openSessionsTab(current, { id, agentFilter }))
+    },
+    [nextWorkspaceTabId]
   )
 
   // Open/focus a preview tab for a previewable file (spec 18 §3.B.1). Dedupes by
@@ -440,8 +690,9 @@ export function useNavigationController() {
   )
 
   // Base section navigation: every legacy `handleNavSelect(route)` call-site
-  // routes here and becomes an open/focus tab action (the single writer). For
-  // `chat`/`agents` it also clears `selectedAgent` exactly as before.
+  // routes here and becomes an open/focus tab action (the single writer).
+  // `agents` clears `selectedAgent`; `chat` keeps it only when the focused real
+  // chat belongs to the agent already selected, and clears it otherwise.
   // Returns the chat `focusChatSection` focused (for the chat route) so the
   // coordinator can load exactly that conversation; `null` for every other route
   // and for a blank/seeded chat.
@@ -456,9 +707,22 @@ export function useNavigationController() {
       const source = options.source ?? 'explicit'
       if (source === 'programmatic' && navigationIntentSequenceRef.current > 0) return null
       if (item === DESKTOP_ROUTES.chat) {
-        setSelectedAgent(null)
         setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
-        return focusChatSection(source)
+        const focused = focusChatSection(source)
+        if (focused === null) {
+          setSelectedAgent(null)
+          return null
+        }
+        // Keep the agent only when it already owns the focused chat. With the same
+        // agent, nothing else rewrites the selection, so a `null` here would commit
+        // and the ChatPage autoselect would turn it into a blank tab. With another
+        // agent it must still clear: if the focused chat's host is on an access
+        // hold, retaining the previous agent lets its selection effect load that
+        // agent's chat while the check runs. The comparison reads the queued value
+        // (updater), not the render's: a pending agent switch not yet rendered
+        // would otherwise look like the focused agent and win with this chat active.
+        setSelectedAgent(prev => (prev === focused.agentRef ? prev : null))
+        return focused
       }
       if (item === DESKTOP_ROUTES.apps) {
         showAppsPicker()
@@ -491,6 +755,8 @@ export function useNavigationController() {
     // Universal tab store.
     workspaceTabs,
     setWorkspaceTabs,
+    getWorkspaceTabsSnapshot,
+    transitionWorkspaceTabs,
     navigationIntentSequence,
     beginUserNavigationIntent,
     isNavigationIntentCurrent,
@@ -507,10 +773,21 @@ export function useNavigationController() {
     resetSessionNavigation,
     captureWorkspaceNavigation,
     restoreWorkspaceNavigation,
+    isComposerOwnerLive,
+    liveComposerOwnerIds,
     activateChatTab,
+    getComposerOwnerAgent,
+    prepareDrawerBlankChatTab,
+    getWorkspaceTabs,
+    isCurrentBlankDraftOwner,
+    publishFirstSendChat,
+    rememberDrawerChatTab,
+    rememberDrawerChatBinding,
     lastActiveChatTabId,
     openFilesSection,
     openPreviewSection,
+    openSessionsSection,
+    setSessionsFilter,
     // Agent/chat selection state (stays here through this slice; §4).
     selectedAgent,
     selectedAgentRoute,
