@@ -5,6 +5,14 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 
+// AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
+// are placeholders, so the real request would go out to the network: no server has published one.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 afterEach(async () => {
   await cleanupNativeCommitTestHarness()
   vi.restoreAllMocks()
@@ -96,7 +104,7 @@ describe('AppService configured custom Profile origin', () => {
     // This valid but hostname-inconsistent operator pair is authoritative when its REST
     // binding matches the active deployment. Hostname naming is not deployment proof.
     await expectShareLinksAt(service, explicitProfile)
-    expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(explicitProfile)
+    expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl(null)).toBe(explicitProfile)
 
     await service.selectRuntimeConfig(harness.optionB.id)
     expect(service.sessionToken).toBeNull()
@@ -128,12 +136,14 @@ describe('AppService configured custom Profile origin', () => {
       fc.property(fc.integer({ min: 1, max: 1_000_000 }), deploymentId => {
         const activeRest = `https://api.other-${deploymentId}.evenfire.test`
         harness.runtimeConfig.config.externalRestApiBaseUrl = activeRest
-        expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(
+        expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
           `https://profile.other-${deploymentId}.evenfire.test`
         )
 
         harness.runtimeConfig.config.externalRestApiBaseUrl = devRest
-        expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(explicitProfile)
+        expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
+          explicitProfile
+        )
       }),
       { numRuns: 10_000 }
     )

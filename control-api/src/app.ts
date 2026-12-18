@@ -1,4 +1,4 @@
-import express from 'express'
+import express, { type RequestHandler } from 'express'
 import { posix } from 'node:path'
 import { config } from './config.js'
 import type { DbClient } from './db.js'
@@ -20,6 +20,8 @@ import { createExternalRouter } from './routes/external/index.js'
 import { createOAuthCallbackRouter } from './routes/external/oauthCallback.js'
 import { createGfsRouter } from './routes/gfs/index.js'
 import { createHealthRouter } from './routes/health.js'
+import { createInternalActionAuthorityCheckpointRouter } from './routes/internal/actionAuthorityCheckpoint.js'
+import { createInternalActionAuthorityHostWakeRouter } from './routes/internal/actionAuthorityHostWake.js'
 import { createInternalAdministrativeEventsRouter } from './routes/internal/administrativeEvents.js'
 import { createInternalAgentRunEventsRouter } from './routes/internal/agentRunEvents.js'
 import { createInternalBudgetsCheckRouter } from './routes/internal/budgetsCheck.js'
@@ -27,6 +29,7 @@ import { createInternalInfrastructureTelemetryEventsRouter } from './routes/inte
 import { createInternalLlmProviderAttemptRoutes } from './routes/internal/llmProviderAttempts.js'
 import { createInternalOAuthRouter } from './routes/internal/oauth.js'
 import { createInternalPluginWorkloadSdkRouter } from './routes/internal/pluginWorkloadSdk.js'
+import { createInternalPr2ReadinessEvidenceRouter } from './routes/internal/pr2ReadinessEvidence.js'
 import { createInternalSandboxUiRouter } from './routes/internal/sandboxUi.js'
 import { createInternalApprovalPromptHistoryRouter } from './routes/internal/tracing/approvalPromptHistory.routes.js'
 import { createInternalUsageEventsRouter } from './routes/internal/usageEvents.js'
@@ -72,6 +75,11 @@ const GFS_UPLOAD_PART_PATH =
 // envelopes (35 MiB), after the cheap limiter and JWT.
 // The global 150mb parser must not buffer an unauthenticated body.
 const LLM_AUTHORIZE_PATH = /^\/api\/v1\/mcp-host\/llm\/provider-attempts\/authorize\/?$/i
+// Session catalog ingest batches and rebuild phases parse their own JSON with
+// a 256 KiB cap before the JWT; the global 150mb parser must not buffer the
+// unauthenticated body first.
+const SESSION_CATALOG_EVENTS_PATH = /^\/api\/v1\/mcp-host\/session-catalog\/events\/?$/i
+const SESSION_CATALOG_REBUILD_PATH = /^\/api\/v1\/mcp-host\/session-catalog\/rebuild\/?$/i
 
 // nginx selects the authorize location on the percent-decoded, dot-resolved,
 // slash-collapsed URI. Apply the same canonicalization here, so an alias that
@@ -86,6 +94,14 @@ function canonicalRequestPath(path: string): string | null {
     throw err
   }
   return posix.normalize(decoded).replace(/\/+/g, '/')
+}
+
+/**
+ * The JSON 404 for any request no route answered. Exported so the contract
+ * test records the same body the app sends.
+ */
+export const externalNotFoundHandler: RequestHandler = (_req, res) => {
+  res.status(404).json({ error: 'Not Found' })
 }
 
 export function createApp(gateway: K8sGateway) {
@@ -124,7 +140,11 @@ export function createApp(gateway: K8sGateway) {
         res.status(400).json({ error: 'invalid_request' })
         return
       }
-      if (LLM_AUTHORIZE_PATH.test(canonicalPath)) {
+      if (
+        LLM_AUTHORIZE_PATH.test(canonicalPath) ||
+        SESSION_CATALOG_EVENTS_PATH.test(canonicalPath) ||
+        SESSION_CATALOG_REBUILD_PATH.test(canonicalPath)
+      ) {
         next()
         return
       }
@@ -205,6 +225,9 @@ export function createApp(gateway: K8sGateway) {
   // mcp-host runtime routes use mcpHostJwt; provisioner issuance routes use InternalControl JWT.
   // Must be mounted BEFORE requireInternalToken which would block them.
   api.use(createMcpHostRoutes(gateway, directRunAttributionBindingService))
+  api.use(createInternalActionAuthorityCheckpointRouter(gateway))
+  api.use(createInternalPr2ReadinessEvidenceRouter())
+  api.use(createInternalActionAuthorityHostWakeRouter(gateway))
   api.use(
     createInternalAgentRunEventsRouter({
       submit: input => tracingSubmissionService.submit(input),
@@ -295,9 +318,7 @@ export function createApp(gateway: K8sGateway) {
   api.use(createInternalLlmProviderAttemptRoutes(gateway.llmAllowedModelsConfigMap()))
   app.use('/api/v1', api)
 
-  app.use((_req, res) => {
-    res.status(404).json({ error: 'Not Found' })
-  })
+  app.use(externalNotFoundHandler)
 
   app.use(clerumErrorHandler)
 

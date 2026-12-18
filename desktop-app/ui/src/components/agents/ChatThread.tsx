@@ -1,24 +1,24 @@
 import {
   Fragment,
   type ReactElement,
+  type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
-import {
-  type QueuedChatDelete,
-  useAgentChatActionsContext,
-} from '@contexts/AgentChatActionsContext'
+import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
+import { useChatLinkActivation } from '@contexts/ChatLinkActivationContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useChatThreadStateContext } from '@contexts/ChatThreadStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
+import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
 import { Button, IconButton, MenuItem } from '@components/Common'
-import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsImagePreview } from '@components/GfsImagePreview'
 import { MessageArtifactActions } from '@components/MessageArtifactActions'
@@ -31,8 +31,15 @@ import {
   SESSION_PREVIEW_LIMIT,
 } from '@constants/agents'
 import { HTML_PREVIEW_INLINE_MAX_BYTES } from '@constants/htmlPreview'
+import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
+import { useInlineRename } from '@hooks/useInlineRename'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
+import { ArtifactPresentationOwner } from '../../lib/artifactPresentation'
+import { extractArtifactNames } from '../../lib/artifacts'
 import { estimateBase64DecodedLength } from '../../lib/base64Size'
+import { byUpdatedDesc } from '../../lib/catalogMerge'
+import { ChatBodyFailureOwner } from '../../lib/chatBodyFailure'
 import { chatMessageDomId } from '../../lib/chatLocalSearch'
 import {
   getChatMessageAttachmentTypeLabel,
@@ -46,9 +53,11 @@ import {
   formatRelativeTime,
   looksLikeJson,
 } from '../../lib/format'
+import { presentationLifetimeFor } from '../../lib/presentationLifetime'
 import { resolveTaskActionState } from '../../pages/AgentsPage.helpers'
 import type { AgentChatMessage, ProgressStep, TaskProgress } from '../../uiTypes'
 import { ProgressStepper } from '../ProgressStepper'
+import { ChatMarkdownBoundary } from './ChatMarkdownBoundary'
 import { ChatMarkdownContent } from './ChatMarkdownContent'
 import { ChatStateBadge } from './ChatStateBadge'
 import { InFlightAssistantPlaceholder } from './InFlightAssistantPlaceholder'
@@ -142,7 +151,9 @@ function extractWorkflowArtifactScopeFromProgress(
 function getChatMessageAttachmentIcon(attachment: ChatMessageAttachment) {
   if (attachment.type === 'plugin') return <IconWorkflows />
   if (attachment.type === 'connector') return <IconConnectors />
-  if (attachment.type === 'agent_file') return <IconContexts />
+  if (attachment.type === 'agent_file' || attachment.type === 'global_folder') {
+    return <IconContexts />
+  }
   return <GfsFileIcon name={attachment.filename || attachment.label} />
 }
 
@@ -278,8 +289,23 @@ export function ChatThread({
   onScrollPositionChange,
   agentContextByName,
 }: ChatThreadProps) {
-  const { selectedAgent, handleSelectChatAgent: onStartNewChat } = useNavigationContext()
+  const { selectedAgent, openSessionsSection } = useNavigationContext()
   const { decideApproval, pushToast } = useNotificationsContext()
+  const activateChatLink = useChatLinkActivation()
+  const handleAssistantMarkdownClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      // React already retargets a click on a Text node to its parent element.
+      const anchor = (event.target as Element).closest('a')
+      if (!anchor || !event.currentTarget.contains(anchor)) return
+      // Any default navigation of the main document reloads the app and drops every tab.
+      event.preventDefault()
+      // The second click of a double click would open the external target again.
+      // Keyboard activation (Enter) dispatches a click with detail 0.
+      if (event.detail > 1) return
+      void activateChatLink(anchor.getAttribute('href') ?? '')
+    },
+    [activateChatLink]
+  )
   const {
     composerImageAttachments,
     composerReferenceAttachments,
@@ -299,42 +325,158 @@ export function ChatThread({
     localSearchQuery,
     localSearchCurrentMatch,
     semanticModelsByMessageId,
+    semanticFailuresByMessageId,
+    canShowSemanticFailure,
+    artifactPresentationScope,
+    artifactPresentationRevision,
+    getHostAuthorityEpoch,
+    isArtifactPresentationScopeCurrent,
+    chatPresentationRevision,
+    isChatPresentationCurrent,
   } = useChatThreadStateContext()
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading = false,
     chatListHasMoreRemoteSessions = false,
-    loadMoreChatSessions,
     sessionStateByChatId,
+    sessionUnion,
   } = useChatListContext()
+  // One title per chat across surfaces: the session union's, which is `all`'s
+  // when both lists hold the chat.
+  const unionTitles = useMemo(
+    () =>
+      new Map(sessionUnion.map(row => [sessionPresentationKey(row.agentRef, row.id), row.title])),
+    [sessionUnion]
+  )
   const {
     chatEndRef,
     handleSelectChat: onSelectChat,
     handleRenameChat: onRenameChat,
-    captureChatDeleteFence,
-    handleDeleteChat: onDeleteChat,
     handleAddComposerImageAttachments: onAddComposerImageAttachments,
     handleAddComposerReferenceAttachments: onAddComposerReferenceAttachments,
   } = useAgentChatActionsContext()
   const { cancelTask: onCancelTask } = useMcpRuntimeContext()
 
-  const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
-  const [showAllSessions, setShowAllSessions] = useState(false)
-  const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
-  const [sessionRenameValue, setSessionRenameValue] = useState('')
-  const [pendingDeleteSession, setPendingDeleteSession] = useState<{
-    agentRef: string
-    id: string
-    title: string
-    deletion: QueuedChatDelete
+  const presentationLifetime = presentationLifetimeFor(document)
+  const presentationIdentity = useSyncExternalStore(
+    presentationLifetime.subscribe,
+    presentationLifetime.current,
+    presentationLifetime.current
+  )
+  const hostEpoch =
+    selectedAgent && getHostAuthorityEpoch ? getHostAuthorityEpoch(selectedAgent) : null
+  const artifactOwner = useMemo(
+    () =>
+      new ArtifactPresentationOwner(() =>
+        Boolean(
+          presentationIdentity &&
+          presentationLifetime.current() === presentationIdentity &&
+          (!isChatPresentationCurrent ||
+            (chatPresentationRevision !== undefined &&
+              isChatPresentationCurrent(activeChatId, selectedAgent, chatPresentationRevision))) &&
+          (!isArtifactPresentationScopeCurrent ||
+            (artifactPresentationScope !== undefined &&
+              selectedAgent &&
+              artifactPresentationRevision !== undefined &&
+              hostEpoch !== null &&
+              isArtifactPresentationScopeCurrent(
+                artifactPresentationScope,
+                artifactPresentationRevision,
+                selectedAgent,
+                hostEpoch
+              )))
+        )
+      ),
+    [
+      activeChatId,
+      selectedAgent,
+      presentationIdentity,
+      presentationLifetime,
+      artifactPresentationScope,
+      artifactPresentationRevision,
+      hostEpoch,
+      isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+    ]
+  )
+  const chatBodyOwner = useMemo(
+    () => new ChatBodyFailureOwner(() => artifactOwner.isLive()),
+    [artifactOwner]
+  )
+  const artifactOwners = useRef(new Map<ArtifactPresentationOwner, number>())
+  useEffect(() => {
+    const owners = artifactOwners.current
+    owners.set(artifactOwner, (owners.get(artifactOwner) ?? 0) + 1)
+    return () => {
+      owners.set(artifactOwner, (owners.get(artifactOwner) ?? 1) - 1)
+      // StrictMode immediately remounts effects; retire only an owner that stayed detached.
+      queueMicrotask(() => {
+        if (owners.get(artifactOwner) === 0) {
+          owners.delete(artifactOwner)
+          const errors: unknown[] = []
+          try {
+            artifactOwner.dispose()
+          } catch (error) {
+            errors.push(error)
+          }
+          try {
+            chatBodyOwner.dispose()
+          } catch (error) {
+            errors.push(error)
+          }
+          if (errors.length === 1) throw errors[0]
+          if (errors.length > 1)
+            throw new AggregateError(errors, 'chat presentation cleanup failed')
+        }
+      })
+    }
+  }, [artifactOwner, chatBodyOwner])
+  const artifactMessages = useRef<{
+    owner: ArtifactPresentationOwner
+    ids: Set<string>
+    markdownIds: Set<string>
   } | null>(null)
+  useEffect(() => {
+    if (chatMessagesLoading) return
+    const ids = new Set(activeMessages.map(message => message.id))
+    const markdownIds = new Set(
+      activeMessages
+        .filter(
+          message =>
+            message.role === 'assistant' && !message.isError && !looksLikeJson(message.content)
+        )
+        .map(message => message.id)
+    )
+    const previous = artifactMessages.current
+    if (previous?.owner === artifactOwner) {
+      for (const id of previous.ids)
+        if (!ids.has(id)) {
+          artifactOwner.retireMessage(id)
+          chatBodyOwner.retireMessage(id)
+        }
+      for (const id of previous.markdownIds)
+        if (ids.has(id) && !markdownIds.has(id)) chatBodyOwner.retireMessage(id)
+    }
+    if (selectedAgent)
+      for (const message of activeMessages)
+        artifactOwner.retainNames(message.id, selectedAgent, extractArtifactNames(message.content))
+    artifactMessages.current = { owner: artifactOwner, ids, markdownIds }
+  }, [activeMessages, artifactOwner, chatBodyOwner, chatMessagesLoading, selectedAgent])
+
+  const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
+  const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
+  const sessionOptionsTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const deleteConfirmation = useConfirmedChatDelete()
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const renameChatIdRef = useRef<string | null>(null)
+  const rename = useInlineRename({
+    returnFocusToRef: renameTriggerRef,
+    onRename: (chatId, nextTitle) => onRenameChat(chatId, nextTitle),
+    onRejected: () => pushToast('Could not rename the session.', 'error'),
+  })
   const dedicatedSessionsRef = useRef<HTMLDivElement | null>(null)
-  const sessionRenameInputRef = useRef<HTMLInputElement | null>(null)
   const chatThreadRef = useRef<HTMLDivElement | null>(null)
-  const sessionRenameClosedRef = useRef(false)
-  const chatListRef = useRef(chatList)
   const copyResetTimeoutRef = useRef<number | null>(null)
 
   const groupedWithKeys = useMemo(
@@ -367,20 +509,16 @@ export function ChatThread({
 
   const sortedChats = useMemo(
     () =>
-      [...chatList].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      ),
+      // A row with no known activity has an empty `updatedAt`; `byUpdatedDesc`
+      // sorts it last instead of comparing NaN.
+      [...chatList].sort(byUpdatedDesc),
     [chatList]
   )
   const hasMoreSessions =
     sortedChats.length > SESSION_PREVIEW_LIMIT || chatListHasMoreRemoteSessions
-  const visibleChats = showAllSessions ? sortedChats : sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
+  const visibleChats = sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
 
   const isDedicatedAgentView = !activeChatId
-
-  useEffect(() => {
-    chatListRef.current = chatList
-  }, [chatList])
 
   useEffect(() => {
     const chatThread = chatThreadRef.current
@@ -401,13 +539,6 @@ export function ChatThread({
   }, [activeChatId, chatMessagesLoading, groupedWithKeys, onScrollPositionChange])
 
   useEffect(() => {
-    if (renamingSessionId && sessionRenameInputRef.current) {
-      sessionRenameInputRef.current.focus()
-      sessionRenameInputRef.current.select()
-    }
-  }, [renamingSessionId])
-
-  useEffect(() => {
     return () => {
       if (copyResetTimeoutRef.current != null) {
         window.clearTimeout(copyResetTimeoutRef.current)
@@ -416,27 +547,11 @@ export function ChatThread({
   }, [])
 
   useEffect(() => {
-    if (
-      chatList.length <= SESSION_PREVIEW_LIMIT &&
-      !chatListHasMoreRemoteSessions &&
-      showAllSessions
-    ) {
-      setShowAllSessions(false)
-    }
     if (sessionMenuChatId && !chatList.some(chat => chat.id === sessionMenuChatId)) {
       setSessionMenuChatId(null)
     }
-    if (renamingSessionId && !chatList.some(chat => chat.id === renamingSessionId)) {
-      setRenamingSessionId(null)
-      setSessionRenameValue('')
-    }
-  }, [
-    chatList,
-    chatListHasMoreRemoteSessions,
-    renamingSessionId,
-    sessionMenuChatId,
-    showAllSessions,
-  ])
+    if (rename.editingKey && !chatList.some(chat => chat.id === rename.editingKey)) rename.cancel()
+  }, [chatList, rename.cancel, rename.editingKey, sessionMenuChatId])
 
   useEffect(() => {
     if (!sessionMenuChatId) return
@@ -458,55 +573,31 @@ export function ChatThread({
     }
   }, [sessionMenuChatId])
 
-  const startSessionRename = useCallback((chatId: string, currentTitle: string) => {
-    sessionRenameClosedRef.current = false
-    setRenamingSessionId(chatId)
-    setSessionRenameValue(currentTitle)
-    setSessionMenuChatId(null)
-  }, [])
-
-  const cancelSessionRename = useCallback(() => {
-    sessionRenameClosedRef.current = true
-    setRenamingSessionId(null)
-    setSessionRenameValue('')
-  }, [])
-
-  const commitSessionRename = useCallback(() => {
-    if (sessionRenameClosedRef.current) return
-    if (!renamingSessionId) return
-    sessionRenameClosedRef.current = true
-    const nextTitle = sessionRenameValue.trim()
-    const currentTitle =
-      chatListRef.current.find(chat => chat.id === renamingSessionId)?.title || ''
-    if (nextTitle && nextTitle !== currentTitle) {
-      void onRenameChat(renamingSessionId, nextTitle)
-    }
-    cancelSessionRename()
-  }, [cancelSessionRename, onRenameChat, renamingSessionId, sessionRenameValue])
-
-  const deleteSession = useCallback(
-    async (chatId: string, chatTitle: string) => {
+  const startSessionRename = useCallback(
+    (chatId: string, currentTitle: string) => {
       setSessionMenuChatId(null)
-      if (!selectedAgent) return
-      try {
-        const deletion = await captureChatDeleteFence(selectedAgent)
-        setPendingDeleteSession({ agentRef: selectedAgent, id: chatId, title: chatTitle, deletion })
-      } catch {
-        // Capture reports the scope/authority failure through the normal chat toast path.
-      }
+      renameChatIdRef.current = chatId
+      rename.start(chatId, currentTitle)
     },
-    [captureChatDeleteFence, selectedAgent]
+    [rename.start]
   )
 
-  const confirmDeleteSession = useCallback(() => {
-    if (!pendingDeleteSession) return
-    if (selectedAgent !== pendingDeleteSession.agentRef) {
-      setPendingDeleteSession(null)
-      return
-    }
-    void onDeleteChat(pendingDeleteSession.id, pendingDeleteSession.deletion)
-    setPendingDeleteSession(null)
-  }, [onDeleteChat, pendingDeleteSession, selectedAgent])
+  const deleteSession = useCallback(
+    (chatId: string, chatTitle: string) => {
+      setSessionMenuChatId(null)
+      if (!selectedAgent) return
+      void deleteConfirmation.request({
+        agentRef: selectedAgent,
+        chatId,
+        title: chatTitle,
+        returnFocusTo: sessionOptionsTriggerRef.current,
+        fallbackFocusWithin:
+          chatThreadRef.current?.closest<HTMLElement>('.agent-workspace-shell') ??
+          chatThreadRef.current?.parentElement,
+      })
+    },
+    [deleteConfirmation.request, selectedAgent]
+  )
 
   const handleCopyMessage = useCallback(async (messageKey: string, content: string) => {
     try {
@@ -540,7 +631,7 @@ export function ChatThread({
     (source: Pick<RenderableChatMessage, 'content' | 'attachments'>) => {
       if (!activeChatId) return
       if (
-        getComposerDraft(activeChatId, undefined, workspaceChatTabId) ||
+        getComposerDraft(activeChatId, selectedAgent ?? undefined, workspaceChatTabId) ||
         composerImageAttachments.length ||
         composerReferenceAttachments.length
       ) {
@@ -548,7 +639,14 @@ export function ChatThread({
         return
       }
       const draft = buildComposerResendDraft(source)
-      if (!setComposerDraft(activeChatId, draft.content, undefined, workspaceChatTabId)) {
+      if (
+        !setComposerDraft(
+          activeChatId,
+          draft.content,
+          selectedAgent ?? undefined,
+          workspaceChatTabId
+        )
+      ) {
         pushToast(
           'This composer no longer owns the draft. Select its chat tab and try again.',
           'error'
@@ -572,6 +670,7 @@ export function ChatThread({
     },
     [
       activeChatId,
+      selectedAgent,
       composerImageAttachments,
       composerReferenceAttachments,
       workspaceChatTabId,
@@ -619,7 +718,13 @@ export function ChatThread({
           }
           onAlwaysApprove={
             // The host may refuse to allowlist this call (`alwaysApproveAllowed: false`).
-            canAct && si && si.alwaysApproveAllowed !== false && selectedAgent && activeChatId
+            // A shell card replaces Always with the shell actions below.
+            canAct &&
+            si &&
+            !si.shellCard &&
+            si.alwaysApproveAllowed !== false &&
+            selectedAgent &&
+            activeChatId
               ? () => {
                   return decideApproval({
                     agentRef: selectedAgent,
@@ -628,6 +733,21 @@ export function ChatThread({
                     requestId: si.requestId,
                     decision: 'approve',
                     alwaysApprove: true,
+                    source: 'in_chat',
+                  })
+                }
+              : undefined
+          }
+          onShellAction={
+            canAct && si?.shellCard && selectedAgent && activeChatId
+              ? action => {
+                  return decideApproval({
+                    agentRef: selectedAgent,
+                    chatId: activeChatId,
+                    taskId: taskId!,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    shellAction: action,
                     source: 'in_chat',
                   })
                 }
@@ -761,7 +881,8 @@ export function ChatThread({
                         message.role === 'user' ? parseChatMessageDisplay(message.content) : null
                       const displayContent = parsedUserMessage?.content ?? message.content
                       const semanticModel = semanticModelsByMessageId.get(message.id)
-                      if (!semanticModel) return null
+                      const semanticFailure = semanticFailuresByMessageId?.get(message.id)
+                      if (!semanticModel && semanticFailure?.source !== message.content) return null
                       const activeSearchOccurrence =
                         localSearchCurrentMatch?.messageId === message.id
                           ? localSearchCurrentMatch.occurrence
@@ -842,7 +963,7 @@ export function ChatThread({
                                 <div className="error-bubble-message">
                                   {localSearchQuery ? (
                                     <ChatMarkdownContent
-                                      model={semanticModel}
+                                      model={semanticModel!}
                                       query={localSearchQuery}
                                       activeOccurrence={activeSearchOccurrence}
                                     />
@@ -871,22 +992,50 @@ export function ChatThread({
                               {isJson ? (
                                 <pre className="message-block json-content">
                                   <ChatMarkdownContent
-                                    model={semanticModel}
+                                    model={semanticModel!}
                                     query={localSearchQuery}
                                     activeOccurrence={activeSearchOccurrence}
                                   />
                                 </pre>
                               ) : message.role === 'assistant' ? (
                                 <div className="message-block markdown-content">
-                                  <ChatMarkdownContent
-                                    model={semanticModel}
-                                    query={localSearchQuery}
-                                    activeOccurrence={activeSearchOccurrence}
-                                  />
+                                  <div
+                                    className="chat-md-root"
+                                    onClick={handleAssistantMarkdownClick}
+                                  >
+                                    {semanticModel ? (
+                                      <ChatMarkdownBoundary
+                                        owner={presentationIdentity ? chatBodyOwner : undefined}
+                                        messageId={message.id}
+                                        source={semanticModel.contentRevision}
+                                      >
+                                        <ChatMarkdownContent
+                                          model={semanticModel}
+                                          query={localSearchQuery}
+                                          activeOccurrence={activeSearchOccurrence}
+                                        />
+                                      </ChatMarkdownBoundary>
+                                    ) : canShowSemanticFailure?.(message.id, message.content) ? (
+                                      <p role="status">Could not display Markdown.</p>
+                                    ) : null}
+                                  </div>
                                   {selectedAgent && !hasResponseFileAttachment && (
                                     <MessageArtifactActions
+                                      key={JSON.stringify([
+                                        activeChatId,
+                                        selectedAgent,
+                                        presentationIdentity?.id ?? null,
+                                        artifactPresentationScope ?? null,
+                                        artifactPresentationRevision ?? null,
+                                        hostEpoch,
+                                        chatPresentationRevision ?? null,
+                                      ])}
                                       hostRef={selectedAgent}
                                       content={displayContent}
+                                      messageId={message.id}
+                                      presentationOwner={
+                                        presentationIdentity ? artifactOwner : undefined
+                                      }
                                     />
                                   )}
                                   {workflowArtifactScopeForAssistant ? (
@@ -898,7 +1047,7 @@ export function ChatThread({
                               ) : displayContent ? (
                                 <p className="message-block">
                                   <ChatMarkdownContent
-                                    model={semanticModel}
+                                    model={semanticModel!}
                                     query={localSearchQuery}
                                     activeOccurrence={activeSearchOccurrence}
                                   />
@@ -1022,7 +1171,6 @@ export function ChatThread({
         <NudgeArea
           agentRef={selectedAgent}
           chatId={activeChatId}
-          onStartNewChat={() => onStartNewChat(selectedAgent, { selectLatest: false })}
           onRefreshState={() => onSelectChat(activeChatId)}
         />
       )}
@@ -1043,9 +1191,14 @@ export function ChatThread({
             </p>
           ) : (
             <div className="agent-dedicated-sessions-list" ref={dedicatedSessionsRef}>
-              {visibleChats.map(chat => {
+              {visibleChats.map(listedChat => {
+                const unionTitle = selectedAgent
+                  ? unionTitles.get(sessionPresentationKey(selectedAgent, listedChat.id))
+                  : undefined
+                const chat =
+                  unionTitle === undefined ? listedChat : { ...listedChat, title: unionTitle }
                 const isMenuOpen = sessionMenuChatId === chat.id
-                const isRenaming = renamingSessionId === chat.id
+                const isRenaming = rename.editingKey === chat.id
                 return (
                   <div
                     key={chat.id}
@@ -1070,22 +1223,13 @@ export function ChatThread({
                       </span>
                       {isRenaming ? (
                         <input
-                          ref={sessionRenameInputRef}
+                          ref={rename.inputRef}
                           className="agent-dedicated-session-rename-input"
                           aria-label="Rename session"
-                          value={sessionRenameValue}
-                          onChange={event => setSessionRenameValue(event.target.value)}
-                          onKeyDown={event => {
-                            if (event.key === 'Enter') {
-                              event.preventDefault()
-                              commitSessionRename()
-                            }
-                            if (event.key === 'Escape') {
-                              event.preventDefault()
-                              cancelSessionRename()
-                            }
-                          }}
-                          onBlur={commitSessionRename}
+                          value={rename.value}
+                          onChange={rename.onChange}
+                          onKeyDown={rename.onKeyDown}
+                          onBlur={rename.onBlur}
                           maxLength={100}
                         />
                       ) : (
@@ -1112,10 +1256,14 @@ export function ChatThread({
                         unreadTerminal={chat.unreadTerminal === true}
                       />
                       <span className="agent-dedicated-session-time">
-                        {formatRelativeTime(chat.updatedAt)}
+                        {chat.updatedAt ? formatRelativeTime(chat.updatedAt) : '—'}
                       </span>
                       {!isRenaming && (
                         <IconButton
+                          ref={element => {
+                            if (renameChatIdRef.current === chat.id)
+                              renameTriggerRef.current = element
+                          }}
                           className="agent-dedicated-session-menu-btn"
                           aria-label={`Session actions for ${chat.title}`}
                           aria-haspopup="true"
@@ -1123,6 +1271,7 @@ export function ChatThread({
                           label={`Session actions for ${chat.title}`}
                           onClick={event => {
                             event.stopPropagation()
+                            sessionOptionsTriggerRef.current = event.currentTarget
                             setSessionMenuChatId(previous =>
                               previous === chat.id ? null : chat.id
                             )
@@ -1165,37 +1314,14 @@ export function ChatThread({
                 <span className="agent-dedicated-sessions-meta">
                   {sortedChats.length} {sortedChats.length === 1 ? 'session' : 'sessions'}
                 </span>
-                {hasMoreSessions && !showAllSessions && (
+                {hasMoreSessions && (
                   <Button
                     color="neutral"
-                    onClick={() => setShowAllSessions(true)}
+                    onClick={() => openSessionsSection(selectedAgent)}
                     size="xs"
                     variant="text"
                   >
-                    Show more
-                  </Button>
-                )}
-                {showAllSessions && sortedChats.length > SESSION_PREVIEW_LIMIT && (
-                  <Button
-                    color="neutral"
-                    onClick={() => setShowAllSessions(false)}
-                    size="xs"
-                    variant="text"
-                  >
-                    Show less
-                  </Button>
-                )}
-                {showAllSessions && chatListHasMoreRemoteSessions && loadMoreChatSessions && (
-                  <Button
-                    color="neutral"
-                    disabled={chatListMoreLoading}
-                    onClick={() => {
-                      void loadMoreChatSessions()
-                    }}
-                    size="xs"
-                    variant="text"
-                  >
-                    {chatListMoreLoading ? 'Loading…' : 'Load more'}
+                    View all
                   </Button>
                 )}
               </div>
@@ -1203,20 +1329,12 @@ export function ChatThread({
           )}
         </section>
       )}
-      {pendingDeleteSession ? (
-        <ConfirmDialog
-          title="Delete session?"
-          body={
-            <p>
-              Delete <strong>{pendingDeleteSession.title}</strong>? Messages cannot be recovered.
-            </p>
-          }
-          confirmLabel="Delete"
-          tone="danger"
-          onCancel={() => setPendingDeleteSession(null)}
-          onConfirm={confirmDeleteSession}
-        />
-      ) : null}
+      <ChatDeleteConfirmation
+        onCancel={deleteConfirmation.cancel}
+        onConfirm={deleteConfirmation.confirm}
+        pending={deleteConfirmation.pending}
+        title="Delete session?"
+      />
       <div ref={chatEndRef} />
     </div>
   )

@@ -1,18 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import {
-  type QueuedChatDelete,
-  useAgentChatActionsContext,
-} from '@contexts/AgentChatActionsContext'
+import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { useAuthContext } from '@contexts/AuthContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
+import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
 import { Button, IconButton, MenuItem, NavItem as NavItemControl } from '@components/Common'
-import { ConfirmDialog } from '@components/ConfirmDialog'
+import { useGfsActionHost } from '@components/GfsActionHost/context'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import { DESKTOP_ROUTES, SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
 import { useClickOutside } from '@hooks/useClickOutside'
+import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { formatDesktopAppVersionTooltip, useDesktopAppInfo } from '@hooks/useDesktopAppInfo'
+import { useInlineRename } from '@hooks/useInlineRename'
+import { useSessionPresentation } from '@hooks/useSessionPresentation'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import type { NavItem } from '@/uiTypes'
 import { FileExplorerTree } from './FileExplorerTree'
 import {
@@ -20,11 +22,12 @@ import {
   IconChat,
   IconChevronRight,
   IconConnectors,
+  IconEdit,
   IconHardDrive,
-  IconMoreHorizontal,
   IconNewChat,
   IconSandboxUi,
   IconSettings,
+  IconTrash,
   IconWorkflows,
 } from './icons'
 import type { SidebarNavProps } from './types'
@@ -46,9 +49,12 @@ export function SidebarNav({
   onOpenSandboxUiApp,
   onSettingsMenuOpenChange,
   onSelect,
+  onShowAllSessions,
   onOpenFilesSection,
   onVisibleExpandedFoldersChange,
+  onGfsMenuOpenChange,
   onOpenPreviewSection,
+  onEditFile,
   pushToast,
   toggleRequestId = 0,
 }: SidebarNavProps) {
@@ -56,35 +62,36 @@ export function SidebarNav({
   const { busy, me, handleLogout: onLogout } = useAuthContext()
   const { activeChatId, latestChatSessions, latestChatSessionsLoading, sessionStateByChatKey } =
     useChatListContext()
-  const {
-    captureChatDeleteFence,
-    handleRenameChatForAgent: onRenameChatForAgent,
-    handleDeleteChatForAgent: onDeleteChatForAgent,
-  } = useAgentChatActionsContext()
+  const { handleRenameChatForAgent: onRenameChatForAgent } = useAgentChatActionsContext()
+  const { sessionLabels } = useSessionPresentation()
   const { selectedAgent, handleSelectChatAgent: onSelectChatAgent } = useNavigationContext()
+  const gfsDialogShown = useGfsActionHost()?.dialogShown ?? false
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
   const [chatSessionsOpen, setChatSessionsOpen] = useState(true)
   const [appsOpen, setAppsOpen] = useState(true)
   // Collapsed by default: opening it triggers the "Shared with me" discovery
   // fetch, so it stays inert until the user reaches for the file tree.
   const [filesExplorerOpen, setFilesExplorerOpen] = useState(false)
-  const [sessionMenuId, setSessionMenuId] = useState<string | null>(null)
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
-  const [sessionRenameValue, setSessionRenameValue] = useState('')
-  const [pendingDeleteSession, setPendingDeleteSession] = useState<{
-    agentRef: string
-    chatId: string
-    title: string
-    deletion: QueuedChatDelete
-  } | null>(null)
+  const deleteConfirmation = useConfirmedChatDelete()
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const renameSessionKeyRef = useRef<string | null>(null)
+  const rename = useInlineRename({
+    returnFocusToRef: renameTriggerRef,
+    onRename: (key, nextTitle) => {
+      const [agentRef, chatId, extra] = key.split(SESSION_KEY_SEPARATOR)
+      if (!agentRef || !chatId || extra !== undefined) {
+        return Promise.reject(new Error('Invalid session key'))
+      }
+      return onRenameChatForAgent(agentRef, chatId, nextTitle)
+    },
+    onRejected: () => pushToast('Could not rename the session.', 'error'),
+  })
   const lastToggleRequestIdRef = useRef(0)
   const desktopAppInfo = useDesktopAppInfo()
   const desktopVersionTooltip = formatDesktopAppVersionTooltip(desktopAppInfo)
   const sidebarRef = useRef<HTMLElement | null>(null)
   const settingsMenuRef = useRef<HTMLDivElement | null>(null)
   const settingsTriggerRef = useRef<HTMLButtonElement | null>(null)
-  const sessionsRef = useRef<HTMLDivElement | null>(null)
-  const renameInputRef = useRef<HTMLInputElement | null>(null)
   const updateSettingsMenuOpen = React.useCallback(
     (open: boolean) => {
       setSettingsMenuOpen(open)
@@ -111,28 +118,25 @@ export function SidebarNav({
     previousCompactModeRef.current = compactMode
   }, [compactMenuOpen, compactMode, updateSettingsMenuOpen])
 
-  const requestDeleteSession = React.useCallback(
-    async (session: { agentRef: string; id: string; title: string }) => {
-      setSessionMenuId(null)
-      try {
-        const deletion = await captureChatDeleteFence(session.agentRef)
-        setPendingDeleteSession({
-          agentRef: session.agentRef,
-          chatId: session.id,
-          title: session.title,
-          deletion,
-        })
-      } catch {
-        // captureChatDeleteFence reports the failure through the shared chat toast.
-      }
-    },
-    [captureChatDeleteFence, pushToast]
-  )
+  // Focus returns to the Delete button the user pressed, not to whatever held
+  // focus when the confirmation finally opened: the delete fence is awaited
+  // first, and focus may have moved on in the meantime.
+  const requestDeleteSession = (
+    session: { agentRef: string; id: string; title: string },
+    trigger: HTMLButtonElement
+  ) => {
+    void deleteConfirmation.request({
+      agentRef: session.agentRef,
+      chatId: session.id,
+      title: session.title,
+      returnFocusTo: trigger,
+      fallbackFocusWithin: sidebarRef.current?.querySelector<HTMLElement>('.sidebar-menu-surface'),
+    })
+  }
 
   useClickOutside(settingsMenuRef, settingsMenuOpen, () => {
     updateSettingsMenuOpen(false)
   })
-  useClickOutside(sessionsRef, Boolean(sessionMenuId), () => setSessionMenuId(null))
 
   useEffect(() => {
     if (toggleRequestId <= lastToggleRequestIdRef.current) return
@@ -185,7 +189,9 @@ export function SidebarNav({
   }, [compactMenuOpen])
 
   useEffect(() => {
-    if (!compactMenuOpen) return undefined
+    // The host's dialogs listen on window, after this document listener: while
+    // one is shown, or its action runs, the drawer must not take Escape from it.
+    if (!compactMenuOpen || gfsDialogShown) return undefined
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
@@ -194,7 +200,7 @@ export function SidebarNav({
     }
     document.addEventListener('keydown', handleEscape)
     return () => document.removeEventListener('keydown', handleEscape)
-  }, [closeCompactMenu, compactMenuOpen])
+  }, [closeCompactMenu, compactMenuOpen, gfsDialogShown])
 
   const primaryItems: Array<{ id: NavItem; label: string; testId: string; icon: React.ReactNode }> =
     useMemo(
@@ -255,7 +261,6 @@ export function SidebarNav({
   const handleSelect = (item: NavItem) => {
     onSelect(item)
     closeCompactMenu()
-    setSessionMenuId(null)
   }
 
   const handleFilesNavSelect = () => {
@@ -269,34 +274,12 @@ export function SidebarNav({
     if (!isCollapsed) setFilesExplorerOpen(true)
   }
 
-  const startSessionRename = (session: (typeof latestChatSessions)[number]) => {
-    setSessionMenuId(null)
-    setRenamingSessionId(`${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`)
-    setSessionRenameValue(session.title)
+  // The editor starts from the title the row shows, so a rename never starts
+  // from a copy the user did not see.
+  const startSessionRename = (session: { agentRef: string; id: string }, title: string) => {
+    renameSessionKeyRef.current = `${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`
+    rename.start(renameSessionKeyRef.current, title)
   }
-
-  const cancelSessionRename = () => {
-    setRenamingSessionId(null)
-    setSessionRenameValue('')
-  }
-
-  const commitSessionRename = async () => {
-    if (!renamingSessionId) return
-    const [agentRef, chatId] = renamingSessionId.split(SESSION_KEY_SEPARATOR)
-    const nextTitle = sessionRenameValue.trim()
-    const session = latestChatSessions.find(
-      item => item.agentRef === agentRef && item.id === chatId
-    )
-    cancelSessionRename()
-    if (!agentRef || !chatId || !nextTitle || nextTitle === session?.title) return
-    await onRenameChatForAgent(agentRef, chatId, nextTitle)
-  }
-
-  useEffect(() => {
-    if (!renamingSessionId || !renameInputRef.current) return
-    renameInputRef.current.focus()
-    renameInputRef.current.select()
-  }, [renamingSessionId])
 
   const handleLogoClick = () => {
     handleSelect(DESKTOP_ROUTES.chat)
@@ -462,7 +445,6 @@ export function SidebarNav({
                       event.stopPropagation()
                       if (item.id === DESKTOP_ROUTES.chat) {
                         setChatSessionsOpen(open => !open)
-                        setSessionMenuId(null)
                       } else {
                         setAppsOpen(open => !open)
                       }
@@ -480,20 +462,24 @@ export function SidebarNav({
                 </div>
 
                 {item.id === DESKTOP_ROUTES.chat && chatSessionsOpen && (
-                  <div className="nav-latest-sessions" ref={sessionsRef}>
+                  <div className="nav-latest-sessions">
                     {latestChatSessionsLoading && !latestChatSessions.length ? (
                       <span className="nav-latest-sessions__empty">Loading sessions...</span>
                     ) : latestChatSessions.length ? (
                       <>
                         <div className="nav-latest-sessions__list">
                           {visibleLatestChatSessions.map(session => {
+                            const presentation =
+                              sessionLabels[sessionPresentationKey(session.agentRef, session.id)]!
+                            const identityLabel = presentation.secondary
+                            const sessionLabel = presentation.label
+                            const sessionTitle = presentation.title
                             const sessionKey = `${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`
                             const isActive =
                               navItem === DESKTOP_ROUTES.chat &&
                               selectedAgent === session.agentRef &&
                               activeChatId === session.id
-                            const isMenuOpen = sessionMenuId === sessionKey
-                            const isRenaming = renamingSessionId === sessionKey
+                            const isRenaming = rename.editingKey === sessionKey
                             return (
                               <div
                                 key={sessionKey}
@@ -502,59 +488,50 @@ export function SidebarNav({
                                 data-chat-id={session.id}
                                 aria-current={isActive ? 'true' : undefined}
                                 className={`nav-latest-session${isActive ? ' active' : ''}`}
-                                title={isCollapsed ? session.title : undefined}
+                                title={isCollapsed ? sessionLabel : undefined}
                               >
                                 {isRenaming ? (
                                   <div className="nav-latest-session__main nav-latest-session__main--editing">
                                     <input
-                                      ref={renameInputRef}
+                                      ref={rename.inputRef}
                                       className="nav-latest-session__rename-input"
                                       aria-label="Rename session"
-                                      value={sessionRenameValue}
-                                      onChange={event => setSessionRenameValue(event.target.value)}
+                                      value={rename.value}
+                                      onChange={rename.onChange}
                                       onClick={event => event.stopPropagation()}
-                                      onBlur={() => {
-                                        void commitSessionRename()
-                                      }}
-                                      onKeyDown={event => {
-                                        if (event.key === 'Enter') {
-                                          event.preventDefault()
-                                          void commitSessionRename()
-                                        }
-                                        if (event.key === 'Escape') {
-                                          event.preventDefault()
-                                          cancelSessionRename()
-                                        }
-                                      }}
+                                      onBlur={rename.onBlur}
+                                      onKeyDown={rename.onKeyDown}
                                     />
                                   </div>
                                 ) : (
                                   <button
                                     type="button"
                                     className="nav-latest-session__main"
-                                    aria-label={`Open ${session.title}`}
+                                    aria-label={`Open ${sessionLabel}`}
                                     onClick={() => {
                                       onSelectChatAgent(session.agentRef, {
                                         selectLatest: false,
                                         chatId: session.id,
-                                        isRemote: session.remote === true,
-                                        title: session.title,
+                                        title: sessionTitle,
                                       })
                                       closeCompactMenu()
-                                      setSessionMenuId(null)
                                     }}
                                   >
                                     <span className="nav-latest-session__copy">
                                       <span className="nav-latest-session__title">
-                                        {session.title}
+                                        {sessionTitle}
                                       </span>
-                                      <span className="nav-latest-session__agent">
-                                        {session.agentRef}
+                                      <span
+                                        className="nav-latest-session__agent"
+                                        title={identityLabel}
+                                      >
+                                        {identityLabel}
                                       </span>
                                     </span>
                                   </button>
                                 )}
-                                {/* Badge cell always holds grid column 3. */}
+                                {/* The badge gives way to Rename and Delete while the row is
+                                    hovered or holds keyboard focus (styles.css). */}
                                 <span className="nav-latest-session__badge">
                                   {!isRenaming && (
                                     <ChatStateBadge
@@ -567,36 +544,38 @@ export function SidebarNav({
                                     />
                                   )}
                                 </span>
-                                <IconButton
-                                  className="nav-latest-session__menu-button"
-                                  label={`Session options for ${session.title}`}
-                                  aria-haspopup="menu"
-                                  aria-expanded={isMenuOpen}
-                                  onClick={event => {
-                                    event.stopPropagation()
-                                    setSessionMenuId(isMenuOpen ? null : sessionKey)
-                                  }}
-                                  variant="ghost"
-                                >
-                                  <IconMoreHorizontal />
-                                </IconButton>
-                                {isMenuOpen && (
-                                  <div className="nav-latest-session__menu" role="menu">
-                                    <MenuItem
-                                      role="menuitem"
-                                      onClick={() => startSessionRename(session)}
+                                {!isRenaming && (
+                                  <>
+                                    <IconButton
+                                      ref={element => {
+                                        if (renameSessionKeyRef.current === sessionKey)
+                                          renameTriggerRef.current = element
+                                      }}
+                                      className="nav-latest-session__action"
+                                      label={`Rename ${sessionLabel}`}
+                                      onClick={event => {
+                                        event.stopPropagation()
+                                        startSessionRename(session, sessionTitle)
+                                      }}
+                                      variant="ghost"
                                     >
-                                      Rename
-                                    </MenuItem>
-                                    <MenuItem
-                                      role="menuitem"
-                                      color="danger"
-                                      className="danger"
-                                      onClick={() => void requestDeleteSession(session)}
+                                      <IconEdit />
+                                    </IconButton>
+                                    <IconButton
+                                      className="nav-latest-session__action nav-latest-session__action--danger"
+                                      label={`Delete ${sessionLabel}`}
+                                      onClick={event => {
+                                        event.stopPropagation()
+                                        requestDeleteSession(
+                                          { ...session, title: sessionTitle },
+                                          event.currentTarget
+                                        )
+                                      }}
+                                      variant="ghost"
                                     >
-                                      Delete
-                                    </MenuItem>
-                                  </div>
+                                      <IconTrash />
+                                    </IconButton>
+                                  </>
                                 )}
                               </div>
                             )
@@ -605,7 +584,10 @@ export function SidebarNav({
                         {latestSessionsToggleVisible && (
                           <Button
                             className="nav-latest-sessions__toggle"
-                            onClick={() => handleSelect(DESKTOP_ROUTES.chat)}
+                            onClick={() => {
+                              onShowAllSessions()
+                              closeCompactMenu()
+                            }}
                             color="neutral"
                             size="xs"
                             variant="text"
@@ -692,8 +674,17 @@ export function SidebarNav({
                     onOpenPreviewSection(preview)
                     closeCompactMenu()
                   }}
+                  onEdit={
+                    onEditFile
+                      ? resource => {
+                          onEditFile(resource)
+                          closeCompactMenu()
+                        }
+                      : undefined
+                  }
                   pushToast={pushToast}
                   onVisibleExpandedFoldersChange={onVisibleExpandedFoldersChange}
+                  onGfsMenuOpenChange={onGfsMenuOpenChange}
                 />
               </div>
             )}
@@ -825,27 +816,12 @@ export function SidebarNav({
           </div>
         </div>
       </aside>
-      {pendingDeleteSession ? (
-        <ConfirmDialog
-          title="Delete session?"
-          body={
-            <>
-              Delete <strong>{pendingDeleteSession.title}</strong>? Messages cannot be recovered.
-            </>
-          }
-          confirmLabel="Delete"
-          tone="danger"
-          onCancel={() => setPendingDeleteSession(null)}
-          onConfirm={() => {
-            void onDeleteChatForAgent(
-              pendingDeleteSession.agentRef,
-              pendingDeleteSession.chatId,
-              pendingDeleteSession.deletion
-            )
-            setPendingDeleteSession(null)
-          }}
-        />
-      ) : null}
+      <ChatDeleteConfirmation
+        onCancel={deleteConfirmation.cancel}
+        onConfirm={deleteConfirmation.confirm}
+        pending={deleteConfirmation.pending}
+        title="Delete session?"
+      />
     </>
   )
 }

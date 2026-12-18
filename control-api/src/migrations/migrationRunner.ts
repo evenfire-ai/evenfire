@@ -1,7 +1,18 @@
 import type { DbClient } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
+import { OIDC_DESKTOP_SIGN_IN_MIGRATION } from '../oidc/desktopSignInSchema.js'
+import { OIDC_MEMBER_LINK_MIGRATION } from '../oidc/memberLinkSchema.js'
+import { SESSION_CATALOG_MIGRATION } from '../services/sessionCatalog/sessionCatalogSchema.js'
+import { COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION } from './communicationChannelThreadParticipation.js'
+import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from './deliveryClaimedMedium.js'
+import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from './externalChannelRememberedSenders.js'
+import { GOVERNED_TRACE_RETENTION_MIGRATION } from './governedTraceRetention.js'
+import { GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION } from './governedTraceRetentionHardening.js'
 import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
-import { preparePr1Migration } from './pr1OnlineIndexPlan.js'
+import { NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION } from './notificationChannelFallbackDefaultOff.js'
+import { NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION } from './notificationPreferredMediumAllowsTeams.js'
+import { hasPostSchemaWork, preparePr1Migration } from './pr1OnlineIndexPlan.js'
+import { WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION } from './workflowApprovalLinkCodeUnique.js'
 
 export const PR1_MIGRATION_VERSIONS = Object.freeze([
   '0137_user_access_foundation',
@@ -15,16 +26,15 @@ export const PR1_MIGRATION_VERSIONS = Object.freeze([
   '0145_gfs_authz_control_admins_notify',
   '0146_gfs_authz_team_members_notify',
   '0147_gfs_watch_session_users_notify',
+  '0148_oidc_protocol_attempts',
+  '0149_oidc_protocol_attempt_expiry_index',
+  '0150_oidc_protocol_attempt_browser_binding',
 ] as const)
 
 // The one bound between initDb's single dev batch and this runner: every migration
 // up to and including this version runs in the dev batch (db.ts imports it), and
-// this runner owns only the PR1 versions that follow it. Until this change merges,
-// a dev merge that brings new migrations moves this bound to dev's last version and
-// renumbers PR1_MIGRATION_VERSIONS above it, and every dev merge moves the latestDev
-// producer in tests/contracts/certification-inputs.json to dev's tip. After it merges
-// the bound stays: a later migration adds its version to the list this runner
-// applies, or initDb throws "Unclassified post-dev migrations".
+// this runner owns the versions that follow it. Keep the bound stable and add
+// later migrations to RUNNER_MIGRATION_VERSIONS so initDb can classify them.
 export const LAST_DEV_MIGRATION_VERSION = '0136_llm_catalog_dismissed_backfill'
 
 // Migration names that earlier heads of this change recorded under other
@@ -62,6 +72,34 @@ const EARLIER_PR1_TABLES = Object.freeze([
 const EARLIER_PR1_HEAD_CLEANUP_REFERENCE =
   'see docs/deploy/user-access-foundation-upgrade.md#databases-that-ran-an-earlier-head-of-this-change'
 
+export const PR2_MIGRATION_VERSIONS = Object.freeze([
+  '0151_workflow_authority_bindings',
+  '0152_gfs_upload_authority_bindings',
+  '0153_pr2_readiness_evidence',
+  '0154_pr2_runtime_privileges',
+  '0155_workflow_run_failure_reason',
+  '0156_workflow_authorization_pause',
+])
+
+export const EXTERNAL_CHANNEL_IDENTITIES_MIGRATION = '0163_external_channel_identities'
+
+export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
+  ...PR1_MIGRATION_VERSIONS,
+  ...PR2_MIGRATION_VERSIONS,
+  GOVERNED_TRACE_RETENTION_MIGRATION,
+  GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+  OIDC_MEMBER_LINK_MIGRATION,
+  OIDC_DESKTOP_SIGN_IN_MIGRATION,
+  NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+  NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+  DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+  EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+  WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+  COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+  SESSION_CATALOG_MIGRATION,
+] as const)
+
 export type MigrationDescriptor = {
   version: string
   legacyVersions?: readonly string[]
@@ -92,7 +130,10 @@ function isLockWaitTimeout(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === '55P03'
 }
 
-async function runBoundedTransaction(db: DbClient, work: () => Promise<void>): Promise<void> {
+export async function runBoundedTransaction(
+  db: DbClient,
+  work: () => Promise<void>
+): Promise<void> {
   let started = false
   try {
     await db.query('BEGIN')
@@ -213,7 +254,7 @@ export async function applyPendingPr1Migrations({
       aliasOwners.set(alias, migration.version)
     }
   }
-  const expected = new Set<string>(PR1_MIGRATION_VERSIONS)
+  const expected = new Set<string>(RUNNER_MIGRATION_VERSIONS)
   const unclassified = migrations.filter(
     migration => migration.version > LAST_DEV_MIGRATION_VERSION && !expected.has(migration.version)
   )
@@ -228,7 +269,7 @@ export async function applyPendingPr1Migrations({
     new Set([...PR1_MIGRATION_VERSIONS, ...canonicalVersions, ...aliasOwners.keys()])
   )
 
-  for (const version of PR1_MIGRATION_VERSIONS) {
+  for (const version of RUNNER_MIGRATION_VERSIONS) {
     const migration = byVersion.get(version)
     if (!migration) throw new Error(`Missing registered PR1 migration: ${version}`)
     if (appliedVersions.has(version)) continue
@@ -237,6 +278,16 @@ export async function applyPendingPr1Migrations({
     )
     if (acceptedLegacyVersion) {
       await runBoundedTransaction(db, () => recordMigration(db, version))
+      appliedVersions.add(version)
+      continue
+    }
+
+    if (hasPostSchemaWork(version)) {
+      await runBoundedTransaction(db, async () => migration.apply(db))
+      await preparePr1Migration(db, version, 'after-schema')
+      await runBoundedTransaction(db, async () => {
+        await recordMigration(db, version)
+      })
       appliedVersions.add(version)
       continue
     }

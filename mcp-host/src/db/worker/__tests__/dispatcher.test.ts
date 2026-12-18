@@ -753,6 +753,78 @@ describe('dbWorker dispatcher', () => {
       expect(sessionRow().denied_tools ?? null).toBeNull()
     })
   })
+
+  it('COORD-01 · update_session_state leaves a session ended by the reconcile ended, with no live sibling', async () => {
+    const deps = createDispatcher(db)
+    await dispatch(
+      {
+        kind: 'insert_session',
+        // A channel session: only those end (an rpc one is refused).
+        payload: {
+          ...makeSession('conv-ended', 'u-e:telegram:chat-e:default'),
+          source: 'telegram',
+          channel_type: 'telegram',
+          channel_id: 'chat-e',
+          state: 'idle',
+          active_task_id: 'task-old',
+        },
+      },
+      deps
+    )
+    await dispatch(
+      { kind: 'insert_session', payload: makeSession('conv-live', 'u-l:rpc:agent:default') },
+      deps
+    )
+    await expect(
+      dispatch(
+        {
+          kind: 'end_obsolete_approval_session',
+          sessionId: 'conv-ended',
+          endedAt: Date.now() / 1000,
+          endReason: 'identity_changed',
+        },
+        deps
+      )
+    ).resolves.toEqual({ ended: true, sessionId: 'conv-ended' })
+
+    await expect(
+      dispatch(
+        {
+          kind: 'update_session_state',
+          sessionId: 'conv-ended',
+          state: 'idle',
+          activeTaskId: 'task-new',
+        },
+        deps
+      )
+    ).resolves.toEqual({ ok: true })
+    await dispatch(
+      {
+        kind: 'update_session_state',
+        sessionId: 'conv-live',
+        state: 'idle',
+        activeTaskId: 'task-new',
+      },
+      deps
+    )
+
+    const selectRow = db.prepare(
+      'SELECT state, active_task_id, end_reason FROM sessions WHERE id = ?'
+    )
+    const ended = selectRow.get('conv-ended') as {
+      state: string
+      active_task_id: string | null
+      end_reason: string | null
+    }
+    expect(ended.state).toBe('ended')
+    expect(ended.active_task_id).toBeNull()
+    expect(ended.end_reason).toBe('identity_changed')
+    // Liveness witness: the same op on a live session applies.
+    const live = selectRow.get('conv-live') as { state: string; active_task_id: string | null }
+    expect(live.state).toBe('idle')
+    expect(live.active_task_id).toBe('task-new')
+  })
+
   it.each([undefined, null, 'exact_invocation', 'turn_tools'] as const)(
     'round-trips an optional authorization scope through the real dispatcher: %s',
     async scope => {
@@ -1132,6 +1204,38 @@ describe('dbWorker dispatcher', () => {
       deps
     )
     expect(Array.isArray(rows)).toBe(true)
+  })
+
+  it('update_session_approval_mode stores the mode and refuses a missing row', async () => {
+    const deps = createDispatcher(db)
+    await dispatch(
+      { kind: 'insert_session', payload: makeSession('s-mode', 'u-mode:rpc:agent:mode') },
+      deps
+    )
+
+    await expect(
+      dispatch(
+        { kind: 'update_session_approval_mode', sessionId: 's-mode', approvalMode: 'auto' },
+        deps
+      )
+    ).resolves.toEqual({ ok: true })
+    const stored = db.prepare('SELECT approval_mode FROM sessions WHERE id = ?').get('s-mode') as {
+      approval_mode: string
+    }
+    expect(stored.approval_mode).toBe('auto')
+
+    let error: (Error & { code?: string }) | undefined
+    try {
+      await dispatch(
+        { kind: 'update_session_approval_mode', sessionId: 's-missing', approvalMode: 'auto' },
+        deps
+      )
+    } catch (err) {
+      error = err as Error & { code?: string }
+    }
+    expect(error?.code).toBe('APPROVAL_MODE_SESSION_NOT_FOUND')
+    expect(error?.message).toContain('s-missing')
+    expect(db.prepare('SELECT COUNT(*) AS n FROM sessions').get()).toEqual({ n: 1 })
   })
 })
 

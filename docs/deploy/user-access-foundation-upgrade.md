@@ -172,7 +172,9 @@ SELECT t.id, t.provider, t.model
 ```
 
 Logout revokes only the token it receives. A V1 token issued before a team
-switch stays valid until its own expiry (at most 7 days, 604800 s), as on `dev`. A new
+switch stays valid until its own expiry: the current issuance lifetime is fixed
+at 30 days (2592000 s), with no environment-variable override. Changing
+Profile cookie retention does not shorten the signed token's authority. A new
 Desktop build against the old External REST removes a rejected stored token as
 before this release.
 
@@ -287,17 +289,18 @@ before this release.
   - Rows the old image inserts after the migration Job and until the rollout
     completes keep `enabled_managed_by = 'operator'`: the catalog prune never
     touches them, which is the safe side.
-- `0138` treats every V1 session issued at or before the second of a user's
-  `password_set_at` as issued before that password event, and rejects it. The
-  previous release kept existing sessions when a password was set or changed,
-  and a V1 session lasts 7 days (604800 s). So a user whose password was set or
-  changed within 7 days before the migration loses the sessions issued up to
-  that second and must sign in again. If the release serving before the
-  migration predates the seven-day V1 lifetime, its sessions last 12 hours and
-  only password changes in the 12 hours before the migration are affected. This includes the session issued in the same second
-  when a first password was set from an invitation, and the session from which
-  a user changed their password in Profile UI. No other session is affected by
-  the backfill.
+- `0138` rejects V1 sessions issued at or before the second of a user's
+  `password_set_at`. Before this backfill, setting or changing a password did
+  not revoke the user's existing sessions. Affected users are those whose
+  password was first set or changed within the V1 session lifetime before the
+  migration: 12 hours for the prior tagged release, or seven days only for
+  development deployments that adopted the #1356 default before `0138`. Their
+  sessions issued at or before the password event's second are rejected and
+  they must sign in again. This includes the session issued in the same second
+  that an invited user first sets a password, and the Profile UI session a user
+  changes their password from. The backfill sets `valid_after` only for users
+  with `password_set_at`; no other users' sessions are affected. The 30-day
+  default was introduced after this migration.
 - `0141_gfs_resource_changed_notify` creates (or replaces) the function
   `gfs_resource_changed_notify()` and the `AFTER INSERT OR UPDATE OR DELETE`
   row trigger of the same name on the existing table `gfs_resources`, in one
@@ -437,14 +440,70 @@ No rows means the database is ready for step 1. If it returns rows:
   when they are present. Run the check query again (no rows), then run the
   migration Job.
 
+## Governed trace retention migrations
+
+`0157_governed_trace_retention_indexed` creates two partial indexes on
+`public.infrastructure_telemetry_events` concurrently. Before its receipt is
+recorded, a repeat of the supported migration Job reuses equivalent valid
+indexes and rebuilds equivalent invalid ones. The runner rejects a same-name
+index with a different definition. Keep external index DDL out of this
+migration window.
+
+If the Job reports `55P03` during a concurrent build, identify the writer or
+old snapshot and the phase in `pg_stat_progress_create_index`. Wait for the
+blocking transaction to finish before rerunning the supported Job. Each lock
+wait has a 10 s bound. Each online index statement has its own 120 s bound,
+within the Job's 300 s deadline and backoff limit of two. A build can exceed
+its statement budget even without contention. Worker wake duration includes
+work outside the database transaction.
+
+`0158_governed_trace_retention_hardening` installs the final retention
+definitions and records its version in one transaction. The
+[migration registry](../../control-api/src/db.ts) accepts the earlier indexed
+and hardening receipts as aliases and records their canonical versions without
+replaying SQL. An existing receipt for the intermediate search-path migration
+documented in the [upgrade tests](../../control-api/test/db.governedTraceRetention.realPostgres.integration.test.ts)
+remains in the database. Use the approved migration image for reconciliation
+because an obsolete checkpoint image could change the routine definitions
+after the final receipt was recorded.
+
+For acceptance, record these observations for the same candidate:
+
+- The same migration Job UID before and after the wait, the successful Pod
+  owned by that UID, its effective image ID, and successful SQL verification.
+- The recorded 0157 and 0158 versions. In `pg_index`, check that
+  `idx_infra_telemetry_retention_samples` and
+  `idx_infra_telemetry_retention_other` are ready and valid. Verify their table,
+  ordered keys and predicates against the migration plan.
+- In `pg_proc`, verify `search_path=pg_catalog, pg_temp` on
+  `governed_trace_prune_expired_events(text,integer)`,
+  `governed_trace_prune_expired_costs(integer)`,
+  `governed_trace_prune_expired_prompts(integer)`,
+  `governed_trace_enforce_append_only()` and
+  `governed_trace_assert_stream_integrity()`. Check their ownership and
+  expected privileges.
+- Successful runtime role reconciliation and actual connections using those
+  roles. Verify the maintenance worker Pod's effective image and a normal
+  cycle that starts after its rollout and the final database and role checks.
+  Verify an authenticated governed-event read.
+
+Once 0157 or its historical alias is recorded, the runner skips its index preparation. A missing,
+invalid or different index at that point blocks acceptance and requires a
+separate recovery decision. A mismatch in the final routine definitions
+also blocks acceptance even when the 0158 receipt exists.
+
 ## What to tell users and operators
 
 - Team budgets no longer cover direct-grant V1 workflow runs. Those runs are
   still recorded and budgeted by user, recipe, Host and LLM secret.
 - A Google user who has only a pending invitation gets a session without a team
   until they accept the invitation.
-- Users who set or changed their password in the 7 days before the migration
-  must sign in again (see the `0138` bullet above).
+- Tell users who first set or changed their password within 12 hours before
+  the migration (tagged-release installations), or within seven days only if a
+  development deployment had adopted #1356 before `0138`, that sessions issued
+  at or before that password event's second are invalidated and they must sign
+  in again. This covers invited users setting their first password and users
+  changing it in Profile UI; the backfill does not affect other sessions.
 
 ## Variables this release does not read
 
@@ -458,7 +517,10 @@ environment that set them for those builds:
 - `CONTROL_API_USER_ACCESS_CATALOG_ACTIVATION_RECORD`,
   `CONTROL_API_USER_ACCESS_CATALOG_MODE`,
   `CONTROL_API_USER_ACCESS_TEAM_GFS_MEMBERSHIP_ADMISSION_LIMIT`;
-- `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2`,
-  `CONTROL_API_USER_ACCESS_RPC_DELEGATION_V2`,
-  `CONTROL_API_USER_ACCESS_DESKTOP_ALL_TEAM_MODE`,
+- `CONTROL_API_USER_ACCESS_DESKTOP_ALL_TEAM_MODE`,
   `CONTROL_API_USER_ACCESS_PROFILE_V2_MODE`.
+
+`CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` and
+`CONTROL_API_USER_ACCESS_RPC_DELEGATION_V2` are read (default `false`; the
+second requires the first). Leave both unset: a Host refuses every request
+that carries V2 authority, see [production.md](production.md).

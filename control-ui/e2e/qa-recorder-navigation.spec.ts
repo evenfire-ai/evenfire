@@ -100,7 +100,11 @@ test.describe('optional QA recorder: Control UI navigation', () => {
     //    Sidebar href is /settings/ui (rewritten from /settings); the browser
     //    URL stays /settings/ui. Target the link globally since it is not in the
     //    mainNav region.
-    await page.getByRole('link', { name: 'Settings', exact: true }).click()
+    await page
+      .locator('.cu-sidebar__footer')
+      .getByRole('button', { name: 'Settings', exact: true })
+      .click()
+    await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
     await expect(page).toHaveURL(/\/settings\/ui/, { timeout: 20_000 })
     await expect(page.getByText('Manage your Control UI admin account and theme.')).toBeVisible({
       timeout: 20_000,

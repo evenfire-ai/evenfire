@@ -1,6 +1,7 @@
 import type { TaskBrakeConfig } from '../../budget/taskBrake'
 import type { ProgressReporter } from '../../progress/types.js'
 import type { VisualInputContext } from '../../visualInput/policy'
+import type { ApprovalModeInputs, GateCause } from '../approval/gateCause'
 import type { ToolLaneGuardrail } from '../guardrails'
 import {
   AgentEventEmitter,
@@ -24,6 +25,14 @@ import { Attachment, ChatMessage, Conversation, PendingApproval, ToolDefinition 
 export interface LoopConfig {
   /** Preserve source identities only for chains whose request contract needs them. */
   imageSourceIdentity?: boolean
+  /** Provider type of the session, for diagnostics only. */
+  providerName?: string
+  /**
+   * Provider that served the latest model call when failover may have moved
+   * the session off its primary; undefined falls back to `providerName`.
+   * For diagnostics only.
+   */
+  servedProviderName?: () => string | undefined
   // Core dependencies
   reasoning: ReasoningPort
   toolRegistry: ToolRegistry
@@ -71,6 +80,15 @@ export interface LoopConfig {
    */
   executionMode?: 'interactive' | 'unattended'
 
+  /**
+   * Set only for an interactive approval chain. Absent for cron and when
+   * approval is off, which keep today's per-task snapshot.
+   */
+  approvalMode?: ApprovalModeInputs
+
+  /** Exact membership in the task's registered native-tool set. */
+  isVerifiedInternalTool?: (toolName: string) => boolean
+
   // Progress reporting
   progressReporter?: ProgressReporter
 
@@ -79,6 +97,13 @@ export interface LoopConfig {
   /** Retain trusted artifacts at tool completion and loop exit; consumers deduplicate. */
   onAttachments?: (attachments: Attachment[]) => void
   toolTimeout: number // ms per tool execution
+  /**
+   * Turns off the workflow-trigger recovery prompts (text-only trigger, after
+   * `workflow_list`, and error recovery). Default true; only `false` disables.
+   */
+  workflowTriggerRecovery?: boolean
+  /** Prepended to the call id in spillover keys only. */
+  spilloverKeyPrefix?: string
   toolProgressInterval: number // ms between tool_progress snapshots; 0 disables streaming
 
   /** Optional abort signal. When aborted, the loop exits at the next checkpoint. */
@@ -133,6 +158,14 @@ export interface LoopConfig {
    * `TaskExecutor.taskId`.
    */
   taskId?: string
+  /**
+   * Issue #1640 (R68) — `(linkedUserId, sessionKey)` scope recorded on spilled
+   * blobs and enforced on `clerum__spillover_read`.
+   */
+  spilloverScope?: {
+    linkedUserId?: string | null
+    sessionKey?: string | null
+  }
 
   /**
    * F3 (dynamic-tool-loading) — context the `clerum__tool_call` bridge intercept
@@ -175,7 +208,7 @@ export class DefaultLoopController implements LoopController {
   beforeTool(
     _toolName: string,
     _params: Record<string, unknown>
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval } {
+  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause } {
     return 'proceed' // Always proceed
   }
 
@@ -238,6 +271,7 @@ export function buildLoopConfig(params: {
   toolTimeout?: number
   toolProgressInterval?: number
   guardrails?: ToolLaneGuardrail
+  isVerifiedInternalTool?: (toolName: string) => boolean
 }): LoopConfig {
   const dc = new DefaultLoopController()
 
@@ -268,6 +302,7 @@ export function buildLoopConfig(params: {
     toolOutputProcessor:
       params.toolOutputProcessor ?? new DefaultToolOutputProcessor(params.safety),
     guardrails: params.guardrails,
+    isVerifiedInternalTool: params.isVerifiedInternalTool,
     progressReporter: params.progressReporter,
     maxIterations: params.maxIterations ?? 10,
     toolTimeout: params.toolTimeout ?? 60000,

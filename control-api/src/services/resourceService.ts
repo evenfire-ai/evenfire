@@ -1,4 +1,5 @@
 import * as k8s from '@kubernetes/client-node'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import { rootLogger } from '../observability/logger.js'
 import { governedTraceAdministrativeIntentReconcileFailedTotal } from '../observability/metrics.js'
 import {
@@ -9,6 +10,14 @@ import {
   ResourceListResponse,
   ResourcePreconditions,
 } from '../types.js'
+import { buildHostApprovalChange, logHostApprovalChange } from './hostApprovalAudit.js'
+import { ApprovalRequiresVersionError, approvalBlocksEqual } from './hostApprovalRules.js'
+import {
+  HostSchemaFieldsRejectedError,
+  STRICT_FIELD_VALIDATION,
+  strictRejectionPaths,
+  strictRejectionReason,
+} from './hostFieldValidation.js'
 import {
   addNonEmpty,
   extractK8sStatus,
@@ -58,6 +67,43 @@ export class K8sConflictError extends Error {
   }
 }
 
+export type ResourceListPage = Readonly<{
+  items: readonly unknown[]
+  continueToken: string | null
+  resourceVersion: string
+}>
+
+type BoundedKubernetesRequest = Readonly<{
+  signal: AbortSignal
+  timeoutSeconds: number
+}>
+
+type KubernetesCallOptions = k8s.ConfigurationOptions<k8s.ObservableMiddleware>
+
+function kubernetesAbortOptions(signal: AbortSignal): KubernetesCallOptions {
+  const middleware: k8s.ObservableMiddleware = {
+    pre: context => {
+      context.setSignal(signal)
+      return new k8s.Observable(Promise.resolve(context))
+    },
+    post: context => new k8s.Observable(Promise.resolve(context)),
+  }
+  return {
+    middleware: [middleware],
+    middlewareMergeStrategy: 'append',
+  }
+}
+
+async function runKubernetesTransportCall<T>(
+  signal: AbortSignal,
+  invoke: (options: KubernetesCallOptions) => Promise<T>
+): Promise<T> {
+  if (signal.aborted) throw signal.reason ?? new Error('request aborted')
+  const result = await invoke(kubernetesAbortOptions(signal))
+  if (signal.aborted) throw signal.reason ?? new Error('request aborted')
+  return result
+}
+
 export type MutableResourceSnapshot = {
   metadata?: {
     annotations?: Record<string, string>
@@ -88,6 +134,7 @@ async function persistHostIntent(input: {
   action: HostAdministrativeAction
   namespace: string
   name: string
+  summary?: string
 }): Promise<HostAdministrativeIntent | null> {
   if (!isHostResource(input.plural) || !administrativeOperationService) return null
   const requestContext = currentAdministrativeRequestContext()
@@ -98,7 +145,59 @@ async function persistHostIntent(input: {
     name: input.name,
     operatorSub: requestContext.operatorSub,
     requestId: requestContext.requestId,
+    ...(input.summary === undefined ? {} : { summary: input.summary }),
   })
+}
+
+/**
+ * Audit line for a stored Host write. Called only after the write
+ * succeeded, so it never throws: the replace or create is already stored, and
+ * failing the request over a log line would tell the client the write failed
+ * when it did not.
+ */
+function auditHostApprovalChange(input: {
+  plural: ClerumResourceType
+  name: string
+  namespace: string
+  intent: HostAdministrativeIntent | null
+  before: unknown
+  after: unknown
+  via: 'host_put' | 'host_create'
+}): void {
+  if (!isHostResource(input.plural)) return
+  try {
+    const approvalOf = (host: unknown): Record<string, unknown> | undefined => {
+      const spec = (host as { spec?: { approval?: unknown } } | undefined)?.spec
+      const approval = spec?.approval
+      return typeof approval === 'object' && approval !== null
+        ? (approval as Record<string, unknown>)
+        : undefined
+    }
+    const change = buildHostApprovalChange({
+      before: approvalOf(input.before),
+      after: approvalOf(input.after),
+    })
+    if (!change) return
+    logHostApprovalChange({
+      change,
+      host: input.name,
+      namespace: input.namespace,
+      operatorSub:
+        input.intent?.operatorSub ?? currentAdministrativeRequestContext()?.operatorSub ?? null,
+      operationId: input.intent?.operationId ?? null,
+      via: input.via,
+    })
+  } catch (err) {
+    // Dropping the error is correct here: the write already stored, and
+    // rethrowing would answer the client that it failed when it did not. The
+    // lost audit line is reported below instead.
+    try {
+      rootLogger.warn({ err, host: input.name, via: input.via }, 'Host approval audit line failed')
+    } catch {
+      // The logger itself is down; there is no channel left to report on, and
+      // the request must still succeed.
+    }
+  }
 }
 
 async function persistHostFailure(intent: HostAdministrativeIntent | null): Promise<void> {
@@ -108,6 +207,36 @@ async function persistHostFailure(intent: HostAdministrativeIntent | null): Prom
     'failed',
     'kubernetes_write_failed'
   )
+}
+
+/**
+ * The typed error for a Host write sent with strict field validation that the
+ * apiserver refused for its schema: a 400 whose Status message says `strict
+ * decoding error`. undefined when `err` is no such refusal: any other error, a
+ * 400 without that phrase included, is thrown unchanged by the caller, so the
+ * client gets the apiserver's answer as for any other write. Only a write sent
+ * with `Strict` is read this way.
+ */
+function strictRejection(name: string, err: unknown): HostSchemaFieldsRejectedError | undefined {
+  const paths = strictRejectionPaths(err)
+  if (paths === undefined) return undefined
+  if (paths.length === 0) {
+    // A strict decoding error that names no readable field: its format has
+    // drifted from the captured one. The client still gets a 422 naming
+    // `spec`; this log keeps the drift visible with the Status reason and the
+    // sanitised message (safeErrorLogMessage: the Status message, never the
+    // apiserver's headers).
+    rootLogger.warn(
+      {
+        event: 'host_strict_rejection_unread',
+        host: name,
+        reason: strictRejectionReason(err),
+        err: safeErrorLogMessage(err),
+      },
+      'Host write refused under strict field validation; the refusal names no readable field'
+    )
+  }
+  return new HostSchemaFieldsRejectedError(paths, err)
 }
 
 /**
@@ -239,6 +368,87 @@ export class ResourceService {
     return res.items || []
   }
 
+  /**
+   * One bounded, cancellable page of a namespaced LIST. No resourceVersion is
+   * sent, so every page is a quorum read. Errors propagate unchanged.
+   */
+  async listResourcePage(
+    plural: ClerumResourceType,
+    namespace: string,
+    options: BoundedKubernetesRequest & {
+      limit: number
+      continueToken?: string
+    }
+  ): Promise<ResourceListPage> {
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100) {
+      throw new Error('Kubernetes list limit must be between 1 and 100')
+    }
+    if (
+      !Number.isSafeInteger(options.timeoutSeconds) ||
+      options.timeoutSeconds < 1 ||
+      options.timeoutSeconds > 60
+    ) {
+      throw new Error('Kubernetes request timeout must be between 1 and 60 seconds')
+    }
+    const resolvedNamespace = this.resolveNamespace(plural, namespace)
+    const response = (await runKubernetesTransportCall(options.signal, callOptions =>
+      this.customApi.listNamespacedCustomObject(
+        {
+          group: CLERUM_GROUP,
+          version: CLERUM_VERSION,
+          namespace: resolvedNamespace,
+          plural,
+          limit: options.limit,
+          _continue: options.continueToken,
+          timeoutSeconds: options.timeoutSeconds,
+        },
+        callOptions
+      )
+    )) as ResourceListResponse
+    const resourceVersion = String(response.metadata?.resourceVersion || '').trim()
+    if (!resourceVersion) throw new Error('Kubernetes list response omitted resourceVersion')
+    return Object.freeze({
+      items: Object.freeze([...(response.items ?? [])]),
+      continueToken: String(response.metadata?.continue || '').trim() || null,
+      resourceVersion,
+    })
+  }
+
+  async getResourceExact(
+    plural: ClerumResourceType,
+    name: string,
+    namespace: string,
+    options: BoundedKubernetesRequest
+  ): Promise<unknown> {
+    if (
+      !Number.isSafeInteger(options.timeoutSeconds) ||
+      options.timeoutSeconds < 1 ||
+      options.timeoutSeconds > 60
+    ) {
+      throw new Error('Kubernetes request timeout must be between 1 and 60 seconds')
+    }
+    const resolvedNamespace = this.resolveNamespace(plural, namespace)
+    try {
+      return await runKubernetesTransportCall(options.signal, callOptions =>
+        this.customApi.getNamespacedCustomObject(
+          {
+            group: CLERUM_GROUP,
+            version: CLERUM_VERSION,
+            namespace: resolvedNamespace,
+            plural,
+            name,
+          },
+          callOptions
+        )
+      )
+    } catch (error) {
+      if (extractK8sStatus(error) === 404) {
+        throw new K8sNotFoundError(`${plural}/${name} not found in namespace ${resolvedNamespace}`)
+      }
+      throw error
+    }
+  }
+
   async getResource(
     plural: ClerumResourceType,
     name: string,
@@ -293,7 +503,17 @@ export class ResourceService {
       }
       spec: Record<string, unknown>
     },
-    namespace?: string
+    namespace?: string,
+    options?: {
+      /** The intended `spec.approval` change, kept on the intent event. */
+      approvalChangeSummary?: string
+      /**
+       * Runs after the host-intent append and immediately before the apiserver
+       * create. The Host route uses it to prove the carrier session still holds
+       * the model advisory lock. A rejection skips the create.
+       */
+      beforeKubernetesWrite?: () => Promise<void>
+    }
   ): Promise<unknown> {
     // Namespaces are determined by the HTTP layer from server-side config; the
     // service intentionally ignores any namespace the body might carry.
@@ -303,6 +523,7 @@ export class ResourceService {
       action: 'create',
       namespace: ns,
       name: body.metadata.name,
+      summary: options?.approvalChangeSummary,
     })
     const sanitizedMetadata = stripAdministrativeIntentAnnotation(body.metadata) ?? body.metadata
     // A create is the one prediction that cannot be wrong: the apiserver's
@@ -330,20 +551,38 @@ export class ResourceService {
       },
       spec: body.spec,
     }
+    // A Host create that sets spec.approval is sent with strict field
+    // validation, so a CRD that lacks one of its fields refuses it instead of
+    // pruning it. Every other create is sent as before.
+    const strict = isHostResource(plural) && body.spec?.approval !== undefined
 
     let created: unknown
     try {
+      // Last await before the create. The intent append uses another pool, so
+      // the carrier can hit idle_in_transaction_session_timeout while it runs.
+      await options?.beforeKubernetesWrite?.()
       created = await this.customApi.createNamespacedCustomObject({
         group: CLERUM_GROUP,
         version: CLERUM_VERSION,
         namespace: ns,
         plural,
         body: resource,
+        ...(strict ? { fieldValidation: STRICT_FIELD_VALIDATION } : {}),
       })
     } catch (err) {
       await persistHostFailure(intent)
-      throw err
+      const rejected = strict ? strictRejection(body.metadata.name, err) : undefined
+      throw rejected ?? err
     }
+    auditHostApprovalChange({
+      plural,
+      name: body.metadata.name,
+      namespace: ns,
+      intent,
+      before: undefined,
+      after: created,
+      via: 'host_create',
+    })
     // Outside the try on purpose: the create already succeeded, and a failure
     // to correct the annotation must not reach `persistHostFailure`, which
     // would record a completed operation as failed.
@@ -381,7 +620,10 @@ export class ResourceService {
          * same stale payload is the lost-update bug optimistic concurrency
          * exists to prevent. When absent, legacy last-write-wins behavior is
          * preserved (server-version precondition + bounded retry) for
-         * API-only callers that intentionally replace whatever is current.
+         * API-only callers that intentionally replace whatever is current,
+         * except that a Host write needs it when its `spec.approval` differs
+         * from the stored block, compared literally (CRD defaults and pruning
+         * are not applied) (`ApprovalRequiresVersionError`).
          */
         resourceVersion?: string
       }
@@ -399,10 +641,25 @@ export class ResourceService {
        * attempt 1.
        */
       preReadCurrent?: MutableResourceSnapshot
+      /** The intended `spec.approval` change, kept on the intent event. */
+      approvalChangeSummary?: string
+      /**
+       * Runs after the host-intent append and immediately before every apiserver
+       * replace, including a conflict retry. The Host route uses it to prove
+       * the carrier session still holds the model advisory lock. A rejection
+       * skips that replace.
+       */
+      beforeKubernetesWrite?: () => Promise<void>
     }
   ): Promise<unknown> {
     const ns = this.resolveNamespace(plural, namespace)
-    const intent = await persistHostIntent({ plural, action: 'update', namespace: ns, name })
+    const intent = await persistHostIntent({
+      plural,
+      action: 'update',
+      namespace: ns,
+      name,
+      summary: options?.approvalChangeSummary,
+    })
     const readerUid = body.metadata?.uid || undefined
     const readerResourceVersion = body.metadata?.resourceVersion || undefined
     // A reader resourceVersion freezes the caller's edit and must not be retried:
@@ -436,6 +693,25 @@ export class ResourceService {
         throw new K8sConflictError(
           `${plural}/${name} changed identity since it was read (stale uid ${readerUid})`
         )
+      }
+
+      // Whether this attempt changes the stored `spec.approval`, compared
+      // literally (CRD defaults and pruning are not applied), against this
+      // attempt's read. Computed once: the version rule and strict field
+      // validation both use it.
+      const approvalChanged =
+        isHostResource(plural) &&
+        !approvalBlocksEqual(
+          body.spec.approval,
+          (current as { spec?: { approval?: unknown } }).spec?.approval
+        )
+
+      // Version rule: without a reader resourceVersion nothing
+      // fences this write against a stale client, so its `spec.approval` must
+      // equal the stored block.
+      if (approvalChanged && !readerResourceVersion) {
+        await persistHostFailure(intent)
+        throw new ApprovalRequiresVersionError(name)
       }
 
       const sanitizedMetadata = stripAdministrativeIntentAnnotation(body.metadata)
@@ -473,6 +749,9 @@ export class ResourceService {
 
       let replaced: unknown
       try {
+        // Every attempt. A 409 retry sends a new replace. The previous call
+        // can outlive the carrier idle timeout and drop the model lock.
+        await options?.beforeKubernetesWrite?.()
         replaced = await this.customApi.replaceNamespacedCustomObject({
           group: CLERUM_GROUP,
           version: CLERUM_VERSION,
@@ -486,6 +765,10 @@ export class ResourceService {
               resourceVersion: readerResourceVersion ?? current.metadata?.resourceVersion,
             },
           },
+          // A Host write that changes spec.approval is sent with strict field
+          // validation, so a CRD that lacks one of its fields refuses it
+          // instead of pruning it. Every other write is sent as before.
+          ...(approvalChanged ? { fieldValidation: STRICT_FIELD_VALIDATION } : {}),
         })
       } catch (err) {
         if (extractK8sStatus(err) === 409) {
@@ -500,8 +783,18 @@ export class ResourceService {
           }
         }
         await persistHostFailure(intent)
-        throw err
+        const rejected = approvalChanged ? strictRejection(name, err) : undefined
+        throw rejected ?? err
       }
+      auditHostApprovalChange({
+        plural,
+        name,
+        namespace: ns,
+        intent,
+        before: current,
+        after: replaced,
+        via: 'host_put',
+      })
       // After the catch, not inside the try: the replace already succeeded, so
       // a failure here must not reach `persistHostFailure` and record a
       // completed operation as failed.

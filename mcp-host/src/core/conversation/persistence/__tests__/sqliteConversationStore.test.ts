@@ -122,8 +122,9 @@ describe('SqliteConversationStore — basic round-trip', () => {
   })
   it('keeps which completed results the snapshot already answers through projection and a cold load', async () => {
     // A resume tells an earlier batch's results from the current batch's by
-    // this mark, not by tool-call id: some drivers restart ids on every
-    // response (independent review round 3, A-1). A result with a GFS image
+    // this mark, not by tool-call id: ids can repeat across responses, as in
+    // histories stored before the Vertex driver minted random ids
+    // (independent review round 3, A-1). A result with a GFS image
     // is rebuilt by the projection, so it must keep the mark too.
     const handle = await freshStore()
     try {
@@ -781,7 +782,7 @@ describe('SqliteConversationStore — cold-start rehydration', () => {
       const manager = new ConversationManager(handle.store)
       for (let i = 0; i < 3; i++) {
         const key = `u-${i}:rpc:agent:default`
-        const conv = await manager.getOrCreate(key)
+        const conv = await manager.getOrCreate(key, { channelType: 'rpc' })
         await manager.startTurn(conv, `msg ${i}`, 'test-task')
         await manager.suspendForApproval(conv, {
           request_id: `req-${i}`,

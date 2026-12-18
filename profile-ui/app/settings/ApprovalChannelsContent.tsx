@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { SingleValueEditDialog } from '@clerum/frontend-components'
 import { Button } from '@components/Button'
+import { CheckboxField } from '@components/CheckboxField'
 import { useProfileAccess } from '@components/ProfileAccessContext'
 import { ProfileBodySkeleton } from '@components/ProfileBodySkeleton'
 import { ProfileShell } from '@components/ProfileShell'
@@ -38,6 +39,7 @@ export function ApprovalChannelsContent() {
   const [error, setError] = useState('')
   const [editingPreferred, setEditingPreferred] = useState(false)
   const [preferredEditError, setPreferredEditError] = useState('')
+  const [fallbackError, setFallbackError] = useState('')
 
   const activeAccounts = useMemo(() => {
     const authorizedTargetIds = new Set(targets.map(target => target.id))
@@ -62,6 +64,7 @@ export function ApprovalChannelsContent() {
   async function loadAll(forceAccess = false) {
     setState('loading')
     setError('')
+    setFallbackError('')
     try {
       const [, nextAccounts, nextPreferences] = await Promise.all([
         refreshApprovalTargets({ force: forceAccess }),
@@ -91,6 +94,8 @@ export function ApprovalChannelsContent() {
     setBusy(true)
     setPreferredEditError('')
     try {
+      // Only the channel is named, so the server keeps the stored fallback even
+      // when another device changed it after this page loaded.
       const next = await updateNotificationPreferences({
         preferredMedium:
           preferredMedium === 'telegram' ||
@@ -99,7 +104,6 @@ export function ApprovalChannelsContent() {
             ? preferredMedium
             : null,
         preferredAccountId,
-        channelFallbackEnabled: preferences.channelFallbackEnabled,
       })
       setPreferences(next)
       setEditingPreferred(false)
@@ -114,6 +118,34 @@ export function ApprovalChannelsContent() {
           ? 'That channel is no longer available. Pick another or leave Automatic.'
           : 'Could not update the preferred channel.'
       )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function changeChannelFallback(nextEnabled: boolean) {
+    if (!preferences) return
+    setBusy(true)
+    setFallbackError('')
+    try {
+      // Only the fallback is named, so the server keeps the stored medium and
+      // account even when another device changed them after this page loaded.
+      // The opt-in marker is sent only when this click turns the fallback on.
+      const next = await updateNotificationPreferences(
+        nextEnabled
+          ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+          : { channelFallbackEnabled: false }
+      )
+      setPreferences(next)
+      showToast(
+        nextEnabled
+          ? 'External delivery of plugin notifications turned on.'
+          : 'External delivery of plugin notifications turned off.',
+        { tone: 'success' }
+      )
+    } catch {
+      // The failure is shown inline; the checkbox keeps the last server value.
+      setFallbackError('Could not update external delivery of plugin notifications.')
     } finally {
       setBusy(false)
     }
@@ -171,6 +203,34 @@ export function ApprovalChannelsContent() {
                 </div>
               </div>
             )}
+          </section>
+        ) : null}
+
+        {state === 'ready' && preferences ? (
+          <section className="section settings-section">
+            <h2 className="section-title">Plugin notifications</h2>
+            {/* The description sits outside the label so the checkbox's accessible
+                name is the label alone; aria-describedby reads it as the description. */}
+            <CheckboxField
+              checked={preferences.channelFallbackEnabled}
+              disabled={busy}
+              label="Also send plugin notifications to my external channel"
+              aria-describedby="plugin-notification-fallback-description"
+              onChange={event => void changeChannelFallback(event.target.checked)}
+            />
+            <p
+              id="plugin-notification-fallback-description"
+              className="cu-checkbox-field__description"
+            >
+              Plugin notifications go to the Desktop app first. When this is on, a notification the
+              Desktop app does not confirm in time is also sent to your preferred channel. Approval
+              notifications are not affected.
+            </p>
+            {fallbackError ? (
+              <div className="message message--error" role="alert">
+                {fallbackError}
+              </div>
+            ) : null}
           </section>
         ) : null}
 

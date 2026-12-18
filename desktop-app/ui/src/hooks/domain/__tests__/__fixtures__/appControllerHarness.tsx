@@ -3,13 +3,23 @@ import { vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderHook } from '@testing-library/react'
+import { buildLoginMethodsModel } from '../../../../../../src/browserSignInModel'
 import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
+  LoginMethodsModel,
 } from '../../../../../../src/types'
+import { LOGIN_SCREEN_ROWS } from '../../../../../../testSupport/edgeContractRecords'
 import { useAppController } from '../../../useAppController'
 import { wrapLikeElectronIpc } from './ipcErrors'
 import { type MockClerum, installMockClerum } from './mockClerum'
+
+/** Main's model for the edge's recorded `password` answer: the password form, no provider. */
+function passwordFormModel(): LoginMethodsModel {
+  const row = LOGIN_SCREEN_ROWS.find(([label]) => label === 'password')
+  if (!row) throw new Error('LOGIN_SCREEN_ROWS has no "password" row')
+  return buildLoginMethodsModel(row[1], { linksAvailable: true })
+}
 
 /**
  * The single `window.clerum` bridge for tests that boot the REAL coordinator
@@ -309,7 +319,6 @@ export function extendMockClerumForAppController(
 
   Object.assign(bridge.rpc as object, {
     listServers: vi.fn(async () => ({ servers: [] })),
-    prewarmHost: vi.fn(async () => ({ status: 'ok' })),
     approveToolCall: vi.fn(async () => undefined),
     denyToolCall: vi.fn(async () => undefined),
     // The coordinator now owns the connectors panel's initial load (post-auth
@@ -335,6 +344,14 @@ export function extendMockClerumForAppController(
       onDesktopEnvironmentSetup,
       onExternalLogout: vi.fn(() => () => undefined),
       onSessionCleared: vi.fn(() => () => undefined),
+      // Browser sign-in (design §10.1): the password form, as main builds it from the edge's
+      // recorded answer, and no attempt.
+      getLoginMethods: vi.fn(async () => ({ model: passwordFormModel(), generation: 0 })),
+      getBrowserSignInState: vi.fn(async () => ({ attemptId: null, phase: 'idle' })),
+      onBrowserSignInChanged: vi.fn(() => () => undefined),
+      startBrowserSignIn: vi.fn(),
+      cancelBrowserSignIn: vi.fn(),
+      acknowledgeBrowserSignInResult: vi.fn(),
     },
     team: {
       list: vi.fn(async () => teamDirectoryPayload),
@@ -451,14 +468,28 @@ export interface RenderAppControllerResult {
   queryClient: QueryClient
 }
 
-export function renderAppController(): RenderAppControllerResult {
+/**
+ * `alongside` runs in the same render as the controller, after it, with its
+ * view model: a surface's own hooks (a table that mounts a feed and pages it)
+ * without rendering the surface.
+ */
+export function renderAppController(
+  alongside?: (vm: ReturnType<typeof useAppController>) => void
+): RenderAppControllerResult {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const utils = renderHook(() => useAppController(), {
-    wrapper: ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={queryClient}>
-        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
-      </QueryClientProvider>
-    ),
-  })
+  const utils = renderHook(
+    () => {
+      const vm = useAppController()
+      alongside?.(vm)
+      return vm
+    },
+    {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      ),
+    }
+  )
   return { result: utils.result, unmount: utils.unmount, queryClient }
 }

@@ -1,4 +1,12 @@
-import type { FileReferenceV1 } from '@clerum/gfs-interaction-policy'
+import type { FileReferenceV1, LocationReferenceV1 } from '@clerum/gfs-interaction-policy'
+import type {
+  HiddenItemV1,
+  HideRejectionCode,
+  SessionCatalogItemV1,
+} from '@clerum/session-catalog-contract'
+// Type-only cycle, erased at compile time: browserSignInModel.ts imports its types from here.
+import type { DesktopLoginRefusalReason } from './browserSignInModel.js'
+import type { EditorServiceBinding } from './gfs/editorAuthority.js'
 import type { ImageInputDecision } from './imageInputDecision'
 
 export type Role = 'admin' | 'inviter' | 'member'
@@ -101,6 +109,11 @@ export type DesktopEnvironmentDiscovery = {
   appName: string
   externalRestApiBaseUrl: string
   rpcProxyBaseUrl: string
+  /**
+   * Profile UI origin the server publishes. `null` means a server that knows the field but has no
+   * value; an absent key means a server that predates the field.
+   */
+  profileUiBaseUrl?: string | null
 }
 
 export type DesktopReleasePolicy = {
@@ -169,10 +182,26 @@ export type SdkNotificationSummary = {
   deliveryPolicyRef: string | null
 }
 
+/** A medium the notification preferences can name: the media control-api accepts. */
+export type NotificationPreferenceMedium = 'telegram' | 'slack' | 'teams'
+
 export type UserNotificationPreferences = {
-  preferredMedium: 'telegram' | 'slack' | null
+  preferredMedium: NotificationPreferenceMedium | null
   channelFallbackEnabled: boolean
-  verifiedMedia: Array<'telegram' | 'slack'>
+  verifiedMedia: NotificationPreferenceMedium[]
+}
+
+/**
+ * Body of `PUT /api/v1/me/notification-preferences`. A field that is absent
+ * keeps its stored value, so a Save names only the fields the user changed.
+ * `channelFallbackOptIn: true` is present only when the user turned the channel
+ * fallback on; the server refuses `channelFallbackEnabled: true` without it
+ * unless the stored value is already `true`.
+ */
+export type UpdateNotificationPreferencesInput = {
+  preferredMedium?: NotificationPreferenceMedium | null
+  channelFallbackEnabled?: boolean
+  channelFallbackOptIn?: true
 }
 
 export type ExternalChannelTarget = {
@@ -576,6 +605,24 @@ export type RpcTokenResult = {
   expiresInSeconds: number
 }
 
+export type ApprovalMode = 'manual' | 'auto' | 'allow_all'
+
+export type ShellAction = 'once' | 'command' | 'shell'
+
+/** One flag per surface. Desktop may offer "Allow this command" only when its flag is true. */
+export interface ShellCardDescriptor {
+  channelCommandOffered: boolean
+  desktopCommandOffered: boolean
+}
+
+/** PATCH approval-mode response. The ceiling may clamp `effectiveApprovalMode` below the stored choice. */
+export interface ApprovalModeResult {
+  approvalMode: ApprovalMode
+  modeCeiling: ApprovalMode
+  channelCap: ApprovalMode
+  effectiveApprovalMode: ApprovalMode
+}
+
 export type HostMessageRequest = {
   content: string
   channelType?: string
@@ -583,6 +630,11 @@ export type HostMessageRequest = {
   hostRef?: string
   threadId?: string
   attachments?: HostMessageAttachment[]
+  /**
+   * Held approval mode for a chat that has no server session yet. The server
+   * honors it only on that first create. Omitted when the hold is `manual`.
+   */
+  approvalMode?: ApprovalMode
   /**
    * Optional per-session model selection piggybacked onto the send (R2 "Option
    * A"). Present only when the user changed the model while the host was
@@ -597,6 +649,11 @@ export type HostMessageRequest = {
    * references. mcp-host re-authorizes each one before the task exists.
    */
   fileReferences?: FileReferenceV1[]
+  /**
+   * The Global Files folder the message is about, as the place to work in.
+   * mcp-host re-authorizes it with its own principal before the task exists.
+   */
+  locationReferences?: LocationReferenceV1[]
   [key: string]: unknown
 }
 
@@ -668,6 +725,11 @@ export type HostMessageResponse = {
    * delivered without it.
    */
   acceptedFileReferenceIds?: readonly string[]
+  /**
+   * The LocationReference ids the Host admitted with this message. A sent
+   * folder whose id is missing here did not reach the Host.
+   */
+  acceptedLocationReferenceIds?: readonly string[]
   approval?: {
     taskId: string
     requestId: string
@@ -682,7 +744,46 @@ export type SessionState = {
   me: SessionMe | null
   /** Main-process authentication epoch captured with this identity snapshot. */
   sessionGeneration?: number
+  /** The authenticated lifetime and service fence for editor work. */
+  sandboxUiSessionEpoch?: number
+  editorService?: EditorServiceBinding | null
 }
+
+/** Why a browser sign-in ended as `failed`, when main knows. */
+export type BrowserSignInFailureReason =
+  | 'different_environment'
+  | 'unavailable'
+  | 'no_longer_available'
+  | 'environment_changed'
+
+/** The one end state an attempt reaches. A refusal carries a reason from PR 2's closed set. */
+export type BrowserSignInEnd =
+  | { outcome: 'signed_in' | 'cancelled' | 'timed_out' | 'replaced' }
+  | { outcome: 'refused'; reason: DesktopLoginRefusalReason }
+  | { outcome: 'failed'; reason?: BrowserSignInFailureReason }
+
+/**
+ * What `auth:browserSignInResult` carries and `auth:getBrowserSignInState` returns. The renderer
+ * keeps the newer of two snapshots (`newerBrowserSignInSnapshot`).
+ */
+export type BrowserSignInSnapshot =
+  | { attemptId: number | null; phase: 'idle' }
+  | { attemptId: number; phase: 'waiting' | 'redeeming' }
+  | ({ attemptId: number; phase: 'ended' } & BrowserSignInEnd)
+
+/**
+ * What the login screen offers, built by `buildLoginMethodsModel` in main. A `methods` model
+ * always has a provider, the password form, or both.
+ */
+export type LoginMethodsModel =
+  | { kind: 'methods'; provider: { label: string } | null; password: boolean }
+  | { kind: 'misconfigured' }
+  | { kind: 'unreachable' }
+
+/** The model with the generation of the binding it was read for. */
+export type LoginMethodsAnswer = { model: LoginMethodsModel; generation: number }
+
+export type BrowserSignInStartResult = { attemptId: number }
 
 export type PasswordLoginResult = SessionState
 
@@ -847,24 +948,43 @@ export type HostRuntimeHealth = {
 }
 
 /**
- * Result of a client-initiated pre-warm of a (possibly suspended) stateless
- * host. `requested` is true when the wake route answered with one of its
- * terminal contract statuses (200 `active`, 202 `wake-requested`,
- * 409 `not-stateless`). `skipped: 'cooldown'` means a recent attempt for the
- * same hostRef suppressed the HTTP call entirely; `skipped: 'in-flight'`
- * means that attempt's bounded re-emission loop is still running (structural
- * single-loop-per-host guarantee). `skipped: 'auth-changed'` means the
- * authenticated owner changed or is changing before a wake can be issued.
- * `error` carries the failure message for any other outcome — the caller treats prewarm as
- * fire-and-forget, so failures surface here (and in main-process logs), never
- * as a thrown error.
+ * Why a host wake gave no answer about the host. None of these proves or
+ * disproves access: the renderer keeps any hold it has and lets the next
+ * reconcile classify the host.
+ *  - `timeout`: token issuance, the wake request and its token refresh did not
+ *    finish inside the wake deadline.
+ *  - `auth-transition`: the signed-in owner is changing; no request was sent.
+ *  - `token-rate-limited`: issuing the RPC token hit a 429, before the wake route.
+ *  - `rate-limited-admission`: a 429 on the wake URL that the wake handler did
+ *    not write (an admission layer in front of it).
+ *  - `token-failed`: the RPC token (or the team it is issued for) could not be
+ *    obtained.
+ *  - `http-error`: any other non-2xx answer (404 unknown host, 5xx, a contract
+ *    violation).
+ *  - `network-error`: the request did not reach rpc-proxy or the body was lost.
  */
-export type PrewarmHostResult = {
-  requested: boolean
-  status?: string
-  skipped?: 'cooldown' | 'in-flight' | 'auth-changed'
-  error?: string
-}
+export type WakeUnavailableReason =
+  | 'timeout'
+  | 'auth-transition'
+  | 'token-rate-limited'
+  | 'rate-limited-admission'
+  | 'token-failed'
+  | 'http-error'
+  | 'network-error'
+
+/**
+ * Answer of `rpc:wakeHost`. `ageMs` is the monotonic time from the emission of
+ * the request that produced the answer until main returned it, so a cached or
+ * shared answer carries its age and the renderer can place the emission on its
+ * own clock. 401/403 are not results: they are thrown with the host-access
+ * message, like any other host RPC.
+ */
+export type WakeHostResult =
+  | { status: 'active' | 'wake-requested' | 'not-stateless'; ageMs: number }
+  | { status: 'rate-limited'; ageMs: number; retryAfterMs: number }
+  | { status: 'unavailable'; ageMs: number; reason: WakeUnavailableReason }
+
+export type WakeHostStatus = WakeHostResult['status']
 
 export type HostStatusStreamEvent =
   | { type: 'open'; hostRef: string; observedAt: string }
@@ -958,6 +1078,8 @@ export type TaskProgressStreamEvent =
         // `false` when the host refuses to allowlist this call ("Always approve"
         // is hidden). Absent means allowed.
         alwaysApproveAllowed?: false
+        /** Present only for an auto shell card. Absent means today's buttons. */
+        shellCard?: ShellCardDescriptor
       }
     }
   | { type: 'cancelled'; data: { taskId: string; reason: string } }
@@ -1008,6 +1130,34 @@ export interface ChatMetadata {
   unreadTerminal?: boolean
   /** ISO 8601 timestamp of the last terminal that set unreadTerminal. */
   lastTerminalAt?: string
+  /**
+   * The chat was started on this device (New chat or the first send), not
+   * opened from a server session. Entries written before this field existed
+   * do not have it.
+   */
+  origin?: 'local'
+  /**
+   * `updatedAt` is the server's activity, written when a server session was
+   * opened here; it is not activity of this device. The first local write that
+   * moves `updatedAt` removes it. Only main sets it.
+   */
+  updatedAtFromServer?: true
+  /**
+   * The server took a turn of this chat: a stored message carries the task the
+   * server created or the server's turn number. A chat started here without it
+   * (a first send that failed or was withdrawn) has nothing on the server to
+   * list it, so the lists keep it as a local draft. Set by main and never
+   * cleared.
+   */
+  serverAcknowledged?: true
+}
+
+/** Fields a new index entry starts with; ignored when the entry already exists. */
+export interface ChatCreateOptions {
+  title?: string
+  /** ISO 8601. Defaults to now. */
+  updatedAt?: string
+  origin?: 'local'
 }
 
 /** The authority identity that owns a local chat deletion. */
@@ -1029,6 +1179,42 @@ export interface ChatDeleteFence {
 export interface ChatDeleteTombstone {
   chatId: string
   authorityScope: ChatAuthorityScope
+  /**
+   * ISO time the hide was settled: hidden by the catalog or rejected, including
+   * an `invalid_item` main refused before sending. Absent while it is owed.
+   */
+  serverHiddenAt?: string
+  /** Rejection code the catalog (or main's pre-check) returned for this hide. */
+  serverHideRejected?: CatalogHideRejectionCode
+}
+
+/** A deleted chat as the session catalog names it. */
+export interface ChatTombstoneKey {
+  agent: string
+  chatId: string
+}
+
+/**
+ * Tombstones of the bound env + user across every local agent. An agent whose
+ * index cannot be read is listed in `failedAgents` instead of failing the call.
+ */
+export interface ChatTombstoneListing {
+  tombstones: ChatTombstoneKey[]
+  failedAgents: string[]
+}
+
+/**
+ * A chat the session catalog listed with messages: the server took a turn of
+ * it. The index records it as `serverAcknowledged` when no stored message says so.
+ */
+export interface ChatServerAcknowledgement {
+  agent: string
+  chatId: string
+}
+
+export interface ChatTombstoneAck extends ChatTombstoneKey {
+  /** Set when the hide was rejected; the tombstone is acknowledged either way. */
+  rejectedCode?: CatalogHideRejectionCode
 }
 
 export interface ChatIndex {
@@ -1065,6 +1251,10 @@ export interface PendingApprovalLite {
   // `false` when the host refuses to allowlist this call ("Always approve" is
   // hidden). Absent means allowed.
   alwaysApproveAllowed?: false
+  /** Auto shell card. Absent on a restarted card and on every non-shell card. */
+  shellCard?: ShellCardDescriptor
+  /** Desktop command preview. Absent means the command was not shown. */
+  inputPreview?: { text: string; truncated: boolean }
 }
 
 /**
@@ -1108,6 +1298,11 @@ export interface SessionMessagesResult {
   activeTaskId?: string
   pendingApproval?: PendingApprovalLite
   tokens?: SessionTokensLite
+  approvalMode?: ApprovalMode
+  modeCeiling?: ApprovalMode
+  channelCap?: ApprovalMode
+  effectiveApprovalMode?: ApprovalMode
+  shellClassifierAvailable?: boolean
   turns: Array<{
     number: number
     user_input: string
@@ -1131,6 +1326,32 @@ export interface SessionsListQuery {
   cursor?: string
 }
 
+export interface CatalogSessionsQuery {
+  agent?: string
+  limit?: number
+  cursor?: string
+}
+
+export type CatalogSessionItem = SessionCatalogItemV1
+
+export type CatalogHideItem = HiddenItemV1
+
+export interface CatalogSessionsPage {
+  items: CatalogSessionItem[]
+  nextCursor?: string
+}
+
+export type CatalogHideRejectionCode = HideRejectionCode
+
+export type CatalogHideResult =
+  | {
+      status: 'ok'
+      hidden: number
+      /** `index` is the position in the batch the renderer sent. */
+      rejected: Array<{ index: number; code: CatalogHideRejectionCode }>
+    }
+  | { status: 'scope_changed' }
+
 export interface SessionsListResult {
   items: Array<{
     agent: string
@@ -1150,6 +1371,11 @@ export interface SessionsListResult {
     activeTaskId?: string
     pendingApproval?: PendingApprovalLite
     tokens?: SessionTokensLite
+    approvalMode?: ApprovalMode
+    modeCeiling?: ApprovalMode
+    channelCap?: ApprovalMode
+    effectiveApprovalMode?: ApprovalMode
+    shellClassifierAvailable?: boolean
   }>
   nextCursor?: string
   /**
@@ -1349,7 +1575,14 @@ export interface MessageToolStep {
 
 export interface ChatMessageAttachment {
   id: string
-  type: 'plugin' | 'connector' | 'agent_file' | 'global_file' | 'uploaded_file' | 'response_file'
+  type:
+    | 'plugin'
+    | 'connector'
+    | 'agent_file'
+    | 'global_file'
+    | 'global_folder'
+    | 'uploaded_file'
+    | 'response_file'
   label: string
   tooltip?: string
   addedOrder?: number

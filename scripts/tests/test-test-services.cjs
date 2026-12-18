@@ -147,3 +147,41 @@ test('empty, inline and re-indented matrices fail closed', () => {
   assert.throws(() => checkServices('      matrix:\n        service: [one, packages/two]\n    steps:\n', ['one', 'packages/two']), /Expected one/)
   assert.throws(() => checkServices(workflow.replace(/^ {6}/gm, '    '), ['one', 'packages/two']), /Expected one/)
 })
+const gateLine = (service) => `    name: Build / test / typecheck (${service})\n`
+const shardLine = (service) => `    name: Test shard (${service} \${{ matrix.shard }}/\${{ strategy.job-total }})\n`
+const shardedWorkflow = workflowForSharded()
+function workflowForSharded(extra = '') {
+  return singleServiceWorkflow + '  gate:\n' + gateLine('two') + '  shard:\n' + shardLine('two') + extra
+}
+
+test('a service covered by a gate and a shard job counts', () => {
+  assert.equal(checkServices(shardedWorkflow, ['one', 'two']), 2)
+})
+test('a sharded service also in the matrix fails', () => {
+  assert.throws(
+    () => checkServices(workflow.replace('packages/two', 'two') + gateLine('two') + shardLine('two'), ['one', 'two']),
+    /Sharded test service also in the CI matrix: two/
+  )
+})
+test('a gate without its shard job fails', () => {
+  assert.throws(
+    () => checkServices(singleServiceWorkflow + gateLine('two'), ['one', 'two']),
+    /Sharded test service without its shard and gate jobs: two/
+  )
+})
+test('a shard job without its gate fails', () => {
+  assert.throws(
+    () => checkServices(singleServiceWorkflow + shardLine('two'), ['one', 'two']),
+    /Sharded test service without its shard and gate jobs: two/
+  )
+})
+test('a duplicated gate line fails', () => {
+  assert.throws(
+    () => checkServices(workflowForSharded(gateLine('two')), ['one', 'two']),
+    /Duplicate sharded test service job: two/
+  )
+})
+test('drift still counts sharded services', () => {
+  assert.throws(() => checkServices(shardedWorkflow, ['one']), /Test service drift.*missing from Makefile: two/)
+  assert.throws(() => checkServices(shardedWorkflow, ['one', 'two', 'three']), /absent from CI: three/)
+})

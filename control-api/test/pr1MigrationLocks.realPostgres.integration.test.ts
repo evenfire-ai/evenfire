@@ -3,8 +3,15 @@ import { randomBytes } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import { type LlmProviderId } from '@clerum/llm-providers'
 import { initDb, withTransaction } from '../src/db.js'
-import { PR1_MIGRATION_VERSIONS } from '../src/migrations/migrationRunner.js'
-import { PR1_ONLINE_INDEX_PLAN } from '../src/migrations/pr1OnlineIndexPlan.js'
+import {
+  PR1_MIGRATION_VERSIONS,
+  PR2_MIGRATION_VERSIONS,
+} from '../src/migrations/migrationRunner.js'
+import {
+  PR1_ONLINE_INDEX_PLAN,
+  PR2_ONLINE_INDEX_PLAN,
+  PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS,
+} from '../src/migrations/pr1OnlineIndexPlan.js'
 import { updateAllowedModel } from '../src/services/llmAllowedModels.js'
 import { type SyncConnector, syncDiscoveredModels } from '../src/services/llmCatalogSync.js'
 import {
@@ -55,6 +62,45 @@ const ALLOWED_BLOCKING_LOCKS = [
     relname: 'llm_allowed_models',
     mode: 'AccessExclusiveLock',
     reason: 'ADD COLUMN, catalog only, lock_timeout 2s',
+  },
+] as const
+
+/**
+ * The only in-transaction index builds (ShareLock) a transaction after PR1 may
+ * run on a table that predates it, each valid only in a commit of that version
+ * alone. 0163 swaps the Slack approval-medium index atomically with its
+ * identity backfill, and adds the case-insensitive email index. 0165 adds the
+ * index on users.email_set_at. 0166 retires the link sessions that share a code
+ * and builds its unique index in the same commit.
+ */
+const ALLOWED_POST_PR1_INDEX_LOCKS = [
+  {
+    versions: '0163_external_channel_identities',
+    relname: 'workflow_approval_medium_accounts',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN projected until COMMIT, so the index builds add no blocking',
+  },
+  {
+    versions: '0163_external_channel_identities',
+    relname: 'users',
+    mode: 'ShareLock',
+    reason:
+      'SHARE blocks writers only, for the build of users_lower_email_idx; assertDbReady keeps the new image from serving first',
+  },
+  {
+    versions: '0165_external_channel_remembered_senders',
+    relname: 'users',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN email_set_at until COMMIT, so the build of users_email_set_at_idx adds no blocking',
+  },
+  {
+    versions: '0166_workflow_approval_link_code_unique',
+    relname: 'workflow_approval_medium_challenges',
+    mode: 'ShareLock',
+    reason:
+      'SHARE lets reads go on and blocks every write of the previous image to the table until COMMIT, for the build of idx_wamc_unconsumed_link_code',
   },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
@@ -136,11 +182,48 @@ async function triggerDefinitions(pool: Pool): Promise<string[]> {
   return result.rows.map(row => row.definition)
 }
 
+type ConstraintValidationSnapshot = {
+  table: string
+  constraint: string
+  // pg_constraint.convalidated read from another session just before the
+  // runner's VALIDATE CONSTRAINT runs, that is, after the schema commit.
+  convalidatedBefore: boolean | null
+}
+
 type MigrationRun = {
   preExistingTables: Set<string>
   commits: CommitSnapshot[]
   /** `pg_class.relfilenode` of llm_allowed_models before PR1; a rewrite changes it. */
   allowedModelsFilenodeBefore: number | null
+  // Tables committed when the last PR1 receipt commits: every table a later
+  // migration finds.
+  pr2PreExistingTables: Set<string>
+  // Each transaction run after PR1, with the versions it records and the
+  // statements it runs, and the locks each one holds just before it commits.
+  pr2Transactions: { versions: string[]; sql: string[] }[]
+  pr2Commits: CommitSnapshot[]
+  pr2Validations: ConstraintValidationSnapshot[]
+  // Runner events after PR1, in order: `validate:<constraint>` and `receipt:<version>`.
+  pr2Events: string[]
+}
+
+const VALIDATE_CONSTRAINT = /^ALTER TABLE (\w+) VALIDATE CONSTRAINT (\w+)$/
+const LAST_PR1_VERSION = PR1_MIGRATION_VERSIONS.at(-1)!
+
+async function convalidated(
+  observer: Pool,
+  table: string,
+  constraint: string
+): Promise<boolean | null> {
+  const result = await observer.query<{ convalidated: boolean }>(
+    `SELECT con.convalidated
+       FROM pg_constraint con
+       JOIN pg_class rel ON rel.oid = con.conrelid
+       JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+      WHERE ns.nspname = current_schema() AND rel.relname = $1 AND con.conname = $2`,
+    [table, constraint]
+  )
+  return result.rows[0]?.convalidated ?? null
 }
 
 async function allowedModelsFilenode(observer: Pool): Promise<number | null> {
@@ -168,9 +251,19 @@ async function migrate(
     preExistingTables: new Set(),
     commits: [],
     allowedModelsFilenodeBefore: null,
+    pr2PreExistingTables: new Set(),
+    pr2Transactions: [],
+    pr2Commits: [],
+    pr2Validations: [],
+    pr2Events: [],
   }
   const pendingVersions: string[] = []
+  // Statements of the open post-PR1 transaction; its versions are known only
+  // once its receipt is inserted, so they are attached when it ends.
+  let pendingSql: string[] = []
   let accessFoundationSeen = false
+  let pr2Started = false
+  let inTransaction = false
   if (options.preExistingTables) {
     accessFoundationSeen = true
     run.preExistingTables = options.preExistingTables
@@ -191,14 +284,49 @@ async function migrate(
             run.preExistingTables = await committedTables(observer)
             run.allowedModelsFilenodeBefore = await allowedModelsFilenode(observer)
           }
+          const statement = text.trim()
           if (text.includes('INSERT INTO schema_migrations')) {
             pendingVersions.push(String(values?.[0]))
+            if (pr2Started) run.pr2Events.push(`receipt:${String(values?.[0])}`)
           }
-          if (text.trim() === 'COMMIT') {
+          const validation = VALIDATE_CONSTRAINT.exec(statement)
+          if (pr2Started && validation) {
+            run.pr2Events.push(`validate:${validation[2]}`)
+            run.pr2Validations.push({
+              table: validation[1]!,
+              constraint: validation[2]!,
+              convalidatedBefore: await convalidated(observer, validation[1]!, validation[2]!),
+            })
+          }
+          if (pr2Started && inTransaction && statement !== 'COMMIT' && statement !== 'ROLLBACK') {
+            pendingSql.push(statement)
+          }
+          if (statement === 'COMMIT') {
             const versions = pendingVersions.splice(0)
             if (versions.some(version => PR1_VERSIONS.has(version))) {
               run.commits.push({ versions, locks: await relationLocks(observer, pid) })
             }
+            if (pr2Started) {
+              run.pr2Transactions.push({ versions, sql: pendingSql })
+              run.pr2Commits.push({ versions, locks: await relationLocks(observer, pid) })
+            }
+            pendingSql = []
+            const result = await client.query(text, values)
+            inTransaction = false
+            if (!pr2Started && versions.includes(LAST_PR1_VERSION)) {
+              pr2Started = true
+              run.pr2PreExistingTables = await committedTables(observer)
+            }
+            return result
+          }
+          if (statement === 'BEGIN') inTransaction = true
+          if (statement === 'ROLLBACK') {
+            inTransaction = false
+            // A rolled-back transaction's statements still ran; they are kept
+            // with the versions it had recorded, which no exception names.
+            if (pr2Started)
+              run.pr2Transactions.push({ versions: [...pendingVersions], sql: pendingSql })
+            pendingSql = []
           }
           return client.query(text, values)
         },
@@ -459,5 +587,144 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
       [[...REMOVED_CATALOG_INDEXES]]
     )
     expect(relations.rows).toEqual([])
+  })
+
+  it('adds the eight PR2 constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
+    const planned = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => ({
+      table: entry.table,
+      constraint: entry.constraint,
+    }))
+    expect(planned).toHaveLength(8)
+    // Liveness: the runner validated every planned constraint once, in order,
+    // after the PR1 receipts.
+    expect(fresh.pr2Validations.map(({ table, constraint }) => ({ table, constraint }))).toEqual(
+      planned
+    )
+    // Read from another session after each schema commit: not yet validated.
+    expect(
+      fresh.pr2Validations.map(({ constraint, convalidatedBefore }) => [
+        constraint,
+        convalidatedBefore,
+      ])
+    ).toEqual(planned.map(({ constraint }) => [constraint, false]))
+
+    const final = await freshPool.query<{ name: string; valid: boolean }>(
+      `SELECT rel.relname || '.' || con.conname AS name, con.convalidated AS valid
+         FROM pg_constraint con
+         JOIN pg_class rel ON rel.oid = con.conrelid
+        WHERE (rel.relname::text, con.conname::text) IN (
+          SELECT * FROM unnest($1::text[], $2::text[])
+        )
+        ORDER BY 1`,
+      [planned.map(entry => entry.table), planned.map(entry => entry.constraint)]
+    )
+    expect(final.rows).toEqual(
+      [...new Set(planned.map(entry => `${entry.table}.${entry.constraint}`))]
+        .sort()
+        .map(name => ({ name, valid: true }))
+    )
+
+    // Each version's validations come before its receipt, and after the
+    // receipt of the version before it.
+    for (const [index, version] of PR2_MIGRATION_VERSIONS.entries()) {
+      const receipt = fresh.pr2Events.indexOf(`receipt:${version}`)
+      expect(receipt, version).toBeGreaterThanOrEqual(0)
+      const previous = index > 0 ? PR2_MIGRATION_VERSIONS[index - 1] : undefined
+      const after = previous ? fresh.pr2Events.indexOf(`receipt:${previous}`) : -1
+      const ownValidations = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.filter(
+        entry => entry.migrationVersion === version
+      ).map(entry => `validate:${entry.constraint}`)
+      expect(fresh.pr2Events.slice(after + 1, receipt), version).toEqual(ownValidations)
+    }
+  })
+
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165 and 0166 list', async () => {
+    // Liveness: the transactions after PR1 were recorded, including 0151's own
+    // table and the in-transaction index on it, which the pattern below must see.
+    const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')
+    expect(transactionSql).toContain('CREATE TABLE IF NOT EXISTS workflow_authority_bindings')
+    expect(fresh.pr2PreExistingTables.has('workflow_runs')).toBe(true)
+    expect(fresh.pr2PreExistingTables.has('workflow_approval_requests')).toBe(true)
+    expect(fresh.pr2PreExistingTables.has('gfs_upload_sessions')).toBe(true)
+    expect(fresh.pr2PreExistingTables.has('workflow_authority_bindings')).toBe(false)
+    // Liveness: every transaction is recorded with its versions; each PR2
+    // version commits on its own.
+    for (const version of PR2_MIGRATION_VERSIONS) {
+      expect(
+        fresh.pr2Commits.some(commit => commit.versions.join(',') === version),
+        version
+      ).toBe(true)
+    }
+
+    const allowed = ALLOWED_POST_PR1_INDEX_LOCKS.map(({ versions, relname, mode }) => ({
+      versions,
+      relname,
+      mode,
+    }))
+    const isAllowed = (lock: { versions: string; relname: string; mode: string }) =>
+      allowed.some(
+        entry =>
+          entry.versions === lock.versions &&
+          entry.relname === lock.relname &&
+          entry.mode === lock.mode
+      )
+    // Distinct entries in a fixed order, so the observed set compares to the list.
+    const distinct = (locks: { versions: string; relname: string; mode: string }[]) =>
+      [...new Map(locks.map(lock => [JSON.stringify(lock), lock])).entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, lock]) => lock)
+
+    // An in-transaction CREATE INDEX takes ShareLock on its table.
+    const indexTargets = fresh.pr2Transactions.flatMap(transaction =>
+      [
+        ...transaction.sql
+          .join('\n')
+          .matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?\w+\s+ON\s+(\w+)/gi),
+      ].map(match => ({
+        versions: transaction.versions.join(','),
+        relname: match[1]!,
+        mode: 'ShareLock',
+      }))
+    )
+    expect(indexTargets.map(target => target.relname)).toContain('workflow_authority_bindings')
+    const preExistingTargets = indexTargets.filter(target =>
+      fresh.pr2PreExistingTables.has(target.relname)
+    )
+    // Exactly the allowed exceptions, all of them: one no longer built is a
+    // stale exception, and one built in a commit with other versions is not
+    // covered by it.
+    expect(distinct(preExistingTargets.filter(isAllowed))).toEqual(distinct(allowed))
+    expect(preExistingTargets.filter(target => !isAllowed(target))).toEqual([])
+
+    // No transaction after PR1 holds a ShareLock on a table that predates it,
+    // other than the allowed exceptions, all of which are observed.
+    expect(fresh.pr2Commits.length).toBeGreaterThan(PR2_MIGRATION_VERSIONS.length)
+    const shareLocks = fresh.pr2Commits.flatMap(commit =>
+      commit.locks
+        .filter(lock => fresh.pr2PreExistingTables.has(lock.relname) && lock.mode === 'ShareLock')
+        .map(lock => ({
+          versions: commit.versions.join(','),
+          relname: lock.relname,
+          mode: lock.mode,
+        }))
+    )
+    expect(distinct(shareLocks.filter(isAllowed))).toEqual(distinct(allowed))
+    expect(shareLocks.filter(lock => !isAllowed(lock))).toEqual([])
+
+    const indexes = await freshPool.query<{ name: string; valid: boolean | null }>(
+      `SELECT index_name AS name, i.indisvalid AS valid
+         FROM unnest($1::text[]) AS index_name
+         LEFT JOIN pg_class c ON c.relname = index_name AND c.relkind = 'i'
+         LEFT JOIN pg_index i ON i.indexrelid = c.oid
+        ORDER BY 1`,
+      [[...PR2_ONLINE_INDEX_PLAN.map(entry => entry.name), 'idx_wr_owner', 'idx_wr_phase']]
+    )
+    expect(indexes.rows).toEqual([
+      { name: 'idx_wr_owner', valid: null },
+      { name: 'idx_wr_owner_v2', valid: true },
+      { name: 'idx_wr_phase', valid: null },
+      { name: 'idx_wr_phase_v2', valid: true },
+      { name: 'workflow_runs_initiating_authority_binding', valid: true },
+    ])
   })
 })

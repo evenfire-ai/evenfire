@@ -50,6 +50,8 @@ export interface HostSpec {
   model?: ModelConfig
   /** Phase 6: Tool approval configuration. */
   approval?: ApprovalConfig
+  /** Helper sub-agents switch (raw; read through readSubAgentsConfig). */
+  subAgents?: unknown
   /** Phase 7–8: Workspace memory. */
   memory?: MemoryConfig
   /** Phase 7–8: Identity & personalization. */

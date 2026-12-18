@@ -1214,6 +1214,8 @@ export class WorkflowRecipeReconciler {
         enableSnippetRuntime: this.config.enableSnippetRuntime,
         pluginWorkloadSdkEnabled: this.config.pluginWorkloadSdkEnabled,
         grokSubscriptionEnabled: this.config.grokSubscriptionEnabled,
+        profileUiBaseUrl: this.config.profileUiBaseUrl,
+        allowLoopbackProfileUi: this.config.allowLoopbackProfileUi,
         maxWorkflowSteps: this.config.maxWorkflowSteps,
         allowedCoordinatorImagePrefixes: this.config.allowedCoordinatorImagePrefixes,
         requireCoordinatorImageDigest: this.config.requireCoordinatorImageDigest,
@@ -1892,7 +1894,8 @@ export class WorkflowRecipeReconciler {
     const workflowInProgress =
       workflowPhase === 'initializing' ||
       workflowPhase === 'running' ||
-      workflowPhase === 'recovering'
+      workflowPhase === 'recovering' ||
+      workflowPhase === 'authorization_paused'
 
     if (!isWorkflow || !workflowInProgress || recipe.metadata.deletionTimestamp) return
 
