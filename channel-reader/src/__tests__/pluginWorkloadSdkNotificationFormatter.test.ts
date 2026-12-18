@@ -34,7 +34,8 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
   // Slack reads `<!channel>`, `<@U…>` and `<url|label>` in message text as
   // live markup, so the Slack text is escaped; the other media keep it as is.
   // Teams additionally marks the notice for a plain-text Adaptive Card. Slack
-  // shows the escaped text in a section marked as a plugin notification notice.
+  // shows the escaped text in a section marked as a plugin notification notice,
+  // whose text object sets `verbatim: true` so Slack parses no typed mention.
   const markupTitle = '<!channel> deploy'
   const markupBody = 'see <https://example.invalid|docs> & ping <@U123>'
   const escapedSlack =
@@ -48,7 +49,7 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
           {
             type: 'section',
             block_id: 'evenfire_notice:plugin_notification',
-            text: { type: 'mrkdwn', text: escapedSlack },
+            text: { type: 'mrkdwn', text: escapedSlack, verbatim: true },
           },
         ],
       },
@@ -74,6 +75,34 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
       expect(formatted.sendOptions).toEqual(expectedSendOptions)
     }
   )
+
+  it('J-M1: a Slack plugin notice sets verbatim on every section, so a typed mention is not parsed', () => {
+    const body = [
+      '@here deploy failed',
+      '@channel look',
+      ...Array.from({ length: 400 }, (_, i) => `line ${i} @everyone`),
+    ].join('\n')
+    const formatted = formatNotificationDelivery({
+      ...delivery({ title: 'Build @here', body }),
+      medium: 'slack',
+    })
+    const blocks = formatted.sendOptions?.slackBlocks ?? []
+    // Liveness: the notice is long enough for several sections, and they carry the typed mentions.
+    expect(blocks.length).toBeGreaterThan(1)
+    expect(blocks.map(b => (b.type === 'section' ? b.text.text : '')).join('')).toBe(
+      formatted.content
+    )
+    expect(formatted.content).toContain('@here')
+    expect(formatted.content).toContain('@channel')
+    expect(formatted.content).toContain('@everyone')
+    for (const block of blocks) {
+      expect(block.type).toBe('section')
+      expect(block.type === 'section' && block.text).toMatchObject({
+        type: 'mrkdwn',
+        verbatim: true,
+      })
+    }
+  })
 
   it('renders title-only notifications without a trailing newline', () => {
     const formatted = formatNotificationDelivery(delivery({ body: '' }))

@@ -73,9 +73,16 @@ function isHighSurrogate(code: number): boolean {
  * The mrkdwn section blocks that show a Slack notice, the first one marked.
  * When blocks are present Slack shows them instead of the message text, and a
  * section holds at most `SLACK_SECTION_TEXT_LIMIT` characters, so a longer
- * text (a plugin notification) is shown over several sections.
+ * text (a plugin notification) is shown over several sections. With
+ * `verbatim`, every section's text object sets `verbatim: true`, so Slack
+ * shows its plain text as written: it parses no typed mention (`@here`,
+ * `@channel`, `@everyone`) and links no channel name or URL.
  */
-function slackNoticeSections(kind: SlackNoticeFormatterKind, text: string): SlackBlock[] {
+function slackNoticeSections(
+  kind: SlackNoticeFormatterKind,
+  text: string,
+  verbatim: boolean
+): SlackBlock[] {
   const pieces: string[] = []
   let rest = text
   while (rest.length > SLACK_SECTION_TEXT_LIMIT) {
@@ -87,7 +94,7 @@ function slackNoticeSections(kind: SlackNoticeFormatterKind, text: string): Slac
   return pieces.map((piece, index) => ({
     type: 'section',
     ...(index === 0 ? { block_id: `${SLACK_NOTICE_BLOCK_ID_PREFIX}${kind}` } : {}),
-    text: { type: 'mrkdwn', text: piece },
+    text: { type: 'mrkdwn', text: piece, ...(verbatim ? { verbatim: true } : {}) },
   }))
 }
 
@@ -169,7 +176,7 @@ function slackApprovalSendOptions(
     })
     .filter((element): element is NonNullable<typeof element> => !!element)
 
-  const sections = slackNoticeSections('approval_requested', content)
+  const sections = slackNoticeSections('approval_requested', content, false)
   return {
     slackBlocks: elements.length > 0 ? [...sections, { type: 'actions', elements }] : sections,
   }
@@ -286,7 +293,7 @@ function slackResultSendOptions(
   content: string,
   hasDownloadableItems: boolean
 ): SendMessageOptions {
-  const sections = slackNoticeSections('workflow_run_completed', content)
+  const sections = slackNoticeSections('workflow_run_completed', content, false)
   const normalized = workflowRunId.trim()
   if (!hasDownloadableItems || !UUID_RE.test(normalized)) return { slackBlocks: sections }
   return {
@@ -398,6 +405,9 @@ function formatWorkflowRunCompletedNotification(
  * informational intents from recipe workloads. On Slack the text is escaped
  * with `escapeSlackText`, so markup a plugin author writes (`<!channel>`,
  * `<@U…>`, `<url|label>`) is shown as text instead of notifying or linking.
+ * Its sections set `verbatim: true`, so a typed `@here`, `@channel` or
+ * `@everyone` notifies nobody, and a channel name or a URL is shown as plain
+ * text, not as a link.
  * On Teams it is sent as a plain-text Adaptive Card, so Markdown and HTML
  * show as written. Telegram is sent unchanged.
  */
@@ -414,7 +424,7 @@ function formatPluginWorkloadSdkNotification(
     const escaped = escapeSlackText(content)
     return {
       content: escaped,
-      sendOptions: { slackBlocks: slackNoticeSections('plugin_notification', escaped) },
+      sendOptions: { slackBlocks: slackNoticeSections('plugin_notification', escaped, true) },
     }
   }
   return { content }
