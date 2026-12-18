@@ -37,24 +37,27 @@ describe('Telegram provider-event challenge matching', () => {
     mockedQuery.mockReset()
   })
 
-  it('reads one challenge by exact hash for the named channels', async () => {
+  it("reads one challenge by exact hash for the named channels and the caller's Hosts", async () => {
     const active = challengeRow('challenge-active', 'user-current')
     mockedQuery.mockResolvedValueOnce({ rows: [active], rowCount: 1 })
 
-    await expect(findMatchingTelegramProviderEventChallenge('123456', [ID])).resolves.toMatchObject(
-      {
-        id: 'challenge-active',
-        userId: 'user-current',
-      }
-    )
+    await expect(
+      findMatchingTelegramProviderEventChallenge('123456', [ID], ['host-a'])
+    ).resolves.toMatchObject({
+      id: 'challenge-active',
+      userId: 'user-current',
+    })
     const [sql, params] = mockedQuery.mock.calls[0]!
     expect(params).toEqual([
       TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
       telegramProviderEventCodeHash('123456'),
       [ID],
+      ['host-a'],
     ])
     expect(String(sql)).toContain('c.code_hash = $2')
     expect(String(sql)).toContain('provider_channel_id = ANY')
+    expect(String(sql)).toContain('c.issuing_host_ref = ANY($4::text[])')
+    expect(mockedQuery).toHaveBeenCalledTimes(1)
   })
 
   it('requires a server-derived communication channel ref before upserting Telegram accounts', async () => {

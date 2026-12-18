@@ -325,16 +325,25 @@ describe('Telegram workflow approval medium verification', () => {
 
     expect(challenge.code).toMatch(/^\d{6}$/)
     expect(mockedQuery).toHaveBeenCalledTimes(2)
+    const seededChannel = (await gateway.getResource(
+      'communicationchannels',
+      'agent-a-telegram',
+      'channels'
+    )) as { spec: { hostRef?: unknown } }
+    expect(seededChannel.spec.hostRef).toBe('agent-a')
+    expect(target!.agentName).toBe('agent-a')
     expect(String(mockedQuery.mock.calls[0]![0])).toContain('SET consumed_at = NOW()')
     expect(mockedQuery.mock.calls[0]![1]).toEqual([telegramProviderEventCodeHash(challenge.code)])
     expect(String(mockedQuery.mock.calls[1]![0])).toContain('ON CONFLICT (medium, code_hash)')
     expect(String(mockedQuery.mock.calls[1]![0])).toContain('DO NOTHING')
+    expect(String(mockedQuery.mock.calls[1]![0])).toContain('issuing_host_ref')
     expect(mockedQuery.mock.calls[1]![1]).toEqual([
       'user-1',
       TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
       target!.id,
       telegramProviderEventCodeHash(challenge.code),
       expect.any(Number),
+      'agent-a',
     ])
   })
 
