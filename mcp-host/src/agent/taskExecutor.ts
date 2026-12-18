@@ -217,6 +217,7 @@ import {
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
+import { renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
 import {
   referencedFilesForTurnContext,
@@ -1139,6 +1140,10 @@ export class TaskExecutor {
         () => this.buildLoopConfig({ skipContextManager: true }),
         this.abortController.signal
       )
+      // Warm resume: the task still holds the message it received, so the
+      // resumed loop projects a freshly rendered block. A cold resume (task
+      // rebuilt from the durable row) has no channelContext and assigns none.
+      this.assignModelOnlyChannelContext(loopConfig)
       const suspendedCall = {
         id: approval.tool_call_id,
         name: approval.tool_name,
@@ -1680,6 +1685,7 @@ export class TaskExecutor {
       (this.task.sourceMessage?.locationReferenceResolutions?.length ?? 0) > 0
     const promptAssemblyStart = Date.now()
     const loopConfig = await withAbort(() => this.buildLoopConfig(), this.abortController.signal)
+    this.assignModelOnlyChannelContext(loopConfig)
     const promptAssemblyMs = Date.now() - promptAssemblyStart
     // The save instruction follows the registry that was actually built, so it
     // appears exactly when the model can call the tool.
@@ -1722,6 +1728,28 @@ export class TaskExecutor {
       this.turnTiming.setInputCharsApprox(inputChars)
     }
     return runToolUseLoop(loopConfig, messages)
+  }
+
+  /**
+   * Sets `loopConfig.modelOnlyContext` from the Slack channel context the task
+   * holds in memory (X8 rendering), budgeted against the smallest window the
+   * task can be served with. Nothing is assigned when the message carries no
+   * channel context or the rendering is empty.
+   */
+  private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
+    const channelContext = this.task.sourceMessage?.channelContext
+    if (!channelContext) return
+    const block = renderChannelContextBlock(
+      channelContext,
+      attachmentContextWindow(
+        this.contextMaxTokens(),
+        this.deps.llmProvider.getProviderType(),
+        this.deps.failover?.policy.fallbacks ?? [],
+        this.deps.failover?.contextWindowForPair,
+        appConfig.contextMaxTokens
+      )
+    )
+    if (block !== null) loopConfig.modelOnlyContext = block
   }
 
   /**
