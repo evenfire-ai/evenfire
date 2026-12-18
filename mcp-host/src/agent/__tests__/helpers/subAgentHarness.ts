@@ -659,6 +659,8 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
   const progressEvents: Array<{ type: string; data?: Record<string, unknown> }> = []
   let currentTaskId: string | undefined
   const cardWaiters: Array<() => void> = []
+  /** `suspended` events no `waitForCard` call has taken yet, in order. */
+  let unclaimedCards = 0
 
   async function liveConversation(chatName?: string): Promise<Conversation> {
     const chat = chatOf(chatName)
@@ -779,7 +781,12 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
     // Subscribe before the executor runs: tool_progress is not replayed.
     ensureReporter(taskId, lifecycle, new BasicSafety()).subscribe(event => {
       progressEvents.push(event as unknown as { type: string; data?: Record<string, unknown> })
-      if (event.type === 'suspended') for (const wake of cardWaiters.splice(0)) wake()
+      if (event.type === 'suspended') {
+        // Hand the card to the oldest waiter, else keep it for the next call.
+        const wake = cardWaiters.shift()
+        if (wake) wake()
+        else unclaimedCards += 1
+      }
     })
     let settled: Promise<void>
     if (sessionProcessor) {
@@ -806,8 +813,15 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
     await settled
   }
 
-  /** Resolves on the next `suspended` progress event of any turn. */
+  /**
+   * Resolves with the oldest `suspended` event no earlier call took, whether it
+   * happened before or after this call; with none waiting, on the next one.
+   */
   function waitForCard(): Promise<void> {
+    if (unclaimedCards > 0) {
+      unclaimedCards -= 1
+      return Promise.resolve()
+    }
     return new Promise(resolve => cardWaiters.push(resolve))
   }
 

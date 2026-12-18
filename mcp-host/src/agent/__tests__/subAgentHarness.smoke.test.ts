@@ -61,6 +61,24 @@ describe('sub-agent harness: turns that wait on a card', () => {
     expect(harness.toolSpy('jira__create').count).toBe(0)
   })
 
+  it('waitForCard takes a card that was already open when it is called, once', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
+    })
+    const started = await harness.startTurn()
+    await started.settled
+    // The card is open before the first waitForCard call.
+    expect(harness.agent.getPendingApprovals()).toHaveLength(1)
+    await harness.waitForCard()
+    // A second call waits for a new card: this one was taken.
+    const second = Promise.race([
+      harness.waitForCard().then(() => 'card'),
+      new Promise<string>(resolve => setTimeout(() => resolve('none'), 50)),
+    ])
+    expect(await second).toBe('none')
+  })
+
   it('decide approves the parent card through the route path and the call runs once', async () => {
     harness = createSubAgentHarness({
       ...cardOptions,
