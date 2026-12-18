@@ -5,7 +5,13 @@
  * two channels (thread or top level) and a DM, unmentioned follow-ups, Slack
  * retries, edits, allowlist changes in the Host fake, adapter rebuilds and
  * shutdowns, Slack page failures, pages with a missing field (R71), a thread
- * root repeated on later pages (R72) and classification failures.
+ * root repeated on later pages (R72) and classification failures. Posts
+ * without a hand-off add every other sender kind to the windows (C-UI1): an
+ * unlinked full member, a single-channel guest, a Slack Connect user, a
+ * deleted user, an unlisted bot user, an allowlisted bot posting with and
+ * without `bot_id`, a sender `users.info` does not find, and a crowd of more
+ * than 50 unknown full members, so the reference applies the kind rules and
+ * the per-read cap of 50 `users.info` calls.
  * `fc.scheduler()` releases every Slack page, every classification answer and
  * every forward, which walks the awaits of the read.
  *
@@ -46,7 +52,13 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
-import { MEMBER_IDS, NON_MEMBER_ID, contextSendersAnswer } from './fixtures/contextSendersAnswers'
+import {
+  ALLOWLISTED_BOT_ID,
+  MEMBER_IDS,
+  NON_MEMBER_ID,
+  UNLISTED_BOT_ID,
+  contextSendersAnswer,
+} from './fixtures/contextSendersAnswers'
 
 type RealReadSlackContext = (
   input: SlackContextReadInput,
@@ -144,14 +156,66 @@ const CONTEXT_SENDERS_URL = `${HOST}/v1/runtime/provider-messages/context-sender
 /** A always a member, B a member while the Host allowlist says so (R52), C never. */
 const SENDERS = { A: MEMBER_IDS[0], B: MEMBER_IDS[1], C: NON_MEMBER_ID } as const
 /**
+ * C-UI1: senders that only post, never mention. `allowlisted` is in the Host
+ * allowlist of external bots, so it is classified (never looked up) and kept
+ * only on a post with `bot_id`; every other one is unclassified and looked up.
+ */
+const POSTERS = {
+  fullMember: 'U0FULLMEM01',
+  ultraGuest: 'U0ULTRA0001',
+  connect: 'U0CONNECT01',
+  deleted: 'U0DELETED01',
+  bot: UNLISTED_BOT_ID,
+  notFound: 'U0NOTFOUND1',
+  allowlisted: ALLOWLISTED_BOT_ID,
+} as const
+type PosterKind = keyof typeof POSTERS
+/** C-UI1: one crowd posts more distinct unknown full members than one read may look up. */
+const CROWD_IDS = Array.from(
+  { length: 60 },
+  (_, index) => `U0CROWD${String(index).padStart(3, '0')}`
+)
+/** The `users.info` calls one read may make (C-UI1); the owner's decision, not imported. */
+const LOOKUP_CAP = 50
+
+interface SlackUserFlags {
+  team_id: string
+  is_restricted?: boolean
+  is_ultra_restricted?: boolean
+  deleted?: boolean
+  is_bot?: boolean
+}
+/**
  * X-M12: what Slack's `users.info` says of each sender. B is a full member of
  * the workspace, so while unlinked it is read as `workspace_member`; C is a
- * guest and stays excluded. A is linked and never looked up.
+ * guest and stays excluded. A is linked and never looked up. A string is the
+ * Slack error `users.info` answers with.
  */
-const ACCOUNTS: Record<string, { team_id: string; is_restricted: boolean }> = {
+const ACCOUNTS: Record<string, SlackUserFlags | 'user_not_found'> = {
   [SENDERS.A]: { team_id: 'T123', is_restricted: false },
   [SENDERS.B]: { team_id: 'T123', is_restricted: false },
   [SENDERS.C]: { team_id: 'T123', is_restricted: true },
+  [POSTERS.fullMember]: { team_id: 'T123' },
+  [POSTERS.ultraGuest]: { team_id: 'T123', is_ultra_restricted: true },
+  [POSTERS.connect]: { team_id: 'T0CONNECTED' },
+  [POSTERS.deleted]: { team_id: 'T123', deleted: true },
+  [POSTERS.bot]: { team_id: 'T123', is_bot: true },
+  [POSTERS.notFound]: 'user_not_found',
+  ...Object.fromEntries(CROWD_IDS.map(id => [id, { team_id: 'T123' }])),
+}
+
+/** The reference rule for a full member of T123 (the X-M12 kind rules). */
+function fullMemberOfT123(id: string): boolean {
+  const account = ACCOUNTS[id]
+  return (
+    account !== undefined &&
+    account !== 'user_not_found' &&
+    account.team_id === 'T123' &&
+    account.is_restricted !== true &&
+    account.is_ultra_restricted !== true &&
+    account.deleted !== true &&
+    account.is_bot !== true
+  )
 }
 type SenderName = keyof typeof SENDERS
 /** Z starts empty, so a top-level mention there reads no candidate (C-c: no classification call). */
@@ -174,8 +238,11 @@ const FAULTS = [
 ] as const
 type Fault = (typeof FAULTS)[number]
 const M11_PREFIX = 'I could not read this conversation ('
-const REST_ITERATIONS = 2000
+/** Bound on the steps to rest; a crowd read pages up to 60 messages and makes 50 lookups. */
+const REST_ITERATIONS = 20_000
 const RUNS = 150
+/** Set S25_SEED to replay one recorded fast-check seed. */
+const SEED = process.env.S25_SEED === undefined ? undefined : Number(process.env.S25_SEED)
 
 function tsOf(seq: number): string {
   return `${1765000000 + seq}.000100`
@@ -204,6 +271,7 @@ interface WorldMessage {
   ts: string
   user: string
   text: string
+  bot_id?: string
 }
 
 interface Model {
@@ -214,6 +282,8 @@ interface Model {
   allowB: boolean
   allowlistVersion: number
   rootRepeat: boolean
+  /** C-UI1: crowds posted in this run (at most two, to bound the run's cost). */
+  crowds: number
 }
 
 // ------------------------------------------------------------ the fakes' log
@@ -579,6 +649,12 @@ class Real {
       lookup.retiredAtResolve = this.retiredInstances.has(instanceId)
       const account = ACCOUNTS[userId]
       if (!account) throw new Error(`S25 users.info of an unknown sender ${userId}`)
+      if (account === 'user_not_found') {
+        throw Object.assign(new Error('An API error occurred: user_not_found'), {
+          code: 'slack_webapi_platform_error',
+          data: { ok: false, error: 'user_not_found' },
+        })
+      }
       return {
         ok: true,
         user: { id: userId, name: 'someone', deleted: false, is_bot: false, ...account },
@@ -611,7 +687,7 @@ class Real {
       members,
       thisBot: 'U0THISBOT01',
       evenfireBots: [],
-      readableExternalBots: [],
+      readableExternalBots: [POSTERS.allowlisted],
     })
     await this.s.schedule(Promise.resolve(), `classify r${read.id}`)
     classification.resolved = true
@@ -654,7 +730,18 @@ function makeRpc(real: Real) {
 
 // ------------------------------------------------------------ the reference
 
-function reference(real: Real, read: ReadRecord, violations: string[]): Expected {
+/** What the reference saw of one read's user lookup (C-UI1 coverage). */
+interface LookupFacts {
+  unresolved: number
+  uncached: number
+}
+
+function reference(
+  real: Real,
+  read: ReadRecord,
+  violations: string[],
+  facts: { lookup: LookupFacts | null } = { lookup: null }
+): Expected {
   const tag = `read ${read.id} (${read.input.channelId} ${read.input.messageTs})`
   for (const [index, request] of read.requests.entries()) {
     if (!request.resolved) {
@@ -744,10 +831,19 @@ function reference(real: Real, read: ReadRecord, violations: string[]): Expected
     }
     members = new Set(classification.members)
   }
+  // The Host allowlist of external bots in this fake: classified, never looked up.
+  const allowlisted = new Set<string>(classification ? [POSTERS.allowlisted] : [])
   // X-M12: one lookup for the senders control-api left unclassified, none
   // when there is none; each id is asked unless an earlier answer on the
-  // same read client was kept (the adapter's cache).
-  const unresolved = candidates.filter(id => !members.has(id))
+  // same read client was kept (the adapter's cache). C-UI1: the ids are given
+  // newest first (by each sender's newest message, a root-only sender last),
+  // and at most LOOKUP_CAP uncached ones are asked, in that order.
+  const newestFirst = new Set<string>()
+  for (let index = others.length - 1; index >= 0; index -= 1) {
+    newestFirst.add(others[index]!.user as string)
+  }
+  if (root) newestFirst.add(root.user as string)
+  const unresolved = [...newestFirst].filter(id => !members.has(id) && !allowlisted.has(id))
   const workspaceMembers = new Set<string>()
   if (unresolved.length === 0) {
     if (read.lookupStart || read.lookups.length > 0) {
@@ -755,7 +851,7 @@ function reference(real: Real, read: ReadRecord, violations: string[]): Expected
     }
   } else {
     const start = read.lookupStart
-    if (!start || [...start.ids].sort().join(',') !== [...unresolved].sort().join(',')) {
+    if (!start || start.ids.join(',') !== unresolved.join(',')) {
       violations.push(`${tag}: user lookup of ${start?.ids.join(',')} for ${unresolved.join(',')}`)
       return { kind: 'reply', reason: 'slack_unavailable' }
     }
@@ -777,9 +873,16 @@ function reference(real: Real, read: ReadRecord, violations: string[]): Expected
               lookup.resolvedAt! < start.at
           )
       )
-    const asked = read.lookups.map(lookup => lookup.userId).sort()
-    const misses = unresolved.filter(id => !kept(id)).sort()
-    if (asked.join(',') !== misses.join(',')) {
+    const uncached = unresolved.filter(id => !kept(id))
+    const misses = uncached.slice(0, LOOKUP_CAP)
+    facts.lookup = { unresolved: unresolved.length, uncached: uncached.length }
+    // Calls go out in the order given. A failed lookup stops new calls, so a
+    // read whose lookup failed asked a prefix of the misses; any other asked
+    // them all.
+    const asked = read.lookups.map(lookup => lookup.userId)
+    const lookupFailed = read.lookups.some(lookup => lookup.retiredAtResolve)
+    const prefix = misses.slice(0, asked.length)
+    if (asked.join(',') !== prefix.join(',') || (!lookupFailed && asked.length !== misses.length)) {
       violations.push(`${tag}: users.info for ${asked.join(',')}, expected ${misses.join(',')}`)
     }
     for (const lookup of read.lookups) {
@@ -794,24 +897,36 @@ function reference(real: Real, read: ReadRecord, violations: string[]): Expected
     if (read.lookups.some(lookup => lookup.retiredAtResolve)) {
       return { kind: 'reply', reason: 'slack_unavailable' }
     }
-    for (const id of unresolved) {
-      if (ACCOUNTS[id]?.team_id === 'T123' && !ACCOUNTS[id]!.is_restricted) workspaceMembers.add(id)
+    // A sender is answered when it was cached or asked; one past the cap is
+    // not, and is excluded on this read.
+    const answered = new Set([...unresolved.filter(id => kept(id)), ...misses])
+    for (const id of answered) {
+      if (fullMemberOfT123(id)) workspaceMembers.add(id)
     }
+  }
+  const authorOf = (
+    message: SlackContextRawMessage
+  ): 'member' | 'workspace_member' | 'external_bot' | null => {
+    const user = message.user as string
+    if (members.has(user)) return 'member'
+    if (allowlisted.has(user)) {
+      return typeof message.bot_id === 'string' && message.bot_id.length > 0 ? 'external_bot' : null
+    }
+    return workspaceMembers.has(user) ? 'workspace_member' : null
   }
   const entry = (
     message: SlackContextRawMessage,
     isRoot: boolean
   ): SlackChannelContextMessageV1 => ({
     ts: message.ts,
-    author: members.has(message.user as string) ? 'member' : 'workspace_member',
+    author: authorOf(message)!,
     authorId: message.user as string,
     text: typeof message.text === 'string' ? message.text : '',
     ...(isRoot ? { root: true as const } : {}),
   })
   const kept: SlackChannelContextMessageV1[] = []
   let omittedOutside = 0
-  const included = (message: SlackContextRawMessage) =>
-    members.has(message.user as string) || workspaceMembers.has(message.user as string)
+  const included = (message: SlackContextRawMessage) => authorOf(message) !== null
   if (root) {
     if (included(root)) kept.push(entry(root, true))
     else omittedOutside += 1
@@ -894,7 +1009,8 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       violations.push(`${tag}: read ${read.input.kind} of ${read.input.channelId}`)
     }
     if (read.endedAt === undefined) violations.push(`${tag}: read still running at rest`)
-    const expected = reference(real, read, violations)
+    const facts: { lookup: LookupFacts | null } = { lookup: null }
+    const expected = reference(real, read, violations, facts)
     if (expected.kind === 'forward') {
       // L1 forward half; S-a through the exact body.
       if (ownReplies.length !== 0) violations.push(`L1 ${tag}: M-11 reply on a good read`)
@@ -906,10 +1022,23 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
             `S-a ${tag}: body ${JSON.stringify(ownForwards[0]!.channelContext)} != ${JSON.stringify(expected.body)}`
           )
         }
-        // B, unlinked, is a full workspace member (X-M12): only C is excluded.
-        const excluded = new Set<string>([SENDERS.C])
-        if ((ownForwards[0]!.channelContext?.messages ?? []).some(m => excluded.has(m.authorId))) {
+        // B, unlinked, is a full workspace member (X-M12); these never are.
+        const excluded = new Set<string>([
+          SENDERS.C,
+          POSTERS.ultraGuest,
+          POSTERS.connect,
+          POSTERS.deleted,
+          POSTERS.bot,
+          POSTERS.notFound,
+        ])
+        const forwarded = ownForwards[0]!.channelContext?.messages ?? []
+        if (forwarded.some(m => excluded.has(m.authorId))) {
           violations.push(`S-a ${tag}: an excluded sender's text was forwarded`)
+        }
+        if (
+          forwarded.some(m => m.authorId === POSTERS.allowlisted && m.author !== 'external_bot')
+        ) {
+          violations.push(`S-a ${tag}: an allowlisted id's post without bot_id was forwarded`)
         }
       }
       coverage.forwards += 1
@@ -917,8 +1046,29 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       if (expected.body.messages.some(message => message.author === 'workspace_member')) {
         coverage.workspaceMember += 1
       }
-      if (read.lookupStart && read.lookups.length < read.lookupStart.ids.length) {
-        coverage.lookupCacheHits += 1
+      if (expected.body.messages.some(message => message.author === 'external_bot')) {
+        coverage.externalBotKept += 1
+      }
+      const lookup = facts.lookup
+      if (lookup && lookup.uncached < lookup.unresolved) coverage.lookupCacheHits += 1
+      if (lookup && lookup.uncached > LOOKUP_CAP) coverage.capReached += 1
+      if (lookup && lookup.uncached > LOOKUP_CAP && lookup.uncached < lookup.unresolved) {
+        coverage.capReachedWithCache += 1
+      }
+      const servedMessages = read.requests.flatMap(
+        request => request.served as SlackContextRawMessage[]
+      )
+      for (const kind of Object.keys(POSTERS) as PosterKind[]) {
+        if (servedMessages.some(message => message.user === POSTERS[kind])) {
+          coverage.posterKinds.add(kind)
+        }
+      }
+      if (
+        servedMessages.some(
+          message => message.user === POSTERS.allowlisted && message.bot_id === undefined
+        )
+      ) {
+        coverage.posterKinds.add('allowlistedWithoutBotId')
       }
       if (
         read.requests.some(request =>
@@ -1142,6 +1292,62 @@ class MentionCommand implements Cmd {
   }
 }
 
+/**
+ * C-UI1: a top-level message without a hand-off, from a sender that never
+ * mentions the bot. Posts and crowds stay at the top level: a thread of more
+ * than SLACK_CONTEXT_THREAD_MAX_PAGES pages fails as `thread_too_long`, which
+ * this reference does not model (one-message pages would reach it).
+ */
+class PostCommand implements Cmd {
+  constructor(
+    readonly kind: PosterKind,
+    readonly channel: Exclude<ChannelName, 'D'>,
+    readonly withBotId: boolean
+  ) {}
+
+  check(): boolean {
+    return true
+  }
+
+  async run(_model: Model, real: Real): Promise<void> {
+    const seq = real.seq++
+    const world = real.world.get(CHANNELS[this.channel])!
+    const message: WorldMessage = { ts: tsOf(seq), user: POSTERS[this.kind], text: `p${seq}` }
+    // Only a bot posts with `bot_id`; the allowlisted id also posts without one.
+    if (this.kind === 'allowlisted' && this.withBotId) message.bot_id = 'B0EXTBOT001'
+    world.top.push(message)
+  }
+
+  toString(): string {
+    return `Post(${this.kind},${this.channel},${this.withBotId})`
+  }
+}
+
+/** C-UI1: `count` (51-60) distinct unknown full members post once each at the top level, oldest first. */
+class CrowdCommand implements Cmd {
+  constructor(
+    readonly channel: Exclude<ChannelName, 'D'>,
+    readonly count: number
+  ) {}
+
+  check(model: Readonly<Model>): boolean {
+    return model.crowds < 2
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    model.crowds += 1
+    const world = real.world.get(CHANNELS[this.channel])!
+    for (const id of CROWD_IDS.slice(0, this.count)) {
+      const seq = real.seq++
+      world.top.push({ ts: tsOf(seq), user: id, text: `c${seq}` })
+    }
+  }
+
+  toString(): string {
+    return `Crowd(${this.channel},${this.count})`
+  }
+}
+
 class EditCommand implements Cmd {
   constructor(readonly pick: number) {}
 
@@ -1320,6 +1526,13 @@ interface Coverage {
   noCandidates: number
   workspaceMember: number
   lookupCacheHits: number
+  externalBotKept: number
+  /** Forwarded reads with more than LOOKUP_CAP uncached unresolved senders (C-UI1). */
+  capReached: number
+  /** Of those, reads where cached answers covered part of the senders. */
+  capReachedWithCache: number
+  /** The poster kinds forwarded reads saw in their windows. */
+  posterKinds: Set<string>
 }
 
 const senderArb = fc.constantFrom<SenderName>('A', 'B', 'C')
@@ -1340,11 +1553,28 @@ const threadFollowUpArb = fc
   .tuple(fc.constantFrom<SenderName>('A', 'B'), fc.constantFrom(...FAULTS))
   .map(([sender, fault]) => new MentionCommand(sender, 'X', 'thread', fault, true) as Cmd)
 
+const postArb = fc
+  .tuple(
+    fc.constantFrom<PosterKind>(...(Object.keys(POSTERS) as PosterKind[])),
+    fc.constantFrom<Exclude<ChannelName, 'D'>>('X', 'Y', 'Z'),
+    fc.boolean()
+  )
+  .map(args => new PostCommand(...args) as Cmd)
+const crowdArb = fc
+  .tuple(
+    fc.constantFrom<Exclude<ChannelName, 'D'>>('X', 'Y', 'Z'),
+    fc.integer({ min: LOOKUP_CAP + 1, max: CROWD_IDS.length })
+  )
+  .map(args => new CrowdCommand(...args) as Cmd)
+
 const commandArbs = [
   threadFollowUpArb,
   mentionArb,
   mentionArb,
   mentionArb,
+  postArb,
+  postArb,
+  crowdArb,
   fc.nat(20).map(pick => new EditCommand(pick) as Cmd),
   fc.nat(20).map(pick => new RetryCommand(pick) as Cmd),
   fc.constant(new AllowlistCommand() as Cmd),
@@ -1392,6 +1622,10 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
       noCandidates: 0,
       workspaceMember: 0,
       lookupCacheHits: 0,
+      externalBotKept: 0,
+      capReached: 0,
+      capReachedWithCache: 0,
+      posterKinds: new Set(),
     }
     const originalReadHistory = SlackAdapter.prototype.readHistory
     const originalReadThread = SlackAdapter.prototype.readThread
@@ -1434,6 +1668,7 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
             allowB: true,
             allowlistVersion: 0,
             rootRepeat,
+            crowds: 0,
           }
           slack.nextInstanceId = 0
           const real = new Real(s, model, pageSize)
@@ -1458,6 +1693,18 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
           await new MentionCommand('A', 'X', 'top', 'none', true).run(model, real)
           await new MentionCommand('B', 'X', 'thread', 'none', false).run(model, real)
           await new MentionCommand('A', 'X', 'thread', 'none', true).run(model, real)
+          // C-UI1: every poster kind posts in Y and a read caches their
+          // answers; then a crowd of more than 50 unknown full members posts
+          // and Y is read again, so that read mixes cached and uncached
+          // senders past the cap (cached answers do not count against it).
+          for (const kind of Object.keys(POSTERS) as PosterKind[]) {
+            await new PostCommand(kind, 'Y', true).run(model, real)
+          }
+          await new PostCommand('allowlisted', 'Y', false).run(model, real)
+          await new MentionCommand('A', 'Y', 'top', 'none', true).run(model, real)
+          await rest(real)
+          await new CrowdCommand('Y', LOOKUP_CAP + 5).run(model, real)
+          await new MentionCommand('A', 'Y', 'top', 'none', true).run(model, real)
           await fc.asyncModelRun(() => ({ model, real }), commands)
           await rest(real)
           const violations = violationsAtRest(real, coverage)
@@ -1467,7 +1714,7 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
           coverage.runs += 1
         }
       ),
-      { numRuns: RUNS }
+      { numRuns: RUNS, ...(SEED === undefined ? {} : { seed: SEED }) }
     )
 
     // Liveness of the conditional checks across the runs.
@@ -1485,6 +1732,13 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
     expect(coverage.noCandidates).toBeGreaterThan(0)
     expect(coverage.workspaceMember).toBeGreaterThan(0)
     expect(coverage.lookupCacheHits).toBeGreaterThan(0)
+    // C-UI1: the kind rules and the cap were exercised.
+    expect(coverage.externalBotKept).toBeGreaterThan(0)
+    expect(coverage.capReached).toBeGreaterThan(0)
+    expect(coverage.capReachedWithCache).toBeGreaterThan(0)
+    expect([...coverage.posterKinds].sort()).toEqual(
+      [...Object.keys(POSTERS), 'allowlistedWithoutBotId'].sort()
+    )
     expect([...coverage.replies].sort()).toEqual(
       [
         'host_upgrading',
