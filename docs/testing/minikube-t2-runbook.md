@@ -438,6 +438,17 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
   node scripts/ci/certification-inputs.mjs build-producer --producer latestDev
 ```
 
+### Desktop browser input
+
+When `desktop-app` is a test root (always under `--scope t2`, which
+`make minikube-t2` uses when T1 runs, and under `--scope t0` when the change
+touches `desktop-app`), the same `check` launches the headless Chromium that the Desktop
+browser tests start by default. A Playwright cache that another
+`playwright install` pruned fails here, before T0, with
+`native dependency is not loadable: desktop-app:chromium`. Restore it from
+`desktop-app` with its own Playwright (`npx playwright install chromium`);
+that install also prunes cached browsers other projects still reference.
+
 ## T0, T1, and T2 boundaries
 
 - **T0** — shell syntax/ShellCheck where available, contract tests, affected
