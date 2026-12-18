@@ -164,7 +164,7 @@ const REQUIRED_COVERAGE = [
   'issueDrawHitHeld',
   'confirm200',
   'sameCodeInterleaved',
-  'notOwnedHolder',
+  'otherHostRowNotSelected',
   'expiredRetired',
   'confirmBetweenRetireAndInsert',
 ] as const
@@ -274,6 +274,7 @@ type ModelRow = {
   code: Code
   user: UserSlot
   channel: Channel
+  owner: HostSlot | null
   createdSeq: number
   expired: boolean
   consumed: boolean
@@ -302,7 +303,7 @@ type Model = {
 type ApplyEvents = {
   issueDrawHitHeld: number
   expiredRetired: number
-  notOwnedHolder: number
+  otherHostRowNotSelected: number
   confirmBetweenRetireAndInsert: number
 }
 
@@ -314,7 +315,6 @@ type ConfirmMatch = {
   rowConsumedBefore: boolean
   rowExpiredBefore: boolean
   owner: HostSlot | null
-  callerOwns: boolean
   receiverMatches: boolean
   result: string
 }
@@ -411,7 +411,7 @@ function zeroCounters(): ApplyEvents {
   return {
     issueDrawHitHeld: 0,
     expiredRetired: 0,
-    notOwnedHolder: 0,
+    otherHostRowNotSelected: 0,
     confirmBetweenRetireAndInsert: 0,
   }
 }
@@ -447,14 +447,13 @@ function searchKey(
         match.rowConsumedBefore,
         match.rowExpiredBefore,
         match.owner,
-        match.callerOwns,
         match.receiverMatches,
         match.result,
       ]),
     [
       counters.issueDrawHitHeld,
       counters.expiredRetired,
-      counters.notOwnedHolder,
+      counters.otherHostRowNotSelected,
       counters.confirmBetweenRetireAndInsert,
     ],
   ])
@@ -511,6 +510,7 @@ function applyIssueStep(
     code: draw,
     user: op.user,
     channel: op.channel,
+    owner: CHANNEL_OWNER[op.channel],
     createdSeq: state.nextSeq,
     expired: false,
     consumed: false,
@@ -537,7 +537,11 @@ function applyConfirmStep(
   )
   if (betweenRetireAndInsert) events.confirmBetweenRetireAndInsert += 1
   const named = new Set(op.namedChannels)
-  const candidates = state.rows.filter(row => row.code === op.code && named.has(row.channel))
+  const rowsForCode = state.rows.filter(row => row.code === op.code && named.has(row.channel))
+  if (rowsForCode.some(row => row.owner !== op.caller)) {
+    events.otherHostRowNotSelected += 1
+  }
+  const candidates = rowsForCode.filter(row => row.owner !== null && row.owner === op.caller)
   candidates.sort((a, b) => {
     const aUnconsumed = a.consumed ? 1 : 0
     const bUnconsumed = b.consumed ? 1 : 0
@@ -557,7 +561,6 @@ function applyConfirmStep(
       rowConsumedBefore: false,
       rowExpiredBefore: false,
       owner: null,
-      callerOwns: false,
       receiverMatches: false,
       result,
     })
@@ -565,7 +568,6 @@ function applyConfirmStep(
     return observed.result === result
   }
   const owner = CHANNEL_OWNER[matched.channel]
-  const callerOwns = owner !== null && owner === op.caller
   const base = {
     found: true,
     rowId: matched.id,
@@ -575,22 +577,15 @@ function applyConfirmStep(
     rowExpiredBefore: matched.expired,
     owner,
   }
-  if (!callerOwns) {
-    events.notOwnedHolder += 1
-    result = 'confirm 404 challenge_not_found'
-    matches.set(opIndex, { ...base, callerOwns: false, receiverMatches: false, result })
-    thread.done = true
-    return observed.result === result
-  }
   if (matched.consumed) {
     result = 'confirm 409 challenge_consumed'
-    matches.set(opIndex, { ...base, callerOwns: true, receiverMatches: false, result })
+    matches.set(opIndex, { ...base, receiverMatches: false, result })
     thread.done = true
     return observed.result === result
   }
   if (matched.expired) {
     result = 'confirm 409 challenge_expired'
-    matches.set(opIndex, { ...base, callerOwns: true, receiverMatches: false, result })
+    matches.set(opIndex, { ...base, receiverMatches: false, result })
     thread.done = true
     return observed.result === result
   }
@@ -599,7 +594,7 @@ function applyConfirmStep(
   )
   if (!receiverMatches) {
     result = 'confirm 404 telegram_target_not_found'
-    matches.set(opIndex, { ...base, callerOwns: true, receiverMatches: false, result })
+    matches.set(opIndex, { ...base, receiverMatches: false, result })
     thread.done = true
     return observed.result === result
   }
@@ -612,14 +607,14 @@ function applyConfirmStep(
   )
   if (conflict) {
     result = 'confirm 409 telegram_identity_already_verified'
-    matches.set(opIndex, { ...base, callerOwns: true, receiverMatches: true, result })
+    matches.set(opIndex, { ...base, receiverMatches: true, result })
     thread.done = true
     return observed.result === result
   }
   matched.consumed = true
   state.accounts.push({ user: matched.user, sender, channel: matched.channel })
   result = `confirm 200 ${matched.user}`
-  matches.set(opIndex, { ...base, callerOwns: true, receiverMatches: true, result })
+  matches.set(opIndex, { ...base, receiverMatches: true, result })
   thread.done = true
   return observed.result === result
 }
@@ -1021,8 +1016,18 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
     beforeAccounts: AccountRow[]
     afterAccounts: AccountRow[]
     matches: Map<number, ConfirmMatch>
+    channelReadsByOp: Map<number, number>
   }): Promise<void> {
-    const { ops, answers, beforeRows, afterRows, beforeAccounts, afterAccounts, matches } = params
+    const {
+      ops,
+      answers,
+      beforeRows,
+      afterRows,
+      beforeAccounts,
+      afterAccounts,
+      matches,
+      channelReadsByOp,
+    } = params
     const shared = await pool.query(
       `SELECT medium, code_hash FROM workflow_approval_medium_challenges
         WHERE provider_user_id = $1 AND consumed_at IS NULL
@@ -1121,12 +1126,15 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
       const answer = answers[index]!
       const match = matches.get(index)
       expect(match, `confirm ${index} has a model match`).toBeDefined()
+      expect(
+        channelReadsByOp.get(index) ?? 0,
+        `confirm ${index} reads the channel once only when the lookup found the caller's row`
+      ).toBe(match!.found ? 1 : 0)
       if (answer.kind !== 'confirm-ok' && answer.kind !== 'confirm-error') {
         throw new Error(`confirm ${index} returned ${answer.result}`)
       }
       if (answer.kind === 'confirm-ok') {
         expect(match!.found).toBe(true)
-        expect(match!.callerOwns).toBe(true)
         expect(match!.receiverMatches).toBe(true)
         expect(match!.rowUser).toBe(answer.user)
         expect(match!.rowConsumedBefore).toBe(false)
@@ -1158,7 +1166,6 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
       if (answer.kind === 'confirm-error' && answer.status === 409) {
         expect(CONFLICT_ERRORS.has(answer.error), `known conflict error ${answer.error}`).toBe(true)
         expect(match!.found, `409 has a matched row`).toBe(true)
-        expect(match!.callerOwns, `409 goes only to the owner of the matched channel`).toBe(true)
       }
       if (answer.kind !== 'confirm-ok' && ops.length === 1) {
         const rowSnapshot = (rows: Row[]) =>
@@ -1189,14 +1196,14 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
           if (answers[index]!.kind === 'confirm-ok') continue
           const answer = answers[index]!
           const match = matches.get(index)!
-          if (match.found && match.callerOwns && match.rowConsumedBefore) {
+          if (match.found && match.rowConsumedBefore) {
             expect(answer.kind).toBe('confirm-error')
             expect(answer.result, `second confirm of ${code} answers consumed`).toBe(
               'confirm 409 challenge_consumed'
             )
-          } else if (!match.found || !match.callerOwns) {
+          } else if (!match.found) {
             expect(answer.kind).toBe('confirm-error')
-            expect(answer.result, `confirm of ${code} without owned row answers not found`).toBe(
+            expect(answer.result, `confirm of ${code} was not found among the caller's codes`).toBe(
               'confirm 404 challenge_not_found'
             )
           } else if (match.rowExpiredBefore) {
@@ -1219,7 +1226,6 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
         const match = matches.get(index)!
         return (
           match.found &&
-          match.callerOwns &&
           !match.rowConsumedBefore &&
           !match.rowExpiredBefore &&
           match.receiverMatches
@@ -1394,10 +1400,15 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
       for (const name of [
         'issueDrawHitHeld',
         'expiredRetired',
-        'notOwnedHolder',
+        'otherHostRowNotSelected',
         'confirmBetweenRetireAndInsert',
       ] as const) {
         if (counters[name] > 0) countCoverage(name, counters[name])
+      }
+      const channelReadsByOp = new Map<number, number>()
+      for (const event of sentEvents) {
+        if (event.kind !== 'channel-read') continue
+        channelReadsByOp.set(event.opIndex, (channelReadsByOp.get(event.opIndex) ?? 0) + 1)
       }
       await checkSafety({
         ops: this.ops,
@@ -1407,6 +1418,7 @@ describeRealPostgres('Telegram link code issuance model (real PostgreSQL)', () =
         beforeAccounts,
         afterAccounts,
         matches,
+        channelReadsByOp,
       })
     }
 
