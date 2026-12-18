@@ -206,6 +206,10 @@ function WorkspaceHarness({
               chatListLoading: false,
               latestChatSessions: [],
               latestChatSessionsLoading: false,
+              sessionUnion: [],
+              sessionsTableFeed: null,
+              heldAgentRefs: [],
+              mountSessionsTableFeed: () => () => undefined,
               sessionStateByChatId: {},
               sessionStateByChatKey: {},
             }}

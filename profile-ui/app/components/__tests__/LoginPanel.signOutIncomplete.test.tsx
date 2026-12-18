@@ -40,7 +40,10 @@ beforeEach(() => {
   mocks.authState.retrySignOut.mockReset()
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 describe('LoginPanel incomplete sign-out banner', () => {
   it('explains the incomplete sign-out and retries it', () => {
@@ -71,10 +74,14 @@ describe('LoginPanel incomplete sign-out banner', () => {
     expect(mocks.authState.retrySignOut).not.toHaveBeenCalled()
   })
 
-  it('renders the ordinary login form when the sign-out completed', () => {
+  it('renders the ordinary login form when the sign-out completed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 404 }))
+    )
     render(<LoginPanel />)
 
-    expect(screen.getByRole('button', { name: 'Sign in' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument()
     expect(screen.queryByRole('alert')).toBeNull()
   })
 })

@@ -11,9 +11,11 @@
  *
  * The fix buffers a completion that finds no targets and re-evaluates it when the
  * FSM snapshot next changes (bounded TTL). This test drives the REAL coordinator:
- * the suspended session is seeded through the real `listSessions` → chat-list
- * loader → `seedSessionSnapshots` producer path (T1 — not a hand-built snapshot),
- * and the observable is the real approval RPC the central decider fires (T4).
+ * the session catalog lists the suspended session (it carries only a
+ * `pendingApproval` flag, no descriptor), the boot auto-selects it, and the
+ * opening reconcile seeds the approval descriptor through the real
+ * `loadSessionMessages` producer path (T1 — not a hand-built snapshot). The
+ * observable is the real approval RPC the central decider fires (T4).
  *
  * Against the parent commit (no buffer) the completion is dropped, so seeding the
  * session later produces NO resume and `approveToolCall` is never called — the
@@ -21,11 +23,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
-import type { SessionsListResult } from '../../../../../src/types'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import type { SessionMessagesResult } from '../../../../../src/types'
 import {
   extendMockClerumForAppController,
   renderAppController,
 } from './__fixtures__/appControllerHarness'
+import { serverSessionMessages } from './__fixtures__/catalogFixtures'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -60,24 +64,29 @@ async function settle() {
   })
 }
 
-/** A single session suspended on `monday` awaiting the OAuth connect grant. */
-const SUSPENDED_ON_MONDAY: SessionsListResult = {
-  items: [
-    {
-      agent: 'agent-x',
-      chatId: 'chat-connect',
-      turnCount: 1,
-      lastActivityAt: '2026-05-03T00:00:00Z',
+/** The catalog row of a single session suspended awaiting the OAuth connect grant. */
+function listSuspendedSession() {
+  clerum.catalogServer.setRows([
+    dbRow('agent-x', 'chat-connect', Date.parse('2026-05-03T00:00:00Z'), {
       state: 'awaiting_approval',
       activeTaskId: 'task-connect',
-      pendingApproval: {
-        requestId: 'req-connect',
-        displayName: 'monday tool',
-        reason: 'connect_required',
-        mcpServerName: 'monday',
-      },
+      pendingApproval: true,
+    }),
+  ])
+}
+
+/** The host's transcript of that session, with the approval it waits on. */
+function suspendedOnMonday(): Promise<SessionMessagesResult> {
+  return serverSessionMessages('agent-x', 'chat-connect', {
+    state: 'awaiting_approval',
+    activeTaskId: 'task-connect',
+    pendingApproval: {
+      requestId: 'req-connect',
+      displayName: 'monday tool',
+      reason: 'connect_required',
+      mcpServerName: 'monday',
     },
-  ],
+  })
 }
 
 const CONNECT_KEY = 'agent-x::chat-connect'
@@ -93,14 +102,16 @@ describe('mcp-oauth reactive consent — cold start (R3-M1)', () => {
   })
 
   it('resumes a suspended conversation when the completion arrives before the snapshot is seeded', async () => {
-    // Cold start: the session catalog load is STILL IN FLIGHT — `listSessions`
-    // is a pending promise the test releases by hand — so the FSM snapshot is
-    // empty when the completion arrives, exactly as on a real cold boot.
-    let releaseSessions!: (result: SessionsListResult) => void
-    const sessionsInFlight = new Promise<SessionsListResult>(resolve => {
+    // Cold start: the opening reconcile of the suspended session is STILL IN
+    // FLIGHT — `loadSessionMessages` is a pending promise the test releases by
+    // hand — so no approval descriptor is known when the completion arrives,
+    // exactly as on a real cold boot.
+    listSuspendedSession()
+    let releaseSessions!: (result: SessionMessagesResult) => void
+    const sessionsInFlight = new Promise<SessionMessagesResult>(resolve => {
       releaseSessions = resolve
     })
-    clerum.rpc.listSessions.mockReturnValue(sessionsInFlight)
+    clerum.rpc.loadSessionMessages.mockReturnValue(sessionsInFlight)
     const handle = extendMockClerumForAppController(clerum, { agentNames: ['agent-x'] })
     // `approveToolCall` is added to the rpc bridge by `extendMockClerumForAppController`,
     // so it isn't on the base `RpcMock` type — reach it through a cast.
@@ -116,9 +127,14 @@ describe('mcp-oauth reactive consent — cold start (R3-M1)', () => {
     // The reactive handler must be wired, and the session load must have started
     // (and be blocked), before the completion arrives.
     await waitFor(() => expect(handle.onMcpOauthCompleted).toHaveBeenCalled(), SLOW)
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled(), SLOW)
-    // Cold start: the snapshot really is empty when the completion arrives.
-    expect(app.result.current.sessionStateByChatKey[CONNECT_KEY]).toBeUndefined()
+    // The user opens the suspended chat; its reconcile stays in flight.
+    act(() => {
+      app.result.current.handleSelectChatAgent('agent-x', { chatId: 'chat-connect' })
+    })
+    await waitFor(() => expect(clerum.rpc.loadSessionMessages).toHaveBeenCalled(), SLOW)
+    // Cold start: no descriptor is known when the completion arrives (the
+    // catalog only flags the pending approval).
+    expect(app.result.current.sessionStateByChatKey[CONNECT_KEY]?.pendingApproval).toBeUndefined()
 
     // The OAuth deep link returns while the FSM snapshot is still empty.
     act(() => {
@@ -129,10 +145,10 @@ describe('mcp-oauth reactive consent — cold start (R3-M1)', () => {
     // Pre-fix: dropped. Post-fix: buffered, not yet resumed (no session exists).
     expect(approveToolCall).not.toHaveBeenCalled()
 
-    // The in-flight session load now settles with the suspended session — seeded
-    // into the store through the real `seedSessionSnapshots` producer path.
+    // The in-flight transcript load now settles with the suspended session —
+    // seeded into the store through the real reconcile producer path.
     await act(async () => {
-      releaseSessions(SUSPENDED_ON_MONDAY)
+      releaseSessions(await suspendedOnMonday())
       await sessionsInFlight
     })
 
@@ -156,7 +172,8 @@ describe('mcp-oauth reactive consent — cold start (R3-M1)', () => {
 
   it('does not enter the buffer on the normal path and never double-resumes', async () => {
     // Session is already seeded before the completion arrives (warm path).
-    clerum.rpc.listSessions.mockResolvedValue(SUSPENDED_ON_MONDAY)
+    listSuspendedSession()
+    clerum.rpc.loadSessionMessages.mockImplementation(suspendedOnMonday)
     const handle = extendMockClerumForAppController(clerum, { agentNames: ['agent-x'] })
     // `approveToolCall` is added to the rpc bridge by `extendMockClerumForAppController`,
     // so it isn't on the base `RpcMock` type — reach it through a cast.
@@ -170,8 +187,11 @@ describe('mcp-oauth reactive consent — cold start (R3-M1)', () => {
     await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true), SLOW)
     await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false), SLOW)
     await waitFor(() => expect(handle.onMcpOauthCompleted).toHaveBeenCalled(), SLOW)
+    act(() => {
+      app.result.current.handleSelectChatAgent('agent-x', { chatId: 'chat-connect' })
+    })
 
-    // Boot auto-selected agent-x and seeded the suspended session already.
+    // Opening the session seeded its approval descriptor.
     await waitFor(
       () =>
         expect(

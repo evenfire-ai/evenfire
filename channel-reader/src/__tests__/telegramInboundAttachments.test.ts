@@ -7,6 +7,11 @@ import {
 } from '../channels/telegram'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAttachmentIngestMetadataV1, ProviderAttachmentDescriptorV1 } from '../types'
 
 const grammy = vi.hoisted(() => ({
@@ -90,6 +95,22 @@ const PROVIDER_TARGET = {
   hostRef: 'agent-a',
   communicationChannelNamespace: 'channels',
   communicationChannelName: 'agent-a-telegram',
+}
+
+/** The CommunicationChannel PROVIDER_TARGET names. */
+const TELEGRAM_CC = adapterTestChannel('telegram', PROVIDER_TARGET.communicationChannelName, {
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  hostRef: PROVIDER_TARGET.hostRef,
+})
+const TELEGRAM_CC_ADAPTER_KEY = channelAdapterKey('telegram', TELEGRAM_CC)
+
+/**
+ * Binds TELEGRAM_CC to the injected adapter the way production does. The
+ * adapter's `connect` is stubbed so the bind starts no Telegram polling.
+ */
+async function bindTelegramCc(reader: ChannelReader, adapter: { connect(): Promise<void> }) {
+  vi.spyOn(adapter, 'connect').mockResolvedValue(undefined)
+  await reader.initializeAdapters(channelCredentials([TELEGRAM_CC]))
 }
 
 function getMessageHandler(bot: { on: ReturnType<typeof vi.fn> }) {
@@ -364,8 +385,10 @@ describe('Telegram inbound attachments (X6)', () => {
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
 
     await reader.handleMessages(fetched)
 
@@ -463,8 +486,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'ok' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -475,8 +498,10 @@ describe('Telegram inbound attachments (X6)', () => {
         acknowledgeCronResult: vi.fn(async () => undefined),
       },
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
     vi.spyOn(adapter, 'downloadAttachment').mockResolvedValue({
       ok: true,
       bytes: Buffer.from('%PDF-1.4'),
@@ -582,8 +607,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'analyzed' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -594,8 +619,10 @@ describe('Telegram inbound attachments (X6)', () => {
         acknowledgeCronResult: vi.fn(async () => undefined),
       },
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
 
     await reader.handleMessages(fetched)
     expect(dispatched).toEqual([{ content: 'analyze', ids: ['att-mg-1', 'att-mg-2', 'att-mg-3'] }])
@@ -748,8 +775,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'ok' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -890,8 +917,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'ok' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -902,8 +929,10 @@ describe('Telegram inbound attachments (X6)', () => {
         acknowledgeCronResult: vi.fn(async () => undefined),
       },
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
 
     await reader.handleMessages(fetched)
 
@@ -1281,7 +1310,7 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
       caption: '@test_bot look at these',
       captionEntities: [{ type: 'mention', offset: 0, length: 9 }],
       expectDelivered: false,
-      dropLog: '[Telegram] Ignoring message from unauthorized user 999999',
+      dropLog: '{"level":"info","msg":"telegram_sender_refused"',
     },
   ] as const
 
@@ -1293,6 +1322,7 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
         vi.useFakeTimers()
         const logSpy = vi.spyOn(console, 'log')
         const warnSpy = vi.spyOn(console, 'warn')
+        const errorSpy = vi.spyOn(console, 'error')
         const adapter = new TelegramAdapter(null)
         await adapter.connect({ telegramBotToken: TEST_TOKEN })
         const handler = getMessageHandler(grammy.instances[0]!)
@@ -1334,9 +1364,18 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
         } else {
           expect(fetched).toEqual([])
           // Liveness witness: the flush ran and the gate rejected the album.
-          expect(
-            logSpy.mock.calls.some(args => String(args[0]).startsWith(gateCase.dropLog!))
-          ).toBe(true)
+          const dropLines = logSpy.mock.calls
+            .map(args => String(args[0]))
+            .filter(line => line.startsWith(gateCase.dropLog!))
+          expect(dropLines.length).toBeGreaterThan(0)
+          if (gateCase.senderId === 999999) {
+            // The refusal line carries ids only: never the sender's @username.
+            expect(JSON.parse(dropLines[0]!).senderId).toBe('999999')
+            const captured = [...logSpy.mock.calls, ...warnSpy.mock.calls, ...errorSpy.mock.calls]
+              .flat()
+              .map(arg => String(arg))
+            expect(captured.some(line => line.includes('user999999'))).toBe(false)
+          }
         }
         // The identity was still set when the gate ran.
         expect(

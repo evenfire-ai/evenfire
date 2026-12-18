@@ -315,11 +315,13 @@ export async function hasUsableClientNotificationRecipients(
 
   // Opaque targetRef delivery is backed by verified, non-disabled medium
   // identities; arbitrary strings are intentionally not treated as usable.
+  // A projected row (written by resolve) is not a verified target.
   const mediumAccounts = await db.query(
     `SELECT 1
        FROM workflow_approval_medium_accounts
       WHERE provider_user_id = ANY($1::text[])
         AND disabled_at IS NULL
+        AND NOT projected
       LIMIT 1`,
     [targetRefs]
   )

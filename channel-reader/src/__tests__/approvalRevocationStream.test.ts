@@ -90,8 +90,8 @@ function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient'
       status: 'completed' as const,
       response: 'ok',
     })),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -707,11 +707,14 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
       { editMessage }
     )
     await expect(stream.onSuspended(suspendedEvent('d22-t2g'))).resolves.toBeUndefined()
-    expect(editMessage).toHaveBeenCalledTimes(1)
-    expect(editMessage.mock.calls[0]?.[2]).toBe(TASK_NO_LONGER_AVAILABLE_TEXT)
+    expect(editMessage.mock.calls.map(call => call[2])).toEqual([
+      TASK_NO_LONGER_AVAILABLE_TEXT,
+      'The answer is in the following message.',
+    ])
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('"msg":"status_edit_failed"'))
-    // A terminal text whose edit fails is posted as a new message
-    // (writeTerminalText in src/main.ts): the status message, then T-GONE.
+    // A terminal text whose edit fails is posted as a new message and the status
+    // message points to it (writeTerminalText in src/main.ts): the status
+    // message, then T-GONE.
     expect(adapter.sendMessage).toHaveBeenCalledTimes(2)
     expect(vi.mocked(adapter.sendMessage).mock.calls[1]?.[1]).toBe(TASK_NO_LONGER_AVAILABLE_TEXT)
     expect(stream.close).toHaveBeenCalledTimes(1)

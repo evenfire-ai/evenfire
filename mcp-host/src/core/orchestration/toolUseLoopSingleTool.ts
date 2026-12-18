@@ -27,6 +27,7 @@ export async function executeSingleTool(
     | 'toolProgressInterval'
     | 'spilloverStorage'
     | 'spilloverScope'
+    | 'spilloverKeyPrefix'
     | 'taskId'
     | 'visualInput'
     | 'abortSignal'
@@ -156,7 +157,7 @@ export async function executeSingleTool(
       tool,
       call.arguments,
       executionContext,
-      toolTimeout,
+      tool.executionTimeoutMs?.() ?? toolTimeout,
       config.abortSignal
     )
     logger.debug(
@@ -225,7 +226,7 @@ export async function executeSingleTool(
       try {
         const summary = await config.spilloverStorage.maybePersist({
           taskId: config.taskId,
-          toolCallId: call.id,
+          toolCallId: `${config.spilloverKeyPrefix ?? ''}${call.id}`,
           toolName: call.name,
           content: wrappedContent,
           isError: false,

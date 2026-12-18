@@ -25,6 +25,14 @@ import { Attachment, ChatMessage, Conversation, PendingApproval, ToolDefinition 
 export interface LoopConfig {
   /** Preserve source identities only for chains whose request contract needs them. */
   imageSourceIdentity?: boolean
+  /** Provider type of the session, for diagnostics only. */
+  providerName?: string
+  /**
+   * Provider that served the latest model call when failover may have moved
+   * the session off its primary; undefined falls back to `providerName`.
+   * For diagnostics only.
+   */
+  servedProviderName?: () => string | undefined
   // Core dependencies
   reasoning: ReasoningPort
   toolRegistry: ToolRegistry
@@ -89,6 +97,13 @@ export interface LoopConfig {
   /** Retain trusted artifacts at tool completion and loop exit; consumers deduplicate. */
   onAttachments?: (attachments: Attachment[]) => void
   toolTimeout: number // ms per tool execution
+  /**
+   * Turns off the workflow-trigger recovery prompts (text-only trigger, after
+   * `workflow_list`, and error recovery). Default true; only `false` disables.
+   */
+  workflowTriggerRecovery?: boolean
+  /** Prepended to the call id in spillover keys only. */
+  spilloverKeyPrefix?: string
   toolProgressInterval: number // ms between tool_progress snapshots; 0 disables streaming
 
   /** Optional abort signal. When aborted, the loop exits at the next checkpoint. */

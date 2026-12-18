@@ -75,6 +75,12 @@ spec:
               name: control-api-secrets
               key: TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY
               optional: true
+        - name: SESSION_CATALOG_TITLE_ENCRYPTION_KEY
+          valueFrom:
+            secretKeyRef:
+              name: control-api-secrets
+              key: SESSION_CATALOG_TITLE_ENCRYPTION_KEY
+              optional: true
         - name: CONTROL_API_ALLOWED_ISSUANCE_NAMESPACES
           value: "mcp-host,sandbox-recipes"
         - name: CONTROL_API_REMOTE_MCP_EGRESS_PROXY_IMAGE
