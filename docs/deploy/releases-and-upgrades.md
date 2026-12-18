@@ -1115,10 +1115,9 @@ Roll the images in this order:
    that table, not reads, until the migration commits. While the old control-api
    image serves the migrated schema, from the end of the migration Job until
    the rollout and after a rollback, it can still start and finish Telegram
-   verifications with the codes it issues. A code issued by the old image is
-   not accepted by the new one, and a code issued by the new image is not
-   accepted by the old one; a user whose code is refused starts again in
-   Profile. After the upgrade, a Telegram code is confirmed only through a Host
+   verifications with the codes it issues. A user whose code the other image
+   refuses starts again in Profile. After the upgrade, a Telegram code is
+   confirmed only through a Host
    that owns the channel of the verification the code names: control-api decides
    ownership from one read of that channel, made after it finds that
    verification. A confirmed code then records the Telegram target on the same
