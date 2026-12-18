@@ -707,6 +707,28 @@ describe('Slack context read in handleMessages (X4)', () => {
     ])
   })
 
+  it('T-UI1-6: a users.info answer without a user object is replied to as slack_unavailable and not forwarded', async () => {
+    const UNLINKED_ID = 'U0SHAPELESS'
+    const { reader, rpc, readClient, sendReply, processed } = await slackReader()
+    readClient.conversations.history.mockResolvedValueOnce({
+      ok: true,
+      messages: [
+        { ts: ts(5000), user: MEMBER_IDS[0] },
+        { ts: ts(1), user: UNLINKED_ID, text: 'shapeless says' },
+      ],
+    })
+    readClient.users.info.mockResolvedValue({ ok: true })
+
+    await reader.handleSlackHandoff(slackHandoff({ providerEventId: 'lookup-shapeless' }))
+
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    // Witnesses: the lookup ran and its failure was replied to.
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_ID })
+    expect(sendReply).toHaveBeenCalledTimes(1)
+    expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('slack_unavailable'))
+    expect(processed().has(providerEventKey('lookup-shapeless'))).toBe(true)
+  })
+
   it('read failure after ingest', async () => {
     const vectors = structuredClone(
       createRequire(__filename)(

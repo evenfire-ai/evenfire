@@ -1376,6 +1376,109 @@ describe('slackContextRead users.info cap per read (C-UI1)', () => {
   })
 })
 
+describe('slackContextRead sender kinds through the real adapter (C-UI1 battery)', () => {
+  it('T-UI1-5: one window with every sender kind keeps or counts each message by its kind', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveUsers(readClient.users.info, {
+      [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+      [GUEST_ID]: usersInfoBody(GUEST_ID, { is_restricted: true }),
+      [ULTRA_GUEST_ID]: usersInfoBody(ULTRA_GUEST_ID, { is_ultra_restricted: true }),
+      [OTHER_TEAM_ID]: usersInfoBody(OTHER_TEAM_ID, { team_id: 'T0OTHERTEAM' }),
+      [DELETED_ID]: usersInfoBody(DELETED_ID, { deleted: true }),
+      [UNLISTED_BOT_ID]: usersInfoBody(UNLISTED_BOT_ID, { is_bot: true }),
+      [NON_MEMBER_ID]: 'user_not_found',
+    })
+    const userAccounts = vi.spyOn(adapter, 'readUserAccounts')
+    const oldestFirst = [
+      msg(1, MEMBER_IDS[0], 'linked says'),
+      msg(2, UNLINKED_FULL_ID, 'full member says'),
+      msg(3, GUEST_ID, 'guest says'),
+      msg(4, ULTRA_GUEST_ID, 'single-channel guest says'),
+      msg(5, OTHER_TEAM_ID, 'slack connect says'),
+      msg(6, DELETED_ID, 'deleted says'),
+      msg(7, UNLISTED_BOT_ID, 'unlisted bot says'),
+      { ...msg(8, ALLOWLISTED_BOT_ID, 'allowlisted bot post'), bot_id: 'B0EXTBOT001' },
+      msg(9, ALLOWLISTED_BOT_ID, 'allowlisted id without bot_id'),
+      msg(10, NON_MEMBER_ID, 'not found says'),
+    ]
+    const mention = msg(20, MEMBER_IDS[1], 'the mention')
+    const { contextSenders } = classifier()
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts }),
+      {
+        readHistory: async () => [mention, ...oldestFirst].reverse(),
+        contextSenders,
+        userAccounts: adapter.readUserAccounts.bind(adapter),
+      }
+    )
+
+    // Witness: the kept rows exist, one per included kind.
+    expect(body.messages.map(({ author, authorId, text }) => [author, authorId, text])).toEqual([
+      ['member', MEMBER_IDS[0], 'linked says'],
+      ['workspace_member', UNLINKED_FULL_ID, 'full member says'],
+      ['external_bot', ALLOWLISTED_BOT_ID, 'allowlisted bot post'],
+    ])
+    // Guest, single-channel guest, Slack Connect, deleted, unlisted bot,
+    // allowlisted id without bot_id, user_not_found.
+    expect(body.omittedOutside).toBe(7)
+    const serialized = JSON.stringify(body)
+    for (const text of [
+      'guest says',
+      'single-channel guest says',
+      'slack connect says',
+      'deleted says',
+      'unlisted bot says',
+      'allowlisted id without bot_id',
+      'not found says',
+    ]) {
+      expect(serialized).not.toContain(text)
+    }
+    // Witness for "classified senders are not looked up": one lookup, with
+    // exactly the unclassified ids, newest first.
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect(userAccounts.mock.calls[0]![0]).toEqual([
+      NON_MEMBER_ID,
+      UNLISTED_BOT_ID,
+      DELETED_ID,
+      OTHER_TEAM_ID,
+      ULTRA_GUEST_ID,
+      GUEST_ID,
+      UNLINKED_FULL_ID,
+    ])
+    expect(readClient.users.info).toHaveBeenCalledTimes(7)
+  })
+
+  it('T-UI1-6: a users.info answer with ok true and no user object fails the read as slack_unavailable', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveUsers(readClient.users.info, {
+      [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+      [GUEST_ID]: { ok: true },
+    })
+    const result = await readSlackContext(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          msg(1, UNLINKED_FULL_ID, 'full member says'),
+          msg(2, GUEST_ID, 'shapeless says'),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'slack_unavailable',
+      detail: 'users_info_shape_invalid',
+    })
+    expect(result).not.toHaveProperty('channelContext')
+    // Witness: the lookup reached the shapeless answer.
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: GUEST_ID })
+  })
+})
+
 describe('slackContextRead allowlisted bots need a bot post (X-L1 a)', () => {
   it('T-L1a-1: an allowlisted id is external_bot on a post with bot_id and counted on one without', () => {
     const window = {
