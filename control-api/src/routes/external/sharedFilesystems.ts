@@ -1,18 +1,30 @@
-import { Router } from 'express'
+import { type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import type { K8sGateway } from '../../k8s.js'
 import { createExternalClientRateLimiters } from '../../middleware/externalClientIdentity.js'
 import {
   type ExternalAuthedRequest,
+  markAuthorityUnavailable,
   requireValidExternalSessionToken,
 } from '../../middleware/externalSessionAuth.js'
+import { getLiveTeamMembership } from '../../services/access/liveTeamAuthorization.js'
+import { relationshipInstanceId } from '../../services/access/operationalAccessProjection.js'
+import {
+  type ExternalSessionBackendUnavailableError,
+  externalSessionDatabaseFailure,
+  isExternalSessionBackendUnavailableError,
+} from '../../services/auth/sessionDatabaseFailure.js'
 import {
   listActiveContextIds,
   partitionAccessValues,
 } from '../../services/directory/accessReconciliation.js'
 import { getTeamContexts, getUserContexts } from '../../services/directory/index.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
+import {
+  WorkflowAuthorityError,
+  requireWorkflowActionAuthority,
+} from '../../services/workflows/workflowAuthorityBindingService.js'
 import { WFC_BROWSING_READ_SCOPE, signWfcBrowsingToken } from '../../utils/auth/wfcBrowsingToken.js'
 import { wfcServiceUrl } from '../../utils/wfcServiceUrl.js'
 
@@ -58,6 +70,14 @@ class ContextAccessReconciliationError extends Error {
   }
 }
 
+class ContextAuthorizationUnavailableError extends Error {
+  constructor(cause: ExternalSessionBackendUnavailableError) {
+    super('Context authorization is unavailable')
+    this.name = 'ContextAuthorizationUnavailableError'
+    this.cause = cause
+  }
+}
+
 async function loadAccessibleContextIds(
   gateway: K8sGateway,
   userId: string,
@@ -68,7 +88,7 @@ async function loadAccessibleContextIds(
   try {
     activeContextIds = await listActiveContextIds(gateway)
   } catch (err) {
-    console.warn('[external/shared-filesystems] context reconciliation failed:', err)
+    // Logged once, where the 503 is answered (resolveAccessibleContextIdsForRequest).
     throw new ContextAccessReconciliationError(err)
   }
   const userCtx = await getUserContexts(userId)
@@ -77,10 +97,24 @@ async function loadAccessibleContextIds(
     accessible.add(id)
   }
   if (teamId && teamId.trim()) {
-    const teamCtx = await getTeamContexts(teamId.trim())
-    const teamContextIds = partitionAccessValues(teamCtx.contextIds, activeContextIds).active
-    for (const id of teamContextIds) {
-      accessible.add(id)
+    const compatibilityTeamId = teamId.trim()
+    let membership
+    try {
+      membership = await getLiveTeamMembership(userId, compatibilityTeamId, {
+        onDatabaseFailure: externalSessionDatabaseFailure,
+      })
+    } catch (err) {
+      // Only the database-outage provenance is an outage. Anything else (a
+      // programmer or policy failure) keeps the global handler's sanitized 500.
+      if (!isExternalSessionBackendUnavailableError(err)) throw err
+      throw new ContextAuthorizationUnavailableError(err)
+    }
+    if (membership) {
+      const teamCtx = await getTeamContexts(compatibilityTeamId)
+      const teamContextIds = partitionAccessValues(teamCtx.contextIds, activeContextIds).active
+      for (const id of teamContextIds) {
+        accessible.add(id)
+      }
     }
   }
   return accessible
@@ -107,16 +141,24 @@ function loadAccessibleContextIdsForRequest(
 async function resolveAccessibleContextIdsForRequest(
   gateway: K8sGateway,
   req: ExternalAuthedRequest,
-  res: {
-    locals: Record<string, unknown>
-    status: (code: number) => { json: (body: unknown) => void }
-  }
+  res: Response
 ): Promise<Set<string> | null> {
   try {
     return await loadAccessibleContextIdsForRequest(gateway, req, res)
   } catch (err) {
-    if (!(err instanceof ContextAccessReconciliationError)) throw err
-    res.status(503).json({ error: 'context_reconciliation_unavailable' })
+    if (err instanceof ContextAccessReconciliationError) {
+      markAuthorityUnavailable(
+        req,
+        res,
+        err,
+        'external_shared_filesystems_context_reconciliation_failed'
+      )
+      res.status(503).json({ error: 'context_reconciliation_unavailable' })
+      return null
+    }
+    if (!(err instanceof ContextAuthorizationUnavailableError)) throw err
+    markAuthorityUnavailable(req, res, err, 'external_shared_filesystems_authority_unavailable')
+    res.status(503).json({ error: 'authority_unavailable' })
     return null
   }
 }
@@ -322,8 +364,8 @@ export function createExternalSharedFilesystemsRouter(gateway: K8sGateway): Rout
         }
         throw e
       }
-      const referencesSfs = (ctx.spec?.sharedFileSystems ?? []).some(r => r.name === sfsName)
-      if (!referencesSfs) {
+      const sfsReference = (ctx.spec?.sharedFileSystems ?? []).find(r => r.name === sfsName)
+      if (!sfsReference?.mountPath) {
         res.status(404).json({ error: 'SharedFileSystem not attached to context' })
         return
       }
@@ -360,11 +402,56 @@ export function createExternalSharedFilesystemsRouter(gateway: K8sGateway): Rout
       const subPath = rawSubPath === '/' ? '' : rawSubPath
       const target = `${upstream}${subPath}`
 
+      let actionAuthority
+      if (req.externalSessionAuthentication?.authorityContext.contract === 'v2') {
+        const canonicalRelativePath =
+          new URL(rawSubPath, 'http://wfc.local').searchParams.get('path') || '.'
+        try {
+          actionAuthority = await requireWorkflowActionAuthority({
+            req,
+            caller: {
+              kind: 'user-session',
+              claims,
+              session: req.externalSessionAuthentication?.authorityContext,
+            },
+            operationId: 'shared_filesystem.read',
+            resourceType: 'shared_filesystem',
+            resourceLogicalId: `${sfsNs}/${sfsName}`,
+            target: {
+              sharedFileSystemNamespace: sfsNs,
+              sharedFileSystemName: sfsName,
+              relationshipInstanceId: relationshipInstanceId([
+                'context',
+                `${ctxNs}/${contextId}`,
+                'sfs',
+                `${sfsNs}/${sfsName}`,
+                sfsReference.mountPath,
+              ]),
+              canonicalRelativePath,
+            },
+            gateway,
+          })
+        } catch (error) {
+          if (!(error instanceof WorkflowAuthorityError)) throw error
+          res.status(error.status).json({ error: error.code })
+          return
+        }
+      }
+
       const { token: browsingToken } = signWfcBrowsingToken({
-        subject: claims.email || claims.userId,
+        subject: actionAuthority ? claims.userId : claims.email || claims.userId,
         sharedFileSystem: sfsName,
         sharedFileSystemNamespace: sfsNs,
         scopes: [WFC_BROWSING_READ_SCOPE],
+        ...(actionAuthority
+          ? {
+              actionAuthority: {
+                binding: actionAuthority.binding,
+                sourceIssuedAt: actionAuthority.sourceIssuedAt,
+                sourceExpiresAt: actionAuthority.sourceExpiresAt,
+              },
+            }
+          : {}),
       })
       const headers: Record<string, string> = {
         authorization: `Bearer ${browsingToken}`,

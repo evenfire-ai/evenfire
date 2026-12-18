@@ -1,6 +1,6 @@
 # BUILD CONTEXT = repo root. The proxy consumes
 # @clerum/llm-provider-attempt-contract via file:.
-FROM node:24.16.0-alpine@sha256:21f403ab171f2dc89bad4dd69d7721bfd15f084ccb46cdd225f31f2bc59b5c9a AS builder
+FROM node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
 
 WORKDIR /app
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
@@ -11,7 +11,7 @@ COPY codex-llm-proxy/tsconfig.json codex-llm-proxy/tsconfig.build.json ./
 COPY codex-llm-proxy/src ./src
 RUN npm run build
 
-FROM node:24.16.0-alpine@sha256:21f403ab171f2dc89bad4dd69d7721bfd15f084ccb46cdd225f31f2bc59b5c9a
+FROM node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
 
 WORKDIR /app
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract

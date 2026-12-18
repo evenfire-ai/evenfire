@@ -87,8 +87,8 @@ spec:
           periodSeconds: 8
         resources:
           limits:
-            cpu: 200m
-            memory: 192Mi
+            cpu: "1"
+            memory: 512Mi
           requests:
             cpu: 25m
             memory: 64Mi

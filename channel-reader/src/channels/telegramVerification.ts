@@ -1,3 +1,5 @@
+import { logCaughtError } from '../safeLog'
+
 export type TelegramEntity = {
   type: string
   offset: number
@@ -52,10 +54,6 @@ export function isTelegramVerifyCommand(text: string): boolean {
 export function parseTelegramVerifyCommand(text: string): string | null {
   const match = text.trim().match(VERIFY_COMMAND_RE)
   return match?.[1] ?? null
-}
-
-export function redactTelegramVerificationText(text: string): string {
-  return isTelegramVerifyCommand(text) ? '/verify [redacted]' : text
 }
 
 export async function handleTelegramVerificationCommand(params: {
@@ -142,10 +140,7 @@ export async function handleTelegramVerificationCommand(params: {
     )
     return result.ok
   } catch (err) {
-    console.warn(
-      '[Telegram] Verification challenge confirmation failed:',
-      err instanceof Error ? err.message : err
-    )
+    logCaughtError('warn', 'telegram_verification_challenge_failed', err)
     await params.sendReply('Verification failed. Check that the code is active and try again.')
     return false
   }

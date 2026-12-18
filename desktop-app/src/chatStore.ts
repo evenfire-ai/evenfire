@@ -1,16 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { MAX_CHAT_ID } from '@clerum/session-catalog-contract'
 import { mergeAuthoritativeServerMessages, messageServerTurnNumber } from './chatMessageMerge.js'
 import { assertSafeFilesystemSegment } from './pathSafety.js'
+import { codePointLength } from './sessionCatalogLimits.js'
 import type {
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteResult,
   ChatDeleteTombstone,
   ChatFile,
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
+  ChatTombstoneAck,
+  ChatTombstoneKey,
+  ChatTombstoneListing,
   ReplaceChatMessagesOptions,
 } from './types.js'
 
@@ -105,7 +112,10 @@ function sameChatAuthorityScope(left: ChatAuthorityScope, right: ChatAuthoritySc
  * of it: it is rebound from `me.teamId` on every team switch, and a deletion the
  * user confirmed for a Host's chat must keep holding after that switch.
  */
-function sameChatDeletionIdentity(left: ChatAuthorityScope, right: ChatAuthorityScope): boolean {
+export function sameChatDeletionIdentity(
+  left: ChatAuthorityScope,
+  right: ChatAuthorityScope
+): boolean {
   return left.environmentKey === right.environmentKey && left.userId === right.userId
 }
 
@@ -163,6 +173,13 @@ function visibleMessageCount(messages: ChatMessage[]): number {
   return messages.reduce(
     (total, message) => total + (message.role === 'user' || message.role === 'assistant' ? 1 : 0),
     0
+  )
+}
+
+/** The same sign of a server answer that `removeMessages` refuses to drop a turn for. */
+function hasServerAcknowledgedTurn(messages: ChatMessage[]): boolean {
+  return messages.some(
+    message => Boolean(message.task_id) || messageServerTurnNumber(message) !== undefined
   )
 }
 
@@ -235,6 +252,16 @@ function parseChatIndex(raw: string): ParsedChatIndex {
     ) {
       throw new Error('Invalid chat index entry')
     }
+    // Readers trust `origin === 'local'` to mean "started on this device"; any
+    // other value (another app version may write one) is removed here. It is
+    // not refused: a throw in this loop would quarantine the whole index.
+    if (metadata.origin !== undefined && metadata.origin !== 'local') delete metadata.origin
+    if (metadata.updatedAtFromServer !== undefined && metadata.updatedAtFromServer !== true) {
+      delete metadata.updatedAtFromServer
+    }
+    if (metadata.serverAcknowledged !== undefined && metadata.serverAcknowledged !== true) {
+      delete metadata.serverAcknowledged
+    }
   }
   // One malformed tombstone must not condemn the whole catalog (and with it every
   // other tombstone): drop only the malformed entries and report the count.
@@ -263,6 +290,13 @@ function parseChatIndex(raw: string): ParsedChatIndex {
  */
 const TOMBSTONE_SIDECAR_VERSION = 1
 
+/** `index.json` as read, before any recovery: what `getIndex` decides from. */
+type IndexState =
+  | { kind: 'missing' }
+  | { kind: 'ok'; index: ChatIndex }
+  | { kind: 'lossy'; index: ChatIndex; droppedTombstoneEntries: number }
+  | { kind: 'corrupt'; error: unknown }
+
 interface TombstoneSidecar {
   version: typeof TOMBSTONE_SIDECAR_VERSION
   deletedChatTombstones: ChatDeleteTombstone[]
@@ -284,12 +318,34 @@ function mergeTombstones(
 ): ChatDeleteTombstone[] {
   const merged = [...(primary ?? [])]
   for (const candidate of recovered) {
-    const present = merged.some(
+    const at = merged.findIndex(
       existing =>
         existing.chatId === candidate.chatId &&
         sameChatAuthorityScope(existing.authorityScope, candidate.authorityScope)
     )
-    if (!present) merged.push(candidate)
+    if (at === -1) {
+      merged.push(candidate)
+      continue
+    }
+    // Merging only runs for a lossy, missing or unreadable index. A catalog ack
+    // that only one copy holds then belongs to the merged view: every later save
+    // persists that view, and dropping the ack there would resend an
+    // acknowledged hide. After a crash between the sidecar and the index writes
+    // the readable index is authoritative and no merge happens: the sidecar's ack
+    // is ignored and the hide is sent again, which the catalog takes idempotently.
+    const existing = merged[at]!
+    if (
+      typeof existing.serverHiddenAt !== 'string' &&
+      typeof candidate.serverHiddenAt === 'string'
+    ) {
+      merged[at] = {
+        ...existing,
+        serverHiddenAt: candidate.serverHiddenAt,
+        ...(candidate.serverHideRejected === undefined
+          ? {}
+          : { serverHideRejected: candidate.serverHideRejected }),
+      }
+    }
   }
   return merged
 }
@@ -462,15 +518,6 @@ export class ChatStore {
   private compatibilityWindows = new Map<string, ChatMessage[]>()
   private compatibilityWindowBytes = new Map<string, number>()
   private compatibilityWindowsTotalBytes = 0
-  /**
-   * Server titles of sessions the catalog reported before they were in the
-   * index, keyed by agent then chat. `createChat` reads (and drops) the entry
-   * when the user opens such a chat, so hydration stores the title the
-   * catalog already showed instead of the 'New Chat' placeholder. Written and
-   * read only inside `serializeIndex` for the agent.
-   */
-  private serverOnlyTitles = new Map<string, Map<string, string>>()
-
   private dropCompatibilityWindow(key: string): void {
     this.compatibilityWindows.delete(key)
     this.compatibilityWindowsTotalBytes -= this.compatibilityWindowBytes.get(key) ?? 0
@@ -1661,52 +1708,290 @@ export class ChatStore {
     return index
   }
 
-  async getIndex(agentRef: string): Promise<ChatIndex> {
+  /**
+   * `index.json` as read and parsed, without side effects. Throws for an
+   * unsupported index version or an I/O error.
+   */
+  private async readIndexState(agentRef: string): Promise<IndexState> {
     let raw: string
     try {
       raw = await fs.readFile(this.indexPath(agentRef), 'utf-8')
     } catch (error) {
-      // A missing catalog (fresh agent, or one quarantined earlier) still owes
-      // the tombstones its sidecar holds.
-      if (isNotFoundError(error)) {
-        return this.withRecoveredTombstones(agentRef, emptyIndex())
-      }
+      if (isNotFoundError(error)) return { kind: 'missing' }
       throw error
     }
     try {
       const { index, droppedTombstoneEntries } = parseChatIndex(raw)
-      if (droppedTombstoneEntries === 0) return index
-      const warnKey = `dropped:${agentRef}`
-      if (!this.warnedTombstoneAgents.has(warnKey)) {
-        this.warnedTombstoneAgents.add(warnKey)
-        console.warn(
-          `[chatStore] Dropped ${droppedTombstoneEntries} malformed tombstone entr${droppedTombstoneEntries === 1 ? 'y' : 'ies'} from the chat index of "${agentRef}"`
-        )
-      }
-      return this.withRecoveredTombstones(agentRef, index)
+      return droppedTombstoneEntries === 0
+        ? { kind: 'ok', index }
+        : { kind: 'lossy', index, droppedTombstoneEntries }
     } catch (error) {
       if (error instanceof UnsupportedChatIndexVersionError) throw error
-      // Preserve unreadable catalog bytes for bounded recovery/diagnostics, but
-      // detach them from the writable path so a torn index cannot brick every
-      // chat mutation. Paged transcripts live under chats/ and remain untouched;
-      // the catalog can be repopulated by the server as normal writes resume.
-      // The tombstone sidecar survives the quarantine, so confirmed local
-      // deletions keep holding on the rebuilt catalog.
-      const source = this.indexPath(agentRef)
-      const target = this.corruptIndexPath(agentRef)
-      await fs.mkdir(dirname(target), { recursive: true, mode: 0o700 })
-      try {
-        await fs.rename(source, target)
-        await this.syncRenamedEntry(source, target)
-        console.warn(`[chatStore] Quarantined unreadable chat index for "${agentRef}"`)
-      } catch (renameError) {
-        if (!isNotFoundError(renameError)) {
-          throw new Error(`Unable to quarantine chat index for ${agentRef}`, {
-            cause: renameError,
-          })
+      return { kind: 'corrupt', error }
+    }
+  }
+
+  /**
+   * The index `getIndex` returns, without its side effects (the dropped-entry
+   * warning and the quarantine of an unreadable catalog). A readable index
+   * without dropped tombstone entries is authoritative and the sidecar is
+   * ignored; a missing, unreadable or lossy one is joined with the sidecar.
+   */
+  private async readIndexView(agentRef: string): Promise<ChatIndex> {
+    const state = await this.readIndexState(agentRef)
+    if (state.kind === 'ok') return state.index
+    return this.withRecoveredTombstones(
+      agentRef,
+      state.kind === 'lossy' ? state.index : emptyIndex()
+    )
+  }
+
+  async getIndex(agentRef: string): Promise<ChatIndex> {
+    const state = await this.readIndexState(agentRef)
+    switch (state.kind) {
+      case 'ok':
+        return state.index
+      // A missing catalog (fresh agent, or one quarantined earlier) still owes
+      // the tombstones its sidecar holds.
+      case 'missing':
+        return this.withRecoveredTombstones(agentRef, emptyIndex())
+      case 'lossy': {
+        const warnKey = `dropped:${agentRef}`
+        if (!this.warnedTombstoneAgents.has(warnKey)) {
+          this.warnedTombstoneAgents.add(warnKey)
+          const dropped = state.droppedTombstoneEntries
+          console.warn(
+            `[chatStore] Dropped ${dropped} malformed tombstone entr${dropped === 1 ? 'y' : 'ies'} from the chat index of "${agentRef}"`
+          )
         }
+        // A sidecar read failure propagates instead of quarantining: this index
+        // is readable and still holds chats, the last active chat and
+        // tombstones the sidecar may lack; moving it aside would lose them.
+        return this.withRecoveredTombstones(agentRef, state.index)
       }
-      return this.withRecoveredTombstones(agentRef, emptyIndex())
+      case 'corrupt':
+        return this.quarantineAndRecover(agentRef)
+    }
+  }
+
+  /**
+   * Preserve unreadable catalog bytes for bounded recovery/diagnostics, but
+   * detach them from the writable path so a torn index cannot brick every chat
+   * mutation. Paged transcripts live under chats/ and remain untouched; the
+   * catalog can be repopulated by the server as normal writes resume. The
+   * tombstone sidecar survives the quarantine, so confirmed local deletions keep
+   * holding on the rebuilt catalog.
+   */
+  private async quarantineAndRecover(agentRef: string): Promise<ChatIndex> {
+    const source = this.indexPath(agentRef)
+    const target = this.corruptIndexPath(agentRef)
+    await fs.mkdir(dirname(target), { recursive: true, mode: 0o700 })
+    try {
+      await fs.rename(source, target)
+      await this.syncRenamedEntry(source, target)
+      console.warn(`[chatStore] Quarantined unreadable chat index for "${agentRef}"`)
+    } catch (renameError) {
+      if (!isNotFoundError(renameError)) {
+        throw new Error(`Unable to quarantine chat index for ${agentRef}`, {
+          cause: renameError,
+        })
+      }
+    }
+    return this.withRecoveredTombstones(agentRef, emptyIndex())
+  }
+
+  /** Agent folders under the user directory; a name that is no safe segment is skipped. */
+  private async listAgentRefs(): Promise<string[]> {
+    let entries
+    try {
+      entries = await fs.readdir(this.baseDir, { withFileTypes: true })
+    } catch (error) {
+      if (isNotFoundError(error)) return []
+      throw error
+    }
+    const agentRefs: string[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      try {
+        assertSafeFilesystemSegment('agentRef', entry.name)
+      } catch {
+        continue
+      }
+      agentRefs.push(entry.name)
+    }
+    return agentRefs
+  }
+
+  /** Keyed by agent and error code, like the cleanup warnings: a new failure is reported too. */
+  private warnTombstoneSyncOnce(agentRef: string, error: unknown): void {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN'
+    const key = JSON.stringify(['sync', agentRef, code])
+    if (this.warnedTombstoneAgents.has(key)) return
+    this.warnedTombstoneAgents.add(key)
+    console.warn(
+      `[chatStore] Deleted-chat tombstones of "${agentRef}" could not be read or acknowledged (${code}); retried on the next pass`,
+      error
+    )
+  }
+
+  /**
+   * The deleted-chat tombstones of `scope`'s env + user, per local agent, as
+   * `getIndex` would return them. An agent whose index cannot be read (a future
+   * index version, an I/O error) is reported and listed in `failedAgents`.
+   */
+  private async readTombstonesByAgent(scope: ChatAuthorityScope): Promise<{
+    readable: Array<{ agent: string; tombstones: ChatDeleteTombstone[] }>
+    failedAgents: string[]
+  }> {
+    const readable: Array<{ agent: string; tombstones: ChatDeleteTombstone[] }> = []
+    const failedAgents: string[] = []
+    for (const agent of await this.listAgentRefs()) {
+      let index: ChatIndex
+      try {
+        index = await this.readIndexView(agent)
+      } catch (error) {
+        this.warnTombstoneSyncOnce(agent, error)
+        failedAgents.push(agent)
+        continue
+      }
+      const tombstones = (index.deletedChatTombstones ?? []).filter(tombstone =>
+        sameChatDeletionIdentity(tombstone.authorityScope, scope)
+      )
+      readable.push({ agent, tombstones })
+    }
+    return { readable, failedAgents }
+  }
+
+  /**
+   * Deleted chats of the bound env + user across every local agent. One agent
+   * whose index cannot be read is reported in `failedAgents` instead of failing
+   * the whole call, so it cannot hold back every other agent's list.
+   */
+  async listTombstones(): Promise<ChatTombstoneListing> {
+    const scope = this.authorityScope
+    if (!scope) throw new Error('Not authenticated')
+    const { readable, failedAgents } = await this.readTombstonesByAgent(scope)
+    const tombstones: ChatTombstoneKey[] = []
+    for (const { agent, tombstones: copies } of readable) {
+      for (const chatId of new Set(copies.map(tombstone => tombstone.chatId))) {
+        tombstones.push({ agent, chatId })
+      }
+    }
+    return { tombstones, failedAgents }
+  }
+
+  /**
+   * Deleted chats of `scope`'s env + user that the session catalog has not
+   * acknowledged yet, read from the same view every save persists. Empty when
+   * `scope` is not the bound identity: a pass started before an identity change
+   * has nothing to send. An unreadable agent is skipped until it reads again.
+   * A chat id that is empty (a corrupt index) or longer than the catalog
+   * accepts is left out: it can never be hidden there, and the acknowledgement
+   * channel refuses it, which would reject every other ack of the batch.
+   */
+  async listUnackedTombstones(scope: ChatAuthorityScope): Promise<ChatTombstoneKey[]> {
+    const current = this.authorityScope
+    if (!current || !sameChatDeletionIdentity(current, scope)) return []
+    const { readable } = await this.readTombstonesByAgent(current)
+    const unacked: ChatTombstoneKey[] = []
+    for (const { agent, tombstones } of readable) {
+      // Copies of one chat confirmed under several teams are acknowledged together.
+      const ackedByChat = new Map<string, boolean>()
+      for (const tombstone of tombstones) {
+        const acked = typeof tombstone.serverHiddenAt === 'string'
+        ackedByChat.set(tombstone.chatId, (ackedByChat.get(tombstone.chatId) ?? false) || acked)
+      }
+      for (const [chatId, acked] of ackedByChat) {
+        if (acked || chatId.length === 0 || codePointLength(chatId) > MAX_CHAT_ID) continue
+        unacked.push({ agent, chatId })
+      }
+    }
+    return unacked
+  }
+
+  /**
+   * Records the catalog's answer on the tombstones of `acks` (also a rejection:
+   * the hide is settled and must not be resent). Written through the normal
+   * index save, which mirrors the sidecar, so both copies agree afterwards. An
+   * ack for another env + user, or for an agent with no local folder, is
+   * discarded. A per-agent failure is reported and leaves that agent
+   * unacknowledged, so the next pass resends it.
+   */
+  async ackTombstones(scope: ChatAuthorityScope, acks: readonly ChatTombstoneAck[]): Promise<void> {
+    const byAgent = new Map<string, Map<string, ChatTombstoneAck>>()
+    for (const ack of acks) {
+      const chats = byAgent.get(ack.agent) ?? new Map<string, ChatTombstoneAck>()
+      chats.set(ack.chatId, ack)
+      byAgent.set(ack.agent, chats)
+    }
+    const localAgents = new Set(await this.listAgentRefs())
+    for (const [agent, chats] of byAgent) {
+      if (!localAgents.has(agent)) continue
+      try {
+        await this.serializeIndex(agent, async () => {
+          const current = this.authorityScope
+          if (!current || !sameChatDeletionIdentity(current, scope)) return
+          const index = await this.getIndex(agent)
+          const at = new Date().toISOString()
+          let changed = false
+          for (const tombstone of index.deletedChatTombstones ?? []) {
+            const ack = chats.get(tombstone.chatId)
+            if (!ack || typeof tombstone.serverHiddenAt === 'string') continue
+            if (!sameChatDeletionIdentity(tombstone.authorityScope, current)) continue
+            tombstone.serverHiddenAt = at
+            if (ack.rejectedCode !== undefined) tombstone.serverHideRejected = ack.rejectedCode
+            changed = true
+          }
+          if (changed) await this.saveIndex(agent, index)
+        })
+      } catch (error) {
+        this.warnTombstoneSyncOnce(agent, error)
+      }
+    }
+  }
+
+  /**
+   * Records that the server took a turn of chats the catalog listed with
+   * messages, when no stored message says so (a first send answered at once,
+   * with no task). Marks only entries that exist and were not deleted here, and
+   * never clears the mark. A mark of another env or user is dropped; one of
+   * another team of the same user applies, since the index is not per team.
+   */
+  async markServerAcknowledged(
+    scope: ChatAuthorityScope,
+    marks: readonly ChatServerAcknowledgement[]
+  ): Promise<void> {
+    const byAgent = new Map<string, Set<string>>()
+    for (const mark of marks) {
+      const chats = byAgent.get(mark.agent) ?? new Set<string>()
+      chats.add(mark.chatId)
+      byAgent.set(mark.agent, chats)
+    }
+    const localAgents = new Set(await this.listAgentRefs())
+    for (const [agent, chatIds] of byAgent) {
+      if (!localAgents.has(agent)) continue
+      try {
+        await this.serializeIndex(agent, async () => {
+          const current = this.authorityScope
+          if (!current || !sameChatDeletionIdentity(current, scope)) return
+          const index = await this.getIndex(agent)
+          let changed = false
+          for (const chat of index.chats) {
+            if (!chatIds.has(chat.id) || chat.serverAcknowledged === true) continue
+            if (this.isDeletedInScope(index, chat.id)) continue
+            chat.serverAcknowledged = true
+            changed = true
+          }
+          if (changed) await this.saveIndex(agent, index)
+        })
+      } catch (error) {
+        // The renderer does not resend a mark: the chat stays a local draft
+        // until a later head lists it again in another scope or session.
+        console.warn(
+          `[chatStore] Server acknowledgements of "${agent}" could not be recorded`,
+          error
+        )
+      }
     }
   }
 
@@ -1769,15 +2054,11 @@ export class ChatStore {
     })
   }
 
-  async setOnboardingDismissed(agentRef: string, dismissed: boolean): Promise<void> {
-    return this.serializeIndex(agentRef, async () => {
-      const index = await this.getIndex(agentRef)
-      index.onboardingDismissed = dismissed
-      await this.saveIndex(agentRef, index)
-    })
-  }
-
-  async createChat(agentRef: string, chatId: string): Promise<ChatMetadata> {
+  async createChat(
+    agentRef: string,
+    chatId: string,
+    options: ChatCreateOptions = {}
+  ): Promise<ChatMetadata> {
     return this.serializeIndex(agentRef, async () => {
       const index = await this.getIndex(agentRef)
       if (this.isDeletedInScope(index, chatId)) {
@@ -1786,17 +2067,16 @@ export class ChatStore {
       const existing = index.chats.find(c => c.id === chatId)
       if (existing) return existing
 
-      const rememberedTitles = this.serverOnlyTitles.get(agentRef)
-      const serverTitle = rememberedTitles?.get(chatId)
-      rememberedTitles?.delete(chatId)
       const now = new Date().toISOString()
       const meta: ChatMetadata = {
         id: chatId,
-        title: serverTitle ?? 'New Chat',
+        title: options.title ?? 'New Chat',
         createdAt: now,
-        updatedAt: now,
+        updatedAt: options.updatedAt ?? now,
         messageCount: 0,
       }
+      if (options.origin === 'local') meta.origin = 'local'
+      if (options.updatedAt !== undefined) meta.updatedAtFromServer = true
       index.chats.push(meta)
       await this.saveIndex(agentRef, index)
       return meta
@@ -1808,8 +2088,9 @@ export class ChatStore {
       const index = await this.getIndex(agentRef)
       const chat = index.chats.find(c => c.id === chatId)
       if (!chat) return
+      // Renaming is not activity: `updatedAt` only moves with real messages,
+      // so a renamed chat keeps its place in the list.
       chat.title = title
-      chat.updatedAt = new Date().toISOString()
       await this.saveIndex(agentRef, index)
     })
   }
@@ -2091,8 +2372,10 @@ export class ChatStore {
         chat.messageCount = displayMessageCount
         Object.assign(chat, aggregate)
       }
+      if (hasServerAcknowledgedTurn(messages)) chat.serverAcknowledged = true
       if (options.touchUpdatedAt !== false) {
         chat.updatedAt = new Date().toISOString()
+        delete chat.updatedAtFromServer
       }
       await this.saveIndex(agentRef, index)
     })
@@ -2167,8 +2450,11 @@ export class ChatStore {
       await this.writePagedChatUnlocked(agentRef, chatId, merged, {
         messageCount: Math.max(merged.length, indexedCount ?? 0),
       })
+      // Writing what the server already had (hydration, older turns) is not
+      // activity on this device: `updatedAt` stays where real messages left it.
       await this.updateChatIndexFromMessages(agentRef, chatId, merged, {
         preserveExistingTotals: true,
+        touchUpdatedAt: false,
       })
     })
   }
@@ -2205,7 +2491,9 @@ export class ChatStore {
           chat.messageCount = (chat.messageCount ?? 0) + visibleMessageCount(newMessages)
           chat.errorCount = (chat.errorCount ?? 0) + (delta.errorCount ?? 0)
           chat.toolCallCount = (chat.toolCallCount ?? 0) + (delta.toolCallCount ?? 0)
+          if (hasServerAcknowledgedTurn(newMessages)) chat.serverAcknowledged = true
           chat.updatedAt = new Date().toISOString()
+          delete chat.updatedAtFromServer
           await this.saveIndex(agentRef, index)
         }
       })
@@ -2238,6 +2526,60 @@ export class ChatStore {
   }
 
   /**
+   * Remove local user turns that carry no stored sign of a server answer, such
+   * as the optimistic turn of a send the server rejected or that was never
+   * posted. The store cannot ask the server; it checks what is stored. Each
+   * requested message that is stored must be a user turn with no server turn
+   * number and no task id, with no assistant message lacking a server turn
+   * number stored after it (for example a synchronous reply, a legacy reply,
+   * an error reply, or the reply of an earlier task stored before its turn
+   * number is known). Numbered server turns after it are the normal result of
+   * a reconcile and do not count. If any requested message fails the rule,
+   * the call throws and removes nothing. Ids that are not stored are ignored.
+   * A deleted or missing chat is not created.
+   *
+   * Returns the number of messages removed. The indexed message count is not
+   * lowered: the index keeps the maximum because it can count server turns the
+   * local pages do not hold.
+   */
+  async removeMessages(agentRef: string, chatId: string, messageIds: string[]): Promise<number> {
+    return this.serializeChat(agentRef, chatId, async () => {
+      const index = await this.getIndex(agentRef)
+      if (this.isDeletedInScope(index, chatId)) return 0
+      const existingMeta = await this.readOrMigratePagedChatUnlocked(agentRef, chatId)
+      if (!existingMeta) return 0
+      const existingMessages = await this.readMessagesFromPagedMeta(agentRef, chatId, existingMeta)
+      const requested = new Set(messageIds)
+      existingMessages.forEach((message, position) => {
+        if (!requested.has(message.id)) return
+        const answeredLocally = existingMessages
+          .slice(position + 1)
+          .some(later => later.role === 'assistant' && messageServerTurnNumber(later) === undefined)
+        if (
+          message.role !== 'user' ||
+          messageServerTurnNumber(message) !== undefined ||
+          message.task_id ||
+          answeredLocally
+        ) {
+          throw new Error(`Chat message ${message.id} is not an unanswered local user turn`)
+        }
+      })
+      const remaining = existingMessages.filter(message => !requested.has(message.id))
+      const removed = existingMessages.length - remaining.length
+      if (removed === 0) return 0
+      const indexedCount = await this.indexedMessageCount(agentRef, chatId)
+      await this.writePagedChatUnlocked(agentRef, chatId, remaining, {
+        messageCount: Math.max(remaining.length, indexedCount ?? 0),
+      })
+      await this.updateChatIndexFromMessages(agentRef, chatId, remaining, {
+        preserveExistingTotals: true,
+        touchUpdatedAt: false,
+      })
+      return removed
+    })
+  }
+
+  /**
    * Flag that a task terminated while the chat was not the active view (D.5).
    * Idempotent: a no-op when already flagged, so a noisy task can't spam FS writes.
    */
@@ -2250,77 +2592,6 @@ export class ChatStore {
       chat.lastTerminalAt = new Date().toISOString()
       await this.saveIndex(agentRef, index)
     })
-  }
-
-  /**
-   * Reconcile the local index against the server's session listing (spec §5.3).
-   * The mcp-host is the source of truth; this refreshes `updatedAt` for chats
-   * ALREADY tracked locally so the persisted sidebar order/freshness survives a
-   * cold start without a server round-trip.
-   *
-   * Deliberately does NOT create entries for server-only sessions: the sidebar's
-   * in-memory merge (`useChatListController`) already surfaces those, and a local
-   * `deleteChat` doesn't remove the server session — eagerly re-persisting it
-   * would resurrect a chat the user just deleted. Their titles are only kept in
-   * memory (`serverOnlyTitles`) so `createChat` can use them on first open.
-   *
-   * `title`, when present, is the server's own title for the session. It is
-   * stored so a cold start paints the last title the server reported instead of
-   * the hydration placeholder; the next catalog page overwrites it, so it never
-   * diverges from the server for longer than one load. The caller omits it while
-   * a local rename is pending. A title change does not touch `updatedAt`: the
-   * sidebar order stays driven by server activity. Returns the count of entries
-   * changed.
-   */
-  async upsertServerSessions(
-    agentRef: string,
-    sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
-  ): Promise<number> {
-    if (!sessions.length) return 0
-    return this.serializeIndex(agentRef, async () => {
-      const index = await this.getIndex(agentRef)
-      const byId = new Map(index.chats.map(chat => [chat.id, chat]))
-      let changed = 0
-      for (const session of sessions) {
-        const chat = byId.get(session.chatId)
-        if (!chat) {
-          // Server-only session: never create an entry (that would resurrect a
-          // local delete). Remember its title for `createChat`; a session sent
-          // without one (e.g. a pending local rename) forgets the old title.
-          this.rememberServerOnlyTitle(agentRef, session.chatId, session.title)
-          continue
-        }
-        let chatChanged = false
-        const lastActivityAt = session.lastActivityAt
-        if (
-          lastActivityAt &&
-          new Date(lastActivityAt).getTime() > new Date(chat.updatedAt).getTime()
-        ) {
-          chat.updatedAt = lastActivityAt
-          chatChanged = true
-        }
-        if (session.title && session.title !== chat.title) {
-          chat.title = session.title
-          chatChanged = true
-        }
-        if (chatChanged) changed += 1
-      }
-      if (changed > 0) await this.saveIndex(agentRef, index)
-      return changed
-    })
-  }
-
-  private rememberServerOnlyTitle(agentRef: string, chatId: string, title?: string): void {
-    let titles = this.serverOnlyTitles.get(agentRef)
-    if (!title) {
-      titles?.delete(chatId)
-      return
-    }
-    if (!titles) {
-      titles = new Map()
-      this.serverOnlyTitles.set(agentRef, titles)
-    }
-    titles.set(chatId, title)
   }
 
   /** Clear the unread-terminal flag (D.5), e.g. when the user opens the chat. */
