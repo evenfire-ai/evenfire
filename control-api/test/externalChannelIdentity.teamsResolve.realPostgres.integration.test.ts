@@ -969,7 +969,9 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       botFake.setMemberAnswer({
         kind: 'json',
         status: 404,
-        body: { error: 'MemberNotFoundInConversation' },
+        // The documented Bot Connector ErrorResponse shape (see
+        // services.teamsMemberLookup.test.ts for the reference page).
+        body: { error: { code: 'MemberNotFoundInConversation', message: 'fixture message' } },
       })
 
       const capture = captureLogs()

@@ -162,7 +162,13 @@ export async function lookupTeamsMemberEmail(
   const record = parseFailed ? null : recordValue(parsed)
 
   if (!response.ok) {
-    const providerError = nonEmptyString(record?.error) ?? `http_${response.status}`
+    // Bot Connector answers every 4xx and 5xx with an ErrorResponse object,
+    // `{ error: { code, message, innerHttpError } }`. Only `error.code` is read;
+    // the message and the inner HTTP error are never read or logged. A body
+    // without that code (not JSON, an `error` that is not an object, a missing
+    // or empty code) is reported by its HTTP status.
+    const providerError =
+      nonEmptyString(recordValue(record?.error)?.code) ?? `http_${response.status}`
     if (response.status === 404 && providerError === 'MemberNotFoundInConversation') {
       return finish(ref, { kind: 'refused_unremembered' }, providerError)
     }

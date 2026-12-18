@@ -614,17 +614,28 @@ describe('Teams member lookup: token exchange failures (X4)', () => {
   }, 10_000)
 })
 
+// Bot Connector error bodies. The Bot Connector REST reference documents every
+// 4xx and 5xx body as an ErrorResponse object whose `error` is an Error object
+// with `code`, `message` and `innerHttpError`:
+// https://learn.microsoft.com/en-us/azure/bot-service/rest-api/bot-framework-rest-connector-api-reference
+// No Bot Framework SDK and no live capture exist in the repository, so these
+// bodies are built from that documented shape; the `message` values are
+// synthetic fixture text.
+function botConnectorError(code: string): { error: { code: string; message: string } } {
+  return { error: { code, message: 'fixture message' } }
+}
+
 describe('Teams member lookup: member request outcomes (X4)', () => {
   it.each<{ label: string; answer: FakeAnswer; outcome: string; providerError: string }>([
     {
       label: '403 BotNotInConversationRoster',
-      answer: { kind: 'json', status: 403, body: { error: 'BotNotInConversationRoster' } },
+      answer: { kind: 'json', status: 403, body: botConnectorError('BotNotInConversationRoster') },
       outcome: 'failed',
       providerError: 'BotNotInConversationRoster',
     },
     {
       label: '404 ConversationNotFound',
-      answer: { kind: 'json', status: 404, body: { error: 'ConversationNotFound' } },
+      answer: { kind: 'json', status: 404, body: botConnectorError('ConversationNotFound') },
       outcome: 'failed',
       providerError: 'ConversationNotFound',
     },
@@ -633,20 +644,32 @@ describe('Teams member lookup: member request outcomes (X4)', () => {
       answer: {
         kind: 'json',
         status: 404,
-        body: { error: 'MemberNotFoundInConversation' },
+        body: botConnectorError('MemberNotFoundInConversation'),
       },
       outcome: 'refused_unremembered',
       providerError: 'MemberNotFoundInConversation',
     },
     {
+      label: '404 with the flat body { error: "MemberNotFoundInConversation" }',
+      answer: { kind: 'json', status: 404, body: { error: 'MemberNotFoundInConversation' } },
+      outcome: 'failed',
+      providerError: 'http_404',
+    },
+    {
+      label: '404 whose error object has no code',
+      answer: { kind: 'json', status: 404, body: { error: { message: 'fixture message' } } },
+      outcome: 'failed',
+      providerError: 'http_404',
+    },
+    {
       label: '429',
-      answer: { kind: 'json', status: 429, body: { error: 'TooManyRequests_fixture' } },
+      answer: { kind: 'json', status: 429, body: botConnectorError('TooManyRequests_fixture') },
       outcome: 'failed',
       providerError: 'TooManyRequests_fixture',
     },
     {
       label: '5xx with a JSON error',
-      answer: { kind: 'json', status: 502, body: { error: 'BadGateway_fixture' } },
+      answer: { kind: 'json', status: 502, body: botConnectorError('BadGateway_fixture') },
       outcome: 'failed',
       providerError: 'BadGateway_fixture',
     },
@@ -718,6 +741,28 @@ describe('Teams member lookup: member request outcomes (X4)', () => {
     expect(connector.calls.member[0]!.hasSignal).toBe(true)
     expectOutcomeLog(REF, 'failed', 'timeout')
   }, 10_000)
+
+  it('the outcome line carries the provider code and never the provider message', async () => {
+    const gateway = createLookupGateway()
+    const connector = installBotConnectorFake({
+      member: {
+        kind: 'json',
+        status: 404,
+        body: {
+          error: { code: 'MemberNotFoundInConversation', message: 'fixture-secret-message' },
+        },
+      },
+    })
+
+    const result = await lookupTeamsMemberEmail(lookupCtx(gateway.gateway))
+
+    expect(result).toEqual({ kind: 'refused_unremembered' })
+    expect(connector.calls.member).toHaveLength(1)
+    // Liveness witness: the outcome line was written, with the code.
+    expectOutcomeLog(REF, 'refused_unremembered', 'MemberNotFoundInConversation')
+    expect(logLines.length).toBeGreaterThan(0)
+    expect(JSON.stringify(logLines)).not.toContain('fixture-secret-message')
+  })
 })
 
 describe('Teams member lookup: acceptance conditions (X4)', () => {
