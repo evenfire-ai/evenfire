@@ -265,6 +265,49 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     }
   }
 
+  // The channel-reader authorizes a message first, which resolves the person and
+  // projects the account row of the conversation by sender id. The row carries
+  // the CommunicationChannel ref of the direct target, so the account-row match
+  // accepts a later decision in that conversation by direct ref or by alias.
+  async function projectConversationRow(userId: string) {
+    const messageIdentity = teamsReaderMessageIdentity()
+    const resolved = await resolveExternalChannelSender(
+      {
+        providerUserId: messageIdentity.providerUserId,
+        providerWorkspaceId: messageIdentity.providerWorkspaceId,
+        providerDirectoryUserId: messageIdentity.providerDirectoryUserId ?? null,
+        serviceUrl: messageIdentity.serviceUrl,
+        providerChannelId: messageIdentity.providerChannelId,
+        providerChannelType: messageIdentity.providerChannelType,
+        providerTarget: {
+          hostRef: HOST,
+          communicationChannelNamespace: TEAMS_FIXTURE.namespace,
+          communicationChannelName: F_T,
+        },
+      },
+      { gateway: gatewayFake.gateway },
+      teamsChannelMediumAdapter
+    )
+    expect(resolved).toEqual({ ok: true, userId })
+    const rows = await pool.query(
+      `SELECT provider_user_id, provider_directory_user_id, provider_workspace_id,
+              provider_channel_id, communication_channel_ref, projected, disabled_at
+         FROM workflow_approval_medium_accounts WHERE user_id = $1`,
+      [userId]
+    )
+    expect(rows.rows).toEqual([
+      {
+        provider_user_id: SENDER_ID,
+        provider_directory_user_id: OBJECT_ID,
+        provider_workspace_id: TENANT,
+        provider_channel_id: CONV,
+        communication_channel_ref: REF,
+        projected: true,
+        disabled_at: null,
+      },
+    ])
+  }
+
   beforeAll(async () => {
     adminPool = new Pool({ connectionString: adminUrl })
     database = `decision_teams_${randomBytes(6).toString('hex')}`
@@ -510,39 +553,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
 
   it('R113: a typed reply with the direct ref decides an approver linked by email and never by code in that conversation', async () => {
     const setup = await prepare({ identity: true, emailIdentity: true })
-    // The channel-reader authorizes the message first, which resolves the
-    // person and projects the row of the conversation by sender id.
-    const messageIdentity = teamsReaderMessageIdentity()
-    const resolved = await resolveExternalChannelSender(
-      {
-        providerUserId: messageIdentity.providerUserId,
-        providerWorkspaceId: messageIdentity.providerWorkspaceId,
-        providerDirectoryUserId: messageIdentity.providerDirectoryUserId ?? null,
-        serviceUrl: messageIdentity.serviceUrl,
-        providerChannelId: messageIdentity.providerChannelId,
-        providerChannelType: messageIdentity.providerChannelType,
-        providerTarget: {
-          hostRef: HOST,
-          communicationChannelNamespace: TEAMS_FIXTURE.namespace,
-          communicationChannelName: F_T,
-        },
-      },
-      { gateway: gatewayFake.gateway },
-      teamsChannelMediumAdapter
-    )
-    expect(resolved).toEqual({ ok: true, userId: setup.userId })
-    const rows = await pool.query(
-      `SELECT provider_user_id, provider_directory_user_id, projected
-         FROM workflow_approval_medium_accounts WHERE user_id = $1`,
-      [setup.userId]
-    )
-    expect(rows.rows).toEqual([
-      {
-        provider_user_id: SENDER_ID,
-        provider_directory_user_id: OBJECT_ID,
-        projected: true,
-      },
-    ])
+    await projectConversationRow(setup.userId)
 
     const decision = await decide({
       setup,
@@ -556,6 +567,35 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.result).toMatchObject({ ok: true })
     expect(decision.status).toBe('approved')
     expect(decision.eventResult).toBe('decided')
+  })
+
+  it('R113: the typed reply with the direct ref is decided by the identity match, so a person whose channel access ends after the row was projected answers 403', async () => {
+    const setup = await prepare({ identity: true, emailIdentity: true })
+    await projectConversationRow(setup.userId)
+    // The projected row stays active: the account-row match would accept this
+    // decision. Only the identity match reads the channel access entry.
+    gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [] }))
+    gatewayFake.resetCounts()
+
+    const decision = await decide({
+      setup,
+      providerTarget: {
+        hostRef: HOST,
+        communicationChannelNamespace: TEAMS_FIXTURE.namespace,
+        communicationChannelName: F_T,
+      },
+    })
+
+    expect(decision.result).toEqual({
+      ok: false,
+      status: 403,
+      error: 'medium_identity_not_verified',
+    })
+    expect(decision.status).toBe('pending')
+    // Liveness witnesses: the decision path ran, recorded the provider event,
+    // and the identity match read the CommunicationChannel.
+    expect(decision.eventResult).toBe('unverified_medium')
+    expect(gatewayFake.resourceReads(F_T)).toBeGreaterThan(0)
   })
 
   it('R114: a decision on a request whose binding has no channel ref answers 403', async () => {
@@ -576,6 +616,32 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
       error: 'medium_identity_not_verified',
     })
     expect(decision.status).toBe('pending')
+  })
+
+  it('R114: a decision on a request whose binding has no channel ref answers 403 even when the sender has an active account row in that conversation', async () => {
+    const setup = await prepare({ identity: true, ref: null })
+    // The active projected row matches the decision's alias, conversation and
+    // sender: the account-row match would accept it. The Teams adapter does not
+    // hand a refless binding to the row match.
+    await projectConversationRow(setup.userId)
+    const identity = producerDecisionIdentity(setup.approvalRequestId, {
+      channelAlias: aliasFor(REF),
+    })
+
+    const decision = await decide({
+      setup,
+      identity,
+      providerTarget: { communicationChannelAlias: aliasFor(REF) },
+    })
+
+    expect(decision.result).toEqual({
+      ok: false,
+      status: 403,
+      error: 'medium_identity_not_verified',
+    })
+    expect(decision.status).toBe('pending')
+    // Liveness witness: the decision path ran and recorded the provider event.
+    expect(decision.eventResult).toBe('unverified_medium')
   })
 
   it('R115: a Teams decision without an object id answers 403 medium_identity_not_verified', async () => {
