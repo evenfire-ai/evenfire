@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { CustomObjectsApi } from '@kubernetes/client-node'
+import { ApiException, type CustomObjectsApi } from '@kubernetes/client-node'
 import request from 'supertest'
 import { config } from '../../../src/config.js'
 import { ResourceService } from '../../../src/services/resourceService.js'
@@ -268,7 +268,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
   })
 
-  it('a token for a channel that is not a Slack channel: rejected is 400, no verdict is 503, its own app is stored, a failed peer Secret read stores nothing', async () => {
+  it('a token for a channel that is not a Slack channel: rejected is 400, no verdict is 503, its own app is stored', async () => {
     const cluster = fakeSlackChannelCluster()
     const mergeSecret = attachMergeSecret(cluster)
     const peerToken = addStoredSlackChannel(cluster, 'a', BOT_A)
@@ -331,27 +331,132 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(stored.body).toMatchObject({ rotated: true, rotatedKeys: ['slack-bot-token'] })
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([ownToken, peerToken].sort())
     expect(mergeSecret).toHaveBeenCalledOnce()
+  })
 
-    // A peer Secret read that fails with a 500 is thrown, and nothing is stored.
-    mergeSecret.mockClear()
-    fake.requests.length = 0
-    const readFailure = Object.assign(new Error('fixture secret read failed'), { statusCode: 500 })
-    const getSecret = cluster.gateway.getSecret.getMockImplementation()!
-    cluster.gateway.getSecret.mockImplementation(async (name: string, namespace?: string) => {
-      if (name === 'cc-a-credentials') throw readFailure
-      return getSecret(name, namespace)
-    })
-    const otherToken = fixtureBotToken('b-other')
-    fake.identity(otherToken, T1, BOT_C)
-    const thrown = await request(app)
+  it('a candidate Secret that cannot be read gives no verdict and stores nothing', async () => {
+    const unavailable = {
+      code: 'slack_app_check_unavailable',
+      error:
+        'Slack did not answer, or control-api could not list the other External channels, while ' +
+        'this save checked that no other External channel uses the same Slack app. This request ' +
+        'saved nothing. Try again.',
+    }
+    /**
+     * The real client's read failure: an ApiException with numeric `code` 403,
+     * whose message embeds the Status body, here with a marker.
+     */
+    const SECRET_FAILURE_MARKER = 'fixture-secret-read-failure-marker'
+    function failCandidateRead(cluster: FakeCluster, secretName: string) {
+      const getSecret = cluster.gateway.getSecret.getMockImplementation()!
+      cluster.gateway.getSecret.mockImplementation(async (name: string, namespace?: string) => {
+        if (name === secretName) {
+          throw new ApiException(
+            403,
+            'Forbidden',
+            {
+              kind: 'Status',
+              apiVersion: 'v1',
+              status: 'Failure',
+              message: SECRET_FAILURE_MARKER,
+              reason: 'Forbidden',
+              code: 403,
+            },
+            { 'content-type': 'application/json' }
+          )
+        }
+        return getSecret(name, namespace)
+      })
+    }
+    const cases = [
+      {
+        label: 'create',
+        name: 'saved',
+        send: (cluster: FakeCluster, token: string) =>
+          request(cluster.app())
+            .post('/admin/communicationchannels')
+            .send({
+              metadata: { name: 'saved' },
+              spec: slackSpec({ flag: true }),
+              credentials: { 'slack-bot-token': token, 'slack-signing-secret': signingSecret() },
+            }),
+      },
+      {
+        label: 'credentials PUT',
+        name: 'b',
+        send: (cluster: FakeCluster, token: string) => {
+          addStoredSlackChannel(cluster, 'b', BOT_B)
+          return request(cluster.app())
+            .put('/admin/communication-channels/b/credentials')
+            .send({ 'slack-bot-token': token })
+        },
+      },
+    ]
+
+    for (const { label, name, send } of cases) {
+      fake.reset()
+      const warn = vi.spyOn(slackSharedWorkspaceLogger, 'warn')
+      const cluster = fakeSlackChannelCluster()
+      const mergeSecret = attachMergeSecret(cluster)
+      addStoredSlackChannel(cluster, 'a', BOT_A)
+      failCandidateRead(cluster, 'cc-a-credentials')
+      const token = fixtureBotToken(`unreadable-${name}`)
+      fake.identity(token, T1, BOT_C)
+
+      const res = await send(cluster, token)
+
+      expect(res.status, label).toBe(503)
+      expect(res.body, label).toEqual(unavailable)
+      expect(cluster.gateway.createSecret, label).not.toHaveBeenCalled()
+      expect(mergeSecret, label).not.toHaveBeenCalled()
+      expect(cluster.gateway.createResource, label).not.toHaveBeenCalled()
+      expect(cluster.gateway.updateResource, label).not.toHaveBeenCalled()
+      // Witnesses: the candidate's Secret read was made and the request's token
+      // was asked.
+      expect(cluster.gateway.getSecret, label).toHaveBeenCalledWith('cc-a-credentials', 'channels')
+      expect(
+        fake.requests.map(entry => entry.token),
+        label
+      ).toEqual([token])
+      const unreadable = warn.mock.calls
+        .map(call => call[0] as Record<string, unknown>)
+        .filter(line => line.event === 'slack_app_check_secret_unreadable')
+      expect(unreadable, label).toEqual([
+        {
+          event: 'slack_app_check_secret_unreadable',
+          channel: 'channels/a',
+          savedChannel: `channels/${name}`,
+          errorName: 'Error',
+        },
+      ])
+      expect(JSON.stringify(warn.mock.calls), label).not.toContain(SECRET_FAILURE_MARKER)
+      warn.mockRestore()
+    }
+
+    // An unreadable candidate beside a conflicting one: the conflict decides (409).
+    fake.reset()
+    const cluster = fakeSlackChannelCluster()
+    const mergeSecret = attachMergeSecret(cluster)
+    addStoredSlackChannel(cluster, 'a', BOT_A)
+    const cToken = addStoredSlackChannel(cluster, 'c', BOT_C)
+    addStoredSlackChannel(cluster, 'b', BOT_B)
+    failCandidateRead(cluster, 'cc-a-credentials')
+    const sharedToken = fixtureBotToken('b-shares-c')
+    fake.identity(sharedToken, T1, BOT_C)
+
+    const res = await request(cluster.app())
       .put('/admin/communication-channels/b/credentials')
-      .send({ 'slack-bot-token': otherToken })
-    expect(thrown.status).toBe(500)
-    // Witness: the peer's Secret read was attempted after the own token was asked.
-    expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-a-credentials', 'channels')
-    expect(fake.requests.map(entry => entry.token)).toEqual([otherToken])
+      .send({ 'slack-bot-token': sharedToken })
+
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({
+      code: 'slack_app_shared',
+      conflictingChannels: ['channels/c'],
+    })
     expect(mergeSecret).not.toHaveBeenCalled()
-    expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
+    // Witnesses: the unreadable candidate's read was made, and the conflicting
+    // candidate's token was asked.
+    expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-a-credentials', 'channels')
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([cToken, sharedToken].sort())
   })
 
   it('a bot token held by a channel that is not Slack is a peer', async () => {

@@ -73,7 +73,8 @@ function isNotFound(err: unknown): boolean {
  * is no Secret name, the Secret does not exist, or it holds no token; the
  * report then counts the channel as unreadable, and the save check skips a
  * Slack channel, with `slack_bot_token_missing`, and drops any other channel
- * without a log line. Any other read failure is thrown.
+ * without a log line. Any other read failure is thrown: the report counts the
+ * channel as unreadable, and the save check records it as no verdict.
  */
 async function readSlackBotToken(
   gateway: K8sGateway,
@@ -341,6 +342,13 @@ async function appOfToken(botToken: string): Promise<TokenApp> {
   return { kind: 'app', userId: result.userId }
 }
 
+/**
+ * What the save check knows about another channel: the answer for its stored
+ * token, or `unreadable` when its credentials Secret could not be read for
+ * another reason than a missing Secret (`errorName` is the error's class).
+ */
+type CandidateRead = TokenApp | { kind: 'unreadable'; errorName: string }
+
 export type SlackAppPerChannelVerdict =
   | { kind: 'unique' }
   /**
@@ -352,7 +360,8 @@ export type SlackAppPerChannelVerdict =
   | { kind: 'ownTokenRejected'; providerError: string }
   /**
    * Slack gave no verdict on the saved channel's token or another channel's,
-   * or the other channels could not be listed.
+   * the other channels could not be listed, or another channel's credentials
+   * Secret could not be read.
    */
   | { kind: 'slackUnavailable' }
 
@@ -367,10 +376,12 @@ export type SlackAppPerChannelVerdict =
  * channel whose token Slack rejects, or a Slack channel that has no token,
  * cannot be in use: it is skipped and logged. A channel that is not a Slack
  * channel and holds no token is dropped without a log line. When the list request
- * fails (logged by error name only), or Slack gives no verdict on the saved
- * token or on another channel's token and no other channel was found with the
- * same app, the save is not decided (`slackUnavailable`). A failure to read
- * another channel's credentials Secret, other than a missing Secret, is thrown.
+ * fails (logged by error name only), when another channel's credentials Secret
+ * cannot be read for another reason than a missing Secret (logged as
+ * `slack_app_check_secret_unreadable`, by error name only), or when Slack gives
+ * no verdict on the saved token or on another channel's token, and no other
+ * channel was found with the same app, the save is not decided
+ * (`slackUnavailable`).
  */
 export async function checkSlackAppPerChannel(
   gateway: K8sGateway,
@@ -423,19 +434,34 @@ export async function checkSlackAppPerChannel(
   const others = namedChannelsOf(channels).filter(channel => channel.ref !== savedRef)
   const answers = await Promise.all(
     others.map(async channel => {
-      const token = await readSlackBotToken(
-        gateway,
-        credentialsSecretRefName(channel.spec),
-        channel.namespace
-      )
+      let token: string | null
+      try {
+        token = await readSlackBotToken(
+          gateway,
+          credentialsSecretRefName(channel.spec),
+          channel.namespace
+        )
+      } catch (err) {
+        // The Secret could not be read for another reason than a missing
+        // Secret: no verdict for this channel. Only the error's class is kept.
+        const unreadable: CandidateRead = {
+          kind: 'unreadable',
+          errorName: err instanceof Error ? err.name : typeof err,
+        }
+        return { channel, app: unreadable }
+      }
       if (!token) {
         // A channel that is not a Slack channel and holds no token has nothing
         // to compare; a Slack channel without a token is skipped and logged.
         if (!isSlackChannel(channel.spec)) return null
-        const missing: TokenApp = { kind: 'rejected', providerError: 'slack_bot_token_missing' }
+        const missing: CandidateRead = {
+          kind: 'rejected',
+          providerError: 'slack_bot_token_missing',
+        }
         return { channel, app: missing }
       }
-      return { channel, app: await appOfToken(token) }
+      const app: CandidateRead = await appOfToken(token)
+      return { channel, app }
     })
   )
 
@@ -444,6 +470,19 @@ export async function checkSlackAppPerChannel(
   for (const answer of answers) {
     if (!answer) continue
     const { channel, app } = answer
+    if (app.kind === 'unreadable') {
+      unavailable = true
+      log.warn(
+        {
+          event: 'slack_app_check_secret_unreadable',
+          channel: channel.ref,
+          savedChannel: savedRef,
+          errorName: app.errorName,
+        },
+        'Channel save check could not read the credentials Secret of another channel'
+      )
+      continue
+    }
     if (app.kind === 'app') {
       if (app.userId === own.userId) conflictingChannels.push(channel.ref)
       continue
