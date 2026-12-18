@@ -14,8 +14,6 @@ export type SlackMessageHandoff = {
   content: string
   workflowRunId?: string
   providerUserId: string
-  /** Optional Microsoft Entra object id (GUID) of the sender. */
-  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerEventId: string
@@ -40,8 +38,6 @@ export type SlackEnrollmentHandoff = {
   kind: 'slack.enrollment'
   nonce: string
   providerUserId: string
-  /** Optional Microsoft Entra object id (GUID) of the sender. */
-  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerChannelType?: string | null

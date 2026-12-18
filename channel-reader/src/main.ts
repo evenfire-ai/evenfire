@@ -1668,7 +1668,6 @@ export class ChannelReader {
     if (
       !hasContentOrAttachments ||
       !handoff.providerUserId?.trim() ||
-      !isValidOptionalProviderDirectoryUserId(handoff.providerDirectoryUserId) ||
       !handoff.providerWorkspaceId?.trim() ||
       !handoff.providerChannelId?.trim() ||
       !handoff.providerEventId?.trim() ||
@@ -1729,7 +1728,6 @@ export class ChannelReader {
         medium: 'slack',
         providerUserId: handoff.providerUserId,
         providerWorkspaceId: handoff.providerWorkspaceId,
-        ...optionalProviderDirectoryUserId(handoff.providerDirectoryUserId),
         providerChannelId: channelId,
         providerEventId: handoff.providerEventId,
         providerTarget,
@@ -2288,7 +2286,6 @@ export class ChannelReader {
     if (
       !handoff.nonce?.trim() ||
       !handoff.providerUserId?.trim() ||
-      !isValidOptionalProviderDirectoryUserId(handoff.providerDirectoryUserId) ||
       !handoff.providerWorkspaceId?.trim() ||
       !handoff.providerChannelId?.trim() ||
       !providerTarget?.hostRef ||

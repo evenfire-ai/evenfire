@@ -232,7 +232,6 @@ function slackHandoff(overrides: Partial<SlackMessageHandoff> = {}): SlackMessag
     kind: 'slack.message',
     content: 'fixture hello',
     providerUserId: 'U0FIXTUREUSER',
-    providerDirectoryUserId: OBJECT_ID,
     providerWorkspaceId: 'T0FIXTURE',
     providerChannelId: 'C0FIXTURE',
     providerEventId: 'slack:T0FIXTURE:C0FIXTURE:fixture-event-1',
@@ -380,7 +379,7 @@ describe('X12 and X13 channel-reader provider identity hop', () => {
     }
   )
 
-  it('refuses a non-GUID object id with 400 at every handoff that validates its body, while the valid or absent handoff is accepted', async () => {
+  it('refuses a non-GUID object id with 400 at every Teams handoff, while the valid or absent handoff is accepted', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -398,11 +397,6 @@ describe('X12 and X13 channel-reader provider identity hop', () => {
     await expect(
       reader.handleTeamsHandoff(teamsFileConsent({ providerDirectoryUserId: 'not-a-guid' }))
     ).resolves.toEqual({ ok: false, status: 400, error: 'invalid_teams_file_consent_handoff' })
-    await expect(
-      reader.handleSlackHandoff(
-        slackHandoff({ providerDirectoryUserId: 'not-a-guid', providerEventId: 'evt-invalid-2' })
-      )
-    ).resolves.toEqual({ ok: false, status: 400, error: 'invalid_slack_message_handoff' })
     expect(requests).toEqual([])
 
     // Positive witnesses: the same bodies with a valid GUID pass validation and
@@ -431,10 +425,80 @@ describe('X12 and X13 channel-reader provider identity hop', () => {
     // A valid Slack handoff passes validation too (this reader binds no Slack
     // adapter, so it stops at the adapter refusal, not at a 400).
     await expect(
-      reader.handleSlackHandoff(
-        slackHandoff({ providerEventId: 'evt-valid-slack', providerDirectoryUserId: OBJECT_ID })
-      )
+      reader.handleSlackHandoff(slackHandoff({ providerEventId: 'evt-valid-slack' }))
     ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
+  })
+
+  it('a Slack handoff ignores a providerDirectoryUserId key it has no producer for', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    stubHostFetch()
+    const { reader } = await setupReader()
+    const internals = reader as unknown as {
+      slackMessageFromHandoff(
+        handoff: SlackMessageHandoff
+      ): { providerIdentity?: Record<string, unknown> } | null
+    }
+
+    // The reader's Slack bodies (workflow-approval-request-reader
+    // channelReaderClient.ts, handoffSlackMessageToChannelReader and
+    // handoffSlackEnrollmentToChannelReader) never name the key, so it can only
+    // reach channel-reader as an unknown key on the wire.
+    for (const [label, wireValue] of [
+      ['non-GUID', 'not-a-guid'],
+      ['GUID', OBJECT_ID],
+    ] as const) {
+      const wire = {
+        ...slackHandoff({ providerEventId: `evt-slack-unknown-key-${label}` }),
+        providerDirectoryUserId: wireValue,
+      } as unknown as SlackMessageHandoff
+
+      // Same answer as the producer body above: validation passed and the
+      // adapter lookup ran.
+      await expect(reader.handleSlackHandoff(wire)).resolves.toEqual({
+        ok: false,
+        status: 503,
+        error: 'slack_adapter_unavailable',
+      })
+
+      const built = internals.slackMessageFromHandoff(wire)
+      expect(built).not.toBeNull()
+      const providerIdentity = built!.providerIdentity as Record<string, unknown>
+      expect(providerIdentity.providerUserId).toBe('U0FIXTUREUSER')
+      expect(
+        Object.prototype.hasOwnProperty.call(providerIdentity, 'providerDirectoryUserId')
+      ).toBe(false)
+    }
+
+    const enrollment = (providerEventId: string) => ({
+      kind: 'slack.enrollment' as const,
+      nonce: '123456',
+      providerUserId: 'U0FIXTUREUSER',
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'D0FIXTURE',
+      providerChannelType: 'im',
+      providerChannelTitle: null,
+      providerEventId,
+      providerMessageTs: '1764500000.000200',
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: HOST_REF,
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-a',
+      },
+    })
+    const withoutKey = await reader.handleSlackHandoff(enrollment('evt-slack-enrollment-clean'))
+    const withKey = await reader.handleSlackHandoff({
+      ...enrollment('evt-slack-enrollment-unknown-key'),
+      providerDirectoryUserId: 'not-a-guid',
+    } as unknown as Parameters<ChannelReader['handleSlackHandoff']>[0])
+    expect(withKey).toEqual(withoutKey)
+    expect(withKey).not.toEqual({
+      ok: false,
+      status: 400,
+      error: 'invalid_slack_enrollment_handoff',
+    })
   })
 
   it('sends the object id on the Teams confirm body and carries both fields on decision and pending-search bodies built from the handoff', async () => {
