@@ -96,6 +96,23 @@ describe('X15 Teams poll groups by channel ref and tenant', () => {
     ])
   })
 
+  it('gives a Teams channel whose spec.teamsSettings.tenantId is upper case a group with the tenant trimmed and in lower case', () => {
+    const upperCase = teamsChannel('teams-upper', '  AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE  ')
+
+    const groups = getConfiguredProviderChannelGroups('teams', [upperCase])
+
+    expect(groups).toEqual([
+      {
+        hostRef: HOST_REF,
+        providerChannelIds: [],
+        providerWorkspaceId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-upper',
+        communicationChannelRef: 'channels/teams-upper',
+      },
+    ])
+  })
+
   it('gives a Teams channel without spec.teamsSettings.tenantId no group and exactly one log line, whatever its conversation list holds', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const withoutTenant = teamsChannel('teams-no-tenant', undefined, [
