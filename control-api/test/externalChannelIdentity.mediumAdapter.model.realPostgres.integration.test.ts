@@ -1974,4 +1974,116 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       { numRuns: 16, seed: SEED }
     )
   }, 300_000)
+
+  /** The statements of the database that wait for a lock. */
+  async function lockWaitingStatements(): Promise<string[]> {
+    const { rows } = await adminPool.query<{ query: string }>(
+      `SELECT a.query FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE NOT l.granted AND a.datname = $1`,
+      [database]
+    )
+    return rows.map(row => row.query)
+  }
+
+  // R53: the key is ended (`admin_removal`) between the email link's
+  // blocked-key read and its insert. The link's in-transaction read of the key
+  // waits on the lock of the removed identity, held by a code confirm of the
+  // same person that inserts a new identity, and then sees only the removed
+  // identity: the link writes nothing and answers without a person.
+  it.each(MEDIA)(
+    'R53: a %s email link that waits on a removed identity locked by a code re-link of the same person answers without a person and writes no row',
+    async medium => {
+      await setupRun({
+        access: { TA: [0, 1, 2], TB: [0, 1, 2], SA: [0, 1, 2], SB: [0, 1, 2] },
+        grants: { own: [0, 1, 2], other: [0, 1, 2] },
+      })
+      const acct = ACCOUNTS_OF[medium][0]
+      const ch = CHANNELS_OF[medium][0]
+      // E: the email link of person 0, on another conversation than the code
+      // confirms, read the key free and is held at the first statement of its
+      // match transaction.
+      const parkE = parkPoint(
+        /FROM users\s+WHERE id = \$1 AND lifecycle_state = 'active' AND lower\(email\) = lower\(\$2\)\s+FOR SHARE/
+      )
+      const resolving = settle(
+        lockStore.run({ park: parkE }, () =>
+          resolve({ kind: 'resolve', acct, ch, named: 'own', conv: 'y', upper: false })
+        )
+      )
+      await withTimeout(parkE.reached.promise, 10_000, 'email_link_park_not_reached')
+
+      // Meanwhile person 0 links the key by code and an administrator removes it.
+      expect(await confirm({ kind: 'confirm', person: 0, acct, ch, upper: false })).toMatchObject({
+        ok: true,
+      })
+      const linkedRow = await rowOfKey(acct, 'active')
+      expect(linkedRow).not.toBeNull()
+      await expect(
+        disableVerifiedMediumAccount({ userId: linkedRow!.userId, accountId: linkedRow!.id })
+      ).resolves.toBe(true)
+      const removed = await pool.query<{ id: string }>(
+        `SELECT id FROM external_channel_identities WHERE disabled_reason = 'admin_removal'`
+      )
+      expect(removed.rows).toHaveLength(1)
+
+      // C: a second code confirm of person 0 locks the removed identity and is
+      // held before it inserts the new one.
+      const parkC = parkPoint(/INSERT INTO external_channel_identities/)
+      const relinking = settle(
+        lockStore.run({ park: parkC }, () =>
+          confirm({ kind: 'confirm', person: 0, acct, ch, upper: false })
+        )
+      )
+      await withTimeout(parkC.reached.promise, 10_000, 'code_confirm_park_not_reached')
+
+      // E's locking read of the key waits on C's lock of the removed identity.
+      parkE.release.resolve()
+      expect(await lockWaiterOrDone(resolving)).toBe('waiting')
+      const waiting = await lockWaitingStatements()
+      expect(waiting).toHaveLength(1)
+      expect(waiting[0]).toMatch(/FROM external_channel_identities[\s\S]*FOR UPDATE/)
+
+      parkC.release.resolve()
+      const relinked = await relinking
+      const resolved = await resolving
+      expect(parkE.hit).toBe(true)
+      expect(parkC.hit).toBe(true)
+      expect(relinked).toEqual({ ok: true, value: expect.objectContaining({ ok: true }) })
+
+      expect(await invariantViolations()).toEqual([])
+      // The removed identity and the code re-link's new identity, nothing else.
+      const identities = await pool.query(
+        `SELECT id, user_id, origin, disabled_reason, disabled_at IS NULL AS active
+           FROM external_channel_identities ORDER BY created_at, id`
+      )
+      expect(identities.rows).toEqual([
+        {
+          id: removed.rows[0]!.id,
+          user_id: userIds[0],
+          origin: 'code',
+          disabled_reason: 'admin_removal',
+          active: false,
+        },
+        {
+          id: expect.any(String),
+          user_id: userIds[0],
+          origin: 'code',
+          disabled_reason: null,
+          active: true,
+        },
+      ])
+      // The held link answers without a person and writes no row: the only
+      // active row is the code confirm's own row, and no projected row exists.
+      expect(resolved).toEqual({ ok: true, value: expect.objectContaining({ ok: false }) })
+      const rows = await pool.query(
+        `SELECT user_id, projected, disabled_at IS NULL AS active
+           FROM workflow_approval_medium_accounts ORDER BY created_at, id`
+      )
+      expect(rows.rows.filter(row => row.active)).toEqual([
+        { user_id: userIds[0], projected: false, active: true },
+      ])
+      expect(rows.rows.filter(row => row.projected)).toEqual([])
+    },
+    60_000
+  )
 })
