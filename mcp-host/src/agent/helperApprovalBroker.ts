@@ -59,6 +59,11 @@ export type HelperRecheck = { kind: 'run' } | { kind: 'deny'; text: string } | {
 export interface HelperCardRequest {
   parentTaskId: string
   helperKey: string
+  /**
+   * The helper's label as the card's display name shows it. The broker and
+   * the progress reporter do not redact it, so the caller passes it redacted
+   * (the executor's helper card port does).
+   */
   label: string
   approval: PendingApproval
   /** Runs when the card reaches the front of its turn's queue. The caller checks spawn denials first. */

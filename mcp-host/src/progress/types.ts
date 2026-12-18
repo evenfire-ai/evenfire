@@ -102,10 +102,12 @@ export interface ApprovalInputPreview {
 export interface SuspendedEvent {
   taskId: string
   requestId: string
-  // P1-1: the approval event carries ONLY the server-derived displayName, never
-  // the raw tool_name (mirrors the REST `pendingApproval` wire shape; the
-  // progress stream is owner-scoped). The `GET /status` endpoint lists each
-  // pending approval only by its start time (`pendingApprovals[].since`).
+  // P1-1: the approval event carries a displayName the Host built, never the
+  // raw tool_name or args (mirrors the REST `pendingApproval` wire shape; the
+  // progress stream is owner-scoped). A helper card's name also holds the
+  // helper's label, which the executor's card port redacts first. The
+  // `GET /status` endpoint lists each pending approval only by its start time
+  // (`pendingApprovals[].since`).
   displayName: string
   // U5 — 'connect_required' is a reactive OAuth-consent suspension; the default
   // HITL gate stays 'approval_required'.

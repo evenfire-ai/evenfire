@@ -82,7 +82,11 @@ export interface HelperCardPort {
   spawnDenials: SpawnDenials
   /** This helper's `denied` list: runHelper appends to it and returns it as `HelperResult.denied`. */
   denied: DeniedEntry[]
-  /** Queues a card on the parent turn: the broker's `request`, with the parent task id. */
+  /**
+   * Queues a card on the parent turn: the broker's `request`, with the parent
+   * task id and the label redacted. The broker puts the label in the card's
+   * display name as it gets it.
+   */
   request(req: Omit<HelperCardRequest, 'parentTaskId'>): Promise<HelperCardOutcome>
   /** Records a person's deny on the parent conversation, in memory. */
   recordDenial(toolName: string, userId: string): void

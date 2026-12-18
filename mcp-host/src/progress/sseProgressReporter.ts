@@ -161,8 +161,9 @@ export class SseProgressReporter implements ProgressReporter {
 
   // P1-1: takes a displayName the caller built (not the raw tool_name or
   // args), which this method does not redact. The parent's card passes the
-  // tool's display name; a helper card passes `Helper <label>: <tool name>`,
-  // with the model-chosen label already redacted by the caller.
+  // tool's display name; the helper-approval broker passes
+  // `Helper <label>: <tool name>`, whose model-chosen label the executor's
+  // helper card port redacted before the request reached the broker.
   // U5: `options` is ADDITIVE — absent → the legacy 'approval_required' gate,
   // byte-identical to before. reason==='connect_required' carries the oauth
   // mcpServerName so the desktop can open the connect flow.
