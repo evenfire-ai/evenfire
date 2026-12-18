@@ -322,7 +322,9 @@ export class HelperApprovalBroker {
         },
         'Helper card decision could not be saved'
       )
-      // The call is not run either way; only the durable record is missing.
+      // The card has settled either way: an allow runs the call and a deny
+      // keeps it from running. Only a deny saves a durable record (the
+      // parent's denial list), so only a deny reports the failed save.
       if (decision === 'deny') return { ok: false, code: 'denial_not_saved' }
     }
     return { ok: true }
