@@ -1345,7 +1345,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     it.each([
       ['a Slack row without workspace', 'slack', null],
       // Same workspace and user ids as the Slack identity's key.
-      ['a Teams row', 'teams', WORKSPACE],
+      ['a Teams row without object id', 'teams', WORKSPACE],
     ] as const)(
       '%s keeps the plain delete and the identity stays',
       async (_label, medium, scope) => {
@@ -1371,6 +1371,135 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         expect((await identities())[0]).toMatchObject({ id: identityId, active: true })
       }
     )
+  })
+
+  describe('delete of an already disabled Teams row (X23)', () => {
+    /** A Teams identity of the person and one row of its key, left disabled by the channel's deletion. */
+    async function teamsIdentityLeftByChannelDeletion(email: string) {
+      const userId = await insertUser(email)
+      const ref = addTeamsChannel('teams-a', { users: [userId] })
+      const identityId = await insertTeamsIdentity(userId)
+      const rowId = await insertTeamsAccount({ userId, ref })
+      channels.delete(ref)
+      await expect(disableCommunicationChannelAccounts(ref)).resolves.toBe(1)
+      expect(await accountSnapshot()).toEqual([
+        expect.objectContaining({ id: rowId, user_id: userId, disabled_at: expect.any(String) }),
+      ])
+      expect(await identities()).toEqual([
+        expect.objectContaining({ id: identityId, user_id: userId, active: true }),
+      ])
+      return { userId, ref, identityId, rowId }
+    }
+
+    it("R84: ends the person's identity with user_unlink when no other active row has the key", async () => {
+      const {
+        userId: ana,
+        identityId,
+        rowId,
+      } = await teamsIdentityLeftByChannelDeletion('ana@example.test')
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: rowId,
+        })
+      ).resolves.toBe(true)
+
+      expect(await accountSnapshot()).toEqual([])
+      expect(await identities()).toEqual([
+        {
+          id: identityId,
+          user_id: ana,
+          origin: 'code',
+          disabled_reason: 'user_unlink',
+          active: false,
+        },
+      ])
+    })
+
+    it('R85: leaves the identity of another person who now holds the key', async () => {
+      const ana = await insertUser('ana@example.test')
+      const bob = await insertUser('bob@example.test')
+      // Ana's identity of the key was removed by an administrator; Bob holds the
+      // key now, and no active row of the key is left.
+      const anaIdentity = await insertTeamsIdentity(ana, { reason: 'admin_removal' })
+      const bobIdentity = await insertTeamsIdentity(bob)
+      const anaRow = await insertTeamsAccount({ userId: ana })
+      await pool.query(
+        `UPDATE workflow_approval_medium_accounts SET disabled_at = now() WHERE id = $1`,
+        [anaRow]
+      )
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: anaRow,
+        })
+      ).resolves.toBe(true)
+
+      expect(await accountSnapshot()).toEqual([])
+      expect(
+        (await identities()).map(row => [row.id, row.user_id, row.disabled_reason, row.active])
+      ).toEqual([
+        [anaIdentity, ana, 'admin_removal', false],
+        [bobIdentity, bob, null, true],
+      ])
+    })
+
+    it('R86: leaves the identity when another active row has the key under another sender id', async () => {
+      const {
+        userId: ana,
+        identityId,
+        rowId,
+      } = await teamsIdentityLeftByChannelDeletion('ana@example.test')
+      // The same object id reached through a second bot: another sender id.
+      const otherRow = await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_SENDER_B,
+        ref: addTeamsChannel('teams-b', { users: [ana] }),
+        channelId: 'conv-teams-b',
+      })
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: rowId,
+        })
+      ).resolves.toBe(true)
+
+      expect((await accountSnapshot()).map(row => [row.id, row.disabled_at])).toEqual([
+        [otherRow, null],
+      ])
+      expect(await identities()).toEqual([
+        { id: identityId, user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      ])
+    })
+
+    it('a Teams row with object id NULL keeps the plain delete and the identity of the object id stays', async () => {
+      const ana = await insertUser('ana@example.test')
+      const identityId = await insertTeamsIdentity(ana)
+      const nullRow = await insertTeamsAccount({ userId: ana, objectId: null })
+      await pool.query(
+        `UPDATE workflow_approval_medium_accounts SET disabled_at = now() WHERE id = $1`,
+        [nullRow]
+      )
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: nullRow,
+        })
+      ).resolves.toBe(true)
+
+      expect(await accountSnapshot()).toEqual([])
+      expect(await identities()).toEqual([
+        { id: identityId, user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      ])
+    })
   })
 
   describe('key-wide disable and revocation through the adapter (X7, X12)', () => {
