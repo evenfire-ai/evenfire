@@ -214,13 +214,14 @@ export async function confirmTelegramProviderEventChallenge(params: {
     }
   }
   if (namedTargets.size === 0) return { ok: false, error: 'challenge_not_found' }
-  const challenge = await findMatchingTelegramProviderEventChallenge(params.code, [
-    ...namedTargets.keys(),
-  ])
+  const challenge = await findMatchingTelegramProviderEventChallenge(
+    params.code,
+    [...namedTargets.keys()],
+    params.callerHostRefs
+  )
   if ('error' in challenge) return { ok: false, error: challenge.error }
-  if (!challenge.targetId) return { ok: false, error: 'telegram_target_not_found' }
-  const pair = namedTargets.get(challenge.targetId)
-  if (!pair) throw new Error('telegram_target_not_found')
+  const pair = challenge.targetId ? namedTargets.get(challenge.targetId) : undefined
+  if (!challenge.targetId || !pair) return { ok: false, error: 'challenge_not_found' }
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: pair.name,
