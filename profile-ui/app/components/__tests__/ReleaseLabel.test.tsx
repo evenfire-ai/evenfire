@@ -45,7 +45,7 @@ describe('ReleaseLabel', () => {
     expect(await screen.findByText('Release unavailable')).toBeInTheDocument()
   })
 
-  // The portal's package version is a per-commit counter, not a release
+  // The portal's package version is a service counter raised at release, not a release
   // coordinate. Showing it here is the defect this component replaced.
   it('never falls back to the profile-ui package version', async () => {
     api.getDesktopRelease.mockRejectedValue(new Error('401 Unauthorized'))

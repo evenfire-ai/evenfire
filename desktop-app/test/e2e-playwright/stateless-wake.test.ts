@@ -1,63 +1,32 @@
 /// <reference path="../../src/renderer.d.ts" />
-// Desktop prewarm and recovery UX for a suspended stateless host.
+// Desktop wake-on-selection and recovery UX for a suspended stateless host.
 //
 // This spec is the final Playwright phase of scripts/e2e/e2e-stateless-suspend-wake.sh.
 // It drives the real Desktop app through the existing authenticated route and
-// verifies catalog-time prewarm, conversation continuity, branch-aware wake/retry
+// verifies that the session list leaves the host asleep, the wake on selection,
+// conversation continuity, branch-aware wake/retry
 // handling, and composer recovery. The bash phase owns the Kubernetes
 // suspended-host precondition before Electron starts; this spec must run through
 // that combined gate rather than being reported as a standalone cold-start test.
 //
-// ─────────────────────────────────────────────────────────────────────────────
-// KNOWN RED in this repository (Scenarios 4 and 5), for a reason unrelated to
-// the wake/lifecycle behavior this spec exists to prove.
+// One Electron app is shared by the serial scenarios of a pass (worker-scoped
+// fixtures below), so a pass logs in through the UI once. control-api charges
+// every password attempt, successful ones included, against a 5-per-15-minutes
+// budget (control-api/src/services/auth/passwordAdmissionState.ts): pass 1
+// spends global setup + this login + the Scenario 4 re-login = 3, pass 2 = 2.
 //
-// This spec was brought over by migration commit e0014958c together with the
-// host-lifecycle work, but the renderer contracts it reads were NOT brought
-// over with it. This tree's `desktop-app/ui/` is byte-identical to its own dev
-// branch (`git diff` over `desktop-app/ui/` is empty for this branch), so this
-// is NOT a runtime regression introduced here — the DOM contracts simply never
-// existed in this lineage.
-//
-// Absent DOM contracts (used here / present in this tree's renderer):
-//   data-chat-id                          10 / 0
-//   aria-current on message-list           3 / 0
-//   region "Latest sessions for selected
-//     agent"                               2 / 0
-// `ChatThread.tsx` renders `message-list` with only `data-testid` + `className`.
-//
-// Observed failure: Scenario 4 fails in readActiveChatId() below — `aria-current`
-// resolved null across 123 attempts. Scenario 5 never ran as a consequence.
-//
-// Why this is NOT fixed by adding the attributes: the three contracts are the
-// visible surface of an entire un-ported renderer lineage, not a missing
-// attribute. The upstream sessions region is driven by a catalog-knowledge
-// recovery model that does not exist here at all — `catalogKnowledge` has 46
-// references upstream and 0 in this tree, and `ChatListContext` additionally
-// lacks `serverOnlySessionRecoveryBlocked`,
-// `acknowledgeServerOnlySessionRecovery`, and the `CatalogKnowledge` type. In
-// total 40 files diverge under `desktop-app/ui/src`, including 10 issue-791
-// renderer test files that are absent here (ChatThread.issue791,
-// useChatListController.issue791, useAgentChatController.issue791,
-// reconcileChat.remoteAbsent, sendAgentMessage.scope.issue791, and others).
-//
-// Concretely, this tree renders the skeleton whenever `chatListLoading` is set,
-// blanking every `button[data-chat-id]`, whereas upstream guards it with
-// `chatListLoading && !sortedChats.length` so cached sessions stay visible
-// during a post-wake catalog refresh — which is exactly what
-// readSessionButtonChatIds() (≥2 session buttons after a re-suspend) leans on.
-// Porting only the attributes would therefore add unpinned production code
-// while these scenarios stayed red. Closing this properly means porting the
-// issue-791 renderer lineage (ChatListContext + useChatListController +
-// reconcileChat + sessionFsm and their tests), not patching the DOM.
-//
-// DO NOT weaken, relax, or delete the assertions in readActiveChatId(),
-// expectSessionButtonVisible(), readSessionButtonChatIds(), or
-// openExistingSession() to make these scenarios go green. They encode the real
-// two-chat continuity contract. Port the renderer lineage, or assert on a
-// contract this tree actually exposes.
-// ─────────────────────────────────────────────────────────────────────────────
-import { expect, loginAs, test } from './fixtures.js'
+// Chat identity uses the contracts this renderer exposes: a chat is renamed to
+// a run-scoped title through the sidebar, reopened with its `Open <title>`
+// row, recognised as active by `.nav-latest-session.active`, and mapped to its
+// chat id through the renderer bridge (`window.clerum.chat.list`), the same id
+// the host lists in `rpc.listSessions`. This renderer does not keep cached
+// sessions visible during a catalog refresh, so no scenario asserts it; that
+// behaviour is tracked by #827 (with #1109).
+import { type ElectronApplication, type Page, type TestInfo, test as base } from '@playwright/test'
+import { expect, launchFreshElectron, loginAs } from './fixtures.js'
+import { agentDisplayName } from './helpers/agentIdentity.js'
+import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
+import { fleetRowHostRefs } from './helpers/fleetRowHostRefs.js'
 import { openAgentsPage } from './navigationHelpers.js'
 
 const HOST_REF =
@@ -67,6 +36,61 @@ const HOST_REF =
 // step 10). Same historical env name the fixtures use; the leg drives the
 // visible email/password screen via loginAs() — no Keychain, no storage injection.
 const E2E_EMAIL = process.env.E2E_DEV_LOGIN_EMAIL || 'test@clerum.io'
+
+// One app and one UI login per pass (see the header). `dialogs` stays
+// test-scoped: each scenario records the dialogs raised during its own journey
+// and removes its listener, so listeners do not pile up on the shared page.
+const test = base.extend<{ dialogs: string[] }, { sharedApp: ElectronApplication; appPage: Page }>({
+  sharedApp: [
+    async ({}, use) => {
+      const app = await launchFreshElectron()
+      try {
+        // Before the login, so the boot's own calls are recorded too.
+        await recordHostIpc(app)
+        await use(app)
+      } finally {
+        await app.close()
+      }
+    },
+    { scope: 'worker', timeout: 120_000 },
+  ],
+  appPage: [
+    async ({ sharedApp }, use) => {
+      const page = await sharedApp.firstWindow()
+      await page.waitForLoadState('domcontentloaded')
+      await loginAs(page, E2E_EMAIL)
+      await use(page)
+    },
+    { scope: 'worker', timeout: 120_000 },
+  ],
+  dialogs: async ({ appPage }, use) => {
+    const seen: string[] = []
+    const onDialog = (dialog: import('@playwright/test').Dialog) => {
+      seen.push(dialog.message())
+      void dialog.dismiss()
+    }
+    appPage.on('dialog', onDialog)
+    try {
+      await use(seen)
+    } finally {
+      appPage.off('dialog', onDialog)
+    }
+  },
+})
+
+// Scenario 4 names its two chats with a run id shared by both passes, so the
+// second pass (a new Electron process) finds the same chats. The bash gate
+// passes its RUN_ID to both passes.
+function sessionTitle(label: 'A' | 'B'): string {
+  const runId = process.env.E2E_STATELESS_RUN_ID
+  if (!runId) {
+    throw new Error(
+      '[stateless-wake] E2E_STATELESS_RUN_ID is not set — scripts/e2e/e2e-stateless-suspend-wake.sh ' +
+        'passes the same id to both Playwright passes so cycle 2 can find the cycle-1 chats.'
+    )
+  }
+  return `stateless-wake ${runId} ${label}`
+}
 
 // Which suspend/wake cycle this Playwright pass is proving. The bash gate runs
 // the spec twice: cycle 1 (every scenario except the repeat-cycle one) and,
@@ -90,10 +114,15 @@ const WAKE_VISIBLE_TIMEOUT = 270_000
 // composer-recovery waits so a targeted assertion fails before the outer
 // test.setTimeout, giving a precise failure rather than a blanket timeout.
 const TURN_TIMEOUT = 120_000
-const CATALOG_PREWARM_TIMEOUT = 90_000
-// Scenario 4 re-suspends the host in-spec before its cold burst: Scenario 0's
-// catalog prewarm consumes the bash gate's one-shot suspended precondition, so
-// the cold contract needs a fresh replicas-0 state. A FIXED bounded idle at the
+const CATALOG_WAKE_TIMEOUT = 90_000
+// Scenario 0 samples the wake-free status probe for this long while only the
+// session list is shown: a host the list woke would answer within it.
+const SCENARIO0_ASLEEP_WINDOW_MS = 60_000
+const SCENARIO0_SAMPLE_INTERVAL_MS = 5_000
+// Scenario 4 re-suspends the host in-spec before its cold burst: Scenario 0
+// ends by selecting a chat of the agent, which wakes it and consumes the bash
+// gate's one-shot suspended precondition, so the cold contract needs a fresh
+// replicas-0 state. A FIXED bounded idle at the
 // ceiling (no early probe — a probe is itself a wake that would burn the cold
 // state) lets the aggressive HCC test cadences (idle floor 1m + drain + poll,
 // set by the bash gate) scale the host to 0. Deterministic over fast, per the
@@ -110,12 +139,38 @@ type HostRuntimeSignal = {
   error: string | null
 }
 
+// The row shows only the agent's display name, so the hostRef is addressed by
+// its `data-agent-ref` attribute.
+const statelessAgentRow = (appPage: import('@playwright/test').Page) =>
+  appPage.locator(`.agents-table-row-clickable[data-agent-ref=${JSON.stringify(HOST_REF)}]`)
+
+// The chat the bash phase's turns wrote on HOST_REF, and a token only the
+// input of its last turn carries. The bash gate passes both, so Scenario 0 can
+// require that exact session in the list and open it.
+function seededSession(): { chatId: string; marker: string } {
+  const chatId = process.env.E2E_STATELESS_SEEDED_CHAT_ID
+  const marker = process.env.E2E_STATELESS_SEEDED_MARKER
+  if (!chatId || !marker) {
+    throw new Error(
+      '[stateless-wake] E2E_STATELESS_SEEDED_CHAT_ID / E2E_STATELESS_SEEDED_MARKER are not set — ' +
+        'scripts/e2e/e2e-stateless-suspend-wake.sh passes the thread its turns wrote and the token ' +
+        'of its last input.'
+    )
+  }
+  return { chatId, marker }
+}
+
+const seededSessionRow = (appPage: Page, chatId: string) =>
+  appPage.locator(
+    `[data-testid="latest-session-row"][data-agent-ref=${JSON.stringify(HOST_REF)}]` +
+      `[data-chat-id=${JSON.stringify(chatId)}]`
+  )
+
 async function openStatelessAgent(appPage: import('@playwright/test').Page): Promise<void> {
   await openAgentsPage(appPage)
-  const chatInput = appPage.getByTestId('chat-input')
-  const agentLink = appPage.locator('.agents-table-row-clickable', { hasText: HOST_REF })
+  const agentLink = statelessAgentRow(appPage)
   const emptyState = appPage.locator('text=No agents available')
-  await expect(agentLink.first().or(emptyState)).toBeVisible({ timeout: 20_000 })
+  await expect(agentLink.or(emptyState)).toBeVisible({ timeout: 20_000 })
   if (await emptyState.isVisible()) {
     throw new Error(
       `[stateless-wake] No agents available for the E2E user — the stateless host "${HOST_REF}" ` +
@@ -123,41 +178,29 @@ async function openStatelessAgent(appPage: import('@playwright/test').Page): Pro
     )
   }
 
-  const agentRow = agentLink.first()
+  const agentRow = agentLink
   await expect(
     agentRow,
     `[stateless-wake] Expected authorized agent row for "${HOST_REF}" in Desktop Agents.`
   ).toBeVisible({ timeout: 20_000 })
 
-  await agentRow.getByRole('button', { name: `More actions for ${HOST_REF}` }).click()
-  const actionsMenu = appPage.getByRole('menu')
-  await expect(actionsMenu).toBeVisible({ timeout: 10_000 })
-  const newChatAction = actionsMenu
-    .getByRole('button', { name: /^New chat$/ })
-    .or(actionsMenu.getByRole('menuitem', { name: /^New chat$/ }))
-  await expect(newChatAction).toBeVisible({ timeout: 10_000 })
-  await newChatAction.click()
-
-  await chatInput.waitFor({ state: 'visible', timeout: 30_000 })
-  await expect(appPage.getByRole('button', { name: /^Switch chat agent$/ })).toContainText(
-    HOST_REF,
-    { timeout: 30_000 }
-  )
+  await startAgentChatFromFleet(appPage, HOST_REF)
 }
 
 // The bash phase establishes the FIRST suspended-host precondition before
 // Electron starts: E2E_STATELESS_SUSPENDED is set only after the enclosing bash
-// gate has proved state=suspended, replicas=0, and no running host pod. Scenario
-// 0's catalog prewarm then legitimately WAKES the host (wake-eligible catalog
-// ops), consuming that one-shot cold state. Scenario 4 therefore re-establishes a
+// gate has proved state=suspended, replicas=0, and no running host pod. The
+// session list comes from the session catalog and does not wake any host;
+// Scenario 0 ends by selecting a chat of the agent, which legitimately WAKES the
+// host and consumes that one-shot cold state. Scenario 4 therefore re-establishes a
 // fresh replicas-0 state in-spec with a deliberate FIXED bounded idle (see
 // SCENARIO4_IDLE_RESUSPEND_MS) — mirroring the real user journey (idle → the host
 // suspends under the aggressive HCC test cadences → the user returns and bursts).
-// This spec still never queries Kubernetes: the cold burst's own prewarm response
-// (probeStatelessPrewarm → 202 'wake-requested', control-api Postgres-backed) is the
+// This spec still never queries Kubernetes: the cold burst's own wake response
+// (probeStatelessWake → 202 'wake-requested', control-api Postgres-backed) is the
 // authoritative replicas-0 proof, not a K8s read. resolveWakeOutcome still drives the
 // message retry/response verification in Scenario 4 and Scenario 5, but is no longer
-// the mode oracle. Desktop proves catalog prewarm before the user selects the agent.
+// the mode oracle. Desktop wakes the host when the user selects one of its chats.
 function requireSuspendPrecondition(): void {
   if (process.env.E2E_STATELESS_SUSPENDED !== '1') {
     throw new Error(
@@ -168,12 +211,85 @@ function requireSuspendPrecondition(): void {
   }
 }
 
-async function visibleAgentNames(appPage: import('@playwright/test').Page): Promise<string[]> {
+type HostIpcCall = { channel: string; hostRef: string; at: number }
+
+// The renderer bridge is frozen by the context bridge, so the calls that reach
+// a host are recorded in main: the handlers of the two host channels the old
+// session list used are wrapped where Electron keeps them.
+const RECORDED_HOST_CHANNELS = ['rpc:listSessions', 'rpc:wakeHost'] as const
+
+async function recordHostIpc(app: ElectronApplication): Promise<void> {
+  await app.evaluate(({ ipcMain }, channels) => {
+    const handlers = (
+      ipcMain as unknown as {
+        _invokeHandlers?: Map<string, (event: unknown, ...args: unknown[]) => unknown>
+      }
+    )._invokeHandlers
+    if (!handlers) throw new Error('[stateless-wake] ipcMain handlers are not reachable')
+    const calls: Array<{ channel: string; hostRef: string; at: number }> = []
+    ;(globalThis as { __hostIpcCalls?: typeof calls }).__hostIpcCalls = calls
+    for (const channel of channels) {
+      const handler = handlers.get(channel)
+      if (!handler) throw new Error(`[stateless-wake] no handler for ${channel}`)
+      handlers.set(channel, (event, ...args) => {
+        const first = args[0]
+        const hostRef =
+          typeof first === 'string'
+            ? first
+            : String((first as { hostRef?: unknown } | undefined)?.hostRef ?? '')
+        calls.push({ channel, hostRef, at: Date.now() })
+        return handler(event, ...args)
+      })
+    }
+  }, RECORDED_HOST_CHANNELS)
+}
+
+async function hostIpcCalls(app: ElectronApplication): Promise<HostIpcCall[]> {
+  return app.evaluate(() => {
+    const calls = (globalThis as { __hostIpcCalls?: HostIpcCall[] }).__hostIpcCalls
+    // A missing recorder must not read as "no host was called".
+    if (!calls) throw new Error('[stateless-wake] the host-call recorder is not installed')
+    return calls.slice()
+  })
+}
+
+/** The agent of the active row of the session list, if any. */
+async function activeSessionAgent(appPage: Page): Promise<string | null> {
   return appPage
-    .locator('.agents-table-row-clickable')
-    .evaluateAll(rows =>
-      rows.map(row => row.querySelector('strong')?.textContent?.trim() || '').filter(Boolean)
-    )
+    .locator('.nav-latest-session.active')
+    .first()
+    .getAttribute('data-agent-ref', { timeout: 1_000 })
+    .catch(() => null)
+}
+
+/**
+ * Every agent whose chat the boot auto-select opened, once the selection held
+ * still for three samples. The session the bash phase's turns wrote must be on
+ * screen first: without it the scenario would watch a host sleep with nothing
+ * shown that could wake it, and any other agent's row would stand in for it.
+ */
+async function settledBootSelection(appPage: Page, seededChatId: string): Promise<Set<string>> {
+  const opened = new Set<string>()
+  await expect(
+    seededSessionRow(appPage, seededChatId),
+    `[stateless-wake] The session list must show the session the bash phase wrote on "${HOST_REF}" ` +
+      `(${seededChatId}) before Scenario 0 can claim that showing it leaves the host asleep.`
+  ).toBeVisible({ timeout: 30_000 })
+  let previous = await activeSessionAgent(appPage)
+  if (previous) opened.add(previous)
+  let stable = 0
+  for (let sample = 0; sample < 30 && stable < 3; sample += 1) {
+    await appPage.waitForTimeout(2_000)
+    const current = await activeSessionAgent(appPage)
+    if (current) opened.add(current)
+    stable = current === previous ? stable + 1 : 0
+    previous = current
+  }
+  return opened
+}
+
+async function visibleAgentHostRefs(appPage: import('@playwright/test').Page): Promise<string[]> {
+  return appPage.locator('.agents-table-row-clickable').evaluateAll(fleetRowHostRefs)
 }
 
 async function readHostRuntimeSignal(
@@ -211,11 +327,26 @@ async function readHostRuntimeSignal(
   )
 }
 
-test('Scenario 0 — authenticated catalog prewarms every visible agent before selection', async ({
+test('Scenario 0 — the session list leaves a suspended agent asleep until a chat is selected', async ({
   appPage,
+  sharedApp,
 }, testInfo) => {
-  test.setTimeout(150_000)
+  test.setTimeout(240_000)
   requireSuspendPrecondition()
+
+  // The app starts on a chat tab, and the session list's auto-select may open
+  // the newest catalog chat. Opening a chat wakes its host by design: if it
+  // belongs to the stateless agent, its "suspended" samples cannot measure
+  // anything, so they stop asserting, the window still runs in full for the
+  // other hosts, and the scenario ends as skipped once their calls are
+  // asserted, instead of passing without a measurement. Playwright still exits
+  // 0 on a skip; the bash gate reads its JSON report and prints the scenario as
+  // SKIPPED (not measured), never as PASSED.
+  const seeded = seededSession()
+  const bootOpened = await settledBootSelection(appPage, seeded.chatId)
+  const statelessChatOpenedReason =
+    `[stateless-wake] The session list auto-selected a chat of "${HOST_REF}", which wakes it by ` +
+    'design: Scenario 0 cannot observe that host asleep in this run.'
 
   const agentNames = await test.step('open Agents without selecting a stateless chat', async () => {
     await openAgentsPage(appPage)
@@ -223,53 +354,128 @@ test('Scenario 0 — authenticated catalog prewarms every visible agent before s
       timeout: 20_000,
     })
     await expect(
-      appPage.locator('.agents-table-row-clickable', { hasText: HOST_REF }).first(),
+      statelessAgentRow(appPage),
       `[stateless-wake] Expected authorized agent row for "${HOST_REF}" before any stateless chat interaction.`
     ).toBeVisible({ timeout: 20_000 })
-    const names = await visibleAgentNames(appPage)
+    const names = await visibleAgentHostRefs(appPage)
     expect(names, 'Agents page should expose at least one visible authorized agent').toContain(
       HOST_REF
     )
     return names
   })
 
-  const signals = new Map<string, HostRuntimeSignal>()
-  await test.step('assert catalog prewarm made every visible host runtime reachable', async () => {
-    await expect
-      .poll(
-        async () => {
-          const latest = await Promise.all(
-            agentNames.map(agentName => readHostRuntimeSignal(appPage, agentName, agentNames))
-          )
-          latest.forEach(signal => signals.set(signal.hostRef, signal))
-          const blocked = latest.filter(signal => !signal.ready)
-          if (blocked.length === 0) return 'ready'
-          return blocked
-            .map(signal => `${signal.hostRef}:${signal.error || signal.agentState || 'not-ready'}`)
-            .join('|')
-        },
-        {
-          timeout: CATALOG_PREWARM_TIMEOUT,
-          intervals: [500, 1_000, 2_000],
-          message:
-            'Desktop login/catalog must make every visible authorized host reachable before the user selects the stateless agent.',
+  // The list is read from the session catalog, which never touches a host: no
+  // wake and no host session listing happen for it. The wake-free status probe
+  // is the observable — a suspended host stays unreachable for the whole window.
+  const samples: HostRuntimeSignal[] = []
+  await test.step('the stateless host stays suspended while only the list is shown', async () => {
+    const deadline = Date.now() + SCENARIO0_ASLEEP_WINDOW_MS
+    let statelessChatNoted = false
+    while (Date.now() < deadline) {
+      const signal = await readHostRuntimeSignal(appPage, HOST_REF, agentNames)
+      samples.push(signal)
+      // An auto-select that lands late still opens a chat: its agent is
+      // excluded from the attribution below, like the boot's.
+      const active = await activeSessionAgent(appPage)
+      if (active) bootOpened.add(active)
+      // Its host is then awake by design, so its samples stop asserting; the
+      // window still runs to its end, because the attribution below must cover
+      // every other host for the full window, not just until this chat opened.
+      if (bootOpened.has(HOST_REF)) {
+        if (!statelessChatNoted) {
+          statelessChatNoted = true
+          testInfo.annotations.push({
+            type: 'stateless-chat-opened',
+            description: statelessChatOpenedReason,
+          })
         }
-      )
-      .toBe('ready')
+      } else {
+        expect(
+          signal.ready,
+          `The session list must not wake "${HOST_REF}" before a chat is selected (sample ${samples.length}).`
+        ).toBe(false)
+      }
+      await appPage.waitForTimeout(SCENARIO0_SAMPLE_INTERVAL_MS)
+    }
   })
 
+  // Since launch: a host listing or a wake that reached a host whose chat was
+  // never opened can only come from the list. The active row is sampled every
+  // few seconds, so a chat opened and left between two samples would read as
+  // the list's; nothing in this window opens chats besides the auto-select.
+  const listCalls = (await hostIpcCalls(sharedApp)).filter(call => !bootOpened.has(call.hostRef))
   expect(
-    signals.get(HOST_REF)?.ready,
-    `Catalog prewarm must make the requested stateless host "${HOST_REF}" reachable before selection.`
-  ).toBe(true)
+    listCalls,
+    'The session list must not list sessions on, nor wake, any host before a chat is selected.'
+  ).toEqual([])
+  if (bootOpened.has(HOST_REF)) {
+    await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
+    test.skip(true, statelessChatOpenedReason)
+  }
 
-  const payload = { host_ref: HOST_REF, agentNames, signals: Array.from(signals.values()) }
-  console.log(`[StatelessCatalogPrewarm] ${JSON.stringify(payload)}`)
-  await testInfo.attach('stateless-catalog-prewarm', {
+  await test.step('opening the seeded session from the list wakes its host', async () => {
+    const row = seededSessionRow(appPage, seeded.chatId)
+    await expect(row).toBeVisible({ timeout: 20_000 })
+    await row.getByRole('button', { name: /^Open / }).click()
+    await expect(
+      appPage.locator(`.nav-latest-session.active[data-chat-id=${JSON.stringify(seeded.chatId)}]`),
+      'the seeded session must become the open chat'
+    ).toBeVisible({ timeout: 30_000 })
+    await expect
+      .poll(async () => (await readHostRuntimeSignal(appPage, HOST_REF, agentNames)).ready, {
+        timeout: CATALOG_WAKE_TIMEOUT,
+        intervals: [500, 1_000, 2_000],
+        message: `Selecting a chat of "${HOST_REF}" must wake its host.`,
+      })
+      .toBe(true)
+    // Positive control for the recorder: the empty list of host calls above
+    // only counts if a call it should see is seen.
+    await expect
+      .poll(
+        async () =>
+          (await hostIpcCalls(sharedApp)).some(
+            call => call.channel === 'rpc:wakeHost' && call.hostRef === HOST_REF
+          ),
+        {
+          timeout: 10_000,
+          message: `The host-call recorder must record the wake that selecting "${HOST_REF}" sent.`,
+        }
+      )
+      .toBe(true)
+    // The woken host serves the session's own transcript: its last input is
+    // there once, in the open chat.
+    const lastInput = appPage
+      .getByTestId('message-list')
+      .getByTestId('user-message')
+      .filter({ hasText: seeded.marker })
+    await expect(
+      lastInput,
+      `the transcript of the seeded session must show its last input (${seeded.marker})`
+    ).toHaveCount(1, { timeout: WAKE_VISIBLE_TIMEOUT })
+    await expect(lastInput).toBeVisible()
+  })
+
+  await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
+})
+
+async function attachListNoWakeSamples(
+  testInfo: TestInfo,
+  agentNames: string[],
+  bootOpened: Set<string>,
+  samples: HostRuntimeSignal[]
+): Promise<void> {
+  const payload = {
+    host_ref: HOST_REF,
+    agentNames,
+    bootOpened: [...bootOpened],
+    samples,
+  }
+  console.log(`[StatelessListNoWake] ${JSON.stringify(payload)}`)
+  await testInfo.attach('stateless-list-no-wake', {
     body: JSON.stringify(payload, null, 2),
     contentType: 'application/json',
   })
-})
+}
 
 // A send exercises exactly one of two real branches. We resolve which one by
 // racing the delivered-response signal against the waking-state affordance,
@@ -312,7 +518,7 @@ async function recordMode(
   testInfo: import('@playwright/test').TestInfo,
   scenario: string,
   mode: 'warm' | 'cold',
-  // Optional raw evidence for the derived mode (e.g. the authoritative prewarm
+  // Optional raw evidence for the derived mode (e.g. the authoritative wake
   // response behind a Scenario-4 classification). Merged into the emitted
   // [StatelessWakeJourney] line so the orchestrator audit reads the raw signal
   // alongside the derived verdict.
@@ -374,18 +580,11 @@ async function expectComposerAcceptsFreshInput(
   return idleSendButton
 }
 
-test('Scenario 1 — catalog-prewarmed stateless conversation continues after selection', async ({
+test('Scenario 1 — a stateless conversation woken by its selection continues', async ({
   appPage,
+  dialogs,
 }, testInfo) => {
   test.setTimeout(360_000)
-
-  // Attach the dialog listener BEFORE any send so no unhandled dialog can slip
-  // past between opening the agent and the first interaction.
-  const dialogs: string[] = []
-  appPage.on('dialog', dialog => {
-    dialogs.push(dialog.message())
-    void dialog.dismiss()
-  })
 
   // N5 — cheap env guard before any expensive UI navigation.
   requireSuspendPrecondition()
@@ -418,15 +617,9 @@ test('Scenario 1 — catalog-prewarmed stateless conversation continues after se
 
 test('Scenario 2 — wake/retry branch handling is safe; composer never gets stuck', async ({
   appPage,
+  dialogs,
 }, testInfo) => {
   test.setTimeout(360_000)
-
-  // Attach the dialog listener BEFORE the first send.
-  const dialogs: string[] = []
-  appPage.on('dialog', dialog => {
-    dialogs.push(dialog.message())
-    void dialog.dismiss()
-  })
 
   // N5 — cheap env guard before any expensive UI navigation.
   requireSuspendPrecondition()
@@ -463,15 +656,9 @@ test('Scenario 2 — wake/retry branch handling is safe; composer never gets stu
 
 test('Scenario 3 — end-to-end wake journey (observability probe, not a latency gate)', async ({
   appPage,
+  dialogs,
 }, testInfo) => {
   test.setTimeout(360_000)
-
-  // Attach the dialog listener BEFORE the send.
-  const dialogs: string[] = []
-  appPage.on('dialog', dialog => {
-    dialogs.push(dialog.message())
-    void dialog.dismiss()
-  })
 
   // N5 — cheap env guard before any expensive UI navigation.
   requireSuspendPrecondition()
@@ -567,10 +754,11 @@ test('Scenario 3 — end-to-end wake journey (observability probe, not a latency
   })
 })
 
-// Reads the server-side session catalog through the SAME wake-capable RPC the
-// workspace uses (`GET …/sessions`, now `host:session:read` + `host:wake:write`,
-// issue #791). Returns a structured result so a wake 403 or transport failure
-// FAILS the caller loudly instead of collapsing to an empty list.
+// Reads the host's own session list through its wake-capable RPC
+// (`GET …/sessions`, `host:session:read` + `host:wake:write`, issue #791), not
+// the session catalog the sidebar reads. Returns a structured result so a wake
+// 403 or transport failure FAILS the caller loudly instead of collapsing to an
+// empty list.
 async function readStatelessSessionIds(
   appPage: import('@playwright/test').Page
 ): Promise<{ error: string | null; chatIds: string[] }> {
@@ -591,9 +779,33 @@ async function readStatelessSessionIds(
   }, HOST_REF)
 }
 
-// Loads the host-level model list through the wake-capable RPC (`GET …/models`,
-// now `host:session:read` + `host:wake:write`). A structured error surfaces a
-// wake 403; a `null` model list is a legitimate compat outcome, not a failure.
+// rpc-proxy's answers to a read that reaches a cold host, as the main-process
+// RpcProxyClient projects them (`<op> failed (<status>): <body excerpt>`).
+// A wake-capable read (listSessions carries host:wake:write) holds until the
+// host is up or the hold deadline answers the structured 503 host_waking. A
+// held read whose retry runs out of the remaining hold budget on a host that
+// is up but slow gets the 504 instead (respondUpstreamUnavailable). Both apply
+// to any read riding a hold.
+const HOST_WAKING_REJECTION = /\(503\): \{"code":"host_waking"/
+const HELD_RETRY_TIMEOUT = /\(504\): \{"error":"Gateway Timeout"\}/
+// The chat-less model list deliberately carries no wake scope (it loads on
+// mount and focus, which are not gestures that may wake the host). Before any
+// wake entry exists rpc-proxy answers it with the pre-wake 502
+// (respondUpstreamUnavailable); riding an existing hold it gets the 503.
+const NO_WAKE_READ_REJECTION = /\(502\): \{"error":"Upstream host unavailable"\}/
+
+// A read during a cold wake succeeds or gets the answer its scopes allow; null
+// is success. A 401/403 or any other error fails the burst.
+function isColdReadOutcome(error: string | null, wakeCapable: boolean): boolean {
+  if (error === null || HOST_WAKING_REJECTION.test(error) || HELD_RETRY_TIMEOUT.test(error)) {
+    return true
+  }
+  return !wakeCapable && NO_WAKE_READ_REJECTION.test(error)
+}
+
+// Loads the host-level model list with no chat (`GET …/models`, observation
+// scope `host:session:read`, no wake scope). A structured error surfaces a 403;
+// a `null` model list is a legitimate compat outcome, not a failure.
 async function probeStatelessHostModels(
   appPage: import('@playwright/test').Page
 ): Promise<{ error: string | null; modelCount: number | null }> {
@@ -611,145 +823,141 @@ async function probeStatelessHostModels(
   }, HOST_REF)
 }
 
-// Fires the app's own wake op (window.clerum.rpc.prewarmHost → POST …/wake) as a
+// Fires the app's own wake op (window.clerum.rpc.wakeHost → POST …/wake) as a
 // member of the cold burst, and returns its raw response. The 202 `wake-requested`
 // status is control-api's Postgres-backed AUTHORITATIVE signal that the host was
 // SUSPENDED at first touch — robust to the transparent sub-hold-deadline wakes that
 // blind the UI waking-state oracle (a fast rpc-proxy wake-and-hold returns the LLM
 // reply with no visible waking-state, so the affordance never renders). `active`
-// (200) means the host was already warm. `skipped` ('cooldown'/'in-flight' — the
-// app's own useHostPrewarmController may prewarm on chat mount; the 60s cooldown
-// clears across the 180s idle, and any residual collision surfaces here) or a
-// missing status is INDETERMINATE — the caller MUST fail loud, never classify warm.
-async function probeStatelessPrewarm(appPage: import('@playwright/test').Page): Promise<{
+// (200) means the host was already warm. The probe asks with `fresh` so main's
+// 60s wake cache cannot hand back an answer from before the idle window.
+// `unavailable` (with its reason) or a missing status is INDETERMINATE — the
+// caller MUST fail loud, never classify warm.
+async function probeStatelessWake(appPage: import('@playwright/test').Page): Promise<{
   error: string | null
   status: string | null
-  skipped: string | null
-  requested: boolean | null
 }> {
   return appPage.evaluate(async hostRef => {
     try {
-      const result = await window.clerum.rpc.prewarmHost(hostRef)
+      const result = await window.clerum.rpc.wakeHost(hostRef, { fresh: true })
       return {
-        // AppService.prewarmHost surfaces operational failures as a RESOLVED
-        // result ({ requested: false, error }), not a throw, so the catch below
-        // never sees them. Propagate result.error here or the indeterminate
-        // diagnostics would drop the real cause behind a status='null'.
-        error: typeof result?.error === 'string' ? result.error : null,
-        status: typeof result?.status === 'string' ? result.status : null,
-        skipped: typeof result?.skipped === 'string' ? result.skipped : null,
-        requested: typeof result?.requested === 'boolean' ? result.requested : null,
+        // AppService.wakeHost resolves operational failures as `unavailable`
+        // with a reason rather than throwing; surface that reason as the error
+        // so the indeterminate diagnostics keep the real cause.
+        error: result?.status === 'unavailable' ? `unavailable: ${result.reason}` : null,
+        status:
+          typeof result?.status === 'string' && result.status !== 'unavailable'
+            ? result.status
+            : null,
       }
     } catch (error) {
       return {
         error: error instanceof Error ? error.message : String(error),
         status: null,
-        skipped: null,
-        requested: null,
       }
     }
   }, HOST_REF)
 }
 
-// Navigate to the dedicated agent view (no active chat) where the visible
-// "Latest sessions for selected agent" region renders — the same path the sibling
-// stateless-watch-session-continuity spec uses (Agents → Open details → Go to
-// Chat). Returns the region locator so callers can assert on session buttons by
-// data-chat-id. isDedicatedAgentView is `!activeChatId` (ChatThread.tsx), so this
-// view is the only place the session list is visible.
-async function openDedicatedAgentSessions(
-  appPage: import('@playwright/test').Page
-): Promise<import('@playwright/test').Locator> {
+// Leave the chat view for Agents, so a later check proves the sidebar still
+// lists the sessions after navigating away and back. The sidebar renders on
+// every route (SidebarNav), so the session rows stay reachable from here.
+async function navigateAwayToAgents(appPage: import('@playwright/test').Page): Promise<void> {
   await openAgentsPage(appPage)
   await expect(appPage.getByRole('heading', { name: /^Agents$/ })).toBeVisible({ timeout: 20_000 })
-  const detailsButton = appPage.getByRole('button', {
-    name: `Open details for ${HOST_REF}`,
-    exact: true,
-  })
-  await expect(detailsButton).toHaveCount(1)
-  await expect(detailsButton).toBeVisible({ timeout: 30_000 })
-  await expect(detailsButton).toBeEnabled()
-  await detailsButton.click()
-  await expect(appPage.getByRole('region', { name: 'Agent details' })).toBeVisible({
-    timeout: 20_000,
-  })
-  const goToChat = appPage.getByRole('button', { name: 'Go to Chat', exact: true })
-  await expect(goToChat).toBeVisible({ timeout: 20_000 })
-  await expect(goToChat).toBeEnabled()
-  await goToChat.click()
-  await expect(appPage.getByTestId('chat-input')).toBeVisible({ timeout: 30_000 })
-  await expect(appPage.getByRole('button', { name: /^Switch chat agent$/ })).toContainText(
-    HOST_REF,
-    { timeout: 30_000 }
-  )
-  const sessions = appPage.getByRole('region', { name: 'Latest sessions for selected agent' })
-  await expect(sessions).toBeVisible({ timeout: 30_000 })
-  return sessions
 }
 
-// The active chat's message-list carries aria-current='true' and a UUID
-// data-chat-id once a chat is selected (ChatThread.tsx). Returns that identity.
-//
-// KNOWN-RED SITE: this tree's ChatThread.tsx renders `message-list` with only
-// `data-testid` + `className`, so the `aria-current` expectation below is where
-// Scenario 4 fails. See the KNOWN RED block in this file's header for why the
-// fix is a renderer-lineage port and not a DOM patch. Do NOT relax these two
-// assertions to make the scenario pass.
-async function readActiveChatId(appPage: import('@playwright/test').Page): Promise<string> {
-  const messageList = appPage.getByTestId('message-list')
-  await expect(messageList).toHaveAttribute('aria-current', 'true', { timeout: TURN_TIMEOUT })
-  await expect(messageList).toHaveAttribute('data-chat-id', CHAT_UUID_RE, { timeout: TURN_TIMEOUT })
-  const chatId = await messageList.getAttribute('data-chat-id')
+// The chat id the renderer bridge stores for a titled chat on HOST_REF. Exactly
+// one chat may carry the title, and its id must be a UUID: the same id
+// rpc.listSessions reports for the host's session.
+async function chatIdForTitle(
+  appPage: import('@playwright/test').Page,
+  title: string
+): Promise<string> {
+  let ids: string[] = []
+  await expect
+    .poll(
+      async () => {
+        const chats = await appPage.evaluate(hostRef => window.clerum.chat.list(hostRef), HOST_REF)
+        ids = chats.filter(chat => chat.title === title).map(chat => chat.id)
+        return ids.length
+      },
+      { timeout: 20_000, message: `exactly one local chat titled "${title}" on ${HOST_REF}` }
+    )
+    .toBe(1)
+  const [chatId] = ids
   if (!chatId || !CHAT_UUID_RE.test(chatId)) {
-    throw new Error('[stateless-wake] active chat did not expose a UUID chat identity')
+    throw new Error(`[stateless-wake] chat "${title}" did not expose a UUID chat identity`)
   }
   return chatId
 }
 
-// B1 — assert a chat identity is visible in the "Latest sessions" list, not only
-// reported by the RPC. Reuses the sibling's `button[data-chat-id="..."]` pattern.
-async function expectSessionButtonVisible(
-  sessions: import('@playwright/test').Locator,
-  chatId: string
+// Name the active chat and return its identity. The active sidebar row must be
+// a HOST_REF session; after the rename its `Open <title>` button is that row's.
+async function nameActiveChat(
+  appPage: import('@playwright/test').Page,
+  title: string
+): Promise<string> {
+  const row = appPage.locator('.nav-latest-session.active')
+  await expect(row).toHaveCount(1, { timeout: TURN_TIMEOUT })
+  // The row's visible agent label is its display name, so its identity is read
+  // from `data-agent-ref`.
+  await expect(row).toHaveAttribute('data-agent-ref', HOST_REF)
+  // Rename is visually hidden until the row is hovered or holds keyboard focus.
+  await row.hover()
+  await row.getByRole('button', { name: /^Rename / }).click()
+  const input = appPage.getByRole('textbox', { name: 'Rename session', exact: true })
+  await expect(input).toBeVisible()
+  await input.fill(title)
+  await input.press('Enter')
+  await expect(row.getByRole('button', { name: `Open ${title}`, exact: true })).toBeVisible({
+    timeout: 30_000,
+  })
+  return chatIdForTitle(appPage, title)
+}
+
+// B1 — a chat is visible in the sidebar session list as a HOST_REF session, not
+// only reported by the RPC. The sidebar reads the session catalog, which does
+// not touch the host, so the bound does not cover a wake.
+async function expectSessionVisible(
+  appPage: import('@playwright/test').Page,
+  title: string
 ): Promise<void> {
-  const button = sessions.locator(`button[data-chat-id="${chatId}"]`)
+  const button = appPage.getByRole('button', { name: `Open ${title}`, exact: true })
   await expect(
     button,
-    `Session identity ${chatId} must be visible in the "Latest sessions" list`
-  ).toHaveCount(1)
+    `Session "${title}" must be visible in the sidebar session list`
+  ).toHaveCount(1, { timeout: WAKE_VISIBLE_TIMEOUT })
   await expect(button).toBeVisible()
+  const row = appPage.locator('.nav-latest-session', { has: button })
+  await expect(row).toHaveAttribute('data-agent-ref', HOST_REF)
 }
 
-// Read the chat identities currently rendered as session buttons. Waits (bounded)
-// until at least two are listed — on a re-suspended host the catalog is served
-// through the wake-capable read, so this resolves after that wake; a genuinely
-// empty catalog fails the caller's assertion loudly rather than silently.
-async function readSessionButtonChatIds(
-  sessions: import('@playwright/test').Locator
-): Promise<string[]> {
-  const buttons = sessions.locator('button[data-chat-id]')
-  await expect(buttons.nth(1)).toBeVisible({ timeout: WAKE_VISIBLE_TIMEOUT })
-  const ids = await buttons.evaluateAll(nodes =>
-    nodes.map(node => node.getAttribute('data-chat-id') || '').filter(Boolean)
-  )
-  return [...new Set(ids)]
-}
-
-// Click a listed session and confirm it became the active chat (its identity
-// moves onto the message-list). Leaves the dedicated view for the thread view.
+// Click a listed session and confirm it became the active chat: its row is the
+// active one, the conversation breadcrumb shows the catalog name, and its title still
+// maps to the same chat identity. The "Switch chat agent" selector is not used:
+// the renderer shows it only on the new-chat landing (no active chat).
 async function openExistingSession(
   appPage: import('@playwright/test').Page,
-  sessions: import('@playwright/test').Locator,
+  title: string,
   chatId: string
 ): Promise<void> {
-  const button = sessions.locator(`button[data-chat-id="${chatId}"]`)
-  await expect(button).toHaveCount(1)
-  await expect(button).toBeVisible()
+  await expectSessionVisible(appPage, title)
+  const button = appPage.getByRole('button', { name: `Open ${title}`, exact: true })
   await expect(button).toBeEnabled()
   await button.click()
-  const messageList = appPage.getByTestId('message-list')
-  await expect(messageList).toHaveAttribute('data-chat-id', chatId, { timeout: 30_000 })
-  await expect(messageList).toHaveAttribute('aria-current', 'true')
+  await expect(
+    appPage
+      .locator('.nav-latest-session.active')
+      .getByRole('button', { name: `Open ${title}`, exact: true })
+  ).toBeVisible({ timeout: 30_000 })
+  await expect(appPage.getByRole('navigation', { name: 'Chat breadcrumb' })).toContainText(
+    await agentDisplayName(appPage, HOST_REF),
+    { timeout: 30_000 }
+  )
+  expect(await chatIdForTitle(appPage, title), `"${title}" must keep its chat identity`).toBe(
+    chatId
+  )
 }
 
 // SF2 — transcript continuity through the visible UI: the earlier assistant reply
@@ -813,35 +1021,29 @@ async function logoutViaUi(appPage: import('@playwright/test').Page): Promise<vo
 // list-sessions + load-models + send-message burst driven against the FIRST cold
 // wake (chat A, replicas 0), the VISIBLE session list carrying both identities
 // before and after navigation, VISIBLE transcript continuity, a usable model
-// picker, and a logout/login continuity cycle. The session/model reads now carry
-// host:wake:write, so the reads must not 403, must not fabricate an empty session
-// list, and must not lose either chat's identity across navigation or the auth
-// cycle. The repeat suspend/wake cycle (step 11) is Scenario 5, driven by the
+// picker, and a logout/login continuity cycle. The session read carries
+// host:wake:write and the chat-less model read only host:session:read; neither
+// may 403, the session read must not fabricate an empty session list, and
+// neither chat's identity may be lost across navigation or the auth cycle.
+// The repeat suspend/wake cycle (step 11) is Scenario 5, driven by the
 // bash gate's second pass after a fresh suspension.
 test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-chat continuity across nav + login', async ({
   appPage,
+  dialogs,
 }, testInfo) => {
   test.setTimeout(720_000)
-
-  // Attach the dialog listener BEFORE any send so no unhandled wake dialog slips
-  // past the whole journey.
-  const dialogs: string[] = []
-  appPage.on('dialog', dialog => {
-    dialogs.push(dialog.message())
-    void dialog.dismiss()
-  })
 
   // N5 — cheap env guard before any expensive UI navigation.
   requireSuspendPrecondition()
 
   // Chat A — the first distinct conversation, driven as a CONCURRENT cold burst
-  // against a genuinely replicas-0 host. Scenario 0's prewarm already woke the
-  // host, so we first re-suspend it in-spec: open the agent composer (a wake),
+  // against a genuinely replicas-0 host. Scenario 0's chat selection already woke
+  // the host, so we first re-suspend it in-spec: open the agent composer (a wake),
   // then idle for a FIXED bounded window so the aggressive HCC test cadences scale
   // it back to 0. No early probe send during the idle — a probe is itself a wake
   // that would burn the cold state. SF1: the concurrent list-sessions +
   // load-models burst then runs against THIS in-flight cold wake, so the
-  // wake-scoped reads are exercised while the host is actually waking — not
+  // session and model reads are exercised while the host is actually waking — not
   // against an already-warm host.
   await openStatelessAgent(appPage)
   const chatInput = appPage.getByTestId('chat-input')
@@ -875,75 +1077,85 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   const markerA = `WAKE_S4_A_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerA}`)
   // FOUR concurrent ops as the first touch against the (now re-suspended) host: the
-  // authoritative wake (prewarmHost) + the two wake-scoped reads + the send. Keep
-  // the click LAST so the explicit prewarm and reads race the send's own
+  // authoritative wake (wakeHost) + the session and model reads + the send. Keep
+  // the click LAST so the explicit wake and reads race the send's own
   // server-side reactive wake (rpc-proxy wake-and-hold) — a strictly harder
   // exercise of the coordinator dedup (the Desktop mirror of bash Test 6). The
-  // prewarm's status is the cold/warm oracle; the UI waking-state affordance is NOT
+  // wake's status is the cold/warm oracle; the UI waking-state affordance is NOT
   // used for the mode because a transparent sub-hold-deadline wake never renders it.
-  const [prewarmDuringColdWake, sessionsDuringColdWake, modelsDuringColdWake] = await Promise.all([
-    probeStatelessPrewarm(appPage),
+  const [wakeDuringColdWake, sessionsDuringColdWake, modelsDuringColdWake] = await Promise.all([
+    probeStatelessWake(appPage),
     readStatelessSessionIds(appPage),
     probeStatelessHostModels(appPage),
     sendButton.click(),
   ])
+  // listSessions may outlast the wake hold (503 host_waking); the chat-less
+  // model list cannot wake the host and may get the pre-wake 502. A 403 or any
+  // other error still fails the burst, and both reads must succeed once the
+  // host has answered the send (below).
   expect(
-    sessionsDuringColdWake.error,
+    isColdReadOutcome(sessionsDuringColdWake.error, true),
     `[stateless-wake] concurrent listSessions during the COLD wake must not 403/fail — ${sessionsDuringColdWake.error}`
-  ).toBeNull()
+  ).toBe(true)
   expect(
-    modelsDuringColdWake.error,
+    isColdReadOutcome(modelsDuringColdWake.error, false),
     `[stateless-wake] concurrent getHostModels during the COLD wake must not 403/fail — ${modelsDuringColdWake.error}`
-  ).toBeNull()
+  ).toBe(true)
 
-  // Authoritative cold/warm classification from the app's own prewarm response
+  // Authoritative cold/warm classification from the app's own wake response
   // (control-api Postgres-backed). 'wake-requested' (202) proves the host was
-  // SUSPENDED at first touch; 'active' (200) proves it was already warm. An error,
-  // a `skipped` (cooldown/in-flight), or a missing/unknown status is INDETERMINATE
+  // SUSPENDED at first touch; 'active' (200) proves it was already warm. An error
+  // (including `unavailable`) or a missing/unknown status is INDETERMINATE
   // — fail loud naming the reason, never silently classify warm.
-  // Every indeterminate throw below carries the FULL raw prewarm payload
-  // (status + skipped + requested + error) so a classification failure is
+  // Every indeterminate throw below carries the FULL raw wake payload
+  // (status + error) so a classification failure is
   // debuggable from the log alone, not just the single field that branched.
-  const rawPrewarmA = JSON.stringify(prewarmDuringColdWake)
+  const rawWakeA = JSON.stringify(wakeDuringColdWake)
   let modeA: 'warm' | 'cold'
-  if (prewarmDuringColdWake.error) {
+  if (wakeDuringColdWake.error) {
     throw new Error(
-      `[stateless-wake] Scenario 4 prewarm oracle errored (${prewarmDuringColdWake.error}); ` +
-        `cannot classify the cold burst. INDETERMINATE — not warm. Raw prewarm payload: ` +
-        `${rawPrewarmA}. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
+      `[stateless-wake] Scenario 4 wake oracle errored (${wakeDuringColdWake.error}); ` +
+        `cannot classify the cold burst. INDETERMINATE — not warm. Raw wake payload: ` +
+        `${rawWakeA}. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
     )
-  } else if (prewarmDuringColdWake.skipped) {
-    throw new Error(
-      `[stateless-wake] Scenario 4 prewarm was skipped='${prewarmDuringColdWake.skipped}' ` +
-        `(cooldown or in-flight collision with the app's own prewarm controller), so it ` +
-        `returned no authoritative wake status. INDETERMINATE — never classified as warm. ` +
-        `Raw prewarm payload: ${rawPrewarmA}. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
-    )
-  } else if (prewarmDuringColdWake.status === 'wake-requested') {
+  } else if (wakeDuringColdWake.status === 'wake-requested') {
     modeA = 'cold'
-  } else if (prewarmDuringColdWake.status === 'active') {
+  } else if (wakeDuringColdWake.status === 'active') {
     modeA = 'warm'
   } else {
     throw new Error(
-      `[stateless-wake] Scenario 4 prewarm returned a non-classifiable status=` +
-        `'${prewarmDuringColdWake.status}' (expected 'wake-requested' | 'active'). INDETERMINATE. ` +
-        `Raw prewarm payload: ${rawPrewarmA}.`
+      `[stateless-wake] Scenario 4 wake returned a non-classifiable status=` +
+        `'${wakeDuringColdWake.status}' (expected 'wake-requested' | 'active'). INDETERMINATE. ` +
+        `Raw wake payload: ${rawWakeA}.`
     )
   }
-  // Audit trail: emit the RAW prewarm response alongside the derived mode.
+  // Audit trail: emit the RAW wake response alongside the derived mode.
   await recordMode(testInfo, 'scenario-4-chat-a-cold-burst', modeA, {
-    prewarm: {
-      status: prewarmDuringColdWake.status,
-      skipped: prewarmDuringColdWake.skipped,
-      requested: prewarmDuringColdWake.requested,
-      error: prewarmDuringColdWake.error,
+    wake: {
+      status: wakeDuringColdWake.status,
+      error: wakeDuringColdWake.error,
     },
   })
   // Await the marker reply for continuity (chatIdA + the transcript legs below need
   // the turn to complete). resolveWakeOutcome covers both the transparent-warm and
   // the visible-waking-state retry paths; its return value is intentionally NOT the
-  // mode oracle — the prewarm status above is authoritative.
+  // mode oracle — the wake status above is authoritative.
   await resolveWakeOutcome(appPage, markerA)
+  // The host has answered the send, so it is up: the burst's reads now succeed.
+  // Polled (bounded) so a read still settling behind the proof of life is not a
+  // false red; a persistent failure, 403 included, still fails with its message.
+  await expect
+    .poll(async () => (await readStatelessSessionIds(appPage)).error, {
+      message: '[stateless-wake] listSessions after the COLD wake must succeed',
+      timeout: TURN_TIMEOUT,
+    })
+    .toBeNull()
+  await expect
+    .poll(async () => (await probeStatelessHostModels(appPage)).error, {
+      message: '[stateless-wake] getHostModels after the COLD wake must succeed',
+      timeout: TURN_TIMEOUT,
+    })
+    .toBeNull()
   // Scenario 4 is the runtime proof of THIS PR's core contract — a CONCURRENT
   // session/model/message burst against a SUSPENDED host (the wake-displacement
   // fix). A warm burst proves nothing about it, so fail loud rather than record a
@@ -951,8 +1163,8 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // a warm outcome means it stayed up.
   expect(
     modeA,
-    `[stateless-wake] Scenario 4 cold burst took the WARM branch (prewarm status=` +
-      `'${prewarmDuringColdWake.status}') after a fixed ` +
+    `[stateless-wake] Scenario 4 cold burst took the WARM branch (wake status=` +
+      `'${wakeDuringColdWake.status}') after a fixed ` +
       `${Math.round(SCENARIO4_IDLE_RESUSPEND_MS / 1000)}s in-spec idle. This scenario ` +
       `must exercise the concurrent-on-COLD contract (replicas-0 wake-displacement). ` +
       `The aggressive HCC test cadences from the bash gate (idle floor 1m + drain + ` +
@@ -961,7 +1173,8 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
       `${idleStartedAt} → ${idleEndedAt}.`
   ).toBe('cold')
   await expectComposerIdleReady(appPage, chatInput)
-  const chatIdA = await readActiveChatId(appPage)
+  const titleA = sessionTitle('A')
+  const chatIdA = await nameActiveChat(appPage, titleA)
 
   // Chat B — a SECOND distinct conversation on the same agent (New chat again).
   // The host is warm now, so this send exercises the warm path.
@@ -972,15 +1185,14 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   const modeB = await resolveWakeOutcome(appPage, markerB)
   await recordMode(testInfo, 'scenario-4-chat-b', modeB)
   await expectComposerIdleReady(appPage, chatInput)
-  const chatIdB = await readActiveChatId(appPage)
+  const titleB = sessionTitle('B')
+  const chatIdB = await nameActiveChat(appPage, titleB)
   expect(chatIdA, 'the two chats must have distinct server identities').not.toBe(chatIdB)
 
-  // B1 (a) — BEFORE the post-warm burst, assert BOTH chat identities are visible
-  // in the "Latest sessions" region (not only through the RPC read). The region
-  // renders only in the dedicated agent view, so navigate there first.
-  let sessions = await openDedicatedAgentSessions(appPage)
-  await expectSessionButtonVisible(sessions, chatIdA)
-  await expectSessionButtonVisible(sessions, chatIdB)
+  // B1 (a) — BEFORE the post-warm burst, assert BOTH chats are visible in the
+  // sidebar session list (not only through the RPC read).
+  await expectSessionVisible(appPage, titleA)
+  await expectSessionVisible(appPage, titleB)
 
   // Keep the RPC session read as the transport-level no-403 + identity proof.
   const before = await readStatelessSessionIds(appPage)
@@ -994,12 +1206,12 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
     'both chat identities must surface in the server session list'
   ).toBe(true)
 
-  // Reopen chat B (leaving the dedicated view) so the composer + model picker are
-  // mounted for the warm-path burst and the SF3 model proof.
-  await openExistingSession(appPage, sessions, chatIdB)
+  // Reopen chat B from the sidebar so the composer + model picker are mounted
+  // for the warm-path burst and the SF3 model proof.
+  await openExistingSession(appPage, titleB, chatIdB)
 
   // SF3 — the model list must be genuinely usable, not merely "did not 403".
-  // Assert a positive model count over the wake-capable RPC AND drive the visible
+  // Assert a positive model count over the model-list RPC AND drive the visible
   // model picker to prove selectable options render.
   const modelsWarm = await probeStatelessHostModels(appPage)
   expect(
@@ -1013,8 +1225,8 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   await exerciseVisibleModelPicker(appPage)
 
   // Post-warm concurrent burst (kept — one warm turn): list sessions + load
-  // models while a third send drives the composer, proving the wake-capable reads
-  // stay 200 even while a send is in flight, and the send is not double-forwarded
+  // models while a third send drives the composer, proving the session and model
+  // reads stay 200 even while a send is in flight, and the send is not double-forwarded
   // (SF4).
   const markerC = `WAKE_S4_C_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerC}`)
@@ -1046,11 +1258,11 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   await expect(chatBList.getByText(`Reply with exactly: ${markerC}`)).toHaveCount(1)
   await expect(chatBList.getByTestId('agent-response').filter({ hasText: markerC })).toHaveCount(1)
 
-  // Step 9 + B1 (b) — navigate away to Agents and back into the dedicated sessions
-  // view; assert BOTH identities are STILL visible in the session list.
-  sessions = await openDedicatedAgentSessions(appPage)
-  await expectSessionButtonVisible(sessions, chatIdA)
-  await expectSessionButtonVisible(sessions, chatIdB)
+  // Step 9 + B1 (b) — navigate away to Agents; assert BOTH chats are STILL
+  // visible in the sidebar session list.
+  await navigateAwayToAgents(appPage)
+  await expectSessionVisible(appPage, titleA)
+  await expectSessionVisible(appPage, titleB)
   const after = await readStatelessSessionIds(appPage)
   expect(
     after.error,
@@ -1067,10 +1279,10 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // SF2 — transcript continuity through the VISIBLE UI: reopen chat A, then chat
   // B, and assert each earlier assistant reply is still rendered in message-list
   // (not merely chatId set-membership).
-  await openExistingSession(appPage, sessions, chatIdA)
+  await openExistingSession(appPage, titleA, chatIdA)
   await expectAssistantMarkerRendered(appPage, markerA)
-  sessions = await openDedicatedAgentSessions(appPage)
-  await openExistingSession(appPage, sessions, chatIdB)
+  await navigateAwayToAgents(appPage)
+  await openExistingSession(appPage, titleB, chatIdB)
   await expectAssistantMarkerRendered(appPage, markerB)
   await expectAssistantMarkerRendered(appPage, markerC)
 
@@ -1080,13 +1292,12 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   // assert both identities and their transcript content survive the auth cycle.
   await logoutViaUi(appPage)
   await loginAs(appPage, E2E_EMAIL)
-  sessions = await openDedicatedAgentSessions(appPage)
-  await expectSessionButtonVisible(sessions, chatIdA)
-  await expectSessionButtonVisible(sessions, chatIdB)
-  await openExistingSession(appPage, sessions, chatIdA)
+  await expectSessionVisible(appPage, titleA)
+  await expectSessionVisible(appPage, titleB)
+  await openExistingSession(appPage, titleA, chatIdA)
   await expectAssistantMarkerRendered(appPage, markerA)
-  sessions = await openDedicatedAgentSessions(appPage)
-  await openExistingSession(appPage, sessions, chatIdB)
+  await navigateAwayToAgents(appPage)
+  await openExistingSession(appPage, titleB, chatIdB)
   await expectAssistantMarkerRendered(appPage, markerB)
 
   // No unhandled wake dialog across the entire journey.
@@ -1113,28 +1324,27 @@ function requireSecondCyclePass(): void {
 
 test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (second cycle)', async ({
   appPage,
+  dialogs,
 }, testInfo) => {
   test.setTimeout(600_000)
-
-  const dialogs: string[] = []
-  appPage.on('dialog', dialog => {
-    dialogs.push(dialog.message())
-    void dialog.dismiss()
-  })
 
   requireSecondCyclePass()
   requireSuspendPrecondition()
 
   // The chats from the first pass persist server-side across the second suspend.
-  // Opening the dedicated session view serves the catalog through the wake-capable
-  // read; a re-suspended host must therefore surface >= 2 prior sessions here
-  // without a 403 or a false-empty catalog.
-  const sessions = await openDedicatedAgentSessions(appPage)
-  const priorIds = await readSessionButtonChatIds(sessions)
+  // The sidebar list comes from the session catalog, which does not depend on
+  // the host: a re-suspended host must still be listed with both Scenario 4
+  // chats, without a 403 or a false-empty list.
+  const priorTitles = [sessionTitle('A'), sessionTitle('B')]
+  const priorIds: string[] = []
+  for (const title of priorTitles) {
+    await expectSessionVisible(appPage, title)
+    priorIds.push(await chatIdForTitle(appPage, title))
+  }
   expect(
-    priorIds.length,
-    'the >=2 chats created in the first cycle must survive a SECOND suspend/wake'
-  ).toBeGreaterThanOrEqual(2)
+    new Set(priorIds).size,
+    'the 2 chats created in the first cycle must survive a SECOND suspend/wake'
+  ).toBe(2)
 
   const catalog = await readStatelessSessionIds(appPage)
   expect(
@@ -1143,19 +1353,19 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   ).toBeNull()
   expect(
     new Set(catalog.chatIds).size,
-    'the wake-capable session catalog must still report both prior chats after a second suspend'
+    "the host's own session list must still report both prior chats after a second suspend"
   ).toBeGreaterThanOrEqual(2)
 
   // Reopen the first prior chat: its transcript (a prior assistant reply) must
   // still render — continuity BEFORE the measured second wake. This reopen is a
-  // wake-capable read, so it (and the Playwright login/mount prewarm) may leave
+  // wake-capable read, so it (and the direct host session read above) may leave
   // the host warm; the in-spec re-suspension below restores a genuine replicas-0
   // state before the measured cold burst.
   const [targetChatId] = priorIds
   if (!targetChatId) {
     throw new Error('[stateless-wake] cycle-2 session catalog exposed no prior chat to reopen')
   }
-  await openExistingSession(appPage, sessions, targetChatId)
+  await openExistingSession(appPage, priorTitles[0], targetChatId)
   const messageList = appPage.getByTestId('message-list')
   const priorResponse = messageList.getByTestId('agent-response').first()
   await expect(
@@ -1166,8 +1376,8 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   await expect(priorResponse).not.toHaveClass(/chat-bubble--error/)
 
   // Deliberate in-spec re-suspension, IDENTICAL to Scenario 4's established
-  // pattern. The catalog + reopen reads above legitimately woke the host, and the
-  // Playwright preflight/login/mount prewarm may already have warmed it, so
+  // pattern. The direct host session read and the reopen above legitimately woke
+  // the host, and the Playwright preflight may already have warmed it, so
   // measuring the second wake right now would race a still-warm host (the cycle-2
   // warm-flake). Idle for a FIXED bounded window so the aggressive HCC test
   // cadences (idle floor 1m + drain + poll, set by the bash gate) scale the host
@@ -1199,8 +1409,8 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
 
   // Drive the SECOND wake through the UI as a CONCURRENT cold burst on the FIRST
   // post-idle send into the SAME existing thread: the authoritative wake
-  // (prewarmHost) races the send's own server-side reactive wake, exactly like
-  // Scenario 4. Keep the click LAST. The prewarm 202 'wake-requested' is the
+  // (wakeHost) races the send's own server-side reactive wake, exactly like
+  // Scenario 4. Keep the click LAST. The wake's 202 'wake-requested' is the
   // cold/warm oracle (control-api Postgres-backed); the UI waking-state affordance
   // is NOT used for the mode because a transparent sub-hold-deadline wake never
   // renders it.
@@ -1208,49 +1418,37 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   const sendButton = appPage.getByRole('button', { name: /send message/i })
   const markerCycle2 = `WAKE_S5_${Date.now()}`
   await chatInput.fill(`Reply with exactly: ${markerCycle2}`)
-  const [prewarmSecondCycle] = await Promise.all([
-    probeStatelessPrewarm(appPage),
-    sendButton.click(),
-  ])
+  const [wakeSecondCycle] = await Promise.all([probeStatelessWake(appPage), sendButton.click()])
 
-  // Authoritative cold/warm classification from the app's own prewarm response.
+  // Authoritative cold/warm classification from the app's own wake response.
   // 'wake-requested' (202) proves the host was SUSPENDED at first touch; 'active'
-  // (200) proves it was already warm. An error, a `skipped` (cooldown/in-flight),
+  // (200) proves it was already warm. An error (including `unavailable`)
   // or a missing/unknown status is INDETERMINATE — fail loud naming the reason and
   // the full raw payload, never silently classify warm.
-  const rawPrewarm5 = JSON.stringify(prewarmSecondCycle)
+  const rawWake5 = JSON.stringify(wakeSecondCycle)
   let mode: 'warm' | 'cold'
-  if (prewarmSecondCycle.error) {
+  if (wakeSecondCycle.error) {
     throw new Error(
-      `[stateless-wake] Scenario 5 prewarm oracle errored (${prewarmSecondCycle.error}); ` +
-        `cannot classify the second-cycle wake. INDETERMINATE — not warm. Raw prewarm ` +
-        `payload: ${rawPrewarm5}. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
+      `[stateless-wake] Scenario 5 wake oracle errored (${wakeSecondCycle.error}); ` +
+        `cannot classify the second-cycle wake. INDETERMINATE — not warm. Raw wake ` +
+        `payload: ${rawWake5}. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
     )
-  } else if (prewarmSecondCycle.skipped) {
-    throw new Error(
-      `[stateless-wake] Scenario 5 prewarm was skipped='${prewarmSecondCycle.skipped}' ` +
-        `(cooldown or in-flight collision with the app's own prewarm controller), so it ` +
-        `returned no authoritative wake status. INDETERMINATE — never classified as warm. ` +
-        `Raw prewarm payload: ${rawPrewarm5}. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
-    )
-  } else if (prewarmSecondCycle.status === 'wake-requested') {
+  } else if (wakeSecondCycle.status === 'wake-requested') {
     mode = 'cold'
-  } else if (prewarmSecondCycle.status === 'active') {
+  } else if (wakeSecondCycle.status === 'active') {
     mode = 'warm'
   } else {
     throw new Error(
-      `[stateless-wake] Scenario 5 prewarm returned a non-classifiable status=` +
-        `'${prewarmSecondCycle.status}' (expected 'wake-requested' | 'active'). INDETERMINATE. ` +
-        `Raw prewarm payload: ${rawPrewarm5}.`
+      `[stateless-wake] Scenario 5 wake returned a non-classifiable status=` +
+        `'${wakeSecondCycle.status}' (expected 'wake-requested' | 'active'). INDETERMINATE. ` +
+        `Raw wake payload: ${rawWake5}.`
     )
   }
-  // Audit trail: emit the RAW prewarm response alongside the derived mode.
+  // Audit trail: emit the RAW wake response alongside the derived mode.
   await recordMode(testInfo, 'scenario-5-second-cycle', mode, {
-    prewarm: {
-      status: prewarmSecondCycle.status,
-      skipped: prewarmSecondCycle.skipped,
-      requested: prewarmSecondCycle.requested,
-      error: prewarmSecondCycle.error,
+    wake: {
+      status: wakeSecondCycle.status,
+      error: wakeSecondCycle.error,
     },
   })
   // Scenario 5 is the REPEAT suspend/wake proof: the second cycle must exercise a
@@ -1259,15 +1457,15 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   // exercised.
   expect(
     mode,
-    `[stateless-wake] Scenario 5 second-cycle burst took the WARM branch (prewarm status=` +
-      `'${prewarmSecondCycle.status}') after a fixed ` +
+    `[stateless-wake] Scenario 5 second-cycle burst took the WARM branch (wake status=` +
+      `'${wakeSecondCycle.status}') after a fixed ` +
       `${Math.round(SCENARIO4_IDLE_RESUSPEND_MS / 1000)}s in-spec idle. The repeat cycle must ` +
       `exercise a second replicas-0 wake; a warm burst means the host never re-suspended and ` +
       `the repeat-cold contract was NOT exercised. Idle window: ${idleStartedAt} → ${idleEndedAt}.`
   ).toBe('cold')
   // resolveWakeOutcome drives the transparent-warm / visible-waking-state retry and
   // verifies the marker reply completed; its return value is intentionally NOT the
-  // mode oracle — the prewarm status above is authoritative.
+  // mode oracle — the wake status above is authoritative.
   await resolveWakeOutcome(appPage, markerCycle2)
   await expectComposerIdleReady(appPage, chatInput)
 

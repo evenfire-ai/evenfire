@@ -1,4 +1,9 @@
-import { controlApiRequest } from '../controlApiClient.js'
+import {
+  ControlApiError,
+  type ControlApiQuery,
+  controlApiRequest,
+  isControlApiInvalidSession,
+} from '../controlApiClient.js'
 import { ChannelMapping, TeamDirectoryResult, TeamRole, UserAgentsResponse } from '../types.js'
 
 export function normalizeChannels(input: unknown): ChannelMapping {
@@ -79,10 +84,16 @@ export async function switchTeam(
   try {
     membership = await controlApiRequest<{ team_id: string; role: TeamRole; team_name: string }>(
       'GET',
-      `/external/users/${userId}/memberships/${nextTeamId}`,
+      `/external/users/${userId}/memberships/${encodeURIComponent(nextTeamId)}`,
       { userSessionToken: sessionToken }
     )
-  } catch {
+  } catch (error) {
+    // control-api answers an ended session on this route with a bare 401
+    // (requireValidExternalSessionToken), the same body its service-credential guard
+    // sends; neither is "not a member". Both reach the client as that 401, a 503 as is.
+    if (error instanceof ControlApiError && (error.status === 401 || error.status === 503)) {
+      throw error
+    }
     return null
   }
 
@@ -97,9 +108,9 @@ export async function switchTeam(
         teamId: membership.team_id,
         role,
       },
+      userSessionToken: sessionToken,
     }
   )
-
   return {
     token,
     team: {
@@ -129,7 +140,19 @@ export async function getMe(userId: string, teamId: string, sessionToken: string
         channels: normalizeChannels(result.profile.channels),
       },
     }
-  } catch {
+  } catch (error) {
+    // Exceptions to the dev error mapping:
+    // - control-api's `invalid_session` envelope: the session was revoked (password
+    //   change, logout, revocation) and must reach the client as that 401, so it
+    //   re-authenticates instead of reading "not found";
+    // - a 503 outage is forwarded as is.
+    // Everything else, a bare 401 included, reads as "not found" as on dev. A bare
+    // 401 is dev control-api's answer for an ended session; this edge's control-api
+    // sends a bare 401 only when it refuses the edge's own service credential. No body
+    // tells the two apart, and this route does not read the refusal's header
+    // (isControlApiServiceCredentialRejection), so neither is answered as an outage.
+    if (isControlApiInvalidSession(error)) throw error
+    if (error instanceof ControlApiError && error.status === 503) throw error
     return null
   }
 }
@@ -144,6 +167,31 @@ export async function getMyContexts(userId: string, sessionToken: string) {
 
 export async function getMyAgents(userId: string, sessionToken: string) {
   return controlApiRequest<UserAgentsResponse>('GET', `/external/users/${userId}/agents`, {
+    userSessionToken: sessionToken,
+  })
+}
+
+// The session catalog routes relay control-api's answer as is: the item, the
+// cursor and the per-item hide result are the contract package's, validated by
+// control-api, and the desktop parses them with the same package.
+export async function listMySessions(
+  userId: string,
+  query: ControlApiQuery,
+  sessionToken: string
+): Promise<unknown> {
+  return controlApiRequest<unknown>('GET', `/external/users/${userId}/sessions`, {
+    query,
+    userSessionToken: sessionToken,
+  })
+}
+
+export async function hideMySessions(
+  userId: string,
+  items: unknown,
+  sessionToken: string
+): Promise<unknown> {
+  return controlApiRequest<unknown>('POST', `/external/users/${userId}/sessions/hidden`, {
+    body: { items },
     userSessionToken: sessionToken,
   })
 }

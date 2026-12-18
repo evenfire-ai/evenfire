@@ -5,6 +5,8 @@ import { type ElectronApplication, type Page, expect, test } from '@playwright/t
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { fleetAgentActions } from './helpers/agentIdentity.js'
+import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
 import {
   type AgentGfsFixtures,
   assertGfsInfraHealthy,
@@ -118,11 +120,7 @@ function functionalWorkloadTemplate(template: Json | undefined): Json | undefine
   return functional
 }
 
-async function hostSnapshot(
-  deploymentName: string,
-  hostName: string,
-  requireStatelessSqlite: boolean
-): Promise<HostSnapshot> {
+async function hostSnapshot(deploymentName: string, hostName: string): Promise<HostSnapshot> {
   const [deployment, host, podList] = await Promise.all([
     jsonAsync(['-n', 'mcp-host', 'get', `deployment/${deploymentName}`, '-o', 'json']),
     jsonAsync(['-n', 'mcp-host', 'get', `host/${hostName}`, '-o', 'json']),
@@ -142,13 +140,14 @@ async function hostSnapshot(
   if (!workspace?.mountPath || !claimName) {
     throw new Error(`${hostName} lost its workspace PVC declaration`)
   }
-  if (requireStatelessSqlite) {
-    const sqliteMount = container?.volumeMounts?.find(
-      (item: Json) => item.name === workspace.name && item.mountPath === sqliteDir
+  // Every lifecycle mounts the PVC root once and keeps state.db there (#825).
+  const workspaceMounts = (container?.volumeMounts ?? []).filter(
+    (item: Json) => item.name === workspace.name
+  )
+  if (workspaceMounts.length !== 1 || workspace.subPath || sqliteDir !== workspace.mountPath) {
+    throw new Error(
+      `${hostName} does not mount the workspace PVC root once with CLERUM_SESSION_DB_DIR at it`
     )
-    if (!sqliteDir || sqliteMount?.subPath !== 'state') {
-      throw new Error(`${hostName} lost its dedicated SQLite subPath mount`)
-    }
   }
   const claim = await jsonAsync(['-n', 'mcp-host', 'get', `pvc/${claimName}`, '-o', 'json'])
   const livePods = (podList.items ?? []).filter((item: Json) => !item.metadata?.deletionTimestamp)
@@ -342,7 +341,7 @@ async function waitForStateless(
   const started = Date.now()
   for (;;) {
     if (shouldStop?.()) throw new Error(`Stopped waiting for ${STATELESS_HOST}=${desired}`)
-    const snapshot = await hostSnapshot(STATELESS_HOST, STATELESS_HOST, true)
+    const snapshot = await hostSnapshot(STATELESS_HOST, STATELESS_HOST)
     if (shouldStop?.()) throw new Error(`Stopped waiting for ${STATELESS_HOST}=${desired}`)
     const matched =
       desired === 'suspended'
@@ -517,27 +516,16 @@ async function settleHccRuntimeIdentity(hostName: string): Promise<void> {
 
 async function newChat(page: Page, hostName: string): Promise<void> {
   await openAgentsPage(page)
-  await page.getByRole('button', { name: `More actions for ${hostName}`, exact: true }).click()
-  const menu = page.getByRole('menu')
-  const newChatAction = menu
-    .getByRole('button', { name: /^New chat$/ })
-    .or(menu.getByRole('menuitem', { name: /^New chat$/ }))
-  await expect(newChatAction).toBeVisible({ timeout: 15_000 })
-  await newChatAction.click()
-  await expect(page.getByRole('textbox', { name: 'Agent message composer' })).toBeVisible({
-    timeout: 30_000,
-  })
-  await expect(page.getByRole('button', { name: /^Switch chat agent$/ })).toContainText(hostName, {
-    timeout: 30_000,
-  })
+  await startAgentChatFromFleet(page, hostName)
 }
 
 async function renameByMarker(page: Page, marker: string, title: string): Promise<void> {
   await expect(page.getByTestId('agent-response').filter({ hasText: marker })).toBeVisible()
   const row = page.locator('.nav-latest-session.active')
   await expect(row).toBeVisible({ timeout: 30_000 })
-  await row.getByRole('button', { name: /^Session options for / }).click()
-  await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
+  // Rename is visually hidden until the row is hovered or holds keyboard focus.
+  await row.hover()
+  await row.getByRole('button', { name: /^Rename / }).click()
   const input = page.getByRole('textbox', { name: 'Rename session', exact: true })
   await input.fill(title)
   await input.press('Enter')
@@ -734,7 +722,7 @@ test('PR849 controlled parity across pending work, GFS, host switching, and cold
       expect(hccEnv()).toEqual(BASELINE_HCC_ENV)
       runtimeProbeHosts.add(STATEFUL_HOST)
       await settleHccRuntimeIdentity(STATEFUL_HOST)
-      beforeStateful = await hostSnapshot(STATEFUL_HOST, STATEFUL_HOST, false)
+      beforeStateful = await hostSnapshot(STATEFUL_HOST, STATEFUL_HOST)
       expect(beforeStateful.readyReplicas).toBe(1)
       assertGfsInfraHealthy()
       fixtures = seedAgentGfsFixtures(desktopCredentials().email)
@@ -747,12 +735,7 @@ test('PR849 controlled parity across pending work, GFS, host switching, and cold
       await login(firstPage, desktopCredentials())
       metrics.firstLaunchToAuthenticatedMs = Date.now() - launchStarted
       await openAgentsPage(firstPage)
-      await expect(
-        firstPage.getByRole('button', {
-          name: `More actions for ${STATELESS_HOST}`,
-          exact: true,
-        })
-      ).toBeVisible({ timeout: 30_000 })
+      await expect(fleetAgentActions(firstPage, STATELESS_HOST)).toBeVisible({ timeout: 30_000 })
       runtimeProbeHosts.add(STATELESS_HOST)
       await settleHccRuntimeIdentity(STATELESS_HOST)
       beforeStateless = (await waitForStateless('ready', 270_000)).snapshot
@@ -1005,7 +988,7 @@ test('PR849 controlled parity across pending work, GFS, host switching, and cold
     })
 
     await test.step('reopen the same isolated profile and continue after wake', async () => {
-      const relaunchBefore = await hostSnapshot(STATELESS_HOST, STATELESS_HOST, true)
+      const relaunchBefore = await hostSnapshot(STATELESS_HOST, STATELESS_HOST)
       expect(relaunchBefore.lifecycle.state).toBe('suspended')
       expect(relaunchBefore.pods).toHaveLength(0)
       let readyObservedAt: number | null = null
@@ -1028,9 +1011,7 @@ test('PR849 controlled parity across pending work, GFS, host switching, and cold
       await waitAuthenticatedWithoutLogin(page)
       metrics.secondLaunchToAuthenticatedMs = Date.now() - launchStarted
       await openAgentsPage(page)
-      await expect(
-        page.getByRole('button', { name: `More actions for ${STATELESS_HOST}`, exact: true })
-      ).toBeVisible({ timeout: 30_000 })
+      await expect(fleetAgentActions(page, STATELESS_HOST)).toBeVisible({ timeout: 30_000 })
 
       await openSession(page, statelessTitle, STATELESS_HOST)
       await expect(page.getByTestId('message-list')).toContainText(statelessCode)
@@ -1047,7 +1028,7 @@ test('PR849 controlled parity across pending work, GFS, host switching, and cold
       if (!readyObservedAt || !afterStateless) {
         throw new Error(`${STATELESS_HOST} readiness observer completed without a Ready snapshot`)
       }
-      afterStateful = await hostSnapshot(STATEFUL_HOST, STATEFUL_HOST, false)
+      afterStateful = await hostSnapshot(STATEFUL_HOST, STATEFUL_HOST)
       metrics.secondLaunchToReadyMs = readyObservedAt - launchStarted
       metrics.cacheVisibleBeforeReadyObserved =
         readyObservedAt !== null && cachedVisibleAt < readyObservedAt

@@ -16,6 +16,7 @@
  * (not even as a type) — the runtime client is injected — so the CommonJS lazy
  * require in `buildGoogleGenerativeDriver` is the only load site.
  */
+import { randomBytes } from 'node:crypto'
 import { LlmErrorCode } from '../../core/errors'
 import {
   CompletionResponse,
@@ -29,6 +30,7 @@ import type { ProviderCredentials } from '../../types'
 import { classifyUnknown } from '../errorClassification'
 import { type ProviderEnvLookup, processEnvLookup } from '../providerEnv'
 import type { LlmProvider } from '../registryCore'
+import { type ToolNameEnvelopeKey, fromWireResponse, toWireRequest } from '../toolWireNames'
 import type { ClassifiedError, SingleTurnProvider } from '../types'
 
 // ─── SDK-agnostic wire shapes ────────────────────────────────────────────────
@@ -77,7 +79,7 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
   constructor(client: GeminiGenerateClient, defaultModel: string) {
     this.client = client
     this.defaultModel = defaultModel
-    console.log(`[Vertex] Initialized with model: ${defaultModel}`)
+    logger.info({ model: defaultModel }, 'Vertex transport initialized')
   }
 
   getProviderType(): LlmProvider {
@@ -86,6 +88,10 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
 
   classifyError(err: unknown): ClassifiedError {
     return classifyGoogleError(err)
+  }
+
+  protected toolNameEnvelope(): ToolNameEnvelopeKey {
+    return 'W_v'
   }
 
   // ─── Single-Turn Methods ────────────────────────────────────────────────
@@ -126,8 +132,11 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
       signal?: AbortSignal
     }
   ): Promise<ToolCompletionResponse> {
-    const { systemInstruction, contents } = this.toGeminiContents(messages)
-    const functionDeclarations = tools.map(t => ({
+    // The history is projected before `toGeminiContents`, so a
+    // `functionResponse` takes the wire name of the `functionCall` it answers.
+    const wire = toWireRequest(messages, tools, this.toolNameEnvelope())
+    const { systemInstruction, contents } = this.toGeminiContents(wire.messages)
+    const functionDeclarations = wire.tools.map(t => ({
       name: t.name,
       description: t.description,
       parameters: t.parameters,
@@ -149,26 +158,30 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
     const parts = response.candidates?.[0]?.content?.parts ?? []
     const textContent = parts.map(p => p.text ?? '').join('') || null
 
-    // Gemini function calls carry no opaque id (it matches responses by name);
-    // synthesize a per-response id so the normalized ToolCall shape and the
-    // downstream tool loop keep working. The ids restart at `call_0` on every
-    // response, so they are unique only within one assistant turn; the
-    // round-trip (toGeminiContents) resolves them against that turn alone.
-    let callIndex = 0
+    // Gemini function calls carry no opaque id (it matches responses by name),
+    // so the driver mints one for the normalized ToolCall shape. Downstream
+    // the id keys spillover blobs and governed tool events, so it must be
+    // unique across responses, not only within one: `call_` plus 24 random
+    // hex characters, 29 in all, using only `[A-Za-z0-9_-]` (the spillover
+    // key rule). Gemini itself never sees the id; a failover hands it
+    // unchanged to the fallback provider.
     const toolCalls = parts
       .filter(p => p.functionCall)
       .map(p => ({
-        id: `call_${callIndex++}`,
+        id: `call_${randomBytes(12).toString('hex')}`,
         name: p.functionCall!.name,
         arguments: (p.functionCall!.args ?? {}) as Record<string, unknown>,
       }))
 
-    return {
-      content: textContent,
-      tool_calls: toolCalls.length > 0 ? toolCalls : null,
-      usage: mapUsage(response),
-      finish_reason: mapFinishReason(response.candidates?.[0]?.finishReason, parts),
-    }
+    return fromWireResponse(
+      {
+        content: textContent,
+        tool_calls: toolCalls.length > 0 ? toolCalls : null,
+        usage: mapUsage(response),
+        finish_reason: mapFinishReason(response.candidates?.[0]?.finishReason, parts),
+      },
+      wire.names
+    )
   }
 
   // ─── Message translation ─────────────────────────────────────────────────
@@ -177,8 +190,9 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
    * Convert the normalized ChatMessage[] into Gemini `contents` + a joined
    * `systemInstruction`. Tool results are matched back to their function name
    * via the id→name map of the PRECEDING assistant turn (Gemini keys function
-   * responses by name, not by id). The map is per turn because the driver's
-   * synthetic ids restart at `call_0` on every response.
+   * responses by name, not by id). The map is per turn because histories
+   * stored before the driver minted random ids number the calls of every
+   * response from `call_0`.
    */
   private toGeminiContents(messages: CoreChatMessage[]): {
     systemInstruction: string
@@ -318,8 +332,13 @@ export function classifyGoogleError(err: unknown): ClassifiedError {
       return { code: LlmErrorCode.ModelNotAvailable, retryable: false, message, ...diag }
     if (httpStatus >= 500 && httpStatus < 600)
       return { code: LlmErrorCode.ModelOverloaded, retryable: true, message, ...diag }
+    // #1433: an HTTP 400 on the call. Either Vertex refused the request, or
+    // Google's token endpoint refused the service-account credential
+    // (`invalid_grant`) and no request reached Vertex (#1437). Both are
+    // reported as a rejected request, not retryable. Same label as the other
+    // providers' HTTP 400.
     if (httpStatus === 400)
-      return { code: LlmErrorCode.ApiCallFailed, retryable: false, message, ...diag }
+      return { code: LlmErrorCode.UpstreamRejected, retryable: false, message, ...diag }
   }
 
   switch (statusString) {
@@ -335,9 +354,10 @@ export function classifyGoogleError(err: unknown): ClassifiedError {
     case 'NOT_FOUND':
       // gRPC equivalent of a 404 — retired/inaccessible model.
       return { code: LlmErrorCode.ModelNotAvailable, retryable: false, message, ...diag }
+    // gRPC equivalents of the HTTP 400 above (#1433).
     case 'INVALID_ARGUMENT':
     case 'FAILED_PRECONDITION':
-      return { code: LlmErrorCode.ApiCallFailed, retryable: false, message, ...diag }
+      return { code: LlmErrorCode.UpstreamRejected, retryable: false, message, ...diag }
   }
 
   return classifyUnknown(err)

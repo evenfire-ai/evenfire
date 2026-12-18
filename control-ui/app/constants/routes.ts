@@ -54,6 +54,7 @@ export const CONTROL_ROUTES = {
   },
   externalChannels: {
     root: '/external-channels',
+    provider: (provider: string) => `/external-channels/providers/${segment(provider)}`,
     new: (query?: ControlRouteQuery) => withQuery('/external-channels/new', query),
     edit: (name: string) => `/external-channels/${segment(name)}/edit`,
   },
@@ -123,6 +124,8 @@ export const CONTROL_ROUTES = {
     recipe: '/secrets/recipe',
     subscription: '/secrets/llm/subscriptions',
     new: (query?: ControlRouteQuery) => withQuery('/secrets/new', query),
+    editConnector: (name: string, query?: ControlRouteQuery) =>
+      withQuery(`/secrets/connector/${segment(name)}/edit`, query),
     editRecipe: (name: string, query?: ControlRouteQuery) =>
       withQuery(`/secrets/recipe/${segment(name)}/edit`, query),
     editLlm: (name: string, query?: ControlRouteQuery) =>

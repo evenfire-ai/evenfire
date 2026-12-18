@@ -1,5 +1,6 @@
 import { type Mock, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
+import type { CommunicationChannelCRD } from '../../src/types'
 
 type MockK8sResource = Record<string, unknown>
 type MockApiMethod = Mock<(...args: any[]) => any>
@@ -66,6 +67,7 @@ export type MockRbacApi = {
   deleteNamespacedRole: MockApiMethod
   createNamespacedRoleBinding: MockApiMethod
   readNamespacedRoleBinding: MockApiMethod
+  replaceNamespacedRoleBinding: MockApiMethod
   deleteNamespacedRoleBinding: MockApiMethod
   listNamespacedRole: MockApiMethod
   listNamespacedRoleBinding: MockApiMethod
@@ -128,21 +130,41 @@ function hccOwnedLabels(name = ''): Record<string, string> {
   return labels
 }
 
+/**
+ * The rpc-proxy Deployment HCC's edge protocol barrier reads before it creates
+ * a Host Deployment or moves one onto the protocol label: current generation
+ * observed and template labelled signed-assertion-v1.
+ */
+export function signedAssertionRpcProxyDeployment(): k8s.V1Deployment {
+  return {
+    metadata: { name: 'rpc-proxy', namespace: 'rpc-proxy', generation: 1 },
+    spec: {
+      selector: { matchLabels: { app: 'rpc-proxy' } },
+      template: {
+        metadata: { labels: { 'clerum.io/rpc-proxy-edge-protocol': 'signed-assertion-v1' } },
+      },
+    },
+    status: { observedGeneration: 1 },
+  }
+}
+
 export function createMockAppsApi(): MockAppsApi {
   return {
     createNamespacedDeployment: vi.fn().mockResolvedValue({}),
     readNamespacedDeployment: vi.fn(
       ({ name, namespace }: { name?: string; namespace?: string } = {}) =>
-        Promise.resolve({
-          status: { readyReplicas: 1 },
-          metadata: {
-            name,
-            namespace,
-            uid: `uid-${name}`,
-            resourceVersion: '1',
-            labels: hccOwnedLabels(name),
-          },
-        } as MockK8sResource)
+        name === 'rpc-proxy' && namespace === 'rpc-proxy'
+          ? Promise.resolve(signedAssertionRpcProxyDeployment())
+          : Promise.resolve({
+              status: { readyReplicas: 1 },
+              metadata: {
+                name,
+                namespace,
+                uid: `uid-${name}`,
+                resourceVersion: '1',
+                labels: hccOwnedLabels(name),
+              },
+            } as MockK8sResource)
     ),
     replaceNamespacedDeployment: vi.fn().mockResolvedValue({}),
     patchNamespacedDeployment: vi.fn().mockResolvedValue({}),
@@ -296,6 +318,8 @@ export function createMockRbacApi(): MockRbacApi {
     replaceNamespacedRole: vi.fn().mockResolvedValue({}),
     deleteNamespacedRole: vi.fn().mockResolvedValue({}),
     createNamespacedRoleBinding: vi.fn().mockResolvedValue({}),
+    // A per-Host channel-reader RoleBinding read answers as the object HCC
+    // creates: bound to the same-named Role and ServiceAccount.
     readNamespacedRoleBinding: vi.fn(
       ({ name, namespace }: { name?: string; namespace?: string } = {}) =>
         Promise.resolve({
@@ -306,8 +330,15 @@ export function createMockRbacApi(): MockRbacApi {
             resourceVersion: '1',
             labels: hccOwnedLabels(name),
           },
+          ...(name?.startsWith('channel-reader-')
+            ? {
+                roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name },
+                subjects: [{ kind: 'ServiceAccount', name, namespace }],
+              }
+            : {}),
         } as MockK8sResource)
     ),
+    replaceNamespacedRoleBinding: vi.fn().mockResolvedValue({}),
     deleteNamespacedRoleBinding: vi.fn().mockResolvedValue({}),
     // #827 partial-leftover discovery lists RBAC by ownership label.
     listNamespacedRole: vi.fn().mockResolvedValue({ items: [] }),
@@ -317,6 +348,21 @@ export function createMockRbacApi(): MockRbacApi {
 
 export function asAppsApi(mock: MockAppsApi): k8s.AppsV1Api {
   return mock as unknown as k8s.AppsV1Api
+}
+
+/**
+ * For suites whose subject is not the edge protocol barrier: answer its
+ * rpc-proxy Deployment read with a signed-assertion cohort before `mock` sees
+ * it, so the suite's own read sequences and call counts stay about the Host.
+ */
+export function asAppsApiWithSignedAssertionRpcProxy(mock: MockAppsApi): k8s.AppsV1Api {
+  return {
+    ...mock,
+    readNamespacedDeployment: (request: { name?: string; namespace?: string }) =>
+      request.name === 'rpc-proxy' && request.namespace === 'rpc-proxy'
+        ? Promise.resolve(signedAssertionRpcProxyDeployment())
+        : mock.readNamespacedDeployment(request),
+  } as unknown as k8s.AppsV1Api
 }
 
 export function asCoreApi(mock: MockCoreApi): k8s.CoreV1Api {
@@ -339,4 +385,22 @@ export function asRbacApi(mock: MockRbacApi): k8s.RbacAuthorizationV1Api {
 export function makeStubKc(): k8s.KubeConfig {
   const stub = new Proxy({}, { get: () => vi.fn() })
   return { makeApiClient: () => stub } as unknown as k8s.KubeConfig
+}
+
+/**
+ * The Host's CommunicationChannels as the watcher cache returns them. The watcher
+ * answers the channel count and the per-Host list from the same map
+ * (`k8sClient.ts` `countCommunicationChannels` / `findCommunicationChannelsByHostRef`),
+ * so a test that models N channels for a Host gets N cache entries here.
+ */
+export function communicationChannelsForHost(
+  hostRef: string,
+  count: number,
+  secretName?: string
+): CommunicationChannelCRD[] {
+  return Array.from({ length: count }, (_, index) => ({
+    name: `cc-${hostRef}-${index}`,
+    namespace: 'channels',
+    spec: { hostRef, ...(secretName ? { credentialsSecretRef: { name: secretName } } : {}) },
+  })) as CommunicationChannelCRD[]
 }
