@@ -6,6 +6,7 @@ import type {
   PluginWorkloadSdkNotificationDelivery,
   WorkflowRunCompletedNotificationDelivery,
 } from './notificationDeliveryClient'
+import { SLACK_NOTICE_BLOCK_ID_PREFIX, type SlackNoticeKind } from './slackContextRead'
 import {
   telegramWorkflowApprovalCallbackData,
   telegramWorkflowResultCallbackData,
@@ -30,11 +31,15 @@ const APPROVAL_ACTION_RE =
 
 /**
  * The kinds of notice this formatter posts on Slack. Each Slack post carries a
- * block whose `block_id` is `evenfire_notice:<kind>`, so when the app later
- * reads the thread or channel as context, a post of an Evenfire bot carrying
- * one is labelled a notice of that kind instead of a message.
+ * block whose `block_id` is SLACK_NOTICE_BLOCK_ID_PREFIX followed by the kind,
+ * so when the app later reads the thread or channel as context
+ * (`slackContextRead.ts`), a post of an Evenfire bot carrying one is labelled a
+ * notice of that kind instead of a message.
  */
-type SlackNoticeKind = 'approval_requested' | 'workflow_run_completed' | 'plugin_notification'
+type SlackNoticeFormatterKind = Extract<
+  SlackNoticeKind,
+  'approval_requested' | 'workflow_run_completed' | 'plugin_notification'
+>
 
 /**
  * Where to cut Slack-escaped `text` so the first piece fits one section block:
@@ -70,7 +75,7 @@ function isHighSurrogate(code: number): boolean {
  * section holds at most `SLACK_SECTION_TEXT_LIMIT` characters, so a longer
  * text (a plugin notification) is shown over several sections.
  */
-function slackNoticeSections(kind: SlackNoticeKind, text: string): SlackBlock[] {
+function slackNoticeSections(kind: SlackNoticeFormatterKind, text: string): SlackBlock[] {
   const pieces: string[] = []
   let rest = text
   while (rest.length > SLACK_SECTION_TEXT_LIMIT) {
@@ -81,7 +86,7 @@ function slackNoticeSections(kind: SlackNoticeKind, text: string): SlackBlock[] 
   pieces.push(rest)
   return pieces.map((piece, index) => ({
     type: 'section',
-    ...(index === 0 ? { block_id: `evenfire_notice:${kind}` } : {}),
+    ...(index === 0 ? { block_id: `${SLACK_NOTICE_BLOCK_ID_PREFIX}${kind}` } : {}),
     text: { type: 'mrkdwn', text: piece },
   }))
 }

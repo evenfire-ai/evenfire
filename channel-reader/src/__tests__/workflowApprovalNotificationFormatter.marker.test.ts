@@ -6,6 +6,11 @@ import type {
   PluginWorkloadSdkNotificationDelivery,
   WorkflowRunCompletedNotificationDelivery,
 } from '../notificationDeliveryClient'
+import {
+  type SlackContextRawMessage,
+  type SlackContextSendersAnswer,
+  buildSlackChannelContext,
+} from '../slackContextRead'
 import type { SlackBlock } from '../types'
 import { formatNotificationDelivery } from '../workflowApprovalNotificationFormatter'
 
@@ -292,5 +297,70 @@ describe('formatNotificationDelivery Slack notice marker (S26, X15)', () => {
     // Liveness: the formatter built the post for this medium.
     expect(formatted.content.length).toBeGreaterThan(0)
     expect(formatted.sendOptions?.slackBlocks).toBeUndefined()
+  })
+})
+
+// Z-L7: the marker the formatter writes is the marker the context read
+// recognises. Each Slack post is read back as Slack returns it (`ts`, `user`,
+// `text`, `blocks`) and classified by buildSlackChannelContext.
+describe('Slack notice marker round trip through the context read (Z-L7)', () => {
+  const THIS_BOT = 'UBOT00001'
+  const MEMBER = 'UMEMBER01'
+  const answer: SlackContextSendersAnswer = {
+    members: [MEMBER],
+    thisBot: THIS_BOT,
+    evenfireBots: [],
+    readableExternalBots: [],
+  }
+
+  function postedAs(user: string, delivery: NotificationDelivery): SlackContextRawMessage {
+    const formatted = formatNotificationDelivery(delivery, {
+      communicationChannelRef: 'channels/slack',
+    })
+    return {
+      ts: '1700000000.000100',
+      user,
+      text: formatted.content,
+      blocks: formatted.sendOptions?.slackBlocks,
+    }
+  }
+
+  it.each<{ name: string; delivery: NotificationDelivery; noticeKind: string }>([
+    { name: 'approval request', delivery: approvalDelivery(), noticeKind: 'approval_requested' },
+    { name: 'completion', delivery: completedDelivery(), noticeKind: 'workflow_run_completed' },
+    {
+      name: 'plugin notification',
+      delivery: pluginDelivery(),
+      noticeKind: 'plugin_notification',
+    },
+  ])('reads a Slack $name posted by this bot as an Evenfire notice', ({ delivery, noticeKind }) => {
+    const message = postedAs(THIS_BOT, delivery)
+    // Liveness: the formatter built marked blocks for this post.
+    expect(Array.isArray(message.blocks)).toBe(true)
+
+    const context = buildSlackChannelContext(
+      'channel',
+      { root: null, messages: [message], omittedEarlier: 0 },
+      answer
+    )
+    expect(context.messages).toEqual([
+      {
+        ts: message.ts,
+        author: 'evenfire_notice',
+        authorId: THIS_BOT,
+        text: message.text,
+        noticeKind,
+      },
+    ])
+
+    // The same post from a member is read as the member's message, unlabelled.
+    const fromMember = buildSlackChannelContext(
+      'channel',
+      { root: null, messages: [postedAs(MEMBER, delivery)], omittedEarlier: 0 },
+      answer
+    )
+    expect(fromMember.messages).toEqual([
+      { ts: message.ts, author: 'member', authorId: MEMBER, text: message.text },
+    ])
   })
 })
