@@ -30,7 +30,14 @@ export interface ProviderIdentity {
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId?: string
-  /** Per-delivery Teams Bot Connector address; forwarded, never persisted. */
+  /**
+   * Teams Bot Connector address of the delivery. The Host forwards it to
+   * control-api on resolve and code-confirm calls, copies it into a workflow
+   * trigger's `providerBinding.serviceUrl` (stored by control-api with the
+   * approval request) and into a cron job's in-memory `origin.serviceUrl`.
+   * `allowlistProviderIdentity` drops it from the identity kept on approvals,
+   * tasks and pending results.
+   */
   serviceUrl?: string | null
   providerTarget?: {
     hostRef: string
