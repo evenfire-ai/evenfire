@@ -463,8 +463,11 @@ describe('bodies exchanged with the real producers and consumers', () => {
       'slackEventKind',
       'providerTarget',
     ]
-    expect(Object.keys(plainVector).sort()).toEqual([...plainKeys].sort())
-    expect(Object.keys(fileVector).sort()).toEqual([...plainKeys, 'attachments'].sort())
+    // A message event also carries Slack's signed `channel_type`; a click carries none.
+    expect(Object.keys(plainVector).sort()).toEqual([...plainKeys, 'providerChannelType'].sort())
+    expect(Object.keys(fileVector).sort()).toEqual(
+      [...plainKeys, 'providerChannelType', 'attachments'].sort()
+    )
 
     const received: Array<{ path: string; body: Record<string, unknown> }> = []
     const handoffServer = createChannelReaderHandoffServer(
