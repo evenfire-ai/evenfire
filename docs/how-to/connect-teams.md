@@ -286,6 +286,25 @@ cannot accept messages from that account and pointing you here. That reply is
 threaded under your message, and you get it at most once per conversation per
 day.
 
+### Links without a conversation
+
+Confirming links your Teams account to your Evenfire user. The link is keyed by
+the Teams tenant and your Microsoft Entra object id, so it is the same link for
+every conversation of that tenant. Deleting a communication channel does not
+end a link. The link's conversations on that channel are removed, and your next
+message through another Teams communication channel of the same tenant that you
+can access resolves to the same Evenfire user. A link with no conversation is
+listed apart, with the tenant id in its **Workspace** column. The person sees it
+in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
+identities without a conversation**, and removes it with **Remove**. An
+administrator sees it in the Control UI, under **Users & Teams**, on the user's
+page, tab **Approval DMs**, under **Identities without a conversation**, and
+removes it with **Remove**. If the link gained a conversation after the list was
+loaded, **Remove** is refused and the list reloads; the link is then removed
+with that conversation: **Delete connection** in the Profile UI or **Revoke** in
+the Control UI, either of which ends the link for every conversation of that
+tenant. Retiring the user ends it as well.
+
 ## Talk to the agent
 
 Message the bot. In a channel, mention it in each message. In a channel the reply

@@ -282,7 +282,8 @@ describe('Teams list text', () => {
 })
 
 describe('Linked identities without a conversation', () => {
-  // The only producer of identities writes Slack identities with UUID ids.
+  // The producer lists Slack and Teams identities with UUID ids; these blocks use Slack ones,
+  // and the Teams block below mixes both media.
   const slackIdentity: WorkflowApprovalMediumIdentity = {
     id: '6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c',
     medium: 'slack',
@@ -489,5 +490,97 @@ describe('Linked identities without a conversation', () => {
     expect(await screen.findByText('Service unavailable')).toBeInTheDocument()
     expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
     expect(screen.queryByText('409 Conflict - identity_has_account')).not.toBeInTheDocument()
+  })
+})
+
+describe('Linked Teams identities without a conversation', () => {
+  // The field set of control-api's ExternalChannelIdentityWithoutAccount for a Teams identity:
+  // providerWorkspaceId holds the Teams tenant id, createdAt is an ISO 8601 string.
+  const teamsIdentity: WorkflowApprovalMediumIdentity = {
+    id: '8b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e',
+    medium: 'teams',
+    providerWorkspaceId: '3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f',
+    createdAt: '2026-12-03T10:00:00.000Z',
+  }
+  const slackIdentity: WorkflowApprovalMediumIdentity = {
+    id: '6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c',
+    medium: 'slack',
+    providerWorkspaceId: 'workspace-fixture-1',
+    createdAt: '2026-12-01T10:00:00.000Z',
+  }
+  const teamsActionsName = `Actions for Microsoft Teams identity in ${teamsIdentity.providerWorkspaceId}`
+
+  beforeEach(() => {
+    profileAccess.targets = [target('teams-1', 'teams'), target('slack-1', 'slack')]
+    mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+      accounts: [],
+      identities: [slackIdentity, teamsIdentity],
+    })
+  })
+
+  it('lists a Teams identity on the Teams tab only, with its tenant and date', async () => {
+    const view = render(<ChannelsContent activeChannel="teams" />)
+
+    const heading = await screen.findByRole('heading', {
+      name: 'Linked identities without a conversation',
+    })
+    const table = heading.closest('.settings-social-channel-content')!.querySelector('table')!
+    const row = within(table)
+      .getByRole('cell', { name: teamsIdentity.providerWorkspaceId })
+      .closest('tr')!
+    expect(within(row).getByRole('cell', { name: 'Microsoft Teams' })).toBeInTheDocument()
+    expect(
+      within(row).getByRole('cell', {
+        name: new Date(teamsIdentity.createdAt).toLocaleDateString(),
+      })
+    ).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: teamsActionsName })).toBeEnabled()
+    // The Teams row above is the witness that this list rendered.
+    expect(within(table).getAllByRole('row')).toHaveLength(2)
+    expect(
+      within(table).queryByRole('cell', { name: slackIdentity.providerWorkspaceId })
+    ).not.toBeInTheDocument()
+    view.unmount()
+
+    render(<ChannelsContent activeChannel="slack" />)
+
+    // The Slack row is the witness that the Slack tab rendered its list.
+    expect(
+      await screen.findByRole('cell', { name: slackIdentity.providerWorkspaceId })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('cell', { name: teamsIdentity.providerWorkspaceId })
+    ).not.toBeInTheDocument()
+  })
+
+  it('removes a Teams identity after confirmation and reloads the list', async () => {
+    mocks.confirm.mockResolvedValue(true)
+    mocks.removeWorkflowApprovalMediumIdentity.mockImplementation(async () => {
+      mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+        accounts: [],
+        identities: [slackIdentity],
+      })
+    })
+    render(<ChannelsContent activeChannel="teams" />)
+
+    fireEvent.click(await screen.findByRole('button', { name: teamsActionsName }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove' }))
+
+    await waitFor(() =>
+      expect(mocks.showToast).toHaveBeenCalledWith('Microsoft Teams identity removed.', {
+        tone: 'success',
+      })
+    )
+    expect(mocks.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Remove Microsoft Teams identity?',
+        message: 'Remove this linked Microsoft Teams identity and stop using it with Evenfire?',
+      })
+    )
+    expect(mocks.removeWorkflowApprovalMediumIdentity).toHaveBeenCalledWith(teamsIdentity.id)
+    expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(2)
+    expect(
+      screen.queryByRole('cell', { name: teamsIdentity.providerWorkspaceId })
+    ).not.toBeInTheDocument()
   })
 })
