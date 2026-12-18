@@ -456,6 +456,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
+| [Session catalog rollout](#session-catalog-rollout) | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App. |
 
 #### Snippet runner Node permissions
 
@@ -1279,3 +1280,71 @@ through control-api:
   readable field gets that answer too, with one entry naming `spec`; any
   other 400 is passed through as before. A Host write that does not change
   `spec.approval` is sent as before.
+
+### Session catalog rollout
+
+The Desktop App's All sessions view reads one catalog per user that
+control-api keeps from what every Host reports. A Host reports a session only
+when it changes, so sessions that existed before the upgrade are missing
+until you rebuild the catalog once. Do these steps in order:
+
+1. **Add the title key** to Secret `control-api-secrets` (namespace
+   `control-plane`) if it is not there. On a new install `gen-jwt-keys.sh`
+   creates it, and `scripts/minikube/generate-keys.sh` also adds it to an
+   existing Secret. On an existing cluster do not run `gen-jwt-keys.sh` again
+   (it regenerates every key); add this one by hand:
+
+   ```bash
+   KCTX=<your-context>
+   if [ -z "$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
+         -o jsonpath='{.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}')" ]; then
+     KEY=$(openssl rand -hex 32)
+     # printf is a shell builtin: the key goes through stdin, never through
+     # kubectl's command line.
+     printf '{"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' "$KEY" \
+       | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
+           --type merge --patch-file /dev/stdin
+   fi
+   ```
+
+   The guard leaves an existing key alone: overwriting it is an unplanned
+   rotation that makes every stored title unreadable. Store `$KEY` where you
+   keep your other cluster secrets, then `unset KEY`; do not read it back with
+   `kubectl get secret`. The key is not
+   needed for disaster recovery: if it is lost, set a new key, change
+   `SESSION_CATALOG_TITLE_KEY_VERSION` and rebuild (step 3).
+
+   Without the key control-api still starts, but it logs
+   `session_catalog_titles_unavailable` and stores every session without a
+   title. See the [control-api README](../../control-api/README.md#key-environment-variables)
+   for the key and `SESSION_CATALOG_TITLE_KEY_VERSION`.
+2. **Roll out control-api, mcp-host and host-context-controller** from the
+   same release, as in [General order](#general-order). control-api must run
+   the migration that creates the catalog tables first. No CRD changes.
+3. **Rebuild every Host's catalog** once:
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/rebuild-session-catalog.sh --all
+   ```
+
+   The script writes the `clerum.io/session-catalog-rebuild` annotation on
+   each Host. host-context-controller registers the request with control-api,
+   control-api wakes the Host (suspended ones too), and the Host sends a full
+   snapshot of its sessions. The script waits for each Host's
+   `clerum.io/session-catalog-rebuild-result` annotation and prints one row
+   per Host (status, rows, error). It needs `jq` and `openssl`. Exit codes:
+   `0` every Host completed, `1` a Host failed or the run was superseded, `2`
+   usage or read errors, `3` timeout (27 min by default). After a `3`, or a
+   `2` that came after the requests were written, do not start another run
+   right away: a new run supersedes the one in
+   progress. Use `--host <ref>` to rebuild one Host; `--help` lists every
+   option.
+4. **Ship the Desktop App** that shows All sessions only after the rebuild
+   completed.
+
+Run the rebuild again for a Host after you rotate the title key or change
+`SESSION_CATALOG_TITLE_KEY_VERSION` (stored titles are unreadable under the
+new key until the Host writes them again), or after a Host restore. After a
+rotation because the key leaked, the rebuild is also what replaces the titles
+encrypted under the old key in the database.
