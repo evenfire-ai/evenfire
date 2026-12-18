@@ -75,14 +75,18 @@ const slack = vi.hoisted(() => ({
   nextInstanceId: 0,
   handler: null as
     | null
-    | ((instanceId: number, method: 'history' | 'replies', args: unknown) => Promise<unknown>),
+    | ((
+        instanceId: number,
+        method: 'history' | 'replies' | 'usersInfo',
+        args: unknown
+      ) => Promise<unknown>),
 }))
 
 vi.mock('@slack/web-api', () => ({
   WebClient: vi.fn().mockImplementation(function () {
     const instanceId = slack.nextInstanceId
     slack.nextInstanceId += 1
-    const read = (method: 'history' | 'replies') => (args: unknown) => {
+    const read = (method: 'history' | 'replies' | 'usersInfo') => (args: unknown) => {
       if (!slack.handler) throw new Error('S25 Slack fake is not installed')
       return slack.handler(instanceId, method, args)
     }
@@ -101,7 +105,7 @@ vi.mock('@slack/web-api', () => ({
         replies: vi.fn(read('replies')),
         info: vi.fn().mockResolvedValue({ ok: true, channel: { id: 'C0MODELX', name: 'x' } }),
       },
-      users: { info: vi.fn().mockResolvedValue({ ok: true, user: { name: 'someone' } }) },
+      users: { info: vi.fn(read('usersInfo')) },
       chat: {
         postMessage: vi.fn().mockResolvedValue({ ok: true, ts: '1700000000.000100' }),
         update: vi.fn().mockResolvedValue({ ok: true }),
@@ -139,6 +143,16 @@ const CONTEXT_SENDERS_URL = `${HOST}/v1/runtime/provider-messages/context-sender
 
 /** A always a member, B a member while the Host allowlist says so (R52), C never. */
 const SENDERS = { A: MEMBER_IDS[0], B: MEMBER_IDS[1], C: NON_MEMBER_ID } as const
+/**
+ * X-M12: what Slack's `users.info` says of each sender. B is a full member of
+ * the workspace, so while unlinked it is read as `workspace_member`; C is a
+ * guest and stays excluded. A is linked and never looked up.
+ */
+const ACCOUNTS: Record<string, { team_id: string; is_restricted: boolean }> = {
+  [SENDERS.A]: { team_id: 'T123', is_restricted: false },
+  [SENDERS.B]: { team_id: 'T123', is_restricted: false },
+  [SENDERS.C]: { team_id: 'T123', is_restricted: true },
+}
 type SenderName = keyof typeof SENDERS
 /** Z starts empty, so a top-level mention there reads no candidate (C-c: no classification call). */
 const CHANNELS = { X: 'C0MODELX', Y: 'C0MODELY', Z: 'C0MODELZ', D: 'D0MODELD' } as const
@@ -231,12 +245,24 @@ interface Classification {
   resolved: boolean
 }
 
+/** One `users.info` call of a context read (X-M12). */
+interface UserLookup {
+  userId: string
+  instanceId: number
+  resolved: boolean
+  resolvedAt?: number
+  retiredAtResolve?: boolean
+}
+
 interface ReadRecord {
   id: number
   input: SlackContextReadInput
   handoff: Handoff | undefined
   requests: SlackRequest[]
   classifications: Classification[]
+  /** The `readUserAccounts` call: the ids asked and the read client it found. */
+  lookupStart: { at: number; ids: string[]; instanceId: number | null } | null
+  lookups: UserLookup[]
   adapterRetiredAtStart: boolean | null
   allowlistVersionAtStart: number
   startedAt: number
@@ -410,6 +436,8 @@ class Real {
       handoff,
       requests: [],
       classifications: [],
+      lookupStart: null,
+      lookups: [],
       adapterRetiredAtStart: null,
       allowlistVersionAtStart: this.model.allowlistVersion,
       startedAt: this.tick(),
@@ -520,6 +548,41 @@ class Real {
       }
       request.served = messages
       return { ok: true, messages, ...cursor }
+    })
+  }
+
+  /** Records a `readUserAccounts` call and the read client it starts on. */
+  noteLookup(adapter: SlackAdapter, ids: readonly string[]): void {
+    const read = this.als.getStore()
+    if (!read) {
+      this.violations.push('user lookup outside a context read')
+      return
+    }
+    if (read.lookupStart) this.violations.push(`read ${read.id}: two user lookups`)
+    const client = (adapter as unknown as { readClient: { instanceId: number } | null }).readClient
+    read.lookupStart = { at: this.tick(), ids: [...ids], instanceId: client?.instanceId ?? null }
+  }
+
+  /** The Slack Web API fake of `users.info` (X-M12). */
+  slackUser(instanceId: number, rawArgs: unknown): Promise<unknown> {
+    const userId = (rawArgs as { user: string }).user
+    const read = this.als.getStore()
+    if (!read) {
+      this.violations.push('users.info outside a context read')
+      return Promise.reject(new Error('S25: users.info outside a context read'))
+    }
+    const lookup: UserLookup = { userId, instanceId, resolved: false }
+    read.lookups.push(lookup)
+    return this.s.schedule(Promise.resolve(), `users.info r${read.id} ${userId}`).then(() => {
+      lookup.resolved = true
+      lookup.resolvedAt = this.tick()
+      lookup.retiredAtResolve = this.retiredInstances.has(instanceId)
+      const account = ACCOUNTS[userId]
+      if (!account) throw new Error(`S25 users.info of an unknown sender ${userId}`)
+      return {
+        ok: true,
+        user: { id: userId, name: 'someone', deleted: false, is_bot: false, ...account },
+      }
     })
   }
 
@@ -674,27 +737,87 @@ function reference(real: Real, read: ReadRecord, violations: string[]): Expected
       violations.push(`${tag}: classification sent ${classification.senderIds.join(',')}`)
     }
     if (classification.status === 404) return { kind: 'reply', reason: 'host_upgrading' }
-    if (classification.status !== 200) return { kind: 'reply', reason: 'sender_check_unavailable' }
+    if (classification.status !== 200) {
+      if (read.lookupStart)
+        violations.push(`${tag}: looked up users after a refused classification`)
+      return { kind: 'reply', reason: 'sender_check_unavailable' }
+    }
     members = new Set(classification.members)
+  }
+  // X-M12: one lookup for the senders control-api left unclassified, none
+  // when there is none; each id is asked unless an earlier answer on the
+  // same read client was kept (the adapter's cache).
+  const unresolved = candidates.filter(id => !members.has(id))
+  const workspaceMembers = new Set<string>()
+  if (unresolved.length === 0) {
+    if (read.lookupStart || read.lookups.length > 0) {
+      violations.push(`${tag}: looked up users with every sender classified`)
+    }
+  } else {
+    const start = read.lookupStart
+    if (!start || [...start.ids].sort().join(',') !== [...unresolved].sort().join(',')) {
+      violations.push(`${tag}: user lookup of ${start?.ids.join(',')} for ${unresolved.join(',')}`)
+      return { kind: 'reply', reason: 'slack_unavailable' }
+    }
+    if (start.instanceId === null) {
+      // R51: the adapter was dropped before the lookup.
+      if (read.lookups.length !== 0) violations.push(`${tag}: users.info on a dropped adapter`)
+      return { kind: 'reply', reason: 'slack_unavailable' }
+    }
+    const kept = (id: string) =>
+      real.reads.some(
+        other =>
+          other !== read &&
+          other.lookups.some(
+            lookup =>
+              lookup.userId === id &&
+              lookup.instanceId === start.instanceId &&
+              lookup.resolved &&
+              !lookup.retiredAtResolve &&
+              lookup.resolvedAt! < start.at
+          )
+      )
+    const asked = read.lookups.map(lookup => lookup.userId).sort()
+    const misses = unresolved.filter(id => !kept(id)).sort()
+    if (asked.join(',') !== misses.join(',')) {
+      violations.push(`${tag}: users.info for ${asked.join(',')}, expected ${misses.join(',')}`)
+    }
+    for (const lookup of read.lookups) {
+      if (!lookup.resolved) {
+        violations.push(`${tag}: users.info unresolved at rest`)
+        return { kind: 'reply', reason: 'slack_unavailable' }
+      }
+      if (lookup.instanceId !== start.instanceId) {
+        violations.push(`${tag}: users.info on client ${lookup.instanceId}`)
+      }
+    }
+    if (read.lookups.some(lookup => lookup.retiredAtResolve)) {
+      return { kind: 'reply', reason: 'slack_unavailable' }
+    }
+    for (const id of unresolved) {
+      if (ACCOUNTS[id]?.team_id === 'T123' && !ACCOUNTS[id]!.is_restricted) workspaceMembers.add(id)
+    }
   }
   const entry = (
     message: SlackContextRawMessage,
     isRoot: boolean
   ): SlackChannelContextMessageV1 => ({
     ts: message.ts,
-    author: 'member',
+    author: members.has(message.user as string) ? 'member' : 'workspace_member',
     authorId: message.user as string,
     text: typeof message.text === 'string' ? message.text : '',
     ...(isRoot ? { root: true as const } : {}),
   })
   const kept: SlackChannelContextMessageV1[] = []
   let omittedOutside = 0
+  const included = (message: SlackContextRawMessage) =>
+    members.has(message.user as string) || workspaceMembers.has(message.user as string)
   if (root) {
-    if (members.has(root.user as string)) kept.push(entry(root, true))
+    if (included(root)) kept.push(entry(root, true))
     else omittedOutside += 1
   }
   for (const message of others) {
-    if (members.has(message.user as string)) kept.push(entry(message, false))
+    if (included(message)) kept.push(entry(message, false))
     else omittedOutside += 1
   }
   return {
@@ -783,16 +906,20 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
             `S-a ${tag}: body ${JSON.stringify(ownForwards[0]!.channelContext)} != ${JSON.stringify(expected.body)}`
           )
         }
-        const excluded = new Set<string>([
-          SENDERS.C,
-          ...(read.classifications[0]?.members.includes(SENDERS.B) ? [] : [SENDERS.B]),
-        ])
+        // B, unlinked, is a full workspace member (X-M12): only C is excluded.
+        const excluded = new Set<string>([SENDERS.C])
         if ((ownForwards[0]!.channelContext?.messages ?? []).some(m => excluded.has(m.authorId))) {
           violations.push(`S-a ${tag}: an excluded sender's text was forwarded`)
         }
       }
       coverage.forwards += 1
       if (read.classifications.length === 0) coverage.noCandidates += 1
+      if (expected.body.messages.some(message => message.author === 'workspace_member')) {
+        coverage.workspaceMember += 1
+      }
+      if (read.lookupStart && read.lookups.length < read.lookupStart.ids.length) {
+        coverage.lookupCacheHits += 1
+      }
       if (
         read.requests.some(request =>
           (request.served as SlackContextRawMessage[]).some(message => message.text === undefined)
@@ -837,7 +964,10 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       coverage.replies.add(expected.reason)
       if (
         read.requests.some(request => request.retiredAtResolve && !request.rejected) ||
-        (read.requests.length === 0 && read.adapterRetiredAtStart)
+        (read.requests.length === 0 && read.adapterRetiredAtStart) ||
+        // X-M12: the connection was dropped before or during the user lookup.
+        read.lookupStart?.instanceId === null ||
+        read.lookups.some(lookup => lookup.retiredAtResolve)
       ) {
         coverage.r51 += 1
       }
@@ -1188,6 +1318,8 @@ interface Coverage {
   r71: number
   r52AcrossReads: number
   noCandidates: number
+  workspaceMember: number
+  lookupCacheHits: number
 }
 
 const senderArb = fc.constantFrom<SenderName>('A', 'B', 'C')
@@ -1258,10 +1390,20 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
       r71: 0,
       r52AcrossReads: 0,
       noCandidates: 0,
+      workspaceMember: 0,
+      lookupCacheHits: 0,
     }
     const originalReadHistory = SlackAdapter.prototype.readHistory
     const originalReadThread = SlackAdapter.prototype.readThread
+    const originalReadUserAccounts = SlackAdapter.prototype.readUserAccounts
     let current: Real | null = null
+    vi.spyOn(SlackAdapter.prototype, 'readUserAccounts').mockImplementation(function (
+      this: SlackAdapter,
+      ...args: Parameters<SlackAdapter['readUserAccounts']>
+    ) {
+      current!.noteLookup(this, args[0])
+      return originalReadUserAccounts.apply(this, args)
+    })
     vi.spyOn(SlackAdapter.prototype, 'readHistory').mockImplementation(function (
       this: SlackAdapter,
       ...args: Parameters<SlackAdapter['readHistory']>
@@ -1296,7 +1438,10 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
           slack.nextInstanceId = 0
           const real = new Real(s, model, pageSize)
           current = real
-          slack.handler = (instanceId, method, args) => real.slackRead(instanceId, method, args)
+          slack.handler = (instanceId, method, args) =>
+            method === 'usersInfo'
+              ? real.slackUser(instanceId, args)
+              : real.slackRead(instanceId, method, args)
           observer.wrap = (input, sources, realRead) =>
             real.observe(
               input as SlackContextReadInput,
@@ -1338,6 +1483,8 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
     expect(coverage.r71).toBeGreaterThan(0)
     expect(coverage.r52AcrossReads).toBeGreaterThan(0)
     expect(coverage.noCandidates).toBeGreaterThan(0)
+    expect(coverage.workspaceMember).toBeGreaterThan(0)
+    expect(coverage.lookupCacheHits).toBeGreaterThan(0)
     expect([...coverage.replies].sort()).toEqual(
       [
         'host_upgrading',

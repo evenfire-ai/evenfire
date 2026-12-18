@@ -1,7 +1,11 @@
 /**
  * Shared types for the channel reader.
  */
-import type { SlackChannelContextV1, SlackContextRawMessage } from './slackContextRead'
+import type {
+  SlackChannelContextV1,
+  SlackContextRawMessage,
+  SlackContextUserAccount,
+} from './slackContextRead'
 
 /**
  * Telegram channel configuration.
@@ -543,6 +547,15 @@ export interface ChannelAdapter {
    * are held or no cursor is left, for a context read. Rejects when a page fails.
    */
   readHistory?(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]>
+
+  /**
+   * Slack only: `users.info` for the senders a context read left
+   * unclassified. The answer has a key for every id asked, `null` when Slack
+   * does not show the user. Rejects when a lookup fails.
+   */
+  readUserAccounts?(
+    userIds: readonly string[]
+  ): Promise<Map<string, SlackContextUserAccount | null>>
 
   /**
    * Whether the adapter can send: a synchronous read of its own connection

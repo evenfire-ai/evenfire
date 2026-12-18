@@ -341,7 +341,8 @@ describe('Slack notice marker round trip through the context read (Z-L7)', () =>
     const context = buildSlackChannelContext(
       'channel',
       { root: null, messages: [message], omittedEarlier: 0 },
-      answer
+      answer,
+      new Set()
     )
     expect(context.messages).toEqual([
       {
@@ -357,7 +358,8 @@ describe('Slack notice marker round trip through the context read (Z-L7)', () =>
     const fromMember = buildSlackChannelContext(
       'channel',
       { root: null, messages: [postedAs(MEMBER, delivery)], omittedEarlier: 0 },
-      answer
+      answer,
+      new Set()
     )
     expect(fromMember.messages).toEqual([
       { ts: message.ts, author: 'member', authorId: MEMBER, text: message.text },

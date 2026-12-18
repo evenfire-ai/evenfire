@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SlackAdapter } from '../channels/slack'
 import { RPCClient } from '../rpcClient'
 import {
   type SlackContextRawMessage,
@@ -18,10 +19,32 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
+const slackState = vi.hoisted(() => ({
+  instances: [] as Array<{ users: { info: ReturnType<typeof vi.fn> } }>,
+}))
+
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
+    const instance = {
+      auth: {
+        test: vi
+          .fn()
+          .mockResolvedValue({ ok: true, user: 'bot', user_id: 'U_BOT', team_id: 'T0WORKSPACE' }),
+      },
+      users: {
+        info: vi.fn().mockRejectedValue(new Error('users.info stub: no answer set by this test')),
+      },
+    }
+    slackState.instances.push(instance)
+    return instance
+  }),
+}))
+
 /**
  * Producer round trip for the `channelContext` body (S23). The thread below
  * goes through the real read (`readSlackContext`: window, classification
- * call, classification, notice relabel, character stop) and the real
+ * call, user lookup through the real SlackAdapter, classification, notice
+ * relabel, character stop) and the real
  * `RPCClient.sendMessage`. The body it puts on the wire must equal
  * RECORDED_CHANNEL_CONTEXT exactly.
  *
@@ -54,6 +77,12 @@ const RECORDED_CHANNEL_CONTEXT = {
       text: 'Build 42 passed.',
     },
     {
+      ts: '1765000011.000330',
+      author: 'workspace_member',
+      authorId: 'U0FULLMEM01',
+      text: 'The deploy finished at 02:10.',
+    },
+    {
       ts: '1765000012.000350',
       author: 'member',
       authorId: 'U0MEMBER002',
@@ -67,6 +96,34 @@ const RECORDED_CHANNEL_CONTEXT = {
 const ROOT_TS = '1765000000.000100'
 const TRIGGER_TS = '1765000015.000400'
 const CHANNEL_ID = 'C0CONTEXT'
+/** A full member of the workspace that control-api has not linked (X-M12). */
+const UNLINKED_FULL_ID = 'U0FULLMEM01'
+
+/**
+ * `users.info` success bodies in Slack's shape (the method page's "Typical
+ * success response", https://docs.slack.dev/reference/methods/users.info).
+ */
+function usersInfoBody(id: string, flags: { is_restricted?: boolean } = {}) {
+  return {
+    ok: true,
+    user: {
+      id,
+      team_id: 'T0WORKSPACE',
+      name: 'spengler',
+      deleted: false,
+      real_name: 'Egon Spengler',
+      profile: { real_name: 'Egon Spengler', display_name: 'spengler', team: 'T0WORKSPACE' },
+      is_admin: false,
+      is_owner: false,
+      is_restricted: false,
+      is_ultra_restricted: false,
+      is_bot: false,
+      is_app_user: false,
+      updated: 1502138686,
+      ...flags,
+    },
+  }
+}
 
 /** The `conversations.replies` pages Slack returns for the thread, oldest first. */
 const THREAD_PAGES: SlackContextRawMessage[][] = [
@@ -88,6 +145,7 @@ const THREAD_PAGES: SlackContextRawMessage[][] = [
       text: 'Build 42 passed.',
     },
     { ts: '1765000011.000320', user: NON_MEMBER_ID, text: 'outsider text is dropped' },
+    { ts: '1765000011.000330', user: UNLINKED_FULL_ID, text: 'The deploy finished at 02:10.' },
     {
       ts: '1765000012.000350',
       user: MEMBER_IDS[1],
@@ -130,6 +188,17 @@ describe('channelContext producer round trip (S23)', () => {
   })
 
   it('the real read and sendMessage put RECORDED_CHANNEL_CONTEXT on the wire', async () => {
+    // The unclassified senders are looked up by the real adapter: the
+    // outsider is a guest (excluded), the unlinked full member is kept.
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    expect(slackState.instances).toHaveLength(4)
+    const readClient = slackState.instances[3]!
+    readClient.users.info.mockImplementation(async (args: { user: string }) => {
+      if (args.user === NON_MEMBER_ID) return usersInfoBody(NON_MEMBER_ID, { is_restricted: true })
+      if (args.user === UNLINKED_FULL_ID) return usersInfoBody(UNLINKED_FULL_ID)
+      throw new Error(`users.info stub: unexpected lookup of ${args.user}`)
+    })
     const contextSenders = vi.fn(async (request: SlackContextSendersRequest) => ({
       ok: true as const,
       answer: contextSendersAnswer(request.senderIds),
@@ -153,11 +222,13 @@ describe('channelContext producer round trip (S23)', () => {
           for (const page of THREAD_PAGES) onPage(page)
         },
         contextSenders,
+        userAccounts: adapter.readUserAccounts.bind(adapter),
       }
     )
     expect(read.ok).toBe(true)
     if (!read.ok) return
     expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(readClient.users.info).toHaveBeenCalledTimes(2)
 
     fetchMock.mockResolvedValueOnce({
       ok: true,

@@ -631,6 +631,82 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(over.sendReply).not.toHaveBeenCalled()
   })
 
+  it('user lookup (X-M12): a failed users.info is replied to and not forwarded; a full member is forwarded', async () => {
+    const UNLINKED_FULL_ID = 'U0FULLMEM01'
+    const thread = [
+      { ts: ts(5000), user: MEMBER_IDS[0] },
+      { ts: ts(1), user: UNLINKED_FULL_ID, text: 'the deploy finished' },
+    ]
+    // T-M12-3: one case per reason.
+    const failures = [
+      {
+        name: 'rate limited',
+        error: Object.assign(new Error('rate limited'), {
+          code: 'slack_webapi_rate_limited_error',
+        }),
+        reason: 'rate_limited',
+      },
+      {
+        name: 'missing scope',
+        error: Object.assign(new Error('An API error occurred: missing_scope'), {
+          code: 'slack_webapi_platform_error',
+          data: { ok: false, error: 'missing_scope' },
+        }),
+        reason: 'missing_scope',
+      },
+      {
+        name: 'timeout',
+        error: Object.assign(new Error('A request error occurred: timeout'), {
+          code: 'slack_webapi_request_error',
+          original: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }),
+        }),
+        reason: 'slack_unavailable',
+      },
+    ] as const
+    for (const [index, { name, error, reason }] of failures.entries()) {
+      slackState.instances.length = 0
+      const { reader, rpc, readClient, sendReply, processed } = await slackReader()
+      readClient.conversations.history.mockResolvedValueOnce({ ok: true, messages: thread })
+      readClient.users.info.mockRejectedValue(error)
+      const eventId = `lookup-${index}`
+
+      await reader.handleSlackHandoff(slackHandoff({ providerEventId: eventId }))
+
+      expect(rpc.sendMessage, name).not.toHaveBeenCalled()
+      // Witnesses: the lookup ran and the failure was replied to.
+      expect(readClient.users.info, name).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
+      expect(sendReply, name).toHaveBeenCalledTimes(1)
+      expect(sendReply.mock.calls[0]![1], name).toBe(slackContextFailureReplyText(reason))
+      expect(processed().has(providerEventKey(eventId)), name).toBe(true)
+    }
+
+    slackState.instances.length = 0
+    const good = await slackReader()
+    good.readClient.conversations.history.mockResolvedValueOnce({ ok: true, messages: thread })
+    good.readClient.users.info.mockResolvedValue({
+      ok: true,
+      user: {
+        id: UNLINKED_FULL_ID,
+        team_id: 'T123',
+        deleted: false,
+        is_bot: false,
+        is_restricted: false,
+        is_ultra_restricted: false,
+      },
+    })
+    await good.reader.handleSlackHandoff(slackHandoff({ providerEventId: 'lookup-good' }))
+    expect(good.sendReply).not.toHaveBeenCalled()
+    expect(good.rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(good.sent()[0]!.channelContext?.messages).toEqual([
+      {
+        ts: ts(1),
+        author: 'workspace_member',
+        authorId: UNLINKED_FULL_ID,
+        text: 'the deploy finished',
+      },
+    ])
+  })
+
   it('read failure after ingest', async () => {
     const vectors = structuredClone(
       createRequire(__filename)(

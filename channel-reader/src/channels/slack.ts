@@ -10,6 +10,7 @@ import {
   SLACK_CONTEXT_THREAD_MAX_PAGES,
   type SlackContextRawMessage,
   SlackContextReadError,
+  type SlackContextUserAccount,
 } from '../slackContextRead'
 import {
   AdapterCredentials,
@@ -51,6 +52,17 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
 }
+
+/** Most `users.info` calls one context read keeps in flight. */
+export const SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY = 8
+/**
+ * How long a `users.info` answer of a context read is kept: the longest time a
+ * demoted or deactivated member stays included, or a promoted guest stays
+ * excluded. Same lifetime as control-api's bot identity cache.
+ */
+export const SLACK_CONTEXT_USER_ACCOUNT_TTL_MS = 10 * 60_000
+/** `users.info` errors that are Slack's answer about the user, not a failed call. */
+const SLACK_USER_NOT_SHOWN_ERRORS = new Set(['user_not_found', 'user_not_visible'])
 
 const SLACK_STATUS_TIMEOUT_MS = 5_000
 /**
@@ -277,6 +289,27 @@ function slackContextPageMessages(response: { messages?: unknown }): SlackContex
   })
 }
 
+/**
+ * The account flags of a `users.info` `user` object. An answer without a user
+ * object refuses the read, as a page without `messages` does.
+ */
+function slackContextUserAccount(user: unknown): SlackContextUserAccount {
+  if (!user || typeof user !== 'object') {
+    throw new SlackContextReadError(
+      'slack_unavailable',
+      'users.info answer has no user object',
+      'users_info_shape_invalid'
+    )
+  }
+  const record = user as Record<string, unknown>
+  return {
+    teamId: typeof record.team_id === 'string' && record.team_id ? record.team_id : null,
+    isBot: record.is_bot === true,
+    isGuest: record.is_restricted === true || record.is_ultra_restricted === true,
+    isDeleted: record.deleted === true,
+  }
+}
+
 function slackConversationName(channel: Record<string, unknown>): string | null {
   const name = typeof channel.name === 'string' ? channel.name.trim() : ''
   return name || null
@@ -300,6 +333,11 @@ export class SlackAdapter implements ChannelAdapter {
   private botToken: string | null = null
   private teamId: string | null = null
   private userCache: Map<string, string> = new Map()
+  /** `users.info` answers of context reads, `null` = not shown; per connection (X-M12). */
+  private contextUserAccounts: Map<
+    string,
+    { account: SlackContextUserAccount | null; expiresAt: number }
+  > = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
 
   private resetConnectionState(): void {
@@ -310,7 +348,21 @@ export class SlackAdapter implements ChannelAdapter {
     this.botToken = null
     this.teamId = null
     this.userCache.clear()
+    this.contextUserAccounts.clear()
     this.channelIdByNameCache.clear()
+  }
+
+  private cacheContextUserAccount(userId: string, account: SlackContextUserAccount | null): void {
+    if (this.contextUserAccounts.has(userId)) {
+      this.contextUserAccounts.delete(userId)
+    } else if (this.contextUserAccounts.size >= SLACK_USER_CACHE_MAX) {
+      const firstKey = this.contextUserAccounts.keys().next().value
+      if (firstKey) this.contextUserAccounts.delete(firstKey)
+    }
+    this.contextUserAccounts.set(userId, {
+      account,
+      expiresAt: Date.now() + SLACK_CONTEXT_USER_ACCOUNT_TTL_MS,
+    })
   }
 
   private cacheChannelName(name: string | undefined, id: string | undefined): void {
@@ -470,6 +522,72 @@ export class SlackAdapter implements ChannelAdapter {
       onPage(slackContextPageMessages(response))
       cursor = response.response_metadata?.next_cursor || undefined
     } while (cursor)
+  }
+
+  /**
+   * `users.info` for the senders a context read left unclassified, on the
+   * bounded read client, at most SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls
+   * in flight. The answer has a key for every id asked: the account flags, or
+   * `null` when Slack answers `user_not_found` / `user_not_visible`. Any other
+   * failure stops new calls, waits for the calls in flight and rejects with
+   * the first failure. Answers (`null` included) are kept for this connection
+   * for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a failed call is never kept.
+   */
+  async readUserAccounts(
+    userIds: readonly string[]
+  ): Promise<Map<string, SlackContextUserAccount | null>> {
+    const accounts = new Map<string, SlackContextUserAccount | null>()
+    const now = Date.now()
+    const misses: string[] = []
+    for (const userId of new Set(userIds)) {
+      const kept = this.contextUserAccounts.get(userId)
+      if (kept && kept.expiresAt > now) accounts.set(userId, kept.account)
+      else misses.push(userId)
+    }
+    const state: { next: number; failed: boolean; failure: unknown } = {
+      next: 0,
+      failed: false,
+      failure: null,
+    }
+    const worker = async (): Promise<void> => {
+      while (!state.failed && state.next < misses.length) {
+        const userId = misses[state.next]!
+        state.next += 1
+        try {
+          accounts.set(userId, await this.lookUpContextUser(userId))
+        } catch (error) {
+          // The read reports the first failure; a later failure of a call
+          // that was already in flight is dropped, the read fails either way.
+          if (!state.failed) {
+            state.failed = true
+            state.failure = error
+          }
+        }
+      }
+    }
+    const workers = Math.min(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY, misses.length)
+    await Promise.all(Array.from({ length: workers }, () => worker()))
+    if (state.failed) throw state.failure
+    return accounts
+  }
+
+  /** One `users.info` call of a context read; the answer is kept only if the connection is unchanged. */
+  private async lookUpContextUser(userId: string): Promise<SlackContextUserAccount | null> {
+    const client = this.currentReadClient()
+    let user: unknown
+    try {
+      user = (await client.users.info({ user: userId })).user
+    } catch (error) {
+      if (!SLACK_USER_NOT_SHOWN_ERRORS.has(slackErrorCode(error))) throw error
+      // Slack's verdict on the user, not a failed call: the sender is excluded.
+      this.assertReadClientCurrent(client)
+      this.cacheContextUserAccount(userId, null)
+      return null
+    }
+    this.assertReadClientCurrent(client)
+    const account = slackContextUserAccount(user)
+    this.cacheContextUserAccount(userId, account)
+    return account
   }
 
   private async resolveChannelId(channelId: string): Promise<string | null> {
