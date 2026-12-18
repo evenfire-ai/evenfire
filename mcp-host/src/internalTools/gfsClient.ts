@@ -343,6 +343,17 @@ export function createGfscClient(env: GfsRuntimeEnv, options: GfscClientOptions)
         },
         call
       ),
+    replaceFromBytes: ({ drive, resourceId, contentBase64, ifMatch }, call) =>
+      request(
+        writerBase,
+        `/v1/resources/${encodeURIComponent(resourceId)}/content?drive=${encodeURIComponent(drive)}`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ contentBase64, ifMatch }),
+        },
+        call
+      ),
     createFile: ({ drive, parentResourceId, name, content }, call) =>
       request(
         writerBase,
@@ -351,6 +362,17 @@ export function createGfscClient(env: GfsRuntimeEnv, options: GfscClientOptions)
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ name, kind: 'file', content }),
+        },
+        call
+      ),
+    createFileFromBytes: ({ drive, parentResourceId, name, contentBase64 }, call) =>
+      request(
+        writerBase,
+        `/v1/resources/${encodeURIComponent(parentResourceId)}/children?drive=${encodeURIComponent(drive)}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name, kind: 'file', contentBase64 }),
         },
         call
       ),

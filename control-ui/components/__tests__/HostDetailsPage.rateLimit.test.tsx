@@ -56,6 +56,7 @@ vi.mock('../../lib/api', async importOriginal => {
     getHostDetailBundle: vi.fn(),
     getHost: vi.fn(),
     getLlmModels: vi.fn(),
+    getMcpServers: vi.fn(),
     apiSend: vi.fn(),
   }
 })
@@ -128,7 +129,8 @@ function assertLoadedOverview() {
   expect(
     within(screen.getByRole('region', { name: 'Agent identity' })).getByText('Active')
   ).toBeInTheDocument()
-  expect(screen.getByText(host.spec.description)).toBeInTheDocument()
+  // The overview no longer renders spec.description — it must stay absent.
+  expect(screen.queryByText(host.spec.description)).not.toBeInTheDocument()
   expect(
     within(screen.getByRole('region', { name: 'Connectors' })).getByText('documents-connector')
   ).toBeInTheDocument()
@@ -177,6 +179,9 @@ describe('HostDetailsPage optional subscription throttling', () => {
         updated_at: '',
       })),
     })
+    // This suite tracks only subscription metadata GETs. Connector details use
+    // the API client directly and are outside that rate-limit contract.
+    vi.mocked(api.getMcpServers).mockResolvedValue({ items: [] } as never)
     fetchMock = vi.fn((input: RequestInfo | URL) => {
       if (String(input).endsWith('/capabilities'))
         return Promise.resolve(

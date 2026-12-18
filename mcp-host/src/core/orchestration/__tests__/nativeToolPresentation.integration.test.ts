@@ -20,7 +20,10 @@ import { PromptCache } from '../../../llm/promptCache'
 import type { SingleTurnProvider } from '../../../llm/types'
 import { logger } from '../../../logger'
 import { McpManager } from '../../../mcp/manager'
+import { progressReporterRegistry } from '../../../progress/sseProgressReporter'
+import type { ProgressEvent } from '../../../progress/types'
 import type { Task, TaskResponsePayload } from '../../../queue/types'
+import { CALLER_OUTPUTS_DIR } from '../../../workspace/callerOutputs'
 import { ConversationManager } from '../../conversation/conversation'
 import {
   CAPABILITY_CONTRACT_TEXT,
@@ -39,6 +42,19 @@ import { NATIVE_DIRECT_DEV_BASELINE } from './nativeDirectDevBaseline'
 
 type RemoteTool = { name: string; description: string; inputSchema: Record<string, unknown> }
 const remote = vi.hoisted(() => ({ catalogs: new Map<string, RemoteTool[]>(), calls: vi.fn() }))
+// statfs reports the volume sized to its free space, so the disk's occupancy
+// never meets the free-space floor of the caller's folder.
+vi.mock('fs', async original => {
+  const actual = await original<typeof import('fs')>()
+  return {
+    ...actual,
+    statfsSync: (target: string, options: { bigint: true }) => {
+      const reading = actual.statfsSync(target, options)
+      return { ...reading, blocks: reading.bavail, bfree: reading.bavail }
+    },
+  }
+})
+
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
   Client: class {
     server = ''
@@ -69,6 +85,7 @@ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
 const GENERATORS = [
   'clerum__generate_chart',
   'clerum__generate_dashboard',
+  'clerum__generate_docx',
   'clerum__generate_pdf',
   'clerum__generate_pptx',
   'clerum__generate_xlsx',
@@ -81,6 +98,7 @@ const PPTX_ARGS = {
 }
 
 const managers: McpManager[] = []
+const reporterTaskIds = new Set<string>()
 const recordCatalog = (count: number, server: 'alpha' | 'beta'): RemoteTool[] =>
   Array.from({ length: count }, (_, index) => ({
     name: `record__read_${String(index).padStart(3, '0')}`,
@@ -95,7 +113,6 @@ async function connectMcp(catalogs: Record<string, RemoteTool[]>): Promise<McpMa
     remote.catalogs.set(server, tools)
     await manager.addServer({
       name: server,
-      contextRef: 'test-context',
       enabled: true,
       transport: { type: 'streamableHttp' as const, url: `http://${server}/mcp` },
       status: { deployed: true, ready: true },
@@ -143,6 +160,7 @@ const toolResult = (messages: ChatMessage[], id: string) => {
 }
 
 let outputDir: string
+let callerRoot: string
 let logEvents: Array<Record<string, unknown>>
 const savedConfig = {
   enableApproval: appConfig.enableApproval,
@@ -157,7 +175,10 @@ const savedOutputDir = process.env.CLERUM_OUTPUT_DIR
 
 beforeEach(() => {
   outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'native-presentation-'))
-  process.env.CLERUM_OUTPUT_DIR = outputDir
+  // The task's managed caller root; its generated decks go to its own folder.
+  callerRoot = path.join(outputDir, 'users', 'authenticated-user')
+  fs.mkdirSync(callerRoot, { recursive: true })
+  delete process.env.CLERUM_OUTPUT_DIR
   logEvents = []
   vi.spyOn(logger, 'info').mockImplementation(((entry: unknown) => {
     if (entry && typeof entry === 'object' && 'component' in entry)
@@ -168,6 +189,8 @@ beforeEach(() => {
 afterEach(async () => {
   vi.restoreAllMocks()
   await Promise.all(managers.splice(0).map(manager => manager.close()))
+  for (const taskId of reporterTaskIds) progressReporterRegistry.delete(taskId)
+  reporterTaskIds.clear()
   remote.catalogs.clear()
   remote.calls.mockClear()
   Object.assign(appConfig, savedConfig)
@@ -177,7 +200,12 @@ afterEach(async () => {
 })
 
 const events = (component: string) => logEvents.filter(event => event.component === component)
-const pptxFiles = () => fs.readdirSync(outputDir).filter(file => file.endsWith('.pptx'))
+const pptxFiles = () => {
+  const generated = path.join(callerRoot, CALLER_OUTPUTS_DIR)
+  return fs.existsSync(generated)
+    ? fs.readdirSync(generated).filter(file => file.endsWith('.pptx'))
+    : []
+}
 
 async function runScenario(scenario: Scenario, turns: Turn[]) {
   Object.assign(appConfig, {
@@ -263,6 +291,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
       responses.push(payload)
     }),
   }
+  reporterTaskIds.add(task.id)
   const lifecycle = new TaskLifecycle()
   lifecycle.register(task)
   const workspaceService = scenario.promptCache
@@ -279,6 +308,11 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
     promptCache: scenario.promptCache ? new PromptCache() : undefined,
     modelName: 'gpt-5.6-luna',
     approvalConfig: undefined,
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     config: {
       maxTaskDuration: 300000,
       maxToolCallsPerTask: 10,
@@ -293,6 +327,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
     onComplete: vi.fn(),
     onFail: vi.fn(),
     dynamicEnvProvider: () => ({}),
+    gfsCallerWorkspacePath: callerRoot,
   }
   const executor = new TaskExecutor(task, deps)
   // `tool:called` is emitted once per execution, after admission. The call ids
@@ -419,6 +454,17 @@ describe('T1 — native discovery journeys through TaskExecutor.run()', () => {
       tool_name: 'shell_exec',
       tool_call_id: 'shell-call',
     })
+    const suspended: ProgressEvent[] = []
+    const reporter = progressReporterRegistry.get(run.executor.taskId)
+    expect(reporter).toBeDefined()
+    reporter!.subscribe(event => suspended.push(event))()
+    expect(suspended.filter(event => event.type === 'suspended').map(event => event.data)).toEqual([
+      expect.objectContaining({
+        taskId: run.executor.taskId,
+        requestId: run.executor.pendingApproval!.request_id,
+        displayName: 'Shell',
+      }),
+    ])
     // Suspended before execution: the provider has not seen any tool result.
     expect(run.providerCalls).toHaveLength(1)
     expect(run.deps.onApprovalNeeded).toHaveBeenCalledTimes(1)

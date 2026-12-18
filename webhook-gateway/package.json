@@ -4,7 +4,7 @@
   "description": "Per-recipe webhook gateway: verifies provider signatures and forwards to handler workloads.",
   "main": "dist/main.js",
   "engines": {
-    "node": ">=24"
+    "node": ">=24.22.3"
   },
   "scripts": {
     "build": "tsc",
@@ -20,7 +20,7 @@
     "gateway",
     "clerum"
   ],
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MPL-2.0",
   "dependencies": {},
   "devDependencies": {
     "@types/node": "^20.10.0",

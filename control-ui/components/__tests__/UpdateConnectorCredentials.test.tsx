@@ -15,6 +15,7 @@ import {
   updateMcpSecret,
 } from '@lib/api'
 import type { EnvSecret, McpServerResource } from '@lib/api'
+import { buildDirectCrdMcpServerReference } from '../../test/fixtures/mcpServer'
 
 vi.mock('@lib/api', () => ({
   getMcpServer: vi.fn(),
@@ -257,6 +258,27 @@ describe('UpdateConnectorCredentials — masked inputs', () => {
 })
 
 describe('UpdateConnectorCredentials — partial payload', () => {
+  it('previews only connectors with the exact Secret reference', async () => {
+    mockGetMcpServers.mockResolvedValue({
+      items: [
+        buildDirectCrdMcpServerReference({ name: SERVER_NAME, secretName: ENV_SECRET.name }),
+        buildDirectCrdMcpServerReference({
+          name: 'stale-connector',
+          secretName: `  ${ENV_SECRET.name}  `,
+        }),
+      ],
+    })
+    await renderPanel(ENV_SECRET)
+
+    fireEvent.change(screen.getByLabelText('api-key'), { target: { value: 'new-key-value' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate credentials' }))
+
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog).toHaveTextContent(`restarts: ${SERVER_NAME}.`)
+    expect(dialog).not.toHaveTextContent('stale-connector')
+    expect(mockUpdateMcpSecret).not.toHaveBeenCalled()
+  })
+
   it('sends only the filled keys, never the untouched ones', async () => {
     mockUpdateMcpSecret.mockResolvedValue({
       name: ENV_SECRET.name,
@@ -612,8 +634,9 @@ describe('UpdateConnectorCredentials — rollout polling', () => {
 
   it('reports failure with the HCC diagnostic only after the FULL poll budget when RolloutIncomplete persists', async () => {
     // RolloutIncomplete is the HCC saying "I exhausted MY 120s budget", not an
-    // irreversible verdict — its post-terminal re-poll can still correct the
-    // condition to True (see the recovery test below). So the UI must NOT latch
+    // irreversible verdict — HCC can still correct the condition to True when
+    // its Deployment informer or its 60 s re-read observes the converged
+    // rollout (see the recovery test below). So the UI must NOT latch
     // failure on the first sighting; it reports failure only when its OWN
     // POLL_TIMEOUT_MS expires with the diagnostic still uncorrected — and then
     // with the HCC's rollout numbers, never a bare "timed out".
@@ -652,11 +675,12 @@ describe('UpdateConnectorCredentials — rollout polling', () => {
     expect(screen.queryByText(/Credentials rotated/i)).not.toBeInTheDocument()
   })
 
-  it('recovers to success when a transient RolloutIncomplete is later corrected to True (HCC re-poll)', async () => {
+  it('recovers to success when a transient RolloutIncomplete is later corrected to True (HCC re-observation)', async () => {
     // The HCC readiness budget (24x5s=120s, reconciler.ts pollReadiness) can write
     // a False/RolloutIncomplete BEFORE a legitimately slow pod finishes rolling
-    // out; its post-terminal re-poll (commit c49957b) then corrects the condition
-    // to True within the UI's own POLL_TIMEOUT_MS (180s). RolloutIncomplete is
+    // out; HCC then corrects the condition to True when its Deployment informer
+    // or its periodic re-read (every 60 s) observes the converged rollout,
+    // here within the UI's own POLL_TIMEOUT_MS (180s). RolloutIncomplete is
     // therefore NOT irreversible — it means "the controller exhausted ITS budget,
     // still observing". The UI must keep polling and report SUCCESS on the later
     // True, not latch 'failed' on the first RolloutIncomplete. This is the
@@ -1430,5 +1454,50 @@ describe('UpdateConnectorCredentials — set mode submit', () => {
     const banner = screen.getByText(/did not finish within/i)
     expect(banner).toHaveTextContent('You can also try setting the credentials again.')
     expect(banner.textContent).not.toMatch(/rotation/i)
+  })
+})
+
+// ─── Busy interlock during the confirmation ─────────────────────────────────
+//
+// The page drives its navigation lock from `onBusyChange`, and a pending
+// confirmation is a mutation-in-waiting: the submit must be guarded against
+// double activation and the page must be able to block tab/back navigation
+// from the moment the dialog opens, not only from the PUT.
+describe('UpdateConnectorCredentials — busy interlock', () => {
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('reports busy while the rotation confirmation is pending and clears it on cancel', async () => {
+    const onBusyChange = vi.fn()
+    render(
+      <ToastProvider>
+        <UpdateConnectorCredentials
+          serverName={SERVER_NAME}
+          envSecret={ENV_SECRET}
+          surface="rotate"
+          onBusyChange={onBusyChange}
+        />
+      </ToastProvider>
+    )
+    await flush(2)
+    expect(onBusyChange).toHaveBeenLastCalledWith(false)
+
+    fireEvent.change(screen.getByLabelText('api-key'), { target: { value: 'next-value' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate credentials' }))
+    await flush(2)
+
+    // Dialog open: busy is reported, the submit is disabled, and a second
+    // activation is inert.
+    expect(onBusyChange).toHaveBeenLastCalledWith(true)
+    expect(screen.getByRole('button', { name: 'Rotate credentials' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate credentials' }))
+    expect(mockUpdateMcpSecret).not.toHaveBeenCalled()
+
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' }))
+    await flush(2)
+    expect(onBusyChange).toHaveBeenLastCalledWith(false)
+    expect(mockUpdateMcpSecret).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   })
 })

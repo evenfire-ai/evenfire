@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import {
   type TaskKey,
   type TaskState,
@@ -6,22 +14,39 @@ import {
   parseTaskKey,
   useAgentTaskTracker,
 } from '@contexts/AgentTaskTrackerContext'
+import { FILE_REFERENCE_MAX_COUNT } from '@clerum/gfs-interaction-policy'
 import {
   COMPOSER_MAX_ATTACHMENTS,
   COMPOSER_MAX_NON_IMAGE_BODY_BYTES,
   COMPOSER_MAX_REQUEST_BODY_BYTES,
   COMPOSER_MAX_TOTAL_FILE_BASE64_BYTES,
+  composerImageBudget,
 } from '@constants/attachments'
+import { LOCATION_REFERENCE_LIMIT_REASON } from '@constants/tabReferenceSuggestion'
 import {
   buildChatMessageAttachments,
   buildResponseFileAttachments,
 } from '@lib/chatMessageAttachments'
+import { runChatSwitchRequest } from '@lib/chatSwitchRequest'
+import type { PendingChatSwitchRequest, ProvisionalSelection } from '@lib/chatSwitchRequest.types'
 import { truncateTitle } from '@lib/chatTitle'
 import {
+  beginComposerDraftHandoff,
   clearAllComposerDrafts,
   clearComposerDraft,
+  clearComposerDraftOwner,
+  discardComposerDraft,
+  discardComposerDraftHandoff,
+  endAllComposerDraftHandoffs,
+  endComposerDraftHandoff,
+  finishComposerDraftSend,
   getComposerDraft,
   getComposerDraftRevision,
+  isComposerDraftOwnerActiveForAgent,
+  isComposerDraftOwnerAttachmentLive,
+  moveComposerDraftOwnerToSaved,
+  releaseMovedComposerDraftReturn,
+  restoreMovedComposerDraft,
   setComposerDraft,
 } from '@lib/composerDraftStore'
 import {
@@ -35,7 +60,17 @@ import {
   composerRequestBaseContent,
   mapComposerAttachmentsToHostRequest,
 } from '@lib/composerHostRequest'
+import { composerImageBudgetError } from '@lib/composerImageValidation'
+import { buildComposerLocationReferences } from '@lib/composerLocationReferences'
 import { buildComposerRequestContent } from '@lib/composerReferencesPrompt'
+import {
+  beginApprovalModeFirstSend,
+  confirmHeldApprovalModeFromSend,
+  hostApprovalModeEpoch,
+  migrateHeldApprovalMode,
+  noteHostApprovalModeFromSession,
+  snapshotFromSessionRead,
+} from '@lib/hostApprovalModeStore'
 import {
   confirmHostModelSelectionFromSend,
   dropIgnoredHostModelIntent,
@@ -44,6 +79,7 @@ import {
   readHostModelSelection,
 } from '@lib/hostModelSelectionStore'
 import { createRetainedSendStore } from '@lib/retainedSendStore'
+import { countGlobalFolderReferences } from '@lib/tabReferenceSuggestion'
 import {
   mergeAuthoritativeServerMessages,
   messageServerTurnNumber,
@@ -59,14 +95,16 @@ import type { SessionMessagesResult } from '../../../../src/types'
 import { DESKTOP_ROUTES } from '../../constants/navigation'
 import {
   classifyErrorKind,
-  errorRecoveryHint,
+  describeSendFailure,
   extractAssistantReply,
   isAuthorizationError,
   isConfirmedHostAccessRevoked,
+  isHostAvailabilityError,
   isHttp403,
   isHttp404,
   isNetworkError,
 } from '../../lib/format'
+import { type HostWakeStore, PROBE_TIMEOUT_MS } from '../../lib/hostWakeStore'
 import type {
   AgentApprovalNotificationTarget,
   AgentChatMessage,
@@ -84,12 +122,13 @@ import type {
   Tone,
 } from '../../uiTypes'
 import { turnsToChatMessages } from '../sessionAdapter'
-import { useChatStore } from '../useChatStore'
+import { currentCatalogSequence, useChatStore } from '../useChatStore'
 import {
   type ReconcileChat,
   type ReconcileChatArgs,
   type ReconcileChatDeps,
   createReconcileChat,
+  createReconcileWakeDeps,
 } from './reconcileChat'
 import {
   type SessionFsmEffect,
@@ -98,27 +137,35 @@ import {
   type SessionStateProjection,
   createSessionFsmStore,
   projectSessionState,
+  settleIdleSnapshot,
 } from './sessionFsm'
-import { mapTrackerStatusToProgress, readApprovalInputPreview } from './trackerToProgress'
+import {
+  mapTrackerStatusToProgress,
+  readApprovalInputPreview,
+  readShellCard,
+} from './trackerToProgress'
+import { type TranscriptMemoEntry, createTranscriptMemo, transcriptMemoKey } from './transcriptMemo'
 import type { PushNotificationInput } from './types'
 import {
   type ChatListControllerHost,
   type LatestSidebarChatEntry,
   type PendingChatSelection,
+  type SessionsTableFeed,
   type SidebarChatEntry,
   useChatListController,
 } from './useChatListController'
 import { type ActiveChatVisibility, useChatNotifications } from './useChatNotifications'
 import { useChatScroll } from './useChatScroll'
 import { useComposerAttachments } from './useComposerAttachments'
+import type { PushToastOptions } from './useToastController'
 
 // Re-exported from `useChatListController` (§4.4) so external importers
 // (useWorkspaceController, useActivityController) keep their import site.
-export type { SidebarChatEntry, LatestSidebarChatEntry }
+export type { SidebarChatEntry, LatestSidebarChatEntry, SessionsTableFeed }
 
 /**
  * Per-chat session lifecycle snapshot, keyed by `makeTaskKey(agentRef, chatId)`.
- * Populated from the server (D.1 fields via listSessions / loadSessionMessages)
+ * Populated from the server (D.1 fields via the session catalog / loadSessionMessages)
  * and consumed by the UI (D.5 badges/syncing/offline indicators). `syncing` is
  * true while a Phase-2 reconcile is in flight for that chat.
  *
@@ -141,9 +188,18 @@ const MAX_ACTIVITY_EVENTS_PER_MESSAGE = 100
 const MAX_MESSAGES_WITH_ACTIVITY_PER_AGENT = 50
 const LOCAL_MESSAGE_PAGE_SIZE = 80
 const SERVER_TURN_PAGE_SIZE = 40
+// #1091 A9: transcripts kept for instant reopen. The A/B harness reopens at most
+// this many chats per Host, newest first, so the LRU never thrashes there.
+const TRANSCRIPT_MEMO_LIMITS = {
+  maxChats: 8,
+  maxMessages: 3 * LOCAL_MESSAGE_PAGE_SIZE,
+  maxAttachmentBase64Chars: 8 * 1024 * 1024,
+}
 const MAX_RECONCILE_DELTA_PAGES = 5
 const FILE_REFERENCES_NOT_RECEIVED_MESSAGE =
   'The Host did not receive the selected Global Files; the message was sent without them.'
+const LOCATION_REFERENCES_NOT_RECEIVED_MESSAGE =
+  "This agent can't use folder references yet; the message was sent without it."
 // #678 D13 — a Host that predates `kind:'file'` either rejects the attachment
 // with LLM_INVALID_ATTACHMENT or drops it and still accepts the message.
 const HOST_FILE_ATTACHMENTS_UNSUPPORTED_MESSAGE =
@@ -151,6 +207,11 @@ const HOST_FILE_ATTACHMENTS_UNSUPPORTED_MESSAGE =
 const HOST_FILE_ATTACHMENTS_DROPPED_MESSAGE =
   'The Host does not accept file attachments yet; the message was sent without them. Recover the files to attach them again once the Host is updated.'
 const HOST_INVALID_ATTACHMENT_CODE = 'LLM_INVALID_ATTACHMENT'
+// Recorded on a retained send that stopped because another path held its agent.
+const SEND_HELD_AGENT_MESSAGE = 'The agent was on hold, so the message was not sent.'
+// Shown when the local chat store refuses to remove a withdrawn turn.
+const WITHDRAW_REJECTED_TURN_FAILED_MESSAGE =
+  'Could not remove the unsent message from this conversation locally.'
 const LATEST_PAGE_FALLBACK_WINDOW = Symbol('latest-page-fallback-window')
 const DELTA_RECONCILIATION_WINDOW = Symbol('delta-reconciliation-window')
 type ReconciliationMessagesResult = SessionMessagesResult & {
@@ -229,6 +290,14 @@ async function hasLocalMessagesBeyond(
     .loadMessages(agentRef, chatId, 1, offset)
     .then(messages => messages.length > 0)
     .catch(() => false)
+}
+
+/** `messages` without the given ids; the same array when none is given. */
+function withoutMessageIds(
+  messages: AgentChatMessage[],
+  ids: ReadonlySet<string>
+): AgentChatMessage[] {
+  return ids.size ? messages.filter(message => !ids.has(message.id)) : messages
 }
 
 function mergeUniqueMessages(
@@ -359,6 +428,11 @@ const EMPTY_PROGRESS_MAP: Record<string, TaskProgress> = Object.freeze({})
 
 interface UseAgentChatControllerParams {
   selectedAgent: string | null
+  composerOwnerId?: string | null
+  resolveComposerOwnerId?: (agentRef: string | null, chatId: string | null) => string | null
+  getComposerOwnerAgent?: (ownerId: string) => string | null
+  isComposerOwnerLive?: (ownerId: string) => boolean
+  liveComposerOwnerIds?: readonly string[]
   agentNames: string[]
   currentUserId?: string
   currentTeamId: string
@@ -367,7 +441,7 @@ interface UseAgentChatControllerParams {
   isAuthenticated: boolean
   loadMenuData: boolean
   navItem: NavItem
-  pushToast: (msg: string, tone: Tone) => void
+  pushToast: (msg: string, tone: Tone, options?: PushToastOptions) => void
   pushNotification: (n: PushNotificationInput) => void
   /**
    * Human-visible name for an agent identifier (catalog `spec.host` display
@@ -393,16 +467,56 @@ interface UseAgentChatControllerParams {
   getHostAuthorityEpoch: (agentRef: string) => number
   /** Changes whenever a Host is held, released, or the authority scope resets. */
   hostAuthorityRevision: number
+  isCurrentBlankDraftOwner?: (ownerId: string, agentRef: string) => boolean
+  publishFirstSendChat?: (
+    ownerId: string,
+    agentRef: string,
+    chatId: string,
+    title?: string
+  ) => boolean
   /**
    * The authenticated principal's own team (`me.teamId`), with no directory
    * fallback. The chat delete fence and its tombstones are scoped to it, the
    * same value AppService's `getChatDeletionFenceAuthority` uses.
    */
   chatAuthorityTeamId: string
+  /**
+   * Per-host wake state. Opening a chat asks its host to wake, the reconcile
+   * reads the phase, and every answer from a host is recorded as a proof of
+   * life. Without it the chat keeps the plain offline behaviour.
+   */
+  hostWakeStore?: HostWakeStore
+}
+
+/** Backoff of a wake-aware opening's retry while its host wakes. */
+const WAKE_RETRY_BACKOFF_MS = [3_000, 6_000, 12_000] as const
+const WAKE_RETRY_MAX_BACKOFF_MS = 15_000
+
+/**
+ * When a hydrated session was last active: the catalog's activity for it when a
+ * feed lists it, else its newest returned turn, else the epoch (no known
+ * activity; the list shows it without a time and it does not rise).
+ */
+function hydratedActivityAt(
+  serverActivityAt: number | null,
+  turns: SessionMessagesResult['turns']
+): string {
+  if (serverActivityAt !== null) return new Date(serverActivityAt).toISOString()
+  const newest = turns.reduce<SessionMessagesResult['turns'][number] | null>(
+    (best, turn) => (best === null || turn.number > best.number ? turn : best),
+    null
+  )
+  const instant = newest ? Date.parse(newest.completed_at ?? newest.started_at) : Number.NaN
+  return new Date(Number.isFinite(instant) ? instant : 0).toISOString()
 }
 
 export function useAgentChatController({
   selectedAgent,
+  composerOwnerId,
+  resolveComposerOwnerId,
+  getComposerOwnerAgent,
+  isComposerOwnerLive,
+  liveComposerOwnerIds,
   agentNames,
   currentUserId,
   currentTeamId,
@@ -423,9 +537,28 @@ export function useAgentChatController({
   isHostAccessBlocked,
   getHostAuthorityEpoch,
   hostAuthorityRevision,
+  isCurrentBlankDraftOwner,
+  publishFirstSendChat,
   chatAuthorityTeamId,
+  hostWakeStore,
 }: UseAgentChatControllerParams) {
   const chatStore = useChatStore()
+  const hostWakeRef = useRef(hostWakeStore)
+  useEffect(() => {
+    hostWakeRef.current = hostWakeStore
+  }, [hostWakeStore])
+  // Every successful transcript read is a proof of life for its host, also a
+  // read the caller then discards. The scope is captured before the request.
+  const readSessionMessages = useCallback(
+    async (...args: Parameters<typeof chatStore.loadSessionMessages>) => {
+      const store = hostWakeRef.current
+      const scope = store?.scopeGeneration()
+      const response = await chatStore.loadSessionMessages(...args)
+      if (store && scope !== undefined) store.noteHostAlive(args[0], scope)
+      return response
+    },
+    [chatStore.loadSessionMessages]
+  )
   const userScopeKey = currentUserId ?? 'unknown-user'
   const normalizedTeamId = String(currentTeamId || '').trim() || null
   const fenceTeamId = chatAuthorityTeamId.trim() || null
@@ -447,13 +580,30 @@ export function useAgentChatController({
   const tracker = useAgentTaskTracker()
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null)
+  const selectionIntentRevisionRef = useRef(0)
+  const committedNavItemRef = useRef(navItem)
+  const composerViewIntentRevisionRef = useRef(0)
+  useLayoutEffect(() => {
+    if (committedNavItemRef.current === navItem) return
+    committedNavItemRef.current = navItem
+    composerViewIntentRevisionRef.current += 1
+  }, [navItem])
+  const invalidateComposerViewIntent = useCallback(() => {
+    endAllComposerDraftHandoffs()
+    composerViewIntentRevisionRef.current += 1
+  }, [])
+  // Effects can share an in-flight execution or its successful same-intent
+  // result. A previously rejected execution instead permits an independent retry.
+  const pendingChatSwitchRequestRef = useRef<PendingChatSwitchRequest | null>(null)
+  const activeChatSwitchRequestRef = useRef<symbol | null>(null)
+  const activeChatSwitchKeyRef = useRef<string | null>(null)
   // Fase 2b (§4.1): the SessionFSM is now the SINGLE writer of the per-chat
   // session projection. `sessionStateByChatKey` (the public contract) is derived
   // from the reducer's map via `useSyncExternalStore` + `projectSessionState`.
   // The store instance is stable for the hook's lifetime (per-mount, so test
   // renders stay isolated).
   const fsmStore = useRef<SessionFsmStore | null>(null)
-  if (!fsmStore.current) fsmStore.current = createSessionFsmStore()
+  if (!fsmStore.current) fsmStore.current = createSessionFsmStore({ currentCatalogSequence })
   const fsm = fsmStore.current
   const fsmMap = useSyncExternalStore(fsm.subscribe, fsm.getSnapshot)
   // §4.4 / §5d: the whole sidebar chat-list subsystem — the per-agent `chatList`
@@ -494,35 +644,47 @@ export function useAgentChatController({
     hostAuthorityRevision,
     onHostAccessRevoked: onCatalogHostAccessRevoked,
     onHostAuthorityUncertain: onCatalogHostAuthorityUncertain,
+    hostWakeStore,
   })
+  const resolvedComposerOwnerId =
+    resolveComposerOwnerId?.(selectedAgent, activeChatId) ?? composerOwnerId
+  const composerOwnerAgent = resolvedComposerOwnerId
+    ? (getComposerOwnerAgent?.(resolvedComposerOwnerId) ?? null)
+    : null
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading,
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
+    sessionUnion,
+    sessionsTableFeed,
+    heldAgentRefs,
+    mountSessionsTableFeed,
     hideAgent,
     loadChatList,
-    loadMoreChatSessions,
-    setChatListLoading,
     clearList,
     markUnreadInList,
     clearUnreadInList,
     upsertProvisionalEntry,
-    applyEntryTitle,
-    applyLatestTitle,
     upsertHydratedEntry,
-    removeFromList,
     bumpActivity,
     appendNewEntry,
+    noteOwnTerminal,
+    catalogEntryFor,
     readPendingSelection,
     writePendingSelection,
     clearPendingSelection,
+    dropTeamScopedPendingSelections,
     isChatDeleted,
   } = chatListCtl
   const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([])
-  const [chatMessagesLoading, setChatMessagesLoading] = useState(false)
+  const [chatMessagesLoading, setChatMessagesLoadingState] = useState(false)
+  const chatMessagesLoadingRef = useRef(false)
+  const setChatMessagesLoading = useCallback((loading: boolean) => {
+    chatMessagesLoadingRef.current = loading
+    setChatMessagesLoadingState(loading)
+  }, [])
   const [hasOlderMessages, setHasOlderMessages] = useState(false)
   const [olderMessagesLoading, setOlderMessagesLoading] = useState(false)
   const chatMessagesRef = useRef<AgentChatMessage[]>([])
@@ -534,6 +696,66 @@ export function useAgentChatController({
     olderMessagesRequestRef.current = null
     setOlderMessagesLoading(false)
   }, [])
+
+  // #1091 A17: a chat shown from memory before its last-active write and first
+  // local page settled. Without the memo this state was the blank view with the
+  // spinner, and every path below relied on that. `revision` is the selection
+  // intent that owns it. Invariant: the mark exists only at the current
+  // revision. `beginSelectionIntent` retires it on every advance, and a
+  // same-row click that finds it live passes it on to its own intent as a new
+  // object, so a superseded mark can never be revived by a later click.
+  const provisionalSelectionRef = useRef<ProvisionalSelection | null>(null)
+  const provisionalSelectionFor = useCallback((agentRef: string | null, chatId: string | null) => {
+    const selection = provisionalSelectionRef.current
+    return selection &&
+      selection.request === activeChatSwitchRequestRef.current &&
+      selection.agentRef === agentRef &&
+      selection.chatId === chatId
+      ? selection
+      : null
+  }, [])
+  /** Withdraw an unconfirmed transcript: the view returns to what the base showed, blank. */
+  const withdrawProvisionalSelection = useCallback(() => {
+    if (!provisionalSelectionRef.current) return
+    provisionalSelectionRef.current = null
+    // Retire the request so a page an older click already started cannot publish.
+    activeChatSwitchRequestRef.current = null
+    activeChatSwitchKeyRef.current = null
+    activeChatLocalPageRequestRef.current = null
+    cancelOlderMessagesLoad()
+    // Invariant: the ref is cleared with the state, not by the passive sync
+    // effect. Merges read the ref, and a merge that runs before that effect
+    // would otherwise build on the withdrawn transcript. Under `act` the effect
+    // always runs first, so no unit test can observe this line.
+    chatMessagesRef.current = []
+    setChatMessages([])
+    setHasOlderMessages(false)
+    loadedLocalMessageCountRef.current = 0
+  }, [cancelOlderMessagesLoad])
+  const beginSelectionIntent = useCallback(
+    (startsHistoryLoad = false) => {
+      endAllComposerDraftHandoffs()
+      // A switch that follows keeps the view; it inherits a live mark itself.
+      if (startsHistoryLoad) provisionalSelectionRef.current = null
+      else withdrawProvisionalSelection()
+      selectionIntentRevisionRef.current += 1
+      if (!startsHistoryLoad) {
+        setChatMessagesLoading(false)
+        activeChatSwitchRequestRef.current = null
+        activeChatSwitchKeyRef.current = null
+      }
+      return selectionIntentRevisionRef.current
+    },
+    [setChatMessagesLoading, withdrawProvisionalSelection]
+  )
+  const settleChatMessagesLoading = useCallback(
+    (selectionIntentRevision: number) => {
+      if (selectionIntentRevisionRef.current !== selectionIntentRevision) return false
+      setChatMessagesLoading(false)
+      return true
+    },
+    [setChatMessagesLoading]
+  )
 
   const ignoredServerGapUpperBounds = useCallback((agentRef: string, chatId: string) => {
     return unfillableServerGapUpperBoundsRef.current.get(makeTaskKey(agentRef, chatId))
@@ -575,28 +797,47 @@ export function useAgentChatController({
     releaseRetainedFailuresForChat,
     releaseSucceededRetainedSend,
     releaseSucceededRetainedSendsForTask,
+    getRetainedSendsForTask,
     markRetainedSendReason,
     failRetainedSend,
   } = retainedSends
   const sendScopeGeneration = useRef(0)
   const currentAuthScopeRef = useRef(`${isAuthenticated}:${authenticatedScope}`)
   currentAuthScopeRef.current = `${isAuthenticated}:${authenticatedScope}`
+  const composerOwnerScope = `${isAuthenticated}:${currentEnvironmentKey}:${userScopeKey}`
+  const lastComposerOwnerScope = useRef(composerOwnerScope)
+  useEffect(() => {
+    if (lastComposerOwnerScope.current === composerOwnerScope) return
+    lastComposerOwnerScope.current = composerOwnerScope
+    clearAllComposerDrafts()
+  }, [composerOwnerScope])
   // #654 M5 — the userMessageId of the most recent send that retained its
   // payload. A retry compares it before and after to learn whether it retained
   // a snapshot of its own; `sendAgentMessage` has several early returns (image
   // guard, running task, send in flight) that retain nothing.
   const lastRetainedSendIdRef = useRef<string | null>(null)
+  // Ids of optimistic user turns withdrawn because the server rejected their
+  // send, or because the send ended before it was handed to the main process
+  // while its agent was on hold.
+  // A reconcile or an older-page backfill that read the transcript before the
+  // withdrawal drops them from what it writes, so the withdrawn turn does not
+  // come back. Cleared with the retained-send store; each id is a random UUID
+  // made by one send.
+  const withdrawnTurnIdsRef = useRef(new Set<string>())
   const lastRetentionScope = useRef(`${isAuthenticated}:${authenticatedScope}`)
   useEffect(() => {
     const scope = `${isAuthenticated}:${authenticatedScope}`
     if (lastRetentionScope.current === scope) return
     lastRetentionScope.current = scope
-    clearAllComposerDrafts()
+    // The memo key already carries the scope; this frees the previous scope's entries.
+    transcriptMemoRef.current?.clear()
     sendScopeGeneration.current += 1
     agentSendSetupOwnerRef.current = null
     agentSendInFlightRef.current = false
     setAgentSending(false)
     retainedSends.resetRetainedSendStore()
+    withdrawnTurnIdsRef.current.clear()
+    parkedRestorationsRef.current.clear()
     setFailedAgentSend(null)
     setAgentError(null)
   }, [authenticatedScope, isAuthenticated, retainedSends])
@@ -604,6 +845,7 @@ export function useAgentChatController({
   const activityUnsubByAgentRef = useRef<Record<string, () => Promise<void>>>({})
   const activityInFlightByAgentRef = useRef<Record<string, string[]>>({})
   const activityTaskToMessageByAgentRef = useRef<Record<string, Record<string, string>>>({})
+  const activityStreamGenerationRef = useRef(0)
   const agentSendInFlightRef = useRef(false)
   const agentSendSetupOwnerRef = useRef<{ id: symbol; agentRef: string } | null>(null)
   // (Phase-2 AbortController + `recoveringTaskIdByKeyRef` removed in Fase 5b: the
@@ -620,8 +862,105 @@ export function useAgentChatController({
     navItem,
     selectedAgent,
   })
-  const activeChatSwitchRequestRef = useRef<symbol | null>(null)
-  const activeChatSwitchKeyRef = useRef<string | null>(null)
+  const chatPresentationRevisionRef = useRef(0)
+  const [chatPresentationRevision, setChatPresentationRevision] = useState(0)
+  const setActiveChatVisibility = useCallback((next: ActiveChatVisibility) => {
+    const previous = activeChatVisibilityRef.current
+    if (
+      previous.activeChatId !== next.activeChatId ||
+      previous.selectedAgent !== next.selectedAgent
+    ) {
+      chatPresentationRevisionRef.current += 1
+      activeChatVisibilityRef.current = next
+      setChatPresentationRevision(chatPresentationRevisionRef.current)
+      return
+    }
+    activeChatVisibilityRef.current = next
+  }, [])
+  const isChatPresentationCurrent = useCallback(
+    (chatId: string | null, agentRef: string | null, revision: number) => {
+      const current = activeChatVisibilityRef.current
+      return (
+        current.activeChatId === chatId &&
+        current.selectedAgent === agentRef &&
+        chatPresentationRevisionRef.current === revision
+      )
+    },
+    []
+  )
+  const isChatProjectionCurrent = useCallback((agentRef: string, chatId: string | null) => {
+    const visible = activeChatVisibilityRef.current
+    return visible.selectedAgent === agentRef && visible.activeChatId === chatId
+  }, [])
+  // #1091 A9: per-mount, like the FSM store, so test renders stay isolated.
+  const transcriptMemoRef = useRef<ReturnType<typeof createTranscriptMemo> | null>(null)
+  if (!transcriptMemoRef.current) {
+    transcriptMemoRef.current = createTranscriptMemo(TRANSCRIPT_MEMO_LIMITS)
+  }
+  const transcriptMemo = transcriptMemoRef.current
+  const chatTranscriptMemoKey = useCallback(
+    (agentRef: string, chatId: string) =>
+      transcriptMemoKey(currentAuthScopeRef.current, agentRef, chatId),
+    []
+  )
+  // Every change to the visible transcript (send, stream, hydrate, older page)
+  // goes through `chatMessages`, so recording each settled commit keeps the memo
+  // current. A commit whose state does not match the visible selection is a
+  // transition between chats and is skipped. A held Host or a deleted chat is
+  // never recorded: its entry was withdrawn and must not come back on release.
+  useEffect(() => {
+    if (chatMessagesLoading || !activeChatId || !selectedAgent) return
+    if (isHostAccessBlocked(selectedAgent) || isChatDeleted(selectedAgent, activeChatId)) return
+    const visible = activeChatVisibilityRef.current
+    if (visible.activeChatId !== activeChatId || visible.selectedAgent !== selectedAgent) return
+    transcriptMemo.set(chatTranscriptMemoKey(selectedAgent, activeChatId), {
+      messages: chatMessages,
+      hasOlderMessages,
+      loadedLocalMessageCount: loadedLocalMessageCountRef.current,
+    })
+  }, [
+    activeChatId,
+    chatMessages,
+    chatMessagesLoading,
+    chatTranscriptMemoKey,
+    hasOlderMessages,
+    isChatDeleted,
+    isHostAccessBlocked,
+    selectedAgent,
+    transcriptMemo,
+  ])
+
+  const rememberedTranscript = useCallback(
+    (agentRef: string, chatId: string): TranscriptMemoEntry | undefined => {
+      if (isHostAccessBlocked(agentRef) || isChatDeleted(agentRef, chatId)) return undefined
+      return transcriptMemo.get(chatTranscriptMemoKey(agentRef, chatId))
+    },
+    [chatTranscriptMemoKey, isChatDeleted, isHostAccessBlocked, transcriptMemo]
+  )
+
+  /** Show a newly selected chat: its remembered transcript, or a blank list with the spinner. */
+  const presentSelectedTranscript = useCallback(
+    (remembered: TranscriptMemoEntry | undefined) => {
+      cancelOlderMessagesLoad()
+      if (remembered) {
+        chatMessagesRef.current = remembered.messages
+        setChatMessages(remembered.messages)
+        setChatMessagesLoading(false)
+        setHasOlderMessages(remembered.hasOlderMessages)
+        loadedLocalMessageCountRef.current = remembered.loadedLocalMessageCount
+        return
+      }
+      setChatMessages([])
+      setChatMessagesLoading(true)
+      setHasOlderMessages(false)
+      loadedLocalMessageCountRef.current = 0
+    },
+    [cancelOlderMessagesLoad, setChatMessagesLoading]
+  )
+  // Correlate the visible local page to the switch request that loaded it.
+  const activeChatLocalPageRequestRef = useRef<{
+    request: symbol
+  } | null>(null)
   // Latest `pushToast` for the hoisted tracker callbacks (onTrackerTerminal reads
   // it) so that `tracker.setCallbacks` can run once (cross-ref D.3 M1) without
   // closing over a stale toast fn. Assigned in an effect, not the render body
@@ -645,27 +984,125 @@ export function useAgentChatController({
     holdAccess: ReconcileChatDeps['holdAccess']
   } | null>(null)
   const reconcileChatRef = useRef<ReconcileChat | null>(null)
+  // V20: openings (chat switch requests) that spent their one availability
+  // wake. A settled reconcile of the opening, or Retry, gives it back.
+  const spentAvailabilityWakesRef = useRef(new Set<symbol>())
   if (!reconcileChatRef.current) {
+    const wakeDeps = hostWakeStore
+      ? createReconcileWakeDeps({
+          store: () => hostWakeRef.current,
+          getHostStatus: (agentRef, options) =>
+            window.clerum.rpc.getHostStatus(agentRef, undefined, options),
+          spentOpenings: spentAvailabilityWakesRef.current,
+        })
+      : undefined
     reconcileChatRef.current = createReconcileChat({
       fsm,
       loadSessionMessages: (agentRef, chatId, query, stillRelevant) =>
         reconcileBranchesRef.current!.loadSessionMessages(agentRef, chatId, query, stillRelevant),
-      attachLiveTask: (chatKey, resp, epoch, stillRelevant) =>
-        reconcileBranchesRef.current!.attachLiveTask(chatKey, resp, epoch, stillRelevant),
+      attachLiveTask: (chatKey, resp, epoch, approvalReadEpoch, stillRelevant) =>
+        reconcileBranchesRef.current!.attachLiveTask(
+          chatKey,
+          resp,
+          epoch,
+          approvalReadEpoch,
+          stillRelevant
+        ),
       settleIdle: (chatKey, resp, epoch, hint, stillRelevant) =>
         reconcileBranchesRef.current!.settleIdle(chatKey, resp, epoch, hint, stillRelevant),
       revokeAccess: chatKey => reconcileBranchesRef.current!.revokeAccess(chatKey),
       holdAccess: chatKey => reconcileBranchesRef.current!.holdAccess(chatKey),
       isNetworkError,
+      isHostAvailabilityError,
       isHttp404,
       isAuthorizationError,
       isConfirmedHostAccessRevoked,
       telemetry: (event, data) => console.log(`[telemetry] ${event}`, data),
+      wake: wakeDeps,
     })
   }
   const reconcileChat = useCallback(
     (chatKey: string, args: ReconcileChatArgs) => reconcileChatRef.current!(chatKey, args),
     []
+  )
+
+  // An opening (switch request) stays relevant while it is the active chat's
+  // current request and its host is not held.
+  const isOpeningActive = useCallback(
+    (agentRef: string, chatId: string, opening: symbol) => {
+      const visible = activeChatVisibilityRef.current
+      return (
+        !isHostAccessBlocked(agentRef) &&
+        activeChatSwitchRequestRef.current === opening &&
+        visible.selectedAgent === agentRef &&
+        visible.activeChatId === chatId
+      )
+    },
+    [isHostAccessBlocked]
+  )
+
+  // V15: one pending retry per chat while its host wakes, owned by the
+  // wake-aware caller (never by the reconcile run).
+  const wakeRetryTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const cancelWakeRetries = useCallback(() => {
+    for (const timer of wakeRetryTimersRef.current.values()) clearTimeout(timer)
+    wakeRetryTimersRef.current.clear()
+  }, [])
+  useEffect(() => cancelWakeRetries, [cancelWakeRetries])
+
+  /**
+   * The wake-aware reconcile of one opening. A run another opening started
+   * (resume, stream loss, an approval) keeps its own relevance and mode; if it
+   * did not settle a host answer and this opening is still active, this caller
+   * runs its own reconcile once. A `waking` outcome schedules the next retry,
+   * which runs even if the host turned idle meanwhile, and stops on `failed`
+   * (the banner offers Retry) or when the opening is no longer active.
+   */
+  const reconcileOpening = useCallback(
+    async (
+      agentRef: string,
+      chatId: string,
+      opening: symbol,
+      args: Pick<ReconcileChatArgs, 'reason' | 'taskIdHint' | 'messagesQuery'>,
+      retryIndex = 0,
+      chained = false
+    ): Promise<void> => {
+      const key = makeTaskKey(agentRef, chatId)
+      const isStillActive = () => isOpeningActive(agentRef, chatId, opening)
+      const result = await reconcileChatRef.current!.detailed(key, {
+        ...args,
+        isRelevant: isStillActive,
+        wakeAware: true,
+        opening,
+      })
+      if (result.settled) {
+        spentAvailabilityWakesRef.current.delete(opening)
+      } else if (result.joined && !result.sameOpening && !chained && isStillActive()) {
+        await reconcileOpening(agentRef, chatId, opening, args, retryIndex, true)
+        return
+      }
+      if (result.outcome !== 'waking' || !isStillActive()) return
+      const timers = wakeRetryTimersRef.current
+      const previous = timers.get(key)
+      if (previous) clearTimeout(previous)
+      const timer = setTimeout(() => {
+        if (timers.get(key) === timer) timers.delete(key)
+        if (!isStillActive() || hostWakeRef.current?.hostWakePhase(agentRef) === 'failed') return
+        void reconcileOpening(
+          agentRef,
+          chatId,
+          opening,
+          {
+            reason: 'wake_retry',
+            taskIdHint: tracker.get(key)?.taskId,
+            messagesQuery: { limit: SERVER_TURN_PAGE_SIZE },
+          },
+          retryIndex + 1
+        )
+      }, WAKE_RETRY_BACKOFF_MS[retryIndex] ?? WAKE_RETRY_MAX_BACKOFF_MS)
+      timers.set(key, timer)
+    },
+    [isOpeningActive, tracker]
   )
 
   // GAP-D1 (§4.5-4): OS sleep/resume or screen-unlock leaves SSE sockets dead
@@ -682,6 +1119,9 @@ export function useAgentChatController({
       const snapshot = fsm.getSnapshot()
       for (const [chatKey, entry] of Object.entries(snapshot)) {
         if (entry.phase === 'idle') continue
+        // A badge only the session catalog set was never live on this device:
+        // reconciling it would wake its Host on every resume.
+        if (entry.source === 'catalog') continue
         void reconcileChatRef.current?.(chatKey, {
           reason: 'system_resume',
           taskIdHint: entry.activeTaskId,
@@ -717,13 +1157,18 @@ export function useAgentChatController({
   )
 
   const {
+    composerAttachmentOwnerKey,
     composerImageAttachments,
     composerFileAttachments,
     composerFileRefusals,
-    composerAttachmentRevisionRef,
+    getComposerAttachmentRevision,
+    captureComposerAttachmentSnapshot,
+    composerAttachmentResetReadyRef,
     composerReferenceAttachments,
     resetComposerAttachments,
-    clearComposerAfterSend,
+    consumeComposerAttachments,
+    hasPendingComposerAttachments,
+    captureComposerImageReadOwner,
     clearComposerDraft,
     handleAddComposerImageAttachments,
     handleUpdateComposerImageAttachment,
@@ -733,9 +1178,107 @@ export function useAgentChatController({
     handleRestoreComposerFiles,
     handleAddComposerReferenceAttachments,
     handleRemoveComposerReferenceAttachment,
-  } = useComposerAttachments({ selectedAgent, clearSendError: clearComposerSendError })
+    addSuggestedFileReference,
+    addSuggestedLocationReference,
+    restoreComposerImageAttachments,
+    restoreComposerReferenceAttachments,
+  } = useComposerAttachments({
+    ownerId: resolvedComposerOwnerId,
+    isComposerOwnerLive,
+    liveComposerOwnerIds,
+    acceptedDestinationAgent: composerOwnerAgent,
+    selectedAgent,
+    clearSendError: clearComposerSendError,
+  })
 
-  // Only a fully read and hashed document can travel with a message (#678).
+  // R2-M1 — cancel-restorations parked while their originating chat is not the
+  // active one, keyed `${agentRef}::${chatId}`. Memory-only, same lifetime as
+  // composer state (cleared on session/agent-scope reset, never persisted): a
+  // cancel settling while another chat is viewed PRESERVES the kept
+  // attachments and applies them when the originating chat is active again.
+  //
+  // R3-M4 — the parked value is a QUEUE of restoration batches, not a single
+  // batch: two cancellations settling for the SAME originating chat while the
+  // user views another chat must not overwrite one another. Each batch keeps
+  // its own attachments, its own caps and its own toast.
+  const parkedRestorationsRef = useRef(
+    new Map<
+      string,
+      {
+        agentRef: string
+        chatId: string | null
+        batches: Array<{
+          images: ComposerImageAttachment[]
+          references: ComposerReferenceAttachment[]
+        }>
+      }
+    >()
+  )
+
+  /**
+   * Applies one kept-attachment restoration to the composer the user is
+   * currently viewing, with the atomic merge, honest drop reporting, and a
+   * Discard-all action bound to the originating agent AND chat. Shared by the
+   * settle-now path and the parked path (spec: round-2 extensions).
+   */
+  const applyKeptAttachments = useCallback(
+    (
+      agentRef: string,
+      chatId: string | null,
+      images: ComposerImageAttachment[],
+      references: ComposerReferenceAttachment[]
+    ) => {
+      const stillViewingOrigin = () =>
+        activeChatVisibilityRef.current.selectedAgent === agentRef &&
+        activeChatVisibilityRef.current.activeChatId === chatId
+      if (!stillViewingOrigin()) return
+      // One merge per kind against the live composer snapshot — the counts and
+      // the committed state can never disagree (R1-M4), and the reference cap
+      // is enforced while restoring so the composer stays sendable (R1-M5).
+      const imageOutcome = restoreComposerImageAttachments(images)
+      const referenceOutcome = restoreComposerReferenceAttachments(references)
+      const droppedParts: string[] = []
+      if (imageOutcome.dropped > 0) {
+        droppedParts.push(
+          `${imageOutcome.dropped} of ${images.length} ${imageOutcome.dropped === 1 ? 'image exceeds' : 'images exceed'} the ${COMPOSER_MAX_ATTACHMENTS}-attachment limit`
+        )
+      }
+      // Folders have a cap of their own, so they are reported apart from the
+      // file limit and left out of its counts.
+      const droppedFolders = referenceOutcome.droppedFolders
+      const droppedFileReferences = referenceOutcome.dropped - droppedFolders
+      if (droppedFileReferences > 0) {
+        const fileReferenceCount = references.length - countGlobalFolderReferences(references)
+        droppedParts.push(
+          `${droppedFileReferences} of ${fileReferenceCount} ${droppedFileReferences === 1 ? 'reference exceeds' : 'references exceed'} the ${FILE_REFERENCE_MAX_COUNT}-file limit`
+        )
+      }
+      const totalDropped = imageOutcome.dropped + droppedFileReferences
+      const keptMessage = droppedParts.length
+        ? `Attachments kept — ${droppedParts.join('; ')} and ${totalDropped === 1 ? 'was' : 'were'} dropped.`
+        : 'Attachments kept'
+      const message =
+        droppedFolders > 0
+          ? `${droppedParts.length ? keptMessage : 'Attachments kept.'} ${LOCATION_REFERENCE_LIMIT_REASON}: ${droppedFolders === 1 ? 'a folder was' : `${droppedFolders} folders were`} dropped.`
+          : keptMessage
+      pushToast(message, 'info', {
+        action: {
+          label: 'Discard all',
+          onAction: () => {
+            if (!stillViewingOrigin()) return
+            resetComposerAttachments()
+          },
+        },
+      })
+    },
+    [
+      pushToast,
+      resetComposerAttachments,
+      restoreComposerImageAttachments,
+      restoreComposerReferenceAttachments,
+    ]
+  )
+
   const readyComposerFiles = useMemo(
     () =>
       composerFileAttachments.filter(
@@ -789,14 +1332,12 @@ export function useAgentChatController({
         switch (effect.type) {
           case 'mark_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            void chatStore.markUnreadTerminal(agentRef, chatId)
-            markUnreadInList(chatId)
+            markUnreadInList(agentRef, chatId, chatStore.markUnreadTerminal(agentRef, chatId))
             break
           }
           case 'clear_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            void chatStore.clearUnreadTerminal(agentRef, chatId)
-            clearUnreadInList(chatId)
+            clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
             break
           }
           case 'emit_approval_notification': {
@@ -878,13 +1419,31 @@ export function useAgentChatController({
   }, [fsm, dispatchSession])
 
   useEffect(() => {
-    activeChatVisibilityRef.current = {
+    setActiveChatVisibility({
       activeChatId,
       currentTeamId,
       navItem,
       selectedAgent,
+    })
+  }, [activeChatId, currentTeamId, navItem, selectedAgent, setActiveChatVisibility])
+
+  // R2-M1 — a parked cancel-restoration applies when its originating chat
+  // becomes active again (runs after the visibility sync above, so the ref it
+  // guards through is current).
+  //
+  // R3-M4 — EVERY parked batch is applied, in the order the cancellations
+  // settled. A single batch would let a later cancellation overwrite an
+  // earlier one's attachments, losing them for good.
+  useEffect(() => {
+    if (!selectedAgent) return
+    const key = `${selectedAgent}::${activeChatId}`
+    const parked = parkedRestorationsRef.current.get(key)
+    if (!parked) return
+    parkedRestorationsRef.current.delete(key)
+    for (const batch of parked.batches) {
+      applyKeptAttachments(parked.agentRef, parked.chatId, batch.images, batch.references)
     }
-  }, [activeChatId, currentTeamId, navItem, selectedAgent])
+  }, [activeChatId, selectedAgent, applyKeptAttachments])
 
   // Cleanup activity streams on unmount
   useEffect(() => {
@@ -908,22 +1467,66 @@ export function useAgentChatController({
 
   const stopAllActivityStreams = useCallback(async () => {
     const streams = Object.values(activityUnsubByAgentRef.current)
-    await Promise.all(streams.map(stop => stop().catch(() => undefined)))
+    activityStreamGenerationRef.current += 1
     activityUnsubByAgentRef.current = {}
     activityInFlightByAgentRef.current = {}
     activityTaskToMessageByAgentRef.current = {}
+    await Promise.all(streams.map(stop => stop().catch(() => undefined)))
   }, [])
 
+  const teardownTeamActivity = useCallback(async () => {
+    // Fence async sends, task terminals, and reconciliation before stopping any
+    // native subscriptions. Same-principal navigation and composer drafts remain
+    // owned by their workspace tabs across the switch.
+    try {
+      sendScopeGeneration.current += 1
+      agentSendSetupOwnerRef.current = null
+      agentSendInFlightRef.current = false
+      setAgentSending(false)
+      tracker.releaseAll()
+      fsm.reset()
+      reconcileChatRef.current?.reset()
+      cancelWakeRetries()
+      spentAvailabilityWakesRef.current.clear()
+      resetReplyNotificationDedupe()
+      retainedSends.resetRetainedSendStore()
+      withdrawnTurnIdsRef.current.clear()
+      parkedRestorationsRef.current.clear()
+      setActivityByAgentMessage({})
+      setProgressByAgentMessage({})
+      setAgentError(null)
+      setFailedAgentSend(null)
+      await stopAllActivityStreams()
+    } finally {
+      // A concrete chat requested before the team switch belongs to the previous
+      // team's index; if it survived, the re-run triggered by the new team id
+      // would open it under the new team. `latest`/`none` name no chat and stay
+      // valid. Runs last, after the stream stop, so a request made while
+      // awaiting it is dropped too.
+      dropTeamScopedPendingSelections()
+    }
+  }, [
+    cancelWakeRetries,
+    dropTeamScopedPendingSelections,
+    fsm,
+    resetReplyNotificationDedupe,
+    retainedSends,
+    stopAllActivityStreams,
+    tracker,
+  ])
+
   const resetChat = useCallback(() => {
+    beginSelectionIntent()
     clearAllComposerDrafts()
     setActivityByAgentMessage({})
     setProgressByAgentMessage({})
     resetComposerAttachments()
-    activeChatVisibilityRef.current = {
+    setActiveChatVisibility({
       ...activeChatVisibilityRef.current,
       activeChatId: null,
-    }
+    })
     activeChatSwitchRequestRef.current = null
+    activeChatLocalPageRequestRef.current = null
     autoSelectedChatIdRef.current = null
     setActiveChatId(null)
     clearList()
@@ -936,18 +1539,21 @@ export function useAgentChatController({
     agentSendSetupOwnerRef.current = null
     agentSendInFlightRef.current = false
     retainedSends.resetRetainedSendStore()
+    withdrawnTurnIdsRef.current.clear()
+    parkedRestorationsRef.current.clear()
     // Abort any in-flight reconcile so a run mid-backoff can't resurrect a
     // just-cleared tracker/FSM entry after this teardown (security review).
     reconcileChatRef.current?.reset()
+    cancelWakeRetries()
+    spentAvailabilityWakesRef.current.clear()
     // Drop per-chat session lifecycle so the badge map can't accumulate dead
     // agent/chat keys across login/logout cycles.
     fsm.reset()
     // Clear the reply-notification dedupe set so taskIds don't accumulate across
     // login/logout / team-switch cycles (security review, hygiene).
     resetReplyNotificationDedupe()
-    chatStore.clearCachedRemoteData()
+    transcriptMemo.clear()
     setChatMessages([])
-    setChatMessagesLoading(false)
     setHasOlderMessages(false)
     cancelOlderMessagesLoad()
     loadedLocalMessageCountRef.current = 0
@@ -956,21 +1562,33 @@ export function useAgentChatController({
     setAgentError(null)
     setFailedAgentSend(null)
   }, [
+    cancelWakeRetries,
     resetComposerAttachments,
+    beginSelectionIntent,
     clearList,
     tracker,
     fsm,
     resetReplyNotificationDedupe,
-    chatStore.clearCachedRemoteData,
     cancelOlderMessagesLoad,
+    transcriptMemo,
   ])
 
   // Unified switch (post-D.4): cache-first render → server reconcile → tracker
   // rejoin. No `isRemote` branch — the server is the source of truth for every
   // chat, and a task in flight is rejoined via the tracker D.3 already mounts.
-  const switchToChat = useCallback(
-    async (agentRef: string, chatId: string) => {
-      if (isHostAccessBlocked(agentRef) || isChatDeleted(agentRef, chatId)) return
+  const switchToChatForIntent = useCallback(
+    async (
+      agentRef: string,
+      chatId: string,
+      selectionIntentRevision: number,
+      inherited: ProvisionalSelection | null = null
+    ) => {
+      const deleted = isChatDeleted(agentRef, chatId)
+      if (deleted) transcriptMemo.delete(chatTranscriptMemoKey(agentRef, chatId))
+      if (deleted || isHostAccessBlocked(agentRef)) {
+        settleChatMessagesLoading(selectionIntentRevision)
+        return
+      }
       const key = makeTaskKey(agentRef, chatId)
       const visibleBeforeSwitch = activeChatVisibilityRef.current
       const reopeningActiveChat =
@@ -985,33 +1603,66 @@ export function useAgentChatController({
       if (!canReuseActiveSwitch) {
         activeChatSwitchRequestRef.current = switchRequest
         activeChatSwitchKeyRef.current = switchKey
+        activeChatLocalPageRequestRef.current = null
+        // Every earlier opening is closed now: its runs stop at their relevance
+        // check before they could spend a wake, so their marks can go.
+        spentAvailabilityWakesRef.current.clear()
+        // Opening a chat asks its host to wake while Phase 1 paints the local
+        // history. Not awaited and never rejects. A reused switch (a click on
+        // the open chat, composer focus) is not an opening and must not move
+        // the wake deadline.
+        void hostWakeRef.current?.requestWake(agentRef, { reason: 'intent' })
       }
       // A same-chat click must coalesce onto an already-running loud recovery.
       // Superseding it would discard the stream-loss caller that owns the Resend
       // or durable-result UX. Genuine chat changes still cancel stale work.
       if (!reopeningActiveChat) reconcileChatRef.current!.supersede(key)
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: chatId,
         currentTeamId,
         selectedAgent: agentRef,
-      }
+      })
       setActiveChatId(chatId)
+      // #1091 A9/A17: a remembered transcript is shown at once and stays
+      // provisional until the last-active write and the first local page below
+      // settle; without one the view is blank with the spinner. History is read
+      // only after the write.
+      const remembered = canReuseActiveSwitch ? undefined : rememberedTranscript(agentRef, chatId)
       if (!canReuseActiveSwitch) {
-        setChatMessages([])
-        setChatMessagesLoading(true)
-        setHasOlderMessages(false)
-        cancelOlderMessagesLoad()
-        loadedLocalMessageCountRef.current = 0
+        presentSelectedTranscript(remembered)
+        provisionalSelectionRef.current = remembered
+          ? { request: switchRequest, revision: selectionIntentRevision, agentRef, chatId }
+          : null
+      } else if (inherited?.request === switchRequest) {
+        provisionalSelectionRef.current = { ...inherited, revision: selectionIntentRevision }
       }
+      const ownsProvisionalSelection = () =>
+        provisionalSelectionRef.current?.request === switchRequest &&
+        provisionalSelectionRef.current.revision === selectionIntentRevision
       // The error/resend banner is per-chat view state, not global: clear it on
       // every chat switch (same-agent switches don't trip the selectedAgent
       // cleanup effect, so without this a stream error from chat A would bleed
       // into chat B). The Phase-2 reconcile below re-derives state for this chat.
       setAgentError(null)
       setFailedAgentSend(null)
-      await chatStore.setLastActive(agentRef, chatId)
-      if (isHostAccessBlocked(agentRef) || isChatDeleted(agentRef, chatId)) return
+      try {
+        await chatStore.setLastActive(agentRef, chatId)
+      } catch (error) {
+        if (ownsProvisionalSelection()) withdrawProvisionalSelection()
+        throw error
+      }
+      if (
+        (isHostAccessBlocked(agentRef) || isChatDeleted(agentRef, chatId)) &&
+        ownsProvisionalSelection()
+      ) {
+        withdrawProvisionalSelection()
+      }
+      if (selectionIntentRevisionRef.current !== selectionIntentRevision) return
+      if (isHostAccessBlocked(agentRef) || isChatDeleted(agentRef, chatId)) {
+        settleChatMessagesLoading(selectionIntentRevision)
+        return
+      }
 
       unfillableServerGapUpperBoundsRef.current.delete(key)
 
@@ -1020,43 +1671,75 @@ export function useAgentChatController({
       // `reconcileChat` as a per-call `isRelevant` (replaces the Phase-2
       // AbortController) so a background reconcile — system:resume, or a bell
       // approval on a NON-visible chat — is never subject to an active-chat guard.
-      const isStillActive = () => {
-        const visible = activeChatVisibilityRef.current
-        return (
-          activeChatSwitchRequestRef.current === switchRequest &&
-          visible.selectedAgent === agentRef &&
-          visible.activeChatId === chatId
-        )
-      }
+      const isStillActive = () => isOpeningActive(agentRef, chatId, switchRequest)
 
       // PHASE 1 — render only the newest local page. The authoritative reconcile
-      // below requests a delta after the newest cached server turn.
+      // below requests a delta after the newest cached server turn. A reused
+      // switch reads the visible page only when this request rendered it; Phase 1
+      // writes chatMessagesRef together with the state it renders.
+      const activeLocalPage = activeChatLocalPageRequestRef.current
+      const reuseVisibleMessages =
+        canReuseActiveSwitch && activeLocalPage?.request === switchRequest
       let cached: Awaited<ReturnType<typeof chatStore.loadMessages>> = []
+      let loadedLocalPage = false
       try {
-        cached = canReuseActiveSwitch
-          ? ([...chatMessagesRef.current] as AgentChatMessage[])
-          : ((await chatStore.loadMessages(
-              agentRef,
-              chatId,
-              LOCAL_MESSAGE_PAGE_SIZE
-            )) as AgentChatMessage[])
+        if (reuseVisibleMessages) {
+          cached = [...chatMessagesRef.current] as AgentChatMessage[]
+        } else {
+          cached = (await chatStore.loadMessages(
+            agentRef,
+            chatId,
+            LOCAL_MESSAGE_PAGE_SIZE
+          )) as AgentChatMessage[]
+        }
+        loadedLocalPage = true
       } catch (error) {
         console.warn('[chat-history] failed to load local messages', { agentRef, chatId, error })
       }
-      const hasOlderServerMessages =
-        nextServerBackfillBeforeTurn(cached as AgentChatMessage[]) !== undefined
-      const hasOlderLocalMessages =
-        !hasOlderServerMessages &&
-        cached.length === LOCAL_MESSAGE_PAGE_SIZE &&
-        (await hasLocalMessagesBeyond(chatStore, agentRef, chatId, LOCAL_MESSAGE_PAGE_SIZE))
-      if (!isStillActive()) return
-      loadedLocalMessageCountRef.current = cached.length
-      setHasOlderMessages(hasOlderLocalMessages || hasOlderServerMessages)
-      if (!canReuseActiveSwitch) setChatMessages(cached as AgentChatMessage[])
+      // #1091 A9: the remembered transcript is already on screen. Keep it only
+      // when the disk page is its newest part; otherwise the disk page wins,
+      // e.g. a reply persisted while the chat was hidden. An empty page also
+      // wins: `loadMessages` returns [] for a durably tombstoned chat, which
+      // this session may not have loaded into `deletedChatIdsByAgentRef` yet,
+      // and recording [] drops the memo entry. A rejected read is not an empty
+      // page: it says nothing about the chat, so the remembered transcript
+      // stays. The Host reconcile below runs in every case.
+      const keepRemembered =
+        remembered !== undefined &&
+        (!loadedLocalPage ||
+          (cached.length > 0 &&
+            sameMessageSequence(
+              remembered.messages.slice(-cached.length),
+              cached as AgentChatMessage[]
+            )))
+      if (keepRemembered) {
+        cached = remembered.messages as typeof cached
+        if (!isStillActive()) return
+        if (loadedLocalPage) activeChatLocalPageRequestRef.current = { request: switchRequest }
+      } else {
+        const hasOlderServerMessages =
+          nextServerBackfillBeforeTurn(cached as AgentChatMessage[]) !== undefined
+        const hasOlderLocalMessages =
+          !hasOlderServerMessages &&
+          cached.length === LOCAL_MESSAGE_PAGE_SIZE &&
+          (await hasLocalMessagesBeyond(chatStore, agentRef, chatId, LOCAL_MESSAGE_PAGE_SIZE))
+        if (!isStillActive()) return
+        if (loadedLocalPage && !reuseVisibleMessages) {
+          activeChatLocalPageRequestRef.current = { request: switchRequest }
+        }
+        loadedLocalMessageCountRef.current = cached.length
+        setHasOlderMessages(hasOlderLocalMessages || hasOlderServerMessages)
+        if (!reuseVisibleMessages) {
+          // Hydrate merges onto the ref, so a replaced memo must not linger there.
+          chatMessagesRef.current = cached as AgentChatMessage[]
+          setChatMessages(cached as AgentChatMessage[])
+        }
+      }
       // Phase 1 rendered the cache → clear the blocking spinner. The reconcile
       // runs under the `syncing` indicator (RECONCILE_STARTED, dispatched by the
-      // reconcile gate) instead.
-      setChatMessagesLoading(false)
+      // reconcile gate) instead. The selection is confirmed from here on.
+      if (ownsProvisionalSelection()) provisionalSelectionRef.current = null
+      settleChatMessagesLoading(selectionIntentRevision)
       // D.5: opening the chat clears its "completed_unread" badge. CHAT_OPENED
       // resets the FSM's `unreadTerminal` flag so a LATER hidden terminal re-marks
       // (without it the flag is write-once-true and the badge never reappears) and
@@ -1065,8 +1748,7 @@ export function useAgentChatController({
       // is fresh-`false` while the persisted disk badge is `true` — CHAT_OPENED's
       // flag-gated effect wouldn't fire, so the badge must still be cleared here.
       dispatchSession(key, { type: 'CHAT_OPENED' })
-      void chatStore.clearUnreadTerminal(agentRef, chatId)
-      clearUnreadInList(chatId)
+      clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
       scrollChatToBottom()
 
       // A deliberate user re-open grants a fresh re-rejoin quota — the cap only
@@ -1094,10 +1776,9 @@ export function useAgentChatController({
       const latestCachedTurn = latestServerTurnNumber(cached as AgentChatMessage[])
       const reconcileFromTurn =
         latestCachedTurn === undefined ? undefined : Math.max(0, latestCachedTurn - 1)
-      await reconcileChat(key, {
+      await reconcileOpening(agentRef, chatId, switchRequest, {
         reason: 'switch_to_chat',
         taskIdHint: zombieBefore?.taskId,
-        isRelevant: isStillActive,
         messagesQuery: {
           limit: SERVER_TURN_PAGE_SIZE,
           ...(reconcileFromTurn !== undefined ? { afterTurn: reconcileFromTurn } : {}),
@@ -1107,29 +1788,146 @@ export function useAgentChatController({
     [
       currentTeamId,
       isHostAccessBlocked,
+      isOpeningActive,
+      reconcileOpening,
       isChatDeleted,
       dispatchSession,
       tracker,
-      reconcileChat,
       scrollChatToBottom,
       clearUnreadInList,
-      cancelOlderMessagesLoad,
+      rememberedTranscript,
+      presentSelectedTranscript,
+      transcriptMemo,
+      chatTranscriptMemoKey,
+      withdrawProvisionalSelection,
+      settleChatMessagesLoading,
       chatStore.setLastActive,
       chatStore.loadMessages,
       chatStore.clearUnreadTerminal,
     ]
   )
 
+  const runSwitchForIntent = useCallback(
+    (
+      agentRef: string,
+      chatId: string,
+      revision: number,
+      onCurrentError: (error: unknown) => void,
+      isRelevant: () => boolean = () => true,
+      inherited: ProvisionalSelection | null = null
+    ) => {
+      const scope = currentAuthScopeRef.current
+      return runChatSwitchRequest(
+        () => switchToChatForIntent(agentRef, chatId, revision, inherited),
+        () =>
+          selectionIntentRevisionRef.current === revision &&
+          currentAuthScopeRef.current === scope &&
+          isRelevant(),
+        error => {
+          settleChatMessagesLoading(revision)
+          onCurrentError(error)
+        }
+      )
+    },
+    [settleChatMessagesLoading, switchToChatForIntent]
+  )
+
+  /**
+   * E14 — Retry on the wake banner or the offline indicator of the active
+   * chat. Not a new opening: it reuses the current switch request (so an
+   * in-flight retry of the same opening is joined, not dropped, and the loaded
+   * pages stay), gives that opening back its availability wake and its
+   * re-rejoin quota, waits for a fresh wake and then reconciles.
+   */
+  const handleRetryActiveChatWake = useCallback(async () => {
+    const visible = activeChatVisibilityRef.current
+    const agentRef = visible.selectedAgent
+    const chatId = visible.activeChatId
+    if (!agentRef || !chatId) return
+    const key = makeTaskKey(agentRef, chatId)
+    let opening = activeChatSwitchRequestRef.current
+    if (!opening) {
+      opening = Symbol(`${agentRef}:${chatId}`)
+      activeChatSwitchRequestRef.current = opening
+      activeChatSwitchKeyRef.current = `${currentTeamId}\u0000${key}`
+    }
+    spentAvailabilityWakesRef.current.delete(opening)
+    tracker.resetRejoinAttempts(key)
+    await hostWakeRef.current?.requestWake(agentRef, { fresh: true, reason: 'intent' })
+    if (!isOpeningActive(agentRef, chatId, opening)) return
+    await reconcileOpening(agentRef, chatId, opening, {
+      reason: 'wake_retry_user',
+      taskIdHint: tracker.get(key)?.taskId,
+      messagesQuery: { limit: SERVER_TURN_PAGE_SIZE },
+    })
+  }, [currentTeamId, isOpeningActive, reconcileOpening, tracker])
+
+  const switchToChat = useCallback(
+    async (
+      agentRef: string,
+      chatId: string,
+      options: { onCurrentError?: (error: unknown) => void } = {}
+    ) => {
+      // A rejected target does not take ownership of the visible view. Check
+      // these guards before advancing the history-selection revision so a
+      // blocked or deleted chat cannot cancel another chat's pending load.
+      if (isHostAccessBlocked(agentRef) || isChatDeleted(agentRef, chatId)) return
+      // A same-row click takes over the live mark of the click it supersedes.
+      const inherited = provisionalSelectionFor(agentRef, chatId)
+      const selectionIntentRevision = beginSelectionIntent(true)
+      clearPendingSelection(agentRef, chatId)
+      const promise = runSwitchForIntent(
+        agentRef,
+        chatId,
+        selectionIntentRevision,
+        error => {
+          options.onCurrentError?.(error)
+        },
+        undefined,
+        inherited
+      )
+      const request: PendingChatSwitchRequest = {
+        agentRef,
+        chatId,
+        revision: selectionIntentRevision,
+        scope: currentAuthScopeRef.current,
+        state: 'pending',
+        promise,
+      }
+      pendingChatSwitchRequestRef.current = request
+      try {
+        await promise
+        // Settle this execution, not whatever successor now occupies the ref.
+        request.state = 'fulfilled'
+      } catch (error) {
+        request.state = 'rejected'
+        throw error
+      }
+    },
+    [
+      beginSelectionIntent,
+      clearPendingSelection,
+      isChatDeleted,
+      isHostAccessBlocked,
+      provisionalSelectionFor,
+      runSwitchForIntent,
+    ]
+  )
+
   // §5d: chat CRUD (handleCreateChat / handleRename[ForAgent] / handleDelete[ForAgent])
   // now lives in `useChatListController` — it owns both lists and mutates them
   // in sync. The active-chat concerns it needs (switchToChat, scrollChatToBottom,
-  // dispatchSession, clearComposerDraft, the live activeChatId) reach it through
+  // dispatchSession, discardComposerDraft, the live activeChatId) reach it through
   // `chatListHostRef`, assigned just below now that switchToChat is defined.
   const {
     handleCreateChat,
     handleRenameChat,
     handleRenameChatForAgent,
     applyLocalTitleOnly,
+    persistEntryTitle,
+    refreshLocalIndex,
+    localIndexEntry,
+    userTitledChat,
     captureChatDeleteFence,
     handleDeleteChat,
     handleDeleteChatForAgent,
@@ -1137,17 +1935,33 @@ export function useAgentChatController({
   useEffect(() => {
     chatListHostRef.current = {
       switchToChat,
+      beginSelectionIntent,
+      getSelectionIntentRevision: () => selectionIntentRevisionRef.current,
+      clearPendingSelection,
+      clearActiveChat,
       scrollChatToBottom,
       dispatchSession,
-      clearComposerDraft,
-      getActiveChatId: () => activeChatId,
+      discardComposerDraft,
+      getActiveChatId: () => activeChatVisibilityRef.current.activeChatId,
+      getActiveChatKey: () => {
+        const view = activeChatVisibilityRef.current
+        return view.selectedAgent && view.activeChatId
+          ? `${view.selectedAgent}:${view.activeChatId}`
+          : null
+      },
+      getChatSwitchInFlight: () => {
+        const view = activeChatVisibilityRef.current
+        return (
+          chatMessagesLoadingRef.current ||
+          provisionalSelectionFor(view.selectedAgent, view.activeChatId) !== null
+        )
+      },
       getAutoSelectedChatId: () => autoSelectedChatIdRef.current,
       markAutoSelectedChat: chatId => {
         autoSelectedChatIdRef.current = chatId
       },
       shouldAutoSelectLatest: () => navItem === DESKTOP_ROUTES.chat,
       pushToast,
-      agentDisplayName,
     }
   })
 
@@ -1160,13 +1974,22 @@ export function useAgentChatController({
       )
         return
       autoSelectedChatIdRef.current = null
-      await switchToChat(selectedAgent, chatId)
+      await switchToChat(selectedAgent, chatId, {
+        onCurrentError: error => {
+          pushToast(
+            `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
+            'error'
+          )
+        },
+      }).catch(() => undefined)
     },
-    [selectedAgent, isHostAccessBlocked, isChatDeleted, switchToChat]
+    [selectedAgent, isHostAccessBlocked, isChatDeleted, switchToChat, pushToast]
   )
 
   const handleLoadOlderMessages = useCallback(async () => {
     if (!selectedAgent || !activeChatId || olderMessagesRequestRef.current) return
+    // An unconfirmed selection is read-only: no history is read before its write.
+    if (provisionalSelectionFor(selectedAgent, activeChatId)) return
     const requestAgent = selectedAgent
     const requestChatId = activeChatId
     const requestScope = sendScopeGeneration.current
@@ -1228,19 +2051,20 @@ export function useAgentChatController({
         return
       }
 
-      const response = await chatStore.loadSessionMessages(
-        requestAgent,
-        requestAgent,
-        requestChatId,
-        { limit: SERVER_TURN_PAGE_SIZE, beforeTurn }
-      )
+      const response = await readSessionMessages(requestAgent, requestAgent, requestChatId, {
+        limit: SERVER_TURN_PAGE_SIZE,
+        beforeTurn,
+      })
       if (!isStillRelevant()) return
       const older = turnsToChatMessages(response.turns) as AgentChatMessage[]
       const activeTaskId = tracker.get(makeTaskKey(requestAgent, requestChatId))?.taskId
-      const merged = mergeServerMessages(
-        chatMessagesRef.current,
-        older,
-        activeTaskId ? new Set([activeTaskId]) : undefined
+      const merged = withoutMessageIds(
+        mergeServerMessages(
+          chatMessagesRef.current,
+          older,
+          activeTaskId ? new Set([activeTaskId]) : undefined
+        ),
+        withdrawnTurnIdsRef.current
       )
       chatMessagesRef.current = merged
       setChatMessages(merged)
@@ -1296,30 +2120,36 @@ export function useAgentChatController({
     activeChatId,
     chatMessages,
     chatStore.loadMessages,
-    chatStore.loadSessionMessages,
+    readSessionMessages,
     chatStore.replaceMessages,
     ignoredServerGapUpperBounds,
     markServerGapUnfillable,
     selectedAgent,
     isHostAccessBlocked,
+    provisionalSelectionFor,
     tracker,
   ])
+
+  // Only chat-vs-not matters to the selection effect; keying it on the exact
+  // route would re-run (and reset the drawer's chat) when moving between two
+  // non-chat tabs such as Files and Preview.
+  const isChatRoute = navItem === DESKTOP_ROUTES.chat
 
   // Agent selection → load chats
   useEffect(() => {
     if (!selectedAgent || isHostAccessBlocked(selectedAgent)) {
+      beginSelectionIntent()
       autoSelectedChatIdRef.current = null
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: null,
         currentTeamId,
         selectedAgent: null,
-      }
+      })
       setActiveChatId(null)
       clearList()
-      setChatListLoading(false)
+      activeChatLocalPageRequestRef.current = null
       setChatMessages([])
-      setChatMessagesLoading(false)
       setHasOlderMessages(false)
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
@@ -1327,109 +2157,155 @@ export function useAgentChatController({
     }
 
     let cancelled = false
+    const selectionIntentRevision = selectionIntentRevisionRef.current
     const requestedSelection = readPendingSelection(selectedAgent)
-    if (requestedSelection?.mode === 'specific') {
-      activeChatVisibilityRef.current = {
+    const pendingSwitch = pendingChatSwitchRequestRef.current
+    // Public registration preserves only a matching same-agent specific intent;
+    // a later specific write advances revision, so its destination cannot drift.
+    const sharesPendingSwitch = Boolean(
+      requestedSelection?.mode === 'specific' &&
+      pendingSwitch?.state !== 'rejected' &&
+      pendingSwitch?.revision === selectionIntentRevision &&
+      pendingSwitch.scope === currentAuthScopeRef.current &&
+      pendingSwitch.agentRef === selectedAgent
+    )
+    const switchForEffect = (chatId: string) => {
+      if (sharesPendingSwitch) return pendingSwitch!.promise
+      return runSwitchForIntent(
+        selectedAgent,
+        chatId,
+        selectionIntentRevision,
+        error =>
+          liveDepsRef.current.pushToast(
+            `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
+            'error'
+          ),
+        () => !cancelled
+      )
+    }
+    if (requestedSelection?.mode === 'specific' && !sharesPendingSwitch) {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: requestedSelection.chatId,
         currentTeamId,
         selectedAgent,
-      }
+      })
       setActiveChatId(requestedSelection.chatId)
+      activeChatLocalPageRequestRef.current = null
       setChatMessages([])
       setChatMessagesLoading(true)
       setHasOlderMessages(false)
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
       if (requestedSelection.title) {
-        upsertProvisionalEntry(
-          requestedSelection.chatId,
-          requestedSelection.title,
-          requestedSelection.isRemote === true
-        )
+        upsertProvisionalEntry(selectedAgent, requestedSelection.chatId, requestedSelection.title)
       }
-    } else {
-      activeChatVisibilityRef.current = {
+    } else if (requestedSelection?.mode !== 'specific') {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: null,
         currentTeamId,
         selectedAgent,
-      }
+      })
       setActiveChatId(null)
+      activeChatLocalPageRequestRef.current = null
       setChatMessages([])
-      setChatMessagesLoading(false)
+      settleChatMessagesLoading(selectionIntentRevision)
       setHasOlderMessages(false)
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
     }
-    setChatListLoading(true)
+    // A `none` written while the list loaded (a notification that keeps the
+    // route, so the revision did not move) is a request this run never read:
+    // it must stay for the facade to judge.
+    const clearServedPendingSelection = () => {
+      if (readPendingSelection(selectedAgent) === requestedSelection) {
+        clearPendingSelection(selectedAgent)
+      }
+    }
     ;(async () => {
-      const result = await loadChatList(selectedAgent)
-      if (cancelled || isHostAccessBlocked(selectedAgent)) return
-      setChatListLoading(false)
-      if (!result) {
-        setChatMessagesLoading(false)
-        return
-      }
-      const { merged } = result
-      const visibleChatId = activeChatVisibilityRef.current.activeChatId
-      const visibleAgent = activeChatVisibilityRef.current.selectedAgent
-      const staleSpecificSelection =
-        requestedSelection?.mode === 'specific' && visibleChatId !== requestedSelection.chatId
-      const staleLatestSelection = requestedSelection?.mode === 'latest' && Boolean(visibleChatId)
-      const staleImplicitLoad = !requestedSelection
-      if (
-        visibleAgent === selectedAgent &&
-        visibleChatId &&
-        (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
-      ) {
-        if (requestedSelection) {
-          clearPendingSelection(selectedAgent)
+      const result = await loadChatList(selectedAgent, selectionIntentRevision, {
+        servesNone: requestedSelection?.mode === 'none' ? requestedSelection : undefined,
+      })
+      try {
+        if (cancelled || isHostAccessBlocked(selectedAgent)) return
+        // A newer selection intent, including an explicit blank New chat, owns
+        // the active chat even when its chatId is null. Do not consume its pending
+        // selection or replay this older request after the list load completes.
+        if (selectionIntentRevisionRef.current !== selectionIntentRevision) return
+        if (!result) {
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
         }
-        setChatMessagesLoading(false)
-        return
-      }
+        const { merged } = result
+        const visibleChatId = activeChatVisibilityRef.current.activeChatId
+        const visibleAgent = activeChatVisibilityRef.current.selectedAgent
+        const staleSpecificSelection =
+          requestedSelection?.mode === 'specific' && visibleChatId !== requestedSelection.chatId
+        const staleLatestSelection = requestedSelection?.mode === 'latest' && Boolean(visibleChatId)
+        const staleImplicitLoad = !requestedSelection
+        if (
+          visibleAgent === selectedAgent &&
+          visibleChatId &&
+          (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
+        ) {
+          if (requestedSelection) clearServedPendingSelection()
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
 
-      if (requestedSelection?.mode === 'specific' && requestedSelection.title) {
-        applyEntryTitle(requestedSelection.chatId, requestedSelection.title)
-      }
-
-      clearPendingSelection(selectedAgent)
-      if (requestedSelection?.mode === 'none') {
-        setChatMessagesLoading(false)
-        return
-      }
-      if (requestedSelection?.mode === 'latest') {
-        const latest = merged[0]
-        if (latest) {
-          autoSelectedChatIdRef.current = latest.id
-          await switchToChat(selectedAgent, latest.id)
+        clearServedPendingSelection()
+        if (requestedSelection?.mode === 'none') {
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
         }
-        setChatMessagesLoading(false)
-        return
-      }
-      if (requestedSelection?.mode === 'specific') {
-        autoSelectedChatIdRef.current = null
-        // Server-only chats may not appear in the local index or first server
-        // catalog page yet. `switchToChat` already owns the cache-first →
-        // server-hydrate path, so open the requested id directly.
-        await switchToChat(selectedAgent, requestedSelection.chatId)
-        return
-      }
-      if (navItem === DESKTOP_ROUTES.chat) {
-        const latest = merged[0]
-        if (latest) {
-          autoSelectedChatIdRef.current = latest.id
-          await switchToChat(selectedAgent, latest.id)
+        if (requestedSelection?.mode === 'latest') {
+          const latest = merged[0]
+          if (latest) {
+            autoSelectedChatIdRef.current = latest.id
+            await switchForEffect(latest.id)
+          }
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
         }
+        if (requestedSelection?.mode === 'specific') {
+          autoSelectedChatIdRef.current = null
+          // Server-only chats may not appear in the local index or first server
+          // catalog page yet. `switchToChat` already owns the cache-first →
+          // server-hydrate path, so open the requested id directly.
+          await switchForEffect(requestedSelection.chatId)
+          return
+        }
+        if (isChatRoute) {
+          const latest = merged[0]
+          if (latest) {
+            autoSelectedChatIdRef.current = latest.id
+            await switchForEffect(latest.id)
+          }
+        }
+        settleChatMessagesLoading(selectionIntentRevision)
+        // List failures are normalized by loadChatList; switch failures are reported
+        // by their request. This continuation observes rejection without a second owner.
+      } finally {
+        // The list's cooldown auto-select judges the selection made above, so
+        // it waits for this point. A cleaned-up effect has no say any more.
+        if (!cancelled) result?.releaseFacade()
       }
-      setChatMessagesLoading(false)
-    })()
+    })().catch(() => undefined)
 
     return () => {
       cancelled = true
     }
-  }, [cancelOlderMessagesLoad, currentTeamId, navItem, selectedAgent, isHostAccessBlocked])
+  }, [
+    beginSelectionIntent,
+    cancelOlderMessagesLoad,
+    currentTeamId,
+    isChatRoute,
+    selectedAgent,
+    isHostAccessBlocked,
+    settleChatMessagesLoading,
+    runSwitchForIntent,
+  ])
 
   // ─── Activity / progress state updaters (hoisted from sendAgentMessage so the
   //     tracker subscription effect and tracker callbacks can share them) ───
@@ -1539,11 +2415,20 @@ export function useAgentChatController({
   const ensureAgentActivityStream = useCallback(
     async (agentName: string) => {
       if (activityUnsubByAgentRef.current[agentName]) return
+      const streamGeneration = activityStreamGenerationRef.current
+      const wakeScope = hostWakeRef.current?.scopeGeneration()
       const unsubscribe = await window.clerum.rpc.subscribeHostActivity(
         agentName,
         [agentName],
         event => {
+          if (activityStreamGenerationRef.current !== streamGeneration) return
           const typed = event as HostActivityStreamEvent
+          // rpc-proxy writes the activity `open` only after the host answered
+          // upstream, so it and every activity event prove the host alive.
+          // Its earlier `error` and `closed` do not.
+          if ((typed.type === 'open' || typed.type === 'activity') && wakeScope !== undefined) {
+            hostWakeRef.current?.noteHostAlive(agentName, wakeScope)
+          }
           const inFlight = activityInFlightByAgentRef.current[agentName] || []
           if (typed.type === 'open') {
             for (const messageId of inFlight) {
@@ -1580,6 +2465,10 @@ export function useAgentChatController({
           }
         }
       )
+      if (activityStreamGenerationRef.current !== streamGeneration) {
+        await unsubscribe().catch(() => undefined)
+        return
+      }
       activityUnsubByAgentRef.current[agentName] = unsubscribe
     },
     [resolveActivityMessageId, updateMessageActivity]
@@ -1641,7 +2530,8 @@ export function useAgentChatController({
   // so the live branch can anchor and the idle branch can decide the durable
   // fallback. Replace is guarded on: chat active, server strictly grew, and NO
   // live tracker entry (a running task holds an optimistic turn a replace would
-  // drop) — re-checked after every await (TOCTOU).
+  // drop) — re-checked after every await (TOCTOU). Withdrawn turns
+  // (`withdrawnTurnIdsRef`) are dropped from what it writes.
   const hydrateActiveChatFromServer = useCallback(
     async (
       chatKey: TaskKey,
@@ -1720,7 +2610,7 @@ export function useAgentChatController({
         !localHasServerTurns &&
         !resp.activeTaskId &&
         responseContainsAllTurns
-      const rendered =
+      let rendered = withoutMessageIds(
         localMessages.length > 0
           ? mergeServerMessages(
               localMessages,
@@ -1728,7 +2618,9 @@ export function useAgentChatController({
               resp.activeTaskId ? new Set([resp.activeTaskId]) : undefined,
               replaceSettledLegacyCache
             )
-          : hydratedWithAttachments
+          : hydratedWithAttachments,
+        withdrawnTurnIdsRef.current
+      )
       const hasOlderAfterMerge =
         hasOlderFromServer || nextServerBackfillBeforeTurn(rendered) !== undefined
       if (!mayHydrate()) return staleResult(rendered)
@@ -1743,8 +2635,33 @@ export function useAgentChatController({
       if (!mayHydrate()) return staleResult(rendered)
       chatMessagesRef.current = rendered
       setChatMessages(rendered)
-      const meta = await chatStore.createChat(agentRef, chatId)
+      // The index entry starts with the catalog's title and the session's real
+      // activity, never the moment it was opened here: a merge takes the max of
+      // local and server activity, so an old session would otherwise sit at the
+      // top for good. Only a first hydration writes these (an existing entry is
+      // returned untouched).
+      //
+      // A fresh hydration (empty cache) of a session the catalog has no title
+      // for starts the entry with its first user turn, so the chat has a name on
+      // disk, which the lists read from the index. The server's own title wins
+      // over it as soon as a page reports one.
+      const catalogEntry = catalogEntryFor(agentRef, chatId)
+      const firstTurnTitle =
+        !catalogEntry.title &&
+        localMessages.length === 0 &&
+        (resp.oldestTurnNumber ?? resp.turns[0]?.number) === 1
+          ? truncateTitle(resp.turns.find(t => t.user_input?.trim())?.user_input?.trim() || '')
+          : ''
+      const entryTitle = catalogEntry.title || firstTurnTitle
+      const meta = await chatStore.createChat(agentRef, chatId, {
+        ...(entryTitle ? { title: entryTitle } : {}),
+        updatedAt: hydratedActivityAt(catalogEntry.serverActivityAt, resp.turns),
+      })
       if (!mayHydrate()) return staleResult(rendered)
+      // A send that ended during that await may have withdrawn its turn after
+      // `rendered` was computed: filter again so neither the store, the loaded
+      // count nor the returned list brings it back.
+      rendered = withoutMessageIds(rendered, withdrawnTurnIdsRef.current)
       if (resp.activeTaskId) {
         await chatStore.replaceMessages(agentRef, chatId, rendered, {
           activeTaskIds: [resp.activeTaskId],
@@ -1757,25 +2674,9 @@ export function useAgentChatController({
         return { rendered, replaced: true, cached: localMessages, stale: false }
       }
       loadedLocalMessageCountRef.current = rendered.length
-      // Auto-title a fresh hydration (empty cache) from the first user turn, so a
-      // server-only chat shows a meaningful name at open instead of "New Chat".
-      // spec 15 §2.2/A19: this is EPHEMERAL (sidebar state only) — NOT persisted
-      // via renameChat. The server title is authoritative (case C), so persisting
-      // a client-derived title would only (a) diverge from the server's own
-      // auto-title and (b) linger as a stale case-D fallback. On the next catalog
-      // load the §2.2 merge shows the server title when the host reports one.
-      let title = meta.title
-      if (localMessages.length === 0 && (resp.oldestTurnNumber ?? resp.turns[0]?.number) === 1) {
-        const firstUserInput = resp.turns.find(t => t.user_input?.trim())?.user_input?.trim() || ''
-        const hydratedTitle = truncateTitle(firstUserInput)
-        if (hydratedTitle) {
-          title = hydratedTitle
-          applyLatestTitle(agentRef, chatId, hydratedTitle)
-        }
-      }
       // S4: upsert into the sidebar. A chat opened via a notification for the
       // already-selected agent may not be in chatList yet; a bare `.map` drops it.
-      upsertHydratedEntry(meta, title)
+      upsertHydratedEntry(agentRef, meta)
       return { rendered, replaced: true, cached: localMessages, stale: false }
     },
     [
@@ -1785,13 +2686,13 @@ export function useAgentChatController({
       chatStore.loadMessages,
       chatStore.createChat,
       chatStore.replaceMessages,
-      applyLatestTitle,
       upsertHydratedEntry,
+      catalogEntryFor,
     ]
   )
 
   const reconcileAttachLiveTask = useCallback<ReconcileChatDeps['attachLiveTask']>(
-    async (chatKey, resp, snapshotEpoch, stillRelevant) => {
+    async (chatKey, resp, snapshotEpoch, approvalReadEpoch, stillRelevant) => {
       // Staleness guard for the TRACKER (the FSM has R2, the coordinator does not):
       // if a newer local `SEND_STARTED` bumped the epoch since this reconcile's
       // fetch began, the server's `activeTaskId` is stale — calling `attach` would
@@ -1830,6 +2731,16 @@ export function useAgentChatController({
         tokens: resp.tokens,
         snapshotEpoch,
       })
+      const approvalSnapshot = snapshotFromSessionRead(resp)
+      if (approvalSnapshot) {
+        const { agentRef: approvalAgent, chatId: approvalChatId } = parseTaskKey(chatKey)
+        noteHostApprovalModeFromSession(
+          approvalAgent,
+          approvalChatId,
+          approvalSnapshot,
+          approvalReadEpoch
+        )
+      }
       // reason:'rejoin' → the coordinator consumes the bounded re-rejoin budget
       // (P1-stall guard). Idempotent when the same task is already attached.
       const attached = tracker.attach(
@@ -1854,12 +2765,7 @@ export function useAgentChatController({
 
   const reconcileSettleIdle = useCallback<ReconcileChatDeps['settleIdle']>(
     async (chatKey, resp, snapshotEpoch, taskIdHint, stillRelevant) => {
-      fsm.dispatch(chatKey, {
-        type: 'SERVER_SNAPSHOT',
-        state: 'idle',
-        tokens: resp.tokens,
-        snapshotEpoch,
-      })
+      fsm.dispatch(chatKey, settleIdleSnapshot(resp, snapshotEpoch))
       const { agentRef, chatId } = parseTaskKey(chatKey)
       // Zombie-ack (epoch-anchored — correction > healing): the server reports
       // idle, so any residual tracker entry is a zombie (a stream-loss reconcile
@@ -1955,6 +2861,8 @@ export function useAgentChatController({
         reconcileChatRef.current?.supersede(chatKey)
         fsm.dispatch(chatKey, { type: 'RESET' })
       }
+      // A held Host's transcripts must not reappear from memory once it is released.
+      transcriptMemo.deleteAgent(agentRef)
       const stopActivity = activityUnsubByAgentRef.current[agentRef]
       if (stopActivity) {
         delete activityUnsubByAgentRef.current[agentRef]
@@ -1972,20 +2880,24 @@ export function useAgentChatController({
       })
       if (kind === 'revoked') {
         hideAgent(agentRef)
-        const view = activeChatVisibilityRef.current
+      }
+      const view = activeChatVisibilityRef.current
+      if (view.selectedAgent === agentRef) {
+        beginSelectionIntent()
+      }
+      if (kind === 'revoked') {
         if (agentSendSetupOwnerRef.current?.agentRef === agentRef) {
           agentSendSetupOwnerRef.current = null
           agentSendInFlightRef.current = false
           setAgentSending(false)
         }
         if (view.selectedAgent === agentRef) {
-          chatStore.clearCachedRemoteData()
           clearList()
           resetComposerAttachments()
-          activeChatVisibilityRef.current = { ...view, selectedAgent: null, activeChatId: null }
+          setActiveChatVisibility({ ...view, selectedAgent: null, activeChatId: null })
           setActiveChatId(null)
+          activeChatLocalPageRequestRef.current = null
           setChatMessages([])
-          setChatMessagesLoading(false)
           setHasOlderMessages(false)
           cancelOlderMessagesLoad()
         }
@@ -1996,11 +2908,12 @@ export function useAgentChatController({
     [
       tracker,
       fsm,
+      transcriptMemo,
       hideAgent,
-      chatStore.clearCachedRemoteData,
       clearList,
       resetComposerAttachments,
       cancelOlderMessagesLoad,
+      beginSelectionIntent,
       onHostAccessRevoked,
       onHostAuthorityUncertain,
     ]
@@ -2055,13 +2968,16 @@ export function useAgentChatController({
             ...(reconcileFromTurn !== undefined ? { afterTurn: reconcileFromTurn } : {}),
           }
         }
-        let response = await chatStore.loadSessionMessages(
-          agentRef,
-          agentRef,
-          chatId,
-          requestedQuery
-        )
+        const approvalReadSeq = hostApprovalModeEpoch(agentRef, chatId)
+        const noteOpenedChat = (opened: Parameters<typeof snapshotFromSessionRead>[0]) => {
+          const approval = snapshotFromSessionRead(opened)
+          if (approval) {
+            noteHostApprovalModeFromSession(agentRef, chatId, approval, approvalReadSeq)
+          }
+        }
+        let response = await readSessionMessages(agentRef, agentRef, chatId, requestedQuery)
         if (!stillRelevant()) return undefined
+        noteOpenedChat(response)
         if (requestedQuery.afterTurn === undefined || !response.hasMoreAfter) {
           if (requestedQuery.afterTurn !== undefined) {
             return {
@@ -2094,7 +3010,7 @@ export function useAgentChatController({
         ) {
           seenCursors.add(cursor)
           const previousCursor = cursor
-          response = await chatStore.loadSessionMessages(agentRef, agentRef, chatId, {
+          response = await readSessionMessages(agentRef, agentRef, chatId, {
             limit: requestedQuery.limit ?? SERVER_TURN_PAGE_SIZE,
             afterTurn: cursor,
           })
@@ -2117,11 +3033,12 @@ export function useAgentChatController({
         }
         if (!stillRelevant()) return undefined
         if (response.hasMoreAfter) {
-          const latest = await chatStore.loadSessionMessages(agentRef, agentRef, chatId, {
+          const latest = await readSessionMessages(agentRef, agentRef, chatId, {
             limit: requestedQuery.limit ?? SERVER_TURN_PAGE_SIZE,
           })
           if (!stillRelevant()) return undefined
           const combinedTurns = mergeUniqueSessionTurns(turns, latest.turns)
+          noteOpenedChat(latest)
           return {
             ...latest,
             turns: combinedTurns,
@@ -2145,7 +3062,7 @@ export function useAgentChatController({
       holdAccess: reconcileHoldAccess,
     }
   }, [
-    chatStore.loadSessionMessages,
+    readSessionMessages,
     chatStore.loadMessages,
     reconcileAttachLiveTask,
     reconcileSettleIdle,
@@ -2221,6 +3138,11 @@ export function useAgentChatController({
         // `deps.telemetry`) with the real outcome, so no manual log here.
         const applyFallback = () => {
           if (!terminalStillAuthorized()) return
+          const retained = retainedSends.getRetainedSendSnapshot(
+            agentRef,
+            chatId,
+            state.userMessageId
+          )
           dropActivity()
           liveDepsRef.current.pushToast(`Message to ${agentRef} failed.`, 'error')
           updateMessageProgress(agentRef, state.userMessageId, () => ({
@@ -2248,6 +3170,10 @@ export function useAgentChatController({
               message: result.message,
               kind: 'network',
               timestamp: Date.now(),
+              agentRef,
+              chatId,
+              workspaceTabId: retained?.workspaceTabId ?? null,
+              userMessageId: state.userMessageId,
             })
           }
           setIdle()
@@ -2620,10 +3546,14 @@ export function useAgentChatController({
               : 'failed',
         chatVisible,
       })
+      // The catalog lists a task's activity once its outbox publishes, so the
+      // feeds that show this chat reload without waiting for their cooldown.
+      noteOwnTerminal(agentRef)
       tracker.ack(key)
     },
     [
       appendAssistantMessage,
+      noteOwnTerminal,
       maybeStopAgentActivityStream,
       dispatchSession,
       tracker,
@@ -2716,7 +3646,12 @@ export function useAgentChatController({
             // generic Approve/Deny prompt. Absent on ordinary approval suspensions.
             reason: state.pendingApproval.reason,
             mcpServerName: state.pendingApproval.mcpServerName,
+            alwaysApproveAllowed: state.pendingApproval.alwaysApproveAllowed,
             inputPreview: readApprovalInputPreview(state.pendingApproval.inputPreview),
+            ...(() => {
+              const shellCard = readShellCard(state.pendingApproval.shellCard)
+              return shellCard ? { shellCard } : {}
+            })(),
           }
         : activeFsmApproval
           ? {
@@ -2729,7 +3664,12 @@ export function useAgentChatController({
               // branch above and InFlightAssistantPlaceholder's fallback.
               reason: activeFsmApproval.reason,
               mcpServerName: activeFsmApproval.mcpServerName,
+              alwaysApproveAllowed: activeFsmApproval.alwaysApproveAllowed,
               inputPreview: readApprovalInputPreview(activeFsmApproval.inputPreview),
+              ...(() => {
+                const shellCard = readShellCard(activeFsmApproval.shellCard)
+                return shellCard ? { shellCard } : {}
+              })(),
             }
           : undefined
       updateMessageProgress(selectedAgent, state.userMessageId, () => ({
@@ -2769,27 +3709,73 @@ export function useAgentChatController({
     activeFsmApproval,
   ])
 
+  // Puts an undelivered payload back in the composer: the text in the draft of
+  // `chatId`, then the attachments. An empty text never replaces a draft. Used
+  // by Recover input and by a send that ends undelivered: rejected by the
+  // server, or ended before it was handed to the main process while its agent
+  // was on hold.
+  const restoreComposerPayload = useCallback(
+    (
+      chatId: string | null,
+      agentRef: string | undefined,
+      workspaceTabId: string | null | undefined,
+      payload: Pick<FailedAgentSend, 'content' | 'attachments' | 'files' | 'references'>
+    ): void => {
+      if (payload.content) setComposerDraft(chatId, payload.content, agentRef, workspaceTabId)
+      if (payload.attachments.length) {
+        handleAddComposerImageAttachments(
+          payload.attachments.map(attachment => ({
+            ...attachment,
+            previewDataUrl: `data:${attachment.mimeType};base64,${attachment.dataBase64}`,
+          }))
+        )
+      }
+      if (payload.files.length) handleRestoreComposerFiles(payload.files)
+      if (payload.references.length) handleAddComposerReferenceAttachments(payload.references)
+    },
+    [
+      handleAddComposerImageAttachments,
+      handleRestoreComposerFiles,
+      handleAddComposerReferenceAttachments,
+    ]
+  )
+
   const sendAgentMessage = useCallback(
     async (
       content: string,
       attachments: ComposerImageAttachment[] = composerImageAttachments,
       files: ReadyComposerFileAttachment[] = readyComposerFiles,
       references: ComposerReferenceAttachment[] = composerReferenceAttachments,
-      preserveComposer = false
+      preserveComposer = false,
+      originWorkspaceTabId?: string | null,
+      capturedAttachmentRevision?: number,
+      carriedImageIds: readonly string[] = []
     ) => {
+      if (
+        resolvedComposerOwnerId &&
+        (!composerOwnerAgent || composerOwnerAgent !== selectedAgent)
+      ) {
+        setAgentError(
+          'This draft is not accepted for the selected agent. Select the agent for this draft before sending.'
+        )
+        return
+      }
       const sendScope = sendScopeGeneration.current
       const sendScopeIdentity = currentAuthScopeRef.current
       const originalDraftChat = activeChatVisibilityRef.current.activeChatId
       const originalDraftAgent = selectedAgent
       const originalDraftRevision = getComposerDraftRevision(
         originalDraftChat,
-        originalDraftAgent ?? undefined
+        originalDraftAgent ?? undefined,
+        originWorkspaceTabId
       )
-      const originalAttachmentRevision = composerAttachmentRevisionRef.current
+      const originalAttachmentRevision =
+        capturedAttachmentRevision ?? getComposerAttachmentRevision(composerAttachmentOwnerKey)
       const trimmedContent = content.trim()
       const effectiveAttachments = [...attachments]
       const effectiveFiles = [...files]
       const effectiveReferences = [...references]
+      if (!composerAttachmentResetReadyRef.current) return
       if (
         !selectedAgent ||
         isHostAccessBlocked(selectedAgent) ||
@@ -2804,14 +3790,29 @@ export function useAgentChatController({
       // Read the chat id from the ref (updated synchronously by auto-create /
       // switchToChat) rather than state, which may not have committed yet.
       const currentChatId = activeChatVisibilityRef.current.activeChatId
+      if (
+        activeChatVisibilityRef.current.selectedAgent !== selectedAgent ||
+        (currentChatId !== null && currentChatId !== activeChatId)
+      )
+        return
+      if (
+        !currentChatId &&
+        (!originWorkspaceTabId ||
+          !isComposerDraftOwnerActiveForAgent(originWorkspaceTabId, selectedAgent))
+      )
+        return
       if (currentChatId && isChatDeleted(selectedAgent, currentChatId)) return
+      // An unconfirmed selection is read-only; the draft stays in the composer.
+      if (currentChatId && provisionalSelectionFor(selectedAgent, currentChatId)) return
       if (currentChatId && tracker.get(makeTaskKey(selectedAgent, currentChatId))) return
       if (agentSendInFlightRef.current) return
       const sendAgent = selectedAgent
       const sendSetupOwner = { id: Symbol('agent-send-setup'), agentRef: sendAgent }
       agentSendSetupOwnerRef.current = sendSetupOwner
       agentSendInFlightRef.current = true
+      let releaseMovedReturn = () => {}
       const releaseSendSetup = () => {
+        releaseMovedReturn()
         if (agentSendSetupOwnerRef.current !== sendSetupOwner) return
         agentSendSetupOwnerRef.current = null
         agentSendInFlightRef.current = false
@@ -2843,14 +3844,29 @@ export function useAgentChatController({
         // carry exactly this identity (no re-reading an intent after the awaits).
         visualModelForSend = selection.intentModel ?? selection.effectiveModel ?? undefined
         visualModelRevisionForSend = selection.confirmedRevision ?? undefined
+        if (carriedImageIds.length) {
+          const imageBlocker = composerImageBudgetError(
+            effectiveAttachments,
+            composerImageBudget(selection.data?.provider),
+            carriedImageIds
+          )
+          if (imageBlocker) {
+            setAgentError(imageBlocker)
+            pushToast(imageBlocker, 'error')
+            releaseSendSetup()
+            return
+          }
+        }
       }
       // #666 — build the structured references before anything is cleared or
       // created. A selection past the shared limit (or an invalid reference)
       // must leave the composer and its draft as the user typed them, with the
       // reason on screen, instead of failing after the send cleared the composer.
       let fileReferencesForSend: ReturnType<typeof buildComposerFileReferences>
+      let locationReferencesForSend: ReturnType<typeof buildComposerLocationReferences>
       try {
         fileReferencesForSend = buildComposerFileReferences(effectiveReferences)
+        locationReferencesForSend = buildComposerLocationReferences(effectiveReferences)
       } catch (error) {
         const blocker = error instanceof Error ? error.message : String(error)
         setAgentError(blocker)
@@ -2879,6 +3895,7 @@ export function useAgentChatController({
       const requestForBudget = {
         content: effectiveContentForRequest,
         fileReferences: fileReferencesForSend,
+        locationReferences: locationReferencesForSend,
         hostRef: sendAgent,
         files: effectiveFiles,
         images: effectiveAttachments,
@@ -2911,34 +3928,71 @@ export function useAgentChatController({
         releaseSendSetup()
         return
       }
-      let sendChatId = currentChatId ?? activeChatId
-      const sendStillAuthorized = () =>
+      // This ref is the synchronous authority for the send target. A blank
+      // composer send also supersedes a pending latest/blank selection so an old
+      // list response cannot replace the chat created by this send. Capture this
+      // intent only after validation has accepted the exact request.
+      let sendChatId = currentChatId
+      // Whether the chat this send targets already showed messages: the
+      // auto-title is for the first send only.
+      const sendChatHadMessages = currentChatId !== null && chatMessagesRef.current.length > 0
+      let movedBlankDraft = false
+      let shouldPreserveComposerAttachmentHandoff = false
+      let preserveComposerAttachmentHandoff = false
+      const sendSelectionIntentRevision = currentChatId ? null : beginSelectionIntent()
+      const sendComposerViewIntentRevision = composerViewIntentRevisionRef.current
+      if (sendSelectionIntentRevision !== null) clearPendingSelection(sendAgent)
+      const sendAuthScopeIsCurrent = () =>
         sendScope === sendScopeGeneration.current &&
-        sendScopeIdentity === currentAuthScopeRef.current &&
-        !isHostAccessBlocked(sendAgent) &&
-        (!sendChatId || !isChatDeleted(sendAgent, sendChatId))
+        sendScopeIdentity === currentAuthScopeRef.current
+      const sendChatWasDeleted = () => sendChatId !== null && isChatDeleted(sendAgent, sendChatId)
+      const sendStillAuthorized = () =>
+        sendAuthScopeIsCurrent() && !isHostAccessBlocked(sendAgent) && !sendChatWasDeleted()
       const sendChatIsVisible = () =>
         activeChatVisibilityRef.current.selectedAgent === sendAgent &&
         activeChatVisibilityRef.current.activeChatId === sendChatId
       // Captured for the retention snapshot: the model this attempt actually
       // asked for (issue #654), readable from the catch below.
       let requestModelForRetention: string | undefined
-      // B10: when a chat is auto-created by this send, the `chatList` captured in
-      // this closure predates it, so the auto-title lookup below would miss it and
-      // never title the chat on message 1 (then mis-title it on message 2). Keep
-      // the freshly-created meta so the lookup can fall back to it.
+      let keepAttachmentHandoff = false
+      // A chat this send creates is not in the index mask until the creation's
+      // re-read lands, so the auto-title below decides on the created meta.
       let autoCreatedMeta: Awaited<ReturnType<typeof chatStore.createChat>> | undefined
       if (!sendChatId) {
         const wasSendChatVisible = sendChatIsVisible()
         try {
           const chatId = crypto.randomUUID()
-          const meta = await chatStore.createChat(sendAgent, chatId)
+          const meta = await chatStore.createChat(sendAgent, chatId, { origin: 'local' })
           sendChatId = chatId
           if (!sendStillAuthorized()) {
             releaseSendSetup()
             return
           }
-          chatStore.clearCachedRemoteData()
+          const canPromoteCreatedChat =
+            wasSendChatVisible &&
+            sendSelectionIntentRevision !== null &&
+            composerViewIntentRevisionRef.current === sendComposerViewIntentRevision &&
+            selectionIntentRevisionRef.current === sendSelectionIntentRevision &&
+            activeChatVisibilityRef.current.selectedAgent === sendAgent &&
+            activeChatVisibilityRef.current.activeChatId === null &&
+            (!originWorkspaceTabId ||
+              !isCurrentBlankDraftOwner ||
+              isCurrentBlankDraftOwner(originWorkspaceTabId, sendAgent))
+          const movedDraft =
+            originalDraftChat !== null ||
+            (canPromoteCreatedChat &&
+              Boolean(originWorkspaceTabId) &&
+              moveComposerDraftOwnerToSaved(
+                originWorkspaceTabId!,
+                sendAgent,
+                chatId,
+                originalDraftRevision
+              ))
+          movedBlankDraft = originalDraftChat === null && movedDraft
+          if (movedBlankDraft && originWorkspaceTabId) {
+            releaseMovedReturn = () =>
+              releaseMovedComposerDraftReturn(originWorkspaceTabId, sendAgent, chatId)
+          }
           autoCreatedMeta = meta
           appendNewEntry(sendAgent, meta)
           // R2 new-chat composer: a per-session model picked BEFORE this chat
@@ -2952,14 +4006,20 @@ export function useAgentChatController({
             chatStore.setPendingModel(sendAgent, chatId, preChatModel)
             chatStore.clearPreChatModel(sendAgent)
           }
-          if (wasSendChatVisible) {
-            activeChatVisibilityRef.current = {
+          migrateHeldApprovalMode(sendAgent, chatId)
+          if (canPromoteCreatedChat && movedDraft) {
+            setActiveChatVisibility({
               ...activeChatVisibilityRef.current,
               activeChatId: chatId,
               selectedAgent: sendAgent,
-            }
+            })
             setActiveChatId(chatId)
+            activeChatLocalPageRequestRef.current = null
             setChatMessages([])
+            if (movedBlankDraft && originWorkspaceTabId) {
+              publishFirstSendChat?.(originWorkspaceTabId, sendAgent, chatId, meta.title)
+              beginComposerDraftHandoff(originWorkspaceTabId)
+            }
           }
           await chatStore.setLastActive(sendAgent, chatId)
           if (!sendStillAuthorized()) {
@@ -2996,7 +4056,10 @@ export function useAgentChatController({
       }
       // Persist before the async POST so a Host wake, approval, tab switch, or
       // Desktop restart cannot erase the only copy of the user's outgoing turn.
-      // The acknowledgement below updates this same ID with its task id.
+      // The acknowledgement below updates this same ID with its task id. A send
+      // the server rejects, or one that ends before it is handed to the main
+      // process while its agent is on hold, withdraws it again
+      // (`withdrawUndeliveredTurn`).
       if (sendChatId) {
         try {
           await chatStore.upsertMessages(sendAgent, sendChatId, [userMessage])
@@ -3022,39 +4085,61 @@ export function useAgentChatController({
       if (sendChatIsVisible()) {
         setChatMessages(prev => [...prev, userMessage])
       }
-      // Auto-title on first message
+      // Auto-title on the first send. Judged without IPC on the entry this send
+      // created, else on the index as last read for the lists, never on the
+      // title a list shows: a new chat's row may show a placeholder until then.
       if (selectedAgent && sendChatId) {
-        // B10: fall back to the meta just returned by createChat — the closure's
-        // `chatList` doesn't yet include a chat auto-created by this very send.
-        const chat =
-          chatList.find(c => c.id === sendChatId) ??
-          (autoCreatedMeta && autoCreatedMeta.id === sendChatId ? autoCreatedMeta : undefined)
-        if (chat && chat.title === 'New Chat') {
-          // Without text, the title names every kind of attachment the send
-          // carried: images and documents together, else the context references.
-          const attachmentTitleParts = [
-            effectiveAttachments.length > 0
-              ? `Images: ${effectiveAttachments.map(att => att.name).join(', ')}`
-              : '',
-            effectiveFiles.length > 0
-              ? `Files: ${effectiveFiles.map(file => file.filename).join(', ')}`
-              : '',
-          ].filter(Boolean)
-          const autoTitleSeed =
-            trimmedContent ||
-            (attachmentTitleParts.length > 0
-              ? attachmentTitleParts.join('; ')
-              : effectiveReferences.length > 0
-                ? `Context: ${effectiveReferences.map(ref => ref.label).join(', ')}`
-                : '')
-          const autoTitle = truncateTitle(autoTitleSeed)
-          if (autoTitle) {
-            // spec 15 §2.5/B19: the client-derived auto-title stays LOCAL only —
-            // it must not be pushed by RPC (un-redacted, and it would race the
-            // server's own COALESCE auto-title). Only an explicit user rename
-            // syncs. The server materializes the authoritative title on turn 1.
-            void applyLocalTitleOnly(selectedAgent, sendChatId, autoTitle)
-          }
+        // Without text, the title names every kind of attachment the send
+        // carried: images and documents together, else the context references.
+        const attachmentTitleParts = [
+          effectiveAttachments.length > 0
+            ? `Images: ${effectiveAttachments.map(att => att.name).join(', ')}`
+            : '',
+          effectiveFiles.length > 0
+            ? `Files: ${effectiveFiles.map(file => file.filename).join(', ')}`
+            : '',
+        ].filter(Boolean)
+        const autoTitleSeed =
+          trimmedContent ||
+          (attachmentTitleParts.length > 0
+            ? attachmentTitleParts.join('; ')
+            : effectiveReferences.length > 0
+              ? `Context: ${effectiveReferences.map(ref => ref.label).join(', ')}`
+              : '')
+        const autoTitle = truncateTitle(autoTitleSeed)
+        if (autoTitle) {
+          // The client-derived auto-title stays LOCAL only —
+          // it must not be pushed by RPC (un-redacted, and it would race the
+          // server's own COALESCE auto-title). Only an explicit user rename
+          // syncs. It goes to the index, where the lists read it; it is not
+          // the chat's local title (only a rename writes that).
+          const titleAgent = selectedAgent
+          const titleChatId = sendChatId
+          const created =
+            autoCreatedMeta && autoCreatedMeta.id === titleChatId ? autoCreatedMeta : undefined
+          const entry = created ?? localIndexEntry(titleAgent, titleChatId)
+          // A title the user gave the chat (pending, confirmed or applied) is never
+          // replaced: the index the lists read may predate that rename.
+          const untitled = entry?.title === 'New Chat' && !userTitledChat(titleAgent, titleChatId)
+          const firstSend =
+            created !== undefined || (!sendChatHadMessages && entry?.messageCount === 0)
+          void (async () => {
+            if (untitled && firstSend) {
+              // The write asks for the index re-read the lists need.
+              await persistEntryTitle(titleAgent, titleChatId, autoTitle)
+            } else if (untitled && entry?.messageCount === 0) {
+              // The index as the lists read it predates this chat's first send
+              // (the auto-title's re-read did not land): this send asks again.
+              // It stops once a read lands with the chat's messages.
+              refreshLocalIndex(titleAgent)
+            }
+          })().catch(error => {
+            console.warn('[chat-history] failed to save the first-message title', {
+              agentRef: titleAgent,
+              chatId: titleChatId,
+              error,
+            })
+          })
         }
       }
       setActivityByAgentMessage(previous => ({
@@ -3086,6 +4171,7 @@ export function useAgentChatController({
         agentRef: sendAgent,
         chatId: sendChatId ?? null,
         userMessageId,
+        workspaceTabId: originWorkspaceTabId ?? null,
         content: trimmedContent,
         attachments: effectiveAttachments,
         files: effectiveFiles,
@@ -3096,30 +4182,270 @@ export function useAgentChatController({
         draftRevision: originalDraftRevision,
       })
       lastRetainedSendIdRef.current = userMessageId
-      if (
-        !preserveComposer &&
-        activeChatVisibilityRef.current.selectedAgent === sendAgent &&
-        activeChatVisibilityRef.current.activeChatId === sendChatId &&
-        composerAttachmentRevisionRef.current === originalAttachmentRevision &&
-        getComposerDraftRevision(originalDraftChat, originalDraftAgent ?? undefined) ===
-          originalDraftRevision
-      ) {
-        clearComposerAfterSend(sendChatId)
-        clearComposerDraft(null, sendAgent)
+      // The accepted text belongs to its captured origin, while attachments
+      // belong to the selected agent. Navigation can change the visible chat
+      // without changing either owner.
+      const canConsumeComposer = !preserveComposer && sendStillAuthorized()
+      const usesBlankDraftOwner = originalDraftChat === null && Boolean(originWorkspaceTabId)
+      const attachmentOwnerUnchangedAtStage =
+        canConsumeComposer &&
+        getComposerAttachmentRevision(composerAttachmentOwnerKey) === originalAttachmentRevision
+      let movedDraftClearRevision: number | null = null
+      if (canConsumeComposer) {
+        if (usesBlankDraftOwner) {
+          const cleared = clearComposerDraftOwner(originWorkspaceTabId!, originalDraftRevision)
+          if (cleared && movedBlankDraft && sendChatId) {
+            movedDraftClearRevision = getComposerDraftRevision(sendChatId, sendAgent)
+          }
+        } else if (
+          originWorkspaceTabId &&
+          composerAttachmentOwnerKey ===
+            JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+          isComposerDraftOwnerAttachmentLive(originWorkspaceTabId)
+        ) {
+          clearComposerDraftOwner(originWorkspaceTabId, originalDraftRevision)
+        } else
+          clearComposerDraft(
+            originalDraftChat,
+            originalDraftAgent ?? undefined,
+            originWorkspaceTabId,
+            originalDraftRevision
+          )
       }
+      if (canConsumeComposer)
+        consumeComposerAttachments(
+          composerAttachmentOwnerKey,
+          effectiveAttachments,
+          effectiveFiles,
+          effectiveReferences
+        )
+      shouldPreserveComposerAttachmentHandoff =
+        (canConsumeComposer || preserveComposer) &&
+        Boolean(originWorkspaceTabId) &&
+        Boolean(sendChatId)
+      // A failed dispatch can return this payload only if no newer edit had
+      // already changed the exact owner when the staged send consumed its
+      // captured members.
+      const attachmentRevisionAfterClear = canConsumeComposer
+        ? getComposerAttachmentRevision(composerAttachmentOwnerKey)
+        : null
       setAgentError(null)
       setFailedAgentSend(null)
       setAgentSending(true)
+
+      // Retains an undelivered send's failure in the store, and publishes it to the
+      // failed-send slot only while the send's own chat is the visible one. The
+      // slot carries the visible chat's banner state (and the owner Discard and
+      // Recover need), so a background chat's rejection must not replace it.
+      const retainUndeliveredFailure = (detail: string, kind: FailedAgentSend['kind']) => {
+        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+        if (!sendChatIsVisible()) return
+        setFailedAgentSend({
+          content: trimmedContent,
+          attachments: effectiveAttachments,
+          files: effectiveFiles,
+          references: effectiveReferences,
+          message: detail,
+          kind,
+          timestamp: Date.now(),
+          agentRef: sendAgent,
+          chatId: sendChatId,
+          workspaceTabId: originWorkspaceTabId ?? null,
+          userMessageId,
+          model: requestModelForRetention,
+        })
+      }
+
+      // Ends a send the server never accepted, all or nothing: the payload goes
+      // back to the composer when the draft of the send's chat is free and the
+      // composer can take its attachments, and the retained snapshot is
+      // released. Otherwise the snapshot keeps the payload with a failure, for
+      // Recover input. Runs synchronously with the decision that ends the send.
+      const returnUndeliveredSend = (
+        detail: string,
+        kind: FailedAgentSend['kind'],
+        attachmentsUsable: boolean
+      ) => {
+        const payload = {
+          content: trimmedContent,
+          attachments: effectiveAttachments,
+          files: effectiveFiles,
+          references: effectiveReferences,
+        }
+        const hasAttachments =
+          payload.attachments.length > 0 ||
+          payload.files.length > 0 ||
+          payload.references.length > 0
+        const draftIsFree =
+          !payload.content || !getComposerDraft(sendChatId, sendAgent, originWorkspaceTabId)
+        const draftAlreadyMatchesPayload =
+          Boolean(payload.content) &&
+          getComposerDraft(sendChatId, sendAgent, originWorkspaceTabId) === payload.content
+        const attachmentsCanReturn =
+          !hasAttachments ||
+          (attachmentsUsable &&
+            attachmentOwnerUnchangedAtStage &&
+            attachmentRevisionAfterClear !== null &&
+            getComposerAttachmentRevision(composerAttachmentOwnerKey) ===
+              attachmentRevisionAfterClear &&
+            sendChatIsVisible())
+        if ((draftIsFree || draftAlreadyMatchesPayload) && attachmentsCanReturn) {
+          if (usesBlankDraftOwner) {
+            if (
+              !sendChatId ||
+              movedDraftClearRevision === null ||
+              (draftIsFree &&
+                !restoreMovedComposerDraft(
+                  sendChatId,
+                  sendAgent,
+                  originWorkspaceTabId!,
+                  movedDraftClearRevision,
+                  payload.content
+                ))
+            ) {
+              retainUndeliveredFailure(detail, kind)
+              return
+            }
+            keepAttachmentHandoff = Boolean(originWorkspaceTabId && movedBlankDraft)
+            if (originWorkspaceTabId && movedBlankDraft)
+              beginComposerDraftHandoff(originWorkspaceTabId)
+            restoreComposerPayload(sendChatId, sendAgent, originWorkspaceTabId, {
+              ...payload,
+              content: '',
+            })
+          } else {
+            restoreComposerPayload(sendChatId, sendAgent, originWorkspaceTabId, payload)
+          }
+          releaseRetainedSend(sendAgent, sendChatId, userMessageId)
+          return
+        }
+        // The moved blank owner can still contain newer edits that were not in
+        // this failed request. Keep it live until the user returns to the chat
+        // and resolves the retained send; retiring it here would strand them.
+        keepAttachmentHandoff = Boolean(
+          originWorkspaceTabId &&
+          (movedBlankDraft ||
+            (composerAttachmentOwnerKey ===
+              JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+              hasPendingComposerAttachments(composerAttachmentOwnerKey)))
+        )
+        retainUndeliveredFailure(detail, kind)
+      }
+      // Ends this send's activity entry and closes the agent's activity stream
+      // when no other send or task of the agent uses it.
+      let activityHandedToTask = false
+      const releaseSendActivity = () => {
+        activityInFlightByAgentRef.current[sendAgent] = (
+          activityInFlightByAgentRef.current[sendAgent] || []
+        ).filter(messageId => messageId !== userMessageId)
+        void maybeStopAgentActivityStream(sendAgent)
+      }
+      // Takes back the optimistic turn of a send the server never accepted. The
+      // activity bookkeeping and the fence are settled before the store call;
+      // after it, nothing is touched if the auth scope changed meanwhile. A
+      // refused removal leaves the turn visible and stored, and is reported.
+      const withdrawUndeliveredTurn = async () => {
+        if (!sendChatId) return
+        const chatId = sendChatId
+        releaseSendActivity()
+        withdrawnTurnIdsRef.current.add(userMessageId)
+        let refused = false
+        try {
+          await chatStore.removeMessages(sendAgent, chatId, [userMessageId])
+        } catch (error) {
+          refused = true
+          console.warn('[chat-history] failed to withdraw an undelivered message', {
+            agentRef: sendAgent,
+            chatId,
+            error,
+          })
+        }
+        if (!sendAuthScopeIsCurrent()) return
+        if (refused) {
+          withdrawnTurnIdsRef.current.delete(userMessageId)
+          updateMessageActivity(sendAgent, userMessageId, previous => ({
+            ...previous,
+            status: 'error',
+            errorMessage: WITHDRAW_REJECTED_TURN_FAILED_MESSAGE,
+          }))
+          pushToast(WITHDRAW_REJECTED_TURN_FAILED_MESSAGE, 'error')
+          return
+        }
+        if (sendChatIsVisible()) {
+          chatMessagesRef.current = chatMessagesRef.current.filter(
+            message => message.id !== userMessageId
+          )
+          setChatMessages(previous => previous.filter(message => message.id !== userMessageId))
+        } else {
+          transcriptMemo.delete(chatTranscriptMemoKey(sendAgent, chatId))
+        }
+      }
+      // Keeps the turn of a failed send that is not withdrawn: marks it so that a
+      // reconcile does not evict it, and stores it.
+      const keepUndeliveredTurn = async () => {
+        if (!sendChatId) return
+        try {
+          const failedUserMessage: AgentChatMessage = { ...userMessage, preserveLocal: true }
+          if (sendChatIsVisible()) {
+            setChatMessages(prev =>
+              prev.map(message => (message.id === userMessageId ? failedUserMessage : message))
+            )
+          }
+          await chatStore.upsertMessages(sendAgent, sendChatId, [failedUserMessage])
+        } catch {
+          // Persistence is best-effort. When the chat is visible, the in-memory
+          // view still shows the marked turn. When it is not (for example the
+          // agent was held and deselected), the mark is lost: the store keeps
+          // the optimistic copy written before the send, without the mark. The
+          // input is kept in the retained snapshot either way.
+        }
+      }
+      // Another path held the agent while this send was pending, and the scope and
+      // the chat are still there. `postIssued` marks that the send was handed to
+      // the main process (`invokeHostMessage` was called), not that its POST was
+      // made: main can still refuse it before the POST, for example on request
+      // validation or while minting the RPC token, and such a refusal is treated
+      // as posted. A send that was not handed to main, or that was rejected with a
+      // 401 or 403, is withdrawn, and its input is kept as for a loss of access. A
+      // send that was handed to main and failed in another way keeps its turn,
+      // and its input is retained with the failure.
+      let postIssued = false
+      // Unlocks the approval-mode picker that this send locked for a chat whose
+      // session row the store has not seen. Idempotent; every exit calls it.
+      let releaseApprovalModeFirstSend: () => void = () => undefined
+      const sendHeldByAnotherPath = () =>
+        sendAuthScopeIsCurrent() && !sendChatWasDeleted() && isHostAccessBlocked(sendAgent)
+      const endSendHeldByAnotherPath = async (detail: string, kind: FailedAgentSend['kind']) => {
+        returnUndeliveredSend(detail, kind, false)
+        await withdrawUndeliveredTurn()
+      }
+      const keepSendHeldByAnotherPath = async (detail: string, kind: FailedAgentSend['kind']) => {
+        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+        await keepUndeliveredTurn()
+      }
 
       try {
         await ensureAgentActivityStream(sendAgent)
         // R2 "Option A": a per-session model chosen while the host was suspended
         // couldn't be persisted server-side, so it was held as pending. Piggyback
         // it here — this send wakes the host and applies the model to this task.
-        if (!sendStillAuthorized()) return
+        if (!sendStillAuthorized()) {
+          if (sendHeldByAnotherPath())
+            await endSendHeldByAnotherPath(SEND_HELD_AGENT_MESSAGE, 'auth')
+          return
+        }
         const pendingModel = pendingModelForSend
         const requestModel = requestModelForRetention
         const fileReferences = fileReferencesForSend
+        const locationReferences = locationReferencesForSend
+        // Reads the held mode and locks the picker in one step: a pick after
+        // this point would PATCH before the POST creates the session row, get
+        // a 404 and paint a mode the session never stores (R6-MJ1).
+        const firstSendApproval = sendChatId
+          ? beginApprovalModeFirstSend(sendAgent, sendChatId)
+          : null
+        if (firstSendApproval) releaseApprovalModeFirstSend = firstSendApproval.release
+        const heldApprovalMode = firstSendApproval?.mode ?? null
         const request = {
           content: effectiveContentForRequest,
           channelType: 'rpc',
@@ -3134,8 +4460,13 @@ export function useAgentChatController({
             ? {}
             : { modelSelectionRevision: visualModelRevisionForSend }),
           ...(fileReferences.length > 0 ? { fileReferences } : {}),
+          ...(locationReferences.length > 0 ? { locationReferences } : {}),
+          ...(heldApprovalMode ? { approvalMode: heldApprovalMode } : {}),
         }
 
+        // Handed to main from here, even if main refuses it before the POST.
+        postIssued = true
+        const wakeScopeAtSend = hostWakeRef.current?.scopeGeneration()
         const response = await window.clerum.rpc.invokeHostMessage(
           sendAgent,
           request,
@@ -3144,12 +4475,35 @@ export function useAgentChatController({
             async: true,
           }
         )
-        // A successful send creates or updates the durable server session. Do not
-        // let the short-lived sidebar cache hide that new catalog state.
-        chatStore.clearCachedRemoteData()
+        // An accepted send is the host answering, whether or not this view
+        // still owns the send.
+        if (wakeScopeAtSend !== undefined) {
+          hostWakeRef.current?.noteHostAlive(sendAgent, wakeScopeAtSend)
+        }
         if (!sendStillAuthorized()) return
         const responseRecord = response as Record<string, unknown>
         const ackOk = !responseRecord.error && responseRecord.success !== false
+        if (ackOk && sendChatId) confirmHeldApprovalModeFromSend(sendAgent, sendChatId)
+        releaseApprovalModeFirstSend()
+        // The label shows the held pick, which the Host stores but caps by its
+        // ceiling. The ack carries no mode, so one read of the new session
+        // shows the mode the Host runs. The epoch drops it if a pick lands
+        // first, and a scope change drops it on arrival.
+        if (ackOk && sendChatId && heldApprovalMode) {
+          const approvalReadEpoch = hostApprovalModeEpoch(sendAgent, sendChatId)
+          void readSessionMessages(sendAgent, sendAgent, sendChatId, { limit: 1 })
+            .then(session => {
+              if (!sendAuthScopeIsCurrent()) return
+              const approval = snapshotFromSessionRead(session)
+              if (approval) {
+                noteHostApprovalModeFromSession(sendAgent, sendChatId, approval, approvalReadEpoch)
+              }
+            })
+            .catch(error => {
+              // The label keeps the pick until the next read of the chat.
+              console.warn('[approval-mode] read after the first send failed', error)
+            })
+        }
         // #654 H1 — the send IS the write. Its ack carries the revision that
         // write produced, and adopting it is what arms the NEXT conditional
         // write correctly; without it the client keeps the revision it read
@@ -3216,6 +4570,23 @@ export function useAgentChatController({
             pushToast(droppedMessage, 'error')
           }
         }
+        // The same rule for the folder: a Host or rpc-proxy that predates
+        // locationReferences runs the turn without it. The send stands.
+        let locationReferencesDropped = false
+        if (ackOk && !ackIsEmpty && locationReferences.length > 0) {
+          const acceptedLocationReferenceIds = new Set<string>(
+            Array.isArray(response.acceptedLocationReferenceIds)
+              ? response.acceptedLocationReferenceIds
+              : []
+          )
+          if (
+            locationReferences.some(reference => !acceptedLocationReferenceIds.has(reference.id))
+          ) {
+            locationReferencesDropped = true
+            setAgentError(LOCATION_REFERENCES_NOT_RECEIVED_MESSAGE)
+            pushToast(LOCATION_REFERENCES_NOT_RECEIVED_MESSAGE, 'error')
+          }
+        }
         // #678 D13 — the same rule for documents. An ack that lists which
         // attachments the Host admitted and omits a sent file means an older
         // Host dropped it. Unlike a Global File reference, the document exists
@@ -3238,6 +4609,7 @@ export function useAgentChatController({
             pushToast(filesNotDeliveredMessage, 'error')
           }
         }
+        preserveComposerAttachmentHandoff = shouldPreserveComposerAttachmentHandoff && ackOk
 
         if (!taskId) {
           // Synchronous (non-async) response — a direct reply or a structured error.
@@ -3341,12 +4713,10 @@ export function useAgentChatController({
             }))
             // The dropped-files error above already told the user what happened;
             // a success toast right after it would contradict it.
-            if (!fileReferencesDropped) pushToast(`Message sent to ${sendAgent}.`, 'success')
+            if (!fileReferencesDropped && !locationReferencesDropped) {
+              pushToast(`Message sent to ${sendAgent}.`, 'success')
+            }
           }
-          activityInFlightByAgentRef.current[sendAgent] = (
-            activityInFlightByAgentRef.current[sendAgent] || []
-          ).filter(id => id !== userMessageId)
-          void maybeStopAgentActivityStream(sendAgent)
           return
         }
 
@@ -3408,56 +4778,57 @@ export function useAgentChatController({
           fsm.dispatch(taskKey, { type: 'SEND_STARTED', taskId })
           fsm.dispatch(taskKey, { type: 'TASK_CREATED', taskId })
         }
+        // The task owns the activity entry from here.
+        activityHandedToTask = true
       } catch (error) {
+        releaseApprovalModeFirstSend()
+        const message = error instanceof Error ? error.message : String(error)
         if (
           isAuthorizationError(error) &&
-          sendScope === sendScopeGeneration.current &&
-          sendScopeIdentity === currentAuthScopeRef.current &&
+          sendAuthScopeIsCurrent() &&
           !isHostAccessBlocked(sendAgent)
         ) {
-          if (isConfirmedHostAccessRevoked(error)) {
-            revokeHostAccess(sendAgent)
-            return
-          }
-          if (!isHttp403(error)) {
-            holdHostAccess(sendAgent)
-            return
-          }
-          try {
-            await chatStore.listSessions(sendAgent, { agent: sendAgent, limit: 1 }, { force: true })
-          } catch (readError) {
-            if (
-              isAuthorizationError(readError) &&
-              sendScope === sendScopeGeneration.current &&
-              sendScopeIdentity === currentAuthScopeRef.current &&
-              !isHostAccessBlocked(sendAgent)
-            ) {
-              if (isConfirmedHostAccessRevoked(readError)) revokeHostAccess(sendAgent)
-              else holdHostAccess(sendAgent)
-              return
+          // A rejection is a loss of access only when the server reports one:
+          // `host_access_revoked` on the send, or a 403 whose follow-up read is
+          // denied too. A 401, or a 403 whose read is not denied, is a generic
+          // rejection: the server decides again on the next attempt.
+          let lossOfAccess: 'revoked' | 'uncertain' | null = isConfirmedHostAccessRevoked(error)
+            ? 'revoked'
+            : null
+          if (!lossOfAccess && isHttp403(error)) {
+            // Wake-free probe: rpc-proxy resolves host access before forwarding,
+            // so a denial answers 403 even when the host is asleep.
+            try {
+              await window.clerum.rpc.getHostStatus(sendAgent, undefined, {
+                timeoutMs: PROBE_TIMEOUT_MS,
+              })
+            } catch (readError) {
+              if (isAuthorizationError(readError)) {
+                lossOfAccess = isConfirmedHostAccessRevoked(readError) ? 'revoked' : 'uncertain'
+              }
             }
+            if (!sendAuthScopeIsCurrent()) return
           }
+          // No await between the composer write and the hold; only the withdrawal
+          // of the turn awaits.
+          const chatDeleted = sendChatWasDeleted()
+          if (!chatDeleted) returnUndeliveredSend(message, 'auth', lossOfAccess === null)
+          if (lossOfAccess === 'revoked') revokeHostAccess(sendAgent)
+          else if (lossOfAccess === 'uncertain') holdHostAccess(sendAgent)
+          if (!chatDeleted) await withdrawUndeliveredTurn()
+          return
         }
-        if (!sendStillAuthorized()) return
-        const message = error instanceof Error ? error.message : String(error)
-        const normalized = message.toLowerCase()
-        const isRequestEntityTooLarge =
-          normalized.includes('request entity too large') ||
-          normalized.includes('payload too large')
+        if (!sendStillAuthorized()) {
+          if (sendHeldByAnotherPath()) {
+            if (!postIssued) await endSendHeldByAnotherPath(message, classifyErrorKind(message))
+            else if (isAuthorizationError(error)) await endSendHeldByAnotherPath(message, 'auth')
+            else await keepSendHeldByAnotherPath(message, classifyErrorKind(message))
+          }
+          return
+        }
         const kind = classifyErrorKind(message)
-        const fallback = isRequestEntityTooLarge
-          ? 'Send fewer or smaller attachments. If small attachments are refused too, the rpc-proxy and mcp-host deployments may predate the current payload limits.'
-          : errorRecoveryHint(kind)
-        const friendlyMessage = isRequestEntityTooLarge
-          ? 'The message is larger than the deployed runtime accepts (images or attached files).'
-          : kind === 'waking'
-            ? 'Agent is waking up.'
-            : kind === 'network'
-              ? 'Temporary connection issue while sending to the agent.'
-              : kind === 'auth'
-                ? 'Access issue while sending to this agent.'
-                : 'Unable to send message to this agent.'
-        setAgentError(`${friendlyMessage} ${fallback}`)
+        const { summary, hint: fallback } = describeSendFailure(message, kind)
+        setAgentError(`${summary} ${fallback}`)
         // Issue #654 — keep the payload recoverable and record WHO it belongs
         // to, so recovery can never overwrite a different chat's composer or a
         // newer draft. Memory only; released on terminal success/discard.
@@ -3472,9 +4843,17 @@ export function useAgentChatController({
           timestamp: Date.now(),
           agentRef: sendAgent,
           chatId: sendChatId ?? null,
+          workspaceTabId: originWorkspaceTabId ?? null,
           userMessageId,
           model: requestModelForRetention,
         })
+        keepAttachmentHandoff = Boolean(
+          originWorkspaceTabId &&
+          (movedBlankDraft ||
+            (composerAttachmentOwnerKey ===
+              JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+              hasPendingComposerAttachments(composerAttachmentOwnerKey)))
+        )
         updateMessageActivity(sendAgent, userMessageId, previous => ({
           ...previous,
           status: 'error',
@@ -3486,30 +4865,30 @@ export function useAgentChatController({
             : `Message failed (${kind}).`,
           'error'
         )
-        // Durability: the POST threw before either success branch persisted the
-        // user message (post-D.3 persists once, after the taskId is known). Write
-        // it now so a transient send failure doesn't silently drop the user's
-        // typed input on reload — matches pre-D.3 eager-persist. Best-effort.
-        if (sendChatId) {
-          try {
-            const failedUserMessage: AgentChatMessage = { ...userMessage, preserveLocal: true }
-            if (sendChatIsVisible()) {
-              setChatMessages(prev =>
-                prev.map(message => (message.id === userMessageId ? failedUserMessage : message))
-              )
-            }
-            await chatStore.upsertMessages(sendAgent, sendChatId, [failedUserMessage])
-          } catch {
-            // persistence is best-effort; the in-memory view still shows it
-          }
-        }
-        // The POST failed — no background task exists, so retire the activity
-        // stream now. (For a started task, onTrackerTerminal does this instead.)
-        activityInFlightByAgentRef.current[sendAgent] = (
-          activityInFlightByAgentRef.current[sendAgent] || []
-        ).filter(messageId => messageId !== userMessageId)
-        void maybeStopAgentActivityStream(sendAgent)
+        await keepUndeliveredTurn()
       } finally {
+        releaseApprovalModeFirstSend()
+        if (
+          preserveComposerAttachmentHandoff &&
+          !keepAttachmentHandoff &&
+          originWorkspaceTabId &&
+          composerAttachmentOwnerKey ===
+            JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+          hasPendingComposerAttachments(composerAttachmentOwnerKey)
+        )
+          // Unsent remainder belongs to the originating composer. Keep it out
+          // of the shared saved-chat lane until a later send consumes it.
+          keepAttachmentHandoff = true
+        if (sendChatId)
+          finishComposerDraftSend(
+            sendChatId,
+            sendAgent,
+            originWorkspaceTabId,
+            keepAttachmentHandoff
+          )
+        // A send that handed its activity entry to no task releases it here,
+        // whichever exit it took.
+        if (!activityHandedToTask) releaseSendActivity()
         // Fire & forget: release the synchronous setup guard immediately. The
         // task (if any) keeps running in the tracker.
         releaseSendSetup()
@@ -3517,20 +4896,34 @@ export function useAgentChatController({
     },
     [
       selectedAgent,
+      resolvedComposerOwnerId,
+      composerOwnerAgent,
+      composerAttachmentOwnerKey,
+      activeChatId,
+      isCurrentBlankDraftOwner,
+      publishFirstSendChat,
+      beginSelectionIntent,
+      clearPendingSelection,
       isHostAccessBlocked,
       isChatDeleted,
+      provisionalSelectionFor,
       revokeHostAccess,
       holdHostAccess,
-      activeChatId,
       composerImageAttachments,
       readyComposerFiles,
       composerReferenceAttachments,
-      chatList,
+      composerAttachmentResetReadyRef,
+      consumeComposerAttachments,
+      hasPendingComposerAttachments,
+      getComposerAttachmentRevision,
       chatStore,
-      clearComposerAfterSend,
+      resetComposerAttachments,
       markRetainedSendReason,
       fsm,
-      applyLocalTitleOnly,
+      persistEntryTitle,
+      refreshLocalIndex,
+      localIndexEntry,
+      userTitledChat,
       pushToast,
       tracker,
       ensureAgentActivityStream,
@@ -3541,23 +4934,48 @@ export function useAgentChatController({
       appendAssistantMessage,
       appendNewEntry,
       bumpActivity,
+      restoreComposerPayload,
+      transcriptMemo,
+      chatTranscriptMemoKey,
     ]
   )
 
   const handleSendAgentMessage = useCallback(
-    async (text: string) => {
-      // A document still being read is not part of the message yet: sending
-      // now would silently leave it out.
+    async (text: string, workspaceTabId?: string | null) => {
+      if (resolvedComposerOwnerId) {
+        if (!composerOwnerAgent || composerOwnerAgent !== selectedAgent) return
+        const ownerKey = JSON.stringify(['workspace-composer', resolvedComposerOwnerId])
+        const snapshot = captureComposerAttachmentSnapshot(ownerKey)
+        if (!snapshot || snapshot.files.some(file => file.status !== 'ready')) return
+        const readyFiles = snapshot.files.filter(file => file.status === 'ready')
+        await sendAgentMessage(
+          text,
+          snapshot.images,
+          readyFiles,
+          snapshot.references,
+          false,
+          workspaceTabId,
+          snapshot.revision,
+          snapshot.carriedImageIds
+        )
+        return
+      }
       if (composerFilesBlockSend) return
       await sendAgentMessage(
         text,
         composerImageAttachments,
         readyComposerFiles,
-        composerReferenceAttachments
+        composerReferenceAttachments,
+        false,
+        workspaceTabId
       )
     },
     [
       composerFilesBlockSend,
+      resolvedComposerOwnerId,
+      composerOwnerAgent,
+      selectedAgent,
+      captureComposerAttachmentSnapshot,
       composerImageAttachments,
       readyComposerFiles,
       composerReferenceAttachments,
@@ -3575,8 +4993,30 @@ export function useAgentChatController({
       message: snapshot.failure.message,
       kind: snapshot.failure.kind,
       answeredWithoutFiles: snapshot.reason === 'host_files_dropped',
+      workspaceTabId:
+        failedAgentSend?.userMessageId === snapshot.userMessageId &&
+        failedAgentSend.agentRef === snapshot.agentRef &&
+        failedAgentSend.chatId === snapshot.chatId
+          ? failedAgentSend.workspaceTabId
+          : null,
     } satisfies FailedAgentSend
-  }, [retainedSends, retainedRevision, selectedAgent, activeChatId])
+  }, [retainedSends, retainedRevision, selectedAgent, activeChatId, failedAgentSend])
+  // The alert for a retained failure. Reason `post_failed` records either the
+  // error the send threw (while opening the activity stream, in the call to the
+  // main process, or in a later step of the send), or the fixed
+  // `SEND_HELD_AGENT_MESSAGE` of a send its agent's hold stopped before it was
+  // handed to main. That text is technical detail and stays under "Technical
+  // details": the alert is the sentence for the failure's kind. Other reasons
+  // keep the text they recorded.
+  const retainedFailureAlert = useMemo(() => {
+    if (!visibleRetainedFailure) return null
+    if (visibleRetainedFailure.reason !== 'post_failed') return visibleRetainedFailure.message
+    const { summary, hint } = describeSendFailure(
+      visibleRetainedFailure.message,
+      visibleRetainedFailure.kind
+    )
+    return `${summary} ${hint}`
+  }, [visibleRetainedFailure])
   const visibleFailure =
     visibleRetainedFailure ??
     (failedAgentSend &&
@@ -3594,6 +5034,13 @@ export function useAgentChatController({
     // The Host already answered this text; only its documents are recoverable.
     if (!visibleFailure || visibleFailure.answeredWithoutFiles) return
     const previous = visibleFailure
+    if (
+      (previous.agentRef !== undefined &&
+        previous.agentRef !== activeChatVisibilityRef.current.selectedAgent) ||
+      (previous.chatId !== undefined &&
+        previous.chatId !== activeChatVisibilityRef.current.activeChatId)
+    )
+      return
     const retainedBefore = lastRetainedSendIdRef.current
     // The retained files are already read and hashed: a retry never reads them again.
     await sendAgentMessage(
@@ -3601,13 +5048,15 @@ export function useAgentChatController({
       previous.attachments,
       previous.files,
       previous.references,
-      true
+      true,
+      previous.workspaceTabId
     )
     // A retry refused before dispatch (image guard, running task, a send already
     // in flight) retained nothing, so the old snapshot is still the only copy of
     // the payload: keep it and the failure it shows. Once a newer send has
     // retained its own snapshot, the old one is redundant whatever that send's
-    // outcome — on failure the payload lives on in the newer snapshot.
+    // outcome — on failure the payload lives on in the newer snapshot, and on a
+    // rejection it is back in the composer or in that snapshot.
     if (lastRetainedSendIdRef.current === retainedBefore) return
     if (previous.agentRef && previous.userMessageId) {
       releaseRetainedSend(previous.agentRef, previous.chatId ?? null, previous.userMessageId)
@@ -3615,83 +5064,158 @@ export function useAgentChatController({
     setFailedAgentSend(null)
   }, [visibleFailure, sendAgentMessage, releaseRetainedSend])
 
-  const handleDiscardFailedAgentSend = useCallback(() => {
-    if (visibleFailure?.agentRef && visibleFailure.userMessageId) {
-      releaseRetainedSend(
-        visibleFailure.agentRef,
-        visibleFailure.chatId ?? null,
-        visibleFailure.userMessageId
-      )
-      // The visible failure is the newest one of this chat; the older failures
-      // behind it would otherwise resurface one by one after each discard. An
-      // older snapshot holding documents the Host never received stays: those
-      // files exist nowhere else, so it resurfaces with Recover files.
-      releaseRetainedFailuresForChat(
-        visibleFailure.agentRef,
-        visibleFailure.chatId ?? null,
-        visibleFailure.timestamp,
-        { keepUndeliveredFiles: true }
-      )
-    }
-    setFailedAgentSend(null)
-    setAgentError(null)
-  }, [visibleFailure, releaseRetainedSend, releaseRetainedFailuresForChat])
-
-  const handleRecoverFailedAgentSend = useCallback(() => {
-    if (
-      !visibleFailure ||
-      visibleFailure.agentRef !== activeChatVisibilityRef.current.selectedAgent ||
-      visibleFailure.chatId !== activeChatVisibilityRef.current.activeChatId
-    )
-      return
-    if (visibleFailure.answeredWithoutFiles) {
-      // The text and the other attachments were answered: bring back only the
-      // documents the Host never received, and send nothing. Restoring replaces
-      // the composer's documents, so only documents already there block it; a
-      // new draft or other attachments stay as they are.
-      if (composerFileAttachments.length) {
-        pushToast(
-          'Remove the documents in the composer before recovering the earlier files.',
-          'error'
+  const handleDiscardFailedAgentSend = useCallback(
+    (keepAttachmentHandoff = false) => {
+      if (visibleFailure?.workspaceTabId && !keepAttachmentHandoff) {
+        const ownerKey = JSON.stringify(['workspace-composer', visibleFailure.workspaceTabId])
+        if (
+          visibleFailure.chatId &&
+          visibleFailure.agentRef &&
+          !hasPendingComposerAttachments(ownerKey)
         )
+          discardComposerDraftHandoff(
+            visibleFailure.chatId,
+            visibleFailure.agentRef,
+            visibleFailure.workspaceTabId
+          )
+        else endComposerDraftHandoff(visibleFailure.workspaceTabId)
+      }
+      if (visibleFailure?.agentRef && visibleFailure.userMessageId) {
+        releaseRetainedSend(
+          visibleFailure.agentRef,
+          visibleFailure.chatId ?? null,
+          visibleFailure.userMessageId
+        )
+        // The visible failure is the newest one of this chat; the older failures
+        // behind it would otherwise resurface one by one after each discard. An
+        // older snapshot holding documents the Host never received stays: those
+        // files exist nowhere else, so it resurfaces with Recover files.
+        releaseRetainedFailuresForChat(
+          visibleFailure.agentRef,
+          visibleFailure.chatId ?? null,
+          visibleFailure.timestamp,
+          { keepUndeliveredFiles: true }
+        )
+      }
+      setFailedAgentSend(null)
+      setAgentError(null)
+    },
+    [
+      visibleFailure,
+      hasPendingComposerAttachments,
+      releaseRetainedSend,
+      releaseRetainedFailuresForChat,
+    ]
+  )
+
+  const handleRecoverFailedAgentSend = useCallback(
+    (workspaceTabId?: string | null) => {
+      if (
+        !visibleFailure ||
+        visibleFailure.agentRef !== activeChatVisibilityRef.current.selectedAgent ||
+        visibleFailure.chatId !== activeChatVisibilityRef.current.activeChatId
+      )
+        return
+      if (visibleFailure.answeredWithoutFiles) {
+        // The text and the other attachments were answered: bring back only the
+        // documents the Host never received, and send nothing. Restoring replaces
+        // the composer's documents, so only documents already there block it; a
+        // new draft or other attachments stay as they are.
+        if (composerFileAttachments.length) {
+          pushToast(
+            'Remove the documents in the composer before recovering the earlier files.',
+            'error'
+          )
+          return
+        }
+        const undelivered = new Set(visibleFailure.undeliveredFileIds ?? [])
+        handleRestoreComposerFiles(visibleFailure.files.filter(file => undelivered.has(file.id)))
+        handleDiscardFailedAgentSend()
         return
       }
-      const undelivered = new Set(visibleFailure.undeliveredFileIds ?? [])
-      handleRestoreComposerFiles(visibleFailure.files.filter(file => undelivered.has(file.id)))
-      handleDiscardFailedAgentSend()
-      return
-    }
-    if (
-      getComposerDraft(activeChatId, selectedAgent ?? undefined) ||
-      composerImageAttachments.length ||
-      composerFileAttachments.length ||
-      composerReferenceAttachments.length
-    ) {
-      pushToast('Keep or clear the current draft before recovering the earlier input.', 'error')
-      return
-    }
-    setComposerDraft(activeChatId, visibleFailure.content, selectedAgent ?? undefined)
-    handleAddComposerImageAttachments(
-      visibleFailure.attachments.map(attachment => ({
+      if (
+        getComposerDraft(activeChatId, selectedAgent ?? undefined, workspaceTabId) ||
+        composerImageAttachments.length ||
+        composerFileAttachments.length ||
+        composerReferenceAttachments.length
+      ) {
+        pushToast('Keep or clear the current draft before recovering the earlier input.', 'error')
+        return
+      }
+      if (visibleFailure.workspaceTabId) beginComposerDraftHandoff(visibleFailure.workspaceTabId)
+      restoreComposerPayload(
+        activeChatId,
+        selectedAgent ?? undefined,
+        workspaceTabId,
+        visibleFailure
+      )
+      handleDiscardFailedAgentSend(true)
+    },
+    [
+      visibleFailure,
+      activeChatId,
+      composerImageAttachments,
+      composerFileAttachments,
+      composerReferenceAttachments,
+      pushToast,
+      handleRestoreComposerFiles,
+      restoreComposerPayload,
+      handleDiscardFailedAgentSend,
+    ]
+  )
+
+  /**
+   * STORY-38 — a cancel is terminal for DELIVERY (the snapshot below is still
+   * released), but the attachments of the canceled message return to the
+   * composer so the user can reuse them. In-memory only: the composer state,
+   * not GFS or any persisted store, owns the kept attachments.
+   *
+   * The restore and its Discard-all action are bound to BOTH the originating
+   * agent and the originating chat (the retained snapshot's chatId). When the
+   * cancel settles while a different agent or chat is viewed, the restoration
+   * is PARKED under that identity instead of dropped, and applies when the
+   * originating chat is active again (R2-M1 — preservation, not loss; see
+   * work-tracker/specs/folder-zip-and-cancel-restore-budget.md).
+   */
+  const restoreComposerAttachmentsAfterCancel = useCallback(
+    (taskId: string, agentRef: string) => {
+      const snapshots = getRetainedSendsForTask(taskId)
+      const images = snapshots.flatMap(snapshot => snapshot.attachments)
+      const references = snapshots.flatMap(snapshot => snapshot.references)
+      if (!images.length && !references.length) return
+      const originChatId = snapshots[0]?.chatId ?? null
+      const stillViewingOrigin =
+        activeChatVisibilityRef.current.selectedAgent === agentRef &&
+        activeChatVisibilityRef.current.activeChatId === originChatId
+      const preparedImages = images.map(attachment => ({
         ...attachment,
         previewDataUrl: `data:${attachment.mimeType};base64,${attachment.dataBase64}`,
       }))
-    )
-    handleRestoreComposerFiles(visibleFailure.files)
-    handleAddComposerReferenceAttachments(visibleFailure.references)
-    handleDiscardFailedAgentSend()
-  }, [
-    visibleFailure,
-    activeChatId,
-    composerImageAttachments,
-    composerFileAttachments,
-    composerReferenceAttachments,
-    pushToast,
-    handleRestoreComposerFiles,
-    handleAddComposerImageAttachments,
-    handleAddComposerReferenceAttachments,
-    handleDiscardFailedAgentSend,
-  ])
+      if (!stillViewingOrigin) {
+        // Preserve: the task snapshot is released by the caller, but the kept
+        // payload survives here until its chat is viewed again.
+        //
+        // R3-M4: the batch is APPENDED to the chat's queue. Two
+        // cancellations settling for the same originating chat while another
+        // chat is viewed must both survive — the later one does not replace
+        // the earlier one's attachments.
+        const key = `${agentRef}::${originChatId}`
+        const parked = parkedRestorationsRef.current.get(key)
+        if (parked) {
+          parked.batches.push({ images: preparedImages, references })
+        } else {
+          parkedRestorationsRef.current.set(key, {
+            agentRef,
+            chatId: originChatId,
+            batches: [{ images: preparedImages, references }],
+          })
+        }
+        return
+      }
+      applyKeptAttachments(agentRef, originChatId, preparedImages, references)
+    },
+    [getRetainedSendsForTask, applyKeptAttachments]
+  )
 
   const cancelTask = useCallback(
     async (taskId: string) => {
@@ -3741,9 +5265,12 @@ export function useAgentChatController({
         await window.clerum.rpc.cancelTask(hostRef, taskId)
         markCancelled('Cancelled by user.')
         // #654 M6 — a cancel is terminal by intent: the user does not want this
-        // payload resent, so nothing will read the retained snapshot again. A
-        // snapshot holding documents the Host never received stays for Recover
-        // files (see releaseRetainedSendsForTask).
+        // payload resent, so nothing will read the retained snapshot again. The
+        // attachments themselves return to the composer (STORY-38) before the
+        // snapshot that carried them is released. A snapshot holding documents
+        // the Host never received stays for Recover files (see
+        // releaseRetainedSendsForTask).
+        restoreComposerAttachmentsAfterCancel(taskId, hostRef)
         releaseRetainedSendsForTask(taskId)
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
@@ -3751,6 +5278,7 @@ export function useAgentChatController({
           markCancelled('Task already finished or is no longer active.')
           // The task is gone upstream, so it can no longer produce a terminal
           // event — same reasoning as the successful cancel above.
+          restoreComposerAttachmentsAfterCancel(taskId, hostRef)
           releaseRetainedSendsForTask(taskId)
           pushToast('That task is no longer active.', 'info')
           return
@@ -3759,7 +5287,7 @@ export function useAgentChatController({
         pushToast(`Failed to cancel task: ${message}`, 'error')
       }
     },
-    [pushToast, selectedAgent, releaseRetainedSendsForTask]
+    [pushToast, selectedAgent, releaseRetainedSendsForTask, restoreComposerAttachmentsAfterCancel]
   )
 
   const setPendingChatSelection = useCallback(
@@ -3769,61 +5297,106 @@ export function useAgentChatController({
       options: {
         selectLatest?: boolean
         suppressAutoSelect?: boolean
+        deferSwitch?: boolean
         title?: string
-        isRemote?: boolean
       } = {}
     ) => {
       if (isHostAccessBlocked(agentName) || (chatId && isChatDeleted(agentName, chatId))) return
-      if (options.selectLatest) {
+      const selectionMode = options.selectLatest
+        ? 'latest'
+        : options.suppressAutoSelect || !chatId
+          ? 'none'
+          : 'specific'
+      const selectsSpecificChat = selectionMode === 'specific'
+      const preservesCurrentChatRoute = Boolean(
+        !chatId &&
+        selectionMode === 'none' &&
+        selectedAgent === agentName &&
+        navItem === DESKTOP_ROUTES.chat
+      )
+      if (
+        selectsSpecificChat &&
+        !options.deferSwitch &&
+        selectedAgent === agentName &&
+        navItem === DESKTOP_ROUTES.chat
+      ) {
+        clearPendingSelection(agentName)
+        if (options.title) {
+          upsertProvisionalEntry(agentName, chatId!, options.title)
+        }
+        void switchToChat(agentName, chatId!, {
+          onCurrentError: error => {
+            pushToast(
+              `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
+              'error'
+            )
+          },
+        }).catch(() => undefined)
+        return
+      }
+      // A same-agent no-chat notification can record a pending none selection
+      // while the chat route continues an implicit/latest or visible history
+      // load. The explicit clear path owns blanking the view; do not steal its
+      // history completion here. Route/agent changes and specific/latest
+      // selections still advance selection ownership before their effects run.
+      if (!preservesCurrentChatRoute) beginSelectionIntent(selectsSpecificChat)
+      if (selectionMode === 'latest') {
         writePendingSelection(agentName, { mode: 'latest', chatId: null })
         return
       }
-      if (options.suppressAutoSelect || !chatId) {
+      if (selectionMode === 'none') {
         writePendingSelection(agentName, { mode: 'none', chatId: null })
         return
       }
       const specificSelection: Extract<PendingChatSelection, { mode: 'specific' }> = {
         mode: 'specific',
-        chatId,
+        chatId: chatId!,
       }
       if (options.title) specificSelection.title = options.title
-      if (options.isRemote !== undefined) specificSelection.isRemote = options.isRemote
       writePendingSelection(agentName, specificSelection)
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: chatId,
         currentTeamId,
         selectedAgent: agentName,
-      }
+      })
       setActiveChatId(chatId)
+      activeChatLocalPageRequestRef.current = null
       setChatMessages([])
       setChatMessagesLoading(true)
       setHasOlderMessages(false)
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
       if (options.title) {
-        upsertProvisionalEntry(chatId, options.title, options.isRemote === true)
+        upsertProvisionalEntry(agentName, chatId!, options.title)
       }
     },
     [
       cancelOlderMessagesLoad,
+      beginSelectionIntent,
+      clearPendingSelection,
       currentTeamId,
       writePendingSelection,
+      pushToast,
       upsertProvisionalEntry,
+      selectedAgent,
+      navItem,
+      switchToChat,
       isHostAccessBlocked,
       isChatDeleted,
     ]
   )
 
   const clearActiveChat = useCallback(() => {
-    activeChatVisibilityRef.current = {
+    beginSelectionIntent()
+    setActiveChatVisibility({
       ...activeChatVisibilityRef.current,
       activeChatId: null,
-    }
+    })
     autoSelectedChatIdRef.current = null
     setActiveChatId(null)
+    activeChatLocalPageRequestRef.current = null
     setChatMessages([])
-    setChatMessagesLoading(false)
     setHasOlderMessages(false)
     cancelOlderMessagesLoad()
     loadedLocalMessageCountRef.current = 0
@@ -3831,7 +5404,7 @@ export function useAgentChatController({
     // error/resend banner so it doesn't bleed into the next active chat.
     setAgentError(null)
     setFailedAgentSend(null)
-  }, [cancelOlderMessagesLoad])
+  }, [beginSelectionIntent, cancelOlderMessagesLoad])
 
   const groupedMessages = useMemo(() => {
     const groups: Array<{ role: 'user' | 'assistant' | 'system'; items: AgentChatMessage[] }> = []
@@ -3858,12 +5431,17 @@ export function useAgentChatController({
 
   return {
     activeChatId,
+    chatPresentationRevision,
+    isChatPresentationCurrent,
     chatList,
     chatListLoading,
-    chatListMoreLoading,
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
+    sessionUnion,
+    sessionsTableFeed,
+    heldAgentRefs,
+    mountSessionsTableFeed,
     chatMessages,
     chatMessagesLoading,
     hasOlderMessages,
@@ -3874,15 +5452,16 @@ export function useAgentChatController({
     // THIS store so all four decision surfaces converge the same FSM projection.
     sessionFsmStore: fsm,
     progressByAgentMessage,
+    composerAttachmentOwnerKey,
     composerImageAttachments,
     composerFileAttachments,
     composerFileRefusals,
     composerReferenceAttachments,
     agentSending,
     // A fresh send-time error (a blocked image send, a new POST failure) wins;
-    // the retained failure's message covers the banner only when nothing newer
-    // has been reported.
-    agentError: agentError ?? visibleRetainedFailure?.message ?? null,
+    // the retained failure's alert covers the banner only when nothing newer has
+    // been reported.
+    agentError: agentError ?? retainedFailureAlert,
     failedAgentSend: visibleFailure,
     chatEndRef,
     scrollChatToBottom,
@@ -3890,8 +5469,11 @@ export function useAgentChatController({
     progressByMessageId,
     groupedMessages,
     switchToChat,
+    isChatProjectionCurrent,
     reconcileChat,
     stopAllActivityStreams,
+    teardownTeamActivity,
+    invalidateComposerViewIntent,
     resetChat,
     setPendingChatSelection,
     clearActiveChat,
@@ -3904,13 +5486,14 @@ export function useAgentChatController({
     handleDeleteChatForAgent,
     handleSelectChat,
     handleLoadOlderMessages,
-    loadMoreChatSessions,
     handleSendAgentMessage,
     handleRetryFailedAgentSend,
+    handleRetryActiveChatWake,
     handleRecoverFailedAgentSend,
     handleDiscardFailedAgentSend,
     clearComposerSendError,
     handleAddComposerImageAttachments,
+    captureComposerImageReadOwner,
     handleUpdateComposerImageAttachment,
     handleRemoveComposerImageAttachment,
     handleAddComposerFiles,
@@ -3918,6 +5501,9 @@ export function useAgentChatController({
     handleRestoreComposerFiles,
     handleAddComposerReferenceAttachments,
     handleRemoveComposerReferenceAttachment,
+    addSuggestedFileReference,
+    addSuggestedLocationReference,
+    handleClearComposerAttachments: resetComposerAttachments,
     cancelTask,
   }
 }

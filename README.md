@@ -11,9 +11,9 @@
 <h3 align="center">Build your company's intelligence layer, without losing control.</h3>
 
 <p align="center">
-  Where your team and AI agents work together — a complete, fully open-source platform,
-  from a native desktop app to a secure, self-hosted backend.
-  Bring your own model keys; every risky action waits for a human "yes."
+  Give your team AI agents that can work with tools and files on your infrastructure.
+  Choose your models, share agents with your team, and configure approvals, access and budgets
+  from the Control UI. Work with your agents in Evenfire Desktop.
 </p>
 
 <p align="center">
@@ -24,14 +24,124 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#what-is-evenfire">What is Evenfire</a> · <a href="#the-platform">The platform</a> · <a href="#why-evenfire">Why</a> · <a href="#security-model">Security</a> · <a href="#supported-llm-providers">Providers</a> · <a href="#deploying-to-a-remote-cluster">Deploy</a> · <a href="docs/README.md">Docs</a> · <a href="#status">Status</a> · <a href="#community-and-license">License</a>
+  <a href="https://trendshift.io/repositories/168438?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-168438" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/168438/daily?language=TypeScript" alt="evenfire-ai/evenfire | Trendshift" width="250" height="55"/></a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/control-ui-usage.webp" alt="Control UI: usage dashboard with charts of token consumption per model over time" width="82%" />
+  <a href="#see-evenfire-in-action">See it in action</a> · <a href="#quick-start">Quick start</a> · <a href="#what-is-evenfire">What is Evenfire</a> · <a href="#the-platform">The platform</a> · <a href="#why-evenfire">Why</a> · <a href="#security-model">Security</a> · <a href="#supported-llm-providers">Providers</a> · <a href="#deploying-to-a-remote-cluster">Deploy</a> · <a href="docs/README.md">Docs</a> · <a href="#status">Status</a> · <a href="#community-and-license">License</a>
 </p>
 
-<p align="center"><sub>The Control UI's usage dashboard: token consumption per model, over time. <a href="docs/surfaces/README.md">Tour all three UIs →</a></sub></p>
+## See Evenfire in action
+
+From a conversation to a tool action, Evenfire connects the work your team wants
+agents to do with the controls needed to run them. Use Desktop for day-to-day
+work and the Control UI to manage agents, connectors, access and usage.
+
+### Work with agents in Evenfire Desktop
+
+Start a conversation with an agent, give it a task, and follow its progress as
+it calls the tools you have enabled. Review its response and open the files it
+produces from the same conversation.
+
+<p align="center">
+  <img src="docs/assets/readme/01-desktop-conversation.png" alt="Marketing agent in Evenfire Desktop with a downloadable draft campaign brief" width="100%">
+</p>
+
+### Work with agents in Slack and Microsoft Teams
+
+Bring agents into the conversations where your team already works. Connect
+Slack or Microsoft Teams to an agent, send it a task, and follow its replies
+and tool progress in chat.
+
+<p align="center">
+  <img src="docs/assets/readme/08-team-channels.png" alt="Slack thread with Evenfire Tasks listing pending Marketing and Product tasks and confirming creation of a new Marketing task" width="100%">
+</p>
+
+[Connect Slack](docs/how-to/connect-slack.md) ·
+[Connect Microsoft Teams](docs/how-to/connect-teams.md).
+
+### Approve tool actions before execution
+
+Configure which tool actions require approval, then review a request before
+allowing it to proceed. In Desktop, review and approve or deny each request
+directly in the conversation.
+
+<p align="center">
+  <img src="docs/assets/readme/02-human-approvals.png" alt="Marketing agent awaiting approval for an Airtable tool action, with Approve, Always approve and Deny controls" width="100%">
+</p>
+
+[Configure approval policies](docs/how-to/configure-approvals.md).
+
+### Choose how your agent takes action
+
+Choose Manual, Auto-approve or Allow all for a Desktop conversation, within
+the limits set by your administrator. Manual keeps approval prompts;
+Auto-approve reduces prompts for eligible shell commands and HTTP requests;
+Allow all skips most approval prompts. Guardrail blocks and required guardrail
+reviews still apply, and scheduled-task management retains its approval rules.
+
+<p align="center">
+  <img src="docs/assets/readme/09-approval-modes.png" alt="Desktop mode picker showing Manual, Auto-approve and Allow all, alongside an Airtable approval request" width="100%">
+</p>
+
+[Understand approval modes](docs/how-to/configure-approvals.md#approval-modes).
+
+### Configure each agent's instructions and tools
+
+Choose an agent's model and instructions in the Control UI, assign its
+connectors, and manage which teams can use it. Give each agent the capabilities
+and access it needs for its role.
+
+<p align="center">
+  <img src="docs/assets/readme/03-agent-configuration.png" alt="Control UI agent overview showing its model, assigned connectors, members and teams" width="100%">
+</p>
+
+### Connect agents to the tools you use
+
+Browse the Marketplace to discover and install MCP connectors. Give agents
+access to the tools they need, and manage installed connectors in the Control
+UI.
+
+<p align="center">
+  <img src="docs/assets/readme/04-marketplace.png" alt="Evenfire Marketplace listing connectors including Figma, Firecrawl, GitHub and Google Sheets" width="100%">
+</p>
+
+### Build plugins with interfaces, workflows and services
+
+Build plugins that combine their own interface, multi-step workflows,
+background services, databases, webhooks and MCP tools. Open a plugin's
+interface in Desktop, and let agents interact with the tools it exposes.
+Install and manage plugins through the Control UI.
+
+<p align="center">
+  <img src="docs/assets/readme/07-plugins.png" alt="EvenPages plugin open in Evenfire Desktop alongside a Blog Post Creator agent listing blog posts found in the workspace" width="100%">
+</p>
+
+[Build a plugin](docs/agents/CLERUM_WORKFLOW_RECIPE_GUIDE.md) ·
+[Install from the Marketplace](docs/get-started/registry-quickstart.md#4-install-a-plugin).
+
+### Share files with your team and agents
+
+Share files and folders with people, teams and agents in EvenDrive. Give your
+agents access to the documents they need so they can work with you on shared
+material. File access is checked and audited by the platform.
+
+<p align="center">
+  <img src="docs/assets/readme/05-evendrive.png" alt="EvenDrive folder sharing with people, a team and an agent, with an Editor access selector" width="100%">
+</p>
+
+### Monitor usage, costs and budgets
+
+See token usage across agents, teams, providers and models. Configure model
+prices to track costs, and set scoped budgets to warn or block new work when
+budget enforcement is enabled.
+
+<p align="center">
+  <img src="docs/assets/readme/06-cost-and-usage.png" alt="Control UI token usage dashboard with request totals and usage broken down by team" width="100%">
+</p>
+
+[Track usage and configure budgets](docs/how-to/token-budgets-and-usage.md) ·
+[Tour the platform's interfaces](docs/surfaces/README.md).
 
 ---
 
@@ -48,9 +158,13 @@ records the governed `initial_setup` GFS operator link atomically:
 git clone https://github.com/evenfire-ai/evenfire.git && cd evenfire
 cp .env.example .env
 # edit .env: set ADMIN_PASSWORD (required, no default ships) and ONE LLM key
-MINIKUBE_IMAGE_TAG=latest make minikube-setup   # see the note below on this override
-make minikube-status                            # wait for every deployment READY
+make minikube-setup    # pulls the pinned release images; first run ~15 min
+make minikube-status   # wait for every deployment READY
 ```
+
+If setup reports that a pinned image tag does not exist (between a release bump
+and its promotion), re-run with `MINIKUBE_IMAGE_TAG=latest`; see the
+[Quickstart](docs/get-started/quickstart.md).
 
 The seeded `admin@evenfire.local` Desktop account is therefore the initial GFS
 operator. Re-running setup is idempotent: it may log in to verify the existing
@@ -64,8 +178,8 @@ make install-all && npm --prefix control-ui install
 npm run ui              # Control UI + Profile UI + Desktop App
 ```
 
-The full walkthrough (prerequisites, login, and the pure-API path) is in
-[Get started on minikube](docs/get-started/minikube.md).
+The full walkthrough (prerequisites, login, and the pure-API path) is in the
+[Quickstart](docs/get-started/quickstart.md).
 
 Evenfire is meant to be run on a remote cluster — see [Deploying to a remote cluster](#deploying-to-a-remote-cluster).
 
@@ -78,13 +192,12 @@ Evenfire is a complete platform for running LLM agents that take
 
 Agents in Evenfire can:
 
-- **Converse** across the native desktop app, Telegram, Microsoft Teams and Slack
+- **Converse** across the native desktop app, Telegram, Microsoft Teams, Slack and email
 - **Call tools** over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP)
 - **Share** teams, files, and cost budgets
 - **Compose** multi-step workflows
-- **Configure guardrails** through approval thresholds, budget caps, network
-  deny-rules, and tool-level scopes so risky actions automatically pause
-  for human review
+- **Apply guardrails** with opt-in allow, ask and deny rules and model hooks;
+  configure approvals, budgets and tool access alongside them
 - **Install plugins** that ship their own UX and expose themselves as MCP server tools, so agents can interact
   with them through chat
 
@@ -103,7 +216,7 @@ to its deep dive.
 
 | Capability             | What you get                                                                                                                               | Deep dive                                               |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
-| **Agents**             | Real actions across Telegram / Email / Slack / desktop (`shell_exec`, HTTP, a real browser, files), plus memory and approval gates         | [mcp-host](mcp-host/README.md)                          |
+| **Agents**             | Real actions across Telegram / Email / Slack / Teams / desktop (`shell_exec`, HTTP, a real browser, files), plus memory and approval gates | [mcp-host](mcp-host/README.md)                          |
 | **Console & client**   | An admin **Control UI** console and an Electron **Desktop App**, plus a small Profile UI for invites                                       | [surfaces](docs/surfaces/README.md)                     |
 | **Connectors (MCP)**   | Governed MCP servers with per-`Context` allowlists; stdio tools via the bridge; remote SaaS behind a pinned egress proxy                   | [mcp-servers](mcp-servers/README.md)                    |
 | **Workflows**          | Declarative multi-workload `WorkflowRecipe`s with a lifecycle: risk-based approval, shadow testing, rollback                               | [workflowrecipe](docs/crds/workflowrecipe.md)           |
@@ -111,7 +224,7 @@ to its deep dive.
 | **Teams & access**     | Profiles, teams, roles (admin / inviter / member), invitations, and session → scoped-RPC token brokerage                                   | [external-rest-api](external-rest-api/README.md)        |
 | **Files**              | Read-only team workspaces agents can draw on, plus a brokered, audited shared drive where every read and write is checked and logged       | [gfs-controller](gfs-controller/README.md)              |
 | **Cost & governance**  | Token budgets per scope (block/warn), usage and LLM-price accounting, and a connector-image allowlist                                      | [token budgets](docs/how-to/token-budgets-and-usage.md) |
-| **Config as code**     | The whole fleet as eight `clerum.io` ([why that name?](docs/concepts/code-names.md)) CRDs: version-controlled, reviewable, GitOps-friendly | [crds](docs/crds/README.md)                             |
+| **Config as code**     | The whole fleet as nine `clerum.io` ([why that name?](docs/concepts/code-names.md)) CRDs: version-controlled, reviewable, GitOps-friendly  | [crds](docs/crds/README.md)                             |
 
 ---
 
@@ -119,8 +232,7 @@ to its deep dive.
 
 - **vs a hosted assistant**: you own the data and the infrastructure. Evenfire
   adds no vendor to the request path: with your own model keys, prompts and files
-  go straight to the model provider you choose. Point an agent at a self-hosted
-  or local model and nothing leaves your environment at all.
+  go straight to the model provider you choose.
 - **vs an in-process agent framework**: real isolation and governance:
   per-agent pods, default-deny networking, multi-tenant teams and roles, and
   approvals enforced by the platform rather than by the calling application.
@@ -128,7 +240,7 @@ to its deep dive.
   connector registry, shared files, and cost accounting, all declared as
   configuration instead of assembled by hand.
 - **vs betting on one provider**: the same agents, tools, and configuration run
-  across a growing roster of providers, from frontier labs to local LLMs. Pick
+  across a growing roster of providers. Pick
   whichever model gives the best cost/quality tradeoff for each job, and switch
   providers without rebuilding, so your setup and data are never locked to a
   single vendor.
@@ -138,17 +250,33 @@ to its deep dive.
 ## Security model
 
 We never fully trust the model. It can be steered, misled, or simply wrong, so
-four layers constrain what it can do:
+five layers constrain what it can do:
 
-- **Risky actions wait for a human.** Commands, outbound HTTP, and browser
-  control are approval-gated: the task suspends until someone approves from the
-  channel, and callbacks are signature-verified.
+- **Approval-gated actions wait for a human.** Tool calls follow the agent's
+  approval policy and the session's effective approval mode, bounded by
+  administrator limits. Calls that require review in that mode suspend until
+  an authorized person approves or denies them. Telegram, Slack and Teams
+  sessions run in Allow all unless an administrator limit is lower.
+- **Configurable guardrails.** Opt-in tool rules can allow, require review or
+  deny a call; installed hooks can moderate model calls or redact outputs at
+  supported lifecycle points. A guardrail deny blocks the call. A guardrail ask
+  requires review in every mode, Allow all included, except in a Telegram,
+  Slack or Teams session in Allow all, which has no approval step: there the
+  call is refused. Guardrails complement
+  workload isolation; they are not a sandbox.
+  See [Configure guardrails](docs/how-to/configure-guardrails.md).
 - **Least privilege.** Each agent reaches only the connectors its `Context`
   grants, through short-lived, scope-narrowed tokens that can't widen
-  themselves; container images must match a pinned digest and an allowlist.
-- **Deny-all networking.** Runtime namespaces start with no connectivity;
-  access is opened per (agent, connector), and outbound traffic is pinned to
-  the specific hosts a connector declares, never the open internet.
+  themselves. Connector images can be restricted to an allowlist, but the check
+  is off by default (`CONTROL_API_ENFORCE_IMAGE_ALLOWLIST=true` turns it on),
+  and custom workflow coordinator images must be digest-pinned (the minikube
+  overlay relaxes this for local test fixtures).
+- **Deny-all networking.** Runtime namespaces start with no connectivity, and
+  access is opened per (agent, connector). A connector's egress is limited to
+  the hosts and ports it declares, unless an operator approves explicit
+  `public-web` egress. Agent pods may reach the public internet on ports
+  80/443 (for the LLM API and the approval-gated `http_request` tool);
+  private, metadata and cluster-internal ranges stay blocked.
 - **Authenticated internals.** Every service-to-service call carries a
   short-lived, audience-scoped token; shared-file access is re-checked and
   audited on each request, and inbound webhooks are signature-verified.
@@ -159,37 +287,40 @@ Report vulnerabilities privately: **[SECURITY.md](SECURITY.md)**.
 
 ## Supported LLM providers
 
-A broad, growing set of providers behind one interface, from frontier labs to
-local models. Keys live in a Kubernetes Secret you create (dev mode: a single
+A broad, growing set of hosted model providers behind one interface. Keys live in a Kubernetes Secret you create (dev mode: a single
 environment variable; setup infers the matching provider).
 
-| Provider         | `provider` value | Integration       |
-| ---------------- | ---------------- | ----------------- |
-| OpenAI           | `openai`         | Native SDK        |
-| Anthropic        | `claude`         | Native SDK        |
-| Z.AI             | `zai`            | OpenAI-compatible |
-| Bailian          | `bailian`        | OpenAI-compatible |
-| Google Vertex AI | `vertex`         | Native SDK        |
-| Amazon Bedrock   | `bedrock`        | Native SDK        |
-| OpenRouter       | `openrouter`     | OpenAI-compatible |
-| Google Gemini    | `gemini`         | OpenAI-compatible |
-| DeepSeek         | `deepseek`       | OpenAI-compatible |
-| Groq             | `groq`           | OpenAI-compatible |
-| Together AI      | `together`       | OpenAI-compatible |
-| Fireworks AI     | `fireworks`      | OpenAI-compatible |
-| Mistral AI       | `mistral`        | OpenAI-compatible |
-| xAI (Grok)       | `xai`            | OpenAI-compatible |
-| Cerebras         | `cerebras`       | OpenAI-compatible |
-| DeepInfra        | `deepinfra`      | OpenAI-compatible |
-| Perplexity       | `perplexity`     | OpenAI-compatible |
-| Moonshot (Kimi)  | `moonshot`       | OpenAI-compatible |
-| Nebius           | `nebius`         | OpenAI-compatible |
-| Novita AI        | `novita`         | OpenAI-compatible |
-| MiniMax          | `minimax`        | OpenAI-compatible |
-| Azure OpenAI     | `azure`          | Light driver      |
+| Provider                     | `provider` value     | Integration                           |
+| ---------------------------- | -------------------- | ------------------------------------- |
+| OpenAI                       | `openai`             | Native SDK                            |
+| Anthropic                    | `claude`             | Native SDK                            |
+| Z.AI                         | `zai`                | OpenAI-compatible                     |
+| Bailian                      | `bailian`            | OpenAI-compatible                     |
+| Google Vertex AI             | `vertex`             | Native SDK                            |
+| Amazon Bedrock               | `bedrock`            | Native SDK                            |
+| OpenRouter                   | `openrouter`         | OpenAI-compatible                     |
+| Google Gemini                | `gemini`             | OpenAI-compatible                     |
+| DeepSeek                     | `deepseek`           | OpenAI-compatible                     |
+| Groq                         | `groq`               | OpenAI-compatible                     |
+| Together AI                  | `together`           | OpenAI-compatible                     |
+| Fireworks AI                 | `fireworks`          | OpenAI-compatible                     |
+| Mistral AI                   | `mistral`            | OpenAI-compatible                     |
+| xAI (Grok)                   | `xai`                | OpenAI-compatible                     |
+| Cerebras                     | `cerebras`           | OpenAI-compatible                     |
+| DeepInfra                    | `deepinfra`          | OpenAI-compatible                     |
+| Perplexity                   | `perplexity`         | OpenAI-compatible                     |
+| Moonshot (Kimi)              | `moonshot`           | OpenAI-compatible                     |
+| Nebius                       | `nebius`             | OpenAI-compatible                     |
+| Novita AI                    | `novita`             | OpenAI-compatible                     |
+| MiniMax                      | `minimax`            | OpenAI-compatible                     |
+| Azure OpenAI                 | `azure`              | Light driver                          |
+| ChatGPT (Codex) subscription | `codex-subscription` | Subscription sign-in (off by default) |
+| Grok subscription            | `grok-subscription`  | Subscription sign-in (off by default) |
 
 Most providers are OpenAI-compatible and plug in as config with no custom code;
 only a few (`claude`, `vertex`, `bedrock`, `azure`) need a dedicated integration.
+The two subscription providers use an admin's sign-in instead of an API key and
+are switched off in `deploy/base` (on in the minikube overlay).
 Overview: [docs/llm-providers/README.md](docs/llm-providers/README.md) ·
 Configure: [docs/deploy/llm-providers.md](docs/deploy/llm-providers.md) ·
 Add one: [docs/llm-providers/adding-a-provider.md](docs/llm-providers/adding-a-provider.md) ·
@@ -214,9 +345,7 @@ signing/JWT keys, secrets, and the security non-negotiables.
 ## Development and testing
 
 Each service is an independent npm package. Run `npm test` in a package, or
-`make test-unit-all` after installing deps; `make test-counts` prints the live
-unit-test file and case totals: "is it real, is it tested" without a hardcoded
-number to drift. E2E suites run against minikube with Calico NetworkPolicies and
+`make test-unit-all` after installing deps. E2E suites run against minikube with Calico NetworkPolicies and
 the approval flow: [docs/testing/e2e-guide.md](docs/testing/e2e-guide.md).
 Contributor loop: [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -234,7 +363,7 @@ Contributor loop: [CONTRIBUTING.md](CONTRIBUTING.md).
 | [docs/concepts/when-to-use-evenfire.md](docs/concepts/when-to-use-evenfire.md) | Fit by category             |
 | [docs/faq.md](docs/faq.md)                                                     | FAQ & troubleshooting       |
 | [ARCHITECTURE.md](ARCHITECTURE.md)                                             | Architecture & data flow    |
-| [docs/crds/README.md](docs/crds/README.md)                                     | Config as code (the 8 CRDs) |
+| [docs/crds/README.md](docs/crds/README.md)                                     | Config as code (the 9 CRDs) |
 | [docs/llms.txt](docs/llms.txt)                                                 | Map for coding agents       |
 
 **Components**: every deployable service has its own README (the deep dive):
@@ -242,7 +371,7 @@ Contributor loop: [CONTRIBUTING.md](CONTRIBUTING.md).
 | Component                                                                      | Role                                                  |
 | ------------------------------------------------------------------------------ | ----------------------------------------------------- |
 | [mcp-host](mcp-host/README.md)                                                 | Agent runtime: LLM loop, tools, approval gate         |
-| [channel-reader](channel-reader/README.md)                                     | Telegram / Email / Slack ingress                      |
+| [channel-reader](channel-reader/README.md)                                     | Telegram / Email / Slack / Teams ingress              |
 | [control-api](control-api/README.md)                                           | Control plane: CRDs, secrets, token mint, usage       |
 | [control-ui](control-ui/README.md)                                             | Admin dashboard                                       |
 | [profile-ui](profile-ui/README.md)                                             | End-user profile and invitation confirmation          |
@@ -260,6 +389,8 @@ Contributor loop: [CONTRIBUTING.md](CONTRIBUTING.md).
 | [webhook-gateway](webhook-gateway/README.md)                                   | Per-recipe webhook signature verifier                 |
 | [webhook-proxy](webhook-proxy/README.md)                                       | Stateless public webhook router                       |
 | [workflow-approval-request-reader](workflow-approval-request-reader/README.md) | Inbound Telegram/Slack approval callbacks             |
+| [codex-llm-proxy](codex-llm-proxy/README.md)                                   | ChatGPT/Codex subscription broker (off by default)    |
+| [grok-llm-proxy](grok-llm-proxy/README.md)                                     | Grok subscription broker (off by default)             |
 
 Ops & platform directories:
 
@@ -283,9 +414,13 @@ The code uses the internal name clerum for the same project (`clerum.io` CRDs,
 ## Community and license
 
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: dev loop, what we accept
+- **[CLA.md](CLA.md)**: contributions stay under MPL-2.0; no agreement to sign
+- **[TRADEMARK.md](TRADEMARK.md)**: names and logos
 - **[SECURITY.md](SECURITY.md)**: private vulnerability disclosure
 - **[GOVERNANCE.md](GOVERNANCE.md)**: project governance
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)**: community standards
 
 Evenfire is **open source** under the [Mozilla Public License 2.0](LICENSE)
-(MPL-2.0), an OSI-approved, file-level copyleft license.
+(MPL-2.0), an OSI-approved, file-level copyleft license. Files in this
+repository stay under that license. Keyper Labs does not relicense them under
+proprietary terms.

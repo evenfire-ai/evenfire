@@ -59,7 +59,6 @@ const CONFLICT_RECHECKING_ERROR =
 /** Inline error once that re-read landed: the rejected pick stays unapplied. */
 const CONFLICT_SETTLED_ERROR =
   'This chat’s model was changed elsewhere — your model choice was not applied.'
-/** Broker-backed hosts have no static default; the operator must name a model. */
 const CODEX_SUBSCRIPTION_PROVIDER = 'codex-subscription'
 const GROK_SUBSCRIPTION_PROVIDER = 'grok-subscription'
 
@@ -123,6 +122,12 @@ interface Entry {
   /** True when the last list fetch threw. Distinct from `data === null`, which
    *  is the host's own answer "I have no model endpoint". */
   loadFailed: boolean
+  /**
+   * Armed by a failed list fetch (mount, focus, retry), spent by the first
+   * proof of life of the host after it. The re-read it buys does not re-arm,
+   * so a failure costs at most one extra read however many proofs follow.
+   */
+  aliveRetryArmed: boolean
   confirmedRevision: number | null
   /** Newest selection known to be on the server (accepted write or fresh read). */
   lastConfirmedModel: string | null
@@ -167,6 +172,7 @@ function getEntry(agentRef: string, chatId: string | null): Entry {
       error: null,
       conflicted: false,
       loadFailed: false,
+      aliveRetryArmed: false,
       confirmedRevision: null,
       lastConfirmedModel: null,
       staleRead: false,
@@ -197,10 +203,10 @@ function effectiveModelFor(entry: Entry): { model: string; pending: boolean } {
     // the model it observed before that write.
     if (!entry.staleRead && data.sessionModel) return { model: data.sessionModel, pending: false }
     if (entry.lastConfirmedModel) return { model: entry.lastConfirmedModel, pending: false }
-    if (!isBrokerBackedProvider(data.provider)) {
-      return { model: data.hostDefault ?? '', pending: false }
-    }
-    return { model: '', pending: false }
+    // Broker-backed hosts fall back to the Host default too: the runtime
+    // dispatches `spec.model.name` for a session without a selection, even
+    // when the catalog does not list it, so the view must name that model.
+    return { model: data.hostDefault ?? '', pending: false }
   }
   // No projection (yet): an accepted write is still the newest known selection.
   if (entry.lastConfirmedModel) return { model: entry.lastConfirmedModel, pending: false }
@@ -278,6 +284,17 @@ function buildView(entry: Entry, nowMs: number): HostModelSelectionView {
 function notify(entry: Entry): void {
   entry.view = null
   for (const listener of entry.listeners) listener()
+}
+
+/**
+ * Spends the entry's re-read for its last failed fetch. `true` once per
+ * failure, and only while that failure is still the entry's state.
+ */
+export function takeHostAliveRetry(agentRef: string, chatId: string | null): boolean {
+  const entry = entries.get(keyFor(agentRef, chatId))
+  if (!entry?.aliveRetryArmed || !entry.loadFailed || entry.fetchInFlight) return false
+  entry.aliveRetryArmed = false
+  return true
 }
 
 /**
@@ -437,7 +454,7 @@ export async function loadHostModels(
   transport: HostModelSelectionTransport,
   agentRef: string,
   chatId: string | null,
-  options: { force?: boolean } = {}
+  options: { force?: boolean; hostAliveRetry?: boolean } = {}
 ): Promise<void> {
   await readHostModels(transport, agentRef, chatId, options)
 }
@@ -453,7 +470,7 @@ async function readHostModels(
   transport: HostModelSelectionTransport,
   agentRef: string,
   chatId: string | null,
-  options: { force?: boolean }
+  options: { force?: boolean; hostAliveRetry?: boolean }
 ): Promise<string | null | undefined> {
   if (!agentRef) return undefined
   const entry = getEntry(agentRef, chatId)
@@ -466,6 +483,7 @@ async function readHostModels(
   entry.fetchInFlight = true
   entry.loading = true
   entry.loadFailed = false
+  entry.aliveRetryArmed = false
   // A new attempt replaces the previous load failure. Any other error (a CAS
   // conflict, an allowlist rejection) stays visible: this read is not an answer
   // to it, and a forced reload is exactly how a conflict is re-checked.
@@ -517,6 +535,9 @@ async function readHostModels(
       // `undefined` stays `undefined` so the view reports `error`, never
       // `unavailable` (which is the host's own answer, not ours).
       entry.loadFailed = true
+      // The proof-of-life re-read does not re-arm itself: with a live host
+      // whose /models keeps failing, proofs keep coming and would loop.
+      entry.aliveRetryArmed = !options.hostAliveRetry
       entry.error = LOAD_FAILED_ERROR
     }
     return undefined
@@ -721,6 +742,7 @@ export function resetHostModelSelectionStore(): void {
     entry.error = null
     entry.conflicted = false
     entry.loadFailed = false
+    entry.aliveRetryArmed = false
     entry.confirmedRevision = null
     entry.lastConfirmedModel = null
     entry.staleRead = false

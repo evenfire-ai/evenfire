@@ -12,5 +12,4 @@ export interface GfsResourceMenuProps {
   onRename: () => void
   onReplace?: (file: File) => void
   resourceName: string
-  resourceUri: string
 }

@@ -1,13 +1,17 @@
 import { useCallback } from 'react'
 import type {
+  CatalogHideItem,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatMessage,
+  ChatTombstoneAck,
   ReplaceChatMessagesOptions,
   SessionMessagesQuery,
-  SessionsListQuery,
-  SessionsListResult,
 } from '../../../src/types'
+import { resetHostApprovalModeStore } from '../lib/hostApprovalModeStore'
 import {
   clearPendingModelIntent,
   clearPreChatModelIntent,
@@ -36,25 +40,37 @@ export type {
   SetHostModelResult,
 } from '../../../src/types'
 
-const SESSION_CATALOG_TTL_MS = 5_000
-
-type CachedRequest<T> = {
-  expiresAt: number
-  /** Host the request was issued against; the key's scope segment may contain ':'. */
-  hostRef: string
-  promise: Promise<T>
-}
-
-const sessionCatalogRequests = new Map<string, CachedRequest<SessionsListResult>>()
-let sessionCatalogSource: typeof window.clerum.rpc.listSessions | null = null
+/** A server catalog page with the sequence number taken when it was requested. */
+export type IssuedCatalogSessionsPage = CatalogSessionsPage & { issueSeq: number }
+// Session-owned client state (pending model choices, approval modes) is reset
+// whenever the authenticated scope changes.
 let remoteCacheScope = 'unknown'
 
-function pruneExpiredSessionCatalogRequests(now = Date.now()): void {
-  for (const [key, cached] of sessionCatalogRequests) {
-    if (cached.expiresAt <= now) {
-      sessionCatalogRequests.delete(key)
-    }
-  }
+/**
+ * One monotonic clock for catalog requests and local renames, so the renderer
+ * can tell whether a catalog page was requested before or after a rename
+ * settled (#1091 A21).
+ */
+let catalogSequence = 0
+export function nextCatalogSequence(): number {
+  catalogSequence += 1
+  return catalogSequence
+}
+
+/** The last catalog sequence handed out, without taking a new one. */
+export function currentCatalogSequence(): number {
+  return catalogSequence
+}
+
+/**
+ * One catalog page, never cached. The sequence is taken before the request
+ * leaves so a page orders against renames settled while it flew.
+ */
+export function listCatalogSessionsPage(
+  query: CatalogSessionsQuery = {}
+): Promise<IssuedCatalogSessionsPage> {
+  const issueSeq = nextCatalogSequence()
+  return window.clerum.catalog.listSessions(query).then(page => ({ ...page, issueSeq }))
 }
 
 /**
@@ -62,9 +78,13 @@ function pruneExpiredSessionCatalogRequests(now = Date.now()): void {
  * All methods are stable (useCallback) and safe to use in dependency arrays.
  */
 export function useChatStore() {
-  const listChats = useCallback((agentRef: string) => window.clerum.chat.list(agentRef), [])
   const createChat = useCallback(
-    (agentRef: string, chatId: string) => window.clerum.chat.create(agentRef, chatId),
+    // Options are forwarded only when given: hydration passes none, and its
+    // bridge call stays exactly what it was.
+    (agentRef: string, chatId: string, options?: ChatCreateOptions) =>
+      options === undefined
+        ? window.clerum.chat.create(agentRef, chatId)
+        : window.clerum.chat.create(agentRef, chatId, options),
     []
   )
   const renameChat = useCallback(
@@ -98,6 +118,11 @@ export function useChatStore() {
       window.clerum.chat.upsertMessages(agentRef, chatId, messages),
     []
   )
+  const removeMessages = useCallback(
+    (agentRef: string, chatId: string, messageIds: string[]) =>
+      window.clerum.chat.removeMessages(agentRef, chatId, messageIds),
+    []
+  )
   const backfillCounters = useCallback(
     (agentRef: string, chatId: string, messages: ChatMessage[]) => {
       const backfill = window.clerum.chat.backfillCounters
@@ -127,58 +152,26 @@ export function useChatStore() {
     (agentRef: string, chatId: string) => window.clerum.chat.clearUnreadTerminal(agentRef, chatId),
     []
   )
-  const getLastActive = useCallback(
-    (agentRef: string) => window.clerum.chat.getLastActive(agentRef),
-    []
-  )
   const setLastActive = useCallback(
     (agentRef: string, chatId: string) => window.clerum.chat.setLastActive(agentRef, chatId),
     []
   )
   const getIndex = useCallback((agentRef: string) => window.clerum.chat.getIndex(agentRef), [])
-  const reconcileServerSessions = useCallback(
-    (agentRef: string, sessions: Array<{ chatId: string; lastActivityAt?: string }>) =>
-      window.clerum.chat.reconcileServerSessions(agentRef, sessions),
+  const listUnackedTombstones = useCallback(
+    (scope: ChatAuthorityScope) => window.clerum.chat.listUnackedTombstones(scope),
     []
   )
-  const dismissOnboarding = useCallback(
-    (agentRef: string) => window.clerum.chat.dismissOnboarding(agentRef),
+  const ackTombstones = useCallback(
+    (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
+      window.clerum.chat.ackTombstones(scope, acks),
+    []
+  )
+  const hideCatalogSessions = useCallback(
+    (scope: ChatAuthorityScope, items: CatalogHideItem[]) =>
+      window.clerum.catalog.hideSessions(scope, items),
     []
   )
 
-  const listSessions = useCallback(
-    (hostRef: string, query: SessionsListQuery = {}, options: { force?: boolean } = {}) => {
-      const source = window.clerum.rpc.listSessions
-      if (sessionCatalogSource !== source) {
-        sessionCatalogRequests.clear()
-        sessionCatalogSource = source
-      }
-      const key = [
-        remoteCacheScope,
-        hostRef,
-        query.agent ?? '',
-        query.limit ?? 'all',
-        query.cursor ?? '',
-      ].join(':')
-      pruneExpiredSessionCatalogRequests()
-      const cached = sessionCatalogRequests.get(key)
-      if (!options.force && cached && cached.expiresAt > Date.now()) return cached.promise
-
-      const entry: CachedRequest<SessionsListResult> = {
-        expiresAt: Date.now() + SESSION_CATALOG_TTL_MS,
-        hostRef,
-        promise: source(hostRef, undefined, query).catch(error => {
-          // An invalidation may have replaced this entry with a newer request
-          // under the same key; only this request's own entry is evicted.
-          if (sessionCatalogRequests.get(key) === entry) sessionCatalogRequests.delete(key)
-          throw error
-        }),
-      }
-      sessionCatalogRequests.set(key, entry)
-      return entry.promise
-    },
-    []
-  )
   const loadSessionMessages = useCallback(
     (hostRef: string, agent: string, chatId: string, query: SessionMessagesQuery = {}) =>
       window.clerum.rpc.loadSessionMessages(hostRef, agent, chatId, undefined, query),
@@ -204,33 +197,21 @@ export function useChatStore() {
     []
   )
   // Spec 15 Fase B — propagate an explicit user rename to the server. In this app
-  // hostRef === agent === agentRef (same key used by listSessions). Rejections
+  // hostRef === agent === agentRef. Rejections
   // propagate so the pending-rename queue can branch on the HTTP status.
   const renameSession = useCallback(
     (agentRef: string, chatId: string, title: string) =>
       window.clerum.rpc.renameSession(agentRef, agentRef, chatId, title),
     []
   )
-  const clearCachedRemoteData = useCallback(() => {
-    sessionCatalogRequests.clear()
-    sessionCatalogSource = null
-  }, [])
-  // F4: a catalog request issued before a Host hold carries the authority of
-  // that moment. Dropping it when the Host is held keeps a reader that starts
-  // after `verifyHostAccess` released the hold from sharing it.
-  const invalidateSessionCatalog = useCallback((hostRef: string) => {
-    for (const [key, cached] of sessionCatalogRequests) {
-      if (cached.hostRef === hostRef) sessionCatalogRequests.delete(key)
-    }
-  }, [])
   const setRemoteCacheScope = useCallback((scope: string) => {
     if (remoteCacheScope === scope) return
     remoteCacheScope = scope
-    sessionCatalogRequests.clear()
     // Pending selections are session-owned even though they are not remote
     // responses. Never carry an unpersisted model choice across logout, user,
     // or team boundaries where the same agent/chat identifiers may reappear.
     resetHostModelSelectionStore()
+    resetHostApprovalModeStore()
   }, [])
 
   // --- Pending (unpersisted) model selections — R2 "Option A" (see the
@@ -268,7 +249,6 @@ export function useChatStore() {
   }, [])
 
   return {
-    listChats,
     createChat,
     renameChat,
     getBindingGeneration,
@@ -277,23 +257,21 @@ export function useChatStore() {
     loadMessages,
     appendMessages,
     upsertMessages,
+    removeMessages,
     replaceMessages,
     backfillCounters,
     markUnreadTerminal,
     clearUnreadTerminal,
-    getLastActive,
     setLastActive,
     getIndex,
-    reconcileServerSessions,
-    dismissOnboarding,
-    listSessions,
+    listUnackedTombstones,
+    ackTombstones,
+    hideCatalogSessions,
     loadSessionMessages,
     getContextBreakdown,
     getHostModels,
     setHostModel,
     renameSession,
-    clearCachedRemoteData,
-    invalidateSessionCatalog,
     setRemoteCacheScope,
     setPendingModel,
     getPendingModel,

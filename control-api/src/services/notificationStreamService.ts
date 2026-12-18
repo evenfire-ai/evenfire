@@ -426,6 +426,7 @@ export async function listSdkNotificationEventsForUser(
                 FROM workflow_approval_medium_accounts wama
                WHERE wama.user_id = $1::uuid
                  AND wama.disabled_at IS NULL
+                 AND NOT wama.projected
                  AND wama.provider_user_id = nd.audience->>'targetRef'
             )
           )

@@ -1,12 +1,24 @@
 /**
- * I4 baseline (#1003): first-turn `tools[]` and system prompt that `origin/dev`
- * (8abf414a6, before native presentation existed) sends to the provider for each
- * MCP presentation cell. Captured by running the scenario of
- * `nativeToolPresentation.integration.test.ts` (I4 block) against that commit.
- * The Node executable and exceljs entry paths in shell_exec are replaced by
- * fixed tokens before hashing, since they differ per machine.
- * Native `direct` must reproduce it byte for byte. Regenerate only from a
- * pre-#1003 `dev` commit, never from this branch.
+ * I4 baseline (#1003): first-turn `tools[]` and system prompt sent to the
+ * provider for each MCP presentation cell before native presentation existed:
+ * `origin/dev` 8abf414a6 merged with the #931 native definitions. Captured by
+ * running the scenario of `nativeToolPresentation.integration.test.ts` (I4 block)
+ * against that tree. The Node executable and exceljs entry paths in shell_exec
+ * are replaced by fixed tokens before hashing, since they differ per machine.
+ * Native `direct` must reproduce it byte for byte. Regenerate only from a tree
+ * without native presentation (a pre-#1003 `dev` commit plus the change being
+ * measured), never from one that has it.
+ *
+ * The json_transform entry and its system-prompt line come from the
+ * json_transform definition that added file input. They were captured after checking
+ * that, with the old json_transform, the same capture reproduced every previous
+ * hash; tool names, order and every other entry and line are unchanged.
+ *
+ * The tools hashes also carry the file_write description that tells the model
+ * to write long content in parts with append, one call per response, and the
+ * system-prompt line that repeats it. They were captured after checking that,
+ * with the previous description, the same capture reproduced every previous
+ * hash; tool names, order and every other entry and line are unchanged.
  */
 export const NATIVE_DIRECT_DEV_BASELINE: Record<
   string,
@@ -31,8 +43,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'alpha__record__read_000',
       'beta__record__read_001',
     ],
-    toolsSha256: 'b1ca713b9735912bd2bed16a0276cf0291b036acac3fccbb6726d8ff8129ae51',
-    systemSha256: '3ebb09e177dee686677b3c1225a55ab2cfd4533da0b83a71c1f598be3917ceb1',
+    toolsSha256: '38bfeb211e454bafc9da7c07a1c316bc60ec6adc3d7e1dfa7237951bcfb9903a',
+    systemSha256: '44076fd46cac5aa3a81158f3c8dec7ebdb10ca54d7b4abba0435c5c9395aed9b',
   },
   'codex-direct/83': {
     toolNames: [
@@ -134,8 +146,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'beta__record__read_079',
       'beta__record__read_081',
     ],
-    toolsSha256: '327fbe59ca5aff5ccf8b5f019e356adf3bdb1fb48800166601422486d87e2b51',
-    systemSha256: '9d17425a4c1a489dbe5554e84503d7dd7609b945b5a742b74b9f22c79cbe91f1',
+    toolsSha256: '26297f52a602871b67c33f523b4586e029a4d80a9140e802d1aec7834f31671f',
+    systemSha256: '1bc6bc3fdac07eab91e9ffd4f1a985c2cb1a23ea9a58a8744e96a6aab61ee83e',
   },
   'codex-auto/2': {
     toolNames: [
@@ -159,8 +171,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'alpha__record__read_000',
       'beta__record__read_001',
     ],
-    toolsSha256: 'dbd22ccc4b33b7388dfd26d02c0c04572fea42ce58bb5715419193acf37f4552',
-    systemSha256: 'c1ea08fb7f41299c478a6c047989cd95ff50766512f6f75da864911f8b05988a',
+    toolsSha256: '9ccc6bca11fe278d57b3aad4cef1bdb4883e14617a073c2891fd16586a0bcf39',
+    systemSha256: '47b090af41629acd76e7f3960c06b58dfda25ba14127eb95428fb54d8670eb27',
   },
   'codex-auto/83': {
     toolNames: [
@@ -182,8 +194,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'clerum__tool_describe',
       'clerum__tool_call',
     ],
-    toolsSha256: 'aab50a36a266e0e92429b04a77feb947bded9ef1d092182bd6852c91046acc0c',
-    systemSha256: '05e7b66c8a650d02dccec491dfe4afefa349915e46a1c838a1a04fb462c7e613',
+    toolsSha256: '6a17e7bbb1dd289261c91ee37374257b07105306d0ba6647e3b26be2af2f4756',
+    systemSha256: 'd186cea0c0ed41a3e035fdee9c574d76f1364173c7119d29166ad9a6c1c06207',
   },
   'codex-discovery/2': {
     toolNames: [
@@ -205,8 +217,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'clerum__tool_describe',
       'clerum__tool_call',
     ],
-    toolsSha256: 'aab50a36a266e0e92429b04a77feb947bded9ef1d092182bd6852c91046acc0c',
-    systemSha256: '05e7b66c8a650d02dccec491dfe4afefa349915e46a1c838a1a04fb462c7e613',
+    toolsSha256: '6a17e7bbb1dd289261c91ee37374257b07105306d0ba6647e3b26be2af2f4756',
+    systemSha256: 'd186cea0c0ed41a3e035fdee9c574d76f1364173c7119d29166ad9a6c1c06207',
   },
   'codex-discovery/83': {
     toolNames: [
@@ -228,8 +240,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'clerum__tool_describe',
       'clerum__tool_call',
     ],
-    toolsSha256: 'aab50a36a266e0e92429b04a77feb947bded9ef1d092182bd6852c91046acc0c',
-    systemSha256: '05e7b66c8a650d02dccec491dfe4afefa349915e46a1c838a1a04fb462c7e613',
+    toolsSha256: '6a17e7bbb1dd289261c91ee37374257b07105306d0ba6647e3b26be2af2f4756',
+    systemSha256: 'd186cea0c0ed41a3e035fdee9c574d76f1364173c7119d29166ad9a6c1c06207',
   },
   'legacy-on/2': {
     toolNames: [
@@ -253,8 +265,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'alpha__record__read_000',
       'beta__record__read_001',
     ],
-    toolsSha256: 'dbd22ccc4b33b7388dfd26d02c0c04572fea42ce58bb5715419193acf37f4552',
-    systemSha256: '38c1064c65129f540cddf1845a9b89efe0fa596e0555f95ce8e9c5571f283d3e',
+    toolsSha256: '9ccc6bca11fe278d57b3aad4cef1bdb4883e14617a073c2891fd16586a0bcf39',
+    systemSha256: 'f12c01b98e4cdbd63927394bf0109c2d08d905206028f92b94d239b4a5dfa6d0',
   },
   'legacy-on/83': {
     toolNames: [
@@ -276,8 +288,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'clerum__tool_describe',
       'clerum__tool_call',
     ],
-    toolsSha256: 'aab50a36a266e0e92429b04a77feb947bded9ef1d092182bd6852c91046acc0c',
-    systemSha256: 'c000f9d286f8df2cd366603fad392160b6a32434dcd6500dd267e9fce3bc66c2',
+    toolsSha256: '6a17e7bbb1dd289261c91ee37374257b07105306d0ba6647e3b26be2af2f4756',
+    systemSha256: 'e96ef18bbd408abeea75fe835765ca758f0678c51194fafd33e23b287ca6ee65',
   },
   'legacy-off/2': {
     toolNames: [
@@ -298,8 +310,8 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'alpha__record__read_000',
       'beta__record__read_001',
     ],
-    toolsSha256: 'b1ca713b9735912bd2bed16a0276cf0291b036acac3fccbb6726d8ff8129ae51',
-    systemSha256: '70f6835c724d39b114547de5a079074ef0fff5bf61a8ee1bc3ffca7e17fd8f63',
+    toolsSha256: '38bfeb211e454bafc9da7c07a1c316bc60ec6adc3d7e1dfa7237951bcfb9903a',
+    systemSha256: '10a70cbf805fb0cc261a0130173ae085642ee52a3bd3323cf9a1121bb7dbadd2',
   },
   'legacy-off/83': {
     toolNames: [
@@ -401,7 +413,7 @@ export const NATIVE_DIRECT_DEV_BASELINE: Record<
       'beta__record__read_079',
       'beta__record__read_081',
     ],
-    toolsSha256: '327fbe59ca5aff5ccf8b5f019e356adf3bdb1fb48800166601422486d87e2b51',
-    systemSha256: 'f128c67670c742c3a75d54a3a6ec2dbf8333387976a40b3c6d54132c2848d080',
+    toolsSha256: '26297f52a602871b67c33f523b4586e029a4d80a9140e802d1aec7834f31671f',
+    systemSha256: '2528501aa5f56e0eb3fbcfc3e3b3f80c39290b825247448a791a7611ae64fef0',
   },
 }
