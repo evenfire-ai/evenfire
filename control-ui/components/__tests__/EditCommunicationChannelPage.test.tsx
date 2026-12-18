@@ -2467,10 +2467,33 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
     expect(saveMessage()).toBe(
-      `${CHANGED_ERROR}. Slack Bot User OAuth Token save failed: write failed.`
+      `Channel settings were not saved: ${CHANGED_ERROR}. Slack Bot User OAuth Token save failed: write failed.`
     )
     expect(saveMessage()).not.toContain('Retry Save')
     expect(server.keys.has('slack-signing-secret')).toBe(true)
+  })
+
+  it('a failed credential write and a refused spec say the channel settings were not saved', async () => {
+    const server = await loadPage()
+    replaceTelegramToken()
+    changeSetting()
+    server.faults.push(
+      { request: 'PUT key telegram-bot-token', error: internalServerError() },
+      { request: 'PUT spec', error: resourceChanged() }
+    )
+    await save(server)
+
+    expect(requests(server, 1)).toEqual(['PUT key telegram-bot-token', 'PUT spec'])
+    expect(saveMessage()).toBe(
+      `Channel settings were not saved: ${CHANGED_ERROR}. Telegram bot token save failed: ${SERVER_ERROR}.`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    // Nothing was saved: the stored spec keeps its handle and the page stays.
+    expect(server.spec.telegramSettings).toEqual({
+      botHandle: '@ops_bot',
+      replyOnlyWhenMentioned: false,
+    })
+    expect(navigation.push).not.toHaveBeenCalled()
   })
 
   it('case 5: sends a clear after the channel settings', async () => {

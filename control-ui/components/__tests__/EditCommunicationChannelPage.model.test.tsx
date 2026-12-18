@@ -387,7 +387,7 @@ function expectedMessage(
           `Credential changes were saved, but channel settings were not: ${sentence}`
         )
       }
-      return failures ? withFailures(sentence) : errorText
+      return failures ? withFailures(`Channel settings were not saved: ${sentence}`) : errorText
     }
     // M4, M5.
     return withFailures(
@@ -1025,7 +1025,9 @@ it('R68: a failed token write and a refused spec name both, with no Retry Save',
       model,
       real
     )
-    expect(saveMessage()).toBe(`${CHANGED_ERROR}. Telegram bot token save failed: ${SERVER_ERROR}.`)
+    expect(saveMessage()).toBe(
+      `Channel settings were not saved: ${CHANGED_ERROR}. Telegram bot token save failed: ${SERVER_ERROR}.`
+    )
     expect(saveMessage()).not.toContain('Retry Save')
   })
 })
@@ -1109,7 +1111,7 @@ it('R73: a refused credential write and a refused spec show both, with no Retry 
       real
     )
     expect(saveMessage()).toBe(
-      `${CHANGED_ERROR}. Telegram bot token save failed: 409 Conflict - ${SECRET_CONFLICT_TEXT}.`
+      `Channel settings were not saved: ${CHANGED_ERROR}. Telegram bot token save failed: 409 Conflict - ${SECRET_CONFLICT_TEXT}.`
     )
     expect(saveMessage()).not.toContain('Retry Save')
   })

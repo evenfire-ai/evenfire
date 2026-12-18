@@ -669,7 +669,7 @@ export default function EditCommunicationChannelPage() {
                   `Credential changes were saved, but channel settings were not: ${errorSentence}`
                 )
               : failedCredentials.length
-                ? withCredentialFailures(errorSentence)
+                ? withCredentialFailures(`Channel settings were not saved: ${errorSentence}`)
                 : errorText
           )
         } else {
