@@ -72,11 +72,38 @@ set_process_fixture() {
 }
 
 run_process_check() {
-  local output="$1"
+  local output="$1" check="${2:-t2_process_check}"
   T2_PS_DATA_DIR="$PS_DATA" PATH="$PS_BIN:$PATH" \
     T2_PROFILE="$PROFILE" T2_CONTEXT="$PROFILE" MINIKUBE_PROFILE="$PROFILE" \
     T2_PROFILE_ROOT="$PROFILE_ROOT" T2_PORTS_ENV="$PORTS_ENV" T2_PROJECT_DIR="$ROOT" \
-    bash -c 'source "$1"; t2_process_check' _ "$COMMON" >"$output" 2>&1
+    bash -c 'source "$1"; "$2"' _ "$COMMON" "$check" >"$output" 2>&1
+}
+
+# Runs the real t2.sh main() until its first lane. The stubs replace only the
+# steps that need git metadata, a cluster, a lock or the evidence directory;
+# the registered-record scan runs for real. The T1 local preflight is the
+# first lane, so its stub writes the marker and ends the run.
+T2_SCRIPT="$ROOT/scripts/minikube/t2.sh"
+LANE_MARKER="$TEST_DIR/lane-started"
+run_main_until_first_lane() {
+  local output="$1"
+  rm -f -- "$LANE_MARKER"
+  T2_PS_DATA_DIR="$PS_DATA" PATH="$PS_BIN:$PATH" LANE_MARKER="$LANE_MARKER" \
+    T2_PROFILE="$PROFILE" T2_CONTEXT="$PROFILE" MINIKUBE_PROFILE="$PROFILE" \
+    T2_PROFILE_ROOT="$PROFILE_ROOT" T2_PORTS_ENV="$PORTS_ENV" T2_PROJECT_DIR="$ROOT" \
+    bash -c '
+      source "$1"
+      cleanup_plan() { :; }
+      t2_require_commands() { :; }
+      t2_repo_metadata() { :; }
+      t2_profile_scope() { :; }
+      t2_profile_status() { T2_BOOTSTRAP_REQUIRED=true; }
+      t2_mutation_lock() { :; }
+      t2_prior_targeted_health_pending() { printf "false\n"; }
+      t2_evidence_init() { :; }
+      run_t1_local_preflight() { : >"$LANE_MARKER"; exit 0; }
+      main
+    ' _ "$T2_SCRIPT" >"$output" 2>&1
 }
 
 exact_command="kubectl --context=$PROFILE -n control-plane port-forward --address=127.0.0.1 svc/control-ui 3000:3000"
@@ -178,5 +205,48 @@ grep -Fq "$MALFORMED_RECORD" "$TEST_DIR/malformed.out" || {
   printf 'FAIL: the process check removed the valid owner record\n' >&2
   exit 1
 }
+rm -f -- "$MALFORMED_RECORD"
+
+# The orchestrator scans the registered records before its first lane, so a
+# stale record is refused in seconds instead of after T0. The valid-record run
+# is the liveness witness: main() reached the first lane with the scan in place.
+run_process_check "$TEST_DIR/records-valid.out" t2_registered_forward_records_check || {
+  printf 'FAIL: the record scan rejected the exact ownership record\n' >&2
+  exit 1
+}
+run_main_until_first_lane "$TEST_DIR/main-valid.out" || {
+  printf 'FAIL: main() failed before its first lane with a valid record\n' >&2
+  sed -n '1,20p' "$TEST_DIR/main-valid.out" >&2
+  exit 1
+}
+[ -f "$LANE_MARKER" ] || {
+  printf 'FAIL: main() did not reach its first lane with a valid record\n' >&2
+  exit 1
+}
+
+rm -f "$PS_DATA/$PID.command" "$PS_DATA/$PID.pid"
+if run_process_check "$TEST_DIR/records-stale.out" t2_registered_forward_records_check; then
+  printf 'FAIL: the record scan accepted a dead registered record\n' >&2
+  exit 1
+fi
+grep -Fq PORT_FORWARD_CONFLICT "$TEST_DIR/records-stale.out"
+if run_main_until_first_lane "$TEST_DIR/main-stale.out"; then
+  printf 'FAIL: main() accepted a dead registered record before its first lane\n' >&2
+  exit 1
+fi
+grep -Fq PORT_FORWARD_CONFLICT "$TEST_DIR/main-stale.out"
+grep -Fq "$RECORD" "$TEST_DIR/main-stale.out" || {
+  printf 'FAIL: the early refusal did not name the dead record\n' >&2
+  exit 1
+}
+[ ! -f "$LANE_MARKER" ] || {
+  printf 'FAIL: main() started a lane with a dead registered record\n' >&2
+  exit 1
+}
+[ -f "$RECORD" ] || {
+  printf 'FAIL: the early record scan removed the dead owner record\n' >&2
+  exit 1
+}
+set_process_fixture kubectl "$exact_command"
 
 printf 'PASS: T2 process inventory requires one exact structured port-forward owner\n'

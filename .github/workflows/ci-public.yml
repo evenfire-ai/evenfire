@@ -179,6 +179,12 @@ jobs:
         working-directory: desktop-app
         run: npm run verify:electron
 
+      # Installed before the input check, which launches the Chromium the
+      # browser tests start, so a missing browser fails as a declared input.
+      - name: Install Playwright Chromium
+        working-directory: desktop-app
+        run: npx playwright install --with-deps chromium
+
       - name: Validate declared test inputs
         if: matrix.shard == 1
         run: node scripts/ci/certification-inputs.mjs check --scope matrix --service desktop-app
@@ -195,10 +201,6 @@ jobs:
         if: matrix.shard == 1
         working-directory: desktop-app
         run: npm run typecheck:native
-
-      - name: Install Playwright Chromium
-        working-directory: desktop-app
-        run: npx playwright install --with-deps chromium
 
       - name: Test subscription login privacy
         if: matrix.shard == 1

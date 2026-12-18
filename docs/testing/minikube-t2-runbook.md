@@ -73,9 +73,11 @@ ports only (never shared `:3000`/`:8090`). `make minikube-pf-all-bg` is a
 gate refresh only; it must not replace `branch-profile-pf`. Do not start UI
 PFs from a sandboxed agent shell (hooks/PATH; runners clean children). A
 `make ... branch-profile-pf` that prints `PF` lines and exits 0 can still
-leave registered-but-dead pidfiles; the planner then fail-louds
-`PORT_FORWARD_CONFLICT` + `DEVELOPMENT_SCOPE_REQUIRED` before a transition.
-`T2_PORT_FORWARD_COMMAND` does not skip that pre-transition check. Restore
+leave registered-but-dead pidfiles. `make minikube-t2` then fail-louds
+`PORT_FORWARD_CONFLICT` before T0, and the standalone planner
+(`make minikube-t2-preflight`) fail-louds `PORT_FORWARD_CONFLICT` +
+`DEVELOPMENT_SCOPE_REQUIRED` before a transition.
+`T2_PORT_FORWARD_COMMAND` does not skip either check. Restore
 with a lasting host hold + `branch-profile-health`, then re-enter
 `make minikube-t2`. Run the make target on the host. Do not kill this
 lane's `branch-profile-pf`.
@@ -435,6 +437,17 @@ git -C "$PRODUCERS/latest-dev" checkout --detach <latest_commit>
 TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
   node scripts/ci/certification-inputs.mjs build-producer --producer latestDev
 ```
+
+### Desktop browser input
+
+When `desktop-app` is a test root (always under `--scope t2`, which
+`make minikube-t2` uses when T1 runs, and under `--scope t0` when the change
+touches `desktop-app`), the same `check` launches the headless Chromium that the Desktop
+browser tests start by default. A Playwright cache that another
+`playwright install` pruned fails here, before T0, with
+`native dependency is not loadable: desktop-app:chromium`. Restore it from
+`desktop-app` with its own Playwright (`npx playwright install chromium`);
+that install also prunes cached browsers other projects still reference.
 
 ## T0, T1, and T2 boundaries
 

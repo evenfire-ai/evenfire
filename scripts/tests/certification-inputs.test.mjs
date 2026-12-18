@@ -217,6 +217,42 @@ test('an unloadable native dependency fails without attempting a rebuild', t => 
   assert.doesNotMatch(readFileSync(f.audit, 'utf8'), /rebuild|install/)
 })
 
+function declareChromiumCheck(f, launch) {
+  const path = join(f.root, 'tests/contracts/certification-inputs.json')
+  const contract = JSON.parse(readFileSync(path, 'utf8'))
+  contract.nativeChecks['mcp-host'].push({ package: 'mcp-host', kind: 'chromium' })
+  write(path, JSON.stringify(contract))
+  write(join(f.root, 'mcp-host/node_modules/playwright/index.js'), `module.exports = { chromium: { launch: ${launch} } }\n`)
+}
+
+test('a Chromium that cannot launch fails before any cluster mutation', t => {
+  const f = fixture(t); ready(f)
+  declareChromiumCheck(f, `() => Promise.reject(new Error("Executable doesn't exist at synthetic-cache"))`)
+  const result = check(f)
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /native dependency is not loadable: mcp-host:chromium/)
+  assert.equal(existsSync(f.mutation), false)
+})
+
+test('a launchable Chromium passes and the check closes the browser it started', t => {
+  const f = fixture(t); ready(f)
+  const closed = join(f.root, '..', 'chromium-closed')
+  declareChromiumCheck(f, `async (options) => ({ close: async () => require('node:fs').writeFileSync(${JSON.stringify(closed)}, JSON.stringify(options)) })`)
+  const result = check(f)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /CERTIFICATION_INPUTS=PASS/)
+  assert.deepEqual(JSON.parse(readFileSync(closed, 'utf8')), { headless: true })
+  assert.equal(existsSync(f.mutation), false)
+})
+
+test('the repository contract launches Chromium for the Desktop browser tests', () => {
+  const contract = JSON.parse(readFileSync(join(sourceRoot, 'tests/contracts/certification-inputs.json'), 'utf8'))
+  assert.deepEqual(
+    contract.nativeChecks['desktop-app'].filter(check => check.kind === 'chromium'),
+    [{ package: 'desktop-app', kind: 'chromium' }],
+  )
+})
+
 test('T0 and preflight share affected-package discovery without executing tests', t => {
   const f = fixture(t)
   const listed = f.invoke('list-affected', '--base', f.base, '--head', f.head)

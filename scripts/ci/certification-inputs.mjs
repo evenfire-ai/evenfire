@@ -82,7 +82,7 @@ export function loadCertificationContract(root) {
   for (const [consumer, checks] of Object.entries(contract.nativeChecks)) {
     if (!validRelative(consumer) || !Array.isArray(checks) || !checks.length) throw new Error('invalid native check declaration')
     for (const check of checks) {
-      if (!check || Object.keys(check).sort().join() !== 'kind,package' || !validRelative(check.package) || !['sqlite', 'canvas'].includes(check.kind))
+      if (!check || Object.keys(check).sort().join() !== 'kind,package' || !validRelative(check.package) || !['sqlite', 'canvas', 'chromium'].includes(check.kind))
         throw new Error('invalid native check: ' + consumer)
     }
   }
@@ -326,6 +326,9 @@ export function inspectCertificationInputs(options) {
   const nativeCommands = {
     sqlite: "const DB=require('better-sqlite3');const db=new DB(':memory:');db.close()",
     canvas: "require('@napi-rs/canvas')",
+    // Launches the browser the Desktop browser tests start by default, so a
+    // Playwright cache pruned by another install fails here, before the cluster.
+    chromium: "require('playwright').chromium.launch({ headless: true }).then((browser) => browser.close())",
   }
   const seenNative = new Set()
   for (const consumer of testRoots) {
