@@ -452,8 +452,6 @@ const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
 /** Link-session code confirm attempts one sender may make in one channel through one caller per limiter window. */
 const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
-/** Telegram code confirm attempts one sender may make through one Host per limiter window. */
-const TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 
 function classifyMcpHostCaller(
   callerKey: string
@@ -504,7 +502,7 @@ export function createUserApprovalRequestsRoutes(
   // in PostgreSQL only: a request that cannot be counted is refused.
   const enforceTelegramCodeConfirmAttempts = createRateLimitEnforcer({
     bucketType: 'mcp_host_workflow_approval_telegram_code_confirm',
-    maxPerMinute: TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW,
+    maxPerMinute: config.approvalRlTelegramCodeConfirmSenderPerMin,
     onBackendUnavailable: 'closed',
     onLimited: (_req, res, retryAfterSeconds) => {
       res.status(429).json({ error: 'telegram_code_confirm_rate_limited', retryAfterSeconds })
