@@ -9,6 +9,9 @@ import {
   createToolSearchTool,
 } from '../../capabilities/toolCatalogTools'
 import {
+  GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+  GFS_WRITE_FROM_WORKSPACE_TOOL,
+  buildGfsAttachmentSaveTools,
   buildGfsCopyTools,
   buildGfsReadTools,
   buildGfsWriteTools,
@@ -28,21 +31,34 @@ import type { InternalToolDefinition } from '../../workflow/types'
 import {
   type CallerOutputLookup,
   callerOutputUnavailableMessage,
+  directlyInside,
   resolveCallerOutputDir,
 } from '../../workspace/callerOutputs'
 import { ScopedWorkspace } from '../../workspace/scopedWorkspace'
 import type { Workspace } from '../../workspace/service'
 import type { AttachmentReadLedger } from '../attachments/attachmentReadBudget'
-import { type ExecutionContext, NativeToolConfig, Tool, ToolRegistry } from '../interfaces'
+import { attachmentSaveAvailable } from '../attachments/attachmentSave'
+import {
+  type ExecutionContext,
+  type FileReads,
+  NativeToolConfig,
+  Tool,
+  ToolRegistry,
+} from '../interfaces'
+import { SPAWN_AGENT_TOOL_NAME } from '../orchestration/toolUseLoopMessages'
 import { BasicSafety } from '../safety/safety'
 import type { SessionSearchService } from '../sessionSearch'
 import type { SpilloverStorage } from '../spillover'
 import { ToolDefinition, ToolOutput } from '../types'
 import { AttachmentReadTool } from './attachmentRead'
 import { CronManageTool } from './cronManage'
+import { DocumentReadTool } from './documentRead'
+import { DEFAULT_DOCUMENT_READ_LIMITS } from './documentRead/types'
+import { runDocumentJob } from './documentRead/workerRunner'
 import { FileReadTool } from './fileRead'
 import { FileWriteTool } from './fileWrite'
 import { buildGeneratedArtifactAttachment } from './generatedArtifactAttachments'
+import { GIT_READ_TOOL_NAME, GitReadTool } from './gitRead'
 import { HttpRequestTool } from './httpRequest'
 import { JsonTransformTool } from './jsonTransform'
 import {
@@ -67,15 +83,6 @@ const CHAT_HIDDEN_INTERNAL_TOOL_NAMES = new Set([
 /** Tools that write a document into the caller's outputs directory. */
 const GENERATOR_PREFIX = 'clerum__generate_'
 
-/** Whether `file`, links resolved, sits directly in `dir`. */
-function directlyInside(file: string, dir: string): boolean {
-  try {
-    return fs.realpathSync(path.dirname(file)) === dir && !fs.lstatSync(file).isSymbolicLink()
-  } catch {
-    return false
-  }
-}
-
 /** Adapter: wraps an InternalToolDefinition as a native Tool for use in chat mode. */
 class InternalToolAdapter implements Tool {
   constructor(
@@ -91,7 +98,14 @@ class InternalToolAdapter implements Tool {
      * verified the call writes nothing.
      */
     private readonly callerOutputs?: () => CallerOutputLookup
-  ) {}
+  ) {
+    // Present only when the definition declares them: a tool without them
+    // keeps the plain native approval and guardrail rules.
+    if (def.approvalAlso) this.approvalAlso = def.approvalAlso
+    if (def.fileReads) this.fileReads = def.fileReads
+  }
+  readonly approvalAlso?: (params: Record<string, unknown>) => readonly string[]
+  readonly fileReads?: (params: Record<string, unknown>) => FileReads | undefined
   name(): string {
     return this.def.name
   }
@@ -230,6 +244,12 @@ class InternalToolAdapter implements Tool {
  */
 export class NativeToolRegistry implements ToolRegistry {
   private readonly tools = new Map<string, Tool>()
+  private readonly toolNameFilter: ((name: string) => boolean) | undefined
+  /**
+   * The root `file_read` and `file_write` are bound to, or undefined when no
+   * file tools are registered. A helper's write guard is bound to the same root.
+   */
+  readonly fileToolsRoot: string | undefined
 
   constructor(
     config: NativeToolConfig,
@@ -257,6 +277,13 @@ export class NativeToolRegistry implements ToolRegistry {
       ledger?: AttachmentReadLedger
       /** C15/C16 — effective context window the ledger derives its envelope from. */
       contextWindowTokens?: number
+      /** Issue #1640 (X10) — hydrated channel-retained attachments + SHA-256 byte loader. */
+      channelAttachments?: import('../../internalTools/channelAttachmentHydration').ChannelAttachmentToolContext
+      /** Issue #1640 (R68) — `(linkedUserId, sessionKey)` scope for spillover & FTS isolation. */
+      channelScope?: {
+        linkedUserId?: string
+        sessionKey?: string
+      }
     },
     spilloverStorage?: SpilloverStorage,
     sessionSearchService?: SessionSearchService,
@@ -292,8 +319,14 @@ export class NativeToolRegistry implements ToolRegistry {
     // generators write under its reserved outputs directory; without it they
     // refuse to write, never falling back to a folder shared by the Host.
     // Trailing optional; only taskExecutor passes it.
-    callerOutputRoot?: string
+    callerOutputRoot?: string,
+    // Helper sub-agents: a name filter applied at `register`, so a refused
+    // tool is absent from get(), listDefinitions() and the discovery catalog,
+    // including tools registered after construction (desktop tools).
+    // `knownNativeToolNames` passes none, so it stays unfiltered.
+    toolNameFilter?: (name: string) => boolean
   ) {
+    this.toolNameFilter = toolNameFilter
     // A Host-owned GFS store establishes a trusted caller binding even when
     // memory is disabled. In that mode file tools never fall back to the shared
     // Host root; if the caller root cannot be verified they are omitted.
@@ -304,6 +337,7 @@ export class NativeToolRegistry implements ToolRegistry {
         : workspace instanceof ScopedWorkspace
           ? workspace.userRootPath
           : config.workspacePath
+    this.fileToolsRoot = fileToolsRoot
     if (fileToolsRoot !== undefined) this.register(new FileReadTool(fileToolsRoot))
     // NOTE (residual): FileWriteTool writes via raw fs and bypasses
     // WorkspaceService.write → scanWriteContent. So a `file_write` to
@@ -317,9 +351,10 @@ export class NativeToolRegistry implements ToolRegistry {
     // A Host-owned GFS store binds the shell to the verified caller root. The
     // shell never calls the store itself (#1019): it only re-verifies that the
     // caller root is still canonical before each command.
+    const shellRoot = gfsDownload ? gfsDownload.callerWorkspacePath : config.workspacePath
     this.register(
       new ShellTool(
-        gfsDownload ? gfsDownload.callerWorkspacePath : config.workspacePath,
+        shellRoot,
         config.shellTimeout,
         config.envAllowlist,
         dynamicEnvProvider,
@@ -329,7 +364,23 @@ export class NativeToolRegistry implements ToolRegistry {
     )
     this.register(new HttpRequestTool(config.httpAllowlist))
     this.register(new SystemInfoTool())
-    this.register(new JsonTransformTool())
+    this.register(new JsonTransformTool(fileToolsRoot))
+    // git_read reads what file_read can read: only when the probe found a safe
+    // git and the shell and file tools share one root.
+    if (
+      config.gitRead?.available === true &&
+      fileToolsRoot !== undefined &&
+      shellRoot === fileToolsRoot
+    ) {
+      this.register(
+        new GitReadTool({
+          root: fileToolsRoot,
+          gitPath: config.gitRead.gitPath,
+          timeoutMs: config.shellTimeout,
+          verifyCallerRoot: gfsDownload !== undefined,
+        })
+      )
+    }
 
     // Memory tools: persistent (filesystem), requires workspace.
     if (workspace) {
@@ -351,6 +402,19 @@ export class NativeToolRegistry implements ToolRegistry {
     const gfsScopes = getGfsToolScopes(gfsEnv)
     if (gfsScopes && gfsScopes.size > 0) {
       const gfsClient = createGfscClient(gfsEnv, { maxRetryWaitMs: config.toolTimeout })
+      const webLinks = { webLinkBase: config.profileUiBaseUrl ?? null }
+      // The upload reads from the root file_write writes to, which is the
+      // verified caller root only when the Host has its GFS store; the legacy
+      // root is shared by the whole Host, so without the store there is no
+      // upload. A sender-less message has no outputs root and no upload either:
+      // its root would be shared by every sender-less message of its channel.
+      // It does not depend on download delivery, which guards bytes coming in.
+      const uploadRoot = gfsDownload?.callerWorkspacePath
+      const secretEntriesProvider = attachmentOptions?.secretEntriesProvider
+      const upload =
+        uploadRoot && callerOutputRoot && secretEntriesProvider
+          ? { workspaceRoot: uploadRoot, outputRoot: callerOutputRoot, secretEntriesProvider }
+          : undefined
       const gfsTools = [
         ...(gfsScopes.has('gfs.read')
           ? buildGfsReadTools(gfsClient, {
@@ -359,11 +423,24 @@ export class NativeToolRegistry implements ToolRegistry {
               callerIdentity: gfsDownload?.callerIdentity,
               callerWorkspacePath: gfsDownload?.callerWorkspacePath,
               retentionOwnerId: gfsDownload?.retentionOwnerId,
+              ...webLinks,
             })
           : []),
-        ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient) : []),
+        ...(gfsScopes.has('gfs.write')
+          ? buildGfsWriteTools(gfsClient, { ...webLinks, ...(upload ? { upload } : {}) })
+          : []),
+        ...(attachmentSaveAvailable(gfsScopes, sourceMessage?.attachments) ||
+        (gfsScopes.has('gfs.write') &&
+          (attachmentOptions?.channelAttachments?.attachments.length ?? 0) > 0)
+          ? buildGfsAttachmentSaveTools(
+              gfsClient,
+              sourceMessage?.attachments ?? [],
+              attachmentOptions?.channelAttachments,
+              webLinks
+            )
+          : []),
         ...(gfsScopes.has('gfs.read') && gfsScopes.has('gfs.write')
-          ? buildGfsCopyTools(gfsClient)
+          ? buildGfsCopyTools(gfsClient, webLinks)
           : []),
       ]
       for (const tool of gfsTools) {
@@ -376,7 +453,17 @@ export class NativeToolRegistry implements ToolRegistry {
     // by `executeSingleTool`. Only registered when the host wires a real
     // `SpilloverStorage` (i.e. spillover feature is enabled).
     if (spilloverStorage) {
-      this.register(new SpilloverReadTool(spilloverStorage))
+      this.register(
+        new SpilloverReadTool(
+          spilloverStorage,
+          attachmentOptions?.channelScope
+            ? {
+                linkedUserId: attachmentOptions.channelScope.linkedUserId,
+                sessionKey: attachmentOptions.channelScope.sessionKey,
+              }
+            : undefined
+        )
+      )
     }
 
     // T3.1 — `clerum__session_search` lets the LLM recall past messages of
@@ -385,12 +472,23 @@ export class NativeToolRegistry implements ToolRegistry {
     // server-side. Cron-triggered turns without an origin message do not
     // get the tool — same gating as `CronManageTool`.
     if (sessionSearchService && sourceMessage) {
-      this.register(new SessionSearchTool(sessionSearchService, sourceMessage))
+      this.register(
+        new SessionSearchTool(
+          sessionSearchService,
+          sourceMessage,
+          attachmentOptions?.channelScope?.linkedUserId
+        )
+      )
     }
 
-    // #666 — `clerum__attachment_read` reads the `kind:'file'` attachments of
-    // the message that started this turn. Only registered when there is one.
-    if (sourceMessage?.attachments?.some(a => a.kind === 'file')) {
+    // #666 / #1640 — `clerum__attachment_read` reads the `kind:'file'`
+    // attachments of this turn OR retained in this session's channel attachment
+    // store. Only registered when there is at least one file attachment.
+    const retainedChannelAttachments = attachmentOptions?.channelAttachments?.attachments ?? []
+    const hasInlineFileAttachments =
+      sourceMessage?.attachments?.some(a => a.kind === 'file') === true
+    const hasRetainedFileAttachments = retainedChannelAttachments.some(a => a.kind === 'file')
+    if (sourceMessage && (hasInlineFileAttachments || hasRetainedFileAttachments)) {
       const maxBytes = config.attachmentTextReadMaxBytes
       if (maxBytes === undefined) {
         throw new Error(
@@ -411,8 +509,39 @@ export class NativeToolRegistry implements ToolRegistry {
       // ConfigStore secrets the loop's tool-output sanitizer applies.
       const redactor = new BasicSafety(attachmentOptions?.secretEntriesProvider)
       this.register(
-        new AttachmentReadTool(sourceMessage, maxBytes, { contextWindowTokens, ledger, redactor })
+        new AttachmentReadTool(sourceMessage, maxBytes, {
+          contextWindowTokens,
+          ledger,
+          redactor,
+          retainedAttachments: retainedChannelAttachments,
+          loadRetainedBytes: attachmentOptions?.channelAttachments?.loadBytes,
+        })
       )
+      // #656 / #1640 — PDF and XLSX attachments (inline or retained) are read
+      // by `clerum__document_read`, which draws from the same turn ledger.
+      const allFileAttachments = [
+        ...(sourceMessage.attachments ?? []),
+        ...retainedChannelAttachments,
+      ]
+      if (
+        allFileAttachments.some(
+          a =>
+            a.kind === 'file' &&
+            (a.fileReference?.reader === 'pdf' || a.fileReference?.reader === 'xlsx')
+        )
+      ) {
+        this.register(
+          new DocumentReadTool(sourceMessage, {
+            contextWindowTokens,
+            ledger,
+            redactor,
+            runJob: runDocumentJob,
+            limits: DEFAULT_DOCUMENT_READ_LIMITS,
+            retainedAttachments: retainedChannelAttachments,
+            loadRetainedBytes: attachmentOptions?.channelAttachments?.loadBytes,
+          })
+        )
+      }
     }
 
     const envGetter = (key: string): string | undefined => {
@@ -430,10 +559,11 @@ export class NativeToolRegistry implements ToolRegistry {
         workflowEnvGetter('MCP_HOST_WORKFLOW_CONTROL_TOKEN'))
     ) {
       const targetUserId = sourceMessage?.channelType === 'rpc' ? sourceMessage.sender.trim() : ''
-      const targetTeamId =
-        sourceMessage?.channelType === 'rpc' && typeof sourceMessage.metadata?.teamId === 'string'
-          ? sourceMessage.metadata.teamId.trim()
-          : ''
+      const rawTeamId =
+        sourceMessage?.channelType === 'rpc'
+          ? (sourceMessage.authorityV2?.effectiveTeamId ?? sourceMessage.metadata?.teamId)
+          : undefined
+      const targetTeamId = typeof rawTeamId === 'string' ? rawTeamId.trim() : ''
       const sourceConversationId =
         sourceMessage?.channelType === 'rpc' && typeof sourceMessage.threadId === 'string'
           ? sourceMessage.threadId.trim()
@@ -587,6 +717,26 @@ export class NativeToolRegistry implements ToolRegistry {
   }
 
   register(tool: Tool): void {
+    if (this.toolNameFilter && !this.toolNameFilter(tool.name())) return
     this.tools.set(tool.name(), tool)
   }
+}
+
+/**
+ * Native tool names an approval config may name (`tools.<name>`): the tools a
+ * registry built from `config` alone registers, plus `git_read`, which a task
+ * registers only when the probe passed and its roots are equal, plus the GFS
+ * uploads whenever the inline write is there, plus `clerum__spawn_agent`, which
+ * an interactive channel task registers only with the Host helper switch on.
+ * A task registers the uploads
+ * only with the Host's GFS store and the caller's roots and secrets, so on a
+ * Host without the store they are named here and never registered: an
+ * override on them is not flagged there, and has nothing to apply to.
+ */
+export function knownNativeToolNames(config: NativeToolConfig): Set<string> {
+  const names = new NativeToolRegistry(config, '').listDefinitions().map(d => d.name)
+  const uploads = names.includes('clerum__gfs_write')
+    ? [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, GFS_WRITE_FROM_WORKSPACE_TOOL]
+    : []
+  return new Set([...names, GIT_READ_TOOL_NAME, SPAWN_AGENT_TOOL_NAME, ...uploads])
 }

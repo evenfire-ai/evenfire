@@ -7,10 +7,34 @@ import {
 import { type DevJwtSlot, loadOrCreateDevJwtSigningMaterial } from './devSigningKeys.js'
 import { REACTIVE_REFRESH_BUFFER_MS } from './oauth/tokenHelper.js'
 import { rootLogger } from './observability/logger.js'
+import {
+  GFS_WATCH_MAX_CONNECTIONS,
+  GFS_WATCH_MAX_CONNECTIONS_PER_PRINCIPAL,
+} from './services/gfsWatch/admissionLimits.js'
+import { assertSafeCatalogUrl, resolveModelsDevApiUrl } from './services/modelsDevCatalogUrl.js'
+
+function isBoundedInteger(value: number, min: number, max: number): boolean {
+  return Number.isSafeInteger(value) && value >= min && value <= max
+}
 
 function boundedIntegerEnv(name: string, fallback: number, min: number, max: number): number {
   const parsed = Number(process.env[name])
-  return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback
+  return isBoundedInteger(parsed, min, max) ? parsed : fallback
+}
+
+// Same tolerance as boundedIntegerEnv (an unusable value boots with the
+// default instead of refusing), but says so: a silently ignored cap leaves the
+// operator believing the replica runs with the value they wrote.
+function warnedBoundedIntegerEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number(raw)
+  if (isBoundedInteger(parsed, min, max)) return parsed
+  rootLogger.warn(
+    { event: 'env_value_out_of_range', env: name, value: raw, min, max, default: fallback },
+    `${name} is outside [${min}, ${max}] or not an integer; using the default`
+  )
+  return fallback
 }
 
 type Config = {
@@ -40,6 +64,7 @@ type Config = {
   desktopExternalRestApiBaseUrl: string
   desktopRpcProxyBaseUrl: string
   desktopProfileUiBaseUrl: string
+  allowLoopbackProfileUi: boolean
   desktopAppName: string
   desktopGfsOperatorLinkingEnabled: boolean
   controlUiBaseUrl: string
@@ -129,6 +154,29 @@ type Config = {
   // seconds after start and then one every llmCatalogSyncIntervalMs (default
   // 24h), cross-replica-deduped by a session advisory lock inside the cron.
   llmCatalogSyncCronEnabled: boolean
+  // Default ON. With the cron off, still run one catalog sync shortly after
+  // start (retried with backoff until it decides): without seeded models a
+  // fresh installation has nothing to serve until a sync decides. With the cron
+  // on, its first tick is that boot sync whatever this says. Always validated
+  // at boot: only 'true' or 'false' are accepted.
+  llmCatalogBootSyncEnabled: boolean
+  // How many models one catalog sync run may insert enabled, per provider and
+  // in total. They bound what a single run adds to the allowlist ConfigMap,
+  // whose 1 MiB limit makes every later publication fail once crossed. Models
+  // over the cap are not inserted at all, so a later run can still enable them;
+  // a large legitimate catalog completes over several runs. With the cron off
+  // (the code default) a later run is only a manual sync or a boot sync.
+  llmCatalogAutoEnableMaxPerProviderPerRun: number
+  llmCatalogAutoEnableMaxPerRun: number
+  // The catalog prune disables an enabled 'catalog'-managed model that has been
+  // stale (gone from a live models.dev catalog) for longer than this grace and
+  // that nobody uses. Counted from the moment the row first became stale, not
+  // from its last sighting, so the grace does not depend on the sync cadence.
+  // Default 7 days; refused below 1 hour, which could not absorb an id that
+  // flickers out of the catalog for one run.
+  llmCatalogPruneStaleGraceMs: number
+  // Most models one prune run may disable. Models over it wait for the next run.
+  llmCatalogPruneMaxPerRun: number
   // Default OFF. Codex subscription management/admission stays dark until
   // CONTROL_API_CODEX_SUBSCRIPTION_ENABLED=true.
   codexSubscriptionEnabled: boolean
@@ -159,8 +207,10 @@ type Config = {
   llmCatalogImageEvidenceTtlMs: number
   // §4.5 sanity guard, layer 3: absolute plausibility floor. If a LIVE run's
   // TOTAL mapped model count is below this, the whole run SKIPS stale-marking
-  // (a flappy/truncated external catalog must not mass-stale the allowlist);
-  // the inert `enabled=false` inserts still proceed. Calibrated off the vendored
+  // (a flappy/truncated external catalog must not mass-stale the allowlist)
+  // and cannot enable anything on insert, so it also skips new models of
+  // providers whose auto-enable policy is on (llmCatalogSync.ts header).
+  // Calibrated off the vendored
   // snapshot (~1058 mapped models across 22 providers) — a conservative <10%
   // floor catches a catastrophic collapse without tripping on normal variation.
   modelsDevMinPlausibleLiveTotal: number
@@ -171,6 +221,7 @@ type Config = {
   // also guards implausibly-low provider counts.
   llmCatalogSyncProviderMinLive: number
   registryPullSecretReconcileIntervalMs: number
+  oauthSharedGrantSweepIntervalMs: number
   // OAuth proactive-refresh cron (mini-spec L). Default OFF until e2e; renews
   // remote access tokens inside the proactive window so a background grant's
   // rotating refresh token is exercised before it lapses, and sweeps DCR
@@ -271,7 +322,13 @@ type Config = {
   // Stateless-agent wake endpoint: per-host wake rate limit + server-side
   // coalescence window for the wake-annotation projection.
   hostWakeRlPerMin: number
+  hostMessageRlPerMin: number
+  hostRpcAdmissionRlPerMin: number
+  sessionCatalogIngestRlPerMin: number
+  sessionCatalogRebuildRlPerMin: number
   hostWakeCoalesceWindowMs: number
+  // Session catalog rebuild: absolute deadline counted from registration.
+  sessionCatalogRebuildTimeoutMs: number
   approvalMediumChallengeTtlSec: number
   telegramProviderEventChallengeTtlSec: number
   approvalMediumChallengeMaxAttempts: number
@@ -288,11 +345,13 @@ type Config = {
   entityChangeDispatchBatchSize: number
   entityChangeMaxRecoveryEvents: number
   entityChangeStreamPollMs: number
-  entityChangeUserVisibilityRefreshMs: number
   entityChangeStreamHeartbeatMs: number
   entityChangeStreamMaxLifetimeMs: number
   entityChangeStreamMaxConnections: number
   entityChangeStreamMaxConnectionsPerPrincipal: number
+  gfsWatchHeartbeatMs: number
+  gfsWatchMaxConnections: number
+  gfsWatchMaxConnectionsPerPrincipal: number
   notificationsDesktopFirstEnabled: boolean
   notificationDesktopGraceSeconds: number
   // Stricter than the normal refresh limiter: a client reaching reissue has
@@ -333,8 +392,8 @@ type Config = {
   gfscWriteBaseUrl: string
   // Timeout (ms) for the control-api→gfsc proxied fetch. Homologous with the browser
   // client (GFS_UPLOAD_TIMEOUT_MS, 300s) and the control-ui server proxy
-  // (CONTROL_API_PROXY_TIMEOUT_MS, set to 300s in the deployment; its route.ts code
-  // fallback is 30s). This one defaults to 300s in code. Raise all three together.
+  // (CONTROL_API_PROXY_TIMEOUT_MS, 300s in deploy/base and as its route.ts code
+  // default). This one defaults to 300s in code. Raise all three together.
   gfscProxyTimeoutMs: number
   // Upload-v2 edge admission. These are transport-abuse budgets, separate
   // from the 200 MiB product/file limit and GFSC's 4/16 stream authority.
@@ -497,10 +556,18 @@ function boundedIntegerFromEnv(name: string, defaultValue: number, maxValue: num
  * for the same reason every other invalid value here is refused: a silently corrected
  * interval leaves the operator's setting and the running behaviour disagreeing forever.
  */
-function intervalMsFromEnv(name: string, defaultValue: number, minValue: number): number {
+function intervalMsFromEnv(
+  name: string,
+  defaultValue: number,
+  minValue: number,
+  maxValue?: number
+): number {
   const value = positiveIntegerFromEnv(name, defaultValue)
   if (value < minValue) {
     throw new Error(`${name} must be an integer >= ${minValue} (milliseconds)`)
+  }
+  if (maxValue !== undefined && value > maxValue) {
+    throw new Error(`${name} must be an integer <= ${maxValue} (milliseconds)`)
   }
   return value
 }
@@ -516,12 +583,24 @@ const SANDBOX_UI_NAMESPACE = process.env.CONTROL_API_SANDBOX_UI_NAMESPACE || 'sa
 const DEFAULT_MCP_HOST_JWT_MAX_HOST_REFS = 32
 const DEFAULT_MCP_HOST_JWT_MAX_HOST_REF_LENGTH = 63 + 1 + 253
 const REGISTRY_PULL_SECRET_RECONCILE_MIN_INTERVAL_MS = 10_000
+const OAUTH_SHARED_GRANT_SWEEP_MIN_INTERVAL_MS = 10_000
 // A 24h-default cron should never be dialed below a minute — refuse a hot loop.
 const LLM_CATALOG_SYNC_MIN_INTERVAL_MS = 60_000
+// Ceiling for both auto-enable caps. At most ~640 bytes per auto-enabled entry,
+// 1000 new entries stay below the ConfigMap's 1 MiB in a single run.
+const LLM_CATALOG_AUTO_ENABLE_MAX_CAP = 1000
 // Image-input evidence written by a sync expires this long after the capture it
 // came from. The floor is two sync intervals: anything shorter would expire the
 // evidence before the cron could possibly renew it.
 const LLM_CATALOG_IMAGE_EVIDENCE_MIN_TTL_MS = 2 * LLM_CATALOG_SYNC_MIN_INTERVAL_MS
+const LLM_CATALOG_PRUNE_MIN_GRACE_MS = 60 * 60 * 1000
+// The prune subtracts the grace from NOW() in SQL; a value past PostgreSQL's
+// timestamp range boots fine and then aborts every run with 22008. Ten years
+// is far beyond any useful grace and far inside the range.
+const LLM_CATALOG_PRUNE_MAX_GRACE_MS = 10 * 365 * 24 * 60 * 60 * 1000
+// Same ceiling as the auto-enable caps: one run never moves more than this many
+// entries of the allowlist ConfigMap.
+const LLM_CATALOG_PRUNE_MAX_CAP = 1000
 // Unlike the discovery sync (one call to models.dev per tick), a subscription
 // reconciliation tick calls each broker once PER CONNECTED GRANT and can rotate
 // a Grok refresh token on the way. Fifteen minutes is the floor below which the
@@ -595,6 +674,18 @@ const externalRateLimitConfig = (() => {
     clientIp: clientIp.value,
   }
 })()
+
+// Only validated here, not stored: modelsDevClient resolves the URL itself.
+// Refusing a non-https or internal MODELS_DEV_API_URL at boot keeps a boot sync
+// from retrying forever against a URL the loader will never fetch.
+assertSafeCatalogUrl(resolveModelsDevApiUrl())
+
+function defaultOnBooleanFromEnv(name: string): boolean {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '' || raw === 'true') return true
+  if (raw === 'false') return false
+  throw new Error(`${name} must be 'true' or 'false' (got '${raw}')`)
+}
 
 function failClosedBooleanFromEnv(name: string): boolean {
   const raw = process.env[name]
@@ -701,6 +792,11 @@ if (memberRegistrationMode === 'hosted') {
 // Computed once so every consumer below reads the exact same resolved value
 // (rather than re-parsing REGISTRY_CONNECTION_MODE a second time).
 const registryConnectionMode: 'managed' | 'self-hosted' = parseRegistryConnectionMode()
+const oauthEncryptionKey = requiredOrDevDefault(
+  'CONTROL_API_OAUTH_ENCRYPTION_KEY',
+  // 32-byte hex-encoded dev key (AES-256-GCM). Prod must override.
+  '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff'
+)
 
 // Computed as locals because the two values are coupled: image-input evidence
 // written by a sync expires TTL after the capture it came from, so a TTL shorter
@@ -811,6 +907,11 @@ export const config: Config = {
     process.env.CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL || 'http://127.0.0.1:8094',
   desktopProfileUiBaseUrl:
     process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL || 'http://127.0.0.1:3001',
+  // Lets share links point at a Profile UI that only the opening machine can
+  // reach (local dev clusters). Only 'true' enables it (surrounding whitespace
+  // ignored, as in HCC and WRC), and any other value degrades to off instead of
+  // failing boot: a typo must cost the links, never the whole control plane.
+  allowLoopbackProfileUi: process.env.CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
   desktopAppName: process.env.CONTROL_API_DESKTOP_APP_NAME || 'Evenfire',
   // Narrow, explicit elevation switch. Missing/false is intentionally OFF;
   // this must not inherit registry, password-seeding, or generic deploy mode.
@@ -834,7 +935,7 @@ export const config: Config = {
   adminJwtPrivateKey: jwtSigningMaterial.admin.privatePem,
   adminJwtIssuer: requiredOrDevDefault('CONTROL_API_ADMIN_JWT_ISSUER', 'control-api'),
   adminJwtAudience: requiredOrDevDefault('CONTROL_API_ADMIN_JWT_AUDIENCE', 'control-ui'),
-  adminJwtTtlSeconds: Number(process.env.CONTROL_API_ADMIN_JWT_TTL_SECONDS || 60 * 60),
+  adminJwtTtlSeconds: Number(process.env.CONTROL_API_ADMIN_JWT_TTL_SECONDS || 60 * 60 * 24 * 7),
   // No implicit admin identity substitution; managed mode requires this key.
   registryVoucherPrivateKey: voucherMaterial?.privatePem ?? '',
   registryVoucherKid: process.env.CONTROL_API_REGISTRY_VOUCHER_KID ?? '',
@@ -882,7 +983,7 @@ export const config: Config = {
   // desktopGfsOperatorLinkingEnabled. Missing/'false' → OFF; only 'true' enables.
   mcpOauthBrokerEnabled: failClosedBooleanFromEnv('MCP_OAUTH_BROKER_ENABLED'),
   userApprovalRequestDefaultTtlSec: Number(process.env.WORKFLOW_APPROVAL_DEFAULT_TTL_SEC || 86400),
-  userApprovalRequestMaxTtlSec: Number(process.env.WORKFLOW_APPROVAL_MAX_TTL_SEC || 604800),
+  userApprovalRequestMaxTtlSec: Number(process.env.WORKFLOW_APPROVAL_MAX_TTL_SEC || 172800),
   userApprovalRequestExpiryIntervalMs: Number(
     process.env.WORKFLOW_APPROVAL_EXPIRY_INTERVAL_MS || 60000
   ),
@@ -900,6 +1001,7 @@ export const config: Config = {
   // idiom used by the other crons. This one stays dark until an operator turns
   // it on deliberately.
   llmCatalogSyncCronEnabled: process.env.LLM_CATALOG_SYNC_CRON_ENABLED === 'true',
+  llmCatalogBootSyncEnabled: defaultOnBooleanFromEnv('LLM_CATALOG_BOOT_SYNC_ENABLED'),
   // Default OFF. Absent or any value other than the exact token `true` keeps
   // Codex subscription management and admission dark.
   codexSubscriptionEnabled: process.env.CONTROL_API_CODEX_SUBSCRIPTION_ENABLED === 'true',
@@ -931,6 +1033,27 @@ export const config: Config = {
     100
   ),
   llmCatalogSyncProviderMinLive: nonNegativeIntegerFromEnv('LLM_CATALOG_SYNC_PROVIDER_MIN_LIVE', 0),
+  llmCatalogAutoEnableMaxPerProviderPerRun: boundedIntegerFromEnv(
+    'LLM_CATALOG_AUTO_ENABLE_MAX_PER_PROVIDER_PER_RUN',
+    100,
+    LLM_CATALOG_AUTO_ENABLE_MAX_CAP
+  ),
+  llmCatalogAutoEnableMaxPerRun: boundedIntegerFromEnv(
+    'LLM_CATALOG_AUTO_ENABLE_MAX_PER_RUN',
+    300,
+    LLM_CATALOG_AUTO_ENABLE_MAX_CAP
+  ),
+  llmCatalogPruneStaleGraceMs: intervalMsFromEnv(
+    'LLM_CATALOG_PRUNE_STALE_GRACE_MS',
+    7 * 24 * 60 * 60 * 1000,
+    LLM_CATALOG_PRUNE_MIN_GRACE_MS,
+    LLM_CATALOG_PRUNE_MAX_GRACE_MS
+  ),
+  llmCatalogPruneMaxPerRun: boundedIntegerFromEnv(
+    'LLM_CATALOG_PRUNE_MAX_PER_RUN',
+    50,
+    LLM_CATALOG_PRUNE_MAX_CAP
+  ),
   // How often to re-assert the platform image-pull credential. This is a standing
   // invariant, not a fast path: a WorkflowRecipe created by `kubectl apply` or the WRC
   // `deploy_recipe` tool never touches control-api, so the credential has to be there
@@ -946,6 +1069,14 @@ export const config: Config = {
     'REGISTRY_PULL_SECRET_RECONCILE_INTERVAL_MS',
     600_000,
     REGISTRY_PULL_SECRET_RECONCILE_MIN_INTERVAL_MS
+  ),
+  // Shared OAuth grant sweep: purges `context`-scope grants that no Context enables any
+  // more. Always on. Each tick is one Context list plus one delete per Context, so the
+  // floor only rules out a hot loop.
+  oauthSharedGrantSweepIntervalMs: intervalMsFromEnv(
+    'OAUTH_SHARED_GRANT_SWEEP_INTERVAL_MS',
+    600_000,
+    OAUTH_SHARED_GRANT_SWEEP_MIN_INTERVAL_MS
   ),
   // OAuth proactive-refresh cron (mini-spec L). Default OFF: `=== 'true'`, so the
   // sweep stays dark until an operator opts in after e2e.
@@ -1216,17 +1347,50 @@ export const config: Config = {
   // 1 + floor(48000/15000) = 4 calls per rpc-proxy instance; rpc-proxy runs
   // replicas: 2 (deploy/base/rpc-proxy/rpc-proxy.yaml) with per-instance
   // dedup, so the mechanism alone can emit 8 calls / 48s (10.0/min) per
-  // host. Desktop prewarm adds a burst of up to 3 calls per device.
+  // host. The desktop wakes on demand: up to 3 automatic calls per device
+  // and minute (open, availability, one 45s re-emission) plus user gestures
+  // (up to 3 per Retry click, 1 per explicit pick of a held host). A
+  // not-stateless answer leaves the host idle, so each new opening of its
+  // chats asks again, spaced only by the desktop's 5s fresh floor: up to
+  // 1 + 12 = 13 calls per device and minute.
   // Middleware order in routes/rpc-access/hosts.ts is limiter BEFORE
   // handler, and the hostWakeCoalesceWindowMs coalescer runs INSIDE the
   // handler (it coalesces annotation projections, not calls) — coalesced
   // calls therefore still consume rate-limit budget, so this budget must
-  // cover RAW calls (the arithmetic above counts raw calls). 30/min is >=3x
-  // the single-hold mechanism volume and covers one held wake plus prewarm
-  // bursts from a few concurrent devices (4 x 3 = 12) plus a real message.
+  // cover RAW calls (the arithmetic above counts raw calls). 150/min is >=3x
+  // the single-hold mechanism volume and covers one held wake plus the
+  // worst-case desktop wakes of a few concurrent devices (4 x 13 = 52), one
+  // Retry click (3), one pick of a held host (1) and a real message (1): 67
+  // calls per minute in all.
   // Derivation is regression-guarded by test/config.hostWakeRateLimit.test.ts.
   hostWakeRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_WAKE_RL_PER_MIN', 150),
+  hostMessageRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_MESSAGE_RL_PER_MIN', 60),
+  hostRpcAdmissionRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_HOST_RPC_ADMISSION_RL_PER_MIN',
+    300
+  ),
   hostWakeCoalesceWindowMs: Number(process.env.CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS || 2000),
+  // Per Host, after the JWT. Ingest batches follow the Host's own activity, so
+  // the budget only stops a runaway publisher. Rebuild pages share a separate
+  // budget sized so a first attempt of the largest snapshot the service accepts
+  // (10 000 pages) still fits in the Host's 15 min rebuild hold; the hold counts
+  // from the first start, so a retried attempt of that size may not. The polls
+  // count in this budget too.
+  sessionCatalogIngestRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN',
+    600
+  ),
+  sessionCatalogRebuildRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN',
+    1200
+  ),
+  // Above the Host's 15 min rebuild hold, so a Host that gives up reports its
+  // own outcome before control-api times the rebuild out; it also covers a cold
+  // wake plus the largest snapshot.
+  sessionCatalogRebuildTimeoutMs: positiveIntegerFromEnv(
+    'SESSION_CATALOG_REBUILD_TIMEOUT_MS',
+    20 * 60 * 1000
+  ),
   approvalMediumChallengeTtlSec: Number(
     process.env.WORKFLOW_APPROVAL_MEDIUM_CHALLENGE_TTL_SEC || 60 * 60
   ),
@@ -1282,17 +1446,34 @@ export const config: Config = {
     100000
   ),
   entityChangeStreamPollMs: boundedIntegerEnv('ENTITY_CHANGE_STREAM_POLL_MS', 1000, 250, 5000),
-  entityChangeUserVisibilityRefreshMs: boundedIntegerEnv(
-    'ENTITY_CHANGE_USER_VISIBILITY_REFRESH_MS',
-    4000,
-    1000,
-    5000
-  ),
   entityChangeStreamHeartbeatMs: boundedIntegerEnv(
     'ENTITY_CHANGE_STREAM_HEARTBEAT_MS',
     20 * 1000,
     1000,
     60 * 1000
+  ),
+  // Kept apart from ENTITY_CHANGE_STREAM_HEARTBEAT_MS (ceiling 60 s): the value
+  // travels in the watch `ready` frame, and the desktop treats a `ready` whose
+  // heartbeat is outside [5 s, 25 s] as invalid and reopens.
+  gfsWatchHeartbeatMs: warnedBoundedIntegerEnv(
+    'GFS_WATCH_HEARTBEAT_MS',
+    20 * 1000,
+    5 * 1000,
+    25 * 1000
+  ),
+  gfsWatchMaxConnections: warnedBoundedIntegerEnv(
+    'GFS_WATCH_MAX_CONNECTIONS',
+    GFS_WATCH_MAX_CONNECTIONS,
+    1,
+    10000
+  ),
+  // Ceiling well under the process default: one desktop holds one stream, so a
+  // larger per-principal cap only lets a single account crowd out the replica.
+  gfsWatchMaxConnectionsPerPrincipal: warnedBoundedIntegerEnv(
+    'GFS_WATCH_MAX_CONNECTIONS_PER_PRINCIPAL',
+    GFS_WATCH_MAX_CONNECTIONS_PER_PRINCIPAL,
+    1,
+    64
   ),
   entityChangeStreamMaxLifetimeMs: boundedIntegerEnv(
     'ENTITY_CHANGE_STREAM_MAX_LIFETIME_MS',
@@ -1332,11 +1513,7 @@ export const config: Config = {
     'CONTROL_API_OAUTH_STATE_HMAC_SECRET',
     'dev-oauth-state-hmac-secret-32-bytes-pad'
   ),
-  oauthEncryptionKey: requiredOrDevDefault(
-    'CONTROL_API_OAUTH_ENCRYPTION_KEY',
-    // 32-byte hex-encoded dev key (AES-256-GCM). Prod must override.
-    '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff'
-  ),
+  oauthEncryptionKey,
   // Optional: when set, used verbatim as the origin of the public OAuth callback
   // URL (the redirect_uri). Empty → derive from the request Host (local dev).
   oauthCallbackBaseUrl: process.env.CONTROL_API_OAUTH_CALLBACK_BASE_URL ?? '',
@@ -1391,9 +1568,9 @@ export const config: Config = {
   wfcServiceUrlTemplate:
     process.env.CONTROL_API_WFC_SERVICE_URL_TEMPLATE ||
     'http://wfc-{hash}.mcp-host.svc.cluster.local:8086',
-  // Plugin image-host allowlist (Phase 2.3). Permissive default = current
-  // fleet hosts + registry.evenfire.ai; enforce defaults to false (audit
-  // mode). NOT parseCsvList — that lowercases, which would corrupt prefixes.
+  // Plugin image-host allowlist (Phase 2.3). Default from @clerum/image-policy:
+  // the deploy/base list plus registry.evenfire.ai/; enforce defaults to false
+  // (audit mode). NOT parseCsvList — that lowercases, which would corrupt prefixes.
   allowedPluginImagePrefixes: (
     process.env.CONTROL_API_ALLOWED_IMAGE_PREFIXES ??
     [...DEFAULT_ALLOWED_PLUGIN_IMAGE_PREFIXES].join(',')

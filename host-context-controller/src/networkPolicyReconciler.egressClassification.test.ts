@@ -29,6 +29,7 @@ const resolve4Mock = vi.mocked(dns.resolve4) as unknown as Mock
 vi.mock('./config', () => ({
   config: {
     namespace: 'mcp-server',
+    k8sRequestTimeoutMs: 30_000,
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
@@ -136,7 +137,6 @@ const server: McpServerCRD = {
   name: 'classify-mcp',
   namespace: 'mcp-server',
   spec: {
-    contextRef: 'dev',
     image: 'classify:latest',
     transport: { type: 'streamableHttp', url: 'http://classify:3000', port: 3000 },
     egressBindings: [{ dns: 'api.example.com', port: 443 }],
@@ -446,7 +446,9 @@ describe('#513: a non-DNS exception inside the resolve block is not a DNS condit
     expect(mockApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'ext-egress-classify-mcp-a.example.com-443' })
     )
-    expect(mockApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith(
+    expect(
+      mockApi.deleteNamespacedNetworkPolicy.mock.calls.map(([params]) => params)
+    ).not.toContainEqual(
       expect.objectContaining({ name: 'ext-egress-classify-mcp-b.example.com-443' })
     )
   })

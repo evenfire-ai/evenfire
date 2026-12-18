@@ -2,7 +2,7 @@
  * Workload Recipes Controller (WRC) configuration.
  * Follows the same env-config pattern as host-context-controller/src/config.ts
  */
-import { registryHostFromUrl } from '@clerum/workflow-runtime-core'
+import { STATUS_OUTPUT_MAX_CHARS, registryHostFromUrl } from '@clerum/workflow-runtime-core'
 
 export interface DbConfig {
   connectionString?: string
@@ -58,6 +58,14 @@ export interface OperatorConfig {
    */
   pluginWorkloadSdkEnabled: boolean
   grokSubscriptionEnabled: boolean
+  /**
+   * profile-ui origin forwarded to workflow pods for EvenDrive web links, and
+   * whether a loopback origin may be used. WRC only forwards both values and
+   * validates neither: checking the origin, and refusing a loopback one
+   * without the flag, is left to the consumer in the pod.
+   */
+  profileUiBaseUrl: string | undefined
+  allowLoopbackProfileUi: boolean
   maxWorkflowSteps: number
   workflowMaxWorkloadsPerRecipe: number
   workflowUiEgressInternalMaxItems: number
@@ -118,7 +126,8 @@ export const DEFAULT_WORKFLOW_DEFAULT_RUN_DURATION_SECONDS = 60 * 60
 export const DEFAULT_WORKFLOW_MAX_RUN_DURATION_SECONDS = 24 * 60 * 60
 export const DEFAULT_WORKFLOW_STEP_OUTPUT_PREVIEW_MAX_CHARS = 32 * 1024
 export const MIN_WORKFLOW_STEP_OUTPUT_PREVIEW_MAX_CHARS = 1024
-export const MAX_WORKFLOW_STEP_OUTPUT_PREVIEW_MAX_CHARS = 64 * 1024
+/** The coordinator cuts step output to this length before reporting it. */
+export const MAX_WORKFLOW_STEP_OUTPUT_PREVIEW_MAX_CHARS = STATUS_OUTPUT_MAX_CHARS
 export const DEFAULT_RUNTIME_TOKEN_TTL_SECONDS = 15 * 60
 export const DEFAULT_RUNTIME_TOKEN_REFRESH_BEFORE_SECONDS = 5 * 60
 export const DEFAULT_RUNTIME_EGRESS_DNS_OVERLAP_SECONDS = 5 * 60
@@ -126,7 +135,7 @@ export const MIN_RUNTIME_EGRESS_DNS_OVERLAP_SECONDS = 30
 export const MAX_RUNTIME_EGRESS_DNS_OVERLAP_SECONDS = 60 * 60
 
 // issue #299: external egress accumulator knobs.
-export const DEFAULT_EXTERNAL_EGRESS_OVERLAP_SECONDS = 5 * 60
+export const DEFAULT_EXTERNAL_EGRESS_OVERLAP_SECONDS = 60 * 60
 export const MIN_EXTERNAL_EGRESS_OVERLAP_SECONDS = 30
 export const MAX_EXTERNAL_EGRESS_OVERLAP_SECONDS = 60 * 60
 export const DEFAULT_EXTERNAL_EGRESS_REFRESH_INTERVAL_SECONDS = 60
@@ -135,9 +144,9 @@ export const MAX_EXTERNAL_EGRESS_REFRESH_INTERVAL_SECONDS = 60 * 60
 export const DEFAULT_EXTERNAL_EGRESS_REFRESH_FLOOR_SECONDS = 5
 export const MIN_EXTERNAL_EGRESS_REFRESH_FLOOR_SECONDS = 1
 export const MAX_EXTERNAL_EGRESS_REFRESH_FLOOR_SECONDS = 60 * 60
-export const DEFAULT_EXTERNAL_EGRESS_MAX_ENTRIES = 128
+export const DEFAULT_EXTERNAL_EGRESS_MAX_ENTRIES = 256
 export const MIN_EXTERNAL_EGRESS_MAX_ENTRIES = 8
-// Audit L2 + R1-M1: this is a coarse COUNT alarm cap (default 128). The real
+// Audit L2 + R1-M1: this is a coarse COUNT alarm cap (default 256). The real
 // bound on annotation size — STATE **and** TARGETS together under Kubernetes'
 // 256KB total-annotation limit — is enforced by the core's byte-aware eviction
 // (MAX_ANNOTATION_BYTES in network-policy-core), which trims long-FQDN sets well
@@ -368,6 +377,10 @@ export function loadConfig(): OperatorConfig {
     enableSnippetRuntime: getEnvBool('WRC_ENABLE_SNIPPET_RUNTIME', false),
     pluginWorkloadSdkEnabled: getEnvBool('PLUGIN_WORKLOAD_SDK_ENABLED', false),
     grokSubscriptionEnabled: getEnvBool('WRC_GROK_SUBSCRIPTION_ENABLED', false),
+    profileUiBaseUrl: process.env.WRC_PROFILE_UI_BASE_URL?.trim() || undefined,
+    // Exactly "true", surrounding whitespace ignored: the flag lets loopback
+    // links out of the cluster, so a looser spelling must not turn it on.
+    allowLoopbackProfileUi: process.env.WRC_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
     maxWorkflowSteps: workflowMaxSteps,
     workflowMaxWorkloadsPerRecipe,
     workflowUiEgressInternalMaxItems,

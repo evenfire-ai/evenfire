@@ -41,7 +41,6 @@ const NON_SECRET_REFERENCE_PATHS = new Set([
   'host.yaml:spec.model.connectionRef',
   'llmhook.yaml:spec.target.image.ref',
   'mcpserver.yaml:spec.auth.secretKey',
-  'mcpserver.yaml:spec.contextRef',
   'mcpserver.yaml:spec.envSecret.keys[].secretKey',
   'workflowrecipe.yaml:spec.agent.soulRef',
   'workflowrecipe.yaml:spec.agent.soulRef.storageRef',
@@ -53,6 +52,11 @@ const NON_SECRET_REFERENCE_PATHS = new Set([
   'workflowrecipe.yaml:spec.webhooks[].workloadRef',
   'workflowrecipe.yaml:spec.workloads[].envSecret.keys[].secretKey',
   'workflowrecipe.yaml:status.pluginWorkloadSdk.defaultTargetRef',
+  // Records the workflow recipes controller writes (issue #1349), not Secret
+  // references: a map of workload id to the sha256 digest of the denied Secret
+  // versions, and a boolean. Neither holds a Secret name.
+  'workflowrecipe.yaml:status.secretOwnershipRevocations',
+  'workflowrecipe.yaml:status.terminalRunTeardown.noSecretBearingWorkloads',
   'workflowrecipepolicy.yaml:spec.allowContextRef',
 ])
 

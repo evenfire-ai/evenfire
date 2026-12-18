@@ -7,6 +7,7 @@ import {
   createMcpAuthorityPollFailureOptions,
   createMcpAuthorityStalenessDeadline,
   isMcpAuthorityStale,
+  runContextMapperPoll,
   startContextMapperPolling,
   stopContextMapperPolling,
 } from '../main'
@@ -17,14 +18,16 @@ import {
   replaceAuthoritativeMcpFleet,
   runAuthoritativeMcpInitialization,
 } from '../mcp/authoritativeFleet'
-import { handleMcpAuthorityPollFailure } from '../mcp/authorityLifecycle'
+import {
+  type McpAuthorityPollFailureDisposition,
+  handleMcpAuthorityPollFailure,
+} from '../mcp/authorityLifecycle'
 import { McpManager } from '../mcp/manager'
 import type { McpServerInfo } from '../types'
 
 function readyServer(overrides: Partial<McpServerInfo> = {}): McpServerInfo {
   return {
     name: 'secured-server',
-    contextRef: 'production',
     transport: { type: 'streamableHttp', url: 'http://secured-server.test/mcp' },
     auth: { type: 'bearer', secretRef: 'secured-server-auth' },
     enabled: true,
@@ -652,6 +655,376 @@ describe('context-mapper polling lifecycle', () => {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+})
+
+/**
+ * Issue #1350: compose the real coalesced poll runner on setInterval(I), the
+ * absolute staleness deadline, the poll-failure classifier and the real poll
+ * body (runContextMapperPoll, #1491) with fake I/O: the first N fetches fail
+ * at the request timeout T and are classified; fetch N + 1 answers at exactly
+ * T, and the body records success only while the manager is still current.
+ * The last good answer is at t = 0 (latency 0, the worst case), so polls start
+ * on the ticks I, 2I, ... or, when T > I, on the trailing run that starts at the
+ * previous poll's timeout.
+ *
+ * t = 0 is a non-zero wall-clock time: the classifier treats a last success of
+ * 0 as "never", so a scenario anchored at epoch 0 could not reach its
+ * staleness branch. Reported times are relative to t = 0.
+ */
+describe('staleness deadline survives N missed polls', () => {
+  const ORIGIN_MS = 1_000_000
+
+  interface MissedPollScenario {
+    intervalMs: number
+    timeoutMs: number
+    stalenessMs: number
+    missedPolls: number
+    /**
+     * How late the absolute deadline observes the clock. A timer that fires
+     * late lets a poll failure that completes at or after S reach the
+     * classifier first.
+     */
+    deadlineLagMs?: number
+  }
+
+  function startMissedPollScenario({
+    intervalMs,
+    timeoutMs,
+    stalenessMs,
+    missedPolls,
+    deadlineLagMs = 0,
+  }: MissedPollScenario) {
+    vi.useFakeTimers()
+    vi.setSystemTime(ORIGIN_MS)
+    const elapsed = (): number => Date.now() - ORIGIN_MS
+
+    const starts: number[] = []
+    const dispositions: McpAuthorityPollFailureDisposition[] = []
+    const classifierRevocations: string[] = []
+    const expiries: number[] = []
+    let dispositionsAtExpiry: McpAuthorityPollFailureDisposition[] | null = null
+    let revoked = false
+    let lastSuccessAt = 0
+    let successAt: number | null = null
+    let recoveryAnsweredAt: number | null = null
+    let calls = 0
+    let initializations = 0
+    // The published manager; a revocation withdraws it.
+    const fleetManager = { fleet: 'published' }
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+
+    // Mirrors stopContextMapperPolling: stop the runner and clear its producer.
+    const stopPolling = (): void => {
+      runner.stop()
+      if (pollTimer !== null) clearInterval(pollTimer)
+      pollTimer = null
+    }
+
+    const deadline = createMcpAuthorityStalenessDeadline(
+      stalenessMs,
+      () => {
+        expiries.push(elapsed())
+        dispositionsAtExpiry = [...dispositions]
+        revoked = true
+        // revokeMcpAuthorityState stops polling first.
+        stopPolling()
+      },
+      () => Date.now() - deadlineLagMs
+    )
+
+    const runner = createCoalescedPollRunner(() =>
+      runContextMapperPoll({
+        getManager: () => (revoked ? null : fleetManager),
+        isShuttingDown: () => false,
+        initialize: async () => {
+          initializations += 1
+        },
+        pollServers: async () => {
+          const call = ++calls
+          starts.push(elapsed())
+          await new Promise<void>(resolve => setTimeout(resolve, timeoutMs))
+          if (call <= missedPolls) {
+            throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+          }
+          recoveryAnsweredAt = elapsed()
+          // Stop before resolving so the runner's trailing re-trigger sees
+          // `stopped` and no later poll re-arms the deadline.
+          stopPolling()
+          return { servers: [] }
+        },
+        reconcile: async () => {},
+        recordSuccess: () => {
+          lastSuccessAt = Date.now()
+          successAt = elapsed()
+          deadline.recordSuccess(lastSuccessAt)
+        },
+        onFailure: error => {
+          dispositions.push(
+            handleMcpAuthorityPollFailure(error, {
+              hasPublishedManager: () => !revoked,
+              lastSuccessAt: () => lastSuccessAt,
+              now: () => Date.now(),
+              maxStalenessMs: stalenessMs,
+              revoke: reason => {
+                classifierRevocations.push(reason)
+                revoked = true
+                stopPolling()
+                deadline.clear()
+              },
+              onCallerAuthorizationRejected: () => {},
+              onInventoryAuthorityRevoked: () => {},
+              onUnavailable: () => {},
+            })
+          )
+        },
+      })
+    )
+
+    lastSuccessAt = ORIGIN_MS
+    deadline.recordSuccess(ORIGIN_MS)
+    pollTimer = setInterval(() => runner.trigger(), intervalMs)
+
+    return {
+      starts,
+      dispositions,
+      classifierRevocations,
+      expiries,
+      get dispositionsAtExpiry() {
+        return dispositionsAtExpiry
+      },
+      get successAt() {
+        return successAt
+      },
+      get recoveryAnsweredAt() {
+        return recoveryAnsweredAt
+      },
+      get calls() {
+        return calls
+      },
+      get initializations() {
+        return initializations
+      },
+      dispose: () => {
+        stopPolling()
+        deadline.clear()
+        vi.clearAllTimers()
+        vi.useRealTimers()
+      },
+    }
+  }
+
+  const unavailable = (count: number) => Array(count).fill('unavailable')
+
+  it.each([
+    {
+      name: 'I=30000 T=10000 N=2 at the validator minimum',
+      scenario: { intervalMs: 30_000, timeoutMs: 10_000, stalenessMs: 101_000, missedPolls: 2 },
+      starts: [30_000, 60_000, 90_000],
+      answerAt: 100_000,
+    },
+    {
+      name: 'I=30000 T=10000 N=2 one ms past the answer',
+      scenario: { intervalMs: 30_000, timeoutMs: 10_000, stalenessMs: 100_001, missedPolls: 2 },
+      starts: [30_000, 60_000, 90_000],
+      answerAt: 100_000,
+    },
+    {
+      name: 'I=7000 T=10000 N=2 (trailing runs) at the validator minimum',
+      scenario: { intervalMs: 7_000, timeoutMs: 10_000, stalenessMs: 38_000, missedPolls: 2 },
+      starts: [7_000, 17_000, 27_000],
+      answerAt: 37_000,
+    },
+    {
+      name: 'I=7000 T=10000 N=2 (trailing runs) one ms past the answer',
+      scenario: { intervalMs: 7_000, timeoutMs: 10_000, stalenessMs: 37_001, missedPolls: 2 },
+      starts: [7_000, 17_000, 27_000],
+      answerAt: 37_000,
+    },
+    {
+      name: 'the 180000 default absorbs N=4',
+      scenario: { intervalMs: 30_000, timeoutMs: 10_000, stalenessMs: 180_000, missedPolls: 4 },
+      starts: [30_000, 60_000, 90_000, 120_000, 150_000],
+      answerAt: 160_000,
+    },
+  ])('survives: $name', async ({ scenario, starts, answerAt }) => {
+    const run = startMissedPollScenario(scenario)
+    try {
+      await vi.advanceTimersByTimeAsync(answerAt)
+
+      expect(run.starts).toEqual(starts)
+      expect(run.calls).toBe(scenario.missedPolls + 1)
+      expect(run.dispositions).toEqual(unavailable(scenario.missedPolls))
+      expect(run.recoveryAnsweredAt).toBe(answerAt)
+      expect(run.successAt).toBe(answerAt)
+      expect(run.expiries).toEqual([])
+      expect(run.classifierRevocations).toEqual([])
+      // Polling is stopped: only the re-armed deadline is pending.
+      expect(vi.getTimerCount()).toBe(1)
+
+      // The deadline was re-armed by the recovery answer: it fires once, at
+      // successAt + S, and nothing else polls in between.
+      await vi.advanceTimersByTimeAsync(scenario.stalenessMs)
+      expect(run.expiries).toEqual([answerAt + scenario.stalenessMs])
+      expect(run.calls).toBe(scenario.missedPolls + 1)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  it.each([
+    {
+      name: 'I=30000 T=10000 N=2 one ms before the answer',
+      scenario: { intervalMs: 30_000, timeoutMs: 10_000, stalenessMs: 99_999, missedPolls: 2 },
+      starts: [30_000, 60_000, 90_000],
+      answerAt: 100_000,
+    },
+    {
+      name: 'I=7000 T=10000 N=2 (trailing runs) one ms before the answer',
+      scenario: { intervalMs: 7_000, timeoutMs: 10_000, stalenessMs: 36_999, missedPolls: 2 },
+      starts: [7_000, 17_000, 27_000],
+      answerAt: 37_000,
+    },
+  ])('revokes at the deadline: $name', async ({ scenario, starts, answerAt }) => {
+    const run = startMissedPollScenario(scenario)
+    try {
+      await vi.advanceTimersByTimeAsync(scenario.stalenessMs)
+
+      expect(run.expiries).toEqual([scenario.stalenessMs])
+      // The classifier saw only `unavailable` before the expiry, so the
+      // revocation is the deadline's.
+      expect(run.dispositionsAtExpiry).toEqual(unavailable(scenario.missedPolls))
+      expect(run.classifierRevocations).toEqual([])
+      expect(run.starts).toEqual(starts)
+
+      // The in-flight recovery answer still arrives, but after the revocation it
+      // records no success and arms no second deadline.
+      await vi.advanceTimersByTimeAsync(answerAt - scenario.stalenessMs)
+      expect(run.recoveryAnsweredAt).toBe(answerAt)
+      expect(run.successAt).toBeNull()
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(scenario.stalenessMs)
+      expect(run.expiries).toEqual([scenario.stalenessMs])
+    } finally {
+      run.dispose()
+    }
+  })
+
+  it('revokes at the 180000 default deadline after N=5 missed polls', async () => {
+    const run = startMissedPollScenario({
+      intervalMs: 30_000,
+      timeoutMs: 10_000,
+      stalenessMs: 180_000,
+      missedPolls: 5,
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(180_000)
+
+      // The deadline coincides with a tick, so the call count is not asserted.
+      expect(run.expiries).toEqual([180_000])
+      expect(run.dispositionsAtExpiry).toEqual(unavailable(5))
+      expect(run.classifierRevocations).toEqual([])
+
+      await vi.advanceTimersByTimeAsync(180_000)
+      expect(run.expiries).toEqual([180_000])
+      expect(run.successAt).toBeNull()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  it('T8.1 an answer that arrives after the deadline revoked records no success', async () => {
+    const run = startMissedPollScenario({
+      intervalMs: 30_000,
+      timeoutMs: 10_000,
+      stalenessMs: 99_999,
+      missedPolls: 2,
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(100_000)
+
+      expect(run.expiries).toEqual([99_999])
+      // Witness: the recovery fetch answered, so the poll body ran to its end.
+      expect(run.recoveryAnsweredAt).toBe(100_000)
+      expect(run.successAt).toBeNull()
+      expect(run.initializations).toBe(0)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  // The witness for the `classifierRevocations` assertions above: the
+  // classifier revokes a failure that completes at or after S, here because
+  // the deadline timer observes the clock 5 s late.
+  it('the classifier revokes a poll failure that completes at S before a late deadline fires', async () => {
+    const run = startMissedPollScenario({
+      intervalMs: 30_000,
+      timeoutMs: 10_000,
+      stalenessMs: 70_000,
+      missedPolls: 3,
+      deadlineLagMs: 5_000,
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(70_000)
+
+      expect(run.starts).toEqual([30_000, 60_000])
+      expect(run.dispositions).toEqual(['unavailable', 'authority_stale'])
+      expect(run.classifierRevocations).toEqual(['authority_stale'])
+      expect(run.expiries).toEqual([])
+
+      // The revocation cleared the deadline and stopped polling.
+      await vi.advanceTimersByTimeAsync(70_000)
+      expect(run.expiries).toEqual([])
+      expect(run.calls).toBe(2)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      run.dispose()
+    }
+  })
+})
+
+describe('runContextMapperPoll (#1491)', () => {
+  it('T8.2 a cold start calls initialize and nothing else', async () => {
+    const calls: string[] = []
+    await runContextMapperPoll({
+      getManager: () => null,
+      isShuttingDown: () => false,
+      initialize: async () => {
+        calls.push('initialize')
+      },
+      pollServers: async () => {
+        calls.push('pollServers')
+        return { servers: [] }
+      },
+      reconcile: async () => {
+        calls.push('reconcile')
+      },
+      recordSuccess: () => calls.push('recordSuccess'),
+      onFailure: () => calls.push('onFailure'),
+    })
+
+    expect(calls).toEqual(['initialize'])
+  })
+
+  it('a current answer is reconciled into the manager the poll started with, then recorded', async () => {
+    const manager = { fleet: 'current' }
+    const calls: unknown[] = []
+    await runContextMapperPoll({
+      getManager: () => manager,
+      isShuttingDown: () => false,
+      initialize: async () => {
+        calls.push('initialize')
+      },
+      pollServers: async () => ({ servers: [] }),
+      reconcile: async (_servers, target) => {
+        calls.push(target)
+      },
+      recordSuccess: () => calls.push('recordSuccess'),
+      onFailure: () => calls.push('onFailure'),
+    })
+
+    expect(calls).toEqual([manager, 'recordSuccess'])
   })
 })
 
@@ -1955,7 +2328,6 @@ describe('reconcileAuthoritativeMcpSnapshot', () => {
         url: 'http://secured-server.test/mcp',
         type: 'streamableHttp',
       },
-      contextRef: 'production',
       name: 'secured-server',
       auth: { secretKey: 'token', secretRef: 'secured-server-auth', type: 'bearer' },
       status: { ready: true, deployed: true },

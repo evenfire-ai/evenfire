@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChatComposerStateContextValue } from '@contexts/ChatComposerStateContext'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
@@ -13,6 +13,7 @@ import {
   GROK_COMPOSER_MAX_IMAGE_BYTES,
 } from '@constants/attachments'
 import type { HostModelsResult } from '@hooks/useChatStore'
+import type { ComposerDraftWriteResult } from '@hooks/useComposerDraft'
 import { readComposerFile } from '@lib/composerFileAdmission'
 import {
   type ImageInputDecision,
@@ -22,6 +23,7 @@ import type { WorkflowRecipeListResult } from '../../../../../src/types'
 import type {
   ComposerFileAttachment,
   ComposerImageAttachment,
+  ComposerReferenceAttachment,
   FailedAgentSend,
 } from '../../../uiTypes'
 import { ComposerPanel } from '../ComposerPanel'
@@ -37,20 +39,40 @@ const composerState: ChatComposerStateContextValue = {
   composerFileAttachments: [],
   composerFileRefusals: [],
   composerReferenceAttachments: [],
+  composerAttachmentOwnerKey: JSON.stringify(['ordinary-saved-composer']),
   agentSending: false,
   agentError: null,
   failedAgentSend: null,
   activeChatId: null,
+  workspaceChatTabId: null,
   activeMessageCount: 0,
   composerFocusRequestId: 0,
   requestComposerFocus: vi.fn(),
 }
+const hostModelSelectionCalls: Array<[string, string]> = []
+const navigationSelectionState: { selectedAgent: string | null } = { selectedAgent: 'agent-1' }
+const agentFilesPickerMock = vi.hoisted(() => ({
+  sharedFilesByContext: {} as Record<
+    string,
+    { loaded: boolean; loading: boolean; items: unknown[] }
+  >,
+  agentContextByName: {} as Record<string, string>,
+  onAdd: undefined as ((attachments: ComposerReferenceAttachment[]) => void) | undefined,
+}))
 
-const draftState = { value: '', set: vi.fn() }
+const draftState = {
+  value: '',
+  set: vi.fn<(value: string) => ComposerDraftWriteResult>(() => ({ accepted: true })),
+}
 
 /** Stable action spies so guard tests can assert what did (not) reach the controller. */
 const actionsMock = {
   clearComposerSendError: vi.fn(),
+  captureComposerImageReadOwner: vi.fn(() => ({
+    ownerKey: composerState.composerAttachmentOwnerKey!,
+    clearGeneration: 0,
+    acceptedAgentRef: 'agent-x',
+  })),
   handleAddComposerImageAttachments: vi.fn(),
   handleUpdateComposerImageAttachment: vi.fn(),
   handleRemoveComposerImageAttachment: vi.fn(),
@@ -58,6 +80,7 @@ const actionsMock = {
   handleRemoveComposerFileAttachment: vi.fn(),
   handleAddComposerReferenceAttachments: vi.fn(),
   handleRemoveComposerReferenceAttachment: vi.fn(),
+  handleClearComposerAttachments: vi.fn(),
   handleSendAgentMessage: vi.fn(),
   handleRetryFailedAgentSend: vi.fn(),
   handleRecoverFailedAgentSend: vi.fn(),
@@ -77,23 +100,26 @@ vi.mock('@contexts/McpRuntimeContext', () => ({
 }))
 
 vi.mock('@contexts/NavigationContext', () => ({
-  useNavigationContext: () => ({ selectedAgent: 'agent-1' }),
+  useNavigationContext: () => navigationSelectionState,
 }))
 
 vi.mock('@hooks/domain/useContextsDataController', () => ({
-  useContextsDataController: () => ({ sharedFilesByContext: {}, refreshSharedFiles: vi.fn() }),
+  useContextsDataController: () => ({
+    sharedFilesByContext: agentFilesPickerMock.sharedFilesByContext,
+    refreshSharedFiles: vi.fn(),
+  }),
 }))
 
 vi.mock('@hooks/domain/useMcpServersDataController', () => ({
   useMcpServersDataController: () => ({
     selectedAgentMcpServers: [],
-    agentContextByName: {},
+    agentContextByName: agentFilesPickerMock.agentContextByName,
     refresh: vi.fn(),
   }),
 }))
 
 vi.mock('@hooks/useComposerDraft', () => ({
-  useComposerDraft: () => [draftState.value, draftState.set],
+  useComposerDraft: () => [draftState.value, draftState.set, null],
 }))
 
 /**
@@ -112,6 +138,7 @@ const composerModelState = {
   loading: false,
   saving: false,
   error: null as string | null,
+  loadError: null as string | null,
   state: 'ready' as 'unloaded' | 'loading' | 'ready' | 'unavailable',
   effectiveModel: 'claude-haiku-4-5',
   intentModel: null as string | null,
@@ -129,16 +156,30 @@ const composerModelState = {
 }
 
 vi.mock('@hooks/useHostModels', () => ({
-  useHostModels: () => composerModelState,
+  useHostModels: (agentRef: string, chatId: string) => {
+    hostModelSelectionCalls.push([agentRef, chatId])
+    return composerModelState
+  },
 }))
-vi.mock('../ComposerAgentFilesModal', () => ({ ComposerAgentFilesModal: () => null }))
+vi.mock('../ComposerAgentFilesModal', () => ({
+  ComposerAgentFilesModal: (props: {
+    onAdd: (attachments: ComposerReferenceAttachment[]) => void
+  }) => {
+    agentFilesPickerMock.onAdd = props.onAdd
+    return null
+  },
+}))
 const globalFilesMock = vi.hoisted(() => ({
   showComposerItem: false,
+  showAgentFiles: false,
   modalProps: undefined as { attachedIds: readonly string[] } | undefined,
 }))
 
 vi.mock('@constants/agentFeatures', async importOriginal => ({
   ...(await importOriginal<typeof import('@constants/agentFeatures')>()),
+  get SHOW_AGENT_FILES_UI() {
+    return globalFilesMock.showAgentFiles
+  },
   get SHOW_GLOBAL_FILE_SYSTEM_COMPOSER_ITEM() {
     return globalFilesMock.showComposerItem
   },
@@ -179,9 +220,15 @@ afterEach(() => {
   cleanup()
   annotationCanvasMock.onSave = undefined
   globalFilesMock.showComposerItem = false
+  globalFilesMock.showAgentFiles = false
+  agentFilesPickerMock.sharedFilesByContext = {}
+  agentFilesPickerMock.agentContextByName = {}
+  agentFilesPickerMock.onAdd = undefined
   globalFilesMock.modalProps = undefined
   draftState.value = ''
   draftState.set.mockReset()
+  navigationSelectionState.selectedAgent = 'agent-1'
+  hostModelSelectionCalls.length = 0
   Object.assign(composerState, {
     composerImageAttachments: [],
     composerFileAttachments: [],
@@ -191,6 +238,10 @@ afterEach(() => {
     agentError: null,
     failedAgentSend: null,
     activeChatId: null,
+    workspaceChatTabId: null,
+    composerDraftOwnerId: null,
+    composerAttachmentOwnerKey: JSON.stringify(['ordinary-saved-composer']),
+    requiresWorkspaceDraftOwner: false,
     activeMessageCount: 0,
     composerFocusRequestId: 0,
   })
@@ -198,6 +249,7 @@ afterEach(() => {
     visualSendBlocked: false,
     canAttachImages: false,
     imageBlockMessage: null,
+    loadError: null,
     imageInput: { state: 'unknown', reason: 'model_unknown' },
     data: {
       provider: 'claude',
@@ -209,6 +261,7 @@ afterEach(() => {
     effectiveModel: 'claude-haiku-4-5',
   })
   for (const spy of Object.values(actionsMock)) spy.mockReset()
+  composerModelState.refresh.mockReset()
   delete (window as Partial<typeof window>).clerum
 })
 
@@ -221,6 +274,73 @@ describe.each([
   ['inline new-chat', true],
   ['docked conversation', false],
 ])('ComposerPanel %s', (_name, inline) => {
+  it('disables editing and Send while a feature blank has no exact workspace owner', () => {
+    composerState.requiresWorkspaceDraftOwner = true
+    const setDraft = vi.spyOn(draftState, 'set')
+    render(<ComposerPanel inline={inline} />)
+
+    expect((screen.getByTestId('chat-input') as HTMLTextAreaElement).disabled).toBe(true)
+    expect((screen.getByTestId('send-button') as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.keyDown(screen.getByTestId('chat-input'), { key: 'Enter', code: 'Enter' })
+    fireEvent.click(screen.getByTestId('send-button'))
+    expect(actionsMock.handleSendAgentMessage).not.toHaveBeenCalled()
+    expect(setDraft).not.toHaveBeenCalled()
+  })
+
+  it('keeps attachment feedback scoped to the composer owner', () => {
+    globalFilesMock.showComposerItem = true
+    const firstOwner = JSON.stringify(['workspace-composer', 'blank-owner-a'])
+    composerState.composerDraftOwnerId = 'blank-owner-a'
+    composerState.composerAttachmentOwnerKey = firstOwner
+    composerState.composerImageAttachments = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS },
+      (_, index) => attachedImage(`existing-${index}`, `existing-${index}.png`, 16)
+    )
+    const { rerender } = render(<ComposerPanel inline />)
+    fireEvent.change(document.querySelector('input[type="file"]')!, {
+      target: { files: [imageFile('overflow.png', 'image/png')] },
+    })
+    expect(screen.getByRole('alert').textContent).toContain(
+      `at most ${COMPOSER_MAX_ATTACHMENTS} attachments`
+    )
+
+    composerState.composerDraftOwnerId = 'blank-owner-b'
+    composerState.composerAttachmentOwnerKey = JSON.stringify([
+      'workspace-composer',
+      'blank-owner-b',
+    ])
+    composerState.composerImageAttachments = []
+    rerender(<ComposerPanel inline />)
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    composerState.composerImageAttachments = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS },
+      (_, index) => attachedImage(`second-${index}`, `second-${index}.png`, 16)
+    )
+    rerender(<ComposerPanel inline />)
+    fireEvent.change(document.querySelector('input[type="file"]')!, {
+      target: { files: [imageFile('second-overflow.png', 'image/png')] },
+    })
+    expect(screen.getByRole('alert').textContent).toContain(
+      `at most ${COMPOSER_MAX_ATTACHMENTS} attachments`
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /EvenDrive/ }))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    composerState.composerDraftOwnerId = 'blank-owner-a'
+    composerState.composerAttachmentOwnerKey = firstOwner
+    composerState.composerImageAttachments = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS },
+      (_, index) => attachedImage(`existing-${index}`, `existing-${index}.png`, 16)
+    )
+    rerender(<ComposerPanel inline />)
+    expect(screen.getByRole('alert').textContent).toContain(
+      `at most ${COMPOSER_MAX_ATTACHMENTS} attachments`
+    )
+  })
+
   it('grows, caps scrolling, and shrinks its text viewport without covering it with actions', () => {
     const { container, rerender } = render(<ComposerPanel inline={inline} />)
     const textarea = screen.getByTestId('chat-input') as HTMLTextAreaElement
@@ -303,6 +423,42 @@ describe.each([
     expect(textarea.selectionStart).toBe(4)
     expect(textarea.selectionEnd).toBe(8)
     otherInput.remove()
+  })
+
+  it('defers automatic RAF focus to compact navigation but preserves desktop and explicit focus', () => {
+    let frame: FrameRequestCallback | undefined
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frame = callback
+      return 17
+    })
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+    composerState.activeChatId = 'chat-1'
+
+    const first = render(<ComposerPanel inline />)
+    const trigger = document.createElement('button')
+    trigger.className = 'compact-navigation-toggle'
+    document.body.append(trigger)
+    trigger.focus()
+    act(() => frame?.(0))
+    expect(document.activeElement).toBe(trigger)
+    first.unmount()
+    trigger.remove()
+
+    composerState.composerFocusRequestId = 1
+    frame = undefined
+    const explicit = render(<ComposerPanel inline />)
+    const textarea = screen.getByTestId('chat-input')
+    expect(document.activeElement).toBe(textarea)
+    act(() => frame?.(0))
+    expect(document.activeElement).toBe(textarea)
+    explicit.unmount()
+
+    composerState.composerFocusRequestId = 0
+    frame = undefined
+    render(<ComposerPanel inline />)
+    const desktopTextarea = screen.getByTestId('chat-input')
+    act(() => frame?.(0))
+    expect(document.activeElement).toBe(desktopTextarea)
   })
 })
 
@@ -396,6 +552,103 @@ describe('ComposerPanel reference submenu portaling', () => {
       expect.objectContaining({ type: 'plugin', name: 'plug-a', namespace: 'ns' }),
     ])
   })
+})
+
+describe('ComposerPanel Agent Files picker binding', () => {
+  it('rejects stale context from the same blank owner and accepts a fresh picker result', () => {
+    globalFilesMock.showAgentFiles = true
+    agentFilesPickerMock.agentContextByName = { 'agent-1': 'context-a', 'agent-2': 'context-b' }
+    agentFilesPickerMock.sharedFilesByContext = {
+      'context-a': { loaded: true, loading: false, items: [{}] },
+      'context-b': { loaded: true, loading: false, items: [{}] },
+    }
+    navigationSelectionState.selectedAgent = 'agent-1'
+    composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-a'])
+
+    const view = render(<ComposerPanel inline={false} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Agent Files' }))
+    const staleAdd = agentFilesPickerMock.onAdd
+    if (!staleAdd) throw new Error('The initial Agent Files picker did not bind its add action')
+    const referenceA: ComposerReferenceAttachment = {
+      id: 'agent-file:context-a:filesystem-a:/note.md:file',
+      type: 'agent_file',
+      contextId: 'context-a',
+      filesystemName: 'filesystem-a',
+      path: '/note.md',
+      kind: 'file',
+      label: 'note.md',
+    }
+    act(() => staleAdd([referenceA]))
+    expect(actionsMock.handleAddComposerReferenceAttachments).toHaveBeenCalledWith([referenceA])
+    actionsMock.handleAddComposerReferenceAttachments.mockClear()
+
+    navigationSelectionState.selectedAgent = 'agent-2'
+    view.rerender(<ComposerPanel inline={false} />)
+    expect(composerState.composerAttachmentOwnerKey).toBe(
+      JSON.stringify(['workspace-composer', 'birth-a'])
+    )
+    act(() => staleAdd([referenceA]))
+    expect(actionsMock.handleAddComposerReferenceAttachments).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Agent Files' }))
+    const freshAdd = agentFilesPickerMock.onAdd
+    if (!freshAdd) throw new Error('The retargeted Agent Files picker did not bind its add action')
+    const referenceB: ComposerReferenceAttachment = {
+      ...referenceA,
+      id: 'agent-file:context-b:filesystem-b:/note.md:file',
+      contextId: 'context-b',
+      filesystemName: 'filesystem-b',
+    }
+    act(() => freshAdd([referenceB]))
+    expect(actionsMock.handleAddComposerReferenceAttachments).toHaveBeenCalledWith([referenceB])
+  })
+
+  it.each(['A to B', 'A to B to A'] as const)(
+    'rejects an add from a stale modal binding after %s',
+    transition => {
+      globalFilesMock.showAgentFiles = true
+      agentFilesPickerMock.agentContextByName = { 'agent-1': 'context-a', 'agent-2': 'context-b' }
+      agentFilesPickerMock.sharedFilesByContext = {
+        'context-a': { loaded: true, loading: false, items: [{}] },
+        'context-b': { loaded: true, loading: false, items: [{}] },
+      }
+      navigationSelectionState.selectedAgent = 'agent-1'
+      composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-a'])
+
+      const view = render(<ComposerPanel inline={false} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Agent Files' }))
+      const staleAdd = agentFilesPickerMock.onAdd
+      expect(staleAdd).toBeTypeOf('function')
+      const reference = {
+        id: 'agent-file:context-a:filesystem-a:/note.md:file',
+        type: 'agent_file',
+        contextId: 'context-a',
+        filesystemName: 'filesystem-a',
+        path: '/note.md',
+        kind: 'file',
+        label: 'note.md',
+      } as ComposerReferenceAttachment
+
+      act(() => staleAdd?.([reference]))
+      expect(actionsMock.handleAddComposerReferenceAttachments).toHaveBeenCalledWith([reference])
+      actionsMock.handleAddComposerReferenceAttachments.mockClear()
+
+      navigationSelectionState.selectedAgent = 'agent-2'
+      composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-b'])
+      view.rerender(<ComposerPanel inline={false} />)
+      if (transition === 'A to B to A') {
+        navigationSelectionState.selectedAgent = 'agent-1'
+        composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-a'])
+        view.rerender(<ComposerPanel inline={false} />)
+      }
+
+      act(() => staleAdd?.([reference]))
+      expect(actionsMock.handleAddComposerReferenceAttachments).not.toHaveBeenCalled()
+    }
+  )
 })
 
 // ---------------------------------------------------------------------------
@@ -1205,12 +1458,89 @@ describe('ComposerPanel with a pending image after a model switch', () => {
     expect(actionsMock.handleSendAgentMessage).toHaveBeenCalledTimes(2)
   })
 
+  it('sends the exact workspace chat-tab owner with its draft', () => {
+    composerState.workspaceChatTabId = 'chat-owner-a'
+    draftState.value = 'gfs://main/0123456789abcdef0123456789abcdef'
+    render(<ComposerPanel inline />)
+
+    fireEvent.click(screen.getByTestId('send-button'))
+
+    expect(actionsMock.handleSendAgentMessage).toHaveBeenCalledWith(
+      'gfs://main/0123456789abcdef0123456789abcdef',
+      'chat-owner-a'
+    )
+  })
+
   it('renders the pending image chip and dispatches removal with its id', () => {
     render(<ComposerPanel inline />)
 
     expect(screen.getByText('pending.png')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Remove pending.png' }))
     expect(actionsMock.handleRemoveComposerImageAttachment).toHaveBeenCalledWith('pending-image-1')
+  })
+})
+
+describe('ComposerPanel attachments chip row (STORY-38)', () => {
+  const firstImage: ComposerImageAttachment = {
+    id: 'kept-image-1',
+    name: 'kept-a.png',
+    mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgo=',
+    sizeBytes: 8,
+    previewDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+  }
+  const secondImage: ComposerImageAttachment = {
+    id: 'kept-image-2',
+    name: 'kept-b.png',
+    mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoB',
+    sizeBytes: 9,
+    previewDataUrl: 'data:image/png;base64,iVBORw0KGgoB',
+  }
+  const pluginReference: ComposerReferenceAttachment = {
+    id: 'kept-ref-1',
+    type: 'plugin',
+    namespace: 'ns',
+    name: 'helper',
+    label: 'helper plugin',
+  }
+
+  it('shows no count or clear control while the composer has no attachments', () => {
+    render(<ComposerPanel inline />)
+    expect(screen.queryByTestId('composer-attachments-count')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear all attachments' })).toBeNull()
+  })
+
+  it('counts every pending attachment, singular and plural, with per-file remove buttons', () => {
+    composerState.composerImageAttachments = [firstImage]
+    const { rerender } = render(<ComposerPanel inline />)
+    expect(screen.getByTestId('composer-attachments-count').textContent).toBe('1 attachment')
+    expect(screen.getByRole('button', { name: 'Remove kept-a.png' })).toBeTruthy()
+
+    composerState.composerImageAttachments = [firstImage, secondImage]
+    composerState.composerReferenceAttachments = [pluginReference]
+    rerender(<ComposerPanel inline />)
+    expect(screen.getByTestId('composer-attachments-count').textContent).toBe('3 attachments')
+    expect(screen.getByRole('button', { name: 'Remove kept-b.png' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Remove helper plugin' })).toBeTruthy()
+  })
+
+  it('clears every pending attachment through the explicit clear control', () => {
+    composerState.composerImageAttachments = [firstImage, secondImage]
+    composerState.composerReferenceAttachments = [pluginReference]
+    render(<ComposerPanel inline />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all attachments' }))
+    expect(actionsMock.handleClearComposerAttachments).toHaveBeenCalledTimes(1)
+    expect(actionsMock.handleRemoveComposerImageAttachment).not.toHaveBeenCalled()
+    expect(actionsMock.handleRemoveComposerReferenceAttachment).not.toHaveBeenCalled()
+  })
+
+  it('styles the clear control and the count as part of the inline chip row', () => {
+    composerState.composerImageAttachments = [firstImage]
+    render(<ComposerPanel inline />)
+    expect(cssRule('.composer-attachments-count')).toContain('white-space: nowrap')
+    expect(cssRule('.composer-attachments-clear')).toContain('cursor: pointer')
   })
 })
 
@@ -1230,6 +1560,7 @@ describe('ComposerPanel failed-send recovery actions', () => {
   it('offers explicit recovery and dispatch and routes each action to the controller', () => {
     composerState.failedAgentSend = failedSend
     composerState.agentError = 'Sending failed'
+    composerState.workspaceChatTabId = 'owner-tab'
     render(<ComposerPanel inline />)
 
     expect(screen.getByText('Sending failed')).toBeTruthy()
@@ -1237,10 +1568,12 @@ describe('ComposerPanel failed-send recovery actions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Recover input' }))
     expect(actionsMock.handleRecoverFailedAgentSend).toHaveBeenCalledTimes(1)
+    expect(actionsMock.handleRecoverFailedAgentSend).toHaveBeenCalledWith('owner-tab')
     expect(actionsMock.handleDiscardFailedAgentSend).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard failed input' }))
     expect(actionsMock.handleDiscardFailedAgentSend).toHaveBeenCalledTimes(1)
+    expect(actionsMock.handleDiscardFailedAgentSend).toHaveBeenCalledWith()
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry last send' }))
     expect(actionsMock.handleRetryFailedAgentSend).toHaveBeenCalledTimes(1)
@@ -1307,6 +1640,46 @@ describe('ComposerPanel document attachments (#678)', () => {
   // A ZIP local-file header: bytes the agent has no reader for.
   const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, ...new Array(60).fill(0)])
   const pdfBytes = new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n')
+  const DOCX_MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  const XLSX_MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+
+  /**
+   * Minimal valid Office ZIP structure. The classifier reads entry names and
+   * does not inflate contents, so empty entries are enough for a chip fixture.
+   */
+  function officeBytes(entryName: string): Uint8Array<ArrayBuffer> {
+    const name = new TextEncoder().encode(entryName)
+    const local = new Uint8Array(30 + name.length)
+    const localView = new DataView(local.buffer)
+    localView.setUint32(0, 0x04034b50, true)
+    localView.setUint16(4, 20, true)
+    localView.setUint16(26, name.length, true)
+    local.set(name, 30)
+
+    const central = new Uint8Array(46 + name.length)
+    const centralView = new DataView(central.buffer)
+    centralView.setUint32(0, 0x02014b50, true)
+    centralView.setUint16(4, 20, true)
+    centralView.setUint16(6, 20, true)
+    centralView.setUint16(28, name.length, true)
+    // Offset of the entry's local header, which starts the archive.
+    centralView.setUint32(42, 0, true)
+    central.set(name, 46)
+
+    const eocd = new Uint8Array(22)
+    const eocdView = new DataView(eocd.buffer)
+    eocdView.setUint32(0, 0x06054b50, true)
+    eocdView.setUint16(8, 1, true)
+    eocdView.setUint16(10, 1, true)
+    eocdView.setUint32(12, central.length, true)
+    eocdView.setUint32(16, local.length, true)
+
+    const bytes = new Uint8Array(local.length + central.length + eocd.length)
+    bytes.set(local)
+    bytes.set(central, local.length)
+    bytes.set(eocd, local.length + central.length)
+    return bytes
+  }
 
   function notesFile() {
     return readyFile('file-1', 'notes.txt', notesBytes, 'text/plain')
@@ -1406,6 +1779,111 @@ describe('ComposerPanel document attachments (#678)', () => {
       'archive.zip is attached, but the agent has no reader for this kind of file.'
     )
     expect(sendButton().disabled).toBe(false)
+  })
+
+  it('does not warn for a PDF the classifier can read', async () => {
+    const report = await readyFile('file-6', 'report.pdf', pdfBytes, 'application/pdf')
+    const archive = await readyFile('file-4', 'archive.zip', zipBytes, 'application/zip')
+    expect(report.status === 'ready' && report.classification.reader).toBe('pdf')
+    expect(archive.status === 'ready' && archive.classification.reader).toBe('none')
+    composerState.composerFileAttachments = [report, archive]
+    render(<ComposerPanel inline />)
+
+    const chips = screen.getAllByTestId('composer-file-chip')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]?.textContent).toContain('report.pdf')
+    // The class is rendered independently of the filename token.
+    expect(chips[0]?.querySelector('.composer-attachment-chip-meta')?.textContent).toBe(
+      '35 B · pdf'
+    )
+    // Witness that the status branch is live: the unreadable twin renders it.
+    const statuses = screen.getAllByRole('status')
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.textContent).toContain('archive.zip is attached')
+  })
+
+  it('does not warn for an XLSX the classifier can read', async () => {
+    const workbook = await readyFile(
+      'file-7',
+      'q3.xlsx',
+      officeBytes('xl/workbook.xml'),
+      XLSX_MEDIA_TYPE
+    )
+    const archive = await readyFile('file-4', 'archive.zip', zipBytes, 'application/zip')
+    expect(workbook.status === 'ready' && workbook.classification.reader).toBe('xlsx')
+    expect(archive.status === 'ready' && archive.classification.reader).toBe('none')
+    composerState.composerFileAttachments = [workbook, archive]
+    render(<ComposerPanel inline />)
+
+    const chips = screen.getAllByTestId('composer-file-chip')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]?.textContent).toContain('q3.xlsx')
+    // The class is rendered independently of the filename token.
+    expect(chips[0]?.querySelector('.composer-attachment-chip-meta')?.textContent).toBe(
+      '128 B · xlsx'
+    )
+    // Witness that the status branch is live: the unreadable twin renders it.
+    const statuses = screen.getAllByRole('status')
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.textContent).toContain('archive.zip is attached')
+  })
+
+  it('keeps the no-reader warning for a PDF built by an older classifier', async () => {
+    const report = await readyFile('file-8', 'report.pdf', pdfBytes, 'application/pdf')
+    if (report.status !== 'ready') throw new Error('expected the PDF fixture to read')
+    const legacyReport = {
+      ...report,
+      classification: { ...report.classification, reader: 'none' as const },
+    }
+    composerState.composerFileAttachments = [legacyReport]
+    render(<ComposerPanel inline />)
+
+    const chip = screen.getByTestId('composer-file-chip')
+    expect(chip.textContent).toContain('report.pdf')
+    expect(chip.textContent).toContain('No reader available')
+    expect(screen.getByRole('status').textContent).toBe(
+      'report.pdf is attached, but the agent has no reader for this kind of file.'
+    )
+  })
+
+  it('keeps the no-reader warning for DOCX', async () => {
+    const letter = await readyFile(
+      'file-9',
+      'letter.docx',
+      officeBytes('word/document.xml'),
+      DOCX_MEDIA_TYPE
+    )
+    expect(letter.status === 'ready' && letter.classification.reader).toBe('none')
+    composerState.composerFileAttachments = [letter]
+    render(<ComposerPanel inline />)
+
+    const chip = screen.getByTestId('composer-file-chip')
+    expect(chip.textContent).toContain('letter.docx')
+    expect(chip.textContent).toContain('No reader available')
+    expect(screen.getByRole('status').textContent).toBe(
+      'letter.docx is attached, but the agent has no reader for this kind of file.'
+    )
+  })
+
+  it('fails closed when a reader value is unknown', async () => {
+    const report = await readyFile('file-10', 'report.pdf', pdfBytes, 'application/pdf')
+    if (report.status !== 'ready') throw new Error('expected the PDF fixture to read')
+    const futureReader = {
+      ...report,
+      classification: {
+        ...report.classification,
+        reader: 'future-reader' as 'pdf',
+      },
+    }
+    composerState.composerFileAttachments = [futureReader]
+    render(<ComposerPanel inline />)
+
+    const chip = screen.getByTestId('composer-file-chip')
+    expect(chip.textContent).toContain('report.pdf')
+    expect(chip.textContent).toContain('No reader available')
+    expect(screen.getByRole('status').textContent).toBe(
+      'report.pdf is attached, but the agent has no reader for this kind of file.'
+    )
   })
 
   it('warns when the bytes do not match the name or type', async () => {
