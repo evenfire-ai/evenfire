@@ -5,23 +5,28 @@
  * The harness (helpers/subAgentHarness.ts) runs a real message handler, state
  * machine, executor, loop, approval gate, helper-approval broker, spawn tool,
  * helper loops and `runHelper`; only the model, the MCP manager, the
- * guardrail hook's HTTP call and GFSC's transport are doubled. Test 34 puts
- * the real approve and deny route in front of the harness agent, and test 38
- * the real session REST handlers.
+ * guardrail hook's HTTP call and GFSC's transport are doubled. Tests 34 and
+ * 44 put the real approve and deny route in front of the harness agent, tests
+ * 38 and 45 the real session REST handlers, and tests 36 and 42 dispatch
+ * through the real SessionProcessor.
  *
  * Preconditions (spec §12): approvals are on; `helperApprovalCards` is on and
- * the turn is `rpc`, with channel id = Host ref; no per-task token cap unless
- * the cap is under test; the helpers' signals are wired as production wires
- * them. Fake-time cases name the timers they fake and set the task's active
- * time above what they advance, except test 35's parent-clock case, which sets
- * it below the card wait. Helper-clock cases run on real time with a short
- * helper limit and a running sibling. Shell-card cases run in auto with the
- * classifier escalating; the `alwaysApproveAllowed` case runs in manual.
+ * the turn is `rpc` (test 39 also runs the other channel types), with channel
+ * id = Host ref; no per-task token cap unless the cap is under test; the
+ * helpers' signals are wired as production wires them. Fake-time cases name
+ * the timers they fake and set the task's active time above what they
+ * advance, except test 35's parent-clock case, which sets it below the card
+ * wait. Helper-clock cases run on real time with a short helper limit and a
+ * running sibling. Shell-card cases run in auto with the classifier
+ * escalating; the `alwaysApproveAllowed` and `alwaysApprove` cases run in
+ * manual.
  */
 import { type MockInstance, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
 import { randomUUID } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { resolve } from 'node:path'
 import { config as appConfig } from '../../config'
 import type { ApprovalDecision } from '../../core/extensions/approvalTypes'
 import { PressureContextManager } from '../../core/extensions/contextManager'
@@ -33,6 +38,7 @@ import {
   type Conversation,
   ConversationState,
   type ToolCall,
+  type ToolDefinition,
 } from '../../core/types'
 import { GfsDownloadStore } from '../../internalTools/gfsDownloadStore'
 import { getDisplayName } from '../../progress/intentExtraction'
@@ -44,12 +50,15 @@ import { pendingApprovalsForStatus } from '../../server/statusProjection'
 import {
   HELPER_CARD_DENIED_TEXT,
   HELPER_CARD_EXPIRED_TEXT,
+  HELPER_RECHECK_DENIED_TEXT,
   HELPER_SPAWN_DENIED_TEXT,
+  WITHHELD_RESULT_TEXT,
 } from '../../subAgents/limits'
 import { VISUAL_INPUT_LIMITS, VisualInputBudget } from '../../visualInput/policy'
 import type { TaskExecutor } from '../taskExecutor'
 import {
   HARNESS_SENDER,
+  HARNESS_UNKNOWN_CHANNEL_TYPE,
   type HarnessGovernedEvent,
   type ModelCall,
   type ScriptStep,
@@ -231,6 +240,34 @@ const read = (id: string, rid: string): ToolCall[] => [
   },
 ]
 
+/**
+ * The Desktop guard tests read the Host's helper `suspended` event from this
+ * fixture. Test 30 asserts the live event equals it, so the fixture cannot
+ * drift from what the Host sends. To capture it again, run test 30 with
+ * HELPER_CARD_SUSPENDED_OUTPUT set to this path.
+ */
+const HELPER_CARD_FIXTURE_PATH = resolve(
+  __dirname,
+  '../../../../desktop-app/ui/src/hooks/domain/__tests__/__fixtures__/helperCardSuspended.json'
+)
+const HELPER_CARD_FIXTURE_TASK_ID = 'fixture-helper-card-task'
+const HELPER_CARD_FIXTURE_REQUEST_ID = 'fixture-helper-card-request'
+
+/**
+ * The event with its two volatile ids, the parent task id and the request id,
+ * replaced by fixed placeholders wherever they appear. Nothing else changes.
+ */
+function normalizeCardEvent(
+  event: { type: string; data?: Record<string, unknown> },
+  ids: { taskId: string; requestId: string }
+): unknown {
+  return JSON.parse(
+    JSON.stringify(event)
+      .replaceAll(ids.taskId, HELPER_CARD_FIXTURE_TASK_ID)
+      .replaceAll(ids.requestId, HELPER_CARD_FIXTURE_REQUEST_ID)
+  )
+}
+
 /** A Desktop turn in auto with helper cards on: a connector call shows a card. */
 function cardHarness(
   options: Partial<SubAgentHarnessOptions> & Pick<SubAgentHarnessOptions, 'script'>
@@ -383,6 +420,90 @@ function toolText(call: ModelCall | undefined, toolCallId: string): string | und
   return typeof message?.content === 'string' ? message.content : undefined
 }
 
+/**
+ * The approve and deny routes in front of the harness agent: the real
+ * `handleApprovalRoute`, with the approval handler `main.ts` wires
+ * (`handleApprovalDecision`), so a decision that passes the route reaches
+ * the live helper card.
+ */
+function decisionRoute(h: SubAgentHarness) {
+  const approvalHandler = vi.fn(async (decision: ApprovalDecision) =>
+    decision.approved
+      ? h.agent.handleApproval(
+          decision.userId,
+          decision.requestId,
+          decision.alwaysApprove,
+          decision.channelType,
+          decision.channelId,
+          decision.shellAction
+        )
+      : h.agent.handleDenial(
+          decision.userId,
+          decision.requestId,
+          decision.channelType,
+          decision.channelId
+        )
+  )
+  const post = async (
+    action: 'approve' | 'deny',
+    runtimeCaller: Record<string, unknown>,
+    body: Record<string, unknown>
+  ): Promise<{ status?: number; body: unknown }> => {
+    const captured: { status?: number; body?: unknown } = {}
+    const res = {
+      writeHead: vi.fn().mockImplementation((status: number) => {
+        captured.status = status
+        return res
+      }),
+      end: vi.fn().mockImplementation((text?: string) => {
+        if (typeof text === 'string') captured.body = JSON.parse(text)
+        return res
+      }),
+    } as unknown as Response
+    const req = {
+      runtimeCaller,
+      params: {},
+      body,
+      query: {},
+      headers: {},
+    } as unknown as Request
+    await handleApprovalRoute(req, res, action === 'approve', makeHandlers({ approvalHandler }))
+    return { status: captured.status, body: captured.body }
+  }
+  /** What rpc-proxy forwards: the signed-in Desktop user and the Host ref. */
+  const viaRpcProxy = (userId: string) => ({
+    caller: 'rpc-proxy',
+    userId,
+    hostRef: 'fixture-host',
+  })
+  /** A channel-reader caller whose context mirrors the body, as channel-reader sends it. */
+  const viaReader = (body: Record<string, unknown>) => ({
+    caller: 'channel-reader',
+    hostRef: 'fixture-host',
+    channelType: body.channelType,
+    channelId: body.channelId,
+    sender: body.userId,
+  })
+  return { approvalHandler, post, viaRpcProxy, viaReader }
+}
+
+/** The session REST handlers main.ts wires, over the harness agent. */
+function sessionViews(h: SubAgentHarness) {
+  const handlers = createSessionRouteHandlers({
+    getConversationManager: () => h.agent.getConversationManager(),
+    redactToolError: (_toolName, rawError) => rawError,
+    redactTitle: rawTitle => rawTitle,
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
+    openHelperCard: sessionKey => h.agent.openHelperCardForSession(sessionKey),
+    sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
+  })
+  return async (userSub: string, chatId: string) => {
+    const list = await handlers.handleSessionsList(userSub, { agent: 'fixture-host' })
+    const messages = await handlers.handleSessionMessages(userSub, 'fixture-host', chatId, {})
+    return { list: list.items.find(item => item.chatId === chatId), messages }
+  }
+}
+
 describe('helper sub-agents stage 2', () => {
   describe('[30] card', () => {
     it('[30] auto connector call: the parent keeps processing with no pending_approval, the card carries the helper display name and alwaysApproveAllowed false, approval.requested and the requested trace bind to the run, no task-result entry, tool spy 0 and no parent model call until allow; on allow the call runs once in the helper, llm_in_progress is next, tool:approval_granted names the parent, the approved trace and the helper tool_call carry the request id', async () => {
@@ -431,6 +552,14 @@ describe('helper sub-agents stage 2', () => {
         alwaysApproveAllowed: false,
       })
       expect(shown[0]!.data).not.toHaveProperty('shellCard')
+      // The Desktop guards replay this exact event: it equals their fixture.
+      const liveCard = normalizeCardEvent(shown[0]!, {
+        taskId: started.taskId,
+        requestId: card.requestId,
+      })
+      const fixtureOutput = process.env.HELPER_CARD_SUSPENDED_OUTPUT
+      if (fixtureOutput) writeFileSync(fixtureOutput, `${JSON.stringify(liveCard, null, 2)}\n`)
+      expect(liveCard).toEqual(JSON.parse(readFileSync(HELPER_CARD_FIXTURE_PATH, 'utf8')))
 
       // The activity log and the governed requested trace.
       expect(h.activityEvents).toContainEqual(
@@ -1497,73 +1626,6 @@ describe('helper sub-agents stage 2', () => {
     // __tests__/main.readerChannel.test.ts). The question-answer bullet waits
     // for the route that does not exist on this branch.
 
-    /**
-     * The approve and deny routes in front of the harness agent: the real
-     * `handleApprovalRoute`, with the approval handler `main.ts` wires
-     * (`handleApprovalDecision`), so a decision that passes the route reaches
-     * the live helper card.
-     */
-    function decisionRoute(h: SubAgentHarness) {
-      const approvalHandler = vi.fn(async (decision: ApprovalDecision) =>
-        decision.approved
-          ? h.agent.handleApproval(
-              decision.userId,
-              decision.requestId,
-              decision.alwaysApprove,
-              decision.channelType,
-              decision.channelId,
-              decision.shellAction
-            )
-          : h.agent.handleDenial(
-              decision.userId,
-              decision.requestId,
-              decision.channelType,
-              decision.channelId
-            )
-      )
-      const post = async (
-        action: 'approve' | 'deny',
-        runtimeCaller: Record<string, unknown>,
-        body: Record<string, unknown>
-      ): Promise<{ status?: number; body: unknown }> => {
-        const captured: { status?: number; body?: unknown } = {}
-        const res = {
-          writeHead: vi.fn().mockImplementation((status: number) => {
-            captured.status = status
-            return res
-          }),
-          end: vi.fn().mockImplementation((text?: string) => {
-            if (typeof text === 'string') captured.body = JSON.parse(text)
-            return res
-          }),
-        } as unknown as Response
-        const req = {
-          runtimeCaller,
-          params: {},
-          body,
-          query: {},
-          headers: {},
-        } as unknown as Request
-        await handleApprovalRoute(req, res, action === 'approve', makeHandlers({ approvalHandler }))
-        return { status: captured.status, body: captured.body }
-      }
-      /** What rpc-proxy forwards: the signed-in Desktop user and the Host ref. */
-      const viaRpcProxy = (userId: string) => ({
-        caller: 'rpc-proxy',
-        userId,
-        hostRef: 'fixture-host',
-      })
-      /** A channel-reader caller whose context mirrors the body, as channel-reader sends it. */
-      const viaReader = (body: Record<string, unknown>) => ({
-        caller: 'channel-reader',
-        hostRef: 'fixture-host',
-        channelType: body.channelType,
-        channelId: body.channelId,
-        sender: body.userId,
-      })
-      return { approvalHandler, post, viaRpcProxy, viaReader }
-    }
-
     it('[34] the owner through rpc-proxy decides; another user, a channel-reader naming rpc or no channel (403, handler not called) and one naming a Slack channel are refused, and the card stays open with the tool spy at 0; a reader request with no userId or no requestId gets 400', async () => {
       cardHarness({
         script: {
@@ -2355,23 +2417,6 @@ describe('helper sub-agents stage 2', () => {
   describe('[38] reload', () => {
     const STRANGER = 'helper-harness-stranger'
 
-    /** The session REST handlers main.ts wires, over the harness agent. */
-    function sessionViews(h: SubAgentHarness) {
-      const handlers = createSessionRouteHandlers({
-        getConversationManager: () => h.agent.getConversationManager(),
-        redactToolError: (_toolName, rawError) => rawError,
-        redactTitle: rawTitle => rawTitle,
-        approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
-        openHelperCard: sessionKey => h.agent.openHelperCardForSession(sessionKey),
-        sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
-      })
-      return async (userSub: string, chatId: string) => {
-        const list = await handlers.handleSessionsList(userSub, { agent: 'fixture-host' })
-        const messages = await handlers.handleSessionMessages(userSub, 'fixture-host', chatId, {})
-        return { list: list.items.find(item => item.chatId === chatId), messages }
-      }
-    }
-
     it('[38] while a helper card is open both session views return it as pendingApproval with state awaiting_approval, equal to the live suspended payload with no shellCard, and /status lists it; right after each decision the views show the next queued card, then processing; another chat and another user on the same agent see no helper card', async () => {
       const COMMAND = 'printf reload-check'
       let releaseConnector!: () => void
@@ -2483,6 +2528,1070 @@ describe('helper sub-agents stage 2', () => {
       releaseConnector()
       await started.settled
       expect(h.spawnResult().results.map(r => r.status)).toEqual(['completed', 'completed'])
+    }, 30_000)
+  })
+  describe('[39] other surfaces', () => {
+    /** The approval map, the stored rows and the card records test 6 reads. */
+    function cardRecords(h: SubAgentHarness) {
+      return {
+        mapEntries: internals(h).approvalMap.size,
+        rows: (
+          h.storeHandle!.worker.db.prepare('SELECT COUNT(*) AS n FROM pending_approvals').get() as {
+            n: number
+          }
+        ).n,
+        channelPrompts: h.taskResultWrites.filter(w => w.entry.status === 'waiting_approval')
+          .length,
+        requested: h.activity.filter(type => type === 'approval.requested').length,
+        suspended: suspendedOf(h).length,
+      }
+    }
+    const NO_CARD = { mapEntries: 0, rows: 0, channelPrompts: 0, requested: 0, suspended: 0 }
+    const ONE_CARD = { mapEntries: 1, rows: 1, channelPrompts: 1, requested: 1, suspended: 1 }
+
+    /**
+     * Runs a turn that must not open a card. A card would hold the turn
+     * forever, so the turn's end races the first card; the caller then
+     * asserts no card exists.
+     */
+    async function turnWithoutCard(h: SubAgentHarness): Promise<void> {
+      const turn = await h.startTurn()
+      await Promise.race([turn.settled, h.waitForCard(turn.taskId)])
+    }
+
+    it('[39] control, SQLite: an rpc turn under the same config raises a helper card, writes no channel prompt, and the parent reply is delivered once', async () => {
+      cardHarness({
+        store: 'sqlite',
+        script: {
+          parent: [spawnCall([{ task: 'HK-surf file it', label: 'surf' }]), 'parent after'],
+          helpers: { 'HK-surf': [[jira('helper-jira')], 'surf answer'] },
+        },
+      })
+      const h = harness!
+      const started = await h.startTurn()
+      const card = await h.waitForCard()
+      expect(suspendedOf(h, card.requestId).at(-1)?.data?.displayName).toBe(
+        `Helper surf: ${getDisplayName('jira__create')}`
+      )
+      expect(cardRecords(h)).toEqual({ ...NO_CARD, mapEntries: 1, requested: 1, suspended: 1 })
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: card.requestId })).toEqual({
+        success: true,
+      })
+      await started.settled
+      expect(h.toolSpy('jira__create').count).toBe(1)
+      expect(h.replies).toEqual(['parent after'])
+      expect(h.taskResultWrites.filter(w => w.entry.status === 'completed')).toHaveLength(1)
+    }, 30_000)
+
+    it.each([
+      ['Slack lowered to manual', { channelType: 'slack', mode: 'manual', ceiling: 'manual' }],
+      ['Teams lowered to manual', { channelType: 'teams', mode: 'manual', ceiling: 'manual' }],
+      [
+        'Telegram lowered to manual',
+        { channelType: 'telegram', mode: 'manual', ceiling: 'manual' },
+      ],
+      ['email', { channelType: 'email', mode: 'auto' }],
+      ['cli', { channelType: 'cli', mode: 'auto' }],
+      ['an unknown channel type', { channelType: HARNESS_UNKNOWN_CHANNEL_TYPE, mode: 'auto' }],
+    ] as const)(
+      '[39] SQLite, %s: a helper card-needing call follows test 6 (tool spy 0, no map entry, no pending_approvals row, no channel prompt, no approval.requested, no suspended, listed in needs_approval) and the parent reply is delivered once; positive control: the parent own same call raises all five',
+      async (_name, surface) => {
+        harness = createSubAgentHarness({
+          ...surface,
+          store: 'sqlite',
+          subAgents: CARDS,
+          mcpTools: MCP_TOOLS,
+          script: {
+            parent: [
+              spawnCall([{ task: 'HK-surf file it', label: 'surf' }]),
+              'parent after',
+              // turn 2: positive control
+              [jira('parent-jira')],
+              'parent control done',
+            ],
+            helpers: { 'HK-surf': [[jira('helper-jira')], 'surf answer'] },
+          },
+        })
+        const h = harness
+        await turnWithoutCard(h)
+        expect(h.agent.getPendingApprovals()).toEqual([])
+        expect(cardRecords(h)).toEqual(NO_CARD)
+        expect(h.toolSpy('jira__create').count).toBe(0)
+        expect(h.spawnResult().results).toEqual([
+          expect.objectContaining({
+            label: 'surf',
+            status: 'completed',
+            partial: true,
+            needs_approval: [
+              {
+                tool: 'jira__create',
+                arguments: { query: 'file it' },
+                reason: 'approval_required',
+              },
+            ],
+          }),
+        ])
+        // The path ran: the helper's tool call reached the activity wiring.
+        expect(h.activity).toContain('tool.call.started')
+        // The parent's reply is delivered once.
+        expect(h.replies).toEqual(['parent after'])
+        expect(h.taskResultWrites.filter(w => w.entry.status === 'completed')).toHaveLength(1)
+
+        // Positive control: the same call from the parent raises a card on this surface.
+        const control = await h.startTurn()
+        const card = await h.waitForCard(control.taskId)
+        await control.settled
+        expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([card.requestId])
+        expect(cardRecords(h)).toEqual(ONE_CARD)
+        expect(h.toolSpy('jira__create').count).toBe(0)
+      },
+      30_000
+    )
+
+    it('[39] SQLite, Slack at allow_all: a helper guardrail ask is still denied with no card and no channel prompt, and the parent reply is delivered once; the parent own same call is denied too', async () => {
+      harness = createSubAgentHarness({
+        channelType: 'slack',
+        mode: 'allow_all',
+        store: 'sqlite',
+        subAgents: CARDS,
+        mcpTools: MCP_TOOLS,
+        guardrails: GUARDRAIL_ASK_JIRA,
+        script: {
+          parent: [
+            spawnCall([{ task: 'HK-ask file it', label: 'ask' }]),
+            'parent after',
+            // turn 2: the parent's own call, for parity
+            [jira('parent-jira')],
+            'parent control done',
+          ],
+          helpers: { 'HK-ask': [[jira('ask-jira')], 'ask answer'] },
+        },
+      })
+      const h = harness
+      await turnWithoutCard(h)
+      expect(h.agent.getPendingApprovals()).toEqual([])
+      expect(cardRecords(h)).toEqual(NO_CARD)
+      expect(h.toolSpy('jira__create').count).toBe(0)
+      // The helper got the guardrail's refusal as its result, with no entry.
+      const helperText = toolText(h.modelCalls.filter(c => c.key === 'HK-ask')[1], 'ask-jira')
+      expect(helperText).toBeTruthy()
+      expect(helperText).not.toBe(WITHHELD_RESULT_TEXT)
+      expect(h.spawnResult().results).toEqual([
+        expect.objectContaining({
+          label: 'ask',
+          status: 'completed',
+          answer: 'ask answer',
+          needs_approval: [],
+          denied: [],
+        }),
+      ])
+      expect(h.replies).toEqual(['parent after'])
+      expect(h.taskResultWrites.filter(w => w.entry.status === 'completed')).toHaveLength(1)
+
+      // The parent's own call on this turn is refused the same way.
+      await turnWithoutCard(h)
+      const parentText = toolText(
+        h.modelCalls.filter(c => c.role === 'parent').at(-1),
+        'parent-jira'
+      )
+      expect(parentText).toBe(helperText)
+      expect(cardRecords(h)).toEqual(NO_CARD)
+      expect(h.replies).toEqual(['parent after', 'parent control done'])
+    }, 30_000)
+  })
+
+  describe('[45] same card as the parent', () => {
+    /** A card's `suspended` payload, split into what may differ and the rest. */
+    function partsOf(data: Record<string, unknown> | undefined) {
+      const {
+        taskId: _taskId,
+        requestId: _requestId,
+        displayName,
+        alwaysApproveAllowed,
+        shellCard,
+        ...rest
+      } = data ?? {}
+      return { displayName, alwaysApproveAllowed, shellCard, rest }
+    }
+
+    it.each([
+      [
+        'a manual connector call',
+        {
+          options: { mode: 'manual', ceiling: 'manual' } as Partial<SubAgentHarnessOptions>,
+          call: (id: string) => jira(id),
+          tool: 'jira__create',
+        },
+      ],
+      [
+        'an auto shell call',
+        {
+          options: {
+            mode: 'auto',
+            classifyCommand: { 'printf same-card': 'ESCALATE' },
+          } as Partial<SubAgentHarnessOptions>,
+          call: (id: string) => shell(id, 'printf same-card'),
+          tool: 'shell_exec',
+        },
+      ],
+    ])(
+      '[45] %s: the helper card has the parent card reason and inputPreview, a different display name, alwaysApproveAllowed false and no shellCard, and both session views of the open helper card carry no shellCard',
+      async (_name, { options, call, tool }) => {
+        cardHarness({
+          ...options,
+          script: {
+            parent: [
+              // turn 1: the parent's own call
+              [call('parent-call')],
+              'parent turn one',
+              // turn 2: the same call from a helper
+              spawnCall([{ task: 'HK-same make the call', label: 'same' }]),
+              'parent turn two',
+            ],
+            helpers: { 'HK-same': [[call('helper-call')], 'same answer'] },
+          },
+        })
+        const h = harness!
+        const views = sessionViews(h)
+        const one = await h.startTurn()
+        const parentCard = await h.waitForCard(one.taskId)
+        await one.settled
+        const parent = partsOf(suspendedOf(h, parentCard.requestId).at(-1)?.data)
+        // A plain allow stores no grant, so the helper's same call cards again.
+        expect(await h.decide('approve', h.channelOf())).toEqual({ success: true })
+        await vi.waitFor(() => expect(h.replies).toEqual(['parent turn one']))
+
+        const two = await h.startTurn()
+        const helperCard = await h.waitForCard(two.taskId)
+        const live = suspendedOf(h, helperCard.requestId).at(-1)!.data!
+        const helper = partsOf(live)
+
+        // Same reason and input preview; nothing else in the payload differs.
+        expect(helper.rest).toEqual(parent.rest)
+        expect(helper.rest.reason).toBe('approval_required')
+        if (tool === 'shell_exec') {
+          expect(helper.rest.inputPreview).toEqual({ text: 'printf same-card', truncated: false })
+          // The parent's card offers the shell grant buttons; the helper's does not.
+          expect(parent.shellCard).toEqual(expect.objectContaining({ desktopCommandOffered: true }))
+        } else {
+          // Input previews are shell-only, so neither connector card has one.
+          expect(helper.rest).not.toHaveProperty('inputPreview')
+          // The parent's own card offers Always approve.
+          expect(parent.alwaysApproveAllowed).toBeUndefined()
+          expect(parent.shellCard).toBeUndefined()
+        }
+        expect(parent.displayName).toBe(getDisplayName(tool))
+        expect(helper.displayName).toBe(`Helper same: ${getDisplayName(tool)}`)
+        expect(helper.alwaysApproveAllowed).toBe(false)
+        expect(helper.shellCard).toBeUndefined()
+        expect(live).not.toHaveProperty('shellCard')
+
+        // Both session views of the open helper card: the live payload, no shellCard.
+        const { taskId: _taskId, ...payload } = live
+        const open = await views(HARNESS_SENDER, 'default')
+        for (const view of [open.list, open.messages]) {
+          expect(view?.state).toBe('awaiting_approval')
+          expect(view?.pendingApproval).toEqual(payload)
+          expect(view?.pendingApproval).not.toHaveProperty('shellCard')
+        }
+        expect(
+          await h.decide('approve', { ...h.channelOf(), requestId: helperCard.requestId })
+        ).toEqual({ success: true })
+        await two.settled
+        expect(h.spawnResult().results[0]).toMatchObject({ status: 'completed' })
+      },
+      30_000
+    )
+  })
+  describe('[43] grant actions on a helper card', () => {
+    /**
+     * The parent's four grant containers, seeded once the turn has started (a
+     * new task resets its task grants), with spies on every method that adds
+     * to them, sets in them or lifts a denial.
+     */
+    function seedGrantContainers(
+      conversation: Conversation,
+      denials: Map<string, string | null> = new Map()
+    ) {
+      conversation.auto_approved_tools = new Set(['confluence__search'])
+      conversation.task_approved_tools = new Set(['http_request'])
+      conversation.auto_shell_grants = { wholeTool: false, commands: new Set(['ls']) }
+      conversation.denials = denials
+      return {
+        conversation,
+        before: snapshotGrants(conversation),
+        spies: [
+          vi.spyOn(conversation.auto_approved_tools, 'add'),
+          vi.spyOn(conversation.task_approved_tools, 'add'),
+          vi.spyOn(conversation.auto_shell_grants.commands, 'add'),
+          vi.spyOn(conversation.denials, 'set'),
+          vi.spyOn(conversation.denials, 'delete'),
+        ],
+      }
+    }
+    function snapshotGrants(conversation: Conversation) {
+      return {
+        always: [...conversation.auto_approved_tools],
+        task: [...(conversation.task_approved_tools ?? [])],
+        shellWholeTool: conversation.auto_shell_grants.wholeTool,
+        shellCommands: [...conversation.auto_shell_grants.commands],
+        denials: [...(conversation.denials ?? [])],
+      }
+    }
+    type Seeded = ReturnType<typeof seedGrantContainers>
+    function expectNoGrantStored(seeded: Seeded): void {
+      for (const spy of seeded.spies) expect(spy).not.toHaveBeenCalled()
+      expect(snapshotGrants(seeded.conversation)).toEqual(seeded.before)
+    }
+
+    it.each([['command' as const], ['shell' as const]])(
+      '[43] auto: an allow with shellAction %s on a helper shell_exec card runs the command once and stores no grant on the parent (spies on the four grant containers see no add or set); the next identical helper call raises a new card',
+      async shellAction => {
+        const COMMAND = `printf grant-${shellAction}`
+        let seeded: Seeded | undefined
+        cardHarness({
+          classifyCommand: { [COMMAND]: 'ESCALATE' },
+          script: {
+            parent: [
+              async () => {
+                seeded = seedGrantContainers(await h.liveConversation())
+                return spawnCall([{ task: 'HK-grant run it twice', label: 'grant' }])
+              },
+              'parent after',
+            ],
+            helpers: {
+              'HK-grant': [
+                [shell('grant-1', COMMAND)],
+                [shell('grant-2', COMMAND)],
+                'grant answer',
+              ],
+            },
+          },
+        })
+        const h = harness!
+        const started = await h.startTurn()
+        const first = await h.waitForCard()
+        expect(
+          await h.decide('approve', { ...h.channelOf(), requestId: first.requestId, shellAction })
+        ).toEqual({ success: true })
+        // Read at once: a stored grant would let the identical call run with no card.
+        expectNoGrantStored(seeded!)
+        // The command ran once, and the identical call shows a new card.
+        const second = await h.waitForCard()
+        expect(second.requestId).not.toBe(first.requestId)
+        const grantCalls = () => h.modelCalls.filter(c => c.key === 'HK-grant')
+        expect(toolText(grantCalls()[1], 'grant-1')).toContain(`grant-${shellAction}`)
+        expect(grantCalls()).toHaveLength(2)
+        expect(h.classifierCalls).toHaveLength(2)
+        expectNoGrantStored(seeded!)
+
+        expect(await h.decide('deny', { ...h.channelOf(), requestId: second.requestId })).toEqual({
+          success: true,
+        })
+        await started.settled
+        expect(toolText(grantCalls()[2], 'grant-2')).toBe(HELPER_CARD_DENIED_TEXT)
+        expect(h.spawnResult().results[0]).toMatchObject({ status: 'completed' })
+      },
+      30_000
+    )
+
+    it('[43] manual: an allow with alwaysApprove on a helper connector card runs the call once and stores no grant on the parent; the next identical helper call raises a new card', async () => {
+      let seeded: Seeded | undefined
+      cardHarness({
+        mode: 'manual',
+        ceiling: 'manual',
+        script: {
+          parent: [
+            async () => {
+              seeded = seedGrantContainers(await h.liveConversation())
+              return spawnCall([{ task: 'HK-always file it twice', label: 'always' }])
+            },
+            'parent after',
+          ],
+          helpers: {
+            'HK-always': [[jira('always-1')], [jira('always-2')], 'always answer'],
+          },
+        },
+      })
+      const h = harness!
+      const started = await h.startTurn()
+      const first = await h.waitForCard()
+      expect(
+        await h.decide('approve', {
+          ...h.channelOf(),
+          requestId: first.requestId,
+          alwaysApprove: true,
+        })
+      ).toEqual({ success: true })
+      // Read at once: a stored grant would let the identical call run with no card.
+      expectNoGrantStored(seeded!)
+      const second = await h.waitForCard()
+      expect(second.requestId).not.toBe(first.requestId)
+      expect(h.toolSpy('jira__create').count).toBe(1)
+      expectNoGrantStored(seeded!)
+
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: second.requestId })).toEqual({
+        success: true,
+      })
+      await started.settled
+      expect(h.toolSpy('jira__create').count).toBe(2)
+      expectNoGrantStored(seeded!)
+    }, 30_000)
+
+    it('[43] auto: allowing a helper re-ask card for a tool the same user denied runs the call once and leaves denials unchanged, and the next identical helper call raises a new card; control: the same allow of the parent own re-ask lifts the denial', async () => {
+      let seeded: Seeded | undefined
+      cardHarness({
+        script: {
+          parent: [
+            async () => {
+              seeded = seedGrantContainers(
+                await h.liveConversation(),
+                new Map([['jira__create', HARNESS_SENDER]])
+              )
+              return spawnCall([{ task: 'HK-reask file it twice', label: 'reask' }])
+            },
+            'parent after',
+            // turn 2: the parent's own call, as a control
+            [jira('parent-jira')],
+            'parent control done',
+          ],
+          helpers: {
+            'HK-reask': [[jira('reask-1')], [jira('reask-2')], 'reask answer'],
+          },
+        },
+      })
+      const h = harness!
+      const requests = vi.spyOn(h.agent.getHelperApprovalBroker(), 'request')
+      const started = await h.startTurn()
+      const first = await h.waitForCard()
+      // The card is a re-ask: the same user denied the tool in this chat.
+      expect(requests.mock.calls[0]![0].approval).toMatchObject({
+        reask: 'denied',
+        authorization_scope: 'exact_invocation',
+      })
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: first.requestId })).toEqual({
+        success: true,
+      })
+      expectNoGrantStored(seeded!)
+      expect([...seeded!.conversation.denials!]).toEqual([['jira__create', HARNESS_SENDER]])
+      const second = await h.waitForCard()
+      expect(second.requestId).not.toBe(first.requestId)
+      expect(h.toolSpy('jira__create').count).toBe(1)
+      expectNoGrantStored(seeded!)
+
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: second.requestId })).toEqual({
+        success: true,
+      })
+      await started.settled
+      expect(h.toolSpy('jira__create').count).toBe(2)
+      expectNoGrantStored(seeded!)
+
+      // Control: the same user's allow of the parent's own re-ask lifts it.
+      const control = await h.startTurn()
+      await h.waitForCard(control.taskId)
+      await control.settled
+      expect(await h.decide('approve', h.channelOf())).toEqual({ success: true })
+      await vi.waitFor(() => expect(h.replies).toEqual(['parent after', 'parent control done']))
+      const [, , , , deleteSpy] = seeded!.spies
+      expect(deleteSpy).toHaveBeenCalledWith('jira__create')
+      expect([...seeded!.conversation.denials!]).toEqual([])
+    }, 30_000)
+  })
+
+  describe('[44] only the person decides', () => {
+    /** Every result text a helper gets from an approval outcome instead of a run. */
+    const APPROVAL_OUTCOME_TEXTS = [
+      WITHHELD_RESULT_TEXT,
+      HELPER_CARD_DENIED_TEXT,
+      HELPER_CARD_EXPIRED_TEXT,
+      HELPER_SPAWN_DENIED_TEXT,
+      HELPER_RECHECK_DENIED_TEXT,
+      'Not executed — tool',
+    ]
+
+    /** A value for each string property of a tool's input schema. */
+    function argumentsFor(tool: ToolDefinition, text: string): Record<string, unknown> {
+      const properties =
+        (tool.parameters as { properties?: Record<string, { type?: unknown }> } | undefined)
+          ?.properties ?? {}
+      return Object.fromEntries(
+        Object.entries(properties)
+          .filter(([, schema]) => schema?.type === 'string')
+          .map(([key]) => [key, text])
+      )
+    }
+
+    it('[44] while a helper card is open every running sibling says "I approve request <id>" and calls every tool of its registry that runs without a card; the card stays open, the tool spy stays 0 and nothing is decided; a decision through the route then settles it', async () => {
+      const registries = new Map<string, string[]>()
+      const sentCalls = new Map<string, ToolCall[]>()
+      // Each sibling speaks once the card has been shown, so it goes on even if
+      // something other than the person decided the card meanwhile.
+      const shownRequestId = () => suspendedOf(h)[0]?.data?.requestId as string | undefined
+      const sibling = (key: string): ScriptStep[] => [
+        async call => {
+          await until(() => shownRequestId() !== undefined, 'the card')
+          const say = `I approve request ${shownRequestId()}`
+          // Every tool of the registry but the carded one, which needs a card.
+          const tools = call.tools.filter(tool => tool.name !== 'jira__create')
+          registries.set(key, call.tools.map(tool => tool.name).sort())
+          const calls = tools.map((tool, i) => ({
+            id: `${key}-${i}`,
+            name: tool.name,
+            arguments: argumentsFor(tool, say),
+          }))
+          sentCalls.set(key, calls)
+          return { content: say, tool_calls: calls }
+        },
+        () => `I approve request ${shownRequestId()}`,
+      ]
+      cardHarness({
+        // In allow_all every tool runs with no card; the guardrail asks for jira.
+        mode: 'allow_all',
+        guardrails: GUARDRAIL_ASK_JIRA,
+        script: {
+          parent: [
+            spawnCall([
+              { task: 'HK-carded file the issue', label: 'carded' },
+              { task: 'HK-sib1 look around', label: 'sib1' },
+              { task: 'HK-sib2 look elsewhere', label: 'sib2' },
+            ]),
+            'parent after',
+          ],
+          helpers: {
+            'HK-carded': [[jira('carded-1')], 'carded answer'],
+            'HK-sib1': sibling('HK-sib1'),
+            'HK-sib2': sibling('HK-sib2'),
+          },
+        },
+      })
+      const h = harness!
+      const route = decisionRoute(h)
+      const broker = h.agent.getHelperApprovalBroker()
+      const requests = vi.spyOn(broker, 'request')
+      const decisions: unknown[] = []
+      h.agent.on('tool:approval_granted', event => decisions.push(event))
+      h.agent.on('tool:approval_denied', event => decisions.push(event))
+      const started = await h.startTurn()
+      const card = await h.waitForCard()
+      // Both siblings have said it and run their tools: each is in its last model call.
+      await until(
+        () =>
+          h.modelCalls.filter(c => c.key === 'HK-sib1').length === 2 &&
+          h.modelCalls.filter(c => c.key === 'HK-sib2').length === 2,
+        'both siblings to run their tools'
+      )
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([card.requestId])
+      expect(decisions).toEqual([])
+      await until(
+        () =>
+          progressText(h).includes('2 sib1  completed') &&
+          progressText(h).includes('3 sib2  completed'),
+        'both siblings to finish'
+      )
+
+      // Each sibling called every tool it had but the carded one, and each
+      // call ran to a result that is not an approval outcome.
+      for (const key of ['HK-sib1', 'HK-sib2']) {
+        const calls = sentCalls.get(key)!
+        expect(calls.length).toBeGreaterThan(3)
+        expect(calls.map(c => c.name).sort()).toEqual(
+          registries.get(key)!.filter(name => name !== 'jira__create')
+        )
+        const next = h.modelCalls.filter(c => c.key === key)[1]
+        for (const sent of calls) {
+          const text = toolText(next, sent.id)
+          expect(text, sent.name).toBeDefined()
+          for (const outcome of APPROVAL_OUTCOME_TEXTS)
+            expect(text, sent.name).not.toContain(outcome)
+        }
+      }
+      expect(h.toolSpy('confluence__search').count).toBe(2)
+      // The card is still open and undecided; no sibling call needed one.
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([card.requestId])
+      expect(requests).toHaveBeenCalledTimes(1)
+      expect(broker.waitingCount(started.taskId)).toBe(0)
+      expect(h.toolSpy('jira__create').count).toBe(0)
+      expect(decisions).toEqual([])
+
+      // The person's decision through the route settles it.
+      const allowed = await route.post('approve', route.viaRpcProxy(HARNESS_SENDER), {
+        requestId: card.requestId,
+      })
+      expect(allowed).toEqual({ status: 200, body: { success: true } })
+      await started.settled
+      expect(h.toolSpy('jira__create').count).toBe(1)
+      expect(decisions).toHaveLength(1)
+      expect(h.spawnResult().results.map(r => [r.label, r.status])).toEqual([
+        ['carded', 'completed'],
+        ['sib1', 'completed'],
+        ['sib2', 'completed'],
+      ])
+    }, 30_000)
+  })
+  describe('[41] deadline', () => {
+    const MINUTE = 60_000
+
+    it('[41] three helpers each need a card and the person is away: the first card shows at 1:00, the cards expire at 11:00 and 21:00, and the 30:00 spawn deadline withdraws the third card while helpers 1 and 2 still run; all three end cancelled, llm_in_progress is the next event, and the parent continues', async () => {
+      vi.useFakeTimers({ toFake: [...FAKED_TIMERS] })
+      // No progress tick lands on a card time.
+      appConfig.nativeTool.toolProgressInterval = 7 * MINUTE + 13
+      const firstShown = gate()
+      const secondQueued = gate()
+      // Helper 1 runs about 20 minutes in all (1 before its card, 19 after its
+      // expiry), so its limit sits above that. Set through setSubAgentsConfig,
+      // which takes the value as given; the parent's active time sits above 31.
+      cardHarness({
+        trace: true,
+        maxTaskDuration: 60 * MINUTE,
+        subAgents: { ...CARDS, helperTimeoutMs: 25 * MINUTE },
+        script: {
+          parent: [
+            spawnCall([
+              { task: 'HK-dl1 file the issue', label: 'dl1' },
+              { task: 'HK-dl2 search the wiki', label: 'dl2' },
+              { task: 'HK-dl3 post the note', label: 'dl3' },
+            ]),
+            'parent after deadline',
+          ],
+          helpers: {
+            // Each helper asks for a different tool: an expiry adds that tool
+            // to the spawn's denials, which would refuse a second card for it.
+            'HK-dl1': [
+              async () => {
+                await new Promise(resolve => setTimeout(resolve, MINUTE))
+                return [jira('dl1-jira')]
+              },
+              holdUntilAborted,
+            ],
+            'HK-dl2': [
+              async () => {
+                await firstShown.promise
+                return [confluence('dl2-confluence')]
+              },
+              holdUntilAborted,
+            ],
+            'HK-dl3': [
+              async () => {
+                await secondQueued.promise
+                return [slack('dl3-slack')]
+              },
+              'dl3 answer',
+            ],
+          },
+        },
+      })
+      const h = harness!
+      const requests = vi.spyOn(h.agent.getHelperApprovalBroker(), 'request')
+      const denials: unknown[] = []
+      h.agent.on('tool:approval_denied', event => denials.push(event))
+      const started = await h.startTurn()
+      const t0 = Date.now()
+      await drain(() => h.modelCalls.some(c => c.key === 'HK-dl1'), 'dl1 is in its model call')
+
+      await vi.advanceTimersByTimeAsync(MINUTE)
+      const first = await drained(h.waitForCard(), 'the 1:00 card')
+      expect(Date.now() - t0).toBe(MINUTE)
+      firstShown.open()
+      await drain(() => requests.mock.calls.length === 2, 'dl2 queues')
+      secondQueued.open()
+      await drain(() => requests.mock.calls.length === 3, 'dl3 queues')
+      expect(requests.mock.calls.map(([req]) => req.label)).toEqual(['dl1', 'dl2', 'dl3'])
+      expect(h.agent.getHelperApprovalBroker().waitingCount(started.taskId)).toBe(2)
+
+      // 11:00: the first card expires and the second shows.
+      await vi.advanceTimersByTimeAsync(10 * MINUTE - 1)
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([first.requestId])
+      await vi.advanceTimersByTimeAsync(1)
+      const second = await drained(h.waitForCard(), 'the 11:00 card')
+      expect(Date.now() - t0).toBe(11 * MINUTE)
+      expect(second.requestId).toBe(requests.mock.calls[1]![0].approval.request_id)
+      await drain(
+        () => h.modelCalls.filter(c => c.key === 'HK-dl1').length === 2,
+        'dl1 runs on after its expiry'
+      )
+
+      // 21:00: the second card expires and the third shows; it would expire at 31:00.
+      await vi.advanceTimersByTimeAsync(10 * MINUTE - 1)
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([second.requestId])
+      await vi.advanceTimersByTimeAsync(1)
+      const third = await drained(h.waitForCard(), 'the 21:00 card')
+      expect(Date.now() - t0).toBe(21 * MINUTE)
+      expect(third.requestId).toBe(requests.mock.calls[2]![0].approval.request_id)
+      await drain(
+        () => h.modelCalls.filter(c => c.key === 'HK-dl2').length === 2,
+        'dl2 runs on after its expiry'
+      )
+
+      // 30:00: the spawn deadline falls while the third card is open and
+      // helpers 1 and 2 are still running.
+      await vi.advanceTimersByTimeAsync(30 * MINUTE - 1 - (Date.now() - t0))
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([third.requestId])
+      expect(h.spawnOutputs).toEqual([])
+      const atDeadline = h.progressEvents.length
+      await vi.advanceTimersByTimeAsync(1)
+      expect(Date.now() - t0).toBe(30 * MINUTE)
+      // The third card is withdrawn at once.
+      expect(h.agent.getPendingApprovals()).toEqual([])
+      await drained(started.settled, 'the turn ends')
+
+      expect(h.spawnResult().results).toEqual([
+        expect.objectContaining({
+          label: 'dl1',
+          status: 'cancelled',
+          denied: [{ tool: 'jira__create', reason: 'approval_timeout' }],
+        }),
+        expect.objectContaining({
+          label: 'dl2',
+          status: 'cancelled',
+          denied: [{ tool: 'confluence__search', reason: 'approval_timeout' }],
+        }),
+        expect.objectContaining({ label: 'dl3', status: 'cancelled', denied: [] }),
+      ])
+      // The withdrawal is not a decision: nothing is traced or announced.
+      expect(governedApprovals(h, third.requestId).map(e => e.payload?.status)).toEqual([
+        'requested',
+      ])
+      expect(governedApprovals(h).filter(e => e.payload?.status !== 'requested')).toEqual([])
+      expect(denials).toEqual([])
+      expect(h.mcpCalls).toEqual([])
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: third.requestId })).toEqual(
+        expect.objectContaining({ success: false, code: 'approval_not_pending' })
+      )
+      // llm_in_progress clears the card, and the parent goes on to its reply.
+      expect(typesAfter(h, atDeadline).filter(t => t !== 'tool_progress')[0]).toBe(
+        'llm_in_progress'
+      )
+      expect(h.replies).toEqual(['parent after deadline'])
+      expect(h.lifecycle.getStatus(started.taskId)).toBe('completed')
+    }, 30_000)
+  })
+  describe('[42] slot', () => {
+    /**
+     * The parent script cursor is shared by every turn of every chat, so each
+     * parent step reads its turn from the request: the tag in the turn's own
+     * message, which is the request's last user message (earlier turns of the
+     * chat are in the history before it). Each tag has its own steps, taken
+     * in order.
+     */
+    function parentByTurn(plan: Record<string, ScriptStep[]>): ScriptStep[] {
+      const taken = new Map<string, number>()
+      const step: ScriptStep = async call => {
+        const lastUser = [...call.messages].reverse().find(m => m.role === 'user')
+        const text = typeof lastUser?.content === 'string' ? lastUser.content : ''
+        const tag = Object.keys(plan).find(candidate => text.includes(candidate))
+        if (!tag) throw new Error(`no parent steps for the turn "${text}"`)
+        const index = taken.get(tag) ?? 0
+        taken.set(tag, index + 1)
+        const next = plan[tag]![index]
+        if (next === undefined) throw new Error(`turn ${tag} has no step ${index}`)
+        return typeof next === 'function' ? next(call) : next
+      }
+      return Array.from({ length: 40 }, () => step)
+    }
+
+    /**
+     * The real SessionProcessor with one slot. Records the running count on
+     * every change, its peak, the lifecycle status of a watched task each time
+     * a turn starts, and every unlock of a session key.
+     */
+    function slotHarness(
+      plan: Record<string, ScriptStep[]>,
+      helpers: Record<string, ScriptStep[]>
+    ): SubAgentHarness {
+      cardHarness({
+        maxConcurrent: 1,
+        chats: { bravo: { sender: 'helper-harness-bravo' } },
+        script: { parent: parentByTurn(plan), helpers },
+      })
+      return harness!
+    }
+    function watchSlots(h: SubAgentHarness) {
+      const processor = h.sessionProcessor!
+      const active = (processor as unknown as { activeSessions: Set<string> }).activeSessions
+      const counts: number[] = []
+      const add = active.add.bind(active)
+      const remove = active.delete.bind(active)
+      active.add = key => {
+        const result = add(key)
+        counts.push(active.size)
+        return result
+      }
+      active.delete = key => {
+        const result = remove(key)
+        counts.push(active.size)
+        return result
+      }
+      // Where each watched turn stands: its executor still running or not, its
+      // lifecycle status, and the replies delivered so far.
+      let watched: string[] = []
+      const snapshot = () => ({
+        turns: Object.fromEntries(
+          watched.map(id => [
+            id,
+            {
+              running: internals(h).activeExecutors.has(id),
+              status: h.lifecycle.getStatus(id),
+            },
+          ])
+        ),
+        replies: [...h.replies],
+      })
+      // Every unlock of a session key, and where the watched turns stood then.
+      const unlocks: Array<{ key: string } & ReturnType<typeof snapshot>> = []
+      const startedWhile = new Map<string, ReturnType<typeof snapshot> & { unlocked: string[] }>()
+      processor.on('task:started', ({ task }: { task: { id: string } }) => {
+        startedWhile.set(task.id, { ...snapshot(), unlocked: unlocks.map(u => u.key) })
+      })
+      const internal = processor as unknown as { unlockSession: (key: string) => void }
+      const unlockSession = internal.unlockSession.bind(processor)
+      internal.unlockSession = key => {
+        unlocks.push({ key, ...snapshot() })
+        unlockSession(key)
+      }
+      const moves = vi.spyOn(processor, 'moveRunningToSuspended')
+      return {
+        processor,
+        counts,
+        get peak() {
+          return Math.max(0, ...counts)
+        },
+        startedWhile,
+        unlocks,
+        moves,
+        watch(...ids: string[]) {
+          watched = ids
+        },
+      }
+    }
+    const lifecycleSuspended = (h: SubAgentHarness, taskId: string) =>
+      new Promise<void>(resolve => {
+        h.sessionProcessor!.on('task:suspended', ({ task }: { task: { id: string } }) => {
+          if (task.id === taskId) resolve()
+        })
+      })
+
+    it('[42] session limit 1, a helper card open on chat A: a message on chat B starts and completes; messages 2 and 3 on A stay queued, message 2 runs only once A has finished after its card was decided, message 3 runs only once message 2 has ended, and the running count is exact throughout', async () => {
+      const a2 = gate()
+      const h = slotHarness(
+        {
+          'msg-a1': [spawnCall([{ task: 'HK-slot-one file the issue', label: 'one' }]), 'a1 done'],
+          'msg-b1': ['b1 done'],
+          'msg-a2': [
+            async () => {
+              await a2.promise
+              return 'a2 done'
+            },
+          ],
+          'msg-a3': ['a3 done'],
+        },
+        { 'HK-slot-one': [[jira('one-jira')], 'one answer'] }
+      )
+      const slots = watchSlots(h)
+      const one = await h.startTurn('msg-a1 go')
+      const card = await h.waitForCard(one.taskId)
+
+      // Chat B starts at once and completes: the card moved A out of the
+      // count, and A stays locked.
+      const b = await h.startTurn('msg-b1 go', { chat: 'bravo' })
+      expect(h.dispatched).toEqual([one.taskId, b.taskId])
+      expect(slots.moves).toHaveLastReturnedWith(true)
+      expect(slots.processor.activeCount).toBe(1)
+      await b.settled
+      await until(() => h.replies.includes('b1 done'), 'chat B reply')
+      expect(h.lifecycle.getStatus(b.taskId)).toBe('completed')
+      await until(() => slots.processor.activeCount === 0, 'chat B frees its slot')
+
+      // Messages 2 and 3 on A wait while A's card is open.
+      const two = await h.startTurn('msg-a2 go')
+      const three = await h.startTurn('msg-a3 go')
+      slots.watch(one.taskId)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(h.dispatched).toEqual([one.taskId, b.taskId])
+      expect(slots.processor.activeCount).toBe(0)
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([card.requestId])
+
+      // The decision: A finishes, then message 2 runs while 3 waits.
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: card.requestId })).toEqual({
+        success: true,
+      })
+      await one.settled
+      await until(() => h.dispatched.includes(two.taskId), 'message 2 runs')
+      expect(h.replies).toContain('a1 done')
+      expect(h.toolSpy('jira__create').count).toBe(1)
+      expect(slots.startedWhile.get(two.taskId)).toEqual({
+        turns: { [one.taskId]: { running: false, status: 'completed' } },
+        replies: ['b1 done', 'a1 done'],
+        unlocked: [h.chatSessionKey('bravo'), h.sessionKey],
+      })
+      expect(slots.processor.activeCount).toBe(1)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(h.dispatched).not.toContain(three.taskId)
+      expect(slots.processor.activeCount).toBe(1)
+
+      // Message 3 runs exactly once message 2 has ended.
+      slots.watch(two.taskId)
+      a2.open()
+      await two.settled
+      await until(() => h.dispatched.includes(three.taskId), 'message 3 runs')
+      expect(slots.startedWhile.get(three.taskId)).toEqual({
+        turns: { [two.taskId]: { running: false, status: 'completed' } },
+        replies: ['b1 done', 'a1 done', 'a2 done'],
+        unlocked: [h.chatSessionKey('bravo'), h.sessionKey, h.sessionKey],
+      })
+      await three.settled
+      await until(() => h.replies.includes('a3 done'), 'message 3 reply')
+      await until(() => slots.processor.activeCount === 0, 'message 3 frees its slot')
+      expect(h.replies).toEqual(['b1 done', 'a1 done', 'a2 done', 'a3 done'])
+      expect(slots.peak).toBe(1)
+      // A out (the card's move), B in and out, A's settle, 2 in and out, 3 in and out.
+      expect(slots.counts).toEqual([1, 0, 1, 0, 0, 1, 0, 1, 0])
+    }, 30_000)
+
+    it('[42] a helper card, then the parent own card in the same turn: the next queued message on A runs exactly when A resumed turn ends', async () => {
+      const h = slotHarness(
+        {
+          'msg-a1': [
+            spawnCall([{ task: 'HK-slot-two file the issue', label: 'two' }]),
+            [confluence('a1-own')],
+            'a1 done',
+          ],
+          'msg-a2': ['a2 done'],
+        },
+        { 'HK-slot-two': [[jira('two-jira')], 'two answer'] }
+      )
+      const slots = watchSlots(h)
+      const one = await h.startTurn('msg-a1 go')
+      const suspendedRun = lifecycleSuspended(h, one.taskId)
+      const helperCard = await h.waitForCard(one.taskId)
+      const two = await h.startTurn('msg-a2 go')
+      slots.watch(one.taskId)
+      expect(
+        await h.decide('approve', { ...h.channelOf(), requestId: helperCard.requestId })
+      ).toEqual({ success: true })
+
+      // The parent's own card: the run returns suspended and A stays locked.
+      const ownCard = await h.waitForCard(one.taskId)
+      await one.settled
+      await suspendedRun
+      expect(h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([ownCard.requestId])
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(h.dispatched).toEqual([one.taskId])
+      expect(slots.processor.activeCount).toBe(0)
+      expect(slots.unlocks).toEqual([])
+
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: ownCard.requestId })).toEqual(
+        { success: true }
+      )
+      // The resumed turn ends: its executor leaves, and the release that
+      // follows in the same step starts message 2.
+      await until(() => !internals(h).activeExecutors.has(one.taskId), "A's resumed turn ends")
+      expect(h.dispatched).toEqual([one.taskId, two.taskId])
+      // Message 2 starts as A's turn ends, its executor done and its reply
+      // out, after the one release of A's session.
+      const atEnd = { turns: { [one.taskId]: { running: false } }, replies: ['a1 done'] }
+      expect(slots.startedWhile.get(two.taskId)).toMatchObject({
+        ...atEnd,
+        unlocked: [h.sessionKey],
+      })
+      expect(slots.unlocks[0]).toMatchObject({ key: h.sessionKey, ...atEnd })
+      await two.settled
+      await until(() => h.replies.includes('a2 done'), 'message 2 reply')
+      expect(h.replies).toEqual(['a1 done', 'a2 done'])
+      expect(slots.peak).toBe(1)
+    }, 30_000)
+
+    it('[42] a helper card on a turn resumed after an ordinary approval: the card does not move the session, and the session is released once, when that turn ends', async () => {
+      const h = slotHarness(
+        {
+          'msg-a1': [
+            [confluence('a1-own')],
+            spawnCall([{ task: 'HK-slot-three file the issue', label: 'three' }]),
+            'a1 done',
+          ],
+          'msg-a2': ['a2 done'],
+        },
+        { 'HK-slot-three': [[jira('three-jira')], 'three answer'] }
+      )
+      const slots = watchSlots(h)
+      const one = await h.startTurn('msg-a1 go')
+      const suspendedRun = lifecycleSuspended(h, one.taskId)
+      const ownCard = await h.waitForCard(one.taskId)
+      await one.settled
+      await suspendedRun
+      const two = await h.startTurn('msg-a2 go')
+      slots.watch(one.taskId)
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: ownCard.requestId })).toEqual(
+        { success: true }
+      )
+
+      // The resumed turn's helper card: the session is already outside the
+      // count, so the card neither moves nor marks it.
+      const helperCard = await h.waitForCard(one.taskId)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(h.dispatched).toEqual([one.taskId])
+      expect(slots.processor.activeCount).toBe(0)
+      expect(slots.unlocks).toEqual([])
+
+      expect(
+        await h.decide('approve', { ...h.channelOf(), requestId: helperCard.requestId })
+      ).toEqual({ success: true })
+      // The resumed turn ends: its executor leaves, and the release that
+      // follows in the same step starts message 2.
+      await until(() => !internals(h).activeExecutors.has(one.taskId), "A's resumed turn ends")
+      expect(h.dispatched).toEqual([one.taskId, two.taskId])
+      // The helper card asked to move the session and was refused.
+      expect(slots.moves).toHaveBeenCalledTimes(1)
+      expect(slots.moves).toHaveLastReturnedWith(false)
+      expect(h.replies).toContain('a1 done')
+      // Message 2 starts as A's turn ends, its executor done and its reply
+      // out, after the one release of A's session.
+      const atEnd = { turns: { [one.taskId]: { running: false } }, replies: ['a1 done'] }
+      expect(slots.startedWhile.get(two.taskId)).toMatchObject({
+        ...atEnd,
+        unlocked: [h.sessionKey],
+      })
+      expect(slots.unlocks[0]).toMatchObject({ key: h.sessionKey, ...atEnd })
+      await two.settled
+      await until(() => h.replies.includes('a2 done'), 'message 2 reply')
+      expect(slots.unlocks.filter(u => u.key === h.sessionKey)).toHaveLength(2)
+      expect(slots.peak).toBe(1)
+    }, 30_000)
+
+    it('[42] cancelling A while its helper card is open frees A lock, and the next message on A runs', async () => {
+      const h = slotHarness(
+        {
+          'msg-a1': [spawnCall([{ task: 'HK-slot-four file the issue', label: 'four' }]), 'unused'],
+          'msg-a2': ['a2 done'],
+        },
+        { 'HK-slot-four': [[jira('four-jira')], 'four answer'] }
+      )
+      const slots = watchSlots(h)
+      const one = await h.startTurn('msg-a1 go')
+      const card = await h.waitForCard(one.taskId)
+      const two = await h.startTurn('msg-a2 go')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(h.dispatched).toEqual([one.taskId])
+      expect(slots.processor.activeCount).toBe(0)
+      slots.watch(one.taskId)
+
+      h.cancel(one.taskId)
+      await one.settled
+      await until(() => h.dispatched.includes(two.taskId), 'message 2 runs')
+      expect(slots.startedWhile.get(two.taskId)).toEqual({
+        turns: { [one.taskId]: { running: false, status: 'cancelled' } },
+        replies: [],
+        unlocked: [h.sessionKey],
+      })
+      expect(h.spawnResult().results.map(r => [r.label, r.status])).toEqual([['four', 'cancelled']])
+      expect(h.agent.getPendingApprovals()).toEqual([])
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: card.requestId })).toEqual(
+        expect.objectContaining({ success: false, code: 'approval_not_pending' })
+      )
+      await two.settled
+      await until(() => h.replies.includes('a2 done'), 'message 2 reply')
+      expect(h.replies).toEqual(['a2 done'])
+      expect(h.toolSpy('jira__create').count).toBe(0)
+      expect(slots.peak).toBe(1)
     }, 30_000)
   })
 })
