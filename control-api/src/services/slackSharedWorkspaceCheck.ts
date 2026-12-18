@@ -1,6 +1,7 @@
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
+import { ccCredentialsSecretName } from '../routes/admin/communicationChannelSpecHelpers.js'
 import { slackAuthTest } from './slackAuthTest.js'
 import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificationService.js'
 
@@ -59,17 +60,16 @@ function isNotFound(err: unknown): boolean {
 }
 
 /**
- * The `slack-bot-token` of a channel's credentials Secret. Null when there is
- * no Secret name, the Secret does not exist, or it holds no token. Any other
- * read failure is thrown. The save check passes the name the spec stores;
- * `readSlackChannelBotIdentity` resolves the default name first.
+ * The `slack-bot-token` of a channel's credentials Secret. Null when the
+ * Secret does not exist or holds no token. Any other read failure is thrown.
+ * Every caller passes `slackChannelSecretName`: the name the spec stores,
+ * else `cc-<name>-credentials`.
  */
 async function readSlackBotToken(
   gateway: K8sGateway,
-  secretName: string | null,
+  secretName: string,
   namespace: string
 ): Promise<string | null> {
-  if (!secretName) return null
   let secret: { data?: Record<string, string> }
   try {
     secret = (await gateway.getSecret(secretName, namespace)) as typeof secret
@@ -84,6 +84,22 @@ async function readSlackBotToken(
 
 function credentialsSecretRefName(spec: Record<string, unknown> | undefined): string | null {
   return nonEmptyString(recordValue(spec?.credentialsSecretRef)?.name)
+}
+
+/**
+ * The credentials Secret of the Slack CommunicationChannel named `name`:
+ * `spec.credentialsSecretRef.name`, else `cc-<name>-credentials`, the Secret
+ * the External channel sender resolve reads (`externalChannelIdentityService`)
+ * and the one a channel without a ref (applied through GitOps) uses. Every
+ * Slack bot token read of this module names its Secret through this helper,
+ * and so must any other save-time Slack check, so that a channel without a
+ * ref is read and not skipped as tokenless.
+ */
+export function slackChannelSecretName(
+  spec: Record<string, unknown> | undefined,
+  name: string
+): string {
+  return credentialsSecretRefName(spec) ?? ccCredentialsSecretName(name)
 }
 
 function isSlackChannel(spec: Record<string, unknown> | undefined): boolean {
@@ -151,7 +167,7 @@ export async function readSlackChannelBotIdentity(
   authTest: SlackBotAuthTest
 ): Promise<SlackChannelBotIdentity> {
   const channelRef = channel.ref
-  const secretName = credentialsSecretRefName(channel.spec) ?? `cc-${channel.name}-credentials`
+  const secretName = slackChannelSecretName(channel.spec, channel.name)
   const token = await readSlackBotToken(gateway, secretName, channel.namespace)
   if (!token) {
     return { channelRef, verdict: 'noToken', providerError: 'slack_bot_token_missing' }
@@ -341,8 +357,8 @@ export type SlackAppPerChannelVerdict =
 
 /**
  * Where the save check finds the saved channel's bot token: the request's
- * credentials on a create, or the Secret the resulting spec names on a spec
- * PUT (read only for a Slack channel).
+ * credentials on a create, or on a spec PUT the Secret the resulting spec
+ * names, else `cc-<name>-credentials` (read only for a Slack channel).
  */
 export type SavedSlackBotToken =
   | { source: 'request'; value: string | null }
@@ -370,7 +386,11 @@ export async function checkSlackAppPerChannel(
   const botToken =
     savedToken.source === 'request'
       ? savedToken.value
-      : await readSlackBotToken(gateway, credentialsSecretRefName(saved.spec), saved.namespace)
+      : await readSlackBotToken(
+          gateway,
+          slackChannelSecretName(saved.spec, saved.name),
+          saved.namespace
+        )
   if (!botToken) return { kind: 'notChecked' }
   const savedRef = `${saved.namespace}/${saved.name}`
 
@@ -406,7 +426,7 @@ export async function checkSlackAppPerChannel(
     others.map(async channel => {
       const token = await readSlackBotToken(
         gateway,
-        credentialsSecretRefName(channel.spec),
+        slackChannelSecretName(channel.spec, channel.name),
         channel.namespace
       )
       const app: TokenApp = token

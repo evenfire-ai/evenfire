@@ -32,7 +32,7 @@ export type DeliveryWorkerConfig = {
   slackApiRoot: string
 }
 
-const log = rootLogger.child({ module: 'workflowApprovalNotificationDeliveryWorker' })
+const log = rootLogger.child({ module: 'workflow-approval-notification-delivery-worker' })
 let timer: NodeJS.Timeout | null = null
 let running = false
 const APPROVAL_ACTION_PREFIX_RE =

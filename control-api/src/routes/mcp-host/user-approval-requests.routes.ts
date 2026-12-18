@@ -250,8 +250,13 @@ function isProviderTargetTooLong(target: ProviderTargetBindingInput | null): boo
   )
 }
 
-/** The most sender ids one Slack context senders request may carry. */
-const SLACK_CONTEXT_SENDER_IDS_MAX = 1000
+/**
+ * The most sender ids one Slack context senders request may carry: N at its
+ * highest (channel-reader `MAX_SLACK_CONTEXT_MAX_MESSAGES`, 1000) plus the
+ * thread root, the most distinct senders one Slack context read can hold.
+ * channel-reader (`SLACK_CONTEXT_MAX_SENDER_IDS`) sends at most the same number.
+ */
+const SLACK_CONTEXT_SENDER_IDS_MAX = 1001
 
 type SlackContextSendersBody = {
   hostRef: string
@@ -263,7 +268,7 @@ type SlackContextSendersBody = {
 /**
  * `{ providerTarget, providerWorkspaceId, senderIds }`: the receiving channel
  * named by `providerTarget` (namespace and name), the read's Slack workspace,
- * and 1 to 1000 distinct sender ids. A missing `providerTarget.hostRef` is
+ * and 1 to 1001 distinct sender ids. A missing `providerTarget.hostRef` is
  * left to the caller's `hostRefs` check, as on the resolve route.
  */
 function parseSlackContextSendersBody(
