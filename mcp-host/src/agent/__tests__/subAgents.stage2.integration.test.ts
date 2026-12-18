@@ -54,6 +54,7 @@ import {
   HELPER_SPAWN_DENIED_TEXT,
   WITHHELD_RESULT_TEXT,
 } from '../../subAgents/limits'
+import { validateSpawnArgs } from '../../subAgents/spawnAgentTool'
 import { VISUAL_INPUT_LIMITS, VisualInputBudget } from '../../visualInput/policy'
 import type { TaskExecutor } from '../taskExecutor'
 import {
@@ -2528,6 +2529,50 @@ describe('helper sub-agents stage 2', () => {
       releaseConnector()
       await started.settled
       expect(h.spawnResult().results.map(r => r.status)).toEqual(['completed', 'completed'])
+    }, 30_000)
+
+    it('[38] a helper label the redactor matches: the card display name is redacted on the live suspended event, the replay to a new subscriber, the stored card and both session views', async () => {
+      // An access-key shape, built at run time so no scanner reads a literal.
+      const LABEL = ['AKIA', 'FAKEFIXTURE', '00000'].join('')
+      // Label cleaning keeps it whole: only the redactor can hide it.
+      const cleaned = validateSpawnArgs({ tasks: [{ task: 'file it', label: LABEL }] })
+      expect(cleaned.ok && cleaned.tasks[0]!.label).toBe(LABEL)
+      const REDACTED_NAME = `Helper [REDACTED]: ${getDisplayName('jira__create')}`
+      cardHarness({
+        script: {
+          parent: [spawnCall([{ task: 'HK-key file the issue', label: LABEL }]), 'parent after'],
+          helpers: { 'HK-key': [[jira('key-1')], 'key answer'] },
+        },
+      })
+      const h = harness!
+      const views = sessionViews(h)
+      const started = await h.startTurn()
+      const card = await h.waitForCard()
+
+      const live = suspendedOf(h, card.requestId).map(e => e.data?.displayName)
+      expect(live).toEqual([REDACTED_NAME])
+      // A subscriber that joins while the card is open gets the stored event.
+      const reporter = ensureReporter(started.taskId, h.lifecycle, new BasicSafety())
+      const replayed: unknown[] = []
+      reporter.subscribe(event => {
+        if (event.type === 'suspended') replayed.push(event.data.displayName)
+      })()
+      expect(replayed).toEqual([REDACTED_NAME])
+      const stored = h.agent.openHelperCardForSession(h.sessionKey)
+      expect(stored?.displayName).toBe(REDACTED_NAME)
+      const open = await views(HARNESS_SENDER, 'default')
+      for (const view of [open.list, open.messages]) {
+        expect(view?.state).toBe('awaiting_approval')
+        expect(view?.pendingApproval?.displayName).toBe(REDACTED_NAME)
+      }
+      expect(JSON.stringify([suspendedOf(h), stored, open])).not.toContain(LABEL)
+
+      expect(await h.decide('approve', { ...h.channelOf(), requestId: card.requestId })).toEqual({
+        success: true,
+      })
+      await started.settled
+      expect(h.toolSpy('jira__create').count).toBe(1)
+      expect(h.spawnResult().results.map(r => r.status)).toEqual(['completed'])
     }, 30_000)
   })
   describe('[39] other surfaces', () => {

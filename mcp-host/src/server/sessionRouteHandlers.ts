@@ -133,16 +133,18 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
   }
 
   // The helper card as the broker stored it (never a `shellCard`), with its
-  // input preview redacted the way parent previews are, so a secret rotated in
-  // after the card was published still does not reach the wire.
+  // display name and input preview redacted again, so a secret rotated in
+  // after the card was published still does not reach the wire. The display
+  // name carries the helper's label, which the model chose.
   const projectHelperCard = (
     card: SuspendedCardPayload
   ): SuspendedCardPayload & { shellCard?: undefined } => {
-    const { inputPreview, ...rest } = card
-    if (!inputPreview) return rest
+    const { inputPreview, displayName, ...rest } = card
+    const named = { ...rest, displayName: redactTitle(displayName) }
+    if (!inputPreview) return named
     const text = redactTitle(inputPreview.text)
     return {
-      ...rest,
+      ...named,
       inputPreview: { text, truncated: inputPreview.truncated || text !== inputPreview.text },
     }
   }

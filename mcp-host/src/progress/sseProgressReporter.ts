@@ -34,8 +34,8 @@ export class SseProgressReporter implements ProgressReporter {
   // blip falls AFTER emitSuspended published, the live suspended state would be
   // lost forever (only terminal events were replayed). We keep the last
   // suspended event so a late/re-connected subscriber can rebuild the live gate
-  // state. Holds the SAME redacted payload published live (server-derived
-  // displayName via getDisplayName — never the raw tool_name or args).
+  // state. Holds the SAME payload published live: `inputPreview` redacted
+  // here, and the displayName as the caller built it (see emitSuspended).
   private lastSuspended: ProgressEvent | undefined = undefined
 
   private lifecycleUnsubscribe: (() => void) | null = null
@@ -159,7 +159,10 @@ export class SseProgressReporter implements ProgressReporter {
     this.publish({ type: 'llm_in_progress', data: { ...event, taskId: this.taskId } })
   }
 
-  // P1-1: takes only the server-derived displayName (not the raw tool_name).
+  // P1-1: takes a displayName the caller built (not the raw tool_name or
+  // args), which this method does not redact. The parent's card passes the
+  // tool's display name; a helper card passes `Helper <label>: <tool name>`,
+  // with the model-chosen label already redacted by the caller.
   // U5: `options` is ADDITIVE — absent → the legacy 'approval_required' gate,
   // byte-identical to before. reason==='connect_required' carries the oauth
   // mcpServerName so the desktop can open the connect flow.
@@ -196,9 +199,9 @@ export class SseProgressReporter implements ProgressReporter {
       if (preview) data.inputPreview = preview
     }
     const event: ProgressEvent = { type: 'suspended', data }
-    // P1: store the exact redacted payload we publish live so late/re-connected
-    // subscribers can replay it (see subscribe). displayName is already the
-    // server-derived name from getDisplayName — never the raw tool_name/args.
+    // P1: store the exact payload we publish live so late/re-connected
+    // subscribers can replay it (see subscribe). displayName is the caller's,
+    // unchanged; only inputPreview is redacted here.
     this.lastSuspended = event
     this.publish(event)
     return data

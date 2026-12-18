@@ -720,6 +720,30 @@ describe('createSessionRouteHandlers — an open helper card on reload', () => {
     }
   })
 
+  it.each([
+    ['a connector card, with no input preview', connectorApproval('req-label')],
+    ['a shell card, with an input preview', shellApproval('req-label', 'printf ok')],
+  ])(
+    '%s: a label holding a secret rotated in after the card was published is redacted in the display name on both views',
+    async (_name, approval) => {
+      const h = await startParent()
+      void h.ask(ROTATED.value, approval)
+      const stored = h.agent.openHelperCardForSession(SESSION_KEY)
+      // The broker stored the display name as the reporter published it.
+      expect(stored?.displayName).toContain(`Helper ${ROTATED.value}: `)
+      expect(Boolean(stored?.inputPreview)).toBe(approval.tool_name === 'shell_exec')
+
+      const { list, messages } = await views(h)
+      for (const view of [list, messages]) {
+        expect(view?.state).toBe('awaiting_approval')
+        expect(view?.pendingApproval?.displayName).toBe(
+          stored!.displayName.replace(ROTATED.value, '[REDACTED:ROTATED_TOKEN]')
+        )
+        expect(JSON.stringify(view)).not.toContain(ROTATED.value)
+      }
+    }
+  )
+
   it('after the decision both views show the next queued card, then processing', async () => {
     const h = await startParent()
     void h.ask('a', connectorApproval('req-a'))

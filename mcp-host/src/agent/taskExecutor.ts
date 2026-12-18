@@ -70,6 +70,7 @@ import type {
   ContextManager,
   LlmPort,
   LoopController,
+  Safety,
   ToolRegistry,
 } from '../core/interfaces'
 import {
@@ -3308,7 +3309,9 @@ export class TaskExecutor {
                 mode: () => this.helperMetricsMode(),
                 surface: helperSurface(this.task.sourceMessage?.channelType),
               },
-              ...(cards ? { cards: this.helperCardPort(cards, context.parentConversation) } : {}),
+              ...(cards
+                ? { cards: this.helperCardPort(cards, context.parentConversation, safety) }
+                : {}),
             },
             loop
           )
@@ -3335,13 +3338,17 @@ export class TaskExecutor {
 
   /**
    * One helper's card port: the spawn's part, plus the parent's side. A card
-   * goes to the broker under this task. A deny is recorded on the parent
-   * conversation and its denial list is saved while the turn still runs. An
-   * approved call's spillover refs resolve as on the parent's resume.
+   * goes to the broker under this task, with the helper's label redacted as
+   * the spawn's progress lines and result redact it: the model chose the
+   * label, and the card's display name carries it to the Desktop. A deny is
+   * recorded on the parent conversation and its denial list is saved while
+   * the turn still runs. An approved call's spillover refs resolve as on the
+   * parent's resume.
    */
   private helperCardPort(
     cards: HelperSpawnCards,
-    parentConversation: Conversation
+    parentConversation: Conversation,
+    safety: Safety
   ): HelperCardPort {
     const broker = this.deps.helperCards
     if (!broker) throw new Error('helperCardPort() needs the helper-approval broker')
@@ -3354,7 +3361,11 @@ export class TaskExecutor {
       ...cards,
       request: req => {
         asked = req.approval
-        return broker.request({ ...req, parentTaskId: this.taskId })
+        return broker.request({
+          ...req,
+          label: safety.sanitizeOutput(SPAWN_AGENT_TOOL_NAME, req.label).content,
+          parentTaskId: this.taskId,
+        })
       },
       recordDenial: (toolName, userId) => recordDenial(parentConversation, toolName, userId),
       persistDenials: () => this.deps.conversationManager.persistDenials(parentConversation),
