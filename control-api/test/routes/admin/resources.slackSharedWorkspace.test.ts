@@ -159,6 +159,25 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.channel('a')!.spec.slackSettings).toMatchObject({ botHandle: 'Renamed Bot' })
   })
 
+  it('a spec PUT that ends a sharing (Slack to not Slack) passes with no Slack call (R64)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    // a and b already share one app (two tokens of bot BOT_A).
+    addStoredSlackChannel(cluster, 'a', BOT_A)
+    addStoredSlackChannel(cluster, 'b', BOT_A)
+
+    const res = await request(cluster.app())
+      .put('/admin/communicationchannels/a')
+      .send({ spec: { hostRef: 'agent-a' } })
+
+    expect(res.status).toBe(200)
+    // Negative assertion: the resulting channel is not a Slack channel, so
+    // there is nothing to compare and no Slack call.
+    expect(fake.requests).toHaveLength(0)
+    // Liveness witness: the PUT was written and a is no longer a Slack channel.
+    expect(cluster.gateway.updateResource).toHaveBeenCalledOnce()
+    expect(cluster.channel('a')!.spec.slackSettings).toBeUndefined()
+  })
+
   it('Slack rejects the saved channel own token: refused with Slack reason, nothing written (R65)', async () => {
     const cluster = fakeSlackChannelCluster()
     addStoredSlackChannel(cluster, 'peer', BOT_A)
