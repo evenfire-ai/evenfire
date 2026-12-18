@@ -223,6 +223,68 @@ describe('WorkflowApprovalCoordinator â€” plugin_workload_sdk.notification pollâ
     expect(notificationDeliveryClient.fail).not.toHaveBeenCalled()
   })
 
+  it('sends Slack markup in an SDK notification as escaped text', async () => {
+    const slack = adapter('slack')
+    const { coordinator, notificationDeliveryClient } = coordinatorFor({
+      delivery: sdkDelivery({
+        medium: 'slack',
+        providerUserId: 'U424242',
+        providerWorkspaceId: 'T123',
+        providerChannelId: 'C424242',
+        payload: {
+          title: '<!channel> deploy',
+          body: 'see <https://example.invalid|docs> & ping <@U123>',
+        },
+      }),
+      medium: 'slack',
+      adapter: slack,
+    })
+
+    await coordinator.pollNotifications()
+
+    expect(slack.sendMessage).toHaveBeenCalledTimes(1)
+    expect(slack.sendMessage.mock.calls[0]?.[0]).toBe('C424242')
+    expect(slack.sendMessage.mock.calls[0]?.[1]).toBe(
+      '&lt;!channel&gt; deploy\nsee &lt;https://example.invalid|docs&gt; &amp; ping &lt;@U123&gt;'
+    )
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith(
+      'sdk-delivery-1',
+      expect.objectContaining({ medium: 'slack', providerChannelId: 'C424242' })
+    )
+  })
+
+  it('PB-R2-TEAMS: sends a Teams SDK notification as a plain-text card and acknowledges it', async () => {
+    const teams = adapter('teams')
+    const { coordinator, notificationDeliveryClient } = coordinatorFor({
+      delivery: sdkDelivery({
+        medium: 'teams',
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: '19:channel-1@thread.tacv2',
+      }),
+      medium: 'teams',
+      adapter: teams,
+    })
+
+    await coordinator.pollNotifications()
+
+    expect(teams.sendMessage).toHaveBeenCalledTimes(1)
+    expect(teams.sendMessage).toHaveBeenCalledWith(
+      '19:channel-1@thread.tacv2',
+      'Follow up\nLead is due today',
+      undefined,
+      undefined,
+      { teamsPlainText: true, runId: 'sdk-delivery-1' }
+    )
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith(
+      'sdk-delivery-1',
+      expect.objectContaining({
+        medium: 'teams',
+        providerChannelId: '19:channel-1@thread.tacv2',
+      })
+    )
+  })
+
   it('records a delivery failure (not an ack) when the channel send throws', async () => {
     const telegram = adapter('telegram')
     telegram.sendMessage = vi.fn(async () => {

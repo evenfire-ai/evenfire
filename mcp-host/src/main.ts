@@ -200,6 +200,7 @@ import {
   resolveSessionDbPathFrom,
 } from './statelessBootGuard'
 import { StatelessCronPolicyError, assertStatelessCronPolicyConfig } from './statelessCronPolicy'
+import { publishHostPolicies } from './subAgents/hostConfig'
 import { ApiKeys, HostCRD, McpServerInfo, ProviderCredentials } from './types'
 import { ApprovalPromptHistoryClient } from './usage/approvalPromptHistoryClient'
 import {
@@ -993,7 +994,8 @@ async function initializeProvider(
 }
 
 /**
- * Publish this host's approval policy. Effective tools stay
+ * Publish this host's approval policy and sub-agents switch (see
+ * publishHostPolicies). Effective tools stay
  * `spec.approval || CLERUM_APPROVAL_CONFIG`. The ceiling and the channel switch
  * read `spec.approval` alone, except dev mode, which passes the env config. The
  * approver policy in the channel cap reads the effective policy.
@@ -1002,10 +1004,12 @@ async function initializeProvider(
  */
 function publishApproval(host: HostCRD): void {
   if (!agent) return
-  const effective = host.spec.approval || config.approvalConfig
-  const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval
-  agent.setApprovalConfig(effective, hostSpec, true)
-  validateApprovalConfig(effective, knownNativeToolNames, config.nativeTool.httpAllowlist)
+  publishHostPolicies(agent, host, {
+    approvalConfig: config.approvalConfig,
+    devMode: config.devMode,
+    knownNativeToolNames,
+    httpAllowlist: config.nativeTool.httpAllowlist,
+  })
 }
 
 const mcpFleetCoordinator = new AuthoritativeMcpFleetCoordinator(

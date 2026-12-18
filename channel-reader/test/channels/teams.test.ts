@@ -51,6 +51,48 @@ describe('TeamsAdapter approval card text', () => {
       },
     ])
   })
+
+  it('PB-R2-TEAMS: sends a plugin notice as an actionless plain-text card with no text field', async () => {
+    const literal =
+      '[bank](https://evil.example)\n<a href="https://evil.example">bank</a> *bold* <https://evil.example|docs>'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ access_token: 'token', expires_in: 3600 }), { status: 200 })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'card-1' }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = new TeamsAdapter()
+    await adapter.connect({
+      teamsAppId: 'app-1',
+      teamsTenantId: 'tenant-1',
+      teamsAppPassword: 'fixture-secret',
+    })
+    adapter.rememberConversation('conversation-1', 'https://smba.trafficmanager.net/amer/')
+
+    await adapter.sendMessage('conversation-1', literal, undefined, undefined, {
+      teamsPlainText: true,
+    })
+
+    const activityRequest = fetchMock.mock.calls[1]?.[1] as RequestInit
+    const activity = JSON.parse(String(activityRequest.body)) as {
+      text?: unknown
+      attachments?: Array<{
+        contentType?: string
+        content?: { body?: Array<Record<string, unknown>>; actions?: unknown }
+      }>
+    }
+    const attachment = activity.attachments?.[0]
+    expect(attachment?.contentType).toBe('application/vnd.microsoft.card.adaptive')
+    expect(attachment?.content?.body).toEqual([
+      {
+        type: 'RichTextBlock',
+        inlines: [{ type: 'TextRun', text: literal }],
+      },
+    ])
+    expect('actions' in (attachment?.content ?? {})).toBe(false)
+    expect('text' in activity).toBe(false)
+  })
 })
 
 describe('TeamsAdapter serviceUrl validation', () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Button, EmptyState, PermissionStatusIndicator, StatusBanner } from '@components/Common'
 import { GfsImagePreviewBody } from '@components/GfsImagePreview'
@@ -42,9 +42,10 @@ function isPerResourceAccessDenial(message: string): boolean {
  * design: it mounts the `Gfs*PreviewBody` matching the tab's `fileKind` (each
  * body owns its own fetch + size-guard) and wires the fail-closed behavior.
  *
- * Reload hookpoint (§3.B.3): `reloadToken` re-fetches the body from scratch (via
- * a `key` bump → remount); a newer server version (`reloadVersion`) is instead
- * re-downloaded in place by the body. The change watcher (spec 02) is
+ * Body ownership is keyed by the resource and session plus `reloadToken`, so
+ * authority revocation re-fetches from a fresh body. A newer server version
+ * (`reloadVersion`) is re-downloaded in place; manual Refresh is also in-place
+ * for Markdown and remounts the image/video body. The change watcher (spec 02) is
  * deferred, so it stays INERT with respect to file changes — but it is already
  * CONNECTED to the authority signal for the R-4 security requirement (§3.B.5):
  * this tab does NOT close when access is revoked; instead the authority
@@ -65,6 +66,7 @@ function isPerResourceAccessDenial(message: string): boolean {
  * the shared revoke, never to this local `denied` state.
  */
 export function FilePreviewPage({
+  appearance,
   gfsUri,
   fileName,
   fileKind,
@@ -81,6 +83,7 @@ export function FilePreviewPage({
   const queryClient = useQueryClient()
   const ctrl = useGfsBrowserController()
   const [reloadToken, setReloadToken] = useState(0)
+  const [manualRefreshToken, setManualRefreshToken] = useState(0)
   const [denied, setDenied] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [copyContentReady, setCopyContentReady] = useState(false)
@@ -95,6 +98,8 @@ export function FilePreviewPage({
     sessionScope: ctrl.sessionScope,
     sessionGeneration: ctrl.sessionGeneration,
   }
+  const bodyKey = JSON.stringify([gfsUri, ctrl.sessionScope, ctrl.sessionGeneration, reloadToken])
+  const mediaBodyKey = JSON.stringify([bodyKey, manualRefreshToken])
   const capturedSessionScope = ctrl.sessionScope
   const capturedSessionGeneration = ctrl.sessionGeneration
   const handlePreviewAuthorityFailure = useCallback(
@@ -136,10 +141,16 @@ export function FilePreviewPage({
     if (accessRevoked) setReloadToken(token => token + 1)
   }, [accessRevoked])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     refreshRequestRef.current += 1
     setRefreshing(false)
-  }, [capturedSessionGeneration, capturedSessionScope, gfsUri])
+    copyContentRef.current = null
+    setCopyContentReady(false)
+    return () => {
+      refreshRequestRef.current += 1
+      copyContentRef.current = null
+    }
+  }, [bodyKey])
 
   const handleDownloadError = useCallback(
     (error: unknown) => {
@@ -172,6 +183,7 @@ export function FilePreviewPage({
     try {
       await window.clerum.gfs.resolve(gfsUri)
       if (
+        refreshRequestRef.current !== requestId ||
         !isGfsSessionAuthorityCurrent(
           scope,
           generation,
@@ -181,11 +193,12 @@ export function FilePreviewPage({
       )
         return
       setDenied(null)
-      setReloadToken(token => token + 1)
+      setManualRefreshToken(token => token + 1)
       pushToast?.('EvenDrive refreshed', 'success')
     } catch (error) {
       const message = toMessage(error)
       if (
+        refreshRequestRef.current !== requestId ||
         !isGfsSessionAuthorityCurrent(
           scope,
           generation,
@@ -351,11 +364,11 @@ export function FilePreviewPage({
     return () => window.removeEventListener('focus', onFocus)
   }, [revalidateAccess])
 
-  // A manual refresh or a revoke remounts the body so no stale bytes survive
-  // (fail-closed); an unavailable verdict needs no key of its own, because the
-  // empty state below replaces the body and unmounts it. A newer server version
-  // only changes `contentVersion`, which the body re-downloads in place.
-  const bodyKey = `${gfsUri}:${reloadToken}`
+  // Resource/session changes and authority revocation remount the body so no
+  // stale bytes survive (fail-closed). Manual Refresh re-downloads Markdown in
+  // place and remounts image/video bodies; a newer server version only changes
+  // `contentVersion`, which each body re-downloads in place. An unavailable
+  // verdict needs no key because the empty state below unmounts the body.
   const permissionLabel = previewResourceActions.pendingPermissionLabel
   const permissionProgress = (
     <PermissionStatusIndicator active={permissionLabel !== null} label={permissionLabel ?? ''} />
@@ -374,25 +387,27 @@ export function FilePreviewPage({
       />
       <div className="da-gfs-preview-page">
         {previewResourceActions.dialogs}
-        {previewResourceActions.permissionNotices
-          .filter(notice => !notice.pending)
-          .map(notice => (
-            <div key={notice.id} role="alert">
-              <StatusBanner tone="error" text={notice.message} />
-              <Button
-                onClick={() =>
-                  void Promise.resolve()
-                    .then(notice.retry)
-                    .catch(() => undefined)
-                }
-                size="sm"
-                variant="outline"
-              >
-                Retry permission check
-              </Button>
-            </div>
-          ))}
         <div className="da-gfs-preview-content">
+          <div className="da-gfs-preview-permission-notices">
+            {previewResourceActions.permissionNotices
+              .filter(notice => !notice.pending)
+              .map(notice => (
+                <div key={notice.id} role="alert">
+                  <StatusBanner tone="error" text={notice.message} />
+                  <Button
+                    onClick={() =>
+                      void Promise.resolve()
+                        .then(notice.retry)
+                        .catch(() => undefined)
+                    }
+                    size="sm"
+                    variant="outline"
+                  >
+                    Retry permission check
+                  </Button>
+                </div>
+              ))}
+          </div>
           {denied || unavailable || accessRevoked ? (
             <>
               <div className="da-gfs-preview-unavailable-actions">{fileActionsMenu}</div>
@@ -402,7 +417,7 @@ export function FilePreviewPage({
             <>
               {fileKind === 'image' ? (
                 <GfsImagePreviewBody
-                  key={bodyKey}
+                  key={mediaBodyKey}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
                   fileName={fileName}
@@ -418,8 +433,10 @@ export function FilePreviewPage({
               {fileKind === 'markdown' ? (
                 <GfsMarkdownPreviewBody
                   key={bodyKey}
+                  appearance={appearance}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
+                  manualRefreshToken={manualRefreshToken}
                   fileName={fileName}
                   gfsUri={gfsUri}
                   onDownloadError={handleDownloadError}
@@ -431,7 +448,7 @@ export function FilePreviewPage({
               ) : null}
               {fileKind === 'video' ? (
                 <GfsVideoPreviewBody
-                  key={bodyKey}
+                  key={mediaBodyKey}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
                   fileName={fileName}

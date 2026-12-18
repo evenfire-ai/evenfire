@@ -14,7 +14,6 @@ export function buildTelegramOperationalMessage(params: {
   chatId: string
   chatType: string
   senderId: string | null
-  senderUsername: string
   senderIsBot: boolean
   hasSenderChat: boolean
   messageId: number | string
@@ -82,14 +81,13 @@ export function buildTelegramOperationalMessage(params: {
     params.allowedSenders === undefined ||
     (params.allowedSenders && !isAllowedSender(params.senderId, params.allowedSenders))
   ) {
-    const allowedList =
-      params.allowedSenders === undefined
-        ? 'none (chat not registered)'
-        : params.allowedSenders === null
-          ? 'all senders delegated to backend authorization'
-          : [...params.allowedSenders].join(', ')
     console.log(
-      `[Telegram] Ignoring message from unauthorized user ${params.senderId} (@${params.senderUsername}) in chat ${params.chatId}. Allowed: [${allowedList}]`
+      JSON.stringify({
+        level: 'info',
+        msg: 'telegram_sender_refused',
+        chatId: params.chatId,
+        senderId: params.senderId,
+      })
     )
     return null
   }

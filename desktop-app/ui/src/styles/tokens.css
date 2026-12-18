@@ -32,6 +32,7 @@
 
   /* Media surfaces (full-bleed dark background for video/image previews). */
   --media-surface: #000000;
+  --diagram-surface: var(--bg);
 
   --accent-rgb: 67, 119, 250;
   --accent-soft-rgb: 67, 119, 250;
@@ -256,6 +257,7 @@
 
   /* Media surfaces (full-bleed dark background for video/image previews). */
   --media-surface: #000000;
+  --diagram-surface: #ffffff;
 
   --accent-rgb: 67, 119, 250;
   --accent-soft-rgb: 67, 119, 250;

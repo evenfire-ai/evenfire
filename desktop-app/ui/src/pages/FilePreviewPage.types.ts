@@ -1,7 +1,8 @@
-import type { Tone } from '@/uiTypes'
+import type { ThemeMode, Tone } from '@/uiTypes'
 import type { ResolvedGfsResource } from '../../../src/gfs/uriHandler'
 
 export interface FilePreviewPageProps {
+  appearance?: ThemeMode
   /** Requests editor admission; the owner rechecks identity and authority at I/O. */
   onEdit?: (resource: ResolvedGfsResource) => void
   /** The previewed file's gfsUri — the byte source and the tab's identity. */

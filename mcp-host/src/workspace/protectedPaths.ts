@@ -47,7 +47,7 @@ export function isStateDbName(name: string): boolean {
   return name.startsWith(STATE_DB_NAME_PREFIX)
 }
 
-function normalizeWorkspacePath(relativePath: string): string {
+export function normalizeWorkspacePath(relativePath: string): string {
   let normalized = path.posix.normalize(relativePath || '')
   if (normalized.startsWith('./')) normalized = normalized.slice(2)
   if (normalized.startsWith('/')) normalized = normalized.slice(1)
