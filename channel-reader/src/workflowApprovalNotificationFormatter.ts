@@ -6,6 +6,7 @@ import type {
   PluginWorkloadSdkNotificationDelivery,
   WorkflowRunCompletedNotificationDelivery,
 } from './notificationDeliveryClient'
+import { SLACK_NOTICE_BLOCK_ID_PREFIX, type SlackNoticeKind } from './slackContextRead'
 import {
   telegramWorkflowApprovalCallbackData,
   telegramWorkflowResultCallbackData,
@@ -30,17 +31,23 @@ const APPROVAL_ACTION_RE =
 
 /**
  * The kinds of notice this formatter posts on Slack. Each Slack post carries a
- * block whose `block_id` is `evenfire_notice:<kind>`, so when the app later
- * reads the thread or channel as context, a post of an Evenfire bot carrying
- * one is labelled a notice of that kind instead of a message.
+ * block whose `block_id` is SLACK_NOTICE_BLOCK_ID_PREFIX followed by the kind,
+ * so when the app later reads the thread or channel as context
+ * (`slackContextRead.ts`), a post of an Evenfire bot carrying one is labelled a
+ * notice of that kind instead of a message.
  */
-type SlackNoticeKind = 'approval_requested' | 'workflow_run_completed' | 'plugin_notification'
+type SlackNoticeFormatterKind = Extract<
+  SlackNoticeKind,
+  'approval_requested' | 'workflow_run_completed' | 'plugin_notification'
+>
 
 /**
  * Where to cut Slack-escaped `text` so the first piece fits one section block:
  * at the last line break in its second half when there is one, otherwise at
  * the limit, moved back so it splits neither an entity (`&amp;`, `&lt;`,
- * `&gt;`, the only `&` an escaped text holds) nor a surrogate pair.
+ * `&gt;`, the only `&` an escaped text holds) nor a surrogate pair. A text
+ * that is not Slack-escaped and whose only `&` before the limit is its first
+ * unit is cut at the limit.
  */
 function slackSectionCut(text: string): number {
   const lineBreak = text.lastIndexOf('\n', SLACK_SECTION_TEXT_LIMIT - 1)
@@ -48,9 +55,18 @@ function slackSectionCut(text: string): number {
   let cut = SLACK_SECTION_TEXT_LIMIT
   const entityStart = text.lastIndexOf('&', cut - 1)
   if (entityStart >= 0 && text.indexOf(';', entityStart) >= cut) cut = entityStart
-  const code = text.charCodeAt(cut - 1)
-  if (code >= 0xd800 && code <= 0xdbff) cut -= 1
-  return cut
+  if (isHighSurrogate(text.charCodeAt(cut - 1))) cut -= 1
+  if (cut >= 1) return cut
+  // Only a text that is not Slack-escaped can bring the cut back to its first
+  // unit (an `&` there is not an entity): cut at the limit, which keeps every
+  // piece non-empty, so slackNoticeSections always ends.
+  return isHighSurrogate(text.charCodeAt(SLACK_SECTION_TEXT_LIMIT - 1))
+    ? SLACK_SECTION_TEXT_LIMIT - 1
+    : SLACK_SECTION_TEXT_LIMIT
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
 }
 
 /**
@@ -59,7 +75,7 @@ function slackSectionCut(text: string): number {
  * section holds at most `SLACK_SECTION_TEXT_LIMIT` characters, so a longer
  * text (a plugin notification) is shown over several sections.
  */
-function slackNoticeSections(kind: SlackNoticeKind, text: string): SlackBlock[] {
+function slackNoticeSections(kind: SlackNoticeFormatterKind, text: string): SlackBlock[] {
   const pieces: string[] = []
   let rest = text
   while (rest.length > SLACK_SECTION_TEXT_LIMIT) {
@@ -70,7 +86,7 @@ function slackNoticeSections(kind: SlackNoticeKind, text: string): SlackBlock[] 
   pieces.push(rest)
   return pieces.map((piece, index) => ({
     type: 'section',
-    ...(index === 0 ? { block_id: `evenfire_notice:${kind}` } : {}),
+    ...(index === 0 ? { block_id: `${SLACK_NOTICE_BLOCK_ID_PREFIX}${kind}` } : {}),
     text: { type: 'mrkdwn', text: piece },
   }))
 }
